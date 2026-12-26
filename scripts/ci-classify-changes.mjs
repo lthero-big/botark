@@ -28,9 +28,10 @@ export const SCHEDULE_LOOKBACK_MS = 24 * 60 * 60 * 1000
 
 const FULL_BRANCH_RE = /^(integration|rc|release)\//
 const PURE_BUILD_ICON_RE = /^build\/icon\.[^/]+$/
+const WORKFLOW_SELF_RE = /^(\.github\/workflows\/ci\.yml|scripts\/ci-classify-changes\.mjs)$/
 
 const WEB_PATH_RE =
-  /^(src\/renderer\/|src\/shared\/|src\/main\/hubPrototype\/|vite\.web\.config\.mts$|vite\.shared\.mts$|tsconfig\.web\.json$|package\.json$|package-lock\.json$)/
+  /^(src\/renderer\/|src\/shared\/|src\/main\/hubPrototype\/|scripts\/hub-lab\/|scripts\/start-isolated-web-preview\.|vite\.web\.config\.mts$|vite\.shared\.mts$|tsconfig\.web\.json$|package\.json$|package-lock\.json$)/
 
 const SITE_PATH_RE =
   /^(site\/|vite\.site\.config\.mts$|vite\.shared\.mts$|src\/renderer\/src\/components\/ui\/(GrokBotMark\.tsx|grokMotionEngine\.)|package\.json$|package-lock\.json$)/
@@ -38,7 +39,7 @@ const SITE_PATH_RE =
 const ANDROID_PATH_RE = /^(android\/|scripts\/android-version\.mjs$|package\.json$)/
 
 const DESKTOP_PACKAGE_PATH_RE =
-  /^(electron-builder\.config\.cjs$|electron\.vite\.config\.ts$|src\/preload\/|resources\/|package\.json$|package-lock\.json$|\.github\/workflows\/ci\.yml$|scripts\/ci-classify-changes\.mjs$)/
+  /^(electron-builder\.config\.cjs$|electron\.vite\.config\.ts$|tsconfig\.node\.json$|src\/main\/(index|updater|appIcon|portableDataDir|webContentsViewManager|settingsMenu)\.ts$|src\/preload\/|resources\/|package\.json$|package-lock\.json$|\.github\/workflows\/ci\.yml$|scripts\/ci-classify-changes\.mjs$)/
 
 function makeFullResult(reason, extra = {}) {
   return {
@@ -46,7 +47,7 @@ function makeFullResult(reason, extra = {}) {
     run_site: true,
     run_android: true,
     run_desktop_package: true,
-    should_run_schedule: extra.should_run_schedule ?? true,
+    should_run_schedule: extra.should_run_schedule ?? false,
     fail_closed: extra.fail_closed ?? false,
     reason
   }
@@ -95,6 +96,10 @@ export function classifyChangedFiles(files, options = {}) {
   const forceWeb = labelSet.has('ci:web')
 
   const matchAny = (re) => normalizedFiles.some((f) => re.test(f))
+
+  if (matchAny(WORKFLOW_SELF_RE)) {
+    return makeFullResult(`workflow_changed_full_verify(files=${normalizedFiles.length})`)
+  }
 
   const runWeb = forceWeb || matchAny(WEB_PATH_RE)
   const runSite = forceWeb || matchAny(SITE_PATH_RE)
@@ -219,18 +224,26 @@ function queryGitHub(args) {
   return execFileSync(gh, args, { encoding: 'utf8' })
 }
 
-export function resolveEventFromEnv(env = process.env) {
+export function resolveEventFromEnv(env = process.env, options = {}) {
+  const runGh = options.queryGitHub || queryGitHub
   const eventName = env.EVENT_NAME || env.GITHUB_EVENT_NAME || ''
   const repo = env.GITHUB_REPOSITORY || ''
-  const headRef = env.HEAD_REF || env.GITHUB_HEAD_REF || ''
+  const headRef = env.HEAD_REF || env.GITHUB_HEAD_REF || env.GITHUB_REF_NAME || ''
   const beforeSha = env.BEFORE_SHA || ''
   const headSha = env.HEAD_SHA || env.GITHUB_SHA || ''
   const prNumber = env.PR_NUMBER || ''
   let labels = []
-  try {
-    labels = JSON.parse(env.LABELS_JSON || '[]')
-  } catch {
-    labels = []
+  let labelsError = null
+  if (env.LABELS_JSON && env.LABELS_JSON.trim() !== '' && env.LABELS_JSON.trim() !== 'null') {
+    try {
+      const parsed = JSON.parse(env.LABELS_JSON)
+      if (!Array.isArray(parsed)) {
+        throw new Error('LABELS_JSON is not an array')
+      }
+      labels = parsed
+    } catch (err) {
+      labelsError = err
+    }
   }
 
   if (eventName === 'workflow_dispatch') {
@@ -246,8 +259,11 @@ export function resolveEventFromEnv(env = process.env) {
 
   if (eventName === 'schedule') {
     try {
+      if (!repo) {
+        throw new Error('Missing GITHUB_REPOSITORY')
+      }
       const sinceIso = new Date(Date.now() - SCHEDULE_LOOKBACK_MS).toISOString()
-      const raw = queryGitHub([
+      const raw = runGh([
         'api',
         `repos/${repo}/commits?sha=main&since=${encodeURIComponent(sinceIso)}&per_page=1`,
         '--jq',
@@ -256,38 +272,44 @@ export function resolveEventFromEnv(env = process.env) {
       const timestamps = JSON.parse(raw || '[]')
       return classifyEvent({ eventName, recentCommitTimestamps: timestamps })
     } catch (err) {
+      console.error('[ci-classify] schedule commit check failed, falling back to fail-closed:', err.message)
       return classifyEvent({ eventName, scheduleError: err })
     }
   }
 
   if (eventName === 'pull_request' || eventName === 'pull_request_target') {
+    if (labelsError) {
+      console.error('[ci-classify] LABELS_JSON parse failed, falling back to fail-closed:', labelsError.message)
+      return classifyEvent({ eventName, diffError: labelsError, labels: [], headRef })
+    }
     try {
       if (!repo || !prNumber) {
         throw new Error('Missing GITHUB_REPOSITORY or PR_NUMBER')
       }
-      const raw = queryGitHub([
+      const raw = runGh([
         'api',
         '--paginate',
-        `repos/${repo}/pulls/${prNumber}/files`,
+        `repos/${repo}/pulls/${prNumber}/files?per_page=100`,
         '--jq',
         '.[].filename'
       ])
       const files = raw.split('\n').map((s) => s.trim()).filter(Boolean)
       return classifyEvent({ eventName, files, labels, headRef })
     } catch (err) {
+      console.error('[ci-classify] PR file diff failed, falling back to fail-closed:', err.message)
       return classifyEvent({ eventName, diffError: err, labels, headRef })
     }
   }
 
   if (eventName === 'push') {
     if (!beforeSha || /^0+$/.test(beforeSha)) {
-      return classifyEvent({ eventName, beforeSha })
+      return classifyEvent({ eventName, beforeSha, headRef })
     }
     try {
       if (!repo || !headSha) {
         throw new Error('Missing GITHUB_REPOSITORY or HEAD_SHA')
       }
-      const raw = queryGitHub([
+      const raw = runGh([
         'api',
         `repos/${repo}/compare/${beforeSha}...${headSha}`,
         '--jq',
@@ -296,6 +318,7 @@ export function resolveEventFromEnv(env = process.env) {
       const files = raw.split('\n').map((s) => s.trim()).filter(Boolean)
       return classifyEvent({ eventName, files, beforeSha, headRef })
     } catch (err) {
+      console.error('[ci-classify] push compare failed, falling back to fail-closed:', err.message)
       return classifyEvent({ eventName, beforeSha, diffError: err, headRef })
     }
   }
