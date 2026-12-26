@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import { adapterRegistry } from '@adapters/registry'
+import { isSyntheticGrokSessionId } from '@adapters/grokbot/GrokBotAdapter'
 import { AdapterError, type ConnectionStatus, type IncomingMessage, type SendReceipt } from '@adapters/types'
 import { createId } from '@shared/id'
 import { classifyOutboxSendError, type OutboxItem } from '@shared/outbox'
@@ -565,19 +566,25 @@ function recordHandoff(roomId: string, post: RoomMessage, botId: string) {
   })
 }
 
-export function stopRoom(id: string) {
+function stopRoomRun(id: string, pauseOutbox: boolean) {
   const run = runs.get(id)
   runs.delete(id)
   run?.controller.abort()
   run?.finish()
   if (run) emitRoomRun({ type: 'end', roomId: id })
-  void useOutboxStore.getState().pauseRoom(id, 'room-stopped').catch(() => undefined)
+  if (pauseOutbox) {
+    void useOutboxStore.getState().pauseRoom(id, 'room-stopped').catch(() => undefined)
+  }
   useRooms.setState((s) => ({
     speakers: { ...s.speakers, [id]: undefined },
     liveReplies: { ...s.liveReplies, [id]: undefined },
     turnProgress: { ...s.turnProgress, [id]: undefined },
     roundLimitPauses: { ...s.roundLimitPauses, [id]: undefined }
   }))
+}
+
+export function stopRoom(id: string) {
+  stopRoomRun(id, true)
 }
 
 function setError(id: string, error?: string) {
@@ -1081,6 +1088,10 @@ function isAccountBusyInStore(accountId: string): boolean {
 
 type RoomIncomingReply = Pick<IncomingMessage, 'text' | 'media' | 'agentId' | 'sessionId'>
 
+function grokWireSafeSessionId(platform: RoomMember['platform'], sessionId?: string): string | undefined {
+  return platform === 'grok' && isSyntheticGrokSessionId(sessionId) ? undefined : sessionId
+}
+
 function collectRoomReply(incoming: Iterable<RoomIncomingReply>, member: RoomMember, sessionId?: string) {
   const messages = [...incoming]
   // Clean each bubble separately (linear scan, code-aware) so the cleaned tail
@@ -1094,7 +1105,7 @@ function collectRoomReply(incoming: Iterable<RoomIncomingReply>, member: RoomMem
     accountId: member.accountId,
     platform: member.platform,
     agentId: sourceMessage?.agentId ?? member.agentId,
-    sessionId: sourceMessage?.sessionId ?? sessionId
+    sessionId: sourceMessage?.sessionId ?? grokWireSafeSessionId(member.platform, sessionId)
   } : undefined
   return { text, media, mediaSource }
 }
@@ -1223,7 +1234,7 @@ async function memberReply(
     void cancelPlatformTurn({
       ...bot,
       activeAccountId: member.accountId,
-      activeSessionId: sessionId,
+      activeSessionId: grokWireSafeSessionId(member.platform, sessionId),
       selectedAgentId: member.agentId
     }).catch(() => {})
   }
@@ -1369,20 +1380,23 @@ async function memberReply(
   }
 }
 
-export function retryRoomBrief(id: string, botId?: string): Promise<void> {
+export async function retryRoomBrief(id: string, botId?: string): Promise<void> {
+  reconcileRooms(id)
   const room = roomById(id)
-  if (!room) return Promise.resolve()
-  const brief = room.brief.trim() || room.messages.findLast(isHumanRoomMessage)?.text.trim() || ''
-  if (!brief) return Promise.resolve()
+  if (!room) return
+  const lastHuman = room.messages.findLast(isHumanRoomMessage)
+  const brief = room.brief.trim() || lastHuman?.text.trim() || ''
+  if (!brief) return
   const latestNotice = room.messages.findLast((m) => m.notice)
   const roomError = useRooms.getState().errors[id]
   const failedMember =
     (botId ? room.members.find((m) => m.botId === botId) : undefined) ??
     (latestNotice ? roomNoticeMember(latestNotice.text, room.members) : undefined) ??
     (roomError ? roomNoticeMember(roomError, room.members) : undefined)
-  const target = room.coordinatorId
+  const coordinator = room.coordinatorId
     ? room.members.find((m) => m.botId === room.coordinatorId)
-    : failedMember
+    : undefined
+  const target = coordinator ?? failedMember
   if (target) {
     const state = useBotStore.getState()
     const account = state.accounts[target.accountId]
@@ -1390,10 +1404,45 @@ export function retryRoomBrief(id: string, botId?: string): Promise<void> {
       void state.connectAccount(account.id)
     }
   }
-  if (!room.coordinatorId && failedMember) {
-    return submitBrief(id, `@${failedMember.name} ${brief}`)
+  const initial: RoomMember[] = coordinator
+    ? [coordinator]
+    : failedMember
+      ? [failedMember]
+      : mentions(brief, room.members)
+  if (!initial.length && room.mode === 'auto') {
+    const { accounts } = useBotStore.getState()
+    const first = room.members.find((member) => {
+      const status = adapterRegistry.get(member.platform)?.getStatus(member.accountId)
+      return status === 'online' || status === 'attention'
+    }) ?? room.members.find((member) => isConnectedStatus(accounts[member.accountId]?.status))
+      ?? room.members[0]
+    if (first) initial.push(first)
   }
-  return submitBrief(id, brief)
+  stopRoomRun(id, false)
+  setError(id)
+  if (room.members.length === 0) {
+    setError(id, '群聊没有可对话的成员')
+    return
+  }
+  if (!initial.length && room.mode === 'manual') {
+    setError(
+      id,
+      `当前为「手动 @」模式，请用 @成员名 指定回复的成员（如 @${room.members[0]?.name ?? '成员'}）`
+    )
+    return
+  }
+  if (room.finalId) {
+    update(id, (r) => ({ ...r, finalId: undefined }))
+  }
+  const trigger: RoomMessage = lastHuman ?? {
+    id: createId('post'),
+    author: 'User',
+    text: brief,
+    createdAt: Date.now()
+  }
+  const run = createRoomRun(id, roomSlackDestination(room))
+  const queue: QueuedRoomTurn[] = initial.map((member) => ({ member, trigger }))
+  await runRoomLoop(id, run, queue)
 }
 
 function createRoomRun(id: string, destination?: SlackDestination): RoomRun {
@@ -1955,8 +2004,7 @@ export async function submitBrief(
   const room = roomById(id)
   const text = input.trim() || (references.length ? '请查看随附资料。' : '')
   if (!room || !text) return
-  stopRoom(id)
-  void useOutboxStore.getState().clearRoom(id).catch(() => undefined)
+  stopRoomRun(id, false)
   setError(id)
   const destination = slackDestination ?? roomSlackDestination(room)
   const run = createRoomRun(id, destination)

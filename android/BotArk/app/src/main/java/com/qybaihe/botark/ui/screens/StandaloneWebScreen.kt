@@ -114,6 +114,7 @@ fun StandaloneWebScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().background(palette.canvas)) {
+        Text("网页共用登录容器，清理应用数据会清除全部登录。", color = palette.textSecondary, fontSize = 12.sp)
         // Signature Warm Alabaster + Obsidian Chrome Header
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -288,7 +289,7 @@ fun StandaloneWebScreen(
                         settings.loadsImagesAutomatically = true
                         settings.javaScriptCanOpenWindowsAutomatically = true
                         settings.setSupportMultipleWindows(true)
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         // Strip "; wv" so Google Sign-In & Meta CAA treat it as standard Chrome Mobile
                         settings.userAgentString = settings.userAgentString
                             .replace("; wv)", ")")

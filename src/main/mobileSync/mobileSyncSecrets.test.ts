@@ -9,6 +9,7 @@ import {
   type MobileSyncedDecision,
   type MobileWorkspaceSnapshot
 } from '@shared/mobileSync'
+import { decryptAesGcmCombined } from './mobileSyncCrypto'
 import { MobileSyncServer } from './mobileSyncServer'
 
 const CANARY = 'PhoneSubmittedCanary!789'
@@ -236,6 +237,91 @@ describe('MobileSyncServer secret-input-v1 secure decisions', () => {
       const snapJson = (await snapRes.json()) as { snapshot: MobileWorkspaceSnapshot }
       expect(snapJson.snapshot.decisions).toEqual([])
       expect(JSON.stringify(snapJson)).not.toContain(CANARY)
+    } finally {
+      await server.stop()
+    }
+  })
+})
+
+describe('MobileSyncServer direct Hermes credentials opt-in boundary', () => {
+  const directCreds = [
+    {
+      accountId: 'acc_hermes_1',
+      baseUrl: 'http://127.0.0.1:8642',
+      apiKey: 'hermes-direct-secret-canary',
+      model: 'hermes-agent',
+      displayName: 'Hermes Local'
+    }
+  ]
+
+  it('omits directCredentialsEnc on /pair and leaves offline bundle directCredentials empty by default', async () => {
+    const server = new MobileSyncServer({
+      defaultPort: 0,
+      getDirectCredentials: () => directCreds
+    })
+    try {
+      const started = await server.start()
+      expect(started.includeDirectCredentials).toBe(false)
+
+      const parsed = parsePairingUri(started.pairUri!)!
+      const pairRes = await fetch(`http://127.0.0.1:${started.port}/api/mobile/v1/pair`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ pairToken: parsed.token, deviceName: 'Phone' })
+      })
+      expect(pairRes.status).toBe(200)
+      const pairJson = (await pairRes.json()) as {
+        ok: boolean
+        directCredentialsEnc?: string
+      }
+      expect(pairJson.ok).toBe(true)
+      expect(pairJson.directCredentialsEnc).toBeUndefined()
+
+      const bundle = server.createOfflineEncryptedBundle()
+      const outer = JSON.parse(bundle.bundleJson) as { payload: string }
+      const inner = JSON.parse(decryptAesGcmCombined(outer.payload, bundle.transferKey)) as {
+        directCredentials: Array<{ apiKey: string }>
+      }
+      expect(inner.directCredentials).toEqual([])
+    } finally {
+      await server.stop()
+    }
+  })
+
+  it('includes decryptable directCredentials only after explicit setIncludeDirectCredentials(true)', async () => {
+    const server = new MobileSyncServer({
+      defaultPort: 0,
+      getDirectCredentials: () => directCreds
+    })
+    try {
+      await server.start()
+      const enabledState = server.setIncludeDirectCredentials(true)
+      expect(enabledState.includeDirectCredentials).toBe(true)
+
+      const parsed = parsePairingUri(enabledState.pairUri!)!
+      const pairRes = await fetch(`http://127.0.0.1:${enabledState.port}/api/mobile/v1/pair`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ pairToken: parsed.token, deviceName: 'Phone' })
+      })
+      expect(pairRes.status).toBe(200)
+      const pairJson = (await pairRes.json()) as {
+        ok: boolean
+        directCredentialsEnc?: string
+      }
+      expect(pairJson.ok).toBe(true)
+      expect(pairJson.directCredentialsEnc).toBeTruthy()
+      const decrypted = JSON.parse(decryptAesGcmCombined(pairJson.directCredentialsEnc!, parsed.key)) as Array<{
+        apiKey: string
+      }>
+      expect(decrypted).toEqual(directCreds)
+
+      const bundle = server.createOfflineEncryptedBundle()
+      const outer = JSON.parse(bundle.bundleJson) as { payload: string }
+      const inner = JSON.parse(decryptAesGcmCombined(outer.payload, bundle.transferKey)) as {
+        directCredentials: Array<{ apiKey: string }>
+      }
+      expect(inner.directCredentials).toEqual(directCreds)
     } finally {
       await server.stop()
     }

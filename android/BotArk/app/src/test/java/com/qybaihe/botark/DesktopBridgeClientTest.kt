@@ -59,7 +59,7 @@ class DesktopBridgeClientTest {
             bridge.snapshotUrl(desktop)
         )
         assertEquals(
-            "ws://127.0.0.1:19472/api/mobile/v1/ws?token=test-token&$expectedCaps",
+            "ws://127.0.0.1:19472/api/mobile/v1/ws?$expectedCaps",
             bridge.webSocketUrl(desktop)
         )
         assertEquals(
