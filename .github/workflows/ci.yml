@@ -8,14 +8,14 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Typecheck, test & bundle
+  core-verify:
+    name: Core Verify (Typecheck, Unit, Security & Assets)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -26,9 +26,59 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Hub security negative contract tests
+        run: node --test tests/hub-security/access.test.mjs
+      - name: CI change classifier & brand asset unit tests
+        run: node --test tests/ci/ci-classify-changes.test.mjs
+      - name: Verify brand & static icon assets
+        run: node scripts/verify-brand-assets.mjs
       - run: npm run test:e2e
-      - run: npm run build
-      - run: npm run build:site
+      - name: Verify Electron main/preload/renderer bundle
+        run: npx electron-vite build
+
+  # Transition bridge for existing main branch protection ("Typecheck, test & bundle").
+  # Prevents PR 1 from deadlocking old required checks AND uses `if: always()` with an
+  # explicit `success` assertion so a failing/cancelled `core-verify` turns this check RED
+  # instead of `skipped` (preventing any transition-window false green). Removed in PR 2
+  # after main branch protection switches to "Core Verify (...)" + "CI Gate".
+  verify:
+    name: Typecheck, test & bundle
+    needs: core-verify
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce Core Verify gate result
+        env:
+          RES_CORE: ${{ needs.core-verify.result }}
+        run: |
+          set -euo pipefail
+          if [ "$RES_CORE" != "success" ]; then
+            echo "::error::Core Verify ended with '$RES_CORE' (expected 'success')"
+            exit 1
+          fi
+          echo "Transition bridge: Core Verify succeeded (will be retired in RHEA-644 PR 2)."
+
+  web-preview:
+    name: Web-First Preview & Site Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Build Web-First client bundle
+        run: npm run build:web
+      - name: Build website bundle
+        run: npm run build:site
+      - name: Upload Web-First preview bundle (static, no credentials)
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-web-preview-dist
+          path: dist/web
+          retention-days: 3
+          if-no-files-found: error
 
   android:
     name: Android build & unit tests
@@ -63,10 +113,17 @@ jobs:
           ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon \
             -PbotarkVersionName="${{ steps.version.outputs.version_name }}" \
             -PbotarkVersionCode="${{ steps.version.outputs.version_code }}"
+      - name: Upload test-only debug APK (debug signing untouched, NOT for release)
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-android-debug-test-only
+          path: android/BotArk/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 3
+          if-no-files-found: error
 
   package:
     name: Package (${{ matrix.os }})
-    needs: verify
+    needs: core-verify
     strategy:
       fail-fast: false
       matrix:
@@ -91,8 +148,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
+      # typecheck and full unit tests are already enforced by `needs: core-verify`.
       - run: npx electron-vite build
       - name: Build installers (no publish)
         run: npx electron-builder --config electron-builder.config.cjs ${{ matrix.target }} --publish never
@@ -114,3 +170,43 @@ jobs:
             release/*.deb
             release/*.blockmap
             release/latest*.yml
+
+  ci-gate:
+    name: CI Gate
+    needs: [core-verify, web-preview, android, package]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce anti-false-green gate (PR 1 dual-green mode)
+        env:
+          RES_CORE: ${{ needs.core-verify.result }}
+          RES_WEB: ${{ needs.web-preview.result }}
+          RES_ANDROID: ${{ needs.android.result }}
+          RES_PACKAGE: ${{ needs.package.result }}
+        run: |
+          set -euo pipefail
+          fail=0
+          require_success() {
+            local label="$1" res="$2"
+            if [ "$res" != "success" ]; then
+              echo "::error::Required job '$label' ended with '$res' (expected 'success')"
+              fail=1
+            fi
+          }
+
+          require_success "Core Verify (Typecheck, Unit, Security & Assets)" "$RES_CORE"
+          require_success "Web-First Preview & Site Check" "$RES_WEB"
+          require_success "Android build & unit tests" "$RES_ANDROID"
+          require_success "Package (macos/windows/ubuntu)" "$RES_PACKAGE"
+
+          {
+            echo "### BotArk CI Gate Summary (PR 1 Dual-Green Transition)"
+            echo "| Job | Result |"
+            echo "|---|---|"
+            echo "| Core Verify (Typecheck, Unit, Security & Assets) | \`$RES_CORE\` |"
+            echo "| Web-First Preview & Site Check | \`$RES_WEB\` |"
+            echo "| Android build & unit tests | \`$RES_ANDROID\` |"
+            echo "| Package (3 OS) | \`$RES_PACKAGE\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [ "$fail" -eq 0 ]
