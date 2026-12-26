@@ -9,9 +9,14 @@ import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import { NEW_ROOM_ID } from '@/rooms/roomExport'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot } from '@/types'
-import { BotList } from './BotList'
+import { BotList, clearHubConversationPrefsForTests } from './BotList'
 import { PeerRoomInspectorPanel } from '@/components/peers/PeerRoomInspectorPanel'
 import { BotListItem, type BotRowLayout } from './BotListItem'
+import {
+  createEmptyScopedHubData,
+  makeHubScopeKey,
+  useHubConnectionStore
+} from '@/store/hubConnectionStore'
 
 const peerMock = vi.hoisted(() => ({
   state: null as import('@shared/peerSync').PeerSyncStateView | null
@@ -991,6 +996,177 @@ describe('sidebar overlay lock and inline rename', () => {
     expect(container.textContent).toContain('Room room-b')
     expect(leaveButton()?.textContent.trim()).toBe('Leave room')
     delete (globalThis.window as unknown as { electron?: unknown }).electron
+  })
+
+  it('supports right-click context menu, F2 inline rename, and two-step confirmed delete on Web Hub DM & Group rows', async () => {
+    clearHubConversationPrefsForTests()
+    const now = Date.now()
+    const hubId = 'hub-web-menu'
+    const accountId = 'acc-web-1'
+    const scopeKey = makeHubScopeKey(hubId, accountId)
+    const dmId = 'conv-web-dm-1'
+    const grpId = 'conv-web-grp-1'
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: false, message: 'Not Found' }), { status: 404 })
+    )
+
+    try {
+      const scoped = {
+        ...createEmptyScopedHubData(hubId, accountId),
+        activeConversationId: dmId,
+        previews: [
+          {
+            conversationId: dmId,
+            kind: 'dm' as const,
+            title: 'Gemini 助手',
+            lastMessagePreview: '你好',
+            lastActivityAtMs: now,
+            lastVisibleSeq: 1,
+            unreadCount: 0,
+            pinned: false
+          },
+          {
+            conversationId: grpId,
+            kind: 'group' as const,
+            title: '产品评审群',
+            lastMessagePreview: '讨论中',
+            lastActivityAtMs: now - 5_000,
+            lastVisibleSeq: 2,
+            unreadCount: 0,
+            pinned: false
+          }
+        ],
+        conversationsById: {
+          [dmId]: {
+            tenantId: 't-1',
+            accountId,
+            conversationId: dmId,
+            kind: 'dm' as const,
+            title: 'Gemini 助手',
+            createdBy: 'u-1',
+            createdAtMs: now,
+            updatedAtMs: now,
+            latestSeq: 1,
+            participants: []
+          },
+          [grpId]: {
+            tenantId: 't-1',
+            accountId,
+            conversationId: grpId,
+            kind: 'group' as const,
+            title: '产品评审群',
+            createdBy: 'u-1',
+            createdAtMs: now,
+            updatedAtMs: now,
+            latestSeq: 2,
+            participants: []
+          }
+        }
+      }
+
+      useHubConnectionStore.setState({
+        profiles: [
+          {
+            id: 'prof-menu',
+            displayName: 'Lab Hub',
+            endpointUrl: 'http://127.0.0.1:18999',
+            wsUrl: 'ws://127.0.0.1:18999/ws',
+            hubId,
+            hubVersion: '0.27.0',
+            protocolVersion: '1',
+            minClientVersion: '0.27.0',
+            compatibility: null,
+            latencyMs: 5,
+            serverTimeMs: now,
+            clockOffsetMs: 0,
+            tlsEnabled: false,
+            userAuthEnabled: true,
+            connectionState: 'connected',
+            lastError: null,
+            lastProbedAtMs: now,
+            accounts: [
+              {
+                accountId,
+                tenantId: 't-1',
+                ownerId: 'u-1',
+                deviceId: 'dev-1',
+                deviceName: 'Chrome Web',
+                deviceKeyFingerprint: 'fp-1',
+                sessionId: 'sess-1',
+                accessToken: 'tok-menu',
+                refreshToken: 'ref-menu',
+                accessExpiresAtMs: now + 600_000,
+                refreshExpiresAtMs: now + 3_600_000,
+                scopes: ['sync:read', 'sync:write'],
+                pairedAtMs: now
+              }
+            ]
+          }
+        ],
+        activeProfileId: 'prof-menu',
+        activeAccountId: accountId,
+        scopedData: { [scopeKey]: scoped }
+      })
+
+      useBotStore.setState({
+        bots: [makeBot()],
+        groups: [{ id: 'grp-a', name: 'Workspace' }],
+        sidebarCollapsed: false
+      })
+
+      await act(async () => {
+        root.render(createElement(BotList))
+      })
+
+      // 1. Right-click DM row -> opens menu with Rename & Delete
+      const dmRowBtn = findByAttr(container, 'data-testid', `hub-conv-row-${dmId}`)!
+      expect(dmRowBtn).toBeDefined()
+      await fire(dmRowBtn, 'contextmenu')
+      expect(findItem(container, 'Rename')).toBeDefined()
+      expect(findItem(container, '删除私聊')).toBeDefined()
+
+      // 2. Rename DM inline & verify persisted title update
+      await fire(findItem(container, 'Rename')!, 'click')
+      const dmInput = findInput(container, '私聊名称')!
+      expect(dmInput).toBeDefined()
+      await typeInto(dmInput, 'Gemini 架构顾问')
+      await fire(dmInput, 'keydown', { key: 'Enter' })
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain('Gemini 架构顾问')
+      })
+
+      // 3. F2 shortcut on Group row opens inline rename
+      const grpRowBtn = findByAttr(container, 'data-testid', `hub-conv-row-${grpId}`)!
+      expect(grpRowBtn).toBeDefined()
+      await fire(grpRowBtn, 'keydown', { key: 'F2' })
+      const grpInput = findInput(container, '群聊名称')!
+      expect(grpInput).toBeDefined()
+      await fire(grpInput, 'keydown', { key: 'Escape' })
+
+      // 4. Right-click Group row -> first click Delete requires confirmation, second click deletes durably
+      const grpRowBtnAfterEsc = findByAttr(container, 'data-testid', `hub-conv-row-${grpId}`)!
+      expect(grpRowBtnAfterEsc).toBeDefined()
+      await fire(grpRowBtnAfterEsc, 'contextmenu')
+      const delItem = findItem(container, '删除群聊')!
+      expect(delItem).toBeDefined()
+      await fire(delItem, 'click')
+      expect(findByAttr(container, 'data-testid', `hub-conv-row-${grpId}`)).toBeDefined()
+      const confirmItem = findByAttr(container, 'data-testid', `hub-conv-confirm-delete-${grpId}`)!
+      expect(confirmItem).toBeDefined()
+      await fire(confirmItem, 'click')
+      await vi.waitFor(() => {
+        expect(findByAttr(container, 'data-testid', `hub-conv-row-${grpId}`)).toBeUndefined()
+      })
+    } finally {
+      fetchSpy.mockRestore()
+      clearHubConversationPrefsForTests()
+      useHubConnectionStore.setState({
+        profiles: [],
+        activeProfileId: null,
+        activeAccountId: null,
+        scopedData: {}
+      })
+    }
   })
 
 })

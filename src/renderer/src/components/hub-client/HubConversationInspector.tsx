@@ -14,6 +14,8 @@ import type { PlatformId } from '@adapters/types'
 import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { PaneHeader } from '@/components/layout/PaneHeader'
+import { formatHeartbeatAge, formatNodePlatformLabel } from '@/components/add-bot/CloudConnectorPanel'
+import { HubGeminiConfigSection } from '@/components/gemini/GeminiInfoSections'
 import { Section } from '@/components/info/Section'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
@@ -43,6 +45,7 @@ export function HubConversationInspector() {
   const selectConversation = useHubConnectionStore((s) => s.selectConversation)
 
   const [expandedDelId, setExpandedDelId] = useState<string | null>(null)
+  const [expandedGeminiBotKey, setExpandedGeminiBotKey] = useState<string | null>(null)
 
   const activeConvId = scoped?.activeConversationId ?? null
   const activeConv = activeConvId ? scoped?.conversationsById[activeConvId] : undefined
@@ -169,43 +172,85 @@ export function HubConversationInspector() {
                     ? 'busy'
                     : 'online'
 
+                const matchedNode = dirEntry?.executionNodeId
+                  ? scoped.nodes.find((n) => n.nodeId === dirEntry.executionNodeId)
+                  : scoped.nodes.find((n) => n.exposedBotKeys.includes(routeKey))
+                const isApiKeyMember =
+                  platformId === 'gemini' || platformId === 'qwen' || platformId === 'doubao'
+                const geminiExpanded =
+                  isApiKeyMember &&
+                  (expandedGeminiBotKey === routeKey ||
+                    (expandedGeminiBotKey === null &&
+                      botParticipants.filter((p) => {
+                        const pid = p.route?.providerId ?? p.platformId
+                        return pid === 'gemini' || pid === 'qwen' || pid === 'doubao'
+                      }).length === 1))
+
                 return (
                   <li
                     key={member.participantId}
                     data-testid={`group-member-${member.participantId}`}
                     data-route-key={routeKey}
-                    className="flex items-center gap-2.5 py-2.5 first:pt-0.5 last:pb-0.5"
+                    className="space-y-2 py-2.5 first:pt-0.5 last:pb-0.5"
                   >
-                    <BotAvatar
-                      emoji=""
-                      seed={routeKey}
-                      platformId={platformId}
-                      status={status}
-                      size="sm"
-                      ringClassName="ring-main"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="truncate text-[13px] font-medium text-ink">
-                          {member.displayName}
-                        </span>
-                        <BotAvailabilityBadge
-                          resolution={availability}
-                          variant="compact"
-                          className="shrink-0"
-                        />
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-muted">
-                        <span>
-                          {member.accountAlias || member.accountId || '默认账号'} · {platformId}
-                        </span>
-                        {isDup && (
-                          <span className="rounded bg-status-attention/15 px-1 py-0.2 text-[10px] font-medium text-status-attention-ink">
-                            同名已消歧
+                    <div className="flex items-center gap-2.5">
+                      <BotAvatar
+                        emoji=""
+                        seed={routeKey}
+                        platformId={platformId}
+                        status={status}
+                        size="sm"
+                        ringClassName="ring-main"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate text-[13px] font-medium text-ink">
+                            {member.displayName}
                           </span>
-                        )}
+                          <BotAvailabilityBadge
+                            resolution={availability}
+                            variant="compact"
+                            className="shrink-0"
+                          />
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-muted">
+                          <span>
+                            {member.accountAlias || member.accountId || '默认账号'} · {platformId}
+                          </span>
+                          {matchedNode && (
+                            <span className="rounded bg-sunken px-1 py-0.2 text-[10px] text-ink-secondary">
+                              {matchedNode.displayName} ({formatNodePlatformLabel(matchedNode.platform, matchedNode.displayName)} · {formatHeartbeatAge(matchedNode.lastHeartbeatAtMs)})
+                            </span>
+                          )}
+                          {isDup && (
+                            <span className="rounded bg-status-attention/15 px-1 py-0.2 text-[10px] font-medium text-status-attention-ink">
+                              同名已消歧
+                            </span>
+                          )}
+                        </div>
                       </div>
+                      {isApiKeyMember && (
+                        <button
+                          type="button"
+                          data-testid={`toggle-gemini-bot-config-${member.route?.botId ?? member.participantId}`}
+                          onClick={() =>
+                            setExpandedGeminiBotKey(geminiExpanded ? '__none__' : routeKey)
+                          }
+                          className="shrink-0 rounded-lg border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
+                        >
+                          {geminiExpanded ? '收起配置' : '模型 / 提示词'}
+                        </button>
+                      )}
                     </div>
+                    {geminiExpanded && (
+                      <HubGeminiConfigSection
+                        providerId={platformId as 'gemini' | 'qwen' | 'doubao'}
+                        botId={member.route?.botId}
+                        accountId={member.route?.accountId ?? member.accountId}
+                        botName={member.displayName}
+                        compact
+                      />
+                    )}
                   </li>
                 )
               })}

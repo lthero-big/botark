@@ -1,0 +1,1456 @@
+//! Canonical camelCase JSON models matching the TypeScript Hub prototype 1:1
+//! across HTTP/WS wire payloads and the 5 persisted encrypted state files.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+
+// ---------------------------------------------------------------------------
+// Core Identifiers, Routes & Handshake
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRouteTuple {
+    pub hub_id: String,
+    pub provider_id: String,
+    pub account_id: String,
+    pub bot_id: String,
+}
+
+impl BotRouteTuple {
+    pub fn route_key(&self) -> String {
+        format!(
+            "{}::{}::{}::{}",
+            self.hub_id, self.provider_id, self.account_id, self.bot_id
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubHandshakeInfo {
+    pub hub_id: String,
+    pub hub_version: String,
+    pub protocol_version: String,
+    pub supported_protocol_versions: Vec<String>,
+    pub min_client_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_client_version: Option<String>,
+    pub read_only_degraded_supported: bool,
+    pub capabilities: Vec<String>,
+    pub supported_transports: Vec<String>,
+    pub ws_path: String,
+    pub server_time_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Users & Auth (`users-state.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubUserRecord {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub role: String,
+    pub password_hash: String,
+    pub disabled: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_login_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubUserView {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub role: String,
+    pub disabled: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_login_at_ms: Option<i64>,
+}
+
+impl From<&HubUserRecord> for HubUserView {
+    fn from(r: &HubUserRecord) -> Self {
+        Self {
+            user_id: r.user_id.clone(),
+            username: r.username.clone(),
+            display_name: r.display_name.clone(),
+            tenant_id: r.tenant_id.clone(),
+            account_id: r.account_id.clone(),
+            role: r.role.clone(),
+            disabled: r.disabled,
+            created_at_ms: r.created_at_ms,
+            updated_at_ms: r.updated_at_ms,
+            last_login_at_ms: r.last_login_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedNonceEntry {
+    pub key: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserAuthStateSnapshot {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub users: Vec<HubUserRecord>,
+    #[serde(default)]
+    pub seen_nonces: Vec<PersistedNonceEntry>,
+}
+
+impl Default for UserAuthStateSnapshot {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            users: Vec::new(),
+            seen_nonces: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security State (`security-state.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayWindowState {
+    pub highest_seq: u64,
+    pub window_bitmap_hex: String,
+}
+
+impl Default for ReplayWindowState {
+    fn default() -> Self {
+        Self {
+            highest_seq: 0,
+            window_bitmap_hex: "0".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceGrantRecord {
+    pub device_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub owner_id: String,
+    pub device_name: String,
+    pub platform: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_peer_id: Option<String>,
+    pub device_key_fingerprint: String,
+    pub access_token_hash: String,
+    pub access_expires_at_ms: i64,
+    pub refresh_token_hash: String,
+    pub refresh_expires_at_ms: i64,
+    #[serde(default)]
+    pub used_refresh_token_hashes: Vec<String>,
+    pub signing_key_base64_url: String,
+    #[serde(default)]
+    pub replay_window: ReplayWindowState,
+    pub session_id: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    pub created_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceGrantView {
+    pub device_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub owner_id: String,
+    pub device_name: String,
+    pub platform: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_peer_id: Option<String>,
+    pub device_key_fingerprint: String,
+    pub session_id: String,
+    pub access_expires_at_ms: i64,
+    pub refresh_expires_at_ms: i64,
+    pub scopes: Vec<String>,
+    pub created_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_by: Option<String>,
+}
+
+impl From<&DeviceGrantRecord> for DeviceGrantView {
+    fn from(r: &DeviceGrantRecord) -> Self {
+        Self {
+            device_id: r.device_id.clone(),
+            tenant_id: r.tenant_id.clone(),
+            account_id: r.account_id.clone(),
+            owner_id: r.owner_id.clone(),
+            device_name: r.device_name.clone(),
+            platform: r.platform.clone(),
+            bound_peer_id: r.bound_peer_id.clone(),
+            device_key_fingerprint: r.device_key_fingerprint.clone(),
+            session_id: r.session_id.clone(),
+            access_expires_at_ms: r.access_expires_at_ms,
+            refresh_expires_at_ms: r.refresh_expires_at_ms,
+            scopes: r.scopes.clone(),
+            created_at_ms: r.created_at_ms,
+            last_seen_at_ms: r.last_seen_at_ms,
+            revoked_at_ms: r.revoked_at_ms,
+            archived_at_ms: r.archived_at_ms,
+            archived_by: r.archived_by.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedDeviceListItem {
+    #[serde(flatten)]
+    pub device: DeviceGrantView,
+    pub is_current: bool,
+    pub status: String,
+    pub token_status: String,
+    pub has_active_ws: bool,
+    pub online: bool,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedDeviceStatusCounts {
+    pub all: usize,
+    pub current: usize,
+    pub online: usize,
+    pub offline: usize,
+    pub revoked: usize,
+    pub archived: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortLivedSessionCredential {
+    pub session_token_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub principal_id: String,
+    pub device_id: String,
+    pub device_key_fingerprint: String,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuedDeviceCredentials {
+    pub device: DeviceGrantView,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub signing_key_base64_url: String,
+    pub credential: ShortLivedSessionCredential,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedSyncEnvelope {
+    pub envelope_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub device_id: String,
+    pub device_key_fingerprint: String,
+    pub session_id: String,
+    pub nonce: String,
+    pub client_seq: u64,
+    pub sent_at_ms: i64,
+    pub resource_type: String,
+    pub resource_id: String,
+    pub action: String,
+    pub payload_hash: String,
+    pub hmac_signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoundCursorPayload {
+    pub v: u32,
+    pub tenant_id: String,
+    pub actor_id: String,
+    pub device_id: String,
+    pub scope: String,
+    pub visible_pos: usize,
+    pub internal_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedPairingChallenge {
+    pub challenge_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub owner_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_peer_id: Option<String>,
+    pub token_hash: String,
+    pub allowed_scopes: Vec<String>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingChallengeView {
+    pub challenge_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub owner_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_peer_id: Option<String>,
+    pub pairing_token: String,
+    pub expires_at_ms: i64,
+    pub allowed_scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedWsTicket {
+    pub ticket_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub owner_id: String,
+    pub device_id: String,
+    pub token_hash: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsTicketView {
+    pub ticket_id: String,
+    pub ticket: String,
+    pub device_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub expires_at_ms: i64,
+    pub ws_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourcePermissionGrant {
+    pub grant_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub owner_id: String,
+    pub conversation_id: String,
+    pub participant_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub resource_kind: String,
+    pub resource_id: String,
+    pub created_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedIdempotencyEntry {
+    pub key: String,
+    pub payload_hash: String,
+    pub event_id: String,
+    pub response: Value,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityAuditEntry {
+    pub audit_id: String,
+    pub at_ms: i64,
+    pub action: String,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    pub reason_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedDelegationApproval {
+    pub approval_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub requested_by_actor_id: String,
+    pub source_conversation_id: String,
+    pub target_route_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_route_key: Option<String>,
+    pub instruction_hash: String,
+    pub reasons: Vec<String>,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_by_actor_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityStateSnapshot {
+    pub schema_version: u32,
+    pub cursor_secret_base64_url: String,
+    #[serde(default)]
+    pub devices: Vec<DeviceGrantRecord>,
+    #[serde(default)]
+    pub pairing_challenges: Vec<PersistedPairingChallenge>,
+    #[serde(default)]
+    pub ws_tickets: Vec<PersistedWsTicket>,
+    #[serde(default)]
+    pub resource_grants: Vec<ResourcePermissionGrant>,
+    #[serde(default)]
+    pub idempotency: Vec<PersistedIdempotencyEntry>,
+    #[serde(default)]
+    pub seen_nonces: Vec<PersistedNonceEntry>,
+    #[serde(default)]
+    pub audit_log: Vec<SecurityAuditEntry>,
+    #[serde(default)]
+    pub delegation_approvals: Vec<PersistedDelegationApproval>,
+}
+
+impl SecurityStateSnapshot {
+    pub fn new_with_secret(secret_b64url: String) -> Self {
+        Self {
+            schema_version: 1,
+            cursor_secret_base64_url: secret_b64url,
+            devices: Vec::new(),
+            pairing_challenges: Vec::new(),
+            ws_tickets: Vec::new(),
+            resource_grants: Vec::new(),
+            idempotency: Vec::new(),
+            seen_nonces: Vec::new(),
+            audit_log: Vec::new(),
+            delegation_approvals: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content Slots (`content-slots.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentSlotsSnapshot {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub slots: HashMap<String, String>,
+}
+
+impl Default for ContentSlotsSnapshot {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            slots: HashMap::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event Log, Conversations, Messages, Directory & Delegations (`event-log.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubParticipant {
+    pub participant_id: String,
+    pub kind: String,
+    pub role: String,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<BotRouteTuple>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+    pub joined_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubConversation {
+    pub tenant_id: String,
+    pub account_id: String,
+    pub conversation_id: String,
+    pub kind: String,
+    pub title: String,
+    pub created_by: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub latest_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_message_id: Option<String>,
+    #[serde(default)]
+    pub participants: Vec<HubParticipant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum MessageVisibility {
+    #[serde(rename = "all")]
+    All,
+    #[serde(rename = "restricted")]
+    Restricted {
+        #[serde(rename = "allowedParticipantIds")]
+        allowed_participant_ids: Vec<String>,
+    },
+}
+
+impl Default for MessageVisibility {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+impl MessageVisibility {
+    pub fn can_see(&self, actor_id: &str) -> bool {
+        match self {
+            MessageVisibility::All => true,
+            MessageVisibility::Restricted {
+                allowed_participant_ids,
+            } => allowed_participant_ids.iter().any(|id| id == actor_id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageRevisionMeta {
+    pub version: u32,
+    pub content_slot_id: String,
+    pub edited_by: String,
+    pub edited_at_ms: i64,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageRevision {
+    pub version: u32,
+    pub text: String,
+    pub edited_by: String,
+    pub edited_at_ms: i64,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageAuditMeta {
+    pub created_event_id: String,
+    pub created_by: String,
+    pub created_device_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    pub last_event_id: String,
+    pub content_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_audit_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalTaskLink {
+    pub provider: String,
+    pub external_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubMessageRecord {
+    pub tenant_id: String,
+    pub message_id: String,
+    pub conversation_id: String,
+    pub seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    pub author_id: String,
+    pub author_kind: String,
+    pub author_device_id: String,
+    pub current_content_slot_id: String,
+    pub version: u32,
+    pub status: String,
+    #[serde(default)]
+    pub visibility: MessageVisibility,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_by: Option<String>,
+    #[serde(default)]
+    pub revisions: Vec<MessageRevisionMeta>,
+    pub audit: MessageAuditMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<ExternalTaskLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubMessage {
+    pub tenant_id: String,
+    pub message_id: String,
+    pub conversation_id: String,
+    pub seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    pub author_id: String,
+    pub author_kind: String,
+    pub author_device_id: String,
+    pub text: String,
+    pub version: u32,
+    pub status: String,
+    pub visibility: MessageVisibility,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_by: Option<String>,
+    pub revisions: Vec<MessageRevision>,
+    pub audit: MessageAuditMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<ExternalTaskLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAttachmentRecord {
+    pub attachment_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub conversation_id: String,
+    pub parent_message_id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: usize,
+    pub content_slot_id: String,
+    pub created_at_ms: i64,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAttachmentView {
+    pub attachment_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub conversation_id: String,
+    pub parent_message_id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: usize,
+    pub data: String,
+    pub created_at_ms: i64,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubEvent {
+    pub event_id: String,
+    pub tenant_id: String,
+    pub log_seq: u64,
+    pub conversation_id: String,
+    pub conversation_seq: u64,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor_id: String,
+    pub device_id: String,
+    pub occurred_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub visibility: MessageVisibility,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_slot_id: Option<String>,
+    #[serde(default)]
+    pub payload: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedHubEvent {
+    pub event_id: String,
+    pub conversation_id: String,
+    pub visible_seq: usize,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor_id: String,
+    pub occurred_at_ms: i64,
+    pub payload: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceCursorState {
+    pub tenant_id: String,
+    pub device_id: String,
+    pub participant_id: String,
+    pub conversation_id: String,
+    pub last_acked_seq: u64,
+    pub last_read_seq: u64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationReadWatermark {
+    pub conversation_id: String,
+    pub principal_id: String,
+    pub last_read_seq: u64,
+    pub last_delivered_seq: u64,
+    pub unread_count: u64,
+    pub unread_mention_count: u64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LightweightConversationPreview {
+    pub conversation_id: String,
+    pub kind: String,
+    pub title: String,
+    pub last_visible_seq: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_author: Option<String>,
+    pub last_activity_at_ms: i64,
+    pub unread_count: u64,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSnapshot {
+    pub conversation: HubConversation,
+    pub resume_cursor: String,
+    pub messages: Vec<HubMessage>,
+    pub watermark: ConversationReadWatermark,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSyncPullResult {
+    pub conversation_id: String,
+    pub opaque_cursor: String,
+    pub requires_snapshot: bool,
+    pub has_more: bool,
+    pub events: Vec<ProjectedHubEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSyncPullResult {
+    pub opaque_cursor: String,
+    pub requires_snapshot: bool,
+    pub has_more: bool,
+    pub events: Vec<ProjectedHubEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAccountCollaborationPolicy {
+    pub hub_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub account_alias: String,
+    pub provider_id: String,
+    pub collaboration_mode: String,
+    pub workspace_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    pub revision: String,
+    #[serde(default)]
+    pub denied: Vec<String>,
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub updated_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCollaborationImpact {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_revision: Option<String>,
+    pub next_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_workspace_id: Option<String>,
+    pub next_revision: String,
+    pub revoked_group_conversation_ids: Vec<String>,
+    pub revoked_delegation_ids: Vec<String>,
+    pub revoked_grant_ids: Vec<String>,
+    pub closed_stream_count: usize,
+    pub dm_history_migrated: bool,
+    pub credentials_isolated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubBotDirectoryItem {
+    pub route: BotRouteTuple,
+    pub route_key: String,
+    pub tenant_id: String,
+    pub display_name: String,
+    pub account_alias: String,
+    pub provider_id: String,
+    pub collaboration_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    pub locality: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_node_id: Option<String>,
+    pub online_status: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub accepts_delegation: bool,
+    pub enabled: bool,
+    pub disambiguation_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubExecutionNodeStatus {
+    pub hub_id: String,
+    pub tenant_id: String,
+    pub node_id: String,
+    pub account_id: String,
+    pub owner_id: String,
+    pub display_name: String,
+    pub platform: String,
+    pub status: String,
+    #[serde(default)]
+    pub exposed_bot_keys: Vec<String>,
+    pub last_heartbeat_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubBotRouteReceipt {
+    pub route: BotRouteTuple,
+    pub route_key: String,
+    pub display_name: String,
+    pub account_alias: String,
+    pub provider_id: String,
+    pub locality: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_node_id: Option<String>,
+    pub delivery_status: String,
+    pub queueable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubDelegationProvenance {
+    pub hub_id: String,
+    pub provider_id: String,
+    pub account_id: String,
+    pub bot_id: String,
+    pub account_alias: String,
+    pub display_name: String,
+    pub impersonation_forbidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubDelegationRecord {
+    pub delegation_id: String,
+    pub tenant_id: String,
+    pub hub_id: String,
+    pub source_conversation_id: String,
+    pub delegation_conversation_id: String,
+    pub caller_account_id: String,
+    pub caller_actor_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_route: Option<BotRouteTuple>,
+    pub target_route: BotRouteTuple,
+    pub target_route_key: String,
+    pub target_display_name: String,
+    pub target_account_alias: String,
+    pub target_provider_id: String,
+    pub locality: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_node_id: Option<String>,
+    pub instruction: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_text: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<String>,
+    pub provenance: HubDelegationProvenance,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceContactGrant {
+    pub grant_id: String,
+    pub workspace_id: String,
+    pub source: BotRouteTuple,
+    pub target: BotRouteTuple,
+    pub actions: Vec<String>,
+    pub expires_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationTraceHop {
+    pub request_id: String,
+    pub caller_bot_id: String,
+    pub target_bot_id: String,
+    pub task_fingerprint: String,
+    pub depth: usize,
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedDelegationIdempotencyEntry {
+    pub request_id: String,
+    pub payload_fingerprint: String,
+    pub response: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_result: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedDelegationGuardState {
+    #[serde(default)]
+    pub trace_by_correlation: HashMap<String, Vec<DelegationTraceHop>>,
+    #[serde(default)]
+    pub hops_by_correlation: HashMap<String, usize>,
+    #[serde(default)]
+    pub idempotency_records: HashMap<String, PersistedDelegationIdempotencyEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// Per-Bot Incremental Cursors, Traceable RoomMemory & Offline Replay (RHEA-668)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotConversationCursor {
+    pub conversation_id: String,
+    pub bot_id: String,
+    pub last_processed_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_processed_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_cursors: Option<HashMap<String, u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_session_id: Option<String>,
+    #[serde(default = "default_session_generation")]
+    pub provider_session_generation: u32,
+    pub session_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief_version_seen: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_compiled_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_versions: Option<HashMap<String, u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_memory_ids: Option<Vec<String>>,
+}
+
+fn default_session_generation() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VisibilityAcl {
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_bot_ids: Option<Vec<String>>,
+}
+
+impl VisibilityAcl {
+    pub fn from_message_visibility(vis: &MessageVisibility) -> Self {
+        match vis {
+            MessageVisibility::All => Self {
+                scope: "all".to_string(),
+                allowed_bot_ids: None,
+            },
+            MessageVisibility::Restricted {
+                allowed_participant_ids,
+            } => {
+                if allowed_participant_ids.is_empty() {
+                    Self {
+                        scope: "human_only".to_string(),
+                        allowed_bot_ids: None,
+                    }
+                } else {
+                    Self {
+                        scope: "allowlist".to_string(),
+                        allowed_bot_ids: Some(allowed_participant_ids.clone()),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_visible_to_bot(&self, bot_id: &str) -> bool {
+        match self.scope.as_str() {
+            "all" => true,
+            "human_only" => false,
+            "allowlist" => self
+                .allowed_bot_ids
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|id| id == bot_id)),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceableSummaryEntry {
+    pub id: String,
+    pub conversation_id: String,
+    pub kind: String,
+    pub source: String,
+    pub text: String,
+    pub source_message_ids: Vec<String>,
+    pub covered_seq_range: [u64; 2],
+    pub visibility: VisibilityAcl,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shareable_on_join: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub immutable_chunk: Option<bool>,
+    pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub human_verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub human_correction_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by_id: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomMemoryArtifactRef {
+    #[serde(rename = "ref")]
+    pub ref_value: String,
+    pub kind: String,
+    pub author_id: String,
+    pub message_id: String,
+    pub seq: u64,
+    pub visibility: MessageVisibility,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedHubRoomMemory {
+    pub version: u32,
+    pub conversation_id: String,
+    pub covered_seq: u64,
+    pub folded_count: usize,
+    #[serde(default)]
+    pub entries: Vec<TraceableSummaryEntry>,
+    #[serde(default)]
+    pub artifact_refs: Vec<RoomMemoryArtifactRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub human_notes: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OfflineQueueReplayItem {
+    #[serde(rename_all = "camelCase")]
+    Create {
+        mutation_id: String,
+        #[serde(default)]
+        message_id: Option<String>,
+        idempotency_key: String,
+        text: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        parent_message_id: Option<String>,
+        #[serde(default)]
+        reply_to_message_id: Option<String>,
+        #[serde(default)]
+        visibility: Option<MessageVisibility>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Edit {
+        mutation_id: String,
+        idempotency_key: String,
+        message_id: String,
+        base_version: u32,
+        next_text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Retract {
+        mutation_id: String,
+        idempotency_key: String,
+        message_id: String,
+        base_version: u32,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineQueueReplayItemOutcome {
+    pub mutation_id: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineQueueReplayResult {
+    pub conversation_id: String,
+    pub resume_cursor: String,
+    pub latest_seq: u64,
+    pub outcomes: Vec<OfflineQueueReplayItemOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventLogSnapshot {
+    pub schema_version: u32,
+    pub latest_log_seq: u64,
+    pub min_retained_log_seq: u64,
+    #[serde(default)]
+    pub conversations: Vec<HubConversation>,
+    #[serde(default)]
+    pub min_retained_seq_by_conversation: HashMap<String, u64>,
+    #[serde(default)]
+    pub messages_by_conversation: HashMap<String, Vec<HubMessageRecord>>,
+    #[serde(default)]
+    pub attachments: Vec<HubAttachmentRecord>,
+    #[serde(default)]
+    pub events: Vec<HubEvent>,
+    #[serde(default)]
+    pub cursors: Vec<DeviceCursorState>,
+    #[serde(default)]
+    pub account_policies: Vec<HubAccountCollaborationPolicy>,
+    #[serde(default)]
+    pub bots: Vec<HubBotDirectoryItem>,
+    #[serde(default)]
+    pub execution_nodes: Vec<HubExecutionNodeStatus>,
+    #[serde(default)]
+    pub delegations: Vec<HubDelegationRecord>,
+    #[serde(default)]
+    pub workspace_grants: Vec<WorkspaceContactGrant>,
+    #[serde(default)]
+    pub delegation_guard_state: PersistedDelegationGuardState,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub bot_cursors: HashMap<String, BotConversationCursor>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub room_memories: HashMap<String, PersistedHubRoomMemory>,
+}
+
+impl Default for EventLogSnapshot {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            latest_log_seq: 0,
+            min_retained_log_seq: 0,
+            conversations: Vec::new(),
+            min_retained_seq_by_conversation: HashMap::new(),
+            messages_by_conversation: HashMap::new(),
+            attachments: Vec::new(),
+            events: Vec::new(),
+            cursors: Vec::new(),
+            account_policies: Vec::new(),
+            bots: Vec::new(),
+            execution_nodes: Vec::new(),
+            delegations: Vec::new(),
+            workspace_grants: Vec::new(),
+            delegation_guard_state: PersistedDelegationGuardState::default(),
+            bot_cursors: HashMap::new(),
+            room_memories: HashMap::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trust Zone 2B Connectors Vault (`connectors-vault.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiModel {
+    pub id: String,
+    pub label: String,
+    pub thinking: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConnectorNonSecretConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_instruction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_search_grounding: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<GeminiModel>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loopback_endpoint_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConnectorSecretPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedRecordSecret {
+    pub version: u32,
+    pub iv_base64: String,
+    pub tag_base64: String,
+    pub wrapped_key_base64: String,
+    pub wrapped_key_iv_base64: String,
+    pub wrapped_key_tag_base64: String,
+    pub ciphertext_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredConnectorRecord {
+    pub connector_id: String,
+    pub hub_id: String,
+    pub tenant_id: String,
+    pub owner_id: String,
+    pub provider_id: String,
+    pub account_id: String,
+    pub bot_id: String,
+    pub alias: String,
+    pub tier: String,
+    pub locality: String,
+    pub binding: String,
+    pub approved: bool,
+    pub revoked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    pub key_version: u32,
+    pub revocation_version: u32,
+    pub key_fingerprint: String,
+    #[serde(default)]
+    pub config: CloudConnectorNonSecretConfig,
+    pub sealed_secret: Option<SealedRecordSecret>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tested_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_test_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_test_error_code: Option<String>,
+    pub endpoint_online: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultSnapshotFile {
+    pub schema_version: u32,
+    pub hub_id: String,
+    #[serde(default)]
+    pub records: Vec<StoredConnectorRecord>,
+}
+
+impl VaultSnapshotFile {
+    pub fn empty(hub_id: impl Into<String>) -> Self {
+        Self {
+            schema_version: 1,
+            hub_id: hub_id.into(),
+            records: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConnectorPublicView {
+    pub id: String,
+    pub connector_id: String,
+    pub hub_id: String,
+    pub tenant_id: String,
+    pub owner_id: String,
+    pub provider_id: String,
+    pub account_id: String,
+    pub bot_id: String,
+    pub alias: String,
+    pub tier: String,
+    pub locality: String,
+    pub binding: String,
+    pub approved: bool,
+    pub revoked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    pub key_version: u32,
+    pub key_fingerprint: String,
+    pub has_credential: bool,
+    pub config: CloudConnectorNonSecretConfig,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tested_at_ms: Option<i64>,
+    pub last_test_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_test_error_code: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Request Context
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RequestContext {
+    pub tenant_id: String,
+    pub account_id: String,
+    pub actor_id: String,
+    pub device_id: String,
+    pub peer_id: Option<String>,
+}

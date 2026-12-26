@@ -1,0 +1,39 @@
+[Unit]
+Description=BotArk 152 Isolated Rust Hub Test Lab (RHEA-630, ports 18851/18852)
+Documentation=file:///srv/botark-rust-hub-lab/docs/rhea-630-rust-hub-contract-and-migration.md
+After=network.target tailscaled.service
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/botark-rust-hub-lab
+EnvironmentFile=/srv/botark-rust-hub-lab/env
+Environment=BOTARK_HUB_HOST=127.0.0.1
+Environment=BOTARK_HUB_PORT=18851
+Environment=BOTARK_WEB_HOST=127.0.0.1
+Environment=BOTARK_WEB_PORT=18852
+Environment=BOTARK_HUB_LAB_DIR=/srv/botark-rust-hub-lab
+Environment=BOTARK_HUB_DATA_DIR=/srv/botark-rust-hub-lab/data
+Environment=BOTARK_WEB_DIST=/srv/botark-rust-hub-lab/web-dist
+ExecStart=/srv/botark-rust-hub-lab/bin/botark-hub serve --host 127.0.0.1 --port 18851 --web-port 18852 --data-dir /srv/botark-rust-hub-lab/data --web-dist /srv/botark-rust-hub-lab/web-dist
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+# Strict memory & isolation boundaries (152 has 0B Swap; Rust lab capped <= 256MB)
+MemoryHigh=192M
+MemoryMax=256M
+TasksMax=64
+LimitNOFILE=4096
+
+# Filesystem & privilege hardening (strictly isolated to /srv/botark-rust-hub-lab; NEVER touches /srv/botark-hub-lab)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/botark-rust-hub-lab
+
+StandardOutput=append:/srv/botark-rust-hub-lab/logs/rust-hub-lab.log
+StandardError=append:/srv/botark-rust-hub-lab/logs/rust-hub-lab.err.log
+
+[Install]
+WantedBy=multi-user.target

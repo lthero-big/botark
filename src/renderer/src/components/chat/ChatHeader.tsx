@@ -181,90 +181,19 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
 
   useEnsureGrokAgentBound(bot)
 
+  const singleStatusLabel = useMemo(() => {
+    if (status === 'online') return execBadge.label
+    if (execBadge.kind === 'node_offline') {
+      return execBadge.label
+    }
+    return STATUS_LABEL[status]
+  }, [status, execBadge])
+
   return (
     <>
-    <PaneHeader className="justify-between gap-2 px-3 sm:gap-3">
-      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-        {/* The capsule: avatar + name + 4-tuple disambiguation badge when duplicate-named or multi-hub. */}
-        <button
-          type="button"
-          data-capsule
-          data-route-key={identity.routeKey}
-          onClick={toggleInfoPanel}
-          aria-expanded={infoOpen}
-          title={`${identity.accessibleLabel} · ${STATUS_LABEL[status]}`}
-          className={cn(
-            'no-drag group press flex h-10 min-w-0 max-w-full shrink items-center gap-2 overflow-hidden rounded-full pr-3 pl-2 sm:pr-3.5',
-            documentCanvasOpen ? 'max-w-[240px]' : 'max-w-[320px]',
-            'border-[0.5px] border-line-strong bg-main shadow-float hover:bg-surface'
-          )}
-        >
-          <BotAvatar
-            emoji={bot.emoji}
-            seed={bot.id}
-            avatar={bot.avatar}
-            avatarShape={bot.avatarShape}
-            avatarColor={bot.avatarColor}
-            platformId={bot.platformId}
-            status={status}
-            isWorking={typing || Boolean(activity?.busy)}
-            followPointer
-            size="xs"
-            ringClassName="ring-main"
-          />
-          <span className="flex min-w-0 flex-col items-start">
-            <span className="flex max-w-full min-w-0 items-center gap-1.5">
-              <h1 className="max-w-full min-w-0 truncate text-[14px] leading-[18px] font-medium text-ink">{bot.name}</h1>
-              {(identity.isDuplicateName || identity.showHubBadge) && (
-                <span
-                  data-testid="chat-header-disambiguate"
-                  className="hidden max-w-[150px] shrink-0 items-center gap-1 rounded-full border border-status-attention/30 bg-status-attention/10 px-1.5 py-0.2 text-[10.5px] leading-4 font-medium text-status-attention-ink sm:inline-flex"
-                >
-                  {platformBadgeIcon && (
-                    <img
-                      src={platformBadgeIcon}
-                      alt=""
-                      aria-hidden
-                      draggable={false}
-                      className="size-3 shrink-0 rounded-[3px] object-cover"
-                    />
-                  )}
-                  <span className="truncate">{identity.disambiguationBadge}</span>
-                </span>
-              )}
-            </span>
-            {(identity.isDuplicateName || identity.showHubBadge) ? (
-              <span className="-mt-0.5 max-w-full truncate text-[10px] leading-[12px] text-ink-muted">
-                <span className="font-medium text-status-attention-ink sm:hidden">{identity.disambiguationBadge} · </span>
-                {status !== 'online'
-                  ? STATUS_LABEL[status]
-                  : `${identity.platformName}${
-                      identity.collaborationMode === 'shared_workspace'
-                        ? desktopCopy(' · 共享协作空间', ' · Shared workspace')
-                        : desktopCopy(' · 隔离账号', ' · Isolated account')
-                    }`}
-              </span>
-            ) : status !== 'online' ? (
-              <span className="-mt-0.5 max-w-full truncate text-[10.5px] leading-[13px] text-ink-muted" data-capsule-status>
-                {STATUS_LABEL[status]} · {execBadge.compactLabel}
-              </span>
-            ) : (
-              <span className="-mt-0.5 max-w-full truncate text-[10.5px] leading-[13px] text-ink-muted" data-capsule-status>
-                {execBadge.label}
-              </span>
-            )}
-          </span>
-          <ChevronRight
-            aria-hidden
-            className={cn(
-              '-ml-2 size-4 w-0 shrink-0 -translate-x-1.5 text-ink-muted opacity-0 blur-[3px]',
-              'transition-[width,margin,opacity,filter,translate] duration-[290ms] ease-spring-tap',
-              'group-hover:ml-0 group-hover:w-4 group-hover:translate-x-0 group-hover:opacity-100 group-hover:blur-none',
-              'group-focus-visible:ml-0 group-focus-visible:w-4 group-focus-visible:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:blur-none'
-            )}
-          />
-        </button>
-
+    <PaneHeader className="grid grid-cols-[36px_minmax(0,1fr)_36px] items-center gap-2 px-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,auto)_minmax(0,1fr)] sm:gap-3">
+      {/* Left track: optional wide-screen activity; keeps center capsule mathematically centered */}
+      <div className="flex min-w-0 items-center justify-start overflow-hidden">
         {(bot.platformId === 'hark' || Boolean(activityLine)) && !documentCanvasOpen && (
           <div className={cn('hidden min-w-0 items-center gap-2', infoOpen ? '2xl:flex' : 'xl:flex')}>
             {bot.platformId === 'hark' && <HarkProjects key={bot.activeAccountId} botId={bot.id} compact />}
@@ -281,6 +210,82 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
         )}
       </div>
 
+      {/* Center track: horizontally centered Bot avatar / name / single honest status capsule */}
+      <div className="flex min-w-0 max-w-full items-center justify-center">
+        <button
+          type="button"
+          data-capsule
+          data-header-centered="true"
+          data-route-key={identity.routeKey}
+          onClick={toggleInfoPanel}
+          aria-expanded={infoOpen}
+          title={`${identity.accessibleLabel} · ${singleStatusLabel}`}
+          className={cn(
+            'no-drag group press flex h-10 min-w-0 max-w-full shrink items-center gap-2 overflow-hidden rounded-full pr-3 pl-2 sm:pr-3.5',
+            documentCanvasOpen ? 'max-w-[240px]' : 'max-w-[min(100%,340px)]',
+            'border-[0.5px] border-line-strong bg-main shadow-float hover:bg-surface'
+          )}
+        >
+          <BotAvatar
+            emoji={bot.emoji}
+            seed={bot.id}
+            avatar={bot.avatar}
+            avatarShape={bot.avatarShape}
+            avatarColor={bot.avatarColor}
+            platformId={bot.platformId}
+            isWorking={typing || Boolean(activity?.busy)}
+            followPointer
+            size="xs"
+            ringClassName="ring-main"
+          />
+          <span className="flex min-w-0 flex-col items-start">
+            <span className="flex max-w-full min-w-0 items-center gap-1.5">
+              <h1 className="max-w-full min-w-0 truncate text-[14px] leading-[18px] font-medium text-ink">{bot.name}</h1>
+              {(identity.isDuplicateName || identity.showHubBadge) && (
+                <span
+                  data-testid="chat-header-disambiguate"
+                  className="hidden max-w-[140px] shrink-0 items-center gap-1 rounded-full border border-status-attention/30 bg-status-attention/10 px-1.5 py-0.2 text-[10.5px] leading-4 font-medium text-status-attention-ink sm:inline-flex"
+                >
+                  {platformBadgeIcon && (
+                    <img
+                      src={platformBadgeIcon}
+                      alt=""
+                      aria-hidden
+                      draggable={false}
+                      className="size-3 shrink-0 rounded-[3px] object-cover"
+                    />
+                  )}
+                  <span className="truncate">{identity.disambiguationBadge}</span>
+                </span>
+              )}
+            </span>
+            <span className="-mt-0.5 max-w-full truncate text-[10.5px] leading-[13px] text-ink-muted" data-capsule-status>
+              {(identity.isDuplicateName || identity.showHubBadge) ? (
+                <>
+                  <span className="font-medium text-status-attention-ink sm:hidden">{identity.disambiguationBadge} · </span>
+                  {singleStatusLabel}
+                  {identity.collaborationMode === 'shared_workspace'
+                    ? desktopCopy(' · 共享协作空间', ' · Shared workspace')
+                    : desktopCopy(' · 隔离账号', ' · Isolated account')}
+                </>
+              ) : (
+                singleStatusLabel
+              )}
+            </span>
+          </span>
+          <ChevronRight
+            aria-hidden
+            className={cn(
+              '-ml-2 size-4 w-0 shrink-0 -translate-x-1.5 text-ink-muted opacity-0 blur-[3px]',
+              'transition-[width,margin,opacity,filter,translate] duration-[290ms] ease-spring-tap',
+              'group-hover:ml-0 group-hover:w-4 group-hover:translate-x-0 group-hover:opacity-100 group-hover:blur-none',
+              'group-focus-visible:ml-0 group-focus-visible:w-4 group-focus-visible:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:blur-none'
+            )}
+          />
+        </button>
+      </div>
+
+      {/* Right track: actions; mobile keeps single button so center stays balanced on 390px */}
       <div className="flex shrink-0 items-center justify-end gap-1">
         {botAccounts.length > 1 && !documentCanvasOpen && (
           <div className="hidden sm:block">
@@ -297,7 +302,7 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
             aria-label={desktopCopy('当前会话阅读偏好', 'Conversation reading preferences')}
             title={desktopCopy('当前会话阅读偏好（长文展开 / 字号 / 宽度）', 'Conversation reading preferences')}
             className={cn(
-              'no-drag press-icon grid size-8 shrink-0 place-items-center rounded-full text-ink-secondary transition-colors hover:bg-hover hover:text-ink',
+              'no-drag press-icon hidden size-8 shrink-0 place-items-center rounded-full text-ink-secondary transition-colors hover:bg-hover hover:text-ink sm:grid',
               conversationReadingPref && 'bg-accent-50 text-accent-600'
             )}
           >
@@ -436,6 +441,7 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
             label={webSessionOpen ? t('Back to conversation') : t('Show web session')}
             active={webSessionOpen}
             onClick={toggleWebSession}
+            className="hidden sm:inline-flex"
           >
             <Globe />
           </IconButton>

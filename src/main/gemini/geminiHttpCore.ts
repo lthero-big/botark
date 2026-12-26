@@ -65,6 +65,7 @@ export interface GeminiStreamRequest {
   systemInstruction?: string
   temperature?: number
   showThinking?: boolean
+  thinkingLevel?: 'low' | 'medium' | 'high'
   modelSupportsThinking?: boolean
   enableSearchGrounding?: boolean
   isolatedRun?: boolean
@@ -267,6 +268,11 @@ export async function geminiStreamGenerate(req: GeminiStreamRequest): Promise<Ge
   try {
     signal.throwIfAborted()
     const isolated = req.isolatedRun === true
+    const thinkingConfig: Record<string, unknown> = {}
+    if (!isolated && req.modelSupportsThinking) {
+      if (req.showThinking) thinkingConfig['includeThoughts'] = true
+      if (req.thinkingLevel) thinkingConfig['thinkingLevel'] = req.thinkingLevel.toUpperCase()
+    }
     const body = JSON.stringify({
       contents: req.contents,
       ...(!isolated && req.systemInstruction
@@ -274,9 +280,7 @@ export async function geminiStreamGenerate(req: GeminiStreamRequest): Promise<Ge
         : {}),
       generationConfig: {
         temperature: req.temperature,
-        ...(!isolated && req.showThinking && req.modelSupportsThinking
-          ? { thinkingConfig: { includeThoughts: true } }
-          : {})
+        ...(Object.keys(thinkingConfig).length > 0 ? { thinkingConfig } : {})
       },
       ...(!isolated && req.enableSearchGrounding ? { tools: [{ google_search: {} }] } : {})
     })

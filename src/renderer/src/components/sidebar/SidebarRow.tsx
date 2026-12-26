@@ -27,6 +27,10 @@ interface SidebarRowProps {
   unread?: number
   avatar: ReactNode
   onClick: () => void
+  /** Optional testid on the primary clickable row button. */
+  rowTestId?: string
+  /** Optional F2 keyboard rename handler matching desktop semantics. */
+  onRenameShortcut?: () => void
   /** Tooltip/title on the row button (used by the compact rail). */
   titleAttr?: string
   rowRef?: RefObject<HTMLButtonElement | null>
@@ -60,6 +64,8 @@ export function SidebarRow({
   unread = 0,
   avatar,
   onClick,
+  rowTestId,
+  onRenameShortcut,
   titleAttr,
   rowRef,
   rootRef,
@@ -197,8 +203,21 @@ export function SidebarRow({
           ref={rowRef}
           type="button"
           data-bot-row
+          data-testid={rowTestId}
           title={titleAttr}
           onClick={onClick}
+          onKeyDown={(event) => {
+            if (isCollapsedRail || renaming) return
+            if (event.key === 'F2' && onRenameShortcut) {
+              event.preventDefault()
+              onRenameShortcut()
+              return
+            }
+            if ((event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) && menuContent) {
+              event.preventDefault()
+              onMenuOpenChange?.(true)
+            }
+          }}
           aria-current={selected ? 'page' : undefined}
           className={cn(rowClass, 'focus-visible:outline-offset-[-2px]')}
         >

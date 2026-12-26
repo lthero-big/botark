@@ -1,0 +1,1420 @@
+//! Hub-Side Incremental Context Compiler, Per-Bot Cursor, Traceable `RoomMemory`,
+//! Error-Recovery Governance & Official 14-Platform Bidirectional Adapter Contracts
+//! (`RHEA-668`, strictly aligned with `hubContextGovernance.ts`, `contextCompiler.ts`,
+//! and `officialSessionAdapterContract.ts`).
+
+use crate::connectors::get_catalog_entry;
+use crate::crypto::now_ms;
+use crate::error::{HubError, HubResult};
+use crate::hub_state::HubEngine;
+use crate::models::{
+    BotConversationCursor, HubMessage, MessageVisibility, PersistedHubRoomMemory, RequestContext,
+    RoomMemoryArtifactRef, TraceableSummaryEntry, VisibilityAcl,
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
+use url::Url;
+
+pub const HONEST_SIMULATION_NOTICE: &str =
+    "真实登录待用户授权，当前仅为官方原会话双向消息契约模拟，严禁假称已实现真实登录调用";
+pub const CODEX_APP_SERVER_DOCS_URL: &str = "https://learn.chatgpt.com/docs/app-server#threads";
+pub const CODEX_WINDOWS_WSL_REFRESH_ISSUE_URL: &str =
+    "https://github.com/openai/codex/issues/21743";
+pub const CODEX_PLATFORM_INFERENCE_GUARD: &str =
+    "openai/codex#21743 仅记录 Windows/WSL 持久化成功但已打开 Desktop 不即时刷新，不得由此推断 macOS 行为；真实 Mac 行为仅能在用户明确授权的空白 Mac 测试线程上验证";
+
+// ---------------------------------------------------------------------------
+// Zero-Accumulation Mutual Quote / Reply Stripping (`contextCompiler.ts`)
+// ---------------------------------------------------------------------------
+
+/// Strips nested (`> > ...`, `>> ...`) and redundant leading quote blocks (`> ...`,
+/// `[Quoted ...]`, `「引用...」`) when a message carries a structured reply/quote reference,
+/// ensuring mutual quote-replies across N rounds never accumulate quadratically.
+pub fn strip_accumulated_quoted_text(raw: &str, has_structured_ref: bool) -> String {
+    static NESTED_RE: OnceLock<Regex> = OnceLock::new();
+    static LEADING_BRACKET_RE: OnceLock<Regex> = OnceLock::new();
+    static LEADING_STRIP_RE: OnceLock<Regex> = OnceLock::new();
+
+    let nested_re = NESTED_RE.get_or_init(|| Regex::new(r"^>\s*>").unwrap());
+    let bracket_re = LEADING_BRACKET_RE
+        .get_or_init(|| Regex::new(r"(?i)^\[(?:Quoted|引用|Reply\s+to)[^\]]*\]").unwrap());
+    let strip_re = LEADING_STRIP_RE.get_or_init(|| Regex::new(r"^(?:\s*>\s*)+").unwrap());
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut in_leading_quote_block = true;
+
+    for &line in &lines {
+        let t = line.trim();
+        if nested_re.is_match(t) {
+            continue;
+        }
+        let is_leading_quote = t.starts_with('>')
+            || bracket_re.is_match(t)
+            || (t.starts_with("「引用") && t.contains('」'));
+
+        if has_structured_ref && in_leading_quote_block && is_leading_quote {
+            continue;
+        }
+        if !t.is_empty() {
+            in_leading_quote_block = false;
+        }
+        out.push(line);
+    }
+
+    let normalized = out.join("\n").trim().to_string();
+    if normalized.is_empty() {
+        for &line in &lines {
+            let cleaned = strip_re.replace(line, "").trim().to_string();
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+        return trimmed.to_string();
+    }
+    normalized
+}
+
+// ---------------------------------------------------------------------------
+// Compiled Context & Recovery Data Models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotContextRecoveryState {
+    pub conversation_id: String,
+    pub bot_route_key: String,
+    pub pending_from_seq: u64,
+    pub error_code: String,
+    pub error_message: String,
+    pub retryable: bool,
+    pub recovery_action: String,
+    pub resume_cursor: String,
+    pub failed_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledPromptTurn {
+    pub role: String,
+    pub content: String,
+    pub source_message_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextInclusionEntry {
+    pub message_id: String,
+    pub seq: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextExclusionEntry {
+    pub message_id: String,
+    pub seq: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextLayerStats {
+    pub total_messages: usize,
+    pub visible_messages: usize,
+    pub included_messages: usize,
+    pub summary_entries_used: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledContextReport {
+    pub mode_used: String,
+    pub system_prefix: String,
+    pub turns: Vec<CompiledPromptTurn>,
+    pub bypass_adapter_local_history: bool,
+    pub stable_prefix: String,
+    pub dynamic_suffix: String,
+    pub compiled_prompt: String,
+    pub prefix_hash: String,
+    pub estimated_tokens: usize,
+    pub total_bytes: usize,
+    pub duplicate_bytes: usize,
+    pub duplicate_rate: f64,
+    pub included_ids: Vec<String>,
+    pub included_details: Vec<ContextInclusionEntry>,
+    pub excluded_reasons: Vec<ContextExclusionEntry>,
+    pub preserved_constraint_ids: Vec<String>,
+    pub dropped_constraint_ids: Vec<String>,
+    pub constraint_budget_exceeded_warning: bool,
+    pub requires_session_rotation: bool,
+    pub retracted_delivered_ids: Vec<String>,
+    pub next_cursor: BotConversationCursor,
+    pub layer_stats: ContextLayerStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledTurnHistoryEntry {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledHubTurnPackage {
+    pub conversation_id: String,
+    pub bot_route_key: String,
+    pub provider_id: String,
+    pub report: CompiledContextReport,
+    pub room_memory: PersistedHubRoomMemory,
+    pub system_prefix: String,
+    pub history_turns: Vec<CompiledTurnHistoryEntry>,
+    pub effective_user_prompt: String,
+    pub pending_recovery: Option<BotContextRecoveryState>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrectRoomMemoryInput {
+    pub entry_id: Option<String>,
+    pub correction_note: Option<String>,
+    pub human_verified: Option<bool>,
+    pub human_notes: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Extraction & Classification Helpers
+// ---------------------------------------------------------------------------
+
+fn decision_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:\[(?:DECISION|DECIDED|AGREED|决定|决策)\][\s:：-]*|(?:Decision|Decided|Agreed|Conclusion|决定|决策|结论)\s*[:：]\s*)")
+            .unwrap()
+    })
+}
+
+fn constraint_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:\[(?:CONSTRAINT|REQUIREMENT|RULE|INVARIANT|约束|限制|要求)\][\s:：-]*|(?:Constraint|Requirement|Rule|Invariant|约束|限制|要求)\s*[:：]\s*)")
+            .unwrap()
+    })
+}
+
+fn human_constraint_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:Must\b|Do not\b|Don't\b|Never\b|Always\b|Keep\b|Preserve\b|Required\b|必须|不要|禁止|务必|保持)")
+            .unwrap()
+    })
+}
+
+fn bullet_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*(?:[-*+•]|\d+[.)])\s+").unwrap())
+}
+
+fn url_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"https?://[^\s<>"'`()\[\]，。！？；、：]+"#).unwrap())
+}
+
+fn file_ref_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:^|[\s`('"])((?:src|docs|tests|scripts|ios|android|rust)/[\w./@-]+(?::\d+(?:-\d+)?)?)"#)
+            .unwrap()
+    })
+}
+
+fn sanitize_public_url(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().trim_end_matches(|c: char| {
+        matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '，' | '。' | '；' | '：' | '！' | '？' | '、')
+    });
+    let mut parsed = Url::parse(cleaned).ok()?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
+}
+
+fn extract_room_memory_for_message(
+    conversation_id: &str,
+    msg: &HubMessage,
+) -> (Vec<TraceableSummaryEntry>, Vec<RoomMemoryArtifactRef>) {
+    let mut entries = Vec::new();
+    let mut artifacts = Vec::new();
+    if msg.status == "deleted" || msg.text.trim().is_empty() {
+        return (entries, artifacts);
+    }
+
+    let acl = VisibilityAcl::from_message_visibility(&msg.visibility);
+    let source = if msg.author_kind == "human" {
+        "human"
+    } else {
+        "bot"
+    };
+    let has_ref = msg.reply_to_message_id.is_some() || msg.parent_message_id.is_some();
+    let clean_text = strip_accumulated_quoted_text(&msg.text, has_ref);
+
+    let mut line_idx = 0usize;
+    for raw_line in clean_text.lines() {
+        let stripped = bullet_prefix_re().replace(raw_line, "");
+        let line = stripped.trim();
+        if line.is_empty() || line.starts_with("```") {
+            continue;
+        }
+        line_idx += 1;
+
+        let (kind, body) = if let Some(m) = constraint_prefix_re().find(line) {
+            (Some("constraint"), line[m.end()..].trim())
+        } else if let Some(m) = decision_prefix_re().find(line) {
+            (Some("decision"), line[m.end()..].trim())
+        } else if source == "human" && human_constraint_re().is_match(line) {
+            (Some("constraint"), line)
+        } else {
+            (None, "")
+        };
+
+        if let Some(k) = kind {
+            if body.chars().count() >= 2 {
+                entries.push(TraceableSummaryEntry {
+                    id: format!("rm_{}_{}_{}", k, msg.message_id, line_idx),
+                    conversation_id: conversation_id.to_string(),
+                    kind: k.to_string(),
+                    source: source.to_string(),
+                    text: body.chars().take(260).collect(),
+                    source_message_ids: vec![msg.message_id.clone()],
+                    covered_seq_range: [msg.seq, msg.seq],
+                    visibility: acl.clone(),
+                    shareable_on_join: Some(acl.scope == "all" && source == "human"),
+                    immutable_chunk: Some(true),
+                    version: msg.version,
+                    human_verified: None,
+                    human_correction_note: None,
+                    superseded_by_id: None,
+                    updated_at_ms: msg.updated_at_ms,
+                });
+            }
+        }
+    }
+
+    if entries.is_empty() && clean_text.chars().count() >= 12 {
+        let collapsed: String = clean_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(180)
+            .collect();
+        entries.push(TraceableSummaryEntry {
+            id: format!("rm_summary_{}", msg.message_id),
+            conversation_id: conversation_id.to_string(),
+            kind: "summary".to_string(),
+            source: source.to_string(),
+            text: format!("{}: {}", msg.author_id, collapsed),
+            source_message_ids: vec![msg.message_id.clone()],
+            covered_seq_range: [msg.seq, msg.seq],
+            visibility: acl.clone(),
+            shareable_on_join: Some(false),
+            immutable_chunk: Some(true),
+            version: msg.version,
+            human_verified: None,
+            human_correction_note: None,
+            superseded_by_id: None,
+            updated_at_ms: msg.updated_at_ms,
+        });
+    }
+
+    let mut seen_refs = HashSet::new();
+    for m in url_re().find_iter(&clean_text) {
+        if let Some(safe) = sanitize_public_url(m.as_str()) {
+            if seen_refs.insert(safe.clone()) {
+                artifacts.push(RoomMemoryArtifactRef {
+                    ref_value: safe.chars().take(180).collect(),
+                    kind: "url".to_string(),
+                    author_id: msg.author_id.clone(),
+                    message_id: msg.message_id.clone(),
+                    seq: msg.seq,
+                    visibility: msg.visibility.clone(),
+                });
+            }
+        }
+    }
+    for cap in file_ref_re().captures_iter(&clean_text) {
+        if let Some(m) = cap.get(1) {
+            let r = m.as_str().trim().to_string();
+            if !r.is_empty() && seen_refs.insert(r.clone()) {
+                artifacts.push(RoomMemoryArtifactRef {
+                    ref_value: r.chars().take(180).collect(),
+                    kind: "file".to_string(),
+                    author_id: msg.author_id.clone(),
+                    message_id: msg.message_id.clone(),
+                    seq: msg.seq,
+                    visibility: msg.visibility.clone(),
+                });
+            }
+        }
+    }
+
+    (entries, artifacts)
+}
+
+fn supports_stateful_cursor(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        "antigravity" | "meta-muse" | "dot" | "hark" | "gemini-web" | "hermes" | "cue" | "today" | "orca"
+    )
+}
+
+fn fnv1a_hex(input: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in input.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{:08x}", hash)
+}
+
+fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    (text.len() + 3) / 4
+}
+
+fn classify_recovery_action(error_code: &str) -> (bool, &'static str) {
+    match error_code {
+        "EXECUTION_NODE_OFFLINE" => (true, "wait_desktop_node"),
+        "UPSTREAM_HTTP_401" | "UPSTREAM_HTTP_403" | "REVOKED" => (false, "reauthorize_connector"),
+        "UPSTREAM_TIMEOUT"
+        | "UPSTREAM_HTTP_429"
+        | "UPSTREAM_HTTP_5XX"
+        | "UPSTREAM_UNAVAILABLE"
+        | "TASK_TIMEOUT" => (true, "retry_turn"),
+        _ => (false, "manual_review"),
+    }
+}
+
+fn is_message_visible_to_bot(vis: &MessageVisibility, bot_route_key: &str) -> bool {
+    match vis {
+        MessageVisibility::All => true,
+        MessageVisibility::Restricted {
+            allowed_participant_ids,
+        } => allowed_participant_ids.iter().any(|id| id == bot_route_key),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ContextGovernanceEngine
+// ---------------------------------------------------------------------------
+
+pub struct ContextGovernanceEngine {
+    sent_text_by_bot_conv: RwLock<HashMap<String, HashMap<String, String>>>,
+    recovery_by_bot_conv: RwLock<HashMap<String, BotContextRecoveryState>>,
+    bot_reply_message_ids: RwLock<HashSet<String>>,
+}
+
+impl ContextGovernanceEngine {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sent_text_by_bot_conv: RwLock::new(HashMap::new()),
+            recovery_by_bot_conv: RwLock::new(HashMap::new()),
+            bot_reply_message_ids: RwLock::new(HashSet::new()),
+        })
+    }
+
+    pub fn mark_bot_reply_message(&self, message_id: &str) {
+        self.bot_reply_message_ids
+            .write()
+            .unwrap()
+            .insert(message_id.to_string());
+    }
+
+    fn bot_conv_key(tenant_id: &str, conversation_id: &str, bot_route_key: &str) -> String {
+        format!("{}::{}::{}", tenant_id, conversation_id, bot_route_key)
+    }
+
+    /// Synchronizes and persists deterministic, source-traceable `RoomMemory`.
+    /// Immediately scrubs retracted/deleted messages and invalidates stale entries on edit.
+    pub fn sync_room_memory(
+        &self,
+        hub: &Arc<HubEngine>,
+        ctx: &RequestContext,
+        conversation_id: &str,
+    ) -> HubResult<PersistedHubRoomMemory> {
+        let snap = hub.get_conversation_snapshot(ctx, conversation_id)?;
+        let existing = hub.get_persisted_room_memory(ctx, conversation_id)?;
+
+        let mut existing_annotations: HashMap<String, (String, Option<bool>, Option<String>, u32)> =
+            HashMap::new();
+        if let Some(ref ex) = existing {
+            for e in &ex.entries {
+                if e.human_verified == Some(true) || e.human_correction_note.is_some() {
+                    existing_annotations.insert(
+                        e.id.clone(),
+                        (
+                            e.text.clone(),
+                            e.human_verified,
+                            e.human_correction_note.clone(),
+                            e.version,
+                        ),
+                    );
+                }
+            }
+        }
+
+        let mut entries = Vec::new();
+        let mut artifact_refs = Vec::new();
+        let mut folded_count = 0usize;
+
+        for msg in &snap.messages {
+            if msg.status == "deleted" {
+                continue;
+            }
+            let (msg_entries, msg_artifacts) =
+                extract_room_memory_for_message(conversation_id, msg);
+            if !msg_entries.is_empty() || !msg_artifacts.is_empty() {
+                folded_count += 1;
+            }
+            for mut entry in msg_entries {
+                if let Some((prev_text, hv, hcn, prev_ver)) = existing_annotations.get(&entry.id) {
+                    if prev_text == &entry.text {
+                        entry.version = entry.version.max(*prev_ver);
+                        entry.human_verified = *hv;
+                        entry.human_correction_note = hcn.clone();
+                    }
+                }
+                entries.push(entry);
+            }
+            artifact_refs.extend(msg_artifacts);
+        }
+
+        if entries.len() > 160 {
+            entries = entries.split_off(entries.len() - 160);
+        }
+        if artifact_refs.len() > 192 {
+            artifact_refs = artifact_refs.split_off(artifact_refs.len() - 192);
+        }
+
+        let memory = PersistedHubRoomMemory {
+            version: existing.as_ref().map(|e| e.version).unwrap_or(0) + 1,
+            conversation_id: conversation_id.to_string(),
+            covered_seq: snap.conversation.latest_seq,
+            folded_count,
+            entries,
+            artifact_refs,
+            human_notes: existing.and_then(|e| e.human_notes),
+            updated_at_ms: now_ms(),
+        };
+
+        hub.save_persisted_room_memory(ctx, conversation_id, memory)
+    }
+
+    pub fn correct_room_memory(
+        &self,
+        hub: &Arc<HubEngine>,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        input: CorrectRoomMemoryInput,
+    ) -> HubResult<PersistedHubRoomMemory> {
+        let mut current = self.sync_room_memory(hub, ctx, conversation_id)?;
+        let ts = now_ms();
+
+        if let Some(ref entry_id) = input.entry_id {
+            let entry = current
+                .entries
+                .iter_mut()
+                .find(|e| &e.id == entry_id)
+                .ok_or_else(|| {
+                    HubError::not_found(format!("RoomMemory entry not found: {}", entry_id))
+                })?;
+            entry.version += 1;
+            if let Some(hv) = input.human_verified {
+                entry.human_verified = Some(hv);
+            }
+            if let Some(ref note) = input.correction_note {
+                let trimmed = note.trim();
+                entry.human_correction_note = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            entry.updated_at_ms = ts;
+        }
+
+        if let Some(ref notes) = input.human_notes {
+            let trimmed = notes.trim();
+            current.human_notes = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        current.version += 1;
+        current.updated_at_ms = ts;
+
+        hub.save_persisted_room_memory(ctx, conversation_id, current)
+    }
+
+    /// Compiles incremental context for `bot_route_key` without advancing its persisted cursor.
+    /// Enforces Layer-2 ACL on both messages and RoomMemory entries, strips accumulated quotes,
+    /// avoids duplicate re-embedding of already-delivered quoted refs, and detects retractions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_turn_for_bot(
+        &self,
+        hub: &Arc<HubEngine>,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        bot_route_key: &str,
+        bot_display_name: &str,
+        provider_id: &str,
+        current_prompt: Option<&str>,
+        provider_session_id: Option<&str>,
+    ) -> HubResult<CompiledHubTurnPackage> {
+        let snap = hub.get_conversation_snapshot(ctx, conversation_id)?;
+        let room_memory = self.sync_room_memory(hub, ctx, conversation_id)?;
+        let persisted_cursor = hub.get_bot_cursor(ctx, conversation_id, bot_route_key)?;
+
+        let stateful_capable = supports_stateful_cursor(provider_id);
+        let session_mode = if stateful_capable {
+            "stateful"
+        } else {
+            "stateless"
+        };
+        let base_cursor = match persisted_cursor {
+            Some(mut c) => {
+                if let Some(psid) = provider_session_id {
+                    c.provider_session_id = Some(psid.to_string());
+                }
+                c.session_mode = session_mode.to_string();
+                c
+            }
+            None => BotConversationCursor {
+                conversation_id: conversation_id.to_string(),
+                bot_id: bot_route_key.to_string(),
+                last_processed_seq: 0,
+                last_processed_message_id: None,
+                thread_cursors: None,
+                provider_session_id: provider_session_id.map(String::from),
+                provider_session_generation: 1,
+                session_mode: session_mode.to_string(),
+                brief_version_seen: None,
+                last_compiled_at_ms: None,
+                delivered_versions: Some(HashMap::new()),
+                delivered_memory_ids: None,
+            },
+        };
+
+        let delivered_versions = base_cursor
+            .delivered_versions
+            .clone()
+            .unwrap_or_default();
+        let mode_used = if stateful_capable
+            && base_cursor.last_processed_seq > 0
+            && base_cursor.provider_session_id.is_some()
+        {
+            "stateful_delta"
+        } else {
+            "stateless_rebuilt"
+        };
+
+        let key = Self::bot_conv_key(&ctx.tenant_id, conversation_id, bot_route_key);
+        let previously_sent = self
+            .sent_text_by_bot_conv
+            .read()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let bot_replies = self.bot_reply_message_ids.read().unwrap().clone();
+
+        // Filter RoomMemory strictly by Layer-2 ACL so restricted/human_only entries NEVER leak
+        let visible_memory_entries: Vec<TraceableSummaryEntry> = room_memory
+            .entries
+            .iter()
+            .filter(|e| e.visibility.is_visible_to_bot(bot_route_key))
+            .cloned()
+            .collect();
+        let filtered_room_memory = PersistedHubRoomMemory {
+            entries: visible_memory_entries.clone(),
+            artifact_refs: room_memory
+                .artifact_refs
+                .iter()
+                .filter(|a| is_message_visible_to_bot(&a.visibility, bot_route_key))
+                .cloned()
+                .collect(),
+            ..room_memory.clone()
+        };
+
+        // Build stable system prefix from ACL-filtered constraints, decisions & human notes
+        let mut prefix_lines = Vec::new();
+        let mut preserved_constraint_ids = Vec::new();
+        if let Some(ref notes) = filtered_room_memory.human_notes {
+            prefix_lines.push(format!("[Room Brief] {}", notes));
+        }
+        for e in &visible_memory_entries {
+            if e.kind == "constraint" || e.kind == "decision" {
+                preserved_constraint_ids.push(e.id.clone());
+                let note_suffix = e
+                    .human_correction_note
+                    .as_deref()
+                    .map(|n| format!(" (human correction: {})", n))
+                    .unwrap_or_default();
+                prefix_lines.push(format!(
+                    "[{} v{} | src:{}] {}{}",
+                    e.kind.to_uppercase(),
+                    e.version,
+                    e.source_message_ids.join(","),
+                    e.text,
+                    note_suffix
+                ));
+            }
+        }
+        let system_prefix = prefix_lines.join("\n");
+        let prefix_hash = fnv1a_hex(&system_prefix);
+
+        let mut visible_msgs = Vec::new();
+        let mut excluded_reasons = Vec::new();
+        let mut retracted_delivered_ids = Vec::new();
+
+        for msg in &snap.messages {
+            if msg.status == "deleted" {
+                if delivered_versions.contains_key(&msg.message_id) {
+                    retracted_delivered_ids.push(msg.message_id.clone());
+                }
+                excluded_reasons.push(ContextExclusionEntry {
+                    message_id: msg.message_id.clone(),
+                    seq: msg.seq,
+                    reason: "retracted".to_string(),
+                });
+                continue;
+            }
+            if !is_message_visible_to_bot(&msg.visibility, bot_route_key) {
+                excluded_reasons.push(ContextExclusionEntry {
+                    message_id: msg.message_id.clone(),
+                    seq: msg.seq,
+                    reason: "acl_restricted".to_string(),
+                });
+                continue;
+            }
+            visible_msgs.push(msg);
+        }
+
+        let requires_session_rotation = !retracted_delivered_ids.is_empty();
+        let effective_mode = if requires_session_rotation {
+            "stateless_rebuilt"
+        } else {
+            mode_used
+        };
+
+        let is_dm = snap.conversation.kind == "dm";
+        let mut turns = Vec::new();
+        let mut included_ids = Vec::new();
+        let mut included_details = Vec::new();
+        let mut next_delivered = delivered_versions.clone();
+        let mut max_seq = base_cursor.last_processed_seq;
+        let mut last_msg_id = base_cursor.last_processed_message_id.clone();
+        let mut duplicate_bytes = 0usize;
+        let mut dynamic_lines = Vec::new();
+
+        // In stateful_delta mode include only new seqs or edited messages; in stateless_rebuilt keep bounded window (last 24)
+        let candidate_msgs: Vec<&HubMessage> = if effective_mode == "stateful_delta" {
+            visible_msgs
+                .iter()
+                .copied()
+                .filter(|m| {
+                    m.seq > base_cursor.last_processed_seq
+                        || delivered_versions
+                            .get(&m.message_id)
+                            .is_some_and(|v| *v != m.version)
+                })
+                .collect()
+        } else {
+            let start = visible_msgs.len().saturating_sub(24);
+            visible_msgs[start..].to_vec()
+        };
+
+        let visible_by_id: HashMap<&str, &HubMessage> = visible_msgs
+            .iter()
+            .map(|m| (m.message_id.as_str(), *m))
+            .collect();
+        let candidate_id_set: HashSet<&str> = candidate_msgs
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect();
+
+        // Referenced messages not already in candidate_msgs AND (in stateful_delta) not already delivered at same version
+        let mut quoted_refs: Vec<&HubMessage> = Vec::new();
+        let mut seen_quoted = HashSet::new();
+        for m in &candidate_msgs {
+            for ref_id in [m.reply_to_message_id.as_deref(), m.parent_message_id.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if candidate_id_set.contains(ref_id) || !seen_quoted.insert(ref_id) {
+                    continue;
+                }
+                if let Some(&ref_msg) = visible_by_id.get(ref_id) {
+                    if effective_mode == "stateful_delta"
+                        && delivered_versions.get(ref_id) == Some(&ref_msg.version)
+                    {
+                        // Already delivered at exact same version -> compact `(reply->id)` pointer suffices, 0 duplicate bytes!
+                        continue;
+                    }
+                    quoted_refs.push(ref_msg);
+                }
+            }
+        }
+
+        for r in &quoted_refs {
+            let clean = strip_accumulated_quoted_text(
+                &r.text,
+                r.reply_to_message_id.is_some() || r.parent_message_id.is_some(),
+            );
+            dynamic_lines.push(format!("[Referenced #{} | id:{}] {}", r.seq, r.message_id, clean));
+        }
+
+        for m in &candidate_msgs {
+            let is_bot = m.author_kind == "bot" || bot_replies.contains(&m.message_id);
+            let has_ref = m.reply_to_message_id.is_some() || m.parent_message_id.is_some();
+            let clean = strip_accumulated_quoted_text(&m.text, has_ref);
+            let ref_tag = match (m.reply_to_message_id.as_deref(), m.parent_message_id.as_deref()) {
+                (Some(r), Some(p)) if r != p => format!(" (reply->{},{})", r, p),
+                (Some(r), _) | (_, Some(r)) => format!(" (reply->{})", r),
+                (None, None) => String::new(),
+            };
+            let edit_tag = if m.version > 1 {
+                format!(" (edited v{})", m.version)
+            } else {
+                String::new()
+            };
+            let author_name = if is_bot {
+                bot_display_name
+            } else {
+                m.author_id.as_str()
+            };
+            let line = if is_dm {
+                clean.clone()
+            } else {
+                format!(
+                    "[#{} {}{} | id:{}]{} {}",
+                    m.seq, author_name, edit_tag, m.message_id, ref_tag, clean
+                )
+            };
+
+            if previously_sent
+                .get(&m.message_id)
+                .is_some_and(|prev| prev == &m.text)
+                && effective_mode == "stateful_delta"
+            {
+                duplicate_bytes += clean.len();
+            }
+
+            turns.push(CompiledPromptTurn {
+                role: if is_bot {
+                    "assistant".to_string()
+                } else {
+                    "user".to_string()
+                },
+                content: line.clone(),
+                source_message_ids: vec![m.message_id.clone()],
+            });
+            dynamic_lines.push(line);
+            included_ids.push(m.message_id.clone());
+            included_details.push(ContextInclusionEntry {
+                message_id: m.message_id.clone(),
+                seq: m.seq,
+                reason: if effective_mode == "stateful_delta" {
+                    "delta".to_string()
+                } else {
+                    "recent_window".to_string()
+                },
+            });
+            next_delivered.insert(m.message_id.clone(), m.version);
+            if m.seq > max_seq {
+                max_seq = m.seq;
+                last_msg_id = Some(m.message_id.clone());
+            }
+        }
+
+        let dynamic_suffix = dynamic_lines.join("\n");
+        let compiled_prompt = if system_prefix.is_empty() {
+            dynamic_suffix.clone()
+        } else if dynamic_suffix.is_empty() {
+            system_prefix.clone()
+        } else {
+            format!("{}\n\n{}", system_prefix, dynamic_suffix)
+        };
+        let total_bytes = compiled_prompt.len();
+        let duplicate_rate = if total_bytes > 0 {
+            duplicate_bytes as f64 / total_bytes as f64
+        } else {
+            0.0
+        };
+
+        let next_cursor = BotConversationCursor {
+            conversation_id: conversation_id.to_string(),
+            bot_id: bot_route_key.to_string(),
+            last_processed_seq: max_seq,
+            last_processed_message_id: last_msg_id,
+            thread_cursors: base_cursor.thread_cursors.clone(),
+            provider_session_id: base_cursor.provider_session_id.clone(),
+            provider_session_generation: if requires_session_rotation {
+                base_cursor.provider_session_generation + 1
+            } else {
+                base_cursor.provider_session_generation
+            },
+            session_mode: session_mode.to_string(),
+            brief_version_seen: Some(filtered_room_memory.version),
+            last_compiled_at_ms: Some(now_ms()),
+            delivered_versions: Some(next_delivered),
+            delivered_memory_ids: base_cursor.delivered_memory_ids.clone(),
+        };
+
+        let report = CompiledContextReport {
+            mode_used: effective_mode.to_string(),
+            system_prefix: system_prefix.clone(),
+            turns: turns.clone(),
+            bypass_adapter_local_history: !stateful_capable,
+            stable_prefix: system_prefix.clone(),
+            dynamic_suffix: dynamic_suffix.clone(),
+            compiled_prompt: compiled_prompt.clone(),
+            prefix_hash,
+            estimated_tokens: estimate_tokens(&compiled_prompt),
+            total_bytes,
+            duplicate_bytes,
+            duplicate_rate,
+            included_ids,
+            included_details,
+            excluded_reasons,
+            preserved_constraint_ids,
+            dropped_constraint_ids: Vec::new(),
+            constraint_budget_exceeded_warning: false,
+            requires_session_rotation,
+            retracted_delivered_ids,
+            next_cursor,
+            layer_stats: ContextLayerStats {
+                total_messages: snap.messages.len(),
+                visible_messages: visible_msgs.len(),
+                included_messages: turns.len(),
+                summary_entries_used: visible_memory_entries.len(),
+            },
+        };
+
+        // Build clean history_turns excluding trailing duplicate current_prompt
+        let mut history_turns: Vec<CompiledTurnHistoryEntry> = turns
+            .iter()
+            .map(|t| CompiledTurnHistoryEntry {
+                role: t.role.clone(),
+                content: t.content.clone(),
+            })
+            .collect();
+        if let Some(cp) = current_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(last) = history_turns.last() {
+                if last.role == "user" && (last.content == cp || last.content.contains(cp)) {
+                    history_turns.pop();
+                }
+            }
+        }
+
+        let effective_user_prompt = match current_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cp) if effective_mode == "stateful_delta" && !dynamic_suffix.is_empty() => {
+                format!("{}\n\nCurrent request:\n{}", dynamic_suffix, cp)
+            }
+            Some(cp) => cp.to_string(),
+            None => compiled_prompt,
+        };
+
+        let pending_recovery = self.recovery_by_bot_conv.read().unwrap().get(&key).cloned();
+
+        Ok(CompiledHubTurnPackage {
+            conversation_id: conversation_id.to_string(),
+            bot_route_key: bot_route_key.to_string(),
+            provider_id: provider_id.to_string(),
+            report,
+            room_memory: filtered_room_memory,
+            system_prefix,
+            history_turns,
+            effective_user_prompt,
+            pending_recovery,
+        })
+    }
+
+    /// Advances the persisted Bot cursor ONLY after verified delivery success.
+    pub fn commit_bot_turn_success(
+        &self,
+        hub: &Arc<HubEngine>,
+        ctx: &RequestContext,
+        compiled: &CompiledHubTurnPackage,
+        provider_session_id: Option<&str>,
+    ) -> HubResult<BotConversationCursor> {
+        let key = Self::bot_conv_key(
+            &ctx.tenant_id,
+            &compiled.conversation_id,
+            &compiled.bot_route_key,
+        );
+        let snap = hub.get_conversation_snapshot(ctx, &compiled.conversation_id)?;
+        let by_id: HashMap<&str, &HubMessage> = snap
+            .messages
+            .iter()
+            .map(|m| (m.message_id.as_str(), m))
+            .collect();
+        {
+            let mut sent_guard = self.sent_text_by_bot_conv.write().unwrap();
+            let entry = sent_guard.entry(key.clone()).or_default();
+            for id in &compiled.report.included_ids {
+                if let Some(m) = by_id.get(id.as_str()) {
+                    if m.status == "active" {
+                        entry.insert(id.clone(), m.text.clone());
+                    }
+                }
+            }
+        }
+        self.recovery_by_bot_conv.write().unwrap().remove(&key);
+
+        let mut next = compiled.report.next_cursor.clone();
+        if let Some(psid) = provider_session_id {
+            next.provider_session_id = Some(psid.to_string());
+        }
+        next.last_compiled_at_ms = Some(now_ms());
+        hub.save_bot_cursor(ctx, &compiled.conversation_id, &compiled.bot_route_key, next)
+    }
+
+    /// Records structured error-recovery state WITHOUT advancing the Bot's persisted cursor.
+    pub fn record_bot_turn_failure(
+        &self,
+        hub: &Arc<HubEngine>,
+        ctx: &RequestContext,
+        compiled: &CompiledHubTurnPackage,
+        error_code: &str,
+        error_message: &str,
+    ) -> HubResult<BotContextRecoveryState> {
+        let key = Self::bot_conv_key(
+            &ctx.tenant_id,
+            &compiled.conversation_id,
+            &compiled.bot_route_key,
+        );
+        let snap = hub.get_conversation_snapshot(ctx, &compiled.conversation_id)?;
+        let persisted =
+            hub.get_bot_cursor(ctx, &compiled.conversation_id, &compiled.bot_route_key)?;
+        let (retryable, recovery_action) = classify_recovery_action(error_code);
+        let state = BotContextRecoveryState {
+            conversation_id: compiled.conversation_id.clone(),
+            bot_route_key: compiled.bot_route_key.clone(),
+            pending_from_seq: persisted.map(|c| c.last_processed_seq).unwrap_or(0) + 1,
+            error_code: error_code.to_string(),
+            error_message: error_message.chars().take(300).collect(),
+            retryable,
+            recovery_action: recovery_action.to_string(),
+            resume_cursor: snap.resume_cursor,
+            failed_at_ms: now_ms(),
+        };
+        self.recovery_by_bot_conv
+            .write()
+            .unwrap()
+            .insert(key, state.clone());
+        Ok(state)
+    }
+
+    pub fn get_recovery_state(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        bot_route_key: &str,
+    ) -> Option<BotContextRecoveryState> {
+        let key = Self::bot_conv_key(&ctx.tenant_id, conversation_id, bot_route_key);
+        self.recovery_by_bot_conv.read().unwrap().get(&key).cloned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// All 14 Official Session Bidirectional Adapter Contracts (RHEA-668 §4.1)
+// ---------------------------------------------------------------------------
+
+struct AdapterSpec {
+    platform_id: &'static str,
+    tier: &'static str,
+    auth_mode: &'static str,
+    protocol_family: &'static str,
+    inbound_transport: &'static str,
+    execution_locality: &'static str,
+    cookie_locality: &'static str,
+    group_chat: bool,
+    refuses_room_frame: bool,
+    session_persistence: &'static str,
+    returns_stable_session_id: bool,
+    can_rotate_session: bool,
+    streaming: bool,
+    cancellation_mode: &'static str,
+    reply_quote: bool,
+    attachments: &'static str,
+    tool_approvals: bool,
+    isolated_delegation: &'static str,
+    autonomous_tool_calling: &'static str,
+}
+
+const ADAPTER_SPECS: &[AdapterSpec] = &[
+    AdapterSpec {
+        platform_id: "antigravity",
+        tier: "T4",
+        auth_mode: "browser-session",
+        protocol_family: "google-partition-rpc (JetskiRemoteAgentProxyService)",
+        inbound_transport: "sse_stream",
+        execution_locality: "desktop_local_node",
+        cookie_locality: "local_desktop_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateful",
+        returns_stable_session_id: true,
+        can_rotate_session: false,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "none",
+        tool_approvals: false,
+        isolated_delegation: "fresh-session",
+        autonomous_tool_calling: "unsupported",
+    },
+    AdapterSpec {
+        platform_id: "meta-muse",
+        tier: "T4",
+        auth_mode: "browser-session",
+        protocol_family: "noise-xx-wss (hatch.metaaivm.com/v1/noise)",
+        inbound_transport: "ws_push",
+        execution_locality: "desktop_local_node",
+        cookie_locality: "local_desktop_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateful",
+        returns_stable_session_id: true,
+        can_rotate_session: true,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "full",
+        tool_approvals: true,
+        isolated_delegation: "fresh-session",
+        autonomous_tool_calling: "unsupported",
+    },
+    AdapterSpec {
+        platform_id: "grok",
+        tier: "T2",
+        auth_mode: "oauth-pkce",
+        protocol_family: "connect-rpc-pkce (aiserver.v1.*)",
+        inbound_transport: "ws_push",
+        execution_locality: "desktop_local_node",
+        cookie_locality: "local_desktop_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateful",
+        returns_stable_session_id: false,
+        can_rotate_session: true,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: true,
+        attachments: "full",
+        tool_approvals: true,
+        isolated_delegation: "fresh-session",
+        autonomous_tool_calling: "mcp_native",
+    },
+    AdapterSpec {
+        platform_id: "dot",
+        tier: "T2",
+        auth_mode: "hybrid-oauth-or-browser",
+        protocol_family: "codex-app-server-ws + calpico (wss://codex-cloud-backend.chatgpt.com/)",
+        inbound_transport: "ws_push",
+        execution_locality: "desktop_local_node",
+        cookie_locality: "local_desktop_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateful",
+        returns_stable_session_id: true,
+        can_rotate_session: false,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "full",
+        tool_approvals: false,
+        isolated_delegation: "none",
+        autonomous_tool_calling: "mcp_native",
+    },
+    AdapterSpec {
+        platform_id: "hark",
+        tier: "T4",
+        auth_mode: "browser-session",
+        protocol_family: "google-partition-rest-sse",
+        inbound_transport: "sse_stream",
+        execution_locality: "desktop_local_node",
+        cookie_locality: "local_desktop_only",
+        group_chat: true,
+        refuses_room_frame: true,
+        session_persistence: "stateful",
+        returns_stable_session_id: true,
+        can_rotate_session: false,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "full",
+        tool_approvals: false,
+        isolated_delegation: "fresh-session",
+        autonomous_tool_calling: "unsupported",
+    },
+    AdapterSpec {
+        platform_id: "gemini",
+        tier: "T1",
+        auth_mode: "api-key",
+        protocol_family: "gemini-v1beta-sse (x-goog-api-key)",
+        inbound_transport: "sse_stream",
+        execution_locality: "hub_cloud_connector",
+        cookie_locality: "api_key_vault_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateless",
+        returns_stable_session_id: false,
+        can_rotate_session: false,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "full",
+        tool_approvals: false,
+        isolated_delegation: "ephemeral-stateless",
+        autonomous_tool_calling: "native_function_calling",
+    },
+    AdapterSpec {
+        platform_id: "qwen",
+        tier: "T1",
+        auth_mode: "api-key",
+        protocol_family: "dashscope-openai-compatible-sse",
+        inbound_transport: "sse_stream",
+        execution_locality: "hub_cloud_connector",
+        cookie_locality: "api_key_vault_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateless",
+        returns_stable_session_id: false,
+        can_rotate_session: false,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "none",
+        tool_approvals: false,
+        isolated_delegation: "ephemeral-stateless",
+        autonomous_tool_calling: "native_function_calling",
+    },
+    AdapterSpec {
+        platform_id: "doubao",
+        tier: "T1",
+        auth_mode: "api-key",
+        protocol_family: "volcengine-ark-openai-compatible-sse",
+        inbound_transport: "sse_stream",
+        execution_locality: "hub_cloud_connector",
+        cookie_locality: "api_key_vault_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateless",
+        returns_stable_session_id: false,
+        can_rotate_session: false,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "none",
+        tool_approvals: false,
+        isolated_delegation: "ephemeral-stateless",
+        autonomous_tool_calling: "native_function_calling",
+    },
+    AdapterSpec {
+        platform_id: "gemini-web",
+        tier: "T4",
+        auth_mode: "browser-session",
+        protocol_family: "bard-chat-ui-batchexecute (host-only OSID cookie)",
+        inbound_transport: "sse_stream",
+        execution_locality: "desktop_local_node",
+        cookie_locality: "local_desktop_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateful",
+        returns_stable_session_id: true,
+        can_rotate_session: false,
+        streaming: true,
+        cancellation_mode: "local-abort-only",
+        reply_quote: false,
+        attachments: "images-only",
+        tool_approvals: false,
+        isolated_delegation: "fresh-session",
+        autonomous_tool_calling: "unsupported",
+    },
+    AdapterSpec {
+        platform_id: "hermes",
+        tier: "T3",
+        auth_mode: "local-gateway-token",
+        protocol_family: "hermes-http-sse (/api/sessions/{id}/chat/stream)",
+        inbound_transport: "sse_stream",
+        execution_locality: "hub_private_gateway",
+        cookie_locality: "private_gateway_token_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateful",
+        returns_stable_session_id: true,
+        can_rotate_session: true,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "full",
+        tool_approvals: true,
+        isolated_delegation: "fresh-session",
+        autonomous_tool_calling: "mcp_native",
+    },
+    AdapterSpec {
+        platform_id: "cue",
+        tier: "T2",
+        auth_mode: "hybrid-apikey-or-browser",
+        protocol_family: "cue-connect-ws + manus-openapi",
+        inbound_transport: "ws_push",
+        execution_locality: "desktop_local_node",
+        cookie_locality: "local_desktop_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateful",
+        returns_stable_session_id: true,
+        can_rotate_session: false,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "full",
+        tool_approvals: true,
+        isolated_delegation: "none",
+        autonomous_tool_calling: "unsupported",
+    },
+    AdapterSpec {
+        platform_id: "ds-bot",
+        tier: "T3",
+        auth_mode: "local-gateway-token",
+        protocol_family: "dsbot-channel-sse / mcp / noise-ik-relay",
+        inbound_transport: "sse_stream",
+        execution_locality: "hub_private_gateway",
+        cookie_locality: "private_gateway_token_only",
+        group_chat: true,
+        refuses_room_frame: false,
+        session_persistence: "stateful",
+        returns_stable_session_id: false,
+        can_rotate_session: false,
+        streaming: true,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "full",
+        tool_approvals: true,
+        isolated_delegation: "none",
+        autonomous_tool_calling: "unsupported",
+    },
+    AdapterSpec {
+        platform_id: "today",
+        tier: "T4",
+        auth_mode: "desktop-credential-import",
+        protocol_family: "today-http-poll (1.5s /v1/messages)",
+        inbound_transport: "http_poll",
+        execution_locality: "desktop_local_node",
+        cookie_locality: "local_desktop_only",
+        group_chat: false,
+        refuses_room_frame: false,
+        session_persistence: "stateful",
+        returns_stable_session_id: true,
+        can_rotate_session: false,
+        streaming: false,
+        cancellation_mode: "local-abort-only",
+        reply_quote: false,
+        attachments: "none",
+        tool_approvals: false,
+        isolated_delegation: "none",
+        autonomous_tool_calling: "unsupported",
+    },
+    AdapterSpec {
+        platform_id: "orca",
+        tier: "T4",
+        auth_mode: "local-cli",
+        protocol_family: "orca-local-cli (execFile --json)",
+        inbound_transport: "cli_stdout",
+        execution_locality: "desktop_local_node",
+        cookie_locality: "local_desktop_only",
+        group_chat: false,
+        refuses_room_frame: false,
+        session_persistence: "stateful",
+        returns_stable_session_id: true,
+        can_rotate_session: false,
+        streaming: false,
+        cancellation_mode: "server-interrupt",
+        reply_quote: false,
+        attachments: "none",
+        tool_approvals: false,
+        isolated_delegation: "none",
+        autonomous_tool_calling: "unsupported",
+    },
+];
+
+pub fn build_bidirectional_contracts_payload() -> Value {
+    let contracts: Vec<Value> = ADAPTER_SPECS
+        .iter()
+        .map(|s| {
+            let mut obj = json!({
+                "platformId": s.platform_id,
+                "tier": s.tier,
+                "authMode": s.auth_mode,
+                "protocolFamily": s.protocol_family,
+                "inboundTransport": s.inbound_transport,
+                "executionLocality": s.execution_locality,
+                "cookieLocality": s.cookie_locality,
+                "allowsCloudCookieUpload": false,
+                "supportsMacMiniResidentNode": true,
+                "realLoginStatus": "pending_user_authorization",
+                "simulatedOnly": true,
+                "honestNotice": HONEST_SIMULATION_NOTICE,
+                "capabilities": {
+                    "directChat": true,
+                    "groupChat": s.group_chat,
+                    "refusesRoomFrame": s.refuses_room_frame,
+                    "sessionPersistence": s.session_persistence,
+                    "returnsStableSessionId": s.returns_stable_session_id,
+                    "canRotateSession": s.can_rotate_session,
+                    "streaming": s.streaming,
+                    "cancellationMode": s.cancellation_mode,
+                    "replyQuote": s.reply_quote,
+                    "attachments": s.attachments,
+                    "toolApprovals": s.tool_approvals,
+                    "isolatedDelegation": s.isolated_delegation,
+                    "autonomousToolCalling": s.autonomous_tool_calling
+                }
+            });
+            if let Some(url) = get_catalog_entry(s.platform_id).and_then(|c| c.native_web_url.as_ref()) {
+                obj["nativeWebUrl"] = json!(url);
+            }
+            obj
+        })
+        .collect();
+
+    json!({
+        "ok": true,
+        "simulatedOnly": true,
+        "realLoginStatus": "pending_user_authorization",
+        "honestNotice": HONEST_SIMULATION_NOTICE,
+        "codexAppServerReference": {
+            "docsUrl": CODEX_APP_SERVER_DOCS_URL,
+            "windowsWslIssueUrl": CODEX_WINDOWS_WSL_REFRESH_ISSUE_URL,
+            "platformInferenceGuard": CODEX_PLATFORM_INFERENCE_GUARD,
+            "realAuthorizedBlankMacThreadVerified": false
+        },
+        "contracts": contracts
+    })
+}

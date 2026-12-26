@@ -26,6 +26,7 @@ import {
   detectSameOriginServerUrl,
   dispatchToHubBots,
   editHubMessage,
+  executeHubConnectorRun,
   fetchAccountPolicy,
   fetchConversationPreviews,
   fetchConversationSnapshot,
@@ -37,6 +38,7 @@ import {
   fetchWorkspaceContacts,
   HubClientError,
   issueHubWsTicket,
+  listHubCloudConnectors,
   loginWithHubUser,
   logoutHubUser,
   normalizeServerUrl,
@@ -50,6 +52,7 @@ import {
   type HubAuthMeResult,
   type HubAuthParams,
   type HubBotRouteReceipt,
+  type HubCloudConnectorView,
   type HubCollaborationImpact,
   type HubConversationPreview,
   type HubConversationView,
@@ -151,6 +154,7 @@ export interface ScopedHubData {
   readonly cursorsByConversationId: Record<string, string>
   readonly bots: readonly HubBotDirectoryItem[]
   readonly nodes: readonly HubExecutionNodeStatus[]
+  readonly connectors?: readonly HubCloudConnectorView[]
   readonly policy: HubAccountCollaborationPolicy | null
   readonly workspaceContacts: readonly WorkspaceContactGrant[]
   readonly delegations: readonly HubDelegationView[]
@@ -194,6 +198,7 @@ export function createEmptyScopedHubData(hubId: string, accountId: string): Scop
     cursorsByConversationId: {},
     bots: [],
     nodes: [],
+    connectors: [],
     policy: null,
     workspaceContacts: [],
     delegations: [],
@@ -1472,21 +1477,31 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       try {
         const shouldFetchUserAuth =
           Boolean(profile.userAuthEnabled) || session.authMode === 'user_password'
-        const [previews, bots, nodes, policy, workspaceContacts, delegations, authMe, authDevicesRes] =
-          await runAuthed(async (auth) =>
-            Promise.all([
-              fetchConversationPreviews(auth),
-              fetchDirectoryBots(auth),
-              fetchExecutionNodes(auth),
-              fetchAccountPolicy(auth),
-              fetchWorkspaceContacts(auth),
-              fetchHubDelegations(auth),
-              shouldFetchUserAuth ? fetchHubAuthMe(auth).catch(() => null) : Promise.resolve(null),
-              shouldFetchUserAuth
-                ? fetchHubAuthDevices(auth).catch(() => null)
-                : Promise.resolve(null)
-            ])
-          )
+        const [
+          previews,
+          bots,
+          nodes,
+          policy,
+          workspaceContacts,
+          delegations,
+          connectors,
+          authMe,
+          authDevicesRes
+        ] = await runAuthed(async (auth) =>
+          Promise.all([
+            fetchConversationPreviews(auth),
+            fetchDirectoryBots(auth),
+            fetchExecutionNodes(auth),
+            fetchAccountPolicy(auth),
+            fetchWorkspaceContacts(auth),
+            fetchHubDelegations(auth),
+            listHubCloudConnectors(auth, true).catch(() => [] as HubCloudConnectorView[]),
+            shouldFetchUserAuth ? fetchHubAuthMe(auth).catch(() => null) : Promise.resolve(null),
+            shouldFetchUserAuth
+              ? fetchHubAuthDevices(auth).catch(() => null)
+              : Promise.resolve(null)
+          ])
+        )
 
         const currentScoped = get().scopedData[makeHubScopeKey(hubId, accountId)]
         const existingConvId = currentScoped?.activeConversationId
@@ -1500,6 +1515,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           previews,
           bots,
           nodes,
+          connectors,
           policy,
           workspaceContacts,
           delegations,
@@ -1879,6 +1895,55 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             )
           }
         })
+
+        // Trigger enrolled Hub cloud connector runs (e.g. Gemini / Qwen / Doubao / Hermes / DS-Bot)
+        // for DM bots or explicitly @mentioned group bots without breaking synthetic fixtures.
+        const enrolledConnectors = (scoped.connectors ?? []).filter(
+          (c) => !c.revoked && c.hasCredential !== false
+        )
+        const matchingCloudTargets = targetRoutes
+          .map((route) => ({
+            route,
+            connector: enrolledConnectors.find(
+              (c) =>
+                c.providerId === route.providerId &&
+                c.accountId === route.accountId &&
+                c.botId === route.botId
+            )
+          }))
+          .filter((item): item is { route: BotRouteTuple; connector: HubCloudConnectorView } =>
+            Boolean(item.connector)
+          )
+
+        if (matchingCloudTargets.length > 0) {
+          void Promise.allSettled(
+            matchingCloudTargets.map(({ route, connector }) =>
+              runAuthed((auth) =>
+                executeHubConnectorRun(auth, {
+                  connectorId: connector.connectorId,
+                  providerId: route.providerId,
+                  accountId: route.accountId,
+                  botId: route.botId,
+                  conversationId,
+                  prompt: cleanText
+                })
+              ).then(async () => {
+                await get().selectConversation(conversationId)
+              })
+            )
+          ).then((results) => {
+            for (const res of results) {
+              if (res.status === 'rejected') {
+                const err = res.reason
+                const msg =
+                  err instanceof HubClientError
+                    ? err.friendlyMessage
+                    : '云端连接器执行失败，请检查配置或重试'
+                pushNotice('error', msg)
+              }
+            }
+          })
+        }
         return { ok: true }
       } catch (err) {
         if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {

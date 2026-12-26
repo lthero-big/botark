@@ -60,6 +60,9 @@ import {
   type MutationResult,
   type OfflineConflictOutcome,
   type OfflineMessageMutation,
+  type OfflineQueueReplayItem,
+  type OfflineQueueReplayItemOutcome,
+  type OfflineQueueReplayResult,
   type PairingChallengeView,
   type ParticipantKind,
   type ParticipantRole,
@@ -88,6 +91,7 @@ import {
 } from './id.ts'
 import { assertNoSecrets } from './secretGuard.ts'
 import type {
+  BotConversationCursor,
   DelegationResponse,
   DelegationTraceHop
 } from '../../shared/hub/types.ts'
@@ -108,6 +112,7 @@ import {
   type PersistedDelegationApproval,
   type PersistedDelegationGuardState,
   type PersistedDelegationIdempotencyEntry,
+  type PersistedHubRoomMemory,
   type SecurityAuditAction,
   type SecurityAuditEntry,
   type SecurityAuditReason,
@@ -393,7 +398,9 @@ function createEmptyEventLog(): EventLogSnapshot {
     bots: [],
     executionNodes: [],
     delegations: [],
-    workspaceGrants: []
+    workspaceGrants: [],
+    botCursors: {},
+    roomMemories: {}
   }
 }
 
@@ -560,7 +567,11 @@ export class HubStore {
               hopsByCorrelation: raw.delegationGuardState.hopsByCorrelation ?? {},
               idempotencyRecords: raw.delegationGuardState.idempotencyRecords ?? {}
             }
-          : { traceByCorrelation: {}, hopsByCorrelation: {}, idempotencyRecords: {} }
+          : { traceByCorrelation: {}, hopsByCorrelation: {}, idempotencyRecords: {} },
+      botCursors:
+        raw.botCursors && typeof raw.botCursors === 'object' ? raw.botCursors : {},
+      roomMemories:
+        raw.roomMemories && typeof raw.roomMemories === 'object' ? raw.roomMemories : {}
     }
   }
 
@@ -2821,6 +2832,61 @@ export class HubStore {
 
     const key = convCompositeKey(tenantId, input.conversationId)
     const convMessages = (this.logState.messagesByConversation[key] ??= [])
+    const contentSha256 = sha256Hex(text)
+
+    // Strict Message-ID idempotent deduplication (handles disconnect/retry with client-chosen messageId)
+    let explicitMessageId: string | undefined
+    if (input.messageId !== undefined) {
+      const trimmedId = input.messageId.trim()
+      if (!isValidEntityId(trimmedId)) {
+        throw new HubError('INVALID_INPUT', 'Invalid messageId format', 400)
+      }
+      explicitMessageId = trimmedId
+      const existingById = convMessages.find((m) => m.messageId === trimmedId)
+      if (existingById) {
+        const sameAuthor = existingById.authorId === ctx.actorId
+        const initialRevSlot = existingById.revisions[0]?.contentSlotId
+        const initialRevText = initialRevSlot ? this.stores.content.get(initialRevSlot) : null
+        const matchesCurrentOrInitialContent =
+          existingById.audit.contentSha256 === contentSha256 ||
+          (initialRevText !== null && sha256Hex(initialRevText) === contentSha256)
+        const samePayload =
+          matchesCurrentOrInitialContent &&
+          (existingById.threadId ?? null) === (input.threadId ?? null) &&
+          (existingById.parentMessageId ?? null) === (input.parentMessageId ?? null) &&
+          (existingById.replyToMessageId ?? null) === (input.replyToMessageId ?? null)
+        if (!sameAuthor || !samePayload) {
+          throw new HubError(
+            'IDEMPOTENCY_CONFLICT',
+            `messageId "${trimmedId}" was already committed with different content or author`,
+            409
+          )
+        }
+        const origEvent = this.logState.events.find((e) => e.eventId === existingById.audit.createdEventId)
+        const hydratedExisting = this.hydrateMessage(existingById)
+        return {
+          data: hydratedExisting,
+          event: origEvent
+            ? clone(origEvent)
+            : {
+                eventId: existingById.audit.createdEventId,
+                tenantId,
+                logSeq: this.logState.latestLogSeq,
+                conversationId: conv.conversationId,
+                conversationSeq: existingById.seq,
+                type: 'message.created',
+                actorId: existingById.authorId,
+                deviceId: existingById.authorDeviceId,
+                occurredAtMs: existingById.createdAtMs,
+                visibility: clone(existingById.visibility),
+                payload: { messageId: existingById.messageId }
+              },
+          deduplicated: true,
+          ...(routingReceipts ? { routingReceipts } : {})
+        }
+      }
+    }
+
     if (input.replyToMessageId && !convMessages.some((m) => m.messageId === input.replyToMessageId)) {
       throw new HubError('NOT_FOUND', `replyToMessageId not found: ${input.replyToMessageId}`, 404)
     }
@@ -2830,9 +2896,8 @@ export class HubStore {
 
     conv.latestSeq += 1
     conv.updatedAtMs = nowMs
-    const messageId = createMessageId(nowMs)
+    const messageId = explicitMessageId ?? createMessageId(nowMs)
     const contentSlotId = `slot_msg_${generateUuidV7(nowMs)}`
-    const contentSha256 = sha256Hex(text)
 
     // Store raw body strictly in `ErasableContentStore`; `EventLogStore` holds slot ID only!
     this.stores.content.put(contentSlotId, text)
@@ -5257,5 +5322,186 @@ export class HubStore {
     })
     this.persistAll()
     return result
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-Bot Incremental Cursors, Persisted Hub RoomMemory & Offline Queue Replay
+  // ---------------------------------------------------------------------------
+
+  getBotConversationCursor(
+    ctx: RequestContext,
+    conversationId: string,
+    botRouteKey: string
+  ): BotConversationCursor | null {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+    const composite = `${tenantId}::${conversationId}::${botRouteKey}`
+    const existing = this.logState.botCursors?.[composite]
+    return existing ? clone(existing) : null
+  }
+
+  saveBotConversationCursor(
+    ctx: RequestContext,
+    conversationId: string,
+    botRouteKey: string,
+    cursor: BotConversationCursor
+  ): BotConversationCursor {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+    const composite = `${tenantId}::${conversationId}::${botRouteKey}`
+    const storeMap = (this.logState.botCursors ??= {})
+    storeMap[composite] = clone(cursor)
+    this.persistEventLog()
+    return clone(cursor)
+  }
+
+  getPersistedRoomMemory(
+    ctx: RequestContext,
+    conversationId: string
+  ): PersistedHubRoomMemory | null {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+    const composite = convCompositeKey(tenantId, conversationId)
+    const existing = this.logState.roomMemories?.[composite]
+    return existing ? clone(existing) : null
+  }
+
+  savePersistedRoomMemory(
+    ctx: RequestContext,
+    conversationId: string,
+    memory: PersistedHubRoomMemory
+  ): PersistedHubRoomMemory {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+    const composite = convCompositeKey(tenantId, conversationId)
+    const map = (this.logState.roomMemories ??= {})
+    map[composite] = clone(memory)
+    this.persistEventLog()
+    return clone(memory)
+  }
+
+  /**
+   * Replays an offline client mutation queue (message creates, edits, retracts)
+   * idempotently in order, returning per-item outcomes and a fresh opaque `resumeCursor`
+   * so disconnected DM & group clients recover cleanly with zero duplicate messages.
+   */
+  replayOfflineQueue(
+    ctx: RequestContext,
+    conversationId: string,
+    items: readonly OfflineQueueReplayItem[]
+  ): OfflineQueueReplayResult {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+
+    const outcomes: OfflineQueueReplayItemOutcome[] = []
+
+    for (const item of items) {
+      try {
+        if (item.kind === 'create') {
+          const posted = this.postMessage(ctx, {
+            conversationId,
+            ...(item.messageId ? { messageId: item.messageId } : {}),
+            idempotencyKey: item.idempotencyKey,
+            text: item.text,
+            ...(item.threadId ? { threadId: item.threadId } : {}),
+            ...(item.parentMessageId ? { parentMessageId: item.parentMessageId } : {}),
+            ...(item.replyToMessageId ? { replyToMessageId: item.replyToMessageId } : {}),
+            ...(item.visibility ? { visibility: item.visibility } : {})
+          })
+          outcomes.push({
+            mutationId: item.mutationId,
+            kind: 'create',
+            status: posted.deduplicated ? 'deduplicated' : 'applied',
+            messageId: posted.data.messageId,
+            seq: posted.data.seq,
+            version: posted.data.version
+          })
+        } else {
+          const res = this.applyOfflineMutation(ctx, {
+            mutationId: item.mutationId,
+            idempotencyKey: item.idempotencyKey,
+            conversationId,
+            messageId: item.messageId,
+            kind: item.kind,
+            baseVersion: item.baseVersion,
+            ...(item.kind === 'edit' ? { nextText: item.nextText } : {}),
+            ...(item.kind === 'retract' && item.reason ? { reason: item.reason } : {})
+          })
+          if (res.status === 'applied') {
+            outcomes.push({
+              mutationId: item.mutationId,
+              kind: item.kind,
+              status: 'applied',
+              messageId: item.messageId,
+              version: res.nextVersion
+            })
+          } else if (res.status === 'deduplicated') {
+            outcomes.push({
+              mutationId: item.mutationId,
+              kind: item.kind,
+              status: 'deduplicated',
+              messageId: item.messageId,
+              version: res.currentVersion
+            })
+          } else if (res.status === 'rejected_tombstoned') {
+            outcomes.push({
+              mutationId: item.mutationId,
+              kind: item.kind,
+              status: 'rejected_tombstoned',
+              messageId: item.messageId,
+              errorCode: 'DELETED_CONFLICT',
+              errorMessage: res.reason
+            })
+          } else {
+            outcomes.push({
+              mutationId: item.mutationId,
+              kind: item.kind,
+              status: 'conflict_version_mismatch',
+              messageId: item.messageId,
+              currentVersion: res.currentVersion,
+              ...(res.serverText !== undefined ? { serverText: res.serverText } : {}),
+              errorCode: 'VERSION_CONFLICT'
+            })
+          }
+        }
+      } catch (error) {
+        if (error instanceof HubError && error.code === 'IDEMPOTENCY_CONFLICT') {
+          outcomes.push({
+            mutationId: item.mutationId,
+            kind: item.kind,
+            status: 'idempotency_conflict',
+            ...(item.kind === 'create' && item.messageId ? { messageId: item.messageId } : {}),
+            errorCode: error.code,
+            errorMessage: error.message
+          })
+        } else {
+          outcomes.push({
+            mutationId: item.mutationId,
+            kind: item.kind,
+            status: 'error',
+            errorCode: error instanceof HubError ? error.code : 'INTERNAL_ERROR',
+            errorMessage: error instanceof Error ? error.message : String(error)
+          })
+        }
+      }
+    }
+
+    const snap = this.getConversationSnapshot(ctx, conversationId)
+    return {
+      conversationId,
+      resumeCursor: snap.resumeCursor,
+      latestSeq: snap.conversation.latestSeq,
+      outcomes
+    }
   }
 }
