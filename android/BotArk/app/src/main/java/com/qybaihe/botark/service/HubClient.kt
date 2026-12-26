@@ -1,0 +1,189 @@
+package com.qybaihe.botark.service
+
+import java.io.IOException
+import java.util.UUID
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+internal const val PROTOCOL = "hub-protocol/1.0"
+internal fun versionNumber(value: String): Long {
+    val parts = value.split('.')
+    require(parts.size == 3 && parts.all { it.matches(Regex("0|[1-9][0-9]{0,2}")) })
+    return parts.fold(0L) { total, part -> total * 1000 + part.toLong() }
+}
+
+@Serializable internal data class HubProfile(val hubId: String, val accountId: String,
+    val displayName: String, val endpointUrl: String, val workspace: String? = null) {
+    init {
+        require(listOf(hubId, accountId).all { it.matches(Regex("[a-zA-Z0-9_.@-]{1,128}")) })
+        require(workspace == null || workspace.matches(Regex("[a-zA-Z0-9_.-]{1,128}")))
+        val url = endpointUrl.toHttpUrl()
+        require(displayName.isNotBlank() && safeUrl(url) && url.encodedPath == "/" && url.query == null)
+    }
+    val key get() = "$hubId::$accountId"
+}
+@Serializable internal data class Grant(val deviceId: String, val fingerprint: String, val token: String,
+    val refresh: String, val expires: Long)
+@Serializable internal data class Pending(val room: String, val text: String, val id: String = UUID.randomUUID().toString())
+@Serializable internal data class HubState(
+    val profile: HubProfile, val grant: Grant? = null, val queue: List<Pending> = emptyList(),
+    val previews: JsonArray = JsonArray(emptyList()), val history: Map<String, JsonObject> = emptyMap(),
+    val cachedAt: Long = 0, val blocked: Boolean = false
+)
+
+internal class Revoked : IOException()
+internal fun JsonObject.field(name: String) = getValue(name).jsonPrimitive.content
+internal fun interface HubPort {
+    fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject
+}
+
+internal class HttpsHub(
+    private val http: okhttp3.OkHttpClient = secureClient().retryOnConnectionFailure(false).build()
+) : HubPort {
+    override fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject {
+        val url = profile.endpointUrl.toHttpUrl().newBuilder().addPathSegments("api/hub/v1")
+        path.split('/').forEach { url.addPathSegment(it) }
+        val builder = Request.Builder().url(url.build())
+        bearer?.let { builder.header("Authorization", "Bearer $it") }
+        id?.let { builder.header("Idempotency-Key", it) }
+        body?.let {
+            builder.header("X-Hub-Timestamp", System.currentTimeMillis().toString())
+                .header("X-Hub-Nonce", UUID.randomUUID().toString())
+                .post(it.toString().toRequestBody("application/json".toMediaType()))
+        }
+        return http.newCall(builder.build()).execute().use { response ->
+            val source = response.body!!.source()
+            require(!source.request(4L * 1024 * 1024 + 1))
+            val data = Json.parseToJsonElement(source.readUtf8()).jsonObject
+            if (data["code"]?.jsonPrimitive?.content?.lowercase() in setOf("device_revoked", "credential_revoked")) throw Revoked()
+            if (!response.isSuccessful || data["ok"]?.jsonPrimitive?.booleanOrNull != true) throw IOException()
+            data
+        }
+    }
+}
+
+// One serialized owner per namespace. Never resolve a mutable "current Hub" inside an operation.
+internal class HubClient(initial: HubState, private val port: HubPort, private val version: String,
+    private val now: () -> Long = System::currentTimeMillis, private val persist: (HubState) -> Unit) {
+    @Volatile var state = initial
+        private set
+    private val profile get() = state.profile
+    private fun save(next: HubState) {
+        persist(next)
+        state = next
+    }
+
+    private fun call(path: String, token: String? = null, body: JsonObject? = null, id: String? = null) =
+        try { port.request(profile, path, token, body, id) }
+        catch (e: Revoked) {
+            state = HubState(profile)
+            persist(state)
+            throw e
+        }
+
+    @Synchronized fun probe(): String {
+        val start = now()
+        val hello = call("health")
+        val protocol = hello["protocolVersion"]?.jsonPrimitive?.content
+        val minimum = hello["minClientVersion"]?.jsonPrimitive?.content
+        val compatible = protocol == PROTOCOL && hello["hubId"]?.jsonPrimitive?.content == profile.hubId &&
+            minimum != null && runCatching { versionNumber(minimum) <= versionNumber(version) }.getOrDefault(false)
+        val blocked = !compatible
+        if (state.blocked != blocked) save(state.copy(blocked = blocked))
+        return "${protocol ?: "未知协议"} · ${now() - start} ms" +
+            if (compatible) "" else " · 身份或版本不兼容，需升级（最低 ${minimum ?: "未知"}）"
+    }
+
+    private fun accept(data: JsonObject, previous: Grant?) {
+        val device = data.getValue("device").jsonObject
+        require(device.field("accountId") == profile.accountId)
+        val grant = Grant(device.field("deviceId"), device.field("deviceKeyFingerprint"),
+            data.field("accessToken"), data.field("refreshToken"), device.field("accessExpiresAtMs").toLong())
+        require(grant.expires - now() in 1..900_000 && grant.token.isNotBlank() && grant.refresh.isNotBlank())
+        require(grant.deviceId.isNotBlank() && grant.fingerprint.isNotBlank())
+        if (previous != null) require(grant.deviceId == previous.deviceId && grant.fingerprint == previous.fingerprint)
+        save(state.copy(grant = grant))
+    }
+
+    @Synchronized fun rename(name: String) {
+        save(state.copy(profile = profile.copy(displayName = name)))
+    }
+
+    @Synchronized fun setWorkspace(workspace: String?) {
+        save(state.copy(profile = state.profile.copy(workspace = workspace)))
+    }
+
+    @Synchronized fun pair(ticket: String) {
+        require(ticket.isNotBlank() && state.grant == null)
+        probe()
+        check(!state.blocked)
+        accept(call("pairing/complete", body = buildJsonObject {
+            put("pairingToken", ticket)
+            put("deviceName", "BotArk Android")
+            put("platform", "android")
+            putJsonArray("requestedScopes") { add("sync:read"); add("sync:write") }
+        }), null)
+    }
+
+    private fun token(): String {
+        val grant = checkNotNull(state.grant)
+        if (grant.expires - now() !in 5_001..900_000) {
+            val start = now()
+            val body = buildJsonObject {
+                put("refreshToken", grant.refresh)
+                put("deviceId", grant.deviceId)
+                put("publicKeyFingerprint", grant.fingerprint)
+            }
+            val result = try { call("sessions/refresh", body = body) }
+            catch (e: java.net.SocketTimeoutException) {
+                if (now() - start !in 0..15_000 || state.grant != grant) throw e
+                call("sessions/refresh", body = body)
+            }
+            accept(result, grant)
+        }
+        return state.grant!!.token
+    }
+
+    @Synchronized fun enqueue(room: String, text: String) {
+        check(state.grant != null && !state.blocked && text.isNotBlank() && text.length <= 16000)
+        require(state.previews.any { it.jsonObject.field("conversationId") == room })
+        save(state.copy(queue = state.queue + Pending(room, text)))
+    }
+
+    @Synchronized fun sync(room: String? = null) {
+        probe()
+        if (state.blocked) return
+        val previews = call("conversations/previews", token()).getValue("previews").jsonArray
+        require(previews.size <= 2000)
+        val ids = previews.map { item ->
+            val preview = item.jsonObject
+            require(preview.field("title").length <= 1024 && preview.field("unreadCount").toLong() >= 0)
+            preview.field("conversationId").also { require(it.matches(Regex("[A-Za-z0-9_:-]+"))) }
+        }.toSet()
+        require(ids.size == previews.size)
+        val history = state.history.filter { (id, value) ->
+            id in ids && now() - (value["cachedAt"]?.jsonPrimitive?.longOrNull ?: 0L) in 0..86400000
+        }
+        save(state.copy(previews = previews, history = history, cachedAt = now()))
+        for (msg in state.queue) {
+            check(msg.room in ids && msg.room.matches(Regex("[A-Za-z0-9_:-]+")))
+            call("conversations/${msg.room}/messages", token(), buildJsonObject { put("text", msg.text) }, msg.id)
+            save(state.copy(queue = state.queue.drop(1)))
+        }
+        if (room != null && room in ids) {
+            require(room.matches(Regex("[A-Za-z0-9_:-]+")))
+            val snapshot = call("conversations/$room/snapshot", token())
+            require(snapshot.getValue("messages").jsonArray.all {
+                val message = it.jsonObject
+                message.field("conversationId") == room && message.field("authorId").isNotBlank() &&
+                    message.field("text").length <= 1_000_000
+            })
+            val cached = JsonObject(snapshot + ("cachedAt" to JsonPrimitive(now())))
+            save(state.copy(history = state.history + (room to cached)))
+        }
+    }
+}

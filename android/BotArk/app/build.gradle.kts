@@ -73,6 +73,10 @@ android {
 
     defaultConfig {
         applicationId = "com.qybaihe.botark"
+        val legacy = providers.gradleProperty("allowInsecureLegacyLan").orNull == "I_ACCEPT_PLAINTEXT_RISK"
+        manifestPlaceholders["legacyLan"] = legacy
+        manifestPlaceholders["networkPolicy"] = if (legacy) "@null" else "@xml/network_policy"
+        buildConfigField("boolean", "LEGACY_LAN", legacy.toString())
         minSdk = 26
         targetSdk = 35
         versionCode = packageVersionCode

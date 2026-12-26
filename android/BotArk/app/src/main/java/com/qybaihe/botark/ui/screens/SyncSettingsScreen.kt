@@ -137,6 +137,9 @@ fun SyncSettingsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 92.dp)
         ) {
+            HubPanel()
+            UpdatePanel()
+            ReadingSettings(state)
             // Signature Obsidian Hardware Bridge Hero Card
             val heroShape = RoundedCornerShape(20.dp)
             Box(
