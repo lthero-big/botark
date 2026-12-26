@@ -556,7 +556,14 @@ export class CloudConnectorRuntime {
     if (!run || run.tenantId !== tenantId) {
       return { accepted: true, requestId: input.requestId, alreadyFinished: true }
     }
-    if (run.ownerId !== ctx.actorId && run.accountId !== (ctx.accountId?.trim() || ctx.actorId)) {
+    const callerOwnerId = ctx.actorId?.trim() || ''
+    const callerAccountId = ctx.accountId?.trim() || ''
+    if (
+      !callerOwnerId ||
+      !callerAccountId ||
+      run.ownerId !== callerOwnerId ||
+      run.accountId !== callerAccountId
+    ) {
       throw new CloudConnectorError('FORBIDDEN', 'Cannot cancel a run owned by another principal', 403)
     }
     if (input.connectorId && run.connectorId !== input.connectorId) {
@@ -599,11 +606,18 @@ export class CloudConnectorRuntime {
     if (!prompt) {
       throw new CloudConnectorError('INVALID_INPUT', 'Prompt text must not be empty', 400)
     }
+    const conversationId = input.conversationId?.trim() || ''
+    if (!conversationId) {
+      throw new CloudConnectorError('INVALID_INPUT', 'conversationId is required', 400)
+    }
 
     const catalog = getCatalogEntry(input.providerId)
     if (!catalog) {
       throw new CloudConnectorError('INVALID_INPUT', `Unknown providerId: ${input.providerId}`, 400)
     }
+
+    // Verify caller is an active member of conversationId BEFORE unsealing secrets or making upstream calls
+    this.store.getConversationSnapshot(ctx, conversationId)
 
     // T4 and unapproved T2 platforms MUST route to an online authorized desktop node (never cloud)
     if (!catalog.canEnrollInHub) {
@@ -674,7 +688,9 @@ export class CloudConnectorRuntime {
         Boolean(callerStatus.workspaceId) &&
         callerStatus.workspaceId === targetStatus.workspaceId &&
         !callerStatus.denied.includes('DIRECTORY') &&
-        !targetStatus.denied.includes('DIRECTORY')
+        !targetStatus.denied.includes('DIRECTORY') &&
+        !callerStatus.denied.includes('DELEGATE') &&
+        !targetStatus.denied.includes('DELEGATE')
 
       const visibleForCaller = this.store
         .listVisibleBots(ctx, { providerId: authoritative.providerId })
@@ -684,13 +700,14 @@ export class CloudConnectorRuntime {
             b.route.providerId === authoritative.providerId &&
             b.route.accountId === targetAccountId &&
             b.route.botId === authoritative.botId &&
-            b.enabled
+            b.enabled &&
+            b.acceptsDelegation === true
         )
 
       if (!canCollaborate || !visibleForCaller) {
         throw new CloudConnectorError(
           'FORBIDDEN',
-          'Cross-account connector execution denied (target account is isolated or outside shared workspace)',
+          'Cross-account connector execution denied (target account is isolated, DELEGATE denied, or bot does not accept delegation)',
           403
         )
       }
@@ -1299,6 +1316,36 @@ export class CloudConnectorRuntime {
         redactedSecretCount: verdict.trimmedContext.redactedSecretCount,
         auditId: verdict.audit.auditId
       }
+      const dispatchedAtMs = this.now()
+      const dispatchedResponse: DelegationResponse = {
+        requestId,
+        correlationId,
+        delegationConversationId: input.sourceConversationId,
+        status: 'queued',
+        targetBotId: targetBotKey,
+        summary: `Dispatched to authorized desktop execution node (${input.targetRoute.providerId})`,
+        completedAtMs: dispatchedAtMs,
+        provenance: {
+          attributedToBotId: targetBotKey,
+          attributedDisplayName: created.delegation.targetDisplayName,
+          attributedPlatformId: input.targetRoute.providerId,
+          attributedAccountLabel: input.targetRoute.accountId,
+          impersonationForbidden: true,
+          verifiedAtMs: dispatchedAtMs
+        }
+      }
+      this.store.recordPersistedDelegationGuardState({
+        correlationId,
+        nextTrace: verdict.nextTrace,
+        nextChainHopCount: verdict.nextChainHopCount,
+        scopedIdempotencyKey: verdict.scopedIdempotencyKey,
+        idempotencyRecord: {
+          requestId,
+          payloadFingerprint: verdict.taskFingerprint,
+          response: dispatchedResponse,
+          cachedResult: dispatchedResult as unknown as Record<string, unknown>
+        }
+      })
       return dispatchedResult
     }
 

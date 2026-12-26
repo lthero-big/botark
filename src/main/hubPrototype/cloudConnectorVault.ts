@@ -740,6 +740,9 @@ export function classifyIpAddress(rawIp: string): 'public' | 'loopback' | 'block
       const embeddedV4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`
       return classifyIpAddress(embeddedV4)
     }
+    if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001) return 'blocked' // 64:ff9b:1::/48 RFC 8215 Local-Use NAT64
+    if (h0 === 0x2002) return 'blocked' // 2002::/16 6to4 IPv4-embedding transition prefix
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return 'blocked' // 100::/64 RFC 6666 Discard-Only
     if ((h0 & 0xffc0) === 0xfe80) return 'blocked' // fe80::/10 link-local
     if ((h0 & 0xffc0) === 0xfec0) return 'blocked' // fec0::/10 deprecated site-local
     if ((h0 & 0xfe00) === 0xfc00) return 'blocked' // fc00::/7 ULA (includes fd00:ec2::254)
@@ -1470,10 +1473,11 @@ export class CloudConnectorVault {
     actor: VaultActorContext,
     options: { includeRevoked?: boolean } = {}
   ): CloudConnectorPublicView[] {
+    if (!actor.ownerId?.trim() || !actor.accountId?.trim()) return []
     const out: CloudConnectorPublicView[] = []
     for (const record of this.records.values()) {
       if (record.tenantId !== actor.tenantId) continue
-      if (record.ownerId !== actor.ownerId && record.accountId !== actor.accountId) continue
+      if (record.ownerId !== actor.ownerId || record.accountId !== actor.accountId) continue
       if (!options.includeRevoked && record.revoked) continue
       out.push(this.toPublicView(record))
     }

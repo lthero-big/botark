@@ -806,4 +806,224 @@ describe('Stage 6 Adversarial Security Regression Suite (RHEA-655 Round 1 Rework
       await stub.close()
     }
   })
+
+  it('PoC #6 (Round 2 Patch): blocks DELEGATE-denied / acceptsDelegation=false / non-member conversationId in executeConnectorRun, enforces fail-closed cancelRun & listConnectors, blocks IPv6 transition prefixes, and persists desktop_node_dispatched idempotency', async () => {
+    // 1. IPv6 transition/reserved prefixes hard-rejected with 400 UNSAFE_ENDPOINT (even with allowLoopback=true)
+    const ipv6TransitionUrls = [
+      'https://[64:ff9b:1::127.0.0.1]',
+      'https://[2002:7f00:0001::1]',
+      'https://[2002:a9fe:a9fe::1]',
+      'https://[100::1]'
+    ]
+    for (const url of ipv6TransitionUrls) {
+      expect(() =>
+        validateConnectorEndpointUrl(url, { allowLoopback: false, label: 'IPv6 transition check' })
+      ).toThrowError(/must not target/i)
+      expect(() =>
+        validateConnectorEndpointUrl(url, { allowLoopback: true, label: 'IPv6 transition check' })
+      ).toThrowError(/must not target/i)
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'botark-poc6-'))
+    dirsToClean.push(dir)
+    const masterKey = generateMasterKeyBase64Url()
+    const fetchSpy = vi.fn(async () => new Response('should-never-run', { status: 200 }))
+
+    const store = new HubStore({ hubId: 'hub-r2', dirPath: dir, encryptionKeyBase64Url: masterKey })
+    const vault = new CloudConnectorVault({
+      hubId: 'hub-r2',
+      dirPath: dir,
+      encryptionKeyBase64Url: masterKey,
+      allowLoopbackEndpoints: true
+    })
+    const runtime = new CloudConnectorRuntime({
+      store,
+      vault,
+      fetchImpl: fetchSpy as unknown as typeof fetch
+    })
+
+    const ctxA = { tenantId: 'default', accountId: 'acct_a', actorId: 'usr_a', deviceId: 'dev_a' }
+    const ctxB = { tenantId: 'default', accountId: 'acct_b', actorId: 'usr_b', deviceId: 'dev_b' }
+    const ctxSameOwnerDiffAcc = { tenantId: 'default', accountId: 'acct_other', actorId: 'usr_a', deviceId: 'dev_o1' }
+    const ctxDiffOwnerSameAcc = { tenantId: 'default', accountId: 'acct_a', actorId: 'usr_other', deviceId: 'dev_o2' }
+
+    // Set A & B into shared_workspace; B explicitly denies DELEGATE
+    store.setAccountCollaborationPolicy(ctxA, {
+      providerId: 'gemini',
+      accountAlias: 'Alice',
+      collaborationMode: 'shared_workspace',
+      workspaceId: 'ws_r2'
+    })
+    store.setAccountCollaborationPolicy(ctxB, {
+      providerId: 'gemini',
+      accountAlias: 'Bob',
+      collaborationMode: 'shared_workspace',
+      workspaceId: 'ws_r2',
+      denied: ['DELEGATE']
+    })
+
+    const connA = runtime.enrollConnector(ctxA, {
+      providerId: 'gemini',
+      botId: 'alice-gem',
+      secret: { apiKey: 'AIzaSyRound2AliceKey1234567' },
+      config: { baseUrl: 'http://127.0.0.1:19991' }
+    })
+    const connB = runtime.enrollConnector(ctxB, {
+      providerId: 'gemini',
+      botId: 'bob-gem',
+      secret: { apiKey: 'AIzaSyRound2BobKey123456789' },
+      config: { baseUrl: 'http://127.0.0.1:19992' }
+    })
+
+    const convA = store.createConversation(ctxA, {
+      kind: 'group',
+      title: 'Alice Conv',
+      participants: [{ participantId: 'usr_a', kind: 'human', role: 'owner', displayName: 'Alice' }]
+    }).data
+    const convB = store.createConversation(ctxB, {
+      kind: 'group',
+      title: 'Bob Private Conv',
+      participants: [{ participantId: 'usr_b', kind: 'human', role: 'owner', displayName: 'Bob' }]
+    }).data
+
+    // 2. Same shared_workspace teammate with denied:['DELEGATE'] -> executeConnectorRun MUST reject 403 FORBIDDEN (0 fetch calls)
+    await expect(
+      runtime.executeConnectorRun(ctxA, {
+        connectorId: connB.connectorId,
+        providerId: 'gemini',
+        accountId: 'acct_b',
+        botId: 'bob-gem',
+        conversationId: convA.conversationId,
+        prompt: 'should be blocked by DELEGATE deny'
+      })
+    ).rejects.toMatchObject({ code: 'FORBIDDEN', status: 403 })
+    expect(fetchSpy).toHaveBeenCalledTimes(0)
+
+    // 3. Remove DELEGATE deny on B, but set bot acceptsDelegation=false -> MUST STILL reject 403 FORBIDDEN (0 fetch calls)
+    store.setAccountCollaborationPolicy(ctxB, {
+      providerId: 'gemini',
+      accountAlias: 'Bob',
+      collaborationMode: 'shared_workspace',
+      workspaceId: 'ws_r2',
+      denied: []
+    })
+    store.registerBot(ctxB, {
+      providerId: 'gemini',
+      botId: 'bob-gem',
+      displayName: 'Bob No Delegate',
+      locality: 'cloud_bot',
+      onlineStatus: 'online',
+      acceptsDelegation: false,
+      enabled: true
+    })
+    await expect(
+      runtime.executeConnectorRun(ctxA, {
+        connectorId: connB.connectorId,
+        providerId: 'gemini',
+        accountId: 'acct_b',
+        botId: 'bob-gem',
+        conversationId: convA.conversationId,
+        prompt: 'should be blocked by acceptsDelegation=false'
+      })
+    ).rejects.toMatchObject({ code: 'FORBIDDEN', status: 403 })
+    expect(fetchSpy).toHaveBeenCalledTimes(0)
+
+    // 4. Non-member conversationId passed to executeConnectorRun -> MUST reject 403 BEFORE unsealing/fetching (0 fetch calls)
+    await expect(
+      runtime.executeConnectorRun(ctxA, {
+        connectorId: connA.connectorId,
+        providerId: 'gemini',
+        accountId: 'acct_a',
+        botId: 'alice-gem',
+        conversationId: convB.conversationId,
+        prompt: 'non-member conversation check'
+      })
+    ).rejects.toMatchObject({ status: 403 })
+    expect(fetchSpy).toHaveBeenCalledTimes(0)
+
+    // 5. listConnectors & cancelRun fail-closed dual-match: same ownerId diff accountId AND same accountId diff ownerId MUST reject/hide
+    expect(runtime.listConnectors(ctxA)).toHaveLength(1)
+    expect(runtime.listConnectors(ctxSameOwnerDiffAcc)).toEqual([])
+    expect(runtime.listConnectors(ctxDiffOwnerSameAcc)).toEqual([])
+
+    // Seed an active run owned by (usr_a, acct_a) and verify both cross-owner and cross-account cancelRun are rejected 403
+    const activeRunsMap = (runtime as unknown as { activeRuns: Map<string, Record<string, unknown>> }).activeRuns
+    const controller = new AbortController()
+    activeRunsMap.set('run_acl_test', {
+      requestId: 'run_acl_test',
+      tenantId: 'default',
+      ownerId: 'usr_a',
+      accountId: 'acct_a',
+      connectorId: connA.connectorId,
+      conversationId: convA.conversationId,
+      controller,
+      cancelled: false
+    })
+    expect(() => runtime.cancelRun(ctxSameOwnerDiffAcc, { requestId: 'run_acl_test' })).toThrowError(/Cannot cancel/i)
+    expect(() => runtime.cancelRun(ctxDiffOwnerSameAcc, { requestId: 'run_acl_test' })).toThrowError(/Cannot cancel/i)
+    expect(controller.signal.aborted).toBe(false)
+    expect(runtime.cancelRun(ctxA, { requestId: 'run_acl_test' }).alreadyFinished).toBe(false)
+    expect(controller.signal.aborted).toBe(true)
+    activeRunsMap.delete('run_acl_test')
+
+    // 6. desktop_node_dispatched branch persists idempotency record so retry returns deduplicated=true without incrementing chainHopCount
+    store.registerBot(ctxA, {
+      providerId: 'meta-muse',
+      botId: 'alice-muse',
+      displayName: 'Alice Desktop Muse',
+      locality: 'desktop_local_node',
+      executionNodeId: 'node_win_online',
+      onlineStatus: 'online',
+      acceptsDelegation: true
+    })
+    store.reportExecutionNodeStatus(ctxA, {
+      nodeId: 'node_win_online',
+      displayName: 'Alice Desktop',
+      platform: 'windows',
+      status: 'online',
+      exposedBotKeys: ['hub-r2::meta-muse::acct_a::alice-muse']
+    })
+
+    // First attempt requires approval (meta-muse is stateful) -> approve -> dispatch
+    let approvalId = ''
+    try {
+      await runtime.executeControlledDelegation(ctxA, {
+        sourceConversationId: convA.conversationId,
+        targetRoute: { hubId: 'hub-r2', providerId: 'meta-muse', accountId: 'acct_a', botId: 'alice-muse' },
+        requestId: 'desk_req_1',
+        correlationId: 'desk_corr_1',
+        budget: { maxTotalHops: 1 },
+        instruction: 'Open desktop tool'
+      })
+    } catch (err) {
+      approvalId = String((err as { details?: { approvalId?: string } }).details?.approvalId ?? '')
+    }
+    expect(approvalId).toMatch(/^appr_/)
+    store.decideDelegationApprovalTicket(ctxA, approvalId, 'approved')
+
+    const firstDispatch = await runtime.executeControlledDelegation(ctxA, {
+      sourceConversationId: convA.conversationId,
+      targetRoute: { hubId: 'hub-r2', providerId: 'meta-muse', accountId: 'acct_a', botId: 'alice-muse' },
+      requestId: 'desk_req_1',
+      correlationId: 'desk_corr_1',
+      budget: { maxTotalHops: 1 },
+      approvalId,
+      instruction: 'Open desktop tool'
+    })
+    expect(firstDispatch.status).toBe('desktop_node_dispatched')
+    expect(firstDispatch.deduplicated).toBe(false)
+
+    // Retry with same requestId -> MUST return deduplicated=true and NOT increment hop count beyond 1!
+    const retryDispatch = await runtime.executeControlledDelegation(ctxA, {
+      sourceConversationId: convA.conversationId,
+      targetRoute: { hubId: 'hub-r2', providerId: 'meta-muse', accountId: 'acct_a', botId: 'alice-muse' },
+      requestId: 'desk_req_1',
+      correlationId: 'desk_corr_1',
+      budget: { maxTotalHops: 1 },
+      instruction: 'Open desktop tool'
+    })
+    expect(retryDispatch.deduplicated).toBe(true)
+    expect(retryDispatch.status).toBe('desktop_node_dispatched')
+    expect(store.getPersistedDelegationGuardState().hopsByCorrelation.get('desk_corr_1')).toBe(1)
+  })
 })
