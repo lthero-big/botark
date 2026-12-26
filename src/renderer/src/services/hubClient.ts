@@ -1111,3 +1111,86 @@ export function connectHubWebSocket(options: {
     }
   }
 }
+
+export interface HubCloudConnectorCreateInput {
+  readonly providerId: 'gemini' | 'qwen' | 'doubao' | 'hermes' | 'ds-bot'
+  readonly displayName: string
+  readonly locality: 'hub_cloud_connector' | 'hub_private_gateway'
+  readonly binding: 'server_key' | 'private_token'
+  readonly config: {
+    readonly apiKey?: string
+    readonly token?: string
+    readonly baseUrl?: string
+    readonly endpointUrl?: string
+    readonly region?: string
+    readonly model?: string
+    readonly systemInstruction?: string
+  }
+}
+
+export interface HubCloudConnectorCreateResult {
+  readonly connectorId: string
+  readonly providerId: string
+  readonly locality: string
+  readonly state: string
+}
+
+/**
+ * Registers a T1 cloud API or T3 private gateway connector directly on the
+ * authorized BotArk Hub (Stage 6B contract). Credentials are transmitted only
+ * to the authenticated Hub endpoint and are never stored in browser storage.
+ */
+export async function registerHubCloudConnector(
+  auth: HubAuthParams,
+  input: HubCloudConnectorCreateInput
+): Promise<HubCloudConnectorCreateResult> {
+  const normalized = normalizeServerUrl(auth.endpointUrl)
+  if (!normalized.ok) {
+    throw new HubClientError(400, 'INVALID_SERVER_URL', normalized.error)
+  }
+  const base = normalized.endpointUrl
+  const res = await fetch(`${base}/api/hub/v1/connectors`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`
+    },
+    body: JSON.stringify({
+      providerId: input.providerId,
+      displayName: input.displayName,
+      locality: input.locality,
+      binding: input.binding,
+      config: input.config
+    })
+  })
+  const text = await res.text()
+  let data: Record<string, unknown> = {}
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>
+    } catch {
+      data = { message: text }
+    }
+  }
+  if (!res.ok) {
+    const code =
+      typeof data['code'] === 'string'
+        ? data['code']
+        : res.status === 404 || res.status === 501
+          ? 'CLOUD_CONNECTOR_NOT_ENABLED'
+          : `HTTP_${res.status}`
+    const message =
+      res.status === 404 || res.status === 501
+        ? '当前中央服务器尚未启用云端连接器 API（Stage 6B），表单参数已按契约校验，升级 Hub 后端后即可直连生效。'
+        : typeof data['message'] === 'string'
+          ? data['message']
+          : `注册云端连接器失败（HTTP ${res.status}）`
+    throw new HubClientError(res.status, code, message, data)
+  }
+  return {
+    connectorId: String(data['connectorId'] ?? data['id'] ?? `conn_${input.providerId}`),
+    providerId: String(data['providerId'] ?? input.providerId),
+    locality: String(data['locality'] ?? input.locality),
+    state: String(data['state'] ?? 'ready')
+  }
+}

@@ -1,7 +1,7 @@
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { HarkBrowserCard } from '../hark/HarkBrowserCard'
 import { MuseBrowserCard } from '../muse/MuseBrowserCard'
-import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import type { AttachmentMeta, PlatformId } from '@adapters/types'
 import { createId } from '@shared/id'
@@ -17,6 +17,10 @@ import { BotOutboxPanel } from '@/components/outbox/OutboxPanel'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { getPlatformInspector } from '@/components/info/platformInspector'
+import { ContextInspectorDrawer } from '@/components/hub/ContextInspectorDrawer'
+import type { BotContextInspection } from '@/components/hub/types'
+import { platformDisplayName } from '@/lib/conversationExport'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 const OnboardingStage = lazy(() =>
   import('@/components/onboarding/OnboardingGuide').then(({ OnboardingStage }) => ({ default: OnboardingStage }))
 )
@@ -225,6 +229,8 @@ export function ChatArea() {
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
   const activeDocument = useBotStore((s) => s.activeDocument)
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
+  const contextInspectorOpen = useUnifiedSurfaceStore((s) => s.contextInspectorOpen)
+  const setContextInspectorOpen = useUnifiedSurfaceStore((s) => s.setContextInspectorOpen)
   const hasPendingDsBotSecrets = useDsBotSecretsStore((s) => {
     if (bot?.platformId !== 'ds-bot' || !bot.activeAccountId || (bot.selectedAgentId ?? '').startsWith('room:')) return false
     const view = s.byAccount[bot.activeAccountId]
@@ -340,6 +346,47 @@ export function ChatArea() {
     (accountId: string) => void openCueLogin(accountId, false),
     [openCueLogin]
   )
+
+  const contextInspection = useMemo<BotContextInspection | null>(() => {
+    if (!contextInspectorOpen || !bot) return null
+    const recent = messages.slice(-20)
+    const includedItems = recent.map((m) => ({
+      id: m.id,
+      kind: (m.replyQuote ? 'quote' : 'raw_message') as 'quote' | 'raw_message',
+      title: m.role === 'user' ? '用户消息' : `${bot.name} 回复`,
+      author: m.role === 'user' ? 'You' : bot.name,
+      preview: m.text.slice(0, 140),
+      chars: m.text.length,
+      estimatedTokens: Math.max(1, Math.ceil(m.text.length / 3)),
+      sourceMessageIds: [m.id]
+    }))
+    const totalChars = includedItems.reduce((sum, item) => sum + item.chars, 0)
+    const estimatedTokens = includedItems.reduce((sum, item) => sum + item.estimatedTokens, 0)
+    return {
+      turnId: `turn_${bot.id}_${messages.length}`,
+      botId: bot.id,
+      botName: bot.name,
+      platformId: bot.platformId,
+      platformName: platformDisplayName(bot.platformId),
+      accountLabel: activeAccount?.displayName ?? activeAccount?.handle ?? bot.activeAccountId,
+      compiledAt: Date.now(),
+      estimatedTokens,
+      tokenBudget: 128_000,
+      totalChars,
+      duplicateBytes: 0,
+      duplicateRate: 0,
+      compiledPrompt: recent.map((m) => `[${m.role}] ${m.text}`).join('\n\n'),
+      cursor: {
+        mode: 'stateful',
+        providerSessionId: bot.activeSessionId,
+        cursorPosition: messages.length,
+        totalMessages: messages.length
+      },
+      includedItems,
+      excludedItems: [],
+      sensitivityAlerts: []
+    }
+  }, [contextInspectorOpen, bot, messages, activeAccount])
 
   if (!bot) {
     return (
@@ -516,6 +563,17 @@ export function ChatArea() {
         />
       )}
       <ShareConversationDialog bot={bot} messages={messages} />
+      {contextInspectorOpen && (
+        <ContextInspectorDrawer
+          open={contextInspectorOpen}
+          inspection={contextInspection}
+          onClose={() => setContextInspectorOpen(false)}
+          onJumpToMessage={(msgId) => {
+            setContextInspectorOpen(false)
+            focusChatMessage(bot.id, msgId)
+          }}
+        />
+      )}
     </div>
   )
 }

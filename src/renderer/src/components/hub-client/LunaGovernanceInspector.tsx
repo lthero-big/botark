@@ -28,6 +28,7 @@ export interface LunaGovernanceInspectorProps {
   readonly onTabChange: (tab: 'contacts' | 'security') => void
   readonly onOpenServerManager: () => void
   readonly viewport?: 'desktop' | 'mobile'
+  readonly hideHeaderTabs?: boolean
 }
 
 function providerLabelOf(providerId: string): string {
@@ -51,7 +52,8 @@ export function LunaGovernanceInspector({
   activeTab,
   onTabChange,
   onOpenServerManager,
-  viewport = 'desktop'
+  viewport = 'desktop',
+  hideHeaderTabs = false
 }: LunaGovernanceInspectorProps) {
   const profile = useHubConnectionStore((s) => s.getActiveProfile())
   const session = useHubConnectionStore((s) => s.getActiveSession())
@@ -117,7 +119,8 @@ export function LunaGovernanceInspector({
       className="flex h-full min-h-0 flex-col bg-canvas"
       data-testid="luna-governance-inspector"
     >
-      {/* Top tab switcher */}
+      {/* Top tab switcher (hidden when parent drawer/settings already provides tabs) */}
+      {!hideHeaderTabs && (
       <div className="flex shrink-0 gap-1 border-b border-line bg-main p-2" role="tablist">
         <button
           type="button"
@@ -155,6 +158,7 @@ export function LunaGovernanceInspector({
           节点与安全
         </button>
       </div>
+      )}
 
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
         {activeTab === 'contacts' ? (

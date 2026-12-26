@@ -1,6 +1,6 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { HarkProjects } from '../hark/HarkProjects'
-import { Bell, BellRing, BookOpen, Check, ChevronRight, Globe, Pin, PinOff, RefreshCw } from 'lucide-react'
+import { Bell, BellRing, BookOpen, Check, ChevronRight, Eye, Globe, Pin, PinOff, RefreshCw } from 'lucide-react'
 import { memo, useEffect, useMemo, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { PaneHeader } from '@/components/layout/PaneHeader'
@@ -15,16 +15,20 @@ import { IconButton } from '@/components/ui/IconButton'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { STATUS_LABEL } from '@/components/ui/Status'
 import { resolveBotIdentity } from '@/lib/botIdentity'
+import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { buildBotTranscript, platformDisplayName } from '@/lib/conversationExport'
 import type { ConversationCollapseMode, ReadingFontSize, ReadingWidth } from '@/lib/longMessageReading'
+import { resolveExecutionBadge } from '@/lib/platformCapabilities'
 import { platformIcon } from '@/lib/platformIcons'
 import { getBotAccounts } from '@/lib/selectors'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import { useReadingPrefsStore } from '@/store/readingPrefsStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { selectIsWatched, useWatchStore } from '@/store/watchStore'
 import { toggleBotWatch } from '@/services/turnWatch'
 import { adapterRegistry } from '@adapters/registry'
@@ -99,6 +103,9 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
   const allAccounts = useBotStore((s) => s.accounts)
   const botAccounts = useBotStore(useShallow((s) => getBotAccounts(bot, s.accounts)))
   const identityEntries = useAccountIdentityStore((s) => s.entries)
+  const hubNodes = useHubConnectionStore((s) => s.getActiveScopedData()?.nodes)
+  const contextInspectorOpen = useUnifiedSurfaceStore((s) => s.contextInspectorOpen)
+  const toggleContextInspector = useUnifiedSurfaceStore((s) => s.toggleContextInspector)
   const globalReadingPrefs = useReadingPrefsStore((s) => s.global)
   const conversationReadingPref = useReadingPrefsStore((s) => s.conversationPrefs[bot.id])
   const setConversationReadingPref = useReadingPrefsStore((s) => s.setConversationPref)
@@ -154,6 +161,16 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
   }
 
   const status = activeAccount?.status ?? 'offline'
+  const execBadge = useMemo(
+    () =>
+      resolveExecutionBadge({
+        platformId: bot.platformId,
+        isElectron,
+        accountStatus: status,
+        nodes: hubNodes
+      }),
+    [bot.platformId, status, hubNodes]
+  )
   const activity = useBotStore((s) => s.activity[bot.activeAccountId])
   const watched = useWatchStore(selectIsWatched(`bot:${bot.id}`))
   const activityLine = activity
@@ -245,9 +262,13 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
             </span>
           ) : status !== 'online' ? (
             <span className="-mt-0.5 max-w-full truncate text-[10.5px] leading-[13px] text-ink-muted" data-capsule-status>
-              {STATUS_LABEL[status]}
+              {STATUS_LABEL[status]} · {execBadge.compactLabel}
             </span>
-          ) : null}
+          ) : (
+            <span className="-mt-0.5 max-w-full truncate text-[10.5px] leading-[13px] text-ink-muted" data-capsule-status>
+              {execBadge.label}
+            </span>
+          )}
         </span>
         <ChevronRight
           aria-hidden
@@ -371,6 +392,15 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
             <TranscriptSearchButton />
           </span>
         )}
+        <span className="hidden sm:inline-flex">
+          <IconButton
+            label={desktopCopy('上下文透视', 'Context inspector')}
+            active={contextInspectorOpen}
+            onClick={toggleContextInspector}
+          >
+            <Eye />
+          </IconButton>
+        </span>
         {hasMessages && (
           <span className="hidden sm:inline-flex">
             <TranscriptExportMenu

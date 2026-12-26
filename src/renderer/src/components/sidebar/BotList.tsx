@@ -1,14 +1,22 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useMemo, useRef, useState, type DragEvent } from 'react'
-import { ChevronRight, MoreHorizontal, Pencil, Plus, Trash2, UsersRound } from 'lucide-react'
+import { ChevronRight, MoreHorizontal, Pencil, Plus, Sparkles, Trash2, Users, UsersRound } from 'lucide-react'
+import type { PlatformId } from '@adapters/types'
+import { buildBotRouteKey } from '@shared/richMessage'
+import { BotAvatar } from '@/components/ui/Avatar'
 import { ArkProjectStackSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
+import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
+import { formatConversationPreviewText } from '@/lib/hubMessageParser'
 import { useOverlayLock } from '@/lib/overlay'
+import { isKnownPlatformId, resolveExecutionBadge } from '@/lib/platformCapabilities'
 import { moveBetweenBotRows } from '@/lib/rowNavigation'
 import { getBotStatus, lastMessage } from '@/lib/selectors'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { applyDropOutOfRoom, BOT_DRAG_MIME, isRoomMemberDrag, showRoomDndNotice } from '@/rooms/roomDnd'
 import { PeerRoomSidebarItem } from '@/rooms/PeerRoomSidebarItem'
 import { RoomSidebarItem } from '@/rooms/RoomSidebarList'
@@ -148,7 +156,10 @@ const BotRow = memo(function BotRow({ bot, layout }: { bot: Bot; layout: 'collap
   const activity = useBotStore((s) => s.activity[bot.activeAccountId])
   const last = useBotStore((s) => layout === 'expanded' && !typing && !activity?.busy
     ? lastMessage(s.messages[bot.id]) : undefined)
-  const selected = useBotStore((s) => s.selectedBotId === bot.id && !s.settingsOpen && !s.canvasOpen && !s.liveRunsOpen)
+  const activeSurface = useUnifiedSurfaceStore((s) => s.activeSurface)
+  const selected = useBotStore(
+    (s) => activeSurface === 'bot' && s.selectedBotId === bot.id && !s.settingsOpen && !s.canvasOpen && !s.liveRunsOpen
+  )
   const selectBot = useBotStore((s) => s.selectBot)
   return (
     <BotListItem bot={bot} layout={layout} status={status} last={last} typing={typing}
@@ -157,12 +168,14 @@ const BotRow = memo(function BotRow({ bot, layout }: { bot: Bot; layout: 'collap
 })
 
 function openNewGroupChat() {
+  useUnifiedSurfaceStore.getState().setActiveSurface('bot')
   const state = useBotStore.getState()
   if (state.settingsOpen) state.setSettingsOpen(false)
   state.selectBot(NEW_ROOM_ID)
 }
 
 function openNewPeerRoom() {
+  useUnifiedSurfaceStore.getState().setActiveSurface('bot')
   useBotStore.setState({
     selectedBotId: null,
     infoPanelOpen: false,
@@ -189,12 +202,64 @@ export function BotList() {
   const peerState = usePeerSyncState()
   const peerRooms = peerState?.rooms ?? []
   const peerPinned = usePeerRoomPrefs((s) => s.pinned)
+  const sidebarQuery = useUnifiedSurfaceStore((s) => s.sidebarQuery)
+  const activeSurface = useUnifiedSurfaceStore((s) => s.activeSurface)
+  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
+  const setNewHubConversationOpen = useUnifiedSurfaceStore((s) => s.setNewHubConversationOpen)
+  const settingsOpen = useBotStore((s) => s.settingsOpen)
+  const canvasOpen = useBotStore((s) => s.canvasOpen)
+  const liveRunsOpen = useBotStore((s) => s.liveRunsOpen)
+  const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const selectHubConversation = useHubConnectionStore((s) => s.selectConversation)
+
+  const normalizedQuery = sidebarQuery.trim().toLowerCase()
+  const filteredBots = useMemo(() => {
+    if (!normalizedQuery) return bots
+    return bots.filter(
+      (b) =>
+        b.name.toLowerCase().includes(normalizedQuery) ||
+        b.platformId.toLowerCase().includes(normalizedQuery)
+    )
+  }, [bots, normalizedQuery])
+
+  const filteredHubPreviews = useMemo(() => {
+    const list = hubScope?.previews ?? []
+    if (!normalizedQuery) return list
+    return list.filter(
+      (p) =>
+        p.title.toLowerCase().includes(normalizedQuery) ||
+        (p.lastMessagePreview ?? '').toLowerCase().includes(normalizedQuery)
+    )
+  }, [hubScope?.previews, normalizedQuery])
+
+  const hubBotDirByRouteKey = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof hubScope>['bots'][number]>()
+    for (const entry of hubScope?.bots ?? []) {
+      map.set(buildBotRouteKey(entry.route), entry)
+    }
+    return map
+  }, [hubScope?.bots])
+
+  const openHubConversation = (conversationId: string) => {
+    usePeerSelection.getState().clear()
+    useBotStore.setState({
+      settingsOpen: false,
+      canvasOpen: false,
+      liveRunsOpen: false,
+      webSessionOpen: false,
+      webSessionTargetUrl: null
+    })
+    setActiveSurface('hub-conversation')
+    void selectHubConversation(conversationId)
+  }
+
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropAt, setDropAt] = useState<string | null>(null)
   const [groupDragId, setGroupDragId] = useState<string | null>(null)
   const [groupDrop, setGroupDrop] = useState<{ beforeId: string | null } | null>(null)
   const [memberOver, setMemberOver] = useState(false)
-  const pinnedBots = useMemo(() => bots.filter((b) => b.pinned), [bots])
+  const pinnedBots = useMemo(() => filteredBots.filter((b) => b.pinned), [filteredBots])
   const pinnedRooms = useMemo(() => localRooms.filter((room) => room.pinned === true), [localRooms])
   const visiblePeerRooms = useMemo(() => peerRooms.filter((room) => !room.archived), [peerRooms])
   const archivedPeerRooms = useMemo(() => peerRooms.filter((room) => room.archived), [peerRooms])
@@ -233,16 +298,16 @@ export function BotList() {
     () =>
       groups.map((group, index) => ({
         group,
-        bots: bots.filter((b) => b.groupId === group.id && !b.pinned),
-        localRooms: index === 0 ? localRooms.filter((room) => room.pinned !== true) : [],
+        bots: filteredBots.filter((b) => b.groupId === group.id && !b.pinned),
+        localRooms: index === 0 ? localRooms.filter((room) => room.pinned !== true && (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery))) : [],
         peerRooms: index === 0
-          ? visiblePeerRooms.filter((room) => peerPinned[room.roomId] !== true)
+          ? visiblePeerRooms.filter((room) => peerPinned[room.roomId] !== true && (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery)))
           : [],
         archivedPeerRooms: index === 0
-          ? archivedPeerRooms.filter((room) => peerPinned[room.roomId] !== true)
+          ? archivedPeerRooms.filter((room) => peerPinned[room.roomId] !== true && (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery)))
           : []
       })),
-    [bots, groups, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned]
+    [filteredBots, groups, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned, normalizedQuery]
   )
   const pinnedCount = pinnedBots.length + pinnedRooms.length + pinnedPeerRooms.length
 
@@ -529,6 +594,144 @@ export function BotList() {
               </section>
             )
           })}
+
+          {/* Hub-synced unified conversations (DM / Group / Delegation) integrated in the same sidebar */}
+          {hubScope && filteredHubPreviews.length > 0 && (
+            <section
+              aria-label="已同步的服务器会话"
+              data-testid="sidebar-hub-conversations"
+              className="space-y-0.5"
+            >
+              <div className="flex h-7 items-center justify-between px-1.5">
+                <span className="truncate text-[12px] font-medium tracking-tight text-ink-muted">
+                  云端同步会话 · {hubProfile?.displayName ?? hubScope.hubId}
+                </span>
+                <button
+                  type="button"
+                  title="新建服务器私聊或群聊"
+                  aria-label="新建服务器私聊或群聊"
+                  data-testid="sidebar-new-hub-conv-btn"
+                  onClick={() => setNewHubConversationOpen(true)}
+                  className="press-icon grid size-6 place-items-center rounded-md text-ink-muted hover:bg-hover hover:text-ink"
+                >
+                  <Plus className="size-3.5" aria-hidden />
+                </button>
+              </div>
+              <ul className="flex flex-col gap-0.5" role="list">
+                {filteredHubPreviews.map((conv) => {
+                  const fullConv = hubScope.conversationsById[conv.conversationId]
+                  const primaryBotParticipant = fullConv?.participants.find((p) => p.kind === 'bot')
+                  const routeKey = primaryBotParticipant?.route
+                    ? buildBotRouteKey(primaryBotParticipant.route)
+                    : undefined
+                  const dirEntry = routeKey ? hubBotDirByRouteKey.get(routeKey) : undefined
+                  const platformId: PlatformId = isKnownPlatformId(primaryBotParticipant?.route?.providerId)
+                    ? primaryBotParticipant.route.providerId
+                    : isKnownPlatformId(primaryBotParticipant?.platformId)
+                      ? primaryBotParticipant.platformId
+                      : 'grok'
+                  const execBadge =
+                    conv.kind === 'dm'
+                      ? resolveExecutionBadge({
+                          platformId,
+                          isElectron,
+                          hubLocality: dirEntry?.locality,
+                          hubOnlineStatus: dirEntry?.onlineStatus,
+                          nodes: hubScope.nodes
+                        })
+                      : null
+                  const selected =
+                    activeSurface === 'hub-conversation' &&
+                    hubScope.activeConversationId === conv.conversationId &&
+                    !settingsOpen &&
+                    !canvasOpen &&
+                    !liveRunsOpen
+
+                  return (
+                    <li key={conv.conversationId}>
+                      <button
+                        type="button"
+                        data-testid={`hub-conv-row-${conv.conversationId}`}
+                        onClick={() => openHubConversation(conv.conversationId)}
+                        className={cn(
+                          'press flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition-colors',
+                          selected ? 'bg-active text-ink shadow-soft' : 'text-ink hover:bg-hover'
+                        )}
+                      >
+                        {conv.kind === 'dm' ? (
+                          <BotAvatar
+                            emoji=""
+                            seed={routeKey ?? conv.conversationId}
+                            platformId={platformId}
+                            status={
+                              execBadge?.kind === 'node_offline'
+                                ? 'offline'
+                                : dirEntry?.onlineStatus === 'busy'
+                                  ? 'busy'
+                                  : 'online'
+                            }
+                            isWorking={dirEntry?.onlineStatus === 'busy'}
+                            followPointer
+                            size="md"
+                            ringClassName="ring-canvas"
+                          />
+                        ) : (
+                          <span
+                            className={cn(
+                              'grid size-9 shrink-0 place-items-center rounded-full text-white',
+                              conv.kind === 'delegation' ? 'bg-status-attention' : 'bg-accent-600'
+                            )}
+                            aria-hidden
+                          >
+                            {conv.kind === 'delegation' ? (
+                              <Sparkles className="size-4" />
+                            ) : (
+                              <Users className="size-4" />
+                            )}
+                          </span>
+                        )}
+
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-1.5">
+                            <span className="min-w-0 flex-1 truncate text-[13.5px] leading-5 font-medium text-ink">
+                              {conv.title}
+                            </span>
+                            {execBadge ? (
+                              <span
+                                className={cn(
+                                  'shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] leading-3.5 font-medium',
+                                  execBadge.toneClass
+                                )}
+                              >
+                                {execBadge.compactLabel}
+                              </span>
+                            ) : (
+                              <span className="shrink-0 rounded-full bg-sunken px-1.5 py-0.2 text-[9.5px] leading-3.5 font-medium text-ink-secondary">
+                                {conv.kind === 'delegation' ? '委派' : '群聊'}
+                              </span>
+                            )}
+                          </span>
+                          <span className="mt-0.5 flex items-center justify-between gap-1.5">
+                            <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-muted">
+                              {formatConversationPreviewText(conv.lastMessagePreview) ||
+                                (primaryBotParticipant?.accountAlias
+                                  ? `${primaryBotParticipant.accountAlias} · ${platformId}`
+                                  : '已连接中央服务器')}
+                            </span>
+                            {conv.unreadCount > 0 && (
+                              <span className="grid min-w-[18px] shrink-0 place-items-center rounded-full bg-accent-600 px-1 py-0.2 text-[10px] font-semibold tabular-nums text-white">
+                                {conv.unreadCount}
+                              </span>
+                            )}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
+          )}
 
           {/* Trailing drop zone: move a section to the end of the list. */}
           <div

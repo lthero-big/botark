@@ -1,17 +1,18 @@
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useMemo, useRef, useState } from 'react'
-import { Activity, ArrowLeft, Cable, CalendarClock, KeyRound, LayoutDashboard, Server, Settings, Smartphone, Users, type LucideIcon } from 'lucide-react'
+import { Activity, ArrowLeft, Cable, CalendarClock, KeyRound, LayoutDashboard, Server, Settings, Users, type LucideIcon } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { MobileSyncSettingsPanel } from '@/components/mobile-sync/MobileSyncSettingsPanel'
+import { LunaGovernanceInspector } from '@/components/hub-client/LunaGovernanceInspector'
 import { ServerConnectionPanel } from '@/components/hub-client/ServerConnectionPanel'
 import { PeerSyncSettingsPanel } from '@/components/peers/PeerSyncSettingsPanel'
-import { ArkMobileLinkSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
 import { useT } from '@/lib/i18n'
 import { platformIcon } from '@/lib/platformIcons'
 import { useBotStore, type BotHubState } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import type { BotAccount } from '@/types'
 import { CredentialVaultSettingsPanel } from './CredentialVaultSettingsPanel'
 import { DispatchMcpSettingsPanel } from './DispatchMcpSettingsPanel'
@@ -55,8 +56,14 @@ export function SettingsView() {
   const [error, setError] = useState<string>()
   const [navigationRevision, setNavigationRevision] = useState(0)
   const [credentialRevision, setCredentialRevision] = useState(0)
+  const [legacyMobileSyncOpen, setLegacyMobileSyncOpen] = useState(false)
+  const [hubSubTab, setHubSubTab] = useState<'server' | 'directory' | 'security'>('server')
   const cleaning = useRef(false)
   const activity = { busy, setBusy, setHint, setError }
+  const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
+  const hubSession = useHubConnectionStore((s) => s.getActiveSession())
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const hasHubSession = Boolean(hubProfile?.hubId && hubSession && hubScope)
 
   const allAccounts = useMemo(() => Object.values(accounts), [accounts])
   const accountsByPlatform = useMemo(() => {
@@ -96,13 +103,12 @@ export function SettingsView() {
   }
 
   const nav: SettingsNavItem[] = [
-    { id: 'server-connection', label: '连接服务器', icon: Server },
+    { id: 'server-connection', label: '服务器与同步', icon: Server },
     { id: 'overview', label: tr('Overview'), icon: LayoutDashboard, count: bots.length },
     { id: 'bot-connections', label: tr('Bot Connections'), icon: Users, count: allAccounts.length },
     { id: 'mcp-hub', label: tr('MCP & Workspace'), icon: Server },
     { id: 'dispatch-mcp', label: tr('Dot MCP Connector'), icon: Cable },
     { id: 'credential-vault', label: tr('Password Vault'), icon: KeyRound },
-    { id: 'mobile-sync', label: tr('Mobile Sync'), icon: Smartphone },
     { id: 'peer-sync', label: tr('Peer Sync'), icon: Users },
     { id: 'schedules', label: tr('Schedules'), icon: CalendarClock },
     { id: 'proxy-pool', label: tr('Proxy pool'), icon: Server, count: proxyPool.pool.length },
@@ -160,8 +166,6 @@ export function SettingsView() {
                     draggable={false}
                     className="size-4 shrink-0 rounded-[4px] object-cover ring-1 ring-line"
                   />
-                ) : item.id === 'mobile-sync' ? (
-                  <ArkMobileLinkSvg className="size-4 shrink-0" />
                 ) : (
                   <Icon className="size-4 shrink-0" aria-hidden />
                 )}
@@ -191,7 +195,77 @@ export function SettingsView() {
             )}
 
             {settingsTab === 'server-connection' && (
-              <ServerConnectionPanel onConnected={() => setSettingsOpen(false)} />
+              <div className="space-y-5" data-testid="settings-server-sync-panel">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-line bg-surface p-3">
+                  <div>
+                    <h2 className="text-[14px] font-semibold text-ink">统一中央服务器同步（唯一跨端同步机制）</h2>
+                    <p className="mt-0.5 text-[12px] text-ink-muted">
+                      输入任意网络可达的服务器地址（HTTPS / 私网地址），使用账号密码登录并管理设备、执行节点与授权 Bot 通讯录。
+                    </p>
+                  </div>
+                  <div className="inline-flex rounded-xl border border-line bg-canvas p-0.5" role="tablist">
+                    {(
+                      [
+                        { id: 'server', label: '服务器与账号' },
+                        { id: 'directory', label: 'Bot 通讯录' },
+                        { id: 'security', label: '节点与设备安全' }
+                      ] as const
+                    ).map((sub) => (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={hubSubTab === sub.id}
+                        onClick={() => setHubSubTab(sub.id)}
+                        className={cn(
+                          'press h-8 rounded-lg px-3 text-[12px] font-medium transition-colors',
+                          hubSubTab === sub.id
+                            ? 'bg-ink text-main'
+                            : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                        )}
+                      >
+                        {sub.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {hubSubTab === 'server' && (
+                  <ServerConnectionPanel onConnected={() => setSettingsOpen(false)} />
+                )}
+                {hubSubTab === 'directory' &&
+                  (hasHubSession ? (
+                    <div className="overflow-hidden rounded-2xl border border-line bg-canvas">
+                      <LunaGovernanceInspector
+                        activeTab="contacts"
+                        hideHeaderTabs
+                        onTabChange={(next) => setHubSubTab(next === 'contacts' ? 'directory' : 'security')}
+                        onOpenServerManager={() => setHubSubTab('server')}
+                        viewport="desktop"
+                      />
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl border border-dashed border-line bg-surface p-6 text-center text-[12.5px] text-ink-secondary">
+                      请先在「服务器与账号」页登录中央服务器，再查看按四元组隔离授权的 Bot 通讯录。
+                    </div>
+                  ))}
+                {hubSubTab === 'security' &&
+                  (hasHubSession ? (
+                    <div className="overflow-hidden rounded-2xl border border-line bg-canvas">
+                      <LunaGovernanceInspector
+                        activeTab="security"
+                        hideHeaderTabs
+                        onTabChange={(next) => setHubSubTab(next === 'contacts' ? 'directory' : 'security')}
+                        onOpenServerManager={() => setHubSubTab('server')}
+                        viewport="desktop"
+                      />
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl border border-dashed border-line bg-surface p-6 text-center text-[12.5px] text-ink-secondary">
+                      连接中央服务器后即可查看执行节点健康状态、当前设备会话与跨端设备吊销。
+                    </div>
+                  ))}
+              </div>
             )}
             <OverviewSection
               active={settingsTab === 'overview'}
@@ -213,7 +287,29 @@ export function SettingsView() {
             />
             {settingsTab === 'dispatch-mcp' && <DispatchMcpSettingsPanel />}
             {settingsTab === 'credential-vault' && <CredentialVaultSettingsPanel />}
-            {settingsTab === 'mobile-sync' && <MobileSyncSettingsPanel />}
+            {settingsTab === 'mobile-sync' && (
+              <div className="space-y-4">
+                <div className="rounded-2xl border border-line bg-surface p-4">
+                  <h2 className="text-[14px] font-semibold text-ink">已收敛至统一中央服务器同步</h2>
+                  <p className="mt-1 text-[12.5px] leading-relaxed text-ink-secondary">
+                    跨设备同步现已统一由「服务器与同步」承载（支持服务器地址 + HTTPS / 账号登录 + 设备管理），不再需要旧版局域网桌面扫码中继。原有历史数据不受影响。
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <Button size="sm" variant="primary" onClick={() => openTab('server-connection')}>
+                      前往「服务器与同步」
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setLegacyMobileSyncOpen((v) => !v)}
+                    >
+                      {legacyMobileSyncOpen ? '收起历史兼容面板' : '展开历史局域网配对兼容工具'}
+                    </Button>
+                  </div>
+                </div>
+                {legacyMobileSyncOpen && <MobileSyncSettingsPanel />}
+              </div>
+            )}
             {settingsTab === 'peer-sync' && <PeerSyncSettingsPanel />}
             {settingsTab === 'schedules' && <SchedulesSettingsSection />}
             <ProxyPoolSection

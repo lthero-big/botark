@@ -136,7 +136,7 @@ export function ServerConnectionPanel({
   const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null)
   const autoProbedSameOriginRef = useRef(false)
 
-  // When served by a same-origin Hub proxy (e.g. http://127.0.0.1:18842 or Tailscale HTTPS),
+  // When served by a same-origin Hub proxy (e.g. http://127.0.0.1:18842 or HTTPS),
   // auto-detect and probe it once when no profile exists yet, without blocking manual servers.
   useEffect(() => {
     if (autoProbedSameOriginRef.current || !sameOriginUrl) return
