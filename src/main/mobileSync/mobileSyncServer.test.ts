@@ -125,6 +125,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
     try {
       const started = await srv.start()
       expect(started.running).toBe(true)
+      expect(started.includeDirectCredentials).toBe(false)
       expect(started.port).toBeGreaterThan(0)
       expect(started.pairUri).toBeTruthy()
       const parsedUri = parsePairingUri(started.pairUri!)!
@@ -194,7 +195,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       })
       expect(badPair.status).toBe(401)
 
-      // 4. Valid pair token returns deviceToken, snapshot, and AES-256-GCM encrypted Hermes credentials
+      // 4. Valid pair token returns deviceToken and snapshot; direct Hermes credentials are omitted by default
       const pairRes = await fetch(`${base}/api/mobile/v1/pair`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -210,11 +211,29 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       }
       expect(pairJson.ok).toBe(true)
       expect(pairJson.snapshot.bots[0]?.id).toBe('bot_1')
-      expect(pairJson.directCredentialsEnc).toBeTruthy()
-      const decryptedCreds = JSON.parse(decryptAesGcmCombined(pairJson.directCredentialsEnc!, parsedUri.key)) as Array<{
+      expect(pairJson.directCredentialsEnc).toBeUndefined()
+
+      // 4b. Explicit opt-in includes AES-256-GCM encrypted direct Hermes credentials on pair
+      const optInState = srv.setIncludeDirectCredentials(true)
+      expect(optInState.includeDirectCredentials).toBe(true)
+      const optInUri = parsePairingUri(optInState.pairUri!)!
+      const optInPairRes = await fetch(`${base}/api/mobile/v1/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pairToken: optInUri.token, deviceName: 'Opt-In iPhone', deviceModel: 'iPhone 15 Pro' })
+      })
+      expect(optInPairRes.status).toBe(200)
+      const optInPairJson = (await optInPairRes.json()) as {
+        ok: boolean
+        directCredentialsEnc?: string
+      }
+      expect(optInPairJson.ok).toBe(true)
+      expect(optInPairJson.directCredentialsEnc).toBeTruthy()
+      const decryptedCreds = JSON.parse(decryptAesGcmCombined(optInPairJson.directCredentialsEnc!, optInUri.key)) as Array<{
         apiKey: string
       }>
       expect(decryptedCreds[0]?.apiKey).toBe('hermes-secret-999')
+      expect(srv.setIncludeDirectCredentials(false).includeDirectCredentials).toBe(false)
 
       // 5. Replaying same single-use pair token fails (token auto-rotated!)
       const replay = await fetch(`${base}/api/mobile/v1/pair`, {
@@ -293,7 +312,18 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
         { kind: 'decideApproval', accountId: 'acc_h1', platformId: 'hermes', approvalId: 'request/one', decision: 'allow_once' }
       ])
 
-      // 8. Export offline AirDrop encrypted bundle and verify decryption
+      // 8. Export offline AirDrop encrypted bundle: empty directCredentials by default, populated only when opted in
+      const defaultBundle = srv.createOfflineEncryptedBundle()
+      const defaultOuter = JSON.parse(defaultBundle.bundleJson) as { format: string; payload: string }
+      expect(defaultOuter.format).toBe('botark-sync-v1')
+      const defaultInner = JSON.parse(decryptAesGcmCombined(defaultOuter.payload, defaultBundle.transferKey)) as {
+        snapshot: { bots: Array<{ name: string }> }
+        directCredentials: Array<{ apiKey: string }>
+      }
+      expect(defaultInner.snapshot.bots[0]?.name).toBe('Hermes Local')
+      expect(defaultInner.directCredentials).toEqual([])
+
+      srv.setIncludeDirectCredentials(true)
       const bundle = srv.createOfflineEncryptedBundle()
       const outer = JSON.parse(bundle.bundleJson) as { format: string; payload: string }
       expect(outer.format).toBe('botark-sync-v1')

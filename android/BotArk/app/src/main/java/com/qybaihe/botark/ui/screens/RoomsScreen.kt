@@ -843,7 +843,7 @@ fun RoomChatScreen(
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         RoomMemberAvatar(member = member, size = 18.dp)
-                        Text(member.name, fontSize = 12.sp, fontFamily = ArkSansFamily, color = palette.textPrimary)
+                        Text(if (room.members.count { it.name == member.name } > 1) "${member.name} · ${member.platformId} · ${member.botId}" else member.name, fontSize = 12.sp, fontFamily = ArkSansFamily, color = palette.textPrimary)
                         if (member.isCoordinator) {
                             Text(tr("管理员"), fontSize = 9.5.sp, fontFamily = ArkSansFamily, fontWeight = FontWeight.SemiBold, color = palette.prismViolet)
                         }
@@ -935,7 +935,9 @@ fun RoomChatScreen(
                 },
                 modifier = Modifier.weight(1f)
             )
-            val ready = canSend && draft.text.isNotBlank()
+            val ambiguous = ambiguousMention(draft.text, room.members)
+            if (ambiguous) Text("同名 @ 无法区分，请先重命名", color = palette.rose, modifier = Modifier.weight(1f))
+            val ready = canSend && draft.text.isNotBlank() && !ambiguous
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -1435,8 +1437,10 @@ private fun RoomMessageRow(
                         .padding(horizontal = 12.dp, vertical = 9.dp)
                 )
             }
-            if (!message.error.isNullOrEmpty()) {
-                Text(tr(message.error!!), fontSize = 11.sp, fontFamily = ArkSansFamily, color = palette.rose)
+            if (message.richMessage != null || message.interactiveAction != null) RichFallback(authorMember?.platform)
+            val failure = deliveryFailure(message.isUser, message.delivery, message.error)
+            if (failure != null) {
+                Text(tr(failure), fontSize = 11.sp, fontFamily = ArkSansFamily, color = palette.rose)
             } else if (message.isUser && message.delivery == "sending") {
                 Text(tr("发送中"), fontSize = 10.sp, fontFamily = ArkMonoFamily, color = palette.textTertiary)
             }

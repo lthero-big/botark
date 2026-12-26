@@ -1,19 +1,27 @@
 import { LEGACY_PROMPT_BACKUP_KEY, LEGACY_PROMPT_STORAGE_KEY, usePromptStore } from '@/store/promptStore'
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
-import { Download, FolderPlus, RefreshCw, ShieldAlert, Sparkles, Trash2 } from 'lucide-react'
+import { BookOpen, Download, FolderPlus, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
 import { listGrokAuthAccountIds } from '@adapters/grokbot/tokenStore'
 import { adapterRegistry } from '@adapters/registry'
 import { SecurityVaultCenter } from '@/components/info/SecurityVaultCard'
 import { NotificationSettingsCard } from '@/components/settings/NotificationSettingsCard'
 import { Button } from '@/components/ui/Button'
+import { SwitchPill } from '@/components/ui/Controls'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
+import { desktopCopy } from '@/lib/desktopCopy'
 import { useT, t } from '@/lib/i18n'
+import {
+  AUTO_COLLAPSE_THRESHOLD_PRESETS,
+  type ReadingFontSize,
+  type ReadingWidth
+} from '@/lib/longMessageReading'
 import { clearVaultCredentials } from '@/lib/vaultClient'
 import { clearRoomPersistence, stopRoom, useRooms } from '@/rooms/roomStore'
 import { clearWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { usePrefsStore, type Locale, type ThemePref } from '@/store/prefsStore'
+import { useReadingPrefsStore } from '@/store/readingPrefsStore'
 import { errorMessage, PLATFORM_LABELS } from './PlatformAccountsSection'
 import type { SettingsActivity } from './SettingsView'
 
@@ -227,6 +235,8 @@ export function GeneralSettingsSection({
   const setTheme = usePrefsStore((s) => s.setTheme)
   const locale = usePrefsStore((s) => s.locale)
   const setLocale = usePrefsStore((s) => s.setLocale)
+  const readingPrefs = useReadingPrefsStore((s) => s.global)
+  const setGlobalReadingPrefs = useReadingPrefsStore((s) => s.setGlobalPrefs)
 
   const [newGroupName, setNewGroupName] = useState('')
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null)
@@ -457,6 +467,131 @@ export function GeneralSettingsSection({
           </Button>
         </div>
       </div>
+
+      {/* Long-Message Inline Reading Preferences (AC-8B) */}
+      <section
+        aria-label={desktopCopy('长消息阅读偏好', 'Long-message reading preferences')}
+        data-settings-section="reading-prefs"
+        className="divide-y divide-line rounded-2xl border border-line bg-surface shadow-soft"
+      >
+        <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+          <div className="flex min-w-0 items-start gap-3">
+            <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-accent-50 text-accent-600">
+              <BookOpen className="size-4" aria-hidden />
+            </span>
+            <div className="min-w-0">
+              <p className="text-[14px] font-medium text-ink">
+                {desktopCopy('长消息阅读体验', 'Long-message reading')}
+              </p>
+              <p className="mt-0.5 text-[12px] leading-[18px] text-ink-muted">
+                {desktopCopy(
+                  '默认在聊天流内联完整展开长新闻与长文章（Canvas 仅作可选分栏查看）。',
+                  'Long news and articles expand inline in the chat stream by default (Canvas stays optional).'
+                )}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div className="min-w-0">
+            <p className="text-[13.5px] font-medium text-ink">
+              {desktopCopy('超长消息自动折叠', 'Auto-collapse very long replies')}
+            </p>
+            <p className="text-[12px] text-ink-muted">
+              {readingPrefs.autoCollapseEnabled
+                ? desktopCopy('超过设定阈值时默认折叠，可单条或按会话覆盖。', 'Collapses replies above threshold; override per chat or message.')
+                : desktopCopy('当前关闭：长文章与长新闻默认完整内联展开。', 'Off by default: long replies expand inline in full.')}
+            </p>
+          </div>
+          <SwitchPill
+            checked={readingPrefs.autoCollapseEnabled}
+            aria-label={desktopCopy('超长消息自动折叠', 'Auto-collapse very long replies')}
+            onCheckedChange={(checked) => setGlobalReadingPrefs({ autoCollapseEnabled: checked })}
+          />
+        </div>
+
+        {readingPrefs.autoCollapseEnabled && (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <div>
+              <p className="text-[13.5px] font-medium text-ink">
+                {desktopCopy('自动折叠阈值', 'Auto-collapse threshold')}
+              </p>
+              <p className="text-[12px] text-ink-muted">
+                {desktopCopy('超过该字数时自动折叠预览', 'Collapse when message exceeds this length')}
+              </p>
+            </div>
+            <SegmentedControl<string>
+              size="sm"
+              value={String(readingPrefs.autoCollapseThreshold)}
+              onValueChange={(value) => setGlobalReadingPrefs({ autoCollapseThreshold: Number(value) })}
+              options={AUTO_COLLAPSE_THRESHOLD_PRESETS.map((n) => ({
+                value: String(n),
+                label: `${n}`
+              }))}
+            />
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div>
+            <p className="text-[13.5px] font-medium text-ink">{desktopCopy('正文字号', 'Reading font size')}</p>
+            <p className="text-[12px] text-ink-muted">{desktopCopy('调整对话与长文阅读字号', 'Adjust transcript and article font size')}</p>
+          </div>
+          <SegmentedControl<ReadingFontSize>
+            size="sm"
+            value={readingPrefs.fontSize}
+            onValueChange={(fontSize) => setGlobalReadingPrefs({ fontSize })}
+            options={[
+              { value: 'compact', label: desktopCopy('紧凑', 'Compact') },
+              { value: 'comfortable', label: desktopCopy('舒适', 'Comfortable') },
+              { value: 'large', label: desktopCopy('大号', 'Large') }
+            ]}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div>
+            <p className="text-[13.5px] font-medium text-ink">{desktopCopy('阅读栏宽', 'Reading width')}</p>
+            <p className="text-[12px] text-ink-muted">{desktopCopy('参考 ChatGPT 舒适行宽或宽屏排布', 'Comfortable measure or wider layout')}</p>
+          </div>
+          <SegmentedControl<ReadingWidth>
+            size="sm"
+            value={readingPrefs.readingWidth}
+            onValueChange={(readingWidth) => setGlobalReadingPrefs({ readingWidth })}
+            options={[
+              { value: 'standard', label: desktopCopy('标准', 'Standard') },
+              { value: 'wide', label: desktopCopy('宽屏', 'Wide') },
+              { value: 'full', label: desktopCopy('全宽', 'Full') }
+            ]}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div className="min-w-0">
+            <p className="text-[13.5px] font-medium text-ink">{desktopCopy('长文标题目录', 'Inline heading table of contents')}</p>
+            <p className="text-[12px] text-ink-muted">
+              {desktopCopy('长文含 2 个及以上标题时提供可折叠目录与快速跳转', 'Show collapsible section outline when an article has 2+ headings')}
+            </p>
+          </div>
+          <SwitchPill
+            size="sm"
+            checked={readingPrefs.showInlineToc}
+            aria-label={desktopCopy('长文标题目录', 'Inline heading table of contents')}
+            onCheckedChange={(checked) => setGlobalReadingPrefs({ showInlineToc: checked })}
+          />
+        </div>
+
+        <div className="flex items-start gap-2 bg-sunken/30 px-4 py-2.5 text-[11.5px] text-ink-secondary">
+          <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-status-online-ink" aria-hidden />
+          <span>
+            {desktopCopy(
+              '安全门禁已启用：未授权外链媒体/附件不自动加载，含疑似私钥/令牌/Cookie 的敏感片段默认保护折叠。',
+              'Security gates active: unauthorized external media is never auto-loaded, and sensitive credential blocks stay collapsed until confirmed.'
+            )}
+          </span>
+        </div>
+      </section>
 
       <NotificationSettingsCard />
 

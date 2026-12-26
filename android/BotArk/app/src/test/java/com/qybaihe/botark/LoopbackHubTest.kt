@@ -1,0 +1,250 @@
+package com.qybaihe.botark
+
+import com.qybaihe.botark.service.*
+import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.*
+import okhttp3.Request
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+class LoopbackHubTest {
+    private val http = HttpsHub()
+    private val room = "room"
+    private val events = LinkedBlockingQueue<StreamSignal>()
+    private fun await(signal: StreamSignal) {
+        while (true) {
+            val next = events.poll(5, TimeUnit.SECONDS) ?: error("No $signal")
+            println("WS $next")
+            if (next == signal) return
+            check(next == StreamSignal.PONG || next == StreamSignal.EVENT || next == StreamSignal.READY)
+        }
+    }
+
+    private fun withServers(test: ((String) -> String) -> Unit) {
+        assumeTrue(System.getenv("BOTARK_HUB_FIXTURE") != null)
+        val dir = kotlin.io.path.createTempDirectory("android-hub").toFile()
+        val node = ProcessBuilder("node", "--experimental-strip-types", "src/test/loopback.mjs", dir.path)
+            .redirectError(ProcessBuilder.Redirect.INHERIT).start()
+        val input = node.inputStream.bufferedReader()
+        val output = node.outputStream.bufferedWriter()
+        try {
+            test { command ->
+                output.write(command)
+                output.newLine()
+                output.flush()
+                input.readLine() ?: error("Fixture stopped")
+            }
+        } finally {
+            output.close()
+            if (!node.waitFor(5, TimeUnit.SECONDS)) node.destroyForcibly().waitFor()
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun pair(cmd: (String) -> String, url: String, hub: String, account: String): HubClient {
+        val p = HubProfile(hub, account, account, url)
+        return HubClient(HubState(p), http, "0.27.0") {}.apply {
+            pair(cmd("pair $hub $account"))
+            check(!state.blocked && supportsWorkspace)
+        }
+    }
+
+    private fun HubClient.post(path: String, body: JsonObject, id: String = UUID.randomUUID().toString()) =
+        http.request(state.profile, path, state.grant!!.token, body, id)
+
+    private fun HubClient.create(vararg routes: BotRoute) {
+        post("conversations", buildJsonObject {
+            put("conversationId", room)
+            put("kind", "group")
+            put("title", "Test")
+            putJsonArray("participants") {
+                addJsonObject {
+                    put("participantId", "tester"); put("kind", "human"); put("role", "owner"); put("displayName", "Tester")
+                }
+                routes.forEach { route ->
+                    addJsonObject {
+                        put("participantId", listOf(route.hub, route.provider, route.account, route.bot).joinToString("::"))
+                        put("kind", "bot"); put("role", "bot"); put("displayName", "每日新闻推荐")
+                        put("route", Json.encodeToJsonElement(route))
+                    }
+                }
+            }
+        })
+        sync(room)
+    }
+
+    private fun HubClient.register(local: Boolean = false): BotRoute {
+        val route = BotRoute(state.profile.hubId, if (local) "hermes" else "grok", state.profile.accountId, "daily")
+        post("directory/bots", buildJsonObject {
+            put("providerId", route.provider); put("botId", route.bot); put("displayName", "每日新闻推荐")
+            put("locality", if (local) "desktop_local_node" else "cloud_bot")
+            if (local) put("executionNodeId", "desktop")
+            put("acceptsDelegation", true)
+        })
+        return route
+    }
+
+    private fun HubClient.texts() = state.history.getValue(room).getValue("messages").jsonArray.map { it.jsonObject.field("text") }
+
+    @Test fun dualHubRestartRefreshAndHttpRevocation() = withServers { cmd ->
+        val url = cmd("start a")
+        val a = pair(cmd, url, "a", "same")
+        val b = pair(cmd, cmd("start b"), "b", "same")
+        a.create()
+        b.create()
+        val grant = a.state.grant!!
+        val refreshed = HubClient(a.state.copy(grant = grant.copy(token = "stale")), http, "0.27.0") {}
+        refreshed.sync(room)
+        assertNotEquals(grant.token, refreshed.state.grant!!.token)
+        assertEquals(grant.fingerprint, refreshed.state.grant!!.fingerprint)
+        println("401 -> refresh -> replay, stable device fingerprint")
+        refreshed.enqueue(room, "only A")
+        cmd("stop a")
+        assertThrows(IOException::class.java) { refreshed.sync(room) }
+        b.enqueue(room, "only B")
+        b.sync(room)
+        assertEquals(listOf("only B"), b.texts())
+        assertEquals(url, cmd("start a 9.0.0"))
+        refreshed.sync(room)
+        assertTrue(refreshed.state.blocked)
+        val pending = refreshed.state.queue.single()
+        cmd("stop a")
+        assertEquals(url, cmd("start a"))
+        http.http.connectionPool.evictAll() // Simulate a fresh transport after server restart.
+        // Lost ACK: commit the same outbox item directly, then replay from Android.
+        refreshed.post("conversations/room/messages", buildJsonObject { put("text", pending.text) }, pending.id)
+        refreshed.sync(room)
+        assertTrue(refreshed.state.queue.isEmpty())
+        assertEquals(listOf("only A"), refreshed.texts())
+        refreshed.enqueue(room, "cancel")
+        cmd("revoke a ${grant.deviceId}")
+        assertThrows(Revoked::class.java) { refreshed.sync(room) }
+        assertEquals(HubState(a.state.profile), refreshed.state)
+        assertEquals(listOf("only B"), b.texts())
+        println("A offline -> B isolated -> A blocked -> restart + duplicate ACK recovery -> HTTP revoke cleared A")
+    }
+
+    // The app cancels immediately on session.revoked. Observe the subsequent wire
+    // close independently, without delaying local deletion to await that frame.
+    private fun HubClient.verifyCloseCode(expected: Int, revoke: () -> Unit) {
+        val ticket = post("ws/tickets", buildJsonObject { put("ttlMs", 15000) }).field("ticket")
+        val request = Request.Builder().url(state.profile.endpointUrl.trimEnd('/') +
+            "/api/hub/v1/ws?conversationId=$room").header("X-Hub-Ws-Ticket", ticket).build()
+        val codes = LinkedBlockingQueue<Int>()
+        val observer = http.http.newWebSocket(request, object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (Json.parseToJsonElement(text).jsonObject.field("type") == "subscribed") codes.offer(0)
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                codes.offer(code)
+            }
+        })
+        try {
+            assertEquals(0, codes.poll(5, TimeUnit.SECONDS))
+            revoke()
+            assertEquals(expected, codes.poll(5, TimeUnit.SECONDS))
+            println("WS close $expected")
+        } finally {
+            observer.cancel()
+        }
+    }
+
+    @Test fun liveResumeAndRevoke() = withServers { cmd ->
+        val a = pair(cmd, cmd("start a"), "a", "one")
+        a.create()
+        a.listen(room, events::offer).use {
+            await(StreamSignal.PONG)
+            a.post("conversations/room/messages", buildJsonObject { put("text", "live") })
+            await(StreamSignal.EVENT)
+            a.sync(room)
+        }
+        a.post("conversations/room/messages", buildJsonObject { put("text", "missed") })
+        events.clear()
+        a.listen(room, events::offer).use {
+            await(StreamSignal.EVENT)
+            a.sync(room)
+            assertEquals(listOf("live", "missed"), a.texts())
+            a.enqueue(room, "cancel")
+            a.verifyCloseCode(4401) { cmd("revoke a ${a.state.grant!!.deviceId}") }
+            await(StreamSignal.DEVICE_REVOKED)
+            assertEquals(HubState(a.state.profile), a.state)
+        }
+    }
+
+    @Test fun workspaceAndMembership() = withServers { cmd ->
+        val url = cmd("start a")
+        val one = pair(cmd, url, "a", "work")
+        val two = pair(cmd, url, "a", "home")
+        val peers = listOf(one, two)
+        val first = one.register()
+        val second = two.register()
+        peers.forEach { check(it.setWorkspace("shared")) }
+        one.create(first, second)
+        two.createOtherRoom()
+        val old = one.contacts(peers).single()
+        for (sender in peers) {
+            val target = sender.contacts(peers).single()
+            assertEquals(if (sender === one) second else first, target.grant.target)
+            for (action in listOf(ContactAction.MESSAGE, ContactAction.GROUP, ContactAction.DELEGATE)) {
+                val value = if (action == ContactAction.GROUP) (if (sender === one) room else "other") else "question"
+                sender.dispatch(peers, target, action, value, UUID.randomUUID().toString())
+                println("${sender.state.profile.accountId} $action verified")
+            }
+        }
+        two.sync(room)
+        val device = two.state.grant!!.deviceId
+        two.listen(room, events::offer).use {
+            await(StreamSignal.PONG)
+            two.enqueue(room, "cancel")
+            two.verifyCloseCode(4403) { two.setWorkspace(null) }
+            await(StreamSignal.MEMBERSHIP_REVOKED)
+            assertFalse(room in two.state.history)
+            assertTrue(two.state.queue.isEmpty())
+            assertTrue(one.contacts(peers).isEmpty())
+            assertEquals(device, two.state.grant!!.deviceId)
+        }
+        two.setWorkspace("shared")
+        val denied = assertThrows(HubRejected::class.java) {
+            one.post("workspace/actions", old.command(ContactAction.MESSAGE, "old"))
+        }
+        assertEquals(403, denied.status)
+        println("403 stale grant rejected after rejoin")
+    }
+
+    private fun HubClient.createOtherRoom() {
+        post("conversations", buildJsonObject {
+            put("conversationId", "other"); put("kind", "group"); put("title", "Other")
+            putJsonArray("participants") {
+                addJsonObject {
+                    put("participantId", "tester"); put("kind", "human"); put("role", "owner"); put("displayName", "Tester")
+                }
+            }
+        })
+    }
+
+    @Test fun localNodeAndCloud() = withServers { cmd ->
+        val a = pair(cmd, cmd("start a"), "a", "work")
+        val cloud = a.register()
+        val local = a.register(true)
+        a.create(cloud, local)
+        a.post("nodes/status", buildJsonObject {
+            put("nodeId", "desktop"); put("displayName", "Desktop"); put("platform", "mac"); put("status", "offline")
+        })
+        fun route(bot: BotRoute) = a.post("conversations/room/dispatch", buildJsonObject {
+            put("targetRoutes", Json.encodeToJsonElement(listOf(bot))); put("text", "test")
+        })
+        assertTrue(assertThrows(NodeOffline::class.java) { route(local) }.queueable)
+        assertEquals("routed_cloud", route(cloud)["receipts"]!!.jsonArray.first().jsonObject.field("deliveryStatus"))
+        a.enqueue(room, "mixed", listOf(cloud, local))
+        a.sync(room)
+        assertTrue(a.nodeNotice!!.contains("云端"))
+        assertTrue(a.state.queue.isEmpty())
+        println("503 queueable + routed_cloud + mixed receipt without replay")
+    }
+}

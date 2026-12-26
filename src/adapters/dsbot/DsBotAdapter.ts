@@ -413,11 +413,25 @@ export class DsBotAdapter implements PlatformAdapter {
             mimeType: a.mimeType,
             dataBase64: a.dataBase64!
           }))
-      })) as {
-        messageId?: string
-        replyText?: string
-        noReply?: boolean
-      }
+      })) as
+        | {
+            messageId?: string
+            replyText?: string
+            noReply?: boolean
+            sessionId?: string
+            session_id?: string
+          }
+        | undefined
+
+      const responseSessionId =
+        (typeof res?.sessionId === 'string' && res.sessionId.trim()) ||
+        (typeof res?.session_id === 'string' && res.session_id.trim()) ||
+        undefined
+      const inputSessionId =
+        typeof message.sessionId === 'string' && message.sessionId.trim()
+          ? message.sessionId.trim()
+          : undefined
+      const sessionId = responseSessionId || inputSessionId || `dsbot:${accountId}:${agentId}`
 
       markAccepted()
       this.setStatus(accountId, 'online')
@@ -426,6 +440,7 @@ export class DsBotAdapter implements PlatformAdapter {
       return {
         messageId: res?.messageId || createId('dsmsg'),
         acceptedAt: Date.now(),
+        sessionId,
         ...(res?.noReply ? { noReply: true } : {})
       }
     } catch (error) {

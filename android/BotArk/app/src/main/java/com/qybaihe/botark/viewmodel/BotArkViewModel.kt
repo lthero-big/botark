@@ -161,8 +161,8 @@ data class BotArkUiState(
 
     fun directCredential(forBot: SyncedBot): DirectHermesCredential? {
         if (forBot.platformId != PlatformId.HERMES) return null
-        return directHermesCredentials.firstOrNull {
-            it.accountId == forBot.activeAccountId || it.botId == forBot.id
+        return directHermesCredentials.singleOrNull {
+            it.accountId == forBot.activeAccountId && (it.botId == null || it.botId == forBot.id)
         }
     }
 
@@ -282,6 +282,10 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { com.qybaihe.botark.service.Updates.schedule(application) }
+            runCatching { com.qybaihe.botark.service.Updates.checkRelease(application, false) }
+        }
         val desktop = vault.loadPairedDesktop()
         val creds = vault.loadDirectHermesCredentials()
         val cached = vault.loadSnapshotCache()
@@ -669,6 +673,11 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && attachments.isEmpty()) return
+        val active = _uiState.value.snapshot.bots.singleOrNull { it.id == bot.id }
+        if (active == null || active.activeAccountId != bot.activeAccountId || active.platformId != bot.platformId) {
+            viewModelScope.launch { commandErrorChannel.send("账号已变更，请重新选择会话") }
+            return
+        }
         val clientMsgId = "and_msg_${UUID.randomUUID()}"
         val optimisticMedia = attachments.takeIf { it.isNotEmpty() }?.map { att ->
             val kind = when {
@@ -1250,6 +1259,17 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             onDisconnect = { diagnostic ->
                 viewModelScope.launch {
                     if (socketGeneration != generation) return@launch
+                    if (diagnostic.startsWith("close=4001 ")) {
+                        unpairDesktop()
+                        val local = mergeWithLocalStandalone(_uiState.value.snapshot, WorkspaceSnapshot.EMPTY)
+                        val localIds = local.bots.map { it.activeAccountId }.toSet()
+                        val creds = _uiState.value.directHermesCredentials.filter { it.accountId in localIds }
+                        vault.saveDirectHermesCredentials(creds)
+                        persistSnapshotCache(local)
+                        _uiState.update { it.copy(snapshot = local, directHermesCredentials = creds) }
+                        commandErrorChannel.send("设备授权已撤销，请重新配对")
+                        return@launch
+                    }
                     val current = _uiState.value.pairedDesktop ?: return@launch
                     stabilityJob?.cancel()
                     stabilityJob = null
@@ -1330,7 +1350,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 setTyping(botId, false)
                 appendOrUpdateMessage(botId, msg)
                 persistSnapshotCache(_uiState.value.snapshot)
-                val botName = _uiState.value.snapshot.bots.firstOrNull { it.id == botId }?.name
+                val botName = _uiState.value.snapshot.bots.singleOrNull { it.id == botId }?.let { notificationName(_uiState.value.snapshot, it) }
                 if (botName != null) {
                     dispatchNotifications {
                         notificationPlanner.planLiveMessage(botId, botName, msg, appInForeground, visibleScreen)
@@ -1402,7 +1422,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             nowMs = System.currentTimeMillis().toDouble(),
             botNameForDecision = { state.botName(it) },
             botNameForAccount = { botNameForAccount(next, it) },
-            botNameForBot = { botId -> next.bots.firstOrNull { it.id == botId }?.name }
+            botNameForBot = { botId -> next.bots.singleOrNull { it.id == botId }?.let { notificationName(next, it) } }
         )
     }
 
@@ -1412,6 +1432,10 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             notificationPoster.apply(result)
         }
     }
+
+    private fun notificationName(snapshot: WorkspaceSnapshot, bot: SyncedBot): String =
+        if (snapshot.bots.count { it.name == bot.name } > 1)
+            "${bot.platformId.shortLabel} · ${bot.activeAccountId} · ${bot.name}" else bot.name
 
     private fun botNameForAccount(snapshot: WorkspaceSnapshot, accountId: String): String =
         snapshot.bots.firstOrNull { it.activeAccountId == accountId }?.name

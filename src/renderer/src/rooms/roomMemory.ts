@@ -120,6 +120,8 @@ const MEDIA_SCHEME_RE = /\b(?:grokatt|grokstore|grokdoc|muse-file):\/\/[^\s<>"'`
 const BACKTICK_SPAN_RE = /(?<!`)`([^`\r\n]{2,180})`(?!`)/g
 const BARE_PATH_RE = /(?:^|(?<=[\s(（「『"'>]))((?:[A-Za-z]:[\\/]|\.{0,2}\/)?(?:[\w.@~-]+[\\/])+[\w.@~-]+(?:\.\w+)?(?::\d+(?:-\d+)?)?|[\w.@~-]+\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|json|md|mdx|yml|yaml|toml|css|scss|html|py|rs|go|java|kt|swift|c|h|cpp|hpp|cs|rb|sh|sql|pdf|png|jpg|jpeg|webp|svg)(?::\d+(?:-\d+)?)?)(?=$|[\s)）」』"`,，。.:：;；])/gu
 const FILE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|json|md|mdx|yml|yaml|toml|css|scss|html|xml|csv|tsv|log|py|rs|go|java|kt|swift|c|h|cpp|hpp|cs|rb|sh|sql|pdf|png|jpg|jpeg|webp|svg|txt|lock)(?::\d+(?:-\d+)?)?$/i
+const LINE_SUFFIX_RE = /:\d+(?:-\d+)?$/
+const EXPLICIT_PATH_PREFIX_RE = /^(?:[A-Za-z]:[\\/]|\/|\.{1,2}\/|~\/)/
 const UNSAFE_SCHEME_RE = /^(?:data|javascript|file|blob):/i
 const WORKSPACE_ANCHORS = new Set(['src', 'docs', 'tests', 'scripts', 'ios', 'android', 'site', 'build', 'packages', 'apps'])
 
@@ -388,6 +390,23 @@ function looksLikeFilePath(candidate: string): boolean {
   return FILE_EXT_RE.test(candidate)
 }
 
+function looksLikeBareFilePath(candidate: string): boolean {
+  if (!looksLikeFilePath(candidate)) return false
+  if (!candidate.includes('/')) return true
+  if (candidate.includes('\\')) return true
+  if (EXPLICIT_PATH_PREFIX_RE.test(candidate)) return true
+  if (LINE_SUFFIX_RE.test(candidate)) return true
+  if (FILE_EXT_RE.test(candidate)) return true
+  const segments = candidate.split('/').filter(Boolean)
+  if (segments.length >= 3) return true
+  if (segments.length === 2) {
+    const [first, second] = segments
+    if (!first || !second) return false
+    return WORKSPACE_ANCHORS.has(first) || first.startsWith('.') || second.startsWith('.')
+  }
+  return false
+}
+
 function cleanRef(raw: string): string {
   return raw.trim().replace(/[.,;:!?，。；：！？、]+$/u, '')
 }
@@ -443,7 +462,7 @@ export function extractMessageArtifacts(message: RoomMessage): RoomMemoryArtifac
   }
   for (const match of prose.matchAll(BARE_PATH_RE)) {
     const candidate = cleanRef(match[1]!)
-    if (looksLikeFilePath(candidate)) push(candidate, 'file')
+    if (looksLikeBareFilePath(candidate)) push(candidate, 'file')
   }
   return out
 }

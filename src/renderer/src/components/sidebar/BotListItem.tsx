@@ -1,12 +1,15 @@
-import { memo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { memo, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import type { ConnectionStatus } from '@adapters/types'
 import { FolderInput, Pin, PinOff, Palette, Pencil, Trash2 } from 'lucide-react'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { MenuItem, MenuLabel, MenuSeparator } from '@/components/ui/Menu'
+import { resolveBotIdentity } from '@/lib/botIdentity'
 import { cn } from '@/lib/cn'
 import { previewTextSnippet } from '@/lib/format'
+import { platformIcon } from '@/lib/platformIcons'
+import { useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import type { Bot, BotActivity, ChatMessage } from '@/types'
 import { t } from '@/lib/i18n'
@@ -80,8 +83,11 @@ export const BotListItem = memo(function BotListItem({
   const renameBot = useBotStore((s) => s.renameBot)
   const removeBot = useBotStore((s) => s.removeBot)
   const groups = useBotStore((s) => s.groups)
+  const allBots = useBotStore((s) => s.bots)
+  const allAccounts = useBotStore((s) => s.accounts)
   const moveBotToGroup = useBotStore((s) => s.moveBotToGroup)
   const togglePinBot = useBotStore((s) => s.togglePinBot)
+  const identityEntries = useAccountIdentityStore((s) => s.entries)
   const [menuOpen, setMenuOpen] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -92,6 +98,13 @@ export const BotListItem = memo(function BotListItem({
   const rootRef = useRef<HTMLDivElement>(null)
   const isPinnedTile = layout === 'pinned'
   const isCollapsedRail = layout === 'collapsed'
+
+  const identity = useMemo(
+    () => resolveBotIdentity(bot, allBots, allAccounts, identityEntries),
+    [bot, allBots, allAccounts, identityEntries]
+  )
+  const showDisambiguation = identity.isDuplicateName || identity.showHubBadge
+  const pIcon = platformIcon(bot.platformId)
 
   const preview = previewText(last, typing, activity)
   const live = Boolean(activityPhrase(activity))
@@ -197,6 +210,40 @@ export const BotListItem = memo(function BotListItem({
         menuContentClassName="min-w-48"
         renaming={renaming}
         title={bot.name}
+        titleNode={
+          showDisambiguation ? (
+            isPinnedTile ? (
+              <span className="flex flex-col items-center" data-route-key={identity.routeKey}>
+                <span className="max-w-full truncate">{bot.name}</span>
+                <span
+                  data-testid={`sidebar-disambiguate-${bot.id}`}
+                  className="mt-0.5 max-w-full truncate rounded bg-status-attention/12 px-1 text-[10px] leading-3.5 font-medium text-status-attention-ink"
+                >
+                  {identity.disambiguationBadge}
+                </span>
+              </span>
+            ) : (
+              <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5" data-route-key={identity.routeKey}>
+                <span className="max-w-full truncate text-[14px] leading-5 font-medium text-ink">{bot.name}</span>
+                <span
+                  data-testid={`sidebar-disambiguate-${bot.id}`}
+                  className="inline-flex max-w-full items-center gap-1 rounded-full bg-status-attention/12 px-1.5 py-0.2 text-[10px] leading-3.5 font-medium text-status-attention-ink"
+                >
+                  {pIcon && (
+                    <img
+                      src={pIcon}
+                      alt=""
+                      aria-hidden
+                      draggable={false}
+                      className="size-2.5 shrink-0 rounded-[2px] object-cover"
+                    />
+                  )}
+                  <span className="truncate">{identity.disambiguationBadge}</span>
+                </span>
+              </span>
+            )
+          ) : undefined
+        }
         titleEditor={titleEditor}
         timeLabel={isPinnedTile || isCollapsedRail ? undefined : timeLabel}
         preview={isPinnedTile || isCollapsedRail ? undefined : preview}
@@ -220,7 +267,7 @@ export const BotListItem = memo(function BotListItem({
           />
         )}
         onClick={handleSelect}
-        titleAttr={isCollapsedRail ? bot.name : undefined}
+        titleAttr={isCollapsedRail || showDisambiguation ? identity.accessibleLabel : undefined}
         rowRef={rowRef}
         rootRef={rootRef}
         fresh={fresh}

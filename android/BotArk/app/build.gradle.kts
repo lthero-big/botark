@@ -73,6 +73,10 @@ android {
 
     defaultConfig {
         applicationId = "com.qybaihe.botark"
+        val legacy = providers.gradleProperty("allowInsecureLegacyLan").orNull == "I_ACCEPT_PLAINTEXT_RISK"
+        manifestPlaceholders["legacyLan"] = legacy
+        manifestPlaceholders["networkPolicy"] = if (legacy) "@null" else "@xml/network_policy"
+        buildConfigField("boolean", "LEGACY_LAN", legacy.toString())
         minSdk = 26
         targetSdk = 35
         versionCode = packageVersionCode
@@ -168,4 +172,10 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+tasks.withType<Test>().configureEach {
+    val fixture = providers.environmentVariable("BOTARK_HUB_FIXTURE")
+    inputs.property("loopbackHub", fixture.orElse(""))
+    if (fixture.isPresent) inputs.dir(fixture.get())
 }

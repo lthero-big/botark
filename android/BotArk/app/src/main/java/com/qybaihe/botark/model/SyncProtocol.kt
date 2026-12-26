@@ -222,6 +222,8 @@ data class SyncedMessage(
     val error: String? = null,
     val tools: List<SyncedToolCall>? = null,
     val media: List<SyncedMediaPart>? = null,
+    val richMessage: JsonElement? = null,
+    val interactiveAction: JsonElement? = null,
     @Transient val isLocalRelayMessage: Boolean = false
 ) {
     val isUser: Boolean get() = role == "user"
@@ -452,6 +454,8 @@ data class SyncedRoomMessage(
     val references: List<SyncedRoomReference>? = null,
     val delivery: String? = null,
     val error: String? = null,
+    val richMessage: JsonElement? = null,
+    val interactiveAction: JsonElement? = null,
     @Transient val isLocalRelayMessage: Boolean = false
 ) {
     val isUser: Boolean
