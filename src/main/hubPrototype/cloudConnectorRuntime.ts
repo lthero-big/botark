@@ -38,6 +38,22 @@ import type {
   DelegateParallelToolInput,
   RetryParallelTaskInput
 } from './autonomousDelegationTools.ts'
+import {
+  executeAutonomousFriendDmTurn,
+  type AutonomousFriendDmTurnResult
+} from './autonomousFriendDm.ts'
+import {
+  HubContextGovernanceEngine,
+  type CompiledHubTurnPackage,
+  type CorrectRoomMemoryInput
+} from './hubContextGovernance.ts'
+import {
+  CODEX_APP_SERVER_DOCS_URL,
+  CODEX_PLATFORM_INFERENCE_GUARD,
+  CODEX_WINDOWS_WSL_REFRESH_ISSUE_URL,
+  HONEST_SIMULATION_NOTICE,
+  OFFICIAL_SESSION_ADAPTER_CONTRACTS
+} from './officialSessionAdapterContract.ts'
 import { ADAPTER_CAPABILITIES } from '../../adapters/capabilities.ts'
 import {
   evaluateCommand,
@@ -86,6 +102,7 @@ import {
   type HubBotRouteReceipt,
   type HubDelegationRecord,
   type HubExecutionNodeStatus,
+  type OfflineQueueReplayItem,
   type RequestContext
 } from './contract.ts'
 import type { HubStore } from './eventStore.ts'
@@ -202,6 +219,20 @@ export interface ExecuteConnectorRunResult {
   model?: string
   thought?: string
   usage?: GeminiUsage
+  contextMetrics?: {
+    modeUsed: CompiledHubTurnPackage['report']['modeUsed']
+    cursorSeqAfter: number
+    estimatedTokens: number
+    duplicateBytes: number
+    preservedConstraintCount: number
+    roomMemoryVersion: number
+  }
+  autonomousFriendCollaboration?: {
+    batchId: string
+    triggerMode: AutonomousFriendDmTurnResult['triggerMode']
+    compactSummaryLine?: string
+    friendDmExchanges: AutonomousFriendDmTurnResult['friendDmExchanges']
+  }
 }
 
 export interface ControlledDelegationInput {
@@ -253,6 +284,7 @@ interface ActiveConnectorRun {
 export interface CloudConnectorRuntimeOptions {
   store: HubStore
   vault: CloudConnectorVault
+  autonomousDelegation?: AutonomousDelegationToolsEngine
   fetchImpl?: RuntimeFetchFn
   /** Optional DNS lookup override for testing DNS-rebinding protection. */
   dnsLookup?: DnsLookupFn
@@ -379,6 +411,8 @@ async function readBoundedText(response: Response, maxBytes: number, signal?: Ab
 export class CloudConnectorRuntime {
   readonly store: HubStore
   readonly vault: CloudConnectorVault
+  readonly contextGovernance: HubContextGovernanceEngine
+  private autonomousDelegation?: AutonomousDelegationToolsEngine
   private readonly fetchImpl: RuntimeFetchFn
   private readonly dnsLookup?: DnsLookupFn
   private readonly allowSyntheticRelay: boolean
@@ -393,12 +427,21 @@ export class CloudConnectorRuntime {
   constructor(options: CloudConnectorRuntimeOptions) {
     this.store = options.store
     this.vault = options.vault
+    this.autonomousDelegation = options.autonomousDelegation
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init))
     this.dnsLookup = options.dnsLookup
     this.allowSyntheticRelay = options.allowSyntheticRelay === true
     this.desktopNodeTtlMs = Math.max(5_000, options.desktopNodeTtlMs ?? DEFAULT_DESKTOP_NODE_TTL_MS)
     this.now = options.now ?? (() => Date.now())
     this.onRunEvent = options.onRunEvent
+    this.contextGovernance = new HubContextGovernanceEngine({
+      store: this.store,
+      now: this.now
+    })
+  }
+
+  attachAutonomousDelegation(engine: AutonomousDelegationToolsEngine): void {
+    this.autonomousDelegation = engine
   }
 
   private async verifyOutboundTargetUrl(url: string, label: string): Promise<void> {
@@ -1234,56 +1277,77 @@ export class CloudConnectorRuntime {
       }
     }
 
-    // Build bounded multi-turn history from conversation snapshot for non-isolated T1 runs
-    const geminiHistory: GeminiContent[] = []
-    const openAiHistory: Array<{ role: 'user' | 'assistant'; content: string }> = []
+    // Compile incremental per-Bot context + traceable RoomMemory (eliminating raw slice(-24) & quote accumulation)
+    const botRouteKey = `${opened.registration.hubId}::${opened.registration.providerId}::${opened.registration.accountId}::${opened.registration.botId}`
+    let compiledTurn: CompiledHubTurnPackage | undefined
+    let geminiHistory: GeminiContent[] = []
+    let openAiHistory: Array<{ role: 'user' | 'assistant'; content: string }> = []
+    let effectivePrompt = prompt
+    let effectiveSystemInstruction = opened.config.systemInstruction
+
+    if (!input.isolatedRun) {
+      compiledTurn = this.contextGovernance.compileTurnForBot(ctx, {
+        conversationId,
+        botRouteKey,
+        botDisplayName: opened.record.alias,
+        providerId: opened.record.providerId,
+        currentPrompt: prompt,
+        extraBotReplyMessageIds: this.botReplyMessageIds
+      })
+      geminiHistory = compiledTurn.geminiHistory
+      openAiHistory = compiledTurn.openAiHistory
+      // Merge RoomMemory constraints/decisions prefix into systemInstruction only when present
+      if (
+        compiledTurn.roomMemory.entries.some((e) => e.kind === 'constraint' || e.kind === 'decision') ||
+        compiledTurn.roomMemory.humanNotes
+      ) {
+        effectiveSystemInstruction = [
+          opened.config.systemInstruction?.trim(),
+          compiledTurn.systemPrefix
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      }
+    }
+
+    // Relationship-driven autonomous parallel friend DM collaboration in normal 1:1 DM turns
+    let friendDmResult: AutonomousFriendDmTurnResult | undefined
     if (
       !input.isolatedRun &&
-      (opened.record.providerId === 'gemini' ||
-        opened.record.providerId === 'qwen' ||
-        opened.record.providerId === 'doubao')
+      conversationSnapshot.conversation.kind === 'dm' &&
+      this.autonomousDelegation
     ) {
-      const priorMessages = conversationSnapshot.messages
-        .filter((m) => m.status === 'active' && typeof m.text === 'string' && m.text.trim().length > 0)
-        .slice(-24)
-      if (
-        priorMessages.length > 0 &&
-        priorMessages[priorMessages.length - 1]!.authorKind === 'human' &&
-        priorMessages[priorMessages.length - 1]!.text.trim() === prompt
-      ) {
-        priorMessages.pop()
+      const callerRoute: BotRouteTuple = {
+        hubId: opened.registration.hubId,
+        providerId: opened.registration.providerId,
+        accountId: opened.registration.accountId,
+        botId: opened.registration.botId
       }
-      for (const msg of priorMessages) {
-        const isModelMsg =
-          msg.authorKind === 'bot' || this.botReplyMessageIds.has(msg.messageId)
-        const text =
-          !isModelMsg && conversationSnapshot.conversation.kind === 'group'
-            ? `[${msg.authorId}] ${msg.text}`
-            : msg.text
-        if (opened.record.providerId === 'gemini') {
-          const role: 'user' | 'model' = isModelMsg ? 'model' : 'user'
-          const prev = geminiHistory[geminiHistory.length - 1]
-          if (prev && prev.role === role) {
-            prev.parts.push({ text })
-          } else {
-            geminiHistory.push({ role, parts: [{ text }] })
-          }
-        } else {
-          openAiHistory.push({ role: isModelMsg ? 'assistant' : 'user', content: text })
-        }
-      }
-      while (geminiHistory.length > 0 && geminiHistory[0]!.role !== 'user') {
-        geminiHistory.shift()
+      const candidate = await executeAutonomousFriendDmTurn(this.autonomousDelegation, ctx, {
+        sourceConversationId: conversationId,
+        sourceMessageId: input.messageId,
+        callerRoute,
+        callerDisplayName: opened.record.alias,
+        userPrompt: prompt,
+        postRawBatchSummaryMessage: false,
+        verifiedHumanTurnTrigger: true
+      })
+      if (candidate.triggered && candidate.synthesisPromptBlock) {
+        friendDmResult = candidate
+        effectivePrompt = `${prompt}\n\n${candidate.synthesisPromptBlock}`
       }
     }
 
     try {
       const outcome = await this.invokeUpstreamStreaming({
         providerId: opened.record.providerId,
-        config: opened.config,
+        config: {
+          ...opened.config,
+          ...(effectiveSystemInstruction ? { systemInstruction: effectiveSystemInstruction } : {})
+        },
         secret: opened.secret,
         requestId,
-        prompt,
+        prompt: effectivePrompt,
         history: geminiHistory,
         openAiHistory,
         isolatedRun: input.isolatedRun === true,
@@ -1299,6 +1363,18 @@ export class CloudConnectorRuntime {
       assertTextContainsNoSecrets(finalText, opened.sensitiveValues)
       accumulatedText = finalText
 
+      const autonomousCollabSummary =
+        friendDmResult?.triggered && friendDmResult.batch
+          ? {
+              batchId: friendDmResult.batch.batchId,
+              triggerMode: friendDmResult.triggerMode,
+              ...(friendDmResult.compactSummaryLine
+                ? { compactSummaryLine: friendDmResult.compactSummaryLine }
+                : {}),
+              friendDmExchanges: friendDmResult.friendDmExchanges
+            }
+          : undefined
+
       if (input.conversationId) {
         const completionMeta: Record<string, unknown> = {
           sourceConnectorId: connectorId,
@@ -1307,6 +1383,7 @@ export class CloudConnectorRuntime {
           ...(opened.config.model ? { model: opened.config.model } : {}),
           ...(safeThought ? { thought: safeThought } : {}),
           ...(outcome.usage ? { usage: outcome.usage } : {}),
+          ...(autonomousCollabSummary ? { autonomousFriendCollaboration: autonomousCollabSummary } : {}),
           requestId,
           streaming: false,
           completed: true
@@ -1332,6 +1409,20 @@ export class CloudConnectorRuntime {
         }
       }
 
+      // Commit per-Bot incremental cursor ONLY after verified upstream delivery succeeded!
+      let contextMetrics: ExecuteConnectorRunResult['contextMetrics']
+      if (compiledTurn) {
+        const committedCursor = this.contextGovernance.commitBotTurnSuccess(ctx, compiledTurn)
+        contextMetrics = {
+          modeUsed: compiledTurn.report.modeUsed,
+          cursorSeqAfter: committedCursor.lastProcessedSeq,
+          estimatedTokens: compiledTurn.report.estimatedTokens,
+          duplicateBytes: compiledTurn.report.duplicateBytes,
+          preservedConstraintCount: compiledTurn.report.preservedConstraintIds.length,
+          roomMemoryVersion: compiledTurn.roomMemory.version
+        }
+      }
+
       emitRunEvent({ requestId, sequence: ++sequence, kind: 'completed' })
       return {
         requestId,
@@ -1343,7 +1434,9 @@ export class CloudConnectorRuntime {
         state: 'completed',
         ...(opened.config.model ? { model: opened.config.model } : {}),
         ...(safeThought ? { thought: safeThought } : {}),
-        ...(outcome.usage ? { usage: outcome.usage } : {})
+        ...(outcome.usage ? { usage: outcome.usage } : {}),
+        ...(contextMetrics ? { contextMetrics } : {}),
+        ...(autonomousCollabSummary ? { autonomousFriendCollaboration: autonomousCollabSummary } : {})
       }
     } catch (error) {
       const wasCancelled = runState.cancelled || combinedSignal.aborted
@@ -1359,13 +1452,31 @@ export class CloudConnectorRuntime {
           state: 'cancelled'
         }
       }
+      const errCode =
+        error instanceof CloudConnectorError
+          ? error.code
+          : sanitizeUpstreamErrorCode(error)
+      if (compiledTurn) {
+        this.contextGovernance.recordBotTurnFailure(
+          ctx,
+          compiledTurn,
+          errCode,
+          error instanceof Error ? error.message : String(error)
+        )
+      }
       emitRunEvent({ requestId, sequence: ++sequence, kind: 'failed' })
       if (error instanceof CloudConnectorError || error instanceof HubError) throw error
       throw new CloudConnectorError(
         'UPSTREAM_ERROR',
-        `Cloud connector execution failed (${sanitizeUpstreamErrorCode(error)})`,
+        `Cloud connector execution failed (${errCode})`,
         502,
-        { errorCode: sanitizeUpstreamErrorCode(error), connectorId }
+        {
+          errorCode: errCode,
+          connectorId,
+          ...(compiledTurn
+            ? { recovery: this.contextGovernance.getRecoveryState(ctx, conversationId, botRouteKey) }
+            : {})
+        }
       )
     } finally {
       this.activeRuns.delete(requestId)
@@ -2340,6 +2451,9 @@ export function createCloudConnectorRouteHandler(
   options: CloudConnectorRouteHandlerOptions
 ): ComposableHubRouteHandler {
   const { store, runtime } = options
+  if (options.autonomousDelegation) {
+    runtime.attachAutonomousDelegation(options.autonomousDelegation)
+  }
   const requireReplay = options.requireReplayHeaders ?? false
 
   const authenticate = (req: IncomingMessage, scope: DeviceScope): { device: DeviceGrantView; ctx: RequestContext } => {
@@ -2731,6 +2845,165 @@ export function createCloudConnectorRouteHandler(
         sendJson(res, 200, { ok: true, batch: snapshot })
         return true
       }
+
+      // 12b. Single-entry Friend Relationship & Isolation Policy + Autonomous Friend-DM Route (RHEA-668)
+      if (method === 'GET' && pathname === '/api/hub/v1/friends/relationships') {
+        const { ctx } = authenticate(req, 'sync:read')
+        const rawCallerProvider = url.searchParams.get('callerProviderId')?.trim() || 'gemini'
+        if (!Object.hasOwn(tiers, rawCallerProvider)) {
+          throw new HubError('INVALID_INPUT', `Unsupported callerProviderId: ${rawCallerProvider}`, 400)
+        }
+        const callerBotId = url.searchParams.get('callerBotId')?.trim() || ctx.actorId
+        const callerRoute: BotRouteTuple = {
+          hubId: runtime.vault.hubId,
+          providerId: rawCallerProvider as HubPlatformId,
+          accountId: ctx.accountId ?? ctx.actorId,
+          botId: callerBotId
+        }
+        const relationships = autonomous.listFriendRelationships(ctx, callerRoute)
+        sendJson(res, 200, { ok: true, callerRoute, relationships })
+        return true
+      }
+
+      if (method === 'PATCH' && pathname === '/api/hub/v1/friends/relationships') {
+        const { ctx } = authenticate(req, 'sync:write')
+        enforceReplay(req, ctx)
+        const body = await readJsonBody(req)
+        const callerRoute = body['callerRoute'] as BotRouteTuple | undefined
+        const targetRoute = body['targetRoute'] as BotRouteTuple | undefined
+        if (!callerRoute || !targetRoute || typeof body['isolated'] !== 'boolean') {
+          throw new CloudConnectorError(
+            'INVALID_INPUT',
+            'callerRoute, targetRoute, and boolean isolated are required',
+            400
+          )
+        }
+        const updated = autonomous.setFriendPairIsolation(ctx, {
+          callerRoute,
+          targetRoute,
+          isolated: body['isolated']
+        })
+        sendJson(res, 200, { ok: true, ...updated })
+        return true
+      }
+
+      if (method === 'POST' && pathname === '/api/hub/v1/friends/autonomous-dm') {
+        const { ctx } = authenticate(req, 'sync:write')
+        enforceReplay(req, ctx)
+        const body = await readJsonBody(req)
+        const callerRoute = body['callerRoute'] as BotRouteTuple | undefined
+        const sourceConversationId = String(body['sourceConversationId'] ?? '').trim()
+        const userPrompt = String(body['userPrompt'] ?? body['prompt'] ?? '')
+        if (!callerRoute || !sourceConversationId || !userPrompt.trim()) {
+          throw new CloudConnectorError(
+            'INVALID_INPUT',
+            'callerRoute, sourceConversationId, and userPrompt are required',
+            400
+          )
+        }
+        const result = await executeAutonomousFriendDmTurn(autonomous, ctx, {
+          sourceConversationId,
+          sourceMessageId: typeof body['sourceMessageId'] === 'string' ? body['sourceMessageId'] : undefined,
+          callerRoute,
+          callerDisplayName: typeof body['callerDisplayName'] === 'string' ? body['callerDisplayName'] : undefined,
+          userPrompt,
+          explicitTargetRoutes: Array.isArray(body['explicitTargetRoutes'])
+            ? (body['explicitTargetRoutes'] as BotRouteTuple[])
+            : undefined,
+          trace: Array.isArray(body['trace']) ? (body['trace'] as DelegationTraceHop[]) : undefined,
+          defaultTimeoutMs: typeof body['defaultTimeoutMs'] === 'number' ? body['defaultTimeoutMs'] : undefined,
+          maxRetries: typeof body['maxRetries'] === 'number' ? body['maxRetries'] : undefined,
+          postRawBatchSummaryMessage: body['postRawBatchSummaryMessage'] !== false,
+          verifiedHumanTurnTrigger: true
+        })
+        sendJson(res, result.triggered ? 201 : 200, { ok: true, ...result })
+        return true
+      }
+    }
+
+    // 13. Incremental Context Preview, Traceable RoomMemory & Offline Replay Routes (RHEA-668 Item #3)
+    const contextPreviewMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/context-preview$/.exec(pathname)
+    if (method === 'GET' && contextPreviewMatch) {
+      const { ctx } = authenticate(req, 'sync:read')
+      const conversationId = decodeSegment(contextPreviewMatch[1]!)
+      const botKey = url.searchParams.get('botKey')?.trim() || ''
+      const providerId = (url.searchParams.get('providerId')?.trim() || 'gemini') as HubPlatformId
+      if (!botKey || !Object.hasOwn(tiers, providerId)) {
+        throw new CloudConnectorError('INVALID_INPUT', 'Valid botKey and providerId query params are required', 400)
+      }
+      const botDisplayName = url.searchParams.get('botDisplayName')?.trim() || botKey
+      const compiled = runtime.contextGovernance.compileTurnForBot(ctx, {
+        conversationId,
+        botRouteKey: botKey,
+        botDisplayName,
+        providerId
+      })
+      sendJson(res, 200, {
+        ok: true,
+        conversationId,
+        botRouteKey: botKey,
+        providerId,
+        report: compiled.report,
+        roomMemory: compiled.roomMemory,
+        ...(compiled.pendingRecovery ? { pendingRecovery: compiled.pendingRecovery } : {})
+      })
+      return true
+    }
+
+    const memoryMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/memory$/.exec(pathname)
+    if (method === 'GET' && memoryMatch) {
+      const { ctx } = authenticate(req, 'sync:read')
+      const conversationId = decodeSegment(memoryMatch[1]!)
+      const memory = runtime.contextGovernance.syncRoomMemory(ctx, conversationId)
+      sendJson(res, 200, { ok: true, memory })
+      return true
+    }
+    if (method === 'PATCH' && memoryMatch) {
+      const { ctx } = authenticate(req, 'sync:write')
+      enforceReplay(req, ctx)
+      const conversationId = decodeSegment(memoryMatch[1]!)
+      const body = await readJsonBody(req)
+      const memory = runtime.contextGovernance.correctRoomMemory(
+        ctx,
+        conversationId,
+        body as unknown as CorrectRoomMemoryInput
+      )
+      sendJson(res, 200, { ok: true, memory })
+      return true
+    }
+
+    const offlineReplayMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/offline-replay$/.exec(pathname)
+    if (method === 'POST' && offlineReplayMatch) {
+      const { ctx } = authenticate(req, 'sync:write')
+      enforceReplay(req, ctx)
+      const conversationId = decodeSegment(offlineReplayMatch[1]!)
+      const body = await readJsonBody(req)
+      const items = Array.isArray(body['items']) ? (body['items'] as OfflineQueueReplayItem[]) : null
+      if (!items) {
+        throw new CloudConnectorError('INVALID_INPUT', 'items array is required for offline replay', 400)
+      }
+      const result = store.replayOfflineQueue(ctx, conversationId, items)
+      sendJson(res, 200, { ok: true, ...result })
+      return true
+    }
+
+    // 14. Official Session Bidirectional Adapter Contract Metadata (Honest Pending-Auth Boundary)
+    if (method === 'GET' && pathname === '/api/hub/v1/adapters/bidirectional-contracts') {
+      authenticate(req, 'sync:read')
+      sendJson(res, 200, {
+        ok: true,
+        simulatedOnly: true,
+        realLoginStatus: 'pending_user_authorization',
+        honestNotice: HONEST_SIMULATION_NOTICE,
+        codexAppServerReference: {
+          docsUrl: CODEX_APP_SERVER_DOCS_URL,
+          windowsWslIssueUrl: CODEX_WINDOWS_WSL_REFRESH_ISSUE_URL,
+          platformInferenceGuard: CODEX_PLATFORM_INFERENCE_GUARD,
+          realAuthorizedBlankMacThreadVerified: false
+        },
+        contracts: OFFICIAL_SESSION_ADAPTER_CONTRACTS
+      })
+      return true
     }
 
     return false

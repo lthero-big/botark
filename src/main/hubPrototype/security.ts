@@ -20,8 +20,10 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type {
+  BotConversationCursor,
   DelegationResponse,
-  DelegationTraceHop
+  DelegationTraceHop,
+  TraceableSummaryEntry
 } from '../../shared/hub/types.ts'
 import {
   HubError,
@@ -35,6 +37,7 @@ import {
   type HubEvent,
   type HubExecutionNodeStatus,
   type HubMessageRecord,
+  type MessageVisibility,
   type ReplayWindowState,
   type ResourcePermissionGrant,
   type SignedSyncEnvelope,
@@ -183,6 +186,24 @@ export interface PersistedDelegationApproval {
   consumedAtMs?: number
 }
 
+export interface PersistedHubRoomMemory {
+  version: number
+  conversationId: string
+  coveredSeq: number
+  foldedCount: number
+  entries: TraceableSummaryEntry[]
+  artifactRefs: Array<{
+    ref: string
+    kind: 'file' | 'url' | 'reference'
+    authorId: string
+    messageId: string
+    seq: number
+    visibility: MessageVisibility
+  }>
+  humanNotes?: string
+  updatedAtMs: number
+}
+
 export interface EventLogSnapshot {
   schemaVersion: 1
   latestLogSeq: number
@@ -199,6 +220,10 @@ export interface EventLogSnapshot {
   delegations?: HubDelegationRecord[]
   workspaceGrants?: Array<WorkspaceContactGrant & { tenantId: string; revokedAtMs?: number }>
   delegationGuardState?: PersistedDelegationGuardState
+  /** Per-Bot incremental context cursors keyed by `${tenantId}::${conversationId}::${botRouteKey}`. */
+  botCursors?: Record<string, BotConversationCursor>
+  /** Traceable Hub RoomMemory snapshots keyed by `${tenantId}::${conversationId}`. */
+  roomMemories?: Record<string, PersistedHubRoomMemory>
 }
 
 export interface EventLogStore {
