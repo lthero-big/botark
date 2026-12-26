@@ -176,6 +176,9 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     val fixture = providers.environmentVariable("BOTARK_HUB_FIXTURE")
-    inputs.property("loopbackHub", fixture.orElse(""))
-    if (fixture.isPresent) inputs.dir(fixture.get())
+        .orElse(rootProject.file("../../src/main/hubPrototype").absolutePath)
+    val hub = file(fixture.get())
+    inputs.dir(hub)
+    inputs.file("src/test/loopback.mjs")
+    environment("BOTARK_HUB_FIXTURE", hub.absolutePath)
 }
