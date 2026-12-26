@@ -35,7 +35,8 @@ internal fun versionNumber(value: String): Long {
 @Serializable internal data class HubState(
     val profile: HubProfile, val grant: Grant? = null, val queue: List<Pending> = emptyList(),
     val previews: JsonArray = JsonArray(emptyList()), val history: Map<String, JsonObject> = emptyMap(),
-    val cachedAt: Long = 0, val blocked: Boolean = false, val appliedRevision: String? = null
+    val cachedAt: Long = 0, val blocked: Boolean = false, val appliedRevision: String? = null,
+    val expanded: Map<String, Map<String, Boolean>> = emptyMap()
 )
 
 internal class HubRejected(val status: Int) : IOException()
@@ -102,9 +103,17 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         state = if (!membership) HubState(profile) else state.copy(
             appliedRevision = null,
             previews = JsonArray(state.previews.filterNot { it.jsonObject.field("conversationId") == room }),
+            expanded = state.expanded - room.orEmpty(),
             history = state.history.filterKeys { it != room },
             queue = state.queue.filterNot { it.room == room })
         persist(state)
+    }
+
+    @Synchronized fun setExpanded(room: String, messageId: String, value: Boolean) {
+        val messages = state.history[room]?.get("messages")?.jsonArray ?: return
+        if (messages.none { it.jsonObject.field("messageId") == messageId }) return
+        val choices = state.expanded[room].orEmpty() + (messageId to value)
+        save(state.copy(expanded = state.expanded + (room to choices)))
     }
 
     @Synchronized fun listen(room: String?, notify: (StreamSignal) -> Unit): HubStream {
@@ -272,7 +281,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val history = state.history.filter { (id, value) ->
             id in ids && now() - (value["cachedAt"]?.jsonPrimitive?.longOrNull ?: 0L) in 0..86400000
         }
-        save(state.copy(previews = previews, history = history, cachedAt = now()))
+        save(state.copy(previews = previews, history = history, cachedAt = now(),
+            expanded = state.expanded.filterKeys { it in ids }))
         for (msg in state.queue) {
             // A room may disappear while offline. Never block unrelated cloud sends.
             if (msg.room !in ids) {
