@@ -3196,4 +3196,8 @@ export const JA: Record<string, string> = {
   "liveRunsOverview.jump": "移動",
   "liveRunsOverview.targetMissing": "この会話またはルームは存在しません。",
   "liveRunsOverview.refresh": "更新",
+  "The legacy LAN HTTP/WS sync bridge does not provide transport-layer end-to-end encryption. Use it only on a trusted LAN or private network; desktop direct credentials are not sent by default, and this bridge will retire to an explicit high-risk compatibility toggle once the standalone Hub is ready. You can also import an offline sync package.": "従来の LAN HTTP/WS 同期ブリッジはトランスポート層のエンドツーエンド暗号化を提供しません。信頼できる LAN またはプライベートネットワーク上でのみ使用してください。デスクトップの直接接続用認証情報は既定で送信されず、独立 Hub の準備が整い次第、このブリッジは明示的な高リスク互換トグルへ移行します。オフライン同期パッケージをインポートすることもできます。",
+  "Legacy LAN HTTP/WS bridge (unencrypted transport)": "従来の LAN HTTP/WS ブリッジ（通信暗号化なし）",
+  "Send desktop direct Hermes credentials (high-risk compatibility option)": "デスクトップの Hermes 直接接続用認証情報を送信（高リスク互換オプション）",
+  "Off by default so desktop direct credentials are not sent. Enable manually only on a trusted network if you need direct access to a remote Hermes gateway while your computer is asleep; this option will retire to an explicit high-risk compatibility switch once the standalone Hub is ready.": "既定ではオフになっており、デスクトップの直接接続用認証情報は送信されません。コンピュータのスリープ中にリモートの Hermes ゲートウェイへ直接アクセスする必要がある場合のみ、信頼できるネットワーク上で手動有効にしてください。このオプションは独立 Hub の準備が整い次第、明示的な高リスク互換スイッチへ移行します。",
 }
