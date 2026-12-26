@@ -2,9 +2,10 @@ import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { type ReactNode, Fragment, createElement, memo, useEffect, useMemo, useRef, useState } from 'react'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
-import { Check, Copy, Download, Image as ImageIcon, X, ZoomIn } from 'lucide-react'
+import { Check, Copy, Download, ExternalLink, Image as ImageIcon, ShieldAlert, X, ZoomIn } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { t } from '@/lib/i18n'
+import { isAuthorizedMediaSource, slugifyHeadingText } from '@/lib/longMessageReading'
 import { usePrefsStore } from '@/store/prefsStore'
 
 /**
@@ -20,8 +21,15 @@ import { usePrefsStore } from '@/store/prefsStore'
 
 function InlineMarkdownImage({ src, alt }: { src: string; alt: string }) {
   useDesktopLocale()
+  const authorizedByDefault = isAuthorizedMediaSource(src)
+  const [authorized, setAuthorized] = useState(authorizedByDefault)
   const [zoomed, setZoomed] = useState(false)
   const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    setAuthorized(isAuthorizedMediaSource(src))
+    setFailed(false)
+  }, [src])
 
   useEffect(() => {
     if (!zoomed) return
@@ -35,6 +43,42 @@ function InlineMarkdownImage({ src, alt }: { src: string; alt: string }) {
   const filename =
     alt.trim() ||
     (src.startsWith('data:') ? 'image.png' : src.split(/[?#]/, 1)[0]?.split('/').pop() || 'image.png')
+
+  if (!authorized) {
+    let hostLabel = src
+    try {
+      hostLabel = new URL(src).hostname
+    } catch {
+      /* fallback to raw src */
+    }
+    return (
+      <span
+        data-external-media-gate="blocked"
+        className="my-1.5 inline-flex flex-wrap items-center gap-2 rounded-xl border border-line bg-sunken/60 px-2.5 py-1.5 text-[12px] text-ink-secondary"
+      >
+        <ShieldAlert className="size-3.5 shrink-0 text-status-attention-ink" aria-hidden />
+        <span className="max-w-60 truncate">
+          {desktopCopy('未授权外链图片已拦截', 'External image blocked')} ({hostLabel})
+        </span>
+        <button
+          type="button"
+          onClick={() => setAuthorized(true)}
+          className="rounded-full border border-line-strong bg-surface px-2 py-0.5 text-[11px] font-medium text-ink hover:bg-hover"
+        >
+          {desktopCopy('授权加载', 'Load image')}
+        </button>
+        <a
+          href={src}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-0.5 text-[11px] font-medium text-accent-600 hover:underline"
+        >
+          {desktopCopy('打开链接', 'Open')}
+          <ExternalLink className="size-3" aria-hidden />
+        </a>
+      </span>
+    )
+  }
 
   const saveImage = () => {
     const a = document.createElement('a')
@@ -788,17 +832,19 @@ function renderBlocks(
     const heading = /^(#{1,6})\s+(.+)$/.exec(line)
     if (heading) {
       const level = heading[1]!.length
+      const headingRaw = heading[2]!
+      const anchorSlug = slugifyHeadingText(headingRaw)
       const cls =
         level === 1
-          ? 'mt-3 mb-1.5 text-[16px] leading-6 font-semibold text-ink'
+          ? 'mt-4 mb-2 scroll-mt-4 text-[17px] leading-6 font-semibold tracking-tight text-ink first:mt-0'
           : level === 2
-            ? 'mt-2.5 mb-1 text-[15px] leading-5 font-semibold text-ink'
+            ? 'mt-3.5 mb-1.5 scroll-mt-4 text-[15.5px] leading-6 font-semibold tracking-tight text-ink first:mt-0'
             : level === 3
-              ? 'mt-2 mb-1 text-[14px] leading-5 font-semibold text-ink'
-              : 'mt-1.5 mb-0.5 text-[13.5px] font-semibold text-ink'
+              ? 'mt-2.5 mb-1 scroll-mt-4 text-[14.5px] leading-5 font-semibold text-ink first:mt-0'
+              : 'mt-2 mb-0.5 scroll-mt-4 text-[13.5px] font-semibold text-ink first:mt-0'
       blocks.push(
-        <div key={`h-${block++}`} className={cls}>
-          {inline(heading[2]!, `h${block}`)}
+        <div key={`h-${block++}`} data-heading-anchor={anchorSlug} className={cls}>
+          {inline(headingRaw, `h${block}`)}
         </div>
       )
       i += 1

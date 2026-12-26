@@ -1,22 +1,30 @@
-import { useDesktopLocale } from '@/lib/desktopCopy'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { HarkProjects } from '../hark/HarkProjects'
-import { Bell, BellRing, ChevronRight, Globe, Pin, PinOff, RefreshCw } from 'lucide-react'
-import { memo, useEffect, useState } from 'react'
+import { Bell, BellRing, BookOpen, Check, ChevronRight, Globe, Pin, PinOff, RefreshCw } from 'lucide-react'
+import { memo, useEffect, useMemo, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { getPlatformInspector } from '@/components/info/platformInspector'
 import { ArkComposeNewSvg, ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
+import { AccountSwitcher } from './AccountSwitcher'
 import { TranscriptSearchButton } from './TranscriptSearchBar'
 import { triggerShareConversation } from './ShareConversationDialog'
 import { TranscriptExportMenu } from './TranscriptExportMenu'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { IconButton } from '@/components/ui/IconButton'
-import { MenuItem } from '@/components/ui/Menu'
+import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { STATUS_LABEL } from '@/components/ui/Status'
+import { resolveBotIdentity } from '@/lib/botIdentity'
 import { cn } from '@/lib/cn'
 import { buildBotTranscript, platformDisplayName } from '@/lib/conversationExport'
+import type { ConversationCollapseMode, ReadingFontSize, ReadingWidth } from '@/lib/longMessageReading'
+import { platformIcon } from '@/lib/platformIcons'
+import { getBotAccounts } from '@/lib/selectors'
 import { shortcutLabel } from '@/lib/shortcuts'
+import { useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
+import { useReadingPrefsStore } from '@/store/readingPrefsStore'
 import { selectIsWatched, useWatchStore } from '@/store/watchStore'
 import { toggleBotWatch } from '@/services/turnWatch'
 import { adapterRegistry } from '@adapters/registry'
@@ -82,11 +90,31 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
   const startNewAntigravitySession = useBotStore((s) => s.startNewAntigravitySession)
   const startNewGeminiWebSession = useBotStore((s) => s.startNewGeminiWebSession)
   const connectAccount = useBotStore((s) => s.connectAccount)
+  const setActiveAccount = useBotStore((s) => s.setActiveAccount)
+  const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
+  const documentCanvasOpen = useBotStore((s) => Boolean(s.activeDocument))
   const typing = useBotStore((s) => s.typing[bot.id] === true)
   const activeAccount = useBotStore((s) => s.accounts[bot.activeAccountId])
+  const allBots = useBotStore((s) => s.bots)
+  const allAccounts = useBotStore((s) => s.accounts)
+  const botAccounts = useBotStore(useShallow((s) => getBotAccounts(bot, s.accounts)))
+  const identityEntries = useAccountIdentityStore((s) => s.entries)
+  const globalReadingPrefs = useReadingPrefsStore((s) => s.global)
+  const conversationReadingPref = useReadingPrefsStore((s) => s.conversationPrefs[bot.id])
+  const setConversationReadingPref = useReadingPrefsStore((s) => s.setConversationPref)
+  const clearConversationReadingPref = useReadingPrefsStore((s) => s.clearConversationPref)
   const inspector = getPlatformInspector(bot.platformId)
   const [startingFresh, setStartingFresh] = useState(false)
   const [newConversationError, setNewConversationError] = useState<string>()
+
+  const identity = useMemo(
+    () => resolveBotIdentity(bot, allBots, allAccounts, identityEntries),
+    [bot, allBots, allAccounts, identityEntries]
+  )
+  const platformBadgeIcon = platformIcon(bot.platformId)
+  const activeCollapseMode: ConversationCollapseMode = conversationReadingPref?.mode ?? 'inherit'
+  const activeFontSize: ReadingFontSize = conversationReadingPref?.fontSize ?? globalReadingPrefs.fontSize
+  const activeReadingWidth: ReadingWidth = conversationReadingPref?.readingWidth ?? globalReadingPrefs.readingWidth
 
   const handleNewConversation = async () => {
     setStartingFresh(true)
@@ -138,29 +166,35 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
 
   return (
     <>
-    <PaneHeader className="gap-3 pr-3">
-      <div className="flex min-w-0 flex-1 items-center gap-2">
-        {bot.platformId === 'hark' && <HarkProjects key={bot.activeAccountId} botId={bot.id} compact />}
-        {activityLine ? (
-          <span
-            className="hidden min-w-0 truncate text-[12px] text-ink-muted shimmer-text sm:inline"
-            title={activityLine}
-            data-muse-activity
-          >
-            {activityLine}
-          </span>
-        ) : null}
-      </div>
+    <PaneHeader className="justify-between gap-2 pr-2 sm:gap-3 sm:pr-3">
+      {(bot.platformId === 'hark' || Boolean(activityLine)) ? (
+        <div className={cn('hidden min-w-0 flex-1 items-center gap-2', !documentCanvasOpen && 'lg:flex')}>
+          {bot.platformId === 'hark' && <HarkProjects key={bot.activeAccountId} botId={bot.id} compact />}
+          {activityLine ? (
+            <span
+              className="hidden min-w-0 truncate text-[12px] text-ink-muted shimmer-text sm:inline"
+              title={activityLine}
+              data-muse-activity
+            >
+              {activityLine}
+            </span>
+          ) : null}
+        </div>
+      ) : !documentCanvasOpen ? (
+        <div className="hidden min-w-0 flex-1 xl:flex" aria-hidden />
+      ) : null}
 
-      {/* The capsule: avatar + name; hovering reveals the way into details. */}
+      {/* The capsule: avatar + name + 4-tuple disambiguation badge when duplicate-named or multi-hub. */}
       <button
         type="button"
         data-capsule
+        data-route-key={identity.routeKey}
         onClick={toggleInfoPanel}
         aria-expanded={infoOpen}
-        title={`${bot.name} · ${STATUS_LABEL[status]}`}
+        title={`${identity.accessibleLabel} · ${STATUS_LABEL[status]}`}
         className={cn(
-          'no-drag group press flex h-10 max-w-[min(420px,50%)] min-w-0 items-center gap-2 rounded-full pr-3.5 pl-2',
+          'no-drag group press flex h-10 min-w-0 shrink items-center gap-2 overflow-hidden rounded-full pr-3 pl-2 sm:pr-3.5',
+          documentCanvasOpen ? 'max-w-[260px]' : 'max-w-full',
           'border-[0.5px] border-line-strong bg-main shadow-float hover:bg-surface'
         )}
       >
@@ -178,12 +212,42 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
           ringClassName="ring-main"
         />
         <span className="flex min-w-0 flex-col items-start">
-          <h1 className="max-w-full min-w-0 truncate text-[14px] leading-[18px] font-medium text-ink">{bot.name}</h1>
-          {status !== 'online' && (
+          <span className="flex max-w-full min-w-0 items-center gap-1.5">
+            <h1 className="max-w-full min-w-0 truncate text-[14px] leading-[18px] font-medium text-ink">{bot.name}</h1>
+            {(identity.isDuplicateName || identity.showHubBadge) && (
+              <span
+                data-testid="chat-header-disambiguate"
+                className="hidden max-w-[170px] shrink-0 items-center gap-1 rounded-full border border-status-attention/30 bg-status-attention/10 px-1.5 py-0.2 text-[10.5px] leading-4 font-medium text-status-attention-ink sm:inline-flex"
+              >
+                {platformBadgeIcon && (
+                  <img
+                    src={platformBadgeIcon}
+                    alt=""
+                    aria-hidden
+                    draggable={false}
+                    className="size-3 shrink-0 rounded-[3px] object-cover"
+                  />
+                )}
+                <span className="truncate">{identity.disambiguationBadge}</span>
+              </span>
+            )}
+          </span>
+          {(identity.isDuplicateName || identity.showHubBadge) ? (
+            <span className="-mt-0.5 max-w-full truncate text-[10px] leading-[12px] text-ink-muted">
+              <span className="font-medium text-status-attention-ink sm:hidden">{identity.disambiguationBadge} · </span>
+              {status !== 'online'
+                ? STATUS_LABEL[status]
+                : `${identity.platformName}${
+                    identity.collaborationMode === 'shared_workspace'
+                      ? desktopCopy(' · 共享协作空间', ' · Shared workspace')
+                      : desktopCopy(' · 隔离账号', ' · Isolated account')
+                  }`}
+            </span>
+          ) : status !== 'online' ? (
             <span className="-mt-0.5 max-w-full truncate text-[10.5px] leading-[13px] text-ink-muted" data-capsule-status>
               {STATUS_LABEL[status]}
             </span>
-          )}
+          ) : null}
         </span>
         <ChevronRight
           aria-hidden
@@ -196,12 +260,86 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
         />
       </button>
 
-      <div className="flex min-w-0 flex-1 items-center justify-end gap-1">
+      <div className={cn('flex shrink-0 items-center justify-end gap-1', !documentCanvasOpen && 'xl:min-w-0 xl:flex-1')}>
+        {botAccounts.length > 1 && !documentCanvasOpen && (
+          <div className="hidden sm:block">
+            <AccountSwitcher
+              bot={bot}
+              accounts={botAccounts}
+              onSelect={(accountId) => setActiveAccount(bot.id, accountId)}
+              onManage={() => setSettingsOpen(true, 'bot-connections')}
+            />
+          </div>
+        )}
+        <Menu>
+          <MenuTrigger
+            aria-label={desktopCopy('当前会话阅读偏好', 'Conversation reading preferences')}
+            title={desktopCopy('当前会话阅读偏好（长文展开 / 字号 / 宽度）', 'Conversation reading preferences')}
+            className={cn(
+              'no-drag press-icon grid size-8 shrink-0 place-items-center rounded-full text-ink-secondary transition-colors hover:bg-hover hover:text-ink',
+              conversationReadingPref && 'bg-accent-50 text-accent-600'
+            )}
+          >
+            <BookOpen className="size-4" aria-hidden />
+          </MenuTrigger>
+          <MenuContent align="end" className="w-60">
+            <MenuLabel>{desktopCopy('长消息阅读（本会话）', 'Long-message reading')}</MenuLabel>
+            <MenuItem onSelect={() => setConversationReadingPref(bot.id, { mode: 'inherit' })}>
+              <span className="flex-1">{desktopCopy('跟随全局设置', 'Follow global setting')}</span>
+              {activeCollapseMode === 'inherit' && <Check className="size-3.5 text-accent-600" aria-hidden />}
+            </MenuItem>
+            <MenuItem onSelect={() => setConversationReadingPref(bot.id, { mode: 'always_expand' })}>
+              <span className="flex-1">{desktopCopy('始终内联全文展开', 'Always expand inline')}</span>
+              {activeCollapseMode === 'always_expand' && <Check className="size-3.5 text-accent-600" aria-hidden />}
+            </MenuItem>
+            <MenuItem onSelect={() => setConversationReadingPref(bot.id, { mode: 'auto_collapse' })}>
+              <span className="flex-1">{desktopCopy('超长自动折叠预览', 'Auto-collapse long replies')}</span>
+              {activeCollapseMode === 'auto_collapse' && <Check className="size-3.5 text-accent-600" aria-hidden />}
+            </MenuItem>
+            <MenuSeparator />
+            <MenuLabel>{desktopCopy('字号', 'Font size')}</MenuLabel>
+            {(['compact', 'comfortable', 'large'] as const).map((size) => (
+              <MenuItem key={size} onSelect={() => setConversationReadingPref(bot.id, { fontSize: size })}>
+                <span className="flex-1">
+                  {size === 'compact'
+                    ? desktopCopy('紧凑 (13.5px)', 'Compact (13.5px)')
+                    : size === 'large'
+                      ? desktopCopy('大号 (16px)', 'Large (16px)')
+                      : desktopCopy('舒适 (14.5px)', 'Comfortable (14.5px)')}
+                </span>
+                {activeFontSize === size && <Check className="size-3.5 text-accent-600" aria-hidden />}
+              </MenuItem>
+            ))}
+            <MenuSeparator />
+            <MenuLabel>{desktopCopy('阅读宽度', 'Reading width')}</MenuLabel>
+            {(['standard', 'wide', 'full'] as const).map((width) => (
+              <MenuItem key={width} onSelect={() => setConversationReadingPref(bot.id, { readingWidth: width })}>
+                <span className="flex-1">
+                  {width === 'standard'
+                    ? desktopCopy('标准 (780px)', 'Standard (780px)')
+                    : width === 'wide'
+                      ? desktopCopy('宽屏 (960px)', 'Wide (960px)')
+                      : desktopCopy('全宽自适应', 'Full width')}
+                </span>
+                {activeReadingWidth === width && <Check className="size-3.5 text-accent-600" aria-hidden />}
+              </MenuItem>
+            ))}
+            {conversationReadingPref && (
+              <>
+                <MenuSeparator />
+                <MenuItem onSelect={() => clearConversationReadingPref(bot.id)}>
+                  {desktopCopy('恢复全局默认', 'Reset to global default')}
+                </MenuItem>
+              </>
+            )}
+          </MenuContent>
+        </Menu>
         <IconButton
           label={watched ? t('Watching this turn') : t('Notify when finished')}
           active={watched}
           disabled={!typing && !activity?.busy && !watched}
           onClick={() => toggleBotWatch(bot)}
+          className="hidden sm:inline-flex"
         >
           {watched ? <BellRing /> : <Bell />}
         </IconButton>
@@ -213,6 +351,7 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
               (bot.platformId === 'grok' && (!bot.activeAccountId || !bot.selectedAgentId))
             }
             onClick={() => void handleNewConversation()}
+            className="hidden sm:inline-flex"
           >
             <ArkComposeNewSvg />
           </IconButton>
@@ -222,32 +361,44 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
             label={t('Sync conversation')}
             disabled={activeAccount?.pending}
             onClick={() => void connectAccount(bot.activeAccountId)}
+            className="hidden sm:inline-flex"
           >
             <RefreshCw className={cn(activeAccount?.pending && 'animate-spin')} />
           </IconButton>
         )}
-        {showTranscriptSearch && <TranscriptSearchButton />}
-        {hasMessages && (
-          <TranscriptExportMenu
-            getDocument={() => {
-              const state = useBotStore.getState()
-              const current = state.bots.find((item) => item.id === bot.id)
-              if (!current) return null
-              return buildBotTranscript(
-                current,
-                platformDisplayName(current.platformId),
-                state.messages[bot.id] ?? [],
-                locale
-              )
-            }}
-          >
-            <MenuItem onSelect={() => triggerShareConversation({ botId: bot.id })}>
-              <Globe aria-hidden />
-              {t('Share conversation')}
-            </MenuItem>
-          </TranscriptExportMenu>
+        {showTranscriptSearch && (
+          <span className="hidden sm:inline-flex">
+            <TranscriptSearchButton />
+          </span>
         )}
-        <IconButton label={bot.pinned ? t('Unpin from sidebar') : t('Pin to sidebar')} active={bot.pinned === true} onClick={() => togglePinBot(bot.id)}>
+        {hasMessages && (
+          <span className="hidden sm:inline-flex">
+            <TranscriptExportMenu
+              getDocument={() => {
+                const state = useBotStore.getState()
+                const current = state.bots.find((item) => item.id === bot.id)
+                if (!current) return null
+                return buildBotTranscript(
+                  current,
+                  platformDisplayName(current.platformId),
+                  state.messages[bot.id] ?? [],
+                  locale
+                )
+              }}
+            >
+              <MenuItem onSelect={() => triggerShareConversation({ botId: bot.id })}>
+                <Globe aria-hidden />
+                {t('Share conversation')}
+              </MenuItem>
+            </TranscriptExportMenu>
+          </span>
+        )}
+        <IconButton
+          label={bot.pinned ? t('Unpin from sidebar') : t('Pin to sidebar')}
+          active={bot.pinned === true}
+          onClick={() => togglePinBot(bot.id)}
+          className="hidden sm:inline-flex"
+        >
           {bot.pinned ? <PinOff /> : <Pin />}
         </IconButton>
         {inspector.supportsWebSession && (

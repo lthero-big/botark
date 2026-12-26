@@ -5,6 +5,7 @@ import {
   type DesktopNotificationClick,
   type DesktopNotificationPayload
 } from '@shared/notifications'
+import { resolveBotIdentity } from '@/lib/botIdentity'
 import { getBridge } from '@/lib/bridge'
 import { t } from '@/lib/i18n'
 import { stripFinalPrefix } from '@/rooms/model'
@@ -12,6 +13,7 @@ import { useRooms } from '@/rooms/roomStore'
 import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import { usePeerSelection } from '@/services/peerSelection'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import type { Bot } from '@/types'
 import {
@@ -109,7 +111,15 @@ function decisionSourceLabel(item: DecisionItem): string | undefined {
   }
   if (item.botId) {
     const bot = store.bots.find((candidate) => candidate.id === item.botId)
-    if (bot) return bot.name
+    if (bot) {
+      return resolveBotIdentity(
+        bot,
+        store.bots,
+        store.accounts,
+        useAccountIdentityStore.getState().entries,
+        item.accountId
+      ).notificationBotName
+    }
   }
   const account = store.accounts[item.accountId]
   return account?.displayName ?? item.platformId
@@ -169,10 +179,18 @@ export function notifyBotReply(
   bot: Bot,
   message: { id: string; accountId: string; text?: string; media?: readonly unknown[] }
 ): void {
+  const store = useBotStore.getState()
+  const identity = resolveBotIdentity(
+    bot,
+    store.bots,
+    store.accounts,
+    useAccountIdentityStore.getState().entries,
+    message.accountId
+  )
   const payload = buildReplyNotificationPayload({
     botId: bot.id,
     messageId: message.id,
-    botName: bot.name,
+    botName: identity.notificationBotName,
     text: message.text ?? '',
     hasMedia: Boolean(message.media?.length),
     tr: t

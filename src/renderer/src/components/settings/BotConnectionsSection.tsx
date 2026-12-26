@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from 'react'
-import { ArrowLeft, LogOut, MoreHorizontal, Pencil, Pin, PinOff, Plus, RefreshCw, Search, Trash2 } from 'lucide-react'
+import { ArrowLeft, Lock, LogOut, MoreHorizontal, Pencil, Pin, PinOff, Plus, RefreshCw, Search, ShieldCheck, Trash2, Users } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
+import type { AccountCollaborationMode } from '@shared/hub/types'
 import { DsBotAccountsSettingsPanel } from '@/components/dsbot/DsBotAccountsSettingsPanel'
 import { GeminiAccountsSettingsPanel } from '@/components/gemini/GeminiAccountsSettingsPanel'
 import { QwenAccountsSettingsPanel } from '@/components/qwen/QwenAccountsSettingsPanel'
@@ -13,10 +14,13 @@ import { Button } from '@/components/ui/Button'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { Select } from '@/components/ui/Select'
 import { StatusBadge } from '@/components/ui/Status'
+import { resolveAccountAlias, resolveAccountHubDisplay, resolveBotIdentity } from '@/lib/botIdentity'
 import { cn } from '@/lib/cn'
+import { desktopCopy } from '@/lib/desktopCopy'
 import { useT } from '@/lib/i18n'
 import { platformIcon } from '@/lib/platformIcons'
 import { isGroupChatBot } from '@/lib/sidebarSections'
+import { DEFAULT_ACCOUNT_IDENTITY_META, useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount } from '@/types'
 import {
@@ -69,6 +73,8 @@ export function BotConnectionsSection({
   const connectAccount = useBotStore((s) => s.connectAccount)
   const signOutAccount = useBotStore((s) => s.signOutAccount)
   const removeBot = useBotStore((s) => s.removeBot)
+  const identityEntries = useAccountIdentityStore((s) => s.entries)
+  const updateAccountIdentity = useAccountIdentityStore((s) => s.updateAccountIdentity)
 
   const [searchQuery, setSearchQuery] = useState('')
   const [platformFilter, setPlatformFilter] = useState<'all' | PlatformId>('all')
@@ -85,14 +91,16 @@ export function BotConnectionsSection({
     return bots.filter((bot) => {
       if (platformFilter !== 'all' && bot.platformId !== platformFilter) return false
       const acc = accounts[bot.activeAccountId]
+      const identityMeta = identityEntries[bot.activeAccountId]
       const isOnline = isOnlineStatus(acc?.status)
       if (statusFilter === 'online' && !isOnline) return false
       if (statusFilter === 'offline' && isOnline) return false
       if (!q) return true
-      const hay = `${bot.name} ${acc?.displayName ?? ''} ${acc?.handle ?? ''} ${bot.activeAccountId}`.toLowerCase()
+      const hay = `${bot.name} ${acc?.displayName ?? ''} ${acc?.handle ?? ''} ${identityMeta?.alias ?? ''} ${identityMeta?.hubId ?? ''} ${identityMeta?.hubLabel ?? ''} ${bot.activeAccountId}`.toLowerCase()
       return hay.includes(q)
     })
-  }, [bots, accounts, searchQuery, platformFilter, statusFilter])
+  }, [bots, accounts, identityEntries, searchQuery, platformFilter, statusFilter])
+  const allAccountList = useMemo(() => Object.values(accounts), [accounts])
 
   const botCounts = new Map<PlatformId, number>()
   for (const bot of bots) botCounts.set(bot.platformId, (botCounts.get(bot.platformId) ?? 0) + 1)
@@ -248,9 +256,12 @@ export function BotConnectionsSection({
                     const dotMeta = bot.platformId === 'dot' ? dot.dotMetaMap[bot.activeAccountId] : undefined
                     const isEditing = editingBotId === bot.id
                     const groupChat = isGroupChatBot(bot)
+                    const identity = resolveBotIdentity(bot, bots, accounts, identityEntries)
+                    const isSharedMode = identity.collaborationMode === 'shared_workspace'
                     return (
                       <li
                         key={bot.id}
+                        data-route-key={identity.routeKey}
                         className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 hover:bg-hover/30"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -334,6 +345,27 @@ export function BotConnectionsSection({
                                   {tr('Platform group')}
                                 </span>
                               )}
+                              {identity.isDuplicateName && (
+                                <span
+                                  data-testid={`settings-bot-disambiguate-${bot.id}`}
+                                  className="rounded-full bg-status-attention/12 px-2 py-0.5 text-[10.5px] font-medium text-status-attention-ink"
+                                >
+                                  {desktopCopy('同名账号 · {0}', 'Duplicate · {0}', [identity.disambiguationBadge])}
+                                </span>
+                              )}
+                              <span
+                                className={cn(
+                                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium',
+                                  isSharedMode
+                                    ? 'bg-accent-50 text-accent-600'
+                                    : 'bg-sunken text-ink-secondary'
+                                )}
+                              >
+                                {isSharedMode ? <Users className="size-2.5" aria-hidden /> : <Lock className="size-2.5" aria-hidden />}
+                                {isSharedMode
+                                  ? desktopCopy('共享协作空间', 'Shared workspace')
+                                  : desktopCopy('隔离账号', 'Isolated account')}
+                              </span>
                               {acc && <StatusBadge status={acc.status} />}
                               {dotMeta?.hasRefreshToken && (
                                 <span className="rounded-md bg-status-online/10 px-1.5 py-0.5 text-[10.5px] font-medium text-status-online-ink">
@@ -342,9 +374,19 @@ export function BotConnectionsSection({
                               )}
                             </div>
                             <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-ink-muted">
+                              <span className="font-medium text-ink-secondary">{identity.accountAlias}</span>
+                              <span>·</span>
                               <span className="font-mono text-[11px]">
                                 {acc?.handle || dotMeta?.handle || PLATFORM_LABELS[bot.platformId]}
                               </span>
+                              {identity.showHubBadge && (
+                                <>
+                                  <span>·</span>
+                                  <span className="rounded bg-sunken px-1.5 py-0.2 font-mono text-[10.5px] text-ink-secondary">
+                                    Hub: {identity.hubLabel}
+                                  </span>
+                                </>
+                              )}
                               {dotMeta?.planType && (
                                 <>
                                   <span>·</span>
@@ -438,6 +480,105 @@ export function BotConnectionsSection({
               )}
             </div>
           </div>
+
+          {/* AC-8A Account Identity Alias & Collaboration Isolation Matrix */}
+          {allAccountList.length > 0 && (
+            <div className="flex flex-col gap-2.5" data-settings-section="account-identity-isolation">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-[13px] font-semibold text-ink-secondary">
+                  {desktopCopy('多账号身份别名与隔离边界', 'Account aliases & isolation boundaries')}
+                </h3>
+                <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
+                  <ShieldCheck className="size-3.5 text-status-online-ink" aria-hidden />
+                  {desktopCopy(
+                    '按 (hubId, providerId, accountId, botId) 路由，绝不按重名合并凭据或私有记忆',
+                    'Routed by 4-tuple (hubId, providerId, accountId, botId); credentials and memory remain isolated'
+                  )}
+                </span>
+              </div>
+              <div className="overflow-hidden rounded-2xl border border-line bg-surface shadow-soft">
+                <ul className="divide-y divide-line">
+                  {allAccountList.map((account) => {
+                    const meta = identityEntries[account.id] ?? DEFAULT_ACCOUNT_IDENTITY_META
+                    const resolvedAlias = resolveAccountAlias(account, meta, account.id)
+                    const hubDisplay = resolveAccountHubDisplay(meta)
+                    const accountBots = botsByAccountId.get(account.id) ?? []
+                    return (
+                      <li
+                        key={account.id}
+                        data-account-identity-row={account.id}
+                        className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {platformIcon(account.platformId) && (
+                              <img
+                                src={platformIcon(account.platformId)}
+                                alt=""
+                                aria-hidden
+                                draggable={false}
+                                className="size-4 shrink-0 rounded-[4px] object-cover ring-1 ring-line"
+                              />
+                            )}
+                            <span className="text-[13.5px] font-medium text-ink">{resolvedAlias}</span>
+                            <span className="rounded bg-sunken px-1.5 py-0.2 font-mono text-[10.5px] text-ink-muted">
+                              {account.id}
+                            </span>
+                            <span className="rounded bg-sunken px-1.5 py-0.2 font-mono text-[10.5px] text-ink-secondary">
+                              Hub: {hubDisplay.hubLabel}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 truncate text-[11.5px] text-ink-muted">
+                            {PLATFORM_LABELS[account.platformId]} · {account.handle || account.displayName} ·{' '}
+                            {desktopCopy('{0} 个 Bot', '{0} bots', [accountBots.length])}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            aria-label={desktopCopy('{0} 账号别名', 'Alias for {0}', [account.displayName || account.id])}
+                            placeholder={desktopCopy('自定义账号别名…', 'Custom alias…')}
+                            value={meta.alias ?? ''}
+                            onChange={(e) => updateAccountIdentity(account.id, { alias: e.target.value })}
+                            className="h-7 w-36 rounded-lg border border-line bg-canvas px-2 text-[12px] text-ink outline-none placeholder:text-ink-muted focus:border-accent-600"
+                          />
+                          <input
+                            type="text"
+                            aria-label={desktopCopy('{0} Hub 标识', 'Hub label for {0}', [account.displayName || account.id])}
+                            placeholder="Hub ID / Label"
+                            value={meta.hubLabel ?? ''}
+                            onChange={(e) =>
+                              updateAccountIdentity(account.id, {
+                                hubId: e.target.value.trim() ? e.target.value.trim().toLowerCase().replace(/\s+/g, '-') : undefined,
+                                hubLabel: e.target.value
+                              })
+                            }
+                            className="h-7 w-28 rounded-lg border border-line bg-canvas px-2 text-[12px] text-ink outline-none placeholder:text-ink-muted focus:border-accent-600"
+                          />
+                          <Select
+                            size="xs"
+                            variant="pill"
+                            value={meta.collaborationMode}
+                            onValueChange={(next) =>
+                              updateAccountIdentity(account.id, {
+                                collaborationMode: next as AccountCollaborationMode
+                              })
+                            }
+                            aria-label={desktopCopy('{0} 协作模式', 'Collaboration mode for {0}', [account.displayName || account.id])}
+                            options={[
+                              { value: 'isolated_account', label: desktopCopy('隔离账号', 'Isolated account') },
+                              { value: 'shared_workspace', label: desktopCopy('共享协作空间', 'Shared workspace') }
+                            ]}
+                          />
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </div>
+            </div>
+          )}
         </>
       ) : (
         <>
