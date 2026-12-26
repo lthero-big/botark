@@ -1,10 +1,12 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import {
-  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Eye,
   Lock,
   MonitorOff,
   Server,
+  ShieldAlert,
   Sparkles,
   Users,
   X
@@ -26,12 +28,7 @@ import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 
 /**
  * Clean, collapsible right-side context inspector for Hub-synced group chats
- * and cross-bot delegation conversations.
- *
- * Focuses strictly on the current conversation: members (with 4-tuple
- * disambiguation & concise online/offline execution-location badges),
- * collaboration boundary, and conversation-scoped delegations.
- * Global server/device/security & full Bot Directory live in Settings / HubOpsDrawer.
+ * and detailed delegation task traces.
  */
 export function HubConversationInspector() {
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
@@ -41,6 +38,9 @@ export function HubConversationInspector() {
   const session = useHubConnectionStore((s) => s.getActiveSession())
   const scoped = useHubConnectionStore((s) => s.getActiveScopedData())
   const wsStatus = useHubConnectionStore((s) => s.wsStatus)
+  const selectConversation = useHubConnectionStore((s) => s.selectConversation)
+
+  const [expandedDelId, setExpandedDelId] = useState<string | null>(null)
 
   const activeConvId = scoped?.activeConversationId ?? null
   const activeConv = activeConvId ? scoped?.conversationsById[activeConvId] : undefined
@@ -107,33 +107,28 @@ export function HubConversationInspector() {
             <p className="truncate text-[15px] leading-5 font-semibold tracking-tight text-ink">
               {title}
             </p>
-            <p className="mt-0.5 flex items-center gap-1.5 truncate text-[12px] text-ink-secondary">
-              <span>{kind === 'delegation' ? '跨 Bot 委派' : '多 Bot 群聊'}</span>
+            <p className="mt-0.5 flex items-center gap-1.5 truncate text-[12px] text-ink-muted">
+              <span>{kind === 'delegation' ? '协作会话' : '群聊'}</span>
               <span>·</span>
               <span>{participants.length || 2} 位成员</span>
               <span>·</span>
-              <span
-                className={cn(
-                  'font-medium',
-                  wsStatus === 'connected' ? 'text-status-online-ink' : 'text-status-attention-ink'
-                )}
-              >
+              <span className={cn(wsStatus !== 'connected' && 'font-medium text-status-attention-ink')}>
                 {wsStatus === 'connected' ? '实时同步' : '重连中'}
               </span>
             </p>
           </div>
         </div>
 
-        {/* Group Members with 4-tuple disambiguation & concise online/offline execution badge */}
+        {/* Group Members with disambiguation & exception-only badges */}
         <Section
           title="当前群成员"
           count={participants.length || undefined}
           data-testid="hub-group-members-section"
         >
           {participants.length === 0 ? (
-            <p className="text-[12px] text-ink-muted">暂无成员信息</p>
+            <p className="text-[12px] text-ink-muted">暂无成员</p>
           ) : (
-            <ul className="space-y-2">
+            <ul className="divide-y divide-line">
               {botParticipants.map((member) => {
                 const routeKey = member.route ? buildBotRouteKey(member.route) : member.participantId
                 const dirEntry = member.route ? botDirectoryByKey.get(routeKey) : undefined
@@ -150,19 +145,19 @@ export function HubConversationInspector() {
                   nodes: scoped.nodes
                 })
                 const isDup = duplicateNames.has(member.displayName)
-                const status =
-                  execBadge.kind === 'node_offline'
-                    ? 'offline'
-                    : dirEntry?.onlineStatus === 'busy'
-                      ? 'busy'
-                      : 'online'
+                const isOffline = execBadge.kind === 'node_offline'
+                const status = isOffline
+                  ? 'offline'
+                  : dirEntry?.onlineStatus === 'busy'
+                    ? 'busy'
+                    : 'online'
 
                 return (
                   <li
                     key={member.participantId}
                     data-testid={`group-member-${member.participantId}`}
                     data-route-key={routeKey}
-                    className="flex items-start gap-2.5 rounded-xl border border-line bg-surface/60 px-2.5 py-2"
+                    className="flex items-center gap-2.5 py-2.5 first:pt-0.5 last:pb-0.5"
                   >
                     <BotAvatar
                       emoji=""
@@ -170,41 +165,35 @@ export function HubConversationInspector() {
                       platformId={platformId}
                       status={status}
                       size="sm"
-                      ringClassName="ring-surface"
+                      ringClassName="ring-main"
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-1.5">
                         <span className="truncate text-[13px] font-medium text-ink">
                           {member.displayName}
                         </span>
-                        <span
-                          className={cn(
-                            'inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
-                            execBadge.toneClass
-                          )}
-                          title={execBadge.detail}
-                        >
-                          {execBadge.kind === 'node_offline' ? (
+                        {isOffline ? (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-status-error/10 px-1.5 py-0.5 text-[10px] font-medium text-status-error-ink"
+                            title={execBadge.detail}
+                          >
                             <MonitorOff className="size-2.5" aria-hidden />
-                          ) : (
-                            <CheckCircle2 className="size-2.5" aria-hidden />
-                          )}
-                          {execBadge.compactLabel}
-                        </span>
+                            {execBadge.compactLabel}
+                          </span>
+                        ) : (
+                          <span className="shrink-0 text-[11px] text-ink-muted" title={execBadge.detail}>
+                            {execBadge.compactLabel}
+                          </span>
+                        )}
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10.5px] text-ink-muted">
-                        <span
-                          className={cn(
-                            'rounded px-1 py-0.2 font-medium',
-                            isDup
-                              ? 'bg-status-attention/15 text-status-attention-ink'
-                              : 'bg-sunken text-ink-secondary'
-                          )}
-                        >
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-muted">
+                        <span>
                           {member.accountAlias || member.accountId || '默认账号'} · {platformId}
                         </span>
                         {isDup && (
-                          <span className="text-[10px] text-status-attention-ink">同名已消歧</span>
+                          <span className="rounded bg-status-attention/15 px-1 py-0.2 text-[10px] font-medium text-status-attention-ink">
+                            同名已消歧
+                          </span>
                         )}
                       </div>
                     </div>
@@ -215,14 +204,96 @@ export function HubConversationInspector() {
               {humanParticipants.map((member) => (
                 <li
                   key={member.participantId}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-line bg-canvas/50 px-2.5 py-2 text-[12px]"
+                  className="flex items-center justify-between gap-2 py-2 text-[12px]"
                 >
                   <span className="truncate font-medium text-ink">{member.displayName}</span>
-                  <span className="rounded-full bg-sunken px-2 py-0.5 text-[10.5px] text-ink-muted">
-                    {member.role || '成员'}
-                  </span>
+                  <span className="text-[11px] text-ink-muted">{member.role || '成员'}</span>
                 </li>
               ))}
+            </ul>
+          )}
+        </Section>
+
+        {/* Detailed Conversation-scoped Collaboration Traces (moved out of main chat header) */}
+        <Section
+          title="协作轨迹"
+          count={conversationDelegations.length || undefined}
+          data-testid="inspector-delegations-section"
+        >
+          {conversationDelegations.length === 0 ? (
+            <p className="text-[12px] text-ink-muted">暂无协作记录</p>
+          ) : (
+            <ul className="divide-y divide-line">
+              {conversationDelegations.map((del) => {
+                const expanded = expandedDelId === del.delegationId
+                const isRevoked = del.status === 'revoked'
+                const isQueued = del.status !== 'completed' && del.status !== 'revoked'
+                return (
+                  <li key={del.delegationId} className="py-2 first:pt-0.5 last:pb-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedDelId(expanded ? null : del.delegationId)}
+                      aria-expanded={expanded}
+                      className="flex w-full items-start justify-between gap-2 rounded-lg py-0.5 text-left hover:bg-hover/60"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 text-[12px]">
+                          <span className="truncate font-medium text-ink">
+                            {del.targetDisplayName}
+                          </span>
+                          <span className="truncate text-[11px] text-ink-muted">
+                            {del.targetAccountAlias}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 line-clamp-2 text-[11.5px] text-ink-secondary">
+                          {del.instruction}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {isRevoked ? (
+                          <span className="rounded-full bg-status-error/10 px-1.5 py-0.5 text-[10px] font-medium text-status-error-ink">
+                            已撤权
+                          </span>
+                        ) : isQueued ? (
+                          <span className="rounded-full bg-status-attention/15 px-1.5 py-0.5 text-[10px] font-medium text-status-attention-ink">
+                            排队中
+                          </span>
+                        ) : (
+                          <span className="text-[11px] text-ink-muted">已完成</span>
+                        )}
+                        {expanded ? (
+                          <ChevronDown className="size-3.5 text-ink-faint" aria-hidden />
+                        ) : (
+                          <ChevronRight className="size-3.5 text-ink-faint" aria-hidden />
+                        )}
+                      </div>
+                    </button>
+
+                    {expanded && (
+                      <div className="mt-1.5 space-y-1.5 rounded-lg bg-surface px-2.5 py-2 text-[11.5px]">
+                        {del.replyText && (
+                          <p className="leading-relaxed text-ink">{del.replyText}</p>
+                        )}
+                        {del.revokedReason && (
+                          <p className="inline-flex items-center gap-1 text-[11px] text-status-error-ink">
+                            <ShieldAlert className="size-3" aria-hidden />
+                            {del.revokedReason}
+                          </p>
+                        )}
+                        {del.delegationConversationId && scoped.conversationsById[del.delegationConversationId] && (
+                          <button
+                            type="button"
+                            onClick={() => void selectConversation(del.delegationConversationId)}
+                            className="text-[11px] font-medium text-ink-secondary hover:text-ink"
+                          >
+                            打开独立会话 →
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </li>
+                )
+              })}
             </ul>
           )}
         </Section>
@@ -230,39 +301,36 @@ export function HubConversationInspector() {
         {/* Conversation Collaboration Boundary & Context */}
         <Section title="协作边界与上下文">
           <div className="space-y-2.5 text-[12px]">
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface/60 px-3 py-2">
+            <div className="flex items-center justify-between gap-2 py-1">
               <span className="inline-flex items-center gap-1.5 text-ink-secondary">
                 {mode === 'shared_workspace' ? (
-                  <Users className="size-3.5 text-status-online-ink" aria-hidden />
+                  <Users className="size-3.5 text-ink-muted" aria-hidden />
                 ) : (
                   <Lock className="size-3.5 text-status-attention-ink" aria-hidden />
                 )}
-                协作隔离策略
+                隔离策略
               </span>
-              <span
-                className={cn(
-                  'rounded-full px-2 py-0.5 text-[10.5px] font-medium',
-                  mode === 'shared_workspace'
-                    ? 'bg-status-online/12 text-status-online-ink'
-                    : 'bg-status-attention/15 text-status-attention-ink'
-                )}
-              >
-                {mode === 'shared_workspace' ? '共享协作空间' : '隔离账号'}
-              </span>
+              {mode === 'shared_workspace' ? (
+                <span className="text-[12px] font-medium text-ink">共享协作空间</span>
+              ) : (
+                <span className="rounded-full bg-status-attention/15 px-2 py-0.5 text-[10.5px] font-medium text-status-attention-ink">
+                  隔离账号
+                </span>
+              )}
             </div>
 
-            <dl className="space-y-1 px-0.5 text-[11.5px]">
+            <dl className="space-y-1 text-[11.5px]">
               <div className="flex justify-between gap-2">
-                <dt className="text-ink-muted">来源服务器</dt>
-                <dd className="truncate font-mono text-ink">{profile.displayName} ({profile.hubId})</dd>
+                <dt className="text-ink-muted">服务器</dt>
+                <dd className="truncate font-mono text-ink">{profile.displayName}</dd>
               </div>
               <div className="flex justify-between gap-2">
-                <dt className="text-ink-muted">会话序号</dt>
-                <dd className="font-mono text-ink">seq #{activeConv?.latestSeq ?? activePreview?.lastVisibleSeq ?? 0}</dd>
+                <dt className="text-ink-muted">同步游标</dt>
+                <dd className="font-mono text-ink">#{activeConv?.latestSeq ?? activePreview?.lastVisibleSeq ?? 0}</dd>
               </div>
               <div className="flex justify-between gap-2">
-                <dt className="text-ink-muted">消息隔离</dt>
-                <dd className="text-status-online-ink">仅同步元数据与会话，不上传本地密钥</dd>
+                <dt className="text-ink-muted">凭据边界</dt>
+                <dd className="text-ink-secondary">不上传本地密钥</dd>
               </div>
             </dl>
 
@@ -282,7 +350,7 @@ export function HubConversationInspector() {
                 onClick={() => openHubOpsDrawer('directory')}
               >
                 <Users className="size-3.5" aria-hidden />
-                Bot 通讯录
+                通讯录
               </Button>
               <Button
                 size="sm"
@@ -294,47 +362,6 @@ export function HubConversationInspector() {
               </Button>
             </div>
           </div>
-        </Section>
-
-        {/* Conversation-scoped Delegations */}
-        <Section title="当前会话委派" count={conversationDelegations.length || undefined}>
-          {conversationDelegations.length === 0 ? (
-            <p className="text-[12px] text-ink-muted">
-              当前会话暂无跨 Bot 委派记录，可通过顶部或通讯录按四元组发起委派。
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {conversationDelegations.map((del) => (
-                <div
-                  key={del.delegationId}
-                  className="rounded-xl border border-line bg-surface/60 p-2.5 text-[11.5px]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate font-semibold text-ink">
-                      {del.targetDisplayName} · {del.targetAccountAlias}
-                    </span>
-                    <span
-                      className={cn(
-                        'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
-                        del.status === 'completed'
-                          ? 'bg-status-online/12 text-status-online-ink'
-                          : del.status === 'revoked'
-                            ? 'bg-status-error/12 text-status-error-ink'
-                            : 'bg-status-attention/15 text-status-attention-ink'
-                      )}
-                    >
-                      {del.status === 'completed'
-                        ? '已完成'
-                        : del.status === 'revoked'
-                          ? '已撤权'
-                          : '离线排队'}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-ink-secondary">{del.instruction}</p>
-                </div>
-              ))}
-            </div>
-          )}
         </Section>
       </div>
     </div>

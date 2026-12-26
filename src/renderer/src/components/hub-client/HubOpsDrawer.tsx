@@ -138,15 +138,12 @@ export function HubOpsDrawer() {
               />
             </div>
           ) : (
-            <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-line bg-main px-6 py-12 text-center">
-              <Users className="size-8 text-ink-faint" aria-hidden />
-              <h3 className="text-[14.5px] font-semibold text-ink">连接中央服务器后即可查看授权 Bot 通讯录</h3>
-              <p className="max-w-[420px] text-[12.5px] leading-relaxed text-ink-secondary">
-                Bot 通讯录严格按四元组与共享/隔离策略鉴权：仅展示同 Hub 已显式授权共享的 Bot，隔离账号间完全不可见、不可委派。
-              </p>
-              <Button onClick={() => openHubOpsDrawer('server')}>
+            <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-line bg-main px-6 py-10 text-center">
+              <Users className="size-7 text-ink-faint" aria-hidden />
+              <h3 className="text-[14px] font-semibold text-ink">连接服务器后查看授权 Bot 通讯录</h3>
+              <Button size="sm" onClick={() => openHubOpsDrawer('server')}>
                 <Server className="size-3.5" aria-hidden />
-                前往连接服务器
+                连接服务器
               </Button>
             </div>
           )}
@@ -248,7 +245,7 @@ export function HubNewConversationDialog() {
 
         <div className="space-y-1.5">
           <span className="text-[12px] font-medium text-ink-secondary">
-            按四元组选择参与 Bot（同名账号自动消歧）：
+            选择参与 Bot
           </span>
           <div className="max-h-[180px] space-y-1.5 overflow-y-auto rounded-xl border border-line bg-canvas p-2">
             {activeScope.bots.map((bot) => {
