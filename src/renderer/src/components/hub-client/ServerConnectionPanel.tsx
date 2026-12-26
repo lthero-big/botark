@@ -53,37 +53,44 @@ function formatExpiryCountdown(expiresAtMs: number, clockOffsetMs: number): stri
 function statusBadgeMeta(state: HubServerProfile['connectionState']): {
   label: string
   cls: string
+  isException: boolean
 } {
   switch (state) {
     case 'connected':
       return {
         label: '已连接',
-        cls: 'bg-status-online/12 text-status-online-ink'
+        cls: 'text-ink-muted',
+        isException: false
       }
     case 'probing':
       return {
         label: '探测中…',
-        cls: 'bg-accent-50 text-accent-700'
+        cls: 'text-ink-muted',
+        isException: false
       }
     case 'offline':
       return {
         label: '已离线',
-        cls: 'bg-status-attention/15 text-status-attention-ink'
+        cls: 'rounded-full bg-status-attention/15 px-2 py-0.5 text-status-attention-ink',
+        isException: true
       }
     case 'revoked':
       return {
         label: '已撤权',
-        cls: 'bg-status-error/12 text-status-error-ink'
+        cls: 'rounded-full bg-status-error/12 px-2 py-0.5 text-status-error-ink',
+        isException: true
       }
     case 'error':
       return {
         label: '连接异常',
-        cls: 'bg-status-error/12 text-status-error-ink'
+        cls: 'rounded-full bg-status-error/12 px-2 py-0.5 text-status-error-ink',
+        isException: true
       }
     default:
       return {
         label: '待配对',
-        cls: 'bg-sunken text-ink-secondary'
+        cls: 'text-ink-muted',
+        isException: false
       }
   }
 }
@@ -323,17 +330,10 @@ export function ServerConnectionPanel({
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="grid size-8 place-items-center rounded-xl bg-accent-50 text-accent-600">
-              <Server className="size-4" aria-hidden />
-            </span>
-            <div>
-              <h2 className="text-[14px] font-semibold text-ink">
-                {editingId ? '编辑服务器配置' : '连接服务器'}
-              </h2>
-              <p className="text-[11.5px] text-ink-muted">
-                直连独立 Hub API（本机回环 http://127.0.0.1:* 或受信 https:// TLS 1.3）
-              </p>
-            </div>
+            <Server className="size-4 text-ink-secondary" aria-hidden />
+            <h2 className="text-[14px] font-semibold text-ink">
+              {editingId ? '编辑服务器' : '连接服务器'}
+            </h2>
           </div>
           {editingId && (
             <button
@@ -388,8 +388,8 @@ export function ServerConnectionPanel({
 
         <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-[11.5px] text-ink-muted">
-            <ShieldCheck className="size-3.5 text-status-online-ink" aria-hidden />
-            短期令牌 + 时钟偏移自动校准 · 绝不上传本地密钥或 Cookie
+            <ShieldCheck className="size-3.5 text-ink-muted" aria-hidden />
+            不上传本地密钥与 Cookie
           </span>
           <Button type="submit" size="sm" data-testid="save-and-probe-server-btn">
             <Plus className="size-3.5" aria-hidden />
@@ -404,18 +404,12 @@ export function ServerConnectionPanel({
           <h3 className="text-[13px] font-semibold text-ink">
             已配置服务器（{profiles.length}）
           </h3>
-          <span className="text-[11.5px] text-ink-muted">
-            每个服务器与账号按 (hubId, accountId) 严格独立存储
-          </span>
         </div>
 
         {profiles.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-line-strong bg-canvas/60 px-5 py-8 text-center">
-            <Server className="mx-auto size-7 text-ink-faint" aria-hidden />
-            <p className="mt-2 text-[13.5px] font-medium text-ink">尚未连接任何服务器</p>
-            <p className="mt-1 text-[12px] text-ink-muted">
-              在上方填写你的 BotArk 独立服务器地址并测试连接，然后使用 BotArk 账号密码登录或一次性配对码完成授权。
-            </p>
+          <div className="rounded-2xl border border-dashed border-line-strong bg-canvas/60 px-5 py-7 text-center">
+            <Server className="mx-auto size-6 text-ink-faint" aria-hidden />
+            <p className="mt-2 text-[13px] font-medium text-ink-secondary">尚未连接任何服务器</p>
           </div>
         ) : (
           <div className="space-y-3">
@@ -442,7 +436,7 @@ export function ServerConnectionPanel({
                         </h4>
                         <span
                           className={cn(
-                            'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium',
+                            'inline-flex items-center gap-1 text-[11.5px] font-medium',
                             badge.cls
                           )}
                         >
@@ -454,8 +448,8 @@ export function ServerConnectionPanel({
                           {badge.label}
                         </span>
                         {isActiveProfile && (
-                          <span className="rounded-full bg-ink px-2 py-0.5 text-[10.5px] font-medium text-main">
-                            当前活跃
+                          <span className="text-[11px] font-medium text-ink-secondary">
+                            · 当前使用
                           </span>
                         )}
                       </div>
@@ -526,11 +520,13 @@ export function ServerConnectionPanel({
                           className={cn(
                             'inline-flex items-center gap-1 font-medium',
                             profile.compatibility?.compatible !== false
-                              ? 'text-status-online-ink'
+                              ? 'text-ink'
                               : 'text-status-attention-ink'
                           )}
                         >
-                          <CheckCircle2 className="size-3" aria-hidden />
+                          {profile.compatibility?.compatible === false && (
+                            <CheckCircle2 className="size-3" aria-hidden />
+                          )}
                           {profile.compatibility?.mode === 'full'
                             ? `兼容 (>=${profile.minClientVersion})`
                             : profile.compatibility?.mode ?? `>=${profile.minClientVersion}`}
@@ -602,11 +598,6 @@ export function ServerConnectionPanel({
                             一次性配对码
                           </button>
                         </div>
-                        <span className="font-mono text-[11px] text-accent-700">
-                          {authMode === 'password'
-                            ? 'POST /api/hub/v1/auth/login'
-                            : 'POST /api/hub/v1/pairing/complete'}
-                        </span>
                       </div>
 
                       {authMode === 'password' ? (
@@ -725,7 +716,7 @@ export function ServerConnectionPanel({
                   {profile.accounts.length > 0 && (
                     <div className="mt-3 space-y-2 border-t border-line pt-3">
                       <p className="text-[11.5px] font-medium text-ink-muted">
-                        已配对账号（按 ({profile.hubId ?? profile.id}, accountId) 隔离）：
+                        已登录账号
                       </p>
                       {profile.accounts.map((acc) => {
                         const isCurrent = isActiveProfile && activeAccountId === acc.accountId
@@ -755,18 +746,22 @@ export function ServerConnectionPanel({
                                 <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-ink">
                                   {userInfo ? (
                                     <span className="inline-flex items-center gap-1" data-testid="auth-me-summary">
-                                      <UserCheck className="size-3.5 text-status-online-ink" aria-hidden />
+                                      <UserCheck className="size-3.5 text-ink-muted" aria-hidden />
                                       {userInfo.displayName} (@{userInfo.username})
                                     </span>
                                   ) : (
                                     <span>账号：{acc.accountId}</span>
                                   )}
-                                  <span className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-ink-secondary">
-                                    {acc.deviceId.slice(0, 14)}…
-                                  </span>
                                   {isCurrent && (
-                                    <span className="rounded-full bg-status-online/15 px-2 py-0.5 text-[10.5px] font-medium text-status-online-ink">
-                                      WS: {wsStatus === 'connected' ? '实时在线' : wsStatus}
+                                    <span
+                                      className={cn(
+                                        'text-[11px] font-normal',
+                                        wsStatus === 'connected'
+                                          ? 'text-ink-muted'
+                                          : 'rounded-full bg-status-attention/15 px-2 py-0.5 font-medium text-status-attention-ink'
+                                      )}
+                                    >
+                                      {wsStatus === 'connected' ? '· 实时在线' : `WS: ${wsStatus}`}
                                     </span>
                                   )}
                                   {outboxCount > 0 && (
@@ -887,28 +882,23 @@ export function ServerConnectionPanel({
                                           <span className="truncate font-medium text-ink">
                                             {dev.deviceName}
                                           </span>
-                                          <span className="rounded bg-sunken px-1 py-0.5 font-mono text-[10px] text-ink-muted">
+                                          <span className="text-[11px] text-ink-muted">
                                             {dev.platform}
                                           </span>
                                           {dev.isCurrent && (
-                                            <span className="rounded-full bg-accent-50 px-1.5 py-0.5 text-[10px] font-medium text-accent-700">
-                                              本机
+                                            <span className="text-[11px] text-ink-secondary">
+                                              · 本机
                                             </span>
                                           )}
-                                          <span
-                                            className={cn(
-                                              'rounded-full px-1.5 py-0.5 text-[10px] font-medium',
-                                              dev.status === 'active'
-                                                ? 'bg-status-online/12 text-status-online-ink'
-                                                : 'bg-status-error/10 text-status-error-ink'
-                                            )}
-                                          >
-                                            {dev.status === 'active'
-                                              ? '在线有效'
-                                              : dev.status === 'revoked'
-                                                ? '已吊销'
-                                                : '已过期'}
-                                          </span>
+                                          {dev.status === 'active' ? (
+                                            <span className="text-[11px] text-ink-muted">
+                                              · 有效
+                                            </span>
+                                          ) : (
+                                            <span className="rounded-full bg-status-error/10 px-1.5 py-0.5 text-[10px] font-medium text-status-error-ink">
+                                              {dev.status === 'revoked' ? '已吊销' : '已过期'}
+                                            </span>
+                                          )}
                                         </div>
                                         <p className="truncate font-mono text-[10px] text-ink-faint">
                                           {dev.deviceId}

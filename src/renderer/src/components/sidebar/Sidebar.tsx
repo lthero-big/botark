@@ -1,5 +1,5 @@
 import { RoomDndNotice } from '@/rooms/RoomSidebarList'
-import { useMemo, type KeyboardEvent } from 'react'
+import { useMemo, useState, type KeyboardEvent } from 'react'
 import {
   MonitorOff,
   Moon,
@@ -23,8 +23,10 @@ import { IconButton } from '@/components/ui/IconButton'
 import { t, useT } from '@/lib/i18n'
 import { isElectron, runtimePlatform } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
+import { isGroupChatBot } from '@/lib/sidebarSections'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePrefsStore } from '@/store/prefsStore'
@@ -32,7 +34,7 @@ import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { WorkspaceNavButton } from '@/components/sidebar/WorkspaceNavButton'
 import { LiveRunsNavButton } from '@/components/sidebar/LiveRunsNavButton'
 import { defaultSettingsTabForPlatform } from '@/components/settings/settingsTabs'
-import { BotList } from './BotList'
+import { BotList, type SidebarKindFilter } from './BotList'
 import { PeerList } from '@/components/peers/PeerList'
 
 interface SidebarProps {
@@ -78,7 +80,6 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
 
   const nodes = activeScope?.nodes ?? []
   const offlineNodes = nodes.filter((n) => n.status !== 'online')
-  const onlineNodes = nodes.filter((n) => n.status === 'online')
 
   if (compact) {
     return (
@@ -93,25 +94,15 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
           }
           aria-label="连接服务器与安全"
           onClick={() => openHubOpsDrawer('server')}
-          className={cn(
-            'press relative grid size-10 place-items-center rounded-full transition-colors',
-            connected
-              ? 'bg-status-online/10 text-status-online-ink hover:bg-status-online/15'
-              : 'text-ink-secondary hover:bg-hover hover:text-ink'
-          )}
+          className="press relative grid size-10 place-items-center rounded-full text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
         >
           <Server className="size-[17px]" aria-hidden />
-          <span
-            aria-hidden
-            className={cn(
-              'absolute top-1.5 right-1.5 size-2 rounded-full ring-2 ring-canvas',
-              connected && wsStatus === 'connected'
-                ? 'bg-status-online'
-                : connected
-                  ? 'bg-status-attention'
-                  : 'bg-ink-faint'
-            )}
-          />
+          {connected && wsStatus !== 'connected' && (
+            <span
+              aria-hidden
+              className="absolute top-1.5 right-1.5 size-2 rounded-full bg-status-attention ring-2 ring-canvas"
+            />
+          )}
         </button>
         <button
           type="button"
@@ -141,30 +132,20 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
               : 'border-dashed border-line-strong bg-surface/60 hover:bg-hover'
           )}
         >
-          <span
-            className={cn(
-              'grid size-6 shrink-0 place-items-center rounded-lg',
-              connected ? 'bg-status-online/12 text-status-online-ink' : 'bg-sunken text-ink-muted'
-            )}
-          >
+          <span className="grid size-6 shrink-0 place-items-center rounded-lg bg-sunken text-ink-secondary">
             {connected ? <Wifi className="size-3.5" aria-hidden /> : <WifiOff className="size-3.5" aria-hidden />}
           </span>
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-1.5">
               <span className="truncate text-[12px] font-semibold text-ink">
-                {activeProfile?.displayName ?? '连接中央服务器'}
+                {activeProfile?.displayName ?? '连接服务器'}
               </span>
-              {connected && (
+              {connected && wsStatus !== 'connected' && (
                 <span
                   data-testid="sidebar-ws-pill"
-                  className={cn(
-                    'shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] font-medium',
-                    wsStatus === 'connected'
-                      ? 'bg-status-online/12 text-status-online-ink'
-                      : 'bg-status-attention/15 text-status-attention-ink'
-                  )}
+                  className="shrink-0 rounded-full bg-status-attention/15 px-1.5 py-0.2 text-[9.5px] font-medium text-status-attention-ink"
                 >
-                  {wsStatus === 'connected' ? 'WS 实时' : 'WS 重连'}
+                  重连中
                 </span>
               )}
             </span>
@@ -180,7 +161,7 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
                   )}
                 </>
               ) : (
-                <span>登录账号或配对 Hub 同步跨端会话</span>
+                <span>未连接</span>
               )}
             </span>
           </span>
@@ -189,8 +170,8 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
         <button
           type="button"
           data-testid="sidebar-open-directory-btn"
-          title="Bot 通讯录与跨 Bot 委派"
-          aria-label="Bot 通讯录与跨 Bot 委派"
+          title="Bot 通讯录"
+          aria-label="Bot 通讯录"
           onClick={() => openHubOpsDrawer('directory')}
           className="press-icon grid size-9 shrink-0 place-items-center rounded-xl border border-line bg-main/80 text-ink-secondary hover:bg-hover hover:text-ink"
         >
@@ -198,21 +179,13 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
         </button>
       </div>
 
-      {/* Concise execution-node online/offline badge (replaces heavy right-panel node dump) */}
-      {connected && nodes.length > 0 && (
+      {/* Exception-only execution-node offline notice */}
+      {connected && offlineNodes.length > 0 && (
         <div className="mt-1.5 flex flex-wrap items-center gap-1 px-0.5" data-testid="sidebar-node-badges">
-          {onlineNodes.length > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-status-online/10 px-2 py-0.5 text-[10px] font-medium text-status-online-ink">
-              <span className="size-1.5 rounded-full bg-status-online" aria-hidden />
-              节点在线 {onlineNodes.length}
-            </span>
-          )}
-          {offlineNodes.length > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-status-error/10 px-2 py-0.5 text-[10px] font-medium text-status-error-ink">
-              <MonitorOff className="size-2.5" aria-hidden />
-              节点离线 {offlineNodes.length} · 云端可用
-            </span>
-          )}
+          <span className="inline-flex items-center gap-1 rounded-full bg-status-error/10 px-2 py-0.5 text-[10px] font-medium text-status-error-ink">
+            <MonitorOff className="size-2.5" aria-hidden />
+            节点离线 {offlineNodes.length} · 云端可用
+          </span>
         </div>
       )}
     </div>
@@ -232,6 +205,25 @@ export function Sidebar({ onAddBot }: SidebarProps) {
   const setTheme = usePrefsStore((s) => s.setTheme)
   const sidebarQuery = useUnifiedSurfaceStore((s) => s.sidebarQuery)
   const setSidebarQuery = useUnifiedSurfaceStore((s) => s.setSidebarQuery)
+  const bots = useBotStore((s) => s.bots)
+  const localRooms = useRooms((s) => s.rooms)
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const [kindFilter, setKindFilter] = useState<SidebarKindFilter>('all')
+
+  const filterUnread = useMemo(() => {
+    let dm = 0
+    let group = 0
+    for (const bot of bots) {
+      if (isGroupChatBot(bot)) group += bot.unread ?? 0
+      else dm += bot.unread ?? 0
+    }
+    for (const preview of hubScope?.previews ?? []) {
+      if (preview.kind === 'dm') dm += preview.unreadCount ?? 0
+      else if (preview.kind === 'group') group += preview.unreadCount ?? 0
+    }
+    return { all: dm + group, dm, group, hasGroups: localRooms.length > 0 || (hubScope?.previews ?? []).some((p) => p.kind === 'group') || bots.some(isGroupChatBot) }
+  }, [bots, localRooms.length, hubScope?.previews])
+
   const selectedPlatformId = useBotStore(
     (s) => s.bots.find((b) => b.id === s.selectedBotId)?.platformId
   )
@@ -342,8 +334,8 @@ export function Sidebar({ onAddBot }: SidebarProps) {
 
       <HubStatusStrip />
 
-      {/* Inline unified session & bot search */}
-      <div className="no-drag px-2 pb-1.5">
+      {/* Inline unified session & bot search + compact DM/Group filter (reusing RHEA-616 pill pattern) */}
+      <div className="no-drag space-y-1.5 px-2 pb-1.5">
         <div className="relative flex items-center">
           <Search
             className="pointer-events-none absolute left-2.5 size-3.5 text-ink-muted"
@@ -353,7 +345,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
             type="search"
             value={sidebarQuery}
             onChange={(e) => setSidebarQuery(e.target.value)}
-            placeholder="搜索 Bot、私聊或群聊…"
+            placeholder="搜索私聊或群聊…"
             aria-label="筛选会话与 Bot"
             data-testid="sidebar-search-input"
             className="h-8 w-full rounded-xl border border-line bg-main/85 pl-8 pr-7 text-[12.5px] text-ink placeholder:text-ink-faint outline-none focus:border-accent-500"
@@ -369,12 +361,52 @@ export function Sidebar({ onAddBot }: SidebarProps) {
             </button>
           )}
         </div>
+
+        <div
+          className="grid grid-cols-3 gap-1 rounded-xl bg-sunken/70 p-0.5"
+          role="tablist"
+          aria-label="会话类型筛选"
+          data-testid="sidebar-kind-filter"
+        >
+          {(
+            [
+              { value: 'all', label: '全部', unread: filterUnread.all },
+              { value: 'dm', label: '私聊', unread: filterUnread.dm },
+              { value: 'group', label: '群聊', unread: filterUnread.group }
+            ] as const
+          ).map((opt) => {
+            const active = kindFilter === opt.value
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`sidebar-filter-${opt.value}`}
+                onClick={() => setKindFilter(opt.value)}
+                className={cn(
+                  'press flex h-7 items-center justify-center gap-1 rounded-lg text-[11.5px] font-medium transition-colors',
+                  active
+                    ? 'bg-main text-ink shadow-hairline'
+                    : 'text-ink-secondary hover:text-ink'
+                )}
+              >
+                <span>{opt.label}</span>
+                {opt.unread > 0 && (
+                  <span className="text-[10px] tabular-nums text-ink-muted">
+                    {opt.unread}
+                  </span>
+                )}
+              </button>
+            )
+          })}
+        </div>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2">
         <WorkspaceNavButton />
         <LiveRunsNavButton />
-        <BotList />
+        <BotList kindFilter={kindFilter} />
         {showLegacyPeers && <PeerList />}
         <RoomDndNotice />
       </div>

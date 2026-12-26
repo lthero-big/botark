@@ -141,9 +141,9 @@ export function SettingsView() {
         </div>
       </PaneHeader>
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Settings Sub-navigation */}
-        <aside className="flex w-[208px] shrink-0 flex-col gap-0.5 overflow-y-auto border-r border-line px-2.5 py-3">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+        {/* Settings Sub-navigation: horizontal strip on mobile (< md), 228px rail on desktop */}
+        <aside className="flex shrink-0 gap-1 overflow-x-auto border-b border-line px-3 py-2 md:w-[228px] md:flex-col md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:px-2.5 md:py-3">
           {nav.map((item) => {
             const Icon = item.icon
             const pIcon = platformIcon(item.platformId)
@@ -152,9 +152,10 @@ export function SettingsView() {
               <button
                 key={item.id}
                 type="button"
+                title={item.label}
                 onClick={() => openTab(item.id)}
                 className={cn(
-                  'press flex h-9 w-full items-center gap-2.5 rounded-xl px-3 text-left text-[13px] font-medium transition-colors',
+                  'press flex h-9 shrink-0 items-center gap-2 rounded-xl px-3 text-left text-[13px] font-medium transition-colors md:w-full md:gap-2.5',
                   active ? 'bg-active text-ink' : 'text-ink-secondary hover:bg-hover hover:text-ink'
                 )}
               >
@@ -180,9 +181,9 @@ export function SettingsView() {
           })}
         </aside>
 
-        {/* Right Content Area */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-8 py-6">
-          <div className="mx-auto max-w-[820px]">
+        {/* Right Content Area (safe break-all wrapping prevents long MCP URLs from overflowing) */}
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6 md:px-8 md:py-6">
+          <div className="mx-auto min-w-0 max-w-[820px] [&_a]:break-all [&_code]:break-all">
             {error && (
               <div role="alert" className="mb-4 whitespace-pre-line rounded-xl border border-status-error/25 bg-status-error/8 px-3.5 py-2.5 text-[13px] text-status-error">
                 {desktopNotice(error)}
@@ -195,14 +196,9 @@ export function SettingsView() {
             )}
 
             {settingsTab === 'server-connection' && (
-              <div className="space-y-5" data-testid="settings-server-sync-panel">
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-line bg-surface p-3">
-                  <div>
-                    <h2 className="text-[14px] font-semibold text-ink">统一中央服务器同步（唯一跨端同步机制）</h2>
-                    <p className="mt-0.5 text-[12px] text-ink-muted">
-                      输入任意网络可达的服务器地址（HTTPS / 私网地址），使用账号密码登录并管理设备、执行节点与授权 Bot 通讯录。
-                    </p>
-                  </div>
+              <div className="space-y-4" data-testid="settings-server-sync-panel">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-[15px] font-semibold text-ink">统一中央服务器同步（唯一跨端同步机制）</h2>
                   <div className="inline-flex rounded-xl border border-line bg-canvas p-0.5" role="tablist">
                     {(
                       [
@@ -245,8 +241,8 @@ export function SettingsView() {
                       />
                     </div>
                   ) : (
-                    <div className="rounded-2xl border border-dashed border-line bg-surface p-6 text-center text-[12.5px] text-ink-secondary">
-                      请先在「服务器与账号」页登录中央服务器，再查看按四元组隔离授权的 Bot 通讯录。
+                    <div className="rounded-2xl border border-dashed border-line bg-surface p-6 text-center text-[12.5px] text-ink-muted">
+                      连接服务器后可查看授权 Bot 通讯录
                     </div>
                   ))}
                 {hubSubTab === 'security' &&
@@ -261,8 +257,8 @@ export function SettingsView() {
                       />
                     </div>
                   ) : (
-                    <div className="rounded-2xl border border-dashed border-line bg-surface p-6 text-center text-[12.5px] text-ink-secondary">
-                      连接中央服务器后即可查看执行节点健康状态、当前设备会话与跨端设备吊销。
+                    <div className="rounded-2xl border border-dashed border-line bg-surface p-6 text-center text-[12.5px] text-ink-muted">
+                      连接服务器后可查看节点状态与设备安全
                     </div>
                   ))}
               </div>

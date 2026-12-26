@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState, type KeyboardEvent } from 'react'
-import { Check, ChevronDown, Coffee, CornerDownLeft, Globe, MonitorOff, Plus, Search, Send, Server, Users, Wifi, WifiOff } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Coffee, Globe, MonitorOff, Plus, Search, Send, Server, Users, Wifi, WifiOff } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { PaneHeader } from '@/components/layout/PaneHeader'
@@ -49,7 +49,6 @@ import {
   buildBriefTargets,
   canSubmitBrief,
   formatCanvasSummaryLine,
-  greetingPeriodForHour,
   needsYouSource,
   pickDefaultBriefTargetKey,
   resolveBriefTarget,
@@ -155,11 +154,7 @@ function QuickBriefComposer() {
         aria-label={desktopCopy('任务内容', 'Brief message')}
         className="mt-2.5 w-full resize-none rounded-xl border border-line bg-sunken/30 px-3 py-2 text-[13px] leading-5 text-ink outline-none placeholder:text-ink-faint focus:border-accent-300 focus:bg-surface focus:ring-3 focus:ring-accent-100"
       />
-      <div className="mt-2 flex items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1 text-[11px] text-ink-faint">
-          <CornerDownLeft className="size-3" aria-hidden />
-          {desktopCopy('Enter 发送 · Shift+Enter 换行', 'Enter to send · Shift+Enter for newline')}
-        </span>
+      <div className="mt-2 flex items-center justify-end gap-2">
         <Button size="sm" variant="primary" disabled={!ready} onClick={() => void send()}>
           <Send className="size-3.5" aria-hidden />
           {sending ? desktopCopy('发送中…', 'Sending…') : desktopCopy('发送', 'Send')}
@@ -183,9 +178,9 @@ function MultiSourceSyncOverviewCard() {
 
   const connected = Boolean(hubProfile?.hubId && hubSession && hubScope)
   const nodes = hubScope?.nodes ?? []
-  const onlineNodeCount = nodes.filter((n) => n.status === 'online').length
   const offlineNodeCount = nodes.filter((n) => n.status !== 'online').length
   const recentSynced = (hubScope?.previews ?? []).slice(0, 4)
+  const recentDelegations = (hubScope?.delegations ?? []).slice(0, 4)
 
   const openSyncedConversation = (conversationId: string) => {
     useBotStore.setState({ settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
@@ -200,43 +195,26 @@ function MultiSourceSyncOverviewCard() {
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span
-            className={cn(
-              'grid size-7 place-items-center rounded-xl',
-              connected ? 'bg-status-online/12 text-status-online-ink' : 'bg-sunken text-ink-muted'
-            )}
-          >
+          <span className="grid size-7 place-items-center rounded-xl bg-sunken text-ink-secondary">
             {connected ? <Wifi className="size-3.5" aria-hidden /> : <WifiOff className="size-3.5" aria-hidden />}
           </span>
           <div>
             <h3 className="text-[13px] font-semibold text-ink">
-              {desktopCopy('多来源会话与执行节点', 'Multi-source sessions & execution nodes')}
+              {desktopCopy('多来源会话与执行节点', 'Sessions & nodes')}
             </h3>
             <p className="text-[11px] text-ink-muted">
               {connected && hubProfile
-                ? `${hubProfile.displayName} (${hubProfile.hubId}) · ${wsStatus === 'connected' ? 'WS 实时同步' : '自动重连中'} · 仅同步账号元数据与会话，不上传本地密钥`
-                : desktopCopy(
-                    '连接中央服务器后可跨设备同步私聊、群聊与任务状态；本机工作台与 14 平台能力随时可用。',
-                    'Connect a central Hub to sync DMs, groups, and task status across devices while keeping local credentials private.'
-                  )}
+                ? `${hubProfile.displayName} · ${wsStatus === 'connected' ? '实时同步' : '重连中'}`
+                : desktopCopy('未连接中央服务器', 'Not connected to a central Hub')}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {connected && nodes.length > 0 && (
-            <span
-              className={cn(
-                'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
-                offlineNodeCount > 0
-                  ? 'bg-status-error/10 text-status-error-ink'
-                  : 'bg-status-online/10 text-status-online-ink'
-              )}
-            >
-              {offlineNodeCount > 0 ? <MonitorOff className="size-3" aria-hidden /> : <Server className="size-3" aria-hidden />}
-              {offlineNodeCount > 0
-                ? `节点离线 ${offlineNodeCount} · 云端可用`
-                : `桌面节点在线 ${onlineNodeCount}`}
+          {connected && offlineNodeCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-status-error/10 px-2 py-0.5 text-[10.5px] font-medium text-status-error-ink">
+              <MonitorOff className="size-3" aria-hidden />
+              节点离线 {offlineNodeCount} · 云端可用
             </span>
           )}
           <Button size="sm" variant="secondary" onClick={() => openHubOpsDrawer('server')}>
@@ -253,7 +231,7 @@ function MultiSourceSyncOverviewCard() {
           </Button>
           <Button size="sm" variant="primary" onClick={() => setAddBotOpen(true)}>
             <Plus className="size-3.5" aria-hidden />
-            {desktopCopy('添加 14 平台 Bot', 'Add Bot (14 platforms)')}
+            {desktopCopy('添加 Bot', 'Add Bot')}
           </Button>
         </div>
       </div>
@@ -277,6 +255,7 @@ function MultiSourceSyncOverviewCard() {
               hubOnlineStatus: dirBot?.onlineStatus,
               nodes
             })
+            const isOffline = execBadge.kind === 'node_offline'
             return (
               <button
                 key={conv.conversationId}
@@ -288,24 +267,73 @@ function MultiSourceSyncOverviewCard() {
                   emoji=""
                   seed={routeKey ?? conv.conversationId}
                   platformId={platformId}
-                  status={execBadge.kind === 'node_offline' ? 'offline' : 'online'}
+                  status={isOffline ? 'offline' : 'online'}
                   size="sm"
                   ringClassName="ring-main"
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
                     <span className="truncate text-[12.5px] font-semibold text-ink">{conv.title}</span>
-                    <span className={cn('shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] font-medium', execBadge.toneClass)}>
-                      {conv.kind === 'group' ? '云端群聊' : execBadge.label}
-                    </span>
+                    {isOffline ? (
+                      <span className="shrink-0 rounded-full bg-status-error/10 px-1.5 py-0.2 text-[9.5px] font-medium text-status-error-ink">
+                        {execBadge.label}
+                      </span>
+                    ) : (
+                      <span className="shrink-0 text-[10.5px] text-ink-muted">
+                        {conv.kind === 'group' ? '群聊' : execBadge.compactLabel}
+                      </span>
+                    )}
                   </div>
                   <p className="mt-0.5 truncate text-[11px] text-ink-muted">
-                    {formatConversationPreviewText(conv.lastMessagePreview) || `来源：${hubProfile?.displayName ?? hubScope.hubId}`}
+                    {formatConversationPreviewText(conv.lastMessagePreview) || hubProfile?.displayName || hubScope.hubId}
                   </p>
                 </div>
+                <ChevronRight className="size-3.5 shrink-0 text-ink-faint" aria-hidden />
               </button>
             )
           })}
+        </div>
+      )}
+
+      {/* Detailed collaboration traces moved to Workbench alongside right inspector */}
+      {recentDelegations.length > 0 && (
+        <div className="mt-3 border-t border-line pt-2.5" data-testid="workspace-delegations-list">
+          <p className="mb-1.5 text-[11.5px] font-medium text-ink-muted">
+            {desktopCopy('近期协作轨迹', 'Recent collaborations')} ({hubScope?.delegations.length ?? 0})
+          </p>
+          <ul className="divide-y divide-line">
+            {recentDelegations.map((del) => (
+              <li key={del.delegationId}>
+                <button
+                  type="button"
+                  onClick={() => openSyncedConversation(del.sourceConversationId)}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1.5 text-left text-[12px] transition-colors hover:bg-hover"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="font-medium text-ink">{del.targetDisplayName}</span>
+                    <span className="ml-1.5 truncate text-ink-muted">{del.instruction}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {del.status === 'completed' ? (
+                      <span className="text-[11px] text-ink-muted">已完成</span>
+                    ) : (
+                      <span
+                        className={cn(
+                          'rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+                          del.status === 'revoked'
+                            ? 'bg-status-error/10 text-status-error-ink'
+                            : 'bg-status-attention/15 text-status-attention-ink'
+                        )}
+                      >
+                        {del.status === 'revoked' ? '已撤权' : '进行中'}
+                      </span>
+                    )}
+                    <ChevronRight className="size-3.5 text-ink-faint" aria-hidden />
+                  </div>
+                </button>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
     </section>
@@ -338,7 +366,7 @@ function AccountsHealthCard({ accounts, workingCount }: { accounts: Record<strin
         </div>
         <div className="rounded-xl bg-sunken/60 px-2.5 py-2">
           <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
-            <span className="size-1.5 animate-pulse rounded-full bg-status-busy" />
+            <span className={cn('size-1.5 rounded-full bg-status-busy', workingCount > 0 && 'animate-pulse')} />
             {desktopCopy('工作中', 'Working')}
           </div>
           <p className="mt-1 text-[16px] leading-5 font-semibold text-ink tabular-nums">{workingCount}</p>
@@ -351,7 +379,7 @@ function AccountsHealthCard({ accounts, workingCount }: { accounts: Record<strin
           <p className="mt-1 text-[16px] leading-5 font-semibold text-ink tabular-nums">{errorAccounts.length}</p>
         </div>
       </div>
-      {errorAccounts.length > 0 ? (
+      {errorAccounts.length > 0 && (
         <ul className="mt-2.5 flex flex-col gap-1.5">
           {errorAccounts.map((account) => (
             <li key={account.id} className="flex items-center gap-2 rounded-xl border border-line px-2.5 py-2">
@@ -373,10 +401,6 @@ function AccountsHealthCard({ accounts, workingCount }: { accounts: Record<strin
             </li>
           ))}
         </ul>
-      ) : (
-        <p className="mt-2.5 text-[11.5px] text-ink-muted">
-          {desktopCopy('所有账号连接正常，无需处理。', 'All accounts are healthy.')}
-        </p>
       )}
     </section>
   )
@@ -459,14 +483,6 @@ export function WorkspaceCanvas() {
     openCanvasSource(item)
   }, [])
 
-  const period = greetingPeriodForHour(new Date().getHours())
-  const greeting =
-    period === 'morning'
-      ? desktopCopy('早上好', 'Good morning')
-      : period === 'afternoon'
-        ? desktopCopy('下午好', 'Good afternoon')
-        : desktopCopy('晚上好', 'Good evening')
-
   const lensOptions: ReadonlyArray<SegmentedOption<CanvasLens>> = [
     { value: 'overview', label: desktopCopy('总览', 'Overview') },
     {
@@ -506,10 +522,7 @@ export function WorkspaceCanvas() {
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
           <div className="mx-auto flex max-w-[1080px] flex-col gap-5">
-            <div>
-              <h2 className="text-[20px] leading-7 font-semibold tracking-tight text-ink">{greeting}</h2>
-              <p className="mt-0.5 text-[13px] text-ink-muted">{formatCanvasSummaryLine(summary, locale)}</p>
-            </div>
+            <p className="text-[13px] text-ink-muted">{formatCanvasSummaryLine(summary, locale)}</p>
 
             <QuickBriefComposer />
 
@@ -538,17 +551,11 @@ export function WorkspaceCanvas() {
                   hideWhenEmpty
                 />
                 {nonApprovalNeedsYou.length === 0 && decisionItems.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-line bg-surface/60 px-4 py-10 text-center">
-                    <span className="grid size-10 place-items-center rounded-full bg-status-online/12 text-status-online-ink">
-                      <Check className="size-5" aria-hidden />
+                  <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-line bg-surface/60 px-4 py-8 text-center">
+                    <span className="grid size-9 place-items-center rounded-full bg-sunken text-ink-muted">
+                      <Check className="size-4" aria-hidden />
                     </span>
-                    <p className="mt-2.5 text-[13.5px] font-medium text-ink">{desktopCopy('都处理好了', "You're all caught up")}</p>
-                    <p className="mt-0.5 max-w-[300px] text-[12px] leading-5 text-ink-muted">
-                      {desktopCopy(
-                        '没有待审批的请求、发送失败的消息或未读回复。',
-                        'No pending approvals, failed deliveries, or unread replies.'
-                      )}
-                    </p>
+                    <p className="mt-2 text-[13px] font-medium text-ink-secondary">{desktopCopy('暂无待处理事项', 'Nothing needs attention')}</p>
                   </div>
                 ) : nonApprovalNeedsYou.length > 0 ? (
                   <div className="flex flex-col gap-2.5">

@@ -14,6 +14,7 @@ import { useOverlayLock } from '@/lib/overlay'
 import { isKnownPlatformId, resolveExecutionBadge } from '@/lib/platformCapabilities'
 import { moveBetweenBotRows } from '@/lib/rowNavigation'
 import { getBotStatus, lastMessage } from '@/lib/selectors'
+import { isGroupChatBot } from '@/lib/sidebarSections'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
@@ -188,7 +189,9 @@ function openNewPeerRoom() {
   usePeerSelection.getState().setCreatingRoom(true)
 }
 
-export function BotList() {
+export type SidebarKindFilter = 'all' | 'dm' | 'group'
+
+export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter }) {
   useDesktopLocale()
   const groups = useBotStore((s) => s.groups)
   const bots = useBotStore((s) => s.bots)
@@ -215,23 +218,29 @@ export function BotList() {
 
   const normalizedQuery = sidebarQuery.trim().toLowerCase()
   const filteredBots = useMemo(() => {
-    if (!normalizedQuery) return bots
-    return bots.filter(
-      (b) =>
+    return bots.filter((b) => {
+      if (kindFilter === 'dm' && isGroupChatBot(b)) return false
+      if (kindFilter === 'group' && !isGroupChatBot(b)) return false
+      if (!normalizedQuery) return true
+      return (
         b.name.toLowerCase().includes(normalizedQuery) ||
         b.platformId.toLowerCase().includes(normalizedQuery)
-    )
-  }, [bots, normalizedQuery])
+      )
+    })
+  }, [bots, kindFilter, normalizedQuery])
 
   const filteredHubPreviews = useMemo(() => {
     const list = hubScope?.previews ?? []
-    if (!normalizedQuery) return list
-    return list.filter(
-      (p) =>
+    return list.filter((p) => {
+      if (kindFilter === 'dm' && p.kind !== 'dm') return false
+      if (kindFilter === 'group' && p.kind !== 'group') return false
+      if (!normalizedQuery) return true
+      return (
         p.title.toLowerCase().includes(normalizedQuery) ||
         (p.lastMessagePreview ?? '').toLowerCase().includes(normalizedQuery)
-    )
-  }, [hubScope?.previews, normalizedQuery])
+      )
+    })
+  }, [hubScope?.previews, kindFilter, normalizedQuery])
 
   const hubBotDirByRouteKey = useMemo(() => {
     const map = new Map<string, NonNullable<typeof hubScope>['bots'][number]>()
@@ -260,12 +269,21 @@ export function BotList() {
   const [groupDrop, setGroupDrop] = useState<{ beforeId: string | null } | null>(null)
   const [memberOver, setMemberOver] = useState(false)
   const pinnedBots = useMemo(() => filteredBots.filter((b) => b.pinned), [filteredBots])
-  const pinnedRooms = useMemo(() => localRooms.filter((room) => room.pinned === true), [localRooms])
-  const visiblePeerRooms = useMemo(() => peerRooms.filter((room) => !room.archived), [peerRooms])
-  const archivedPeerRooms = useMemo(() => peerRooms.filter((room) => room.archived), [peerRooms])
+  const pinnedRooms = useMemo(
+    () => (kindFilter === 'dm' ? [] : localRooms.filter((room) => room.pinned === true)),
+    [localRooms, kindFilter]
+  )
+  const visiblePeerRooms = useMemo(
+    () => (kindFilter === 'dm' ? [] : peerRooms.filter((room) => !room.archived)),
+    [peerRooms, kindFilter]
+  )
+  const archivedPeerRooms = useMemo(
+    () => (kindFilter === 'dm' ? [] : peerRooms.filter((room) => room.archived)),
+    [peerRooms, kindFilter]
+  )
   const pinnedPeerRooms = useMemo(
-    () => peerRooms.filter((room) => peerPinned[room.roomId] === true),
-    [peerRooms, peerPinned]
+    () => (kindFilter === 'dm' ? [] : peerRooms.filter((room) => peerPinned[room.roomId] === true)),
+    [peerRooms, peerPinned, kindFilter]
   )
   const [configureOpen, setConfigureOpen] = useState(false)
 
@@ -299,15 +317,32 @@ export function BotList() {
       groups.map((group, index) => ({
         group,
         bots: filteredBots.filter((b) => b.groupId === group.id && !b.pinned),
-        localRooms: index === 0 ? localRooms.filter((room) => room.pinned !== true && (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery))) : [],
-        peerRooms: index === 0
-          ? visiblePeerRooms.filter((room) => peerPinned[room.roomId] !== true && (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery)))
-          : [],
-        archivedPeerRooms: index === 0
-          ? archivedPeerRooms.filter((room) => peerPinned[room.roomId] !== true && (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery)))
-          : []
+        localRooms:
+          index === 0 && kindFilter !== 'dm'
+            ? localRooms.filter(
+                (room) =>
+                  room.pinned !== true &&
+                  (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery))
+              )
+            : [],
+        peerRooms:
+          index === 0 && kindFilter !== 'dm'
+            ? visiblePeerRooms.filter(
+                (room) =>
+                  peerPinned[room.roomId] !== true &&
+                  (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery))
+              )
+            : [],
+        archivedPeerRooms:
+          index === 0 && kindFilter !== 'dm'
+            ? archivedPeerRooms.filter(
+                (room) =>
+                  peerPinned[room.roomId] !== true &&
+                  (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery))
+              )
+            : []
       })),
-    [filteredBots, groups, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned, normalizedQuery]
+    [filteredBots, groups, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned, normalizedQuery, kindFilter]
   )
   const pinnedCount = pinnedBots.length + pinnedRooms.length + pinnedPeerRooms.length
 
@@ -697,17 +732,18 @@ export function BotList() {
                               {conv.title}
                             </span>
                             {execBadge ? (
-                              <span
-                                className={cn(
-                                  'shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] leading-3.5 font-medium',
-                                  execBadge.toneClass
-                                )}
-                              >
-                                {execBadge.compactLabel}
-                              </span>
+                              execBadge.kind === 'node_offline' ? (
+                                <span className="shrink-0 rounded-full bg-status-error/10 px-1.5 py-0.2 text-[9.5px] leading-3.5 font-medium text-status-error-ink">
+                                  {execBadge.compactLabel}
+                                </span>
+                              ) : (
+                                <span className="shrink-0 text-[10.5px] text-ink-muted">
+                                  {execBadge.compactLabel}
+                                </span>
+                              )
                             ) : (
-                              <span className="shrink-0 rounded-full bg-sunken px-1.5 py-0.2 text-[9.5px] leading-3.5 font-medium text-ink-secondary">
-                                {conv.kind === 'delegation' ? '委派' : '群聊'}
+                              <span className="shrink-0 text-[10.5px] text-ink-muted">
+                                {conv.kind === 'delegation' ? '协作' : '群聊'}
                               </span>
                             )}
                           </span>

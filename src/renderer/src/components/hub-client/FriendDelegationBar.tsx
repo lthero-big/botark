@@ -1,12 +1,11 @@
 import { useMemo, useState } from 'react'
 import {
   AtSign,
-  CheckCircle2,
+  ChevronRight,
   Lock,
   MonitorOff,
   Send,
   ShieldCheck,
-  Sparkles,
   Users,
   X
 } from 'lucide-react'
@@ -32,7 +31,7 @@ export interface FriendDelegationBarProps {
   readonly currentBotRouteKey?: string | null
   /** Optional quoted snippet from the current conversation (user explicitly opts in). */
   readonly quotedSnippet?: string | null
-  /** Controlled target route key when triggered via Follow-Up from a DelegationTraceCard. */
+  /** Controlled target route key when triggered via Follow-Up. */
   readonly preselectedTargetKey?: string | null
   readonly onClearPreselected?: () => void
   /** Compact inline style for ChatArea DM composer integration. */
@@ -40,13 +39,11 @@ export interface FriendDelegationBarProps {
 }
 
 /**
- * Real Discoverable Bot Friend Network & Controlled Cross-Bot Delegation bar.
+ * Secondary, collapsed-by-default manual cross-Bot collaboration entry.
  *
- * Wired directly to Hub `/workspace/contacts` + `/directory/bots` + `/delegations`:
- * - Works in ANY DM or Group chat (no need to create a public group first).
- * - Shows only authorized discoverable friends (strictly hides cross-account bots in `isolated_account`).
- * - Enforces self-loop, max-depth, duplicate, and secret-leak guards before calling real `POST /api/hub/v1/delegations`.
- * - Sends ONLY minimal explicit context (never full DM history or credentials).
+ * Natural dialogue owns the primary viewport: no permanent friend chips or
+ * delegation forms sit open above the composer. Users can open the friend
+ * picker on demand when they want to manually target a specific Bot.
  */
 export function FriendDelegationBar({
   sourceConversationId,
@@ -73,7 +70,6 @@ export function FriendDelegationBar({
     delegationId: string
     targetName: string
     status: string
-    deliveryStatus?: string
     deduplicated?: boolean
   } | null>(null)
 
@@ -144,9 +140,8 @@ export function FriendDelegationBar({
     if (res.ok) {
       setLastReceipt({
         delegationId: res.delegation.delegationId,
-        targetName: `${res.delegation.targetDisplayName} · ${res.delegation.targetAccountAlias}`,
+        targetName: res.delegation.targetDisplayName,
         status: res.delegation.status,
-        deliveryStatus: res.routingReceipt?.deliveryStatus,
         deduplicated: res.deduplicated
       })
       clearSelection()
@@ -157,118 +152,43 @@ export function FriendDelegationBar({
   }
 
   return (
-    <div className={cn('space-y-1.5', compact ? 'mx-auto mb-2 w-full max-w-[720px]' : 'mb-2')} data-testid="friend-delegation-bar">
-      {/* Compact Friend Discovery Strip */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          data-testid="toggle-friend-picker-btn"
-          onClick={() => setPickerOpen((v) => !v)}
-          className={cn(
-            'press inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors',
-            pickerOpen || activeFriend
-              ? 'border-accent-500 bg-accent-50 text-accent-700'
-              : 'border-line bg-main text-ink-secondary hover:bg-hover hover:text-ink'
-          )}
-        >
-          <AtSign className="size-3" aria-hidden />
-          呼叫协作好友
-          <span className="rounded-full bg-sunken px-1.5 text-[10px] tabular-nums text-ink-muted">
-            {delegatableFriends.length}
-          </span>
-        </button>
-
-        {/* Quick 1-click friend chips right inside DM/Group */}
-        {delegatableFriends.slice(0, 4).map((friend) => {
-          const selected = activeFriend?.routeKey === friend.routeKey
-          const platformId: PlatformId = isKnownPlatformId(friend.bot.route.providerId)
-            ? friend.bot.route.providerId
-            : 'grok'
-          const badge = resolveExecutionBadge({
-            platformId,
-            isElectron,
-            hubLocality: friend.bot.locality,
-            hubOnlineStatus: friend.bot.onlineStatus,
-            nodes: scoped.nodes
-          })
-          return (
-            <button
-              key={friend.routeKey}
-              type="button"
-              data-testid={`quick-friend-chip-${friend.bot.route.accountId}-${friend.bot.route.botId}`}
-              onClick={() => {
-                setSelectedTargetKey(selected ? null : friend.routeKey)
-                setGuardError(null)
-                if (selected) onClearPreselected?.()
-              }}
-              className={cn(
-                'press inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors',
-                selected
-                  ? 'border-ink bg-ink text-main'
-                  : 'border-line bg-main text-ink-secondary hover:bg-hover hover:text-ink'
-              )}
-              title={`${friend.bot.displayName} · ${friend.bot.accountAlias} (${friend.relationshipLabel} · ${badge.label})`}
-            >
-              <span className={cn('size-1.5 rounded-full', badge.dotClass)} aria-hidden />
-              <span>@{friend.bot.displayName}</span>
-              {(friend.isDuplicateName || friend.relationship !== 'same_account') && (
-                <span className="opacity-75">· {friend.bot.accountAlias}</span>
-              )}
-            </button>
-          )
-        })}
-
-        {discovery.workspaceMode === 'isolated_account' && (
-          <button
-            type="button"
-            data-testid="friend-bar-isolated-pill"
-            onClick={() => openHubOpsDrawer('directory')}
-            className="inline-flex items-center gap-1 rounded-full bg-status-attention/12 px-2 py-0.5 text-[10.5px] font-medium text-status-attention-ink hover:bg-status-attention/20"
-          >
-            <Lock className="size-2.5" aria-hidden />
-            隔离账号模式（跨账号好友不可见）
-          </button>
-        )}
-
-        {lastReceipt && !activeFriend && (
-          <span
-            data-testid="delegation-live-receipt"
-            className="inline-flex items-center gap-1 rounded-full bg-status-online/10 px-2.5 py-0.5 text-[10.5px] font-medium text-status-online-ink"
-          >
-            <CheckCircle2 className="size-3" aria-hidden />
-            {lastReceipt.deduplicated ? '幂等回执' : '已委派'} {lastReceipt.targetName} ·{' '}
-            {lastReceipt.status === 'completed' ? '结果已回流' : '离线排队中'}
-          </span>
-        )}
-      </div>
-
-      {/* Expandable Discoverable Friend Picker Popover */}
+    <div
+      className={cn(
+        'relative',
+        compact ? 'mx-auto mb-1.5 w-full max-w-[720px]' : 'mb-1.5'
+      )}
+      data-testid="friend-delegation-bar"
+    >
+      {/* Expandable Friend Picker (renders above trigger, keeping primary Send button fixed) */}
       {pickerOpen && (
         <div
           data-testid="friend-network-picker"
-          className="rounded-2xl border border-line bg-main p-3 shadow-float"
+          className="mb-2 rounded-2xl border border-line bg-main p-3 shadow-float"
         >
           <div className="flex items-center justify-between gap-2 pb-2">
             <div className="flex items-center gap-1.5 text-[12px] font-semibold text-ink">
-              <Users className="size-3.5 text-accent-600" aria-hidden />
-              <span>可发现 Bot 好友网络</span>
-              <span className="rounded-full bg-sunken px-1.5 py-0.2 text-[10px] font-normal text-ink-muted">
+              <Users className="size-3.5 text-ink-secondary" aria-hidden />
+              <span>选择协作 Bot</span>
+              <span className="text-[11px] font-normal text-ink-muted">
                 {discovery.workspaceMode === 'shared_workspace'
-                  ? `共享空间互为好友 · ${discovery.activeGrantCount} 条授权`
-                  : '仅本账号可见（隔离边界）'}
+                  ? `共享空间 · ${delegatableFriends.length}`
+                  : '仅本账号'}
               </span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => openHubOpsDrawer('directory')}
-                className="text-[11px] font-medium text-accent-600 hover:underline"
+                onClick={() => {
+                  setPickerOpen(false)
+                  openHubOpsDrawer('directory')
+                }}
+                className="text-[11px] font-medium text-ink-secondary hover:text-ink"
               >
-                管理通讯录
+                通讯录
               </button>
               <button
                 type="button"
-                aria-label="关闭好友列表"
+                aria-label="关闭协作选择"
                 onClick={() => setPickerOpen(false)}
                 className="grid size-6 place-items-center rounded-full text-ink-muted hover:bg-hover hover:text-ink"
               >
@@ -281,18 +201,18 @@ export function FriendDelegationBar({
             type="search"
             value={friendQuery}
             onChange={(e) => setFriendQuery(e.target.value)}
-            placeholder="按名称、账号别名、平台或能力标签搜索好友…"
+            placeholder="搜索 Bot 或平台…"
             className="mb-2 h-8 w-full rounded-xl border border-line bg-canvas px-2.5 text-[12px] text-ink placeholder:text-ink-faint outline-none focus:border-accent-500"
           />
 
           {delegatableFriends.length === 0 ? (
             <p className="py-3 text-center text-[12px] text-ink-muted">
               {discovery.workspaceMode === 'isolated_account'
-                ? '当前为隔离账号模式，跨账号 Bot 严格不可见。如需跨 Bot 协同，请在通讯录加入共享协作空间。'
-                : '暂无匹配的可委派 Bot 好友。'}
+                ? '当前为隔离账号，跨账号 Bot 不可见。'
+                : '暂无可协作的 Bot'}
             </p>
           ) : (
-            <ul className="max-h-[180px] space-y-1 overflow-y-auto">
+            <ul className="max-h-[180px] divide-y divide-line overflow-y-auto">
               {delegatableFriends.map((friend) => {
                 const platformId: PlatformId = isKnownPlatformId(friend.bot.route.providerId)
                   ? friend.bot.route.providerId
@@ -304,53 +224,47 @@ export function FriendDelegationBar({
                   hubOnlineStatus: friend.bot.onlineStatus,
                   nodes: scoped.nodes
                 })
+                const isOffline = badge.kind === 'node_offline'
                 return (
                   <li key={friend.routeKey}>
                     <button
                       type="button"
                       data-testid={`picker-friend-${friend.bot.route.accountId}-${friend.bot.route.botId}`}
+                      title={friend.routeKey}
                       onClick={() => {
                         setSelectedTargetKey(friend.routeKey)
                         setPickerOpen(false)
                         setGuardError(null)
                       }}
-                      className="press flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left hover:bg-hover"
+                      className="press flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-hover"
                     >
                       <BotAvatar
                         emoji=""
                         seed={friend.routeKey}
                         platformId={platformId}
-                        status={badge.kind === 'node_offline' ? 'offline' : 'online'}
+                        status={isOffline ? 'offline' : 'online'}
                         size="sm"
                         ringClassName="ring-main"
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[12.5px] font-semibold text-ink">
+                          <span className="truncate text-[12.5px] font-medium text-ink">
                             {friend.bot.displayName}
                           </span>
-                          <span className="rounded bg-sunken px-1.5 py-0.2 text-[10px] text-ink-secondary">
+                          <span className="text-[11px] text-ink-muted">
                             {friend.bot.accountAlias} · {platformId}
                           </span>
-                          <span className="rounded-full bg-accent-50 px-1.5 py-0.2 text-[10px] text-accent-700">
-                            {friend.relationshipLabel}
-                          </span>
                         </div>
-                        <p className="truncate font-mono text-[10px] text-ink-faint">{friend.routeKey}</p>
                       </div>
-                      <span
-                        className={cn(
-                          'inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium',
-                          badge.toneClass
-                        )}
-                      >
-                        {badge.kind === 'node_offline' ? (
+                      {isOffline ? (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-status-error/10 px-2 py-0.5 text-[10px] font-medium text-status-error-ink">
                           <MonitorOff className="size-2.5" aria-hidden />
-                        ) : (
-                          <CheckCircle2 className="size-2.5" aria-hidden />
-                        )}
-                        {badge.compactLabel}
-                      </span>
+                          {badge.compactLabel}
+                        </span>
+                      ) : (
+                        <span className="shrink-0 text-[11px] text-ink-muted">{badge.compactLabel}</span>
+                      )}
+                      <ChevronRight className="size-3.5 shrink-0 text-ink-faint" aria-hidden />
                     </button>
                   </li>
                 )
@@ -360,40 +274,30 @@ export function FriendDelegationBar({
         </div>
       )}
 
-      {/* Controlled Cross-Bot Delegation Composer Card (div, never nested <form>) */}
+      {/* On-Demand Manual Delegation Form (only visible when user explicitly chooses a target or follow-up) */}
       {activeFriend && (
         <div
           role="region"
-          aria-label="受控跨 Bot 委派表单"
+          aria-label="定向协作"
           data-testid="controlled-delegation-form"
-          className="space-y-2 rounded-2xl border border-accent-300/70 bg-accent-50/40 p-3 shadow-soft"
+          className="mb-2 space-y-2 rounded-2xl border border-line-strong bg-main p-3 shadow-soft"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5 text-[12px]">
-              <Sparkles className="size-3.5 shrink-0 text-accent-600" aria-hidden />
-              <span className="font-semibold text-ink">
-                向 @{activeFriend.bot.displayName}（{activeFriend.bot.accountAlias} · {activeFriend.bot.route.providerId}）发起跨 Bot 协作
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-[12.5px] font-semibold text-ink">
+              咨询 @{activeFriend.bot.displayName}
+              <span className="ml-1.5 font-normal text-ink-muted">
+                {activeFriend.bot.accountAlias} · {activeFriend.bot.route.providerId}
               </span>
-              <span className="rounded-full bg-main px-1.5 py-0.2 text-[10px] text-ink-secondary ring-1 ring-line">
-                {activeFriend.relationshipLabel}
-              </span>
-            </div>
+            </span>
             <button
               type="button"
-              aria-label="取消跨 Bot 协作"
+              aria-label="取消协作"
               onClick={clearSelection}
-              className="grid size-6 place-items-center rounded-full text-ink-muted hover:bg-hover hover:text-ink"
+              className="grid size-6 shrink-0 place-items-center rounded-full text-ink-muted hover:bg-hover hover:text-ink"
             >
               <X className="size-3.5" aria-hidden />
             </button>
           </div>
-
-          <p className="flex items-center gap-1.5 text-[11px] text-ink-secondary">
-            <ShieldCheck className="size-3.5 shrink-0 text-status-online-ink" aria-hidden />
-            <span>
-              最小上下文边界：仅向目标隔离会话发送下方协作指令，不附带全量私聊历史与账号凭据；结果将带来源回流原会话。
-            </span>
-          </p>
 
           <textarea
             rows={2}
@@ -408,9 +312,9 @@ export function FriendDelegationBar({
                 void handleSubmit()
               }
             }}
-            placeholder={`例如：请帮我独立核查该方案的风险点并给出可执行建议…`}
+            placeholder="输入协作问题…"
             data-testid="delegation-instruction-input"
-            className="w-full resize-none rounded-xl border border-line bg-main px-3 py-2 text-[12.5px] text-ink placeholder:text-ink-faint outline-none focus:border-accent-500"
+            className="w-full resize-none rounded-xl border border-line bg-canvas px-3 py-2 text-[12.5px] text-ink placeholder:text-ink-faint outline-none focus:border-accent-500"
           />
 
           {quotedSnippet && (
@@ -420,9 +324,7 @@ export function FriendDelegationBar({
                 checked={includeQuote}
                 onChange={(e) => setIncludeQuote(e.target.checked)}
               />
-              <span className="truncate">
-                附带当前单条引用片段（≤240字）：「{quotedSnippet.slice(0, 60)}」
-              </span>
+              <span className="truncate">附带引用：「{quotedSnippet.slice(0, 60)}」</span>
             </label>
           )}
 
@@ -433,8 +335,9 @@ export function FriendDelegationBar({
           )}
 
           <div className="flex items-center justify-between gap-2">
-            <span className="truncate font-mono text-[10px] text-ink-muted" title={activeFriend.routeKey}>
-              路由：{activeFriend.routeKey}
+            <span className="inline-flex min-w-0 items-center gap-1 text-[11px] text-ink-muted">
+              <ShieldCheck className="size-3 shrink-0" aria-hidden />
+              <span className="truncate">仅发送此指令，不含完整私聊历史与凭据</span>
             </span>
             <div className="flex shrink-0 items-center gap-1.5">
               <Button type="button" size="sm" variant="secondary" onClick={clearSelection}>
@@ -449,12 +352,64 @@ export function FriendDelegationBar({
                 onClick={() => void handleSubmit()}
               >
                 <Send className="size-3" aria-hidden />
-                {busy ? '发送委派中…' : '发起受控委派'}
+                {busy ? '发送中…' : '发送咨询'}
               </Button>
             </div>
           </div>
         </div>
       )}
+
+      {/* Quiet secondary trigger row (no permanent friend chips cluttering main chat) */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            data-testid="toggle-friend-picker-btn"
+            aria-expanded={pickerOpen}
+            onClick={() => setPickerOpen((v) => !v)}
+            className={cn(
+              'press inline-flex h-6 items-center gap-1 rounded-lg px-2 text-[11.5px] font-medium transition-colors',
+              pickerOpen || activeFriend
+                ? 'bg-active text-ink'
+                : 'text-ink-muted hover:bg-hover hover:text-ink'
+            )}
+          >
+            <AtSign className="size-3" aria-hidden />
+            <span>手动协作</span>
+            {delegatableFriends.length > 0 && (
+              <span className="tabular-nums opacity-75">{delegatableFriends.length}</span>
+            )}
+          </button>
+
+          {discovery.workspaceMode === 'isolated_account' && (
+            <button
+              type="button"
+              data-testid="friend-bar-isolated-pill"
+              onClick={() => openHubOpsDrawer('directory')}
+              className="inline-flex items-center gap-1 rounded-full bg-status-attention/12 px-2 py-0.5 text-[10.5px] font-medium text-status-attention-ink hover:bg-status-attention/20"
+            >
+              <Lock className="size-2.5" aria-hidden />
+              隔离账号
+            </button>
+          )}
+        </div>
+
+        {lastReceipt && !activeFriend && (
+          <div className="flex items-center gap-1 text-[11px] text-ink-muted" data-testid="delegation-live-receipt">
+            <span>
+              {lastReceipt.deduplicated ? '已合并' : '已咨询'} {lastReceipt.targetName}
+            </span>
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={() => setLastReceipt(null)}
+              className="text-ink-faint hover:text-ink"
+            >
+              <X className="size-3" aria-hidden />
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   )
 }
