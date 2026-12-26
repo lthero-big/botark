@@ -9,7 +9,7 @@ import {
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BotDirectoryPanel } from './BotDirectoryPanel'
+import { BotDirectoryPanel, isDesktopLocalBotOffline } from './BotDirectoryPanel'
 import type { BotDirectoryEntry } from './types'
 
 const SAMPLE_ENTRIES: readonly BotDirectoryEntry[] = [
@@ -26,11 +26,12 @@ const SAMPLE_ENTRIES: readonly BotDirectoryEntry[] = [
     status: 'online',
     groupId: 'grp-core',
     groupName: '核心顾问',
-    capabilities: ['analysis', 'search'],
+    capabilities: ['analysis', 'search', 'reasoning'],
     enabled: true,
     acceptsDelegation: true,
     callableScope: 'authorized',
     supportsMcpNative: false,
+    targetLocality: 'cloud',
     description: '日常主对话伙伴，擅长梳理决策与跨 Bot 综合。'
   },
   {
@@ -45,11 +46,12 @@ const SAMPLE_ENTRIES: readonly BotDirectoryEntry[] = [
     status: 'online',
     groupId: 'grp-eng',
     groupName: '研发评审',
-    capabilities: ['coding', 'search', 'execution'],
+    capabilities: ['coding', 'search', 'execution', 'mcp_native'],
     enabled: true,
     acceptsDelegation: true,
     callableScope: 'ask',
-    supportsMcpNative: true
+    supportsMcpNative: true,
+    targetLocality: 'cloud'
   },
   {
     botId: 'bot-grok-personal',
@@ -63,11 +65,12 @@ const SAMPLE_ENTRIES: readonly BotDirectoryEntry[] = [
     status: 'offline',
     groupId: 'grp-eng',
     groupName: '研发评审',
-    capabilities: ['design', 'analysis'],
+    capabilities: ['design', 'analysis', 'multimodal'],
     enabled: true,
     acceptsDelegation: true,
     callableScope: 'none',
-    supportsMcpNative: true
+    supportsMcpNative: true,
+    targetLocality: 'cloud'
   }
 ]
 
@@ -94,30 +97,34 @@ describe('BotDirectoryPanel', () => {
     })
 
     expect(findByTestId(container, 'directory-count')?.textContent).toBe('3 / 3')
-    // Duplicate "Grok" entries must show explicit disambiguation badge + account handles
     expect(findByTestId(container, 'directory-disambiguate-bot-grok-work')?.textContent).toContain('研发账号')
     expect(findByTestId(container, 'directory-disambiguate-bot-grok-personal')?.textContent).toContain('个人实验账号')
     expect(findByTestId(container, 'directory-account-bot-grok-work')?.textContent).toContain('@lthero-dev')
     expect(findByTestId(container, 'directory-account-bot-grok-personal')?.textContent).toContain('@lthero-lab')
-    // Unique name "Dot" does not show duplicate warning badge
     expect(findByTestId(container, 'directory-disambiguate-bot-dot-main')).toBeUndefined()
   })
 
-  it('filters by group, capability, and search query, and resets empty filter results', () => {
+  it('filters by group, aligned 8-tag capabilities, and search query, and resets empty filter results', () => {
     act(() => {
       root.render(createElement(BotDirectoryPanel, { entries: SAMPLE_ENTRIES }))
     })
 
-    // Filter by group
+    // Filter by aligned PR #6 capability tag "reasoning"
     act(() => {
+      clickNode(findByTestId(container, 'directory-cap-reasoning'))
+    })
+    expect(findByTestId(container, 'directory-count')?.textContent).toBe('1 / 3')
+    expect(findByTestId(container, 'directory-card-bot-dot-main')).toBeDefined()
+
+    // Clear capability, then filter by group + mcp_native
+    act(() => {
+      clickNode(findByTestId(container, 'directory-cap-all'))
       clickNode(findByTestId(container, 'directory-group-grp-eng'))
     })
     expect(findByTestId(container, 'directory-count')?.textContent).toBe('2 / 3')
-    expect(findByTestId(container, 'directory-card-bot-dot-main')).toBeUndefined()
 
-    // Filter further by capability "coding"
     act(() => {
-      clickNode(findByTestId(container, 'directory-cap-coding'))
+      clickNode(findByTestId(container, 'directory-cap-mcp_native'))
     })
     expect(findByTestId(container, 'directory-count')?.textContent).toBe('1 / 3')
     expect(findByTestId(container, 'directory-card-bot-grok-work')).toBeDefined()
@@ -152,7 +159,6 @@ describe('BotDirectoryPanel', () => {
       )
     })
 
-    // Toggle switch for bot-grok-work
     const grokCard = findByTestId(container, 'directory-card-bot-grok-work')!
     const switchBtn = findAll(grokCard, (n) => n.getAttribute('role') === 'switch')[0]
     act(() => {
@@ -160,19 +166,16 @@ describe('BotDirectoryPanel', () => {
     })
     expect(onToggleEnabled).toHaveBeenCalledWith('bot-grok-work', false)
 
-    // Change callable scope
     act(() => {
       changeInputValue(findByTestId(container, 'directory-scope-bot-grok-work'), 'allowlist')
     })
     expect(onChangeCallableScope).toHaveBeenCalledWith('bot-grok-work', 'allowlist')
 
-    // Delegate enabled bot succeeds
     act(() => {
       clickNode(findByTestId(container, 'directory-delegate-bot-grok-work'))
     })
     expect(onDelegateToBot).toHaveBeenCalledWith(SAMPLE_ENTRIES[1])
 
-    // Delegate button is disabled when callableScope is 'none'
     const disabledDelegateBtn = findByTestId(container, 'directory-delegate-bot-grok-personal')
     expect(disabledDelegateBtn?.disabled).toBe(true)
     act(() => {
@@ -180,11 +183,106 @@ describe('BotDirectoryPanel', () => {
     })
     expect(onDelegateToBot).toHaveBeenCalledTimes(1)
 
-    // Select bot for DM
     act(() => {
       clickNode(findByTestId(container, 'directory-open-bot-dot-main'))
     })
     expect(onSelectBot).toHaveBeenCalledWith(SAMPLE_ENTRIES[0])
+  })
+
+  it('degrades desktop_local bots when desktop node is offline while keeping cloud bots delegatable (§7.2)', () => {
+    const onDelegateToBot = vi.fn()
+    const mixedEntries: readonly BotDirectoryEntry[] = [
+      SAMPLE_ENTRIES[0]!, // cloud online
+      {
+        botId: 'bot-hermes-local',
+        name: 'Hermes Local',
+        platformId: 'hermes',
+        platformName: 'Hermes',
+        accountId: 'acc-hermes-local',
+        accountLabel: 'MacBook 本地桥接',
+        accountHandle: '127.0.0.1:8642',
+        status: 'online',
+        groupId: 'grp-local',
+        groupName: '本地工具',
+        capabilities: ['coding', 'execution'],
+        enabled: true,
+        acceptsDelegation: true,
+        callableScope: 'authorized',
+        ownerDeviceId: 'dev-macbook-pro',
+        targetLocality: 'desktop_local',
+        desktopNodeStatus: 'offline'
+      },
+      {
+        botId: 'bot-orca-online',
+        name: 'Orca Studio',
+        platformId: 'orca',
+        platformName: 'Orca',
+        accountId: 'acc-orca-1',
+        accountLabel: 'Studio 本地节点',
+        accountHandle: 'orca-cli',
+        status: 'online',
+        groupId: 'grp-local',
+        groupName: '本地工具',
+        capabilities: ['execution'],
+        enabled: true,
+        acceptsDelegation: true,
+        callableScope: 'authorized',
+        ownerDeviceId: 'dev-mac-studio',
+        targetLocality: 'desktop_local',
+        desktopNodeStatus: 'online'
+      }
+    ]
+
+    expect(isDesktopLocalBotOffline(mixedEntries[0]!)).toBe(false)
+    expect(isDesktopLocalBotOffline(mixedEntries[1]!)).toBe(true)
+    expect(isDesktopLocalBotOffline(mixedEntries[2]!)).toBe(false)
+
+    act(() => {
+      root.render(
+        createElement(BotDirectoryPanel, {
+          entries: mixedEntries,
+          onDelegateToBot
+        })
+      )
+    })
+
+    // Top-level summary banner appears for offline local nodes
+    expect(findByTestId(container, 'directory-desktop-offline-banner')?.textContent).toContain(
+      '1 个桌面本地节点 Bot 处于离线降级态'
+    )
+
+    // Offline desktop_local bot shows explicit degradation copy, device id, and disabled delegation
+    const offlineNotice = findByTestId(container, 'directory-desktop-offline-bot-hermes-local')
+    expect(offlineNotice?.textContent).toContain('桌面离线 · 本地能力暂不可用')
+    expect(offlineNotice?.textContent).toContain('dev-macbook-pro')
+    expect(findByTestId(container, 'directory-locality-bot-hermes-local')?.textContent).toContain('dev-macbook-pro')
+
+    const localDelegateBtn = findByTestId(container, 'directory-delegate-bot-hermes-local')
+    expect(localDelegateBtn?.disabled).toBe(true)
+    expect(localDelegateBtn?.textContent).toContain('节点离线')
+    act(() => {
+      clickNode(localDelegateBtn)
+    })
+    expect(onDelegateToBot).not.toHaveBeenCalled()
+
+    // Cloud bot remains unaffected and delegatable
+    expect(findByTestId(container, 'directory-desktop-offline-bot-dot-main')).toBeUndefined()
+    expect(findByTestId(container, 'directory-locality-bot-dot-main')?.textContent).toContain('云端可用')
+    const cloudDelegateBtn = findByTestId(container, 'directory-delegate-bot-dot-main')
+    expect(cloudDelegateBtn?.disabled).toBe(false)
+    act(() => {
+      clickNode(cloudDelegateBtn)
+    })
+    expect(onDelegateToBot).toHaveBeenCalledWith(mixedEntries[0])
+
+    // Online desktop_local bot also remains delegatable
+    expect(findByTestId(container, 'directory-desktop-offline-bot-orca-online')).toBeUndefined()
+    const onlineLocalBtn = findByTestId(container, 'directory-delegate-bot-orca-online')
+    expect(onlineLocalBtn?.disabled).toBe(false)
+    act(() => {
+      clickNode(onlineLocalBtn)
+    })
+    expect(onDelegateToBot).toHaveBeenCalledWith(mixedEntries[2])
   })
 
   it('renders empty and error states with retry callback', () => {

@@ -2,8 +2,12 @@ import { clickNode, FakeNode, findByTestId, testDoc as doc } from './_testDom'
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { DelegationTraceCard } from './DelegationTraceCard'
-import type { DelegationTrace } from './types'
+import {
+  DELEGATION_STATUS_META,
+  DelegationTraceCard,
+  describeDelegationStatus
+} from './DelegationTraceCard'
+import type { DelegationStatus, DelegationTrace } from './types'
 
 function sampleParallelTrace(overrides: Partial<DelegationTrace> = {}): DelegationTrace {
   return {
@@ -51,7 +55,7 @@ function sampleParallelTrace(overrides: Partial<DelegationTrace> = {}): Delegati
         accountLabel: 'API 账号',
         accountHandle: 'gemini-key-prod',
         model: 'gemini-2.5-pro',
-        status: 'needs_approval',
+        status: 'pending_approval',
         approvalContext: {
           reason: '首次向 Gemini (API 账号) 发起跨 Bot 委派，请确认共享范围',
           isNewRecipient: true,
@@ -101,10 +105,8 @@ describe('DelegationTraceCard', () => {
     expect(findByTestId(container, 'delegation-target-bot-grok-work')?.textContent).toContain('来源归属')
     expect(findByTestId(container, 'delegation-target-bot-grok-work')?.textContent).toContain('@lthero-dev')
 
-    // Raw reply collapsed initially
     expect(findByTestId(container, 'delegation-raw-reply-bot-grok-work')).toBeUndefined()
 
-    // Expand raw reply
     act(() => {
       clickNode(findByTestId(container, 'delegation-toggle-raw-bot-grok-work'))
     })
@@ -112,13 +114,11 @@ describe('DelegationTraceCard', () => {
     expect(rawBox?.textContent).toContain('完整分析：独立 Hub 作为权威事件存储时')
     expect(rawBox?.textContent).toContain('trace-conv-grok-88')
 
-    // Collapse again
     act(() => {
       clickNode(findByTestId(container, 'delegation-toggle-raw-bot-grok-work'))
     })
     expect(findByTestId(container, 'delegation-raw-reply-bot-grok-work')).toBeUndefined()
 
-    // Open isolated trace conversation
     act(() => {
       clickNode(findByTestId(container, 'delegation-open-trace-bot-grok-work'))
     })
@@ -131,19 +131,16 @@ describe('DelegationTraceCard', () => {
       root.render(createElement(DelegationTraceCard, { trace }))
     })
 
-    // All 3 visible initially
     expect(findByTestId(container, 'delegation-target-bot-grok-work')).toBeDefined()
     expect(findByTestId(container, 'delegation-target-bot-muse-design')).toBeDefined()
     expect(findByTestId(container, 'delegation-target-bot-gemini-api')).toBeDefined()
 
-    // Focus Muse only
     act(() => {
       clickNode(findByTestId(container, 'delegation-compare-tab-bot-muse-design'))
     })
     expect(findByTestId(container, 'delegation-target-bot-muse-design')).toBeDefined()
     expect(findByTestId(container, 'delegation-target-bot-grok-work')).toBeUndefined()
 
-    // Return to parallel compare all
     act(() => {
       clickNode(findByTestId(container, 'delegation-compare-all'))
     })
@@ -171,7 +168,6 @@ describe('DelegationTraceCard', () => {
       )
     })
 
-    // Approval actions on Gemini
     act(() => {
       clickNode(findByTestId(container, 'delegation-approve-bot-gemini-api'))
       clickNode(findByTestId(container, 'delegation-reject-bot-gemini-api'))
@@ -179,25 +175,97 @@ describe('DelegationTraceCard', () => {
     expect(onApprove).toHaveBeenCalledWith('req_del_20261226_01', 'bot-gemini-api')
     expect(onReject).toHaveBeenCalledWith('req_del_20261226_01', 'bot-gemini-api')
 
-    // Per-target retry on failed Muse
     act(() => {
       clickNode(findByTestId(container, 'delegation-retry-bot-muse-design'))
     })
     expect(onRetry).toHaveBeenCalledWith('req_del_20261226_01', 'bot-muse-design')
 
-    // Per-target follow-up on completed Grok
     act(() => {
       clickNode(findByTestId(container, 'delegation-followup-bot-grok-work'))
     })
     expect(onFollowUp).toHaveBeenCalledWith('req_del_20261226_01', 'bot-grok-work')
 
-    // Trace-level retry failed & follow-up all
     act(() => {
       clickNode(findByTestId(container, 'delegation-retry-all'))
       clickNode(findByTestId(container, 'delegation-followup-all'))
     })
     expect(onRetry).toHaveBeenCalledWith('req_del_20261226_01')
     expect(onFollowUp).toHaveBeenCalledWith('req_del_20261226_01')
+  })
+
+  it('losslessly renders all 9 canonical PR #6 DelegationStatus values and action semantics', () => {
+    const allStatuses: readonly DelegationStatus[] = [
+      'queued',
+      'pending_approval',
+      'running',
+      'partial',
+      'completed',
+      'failed',
+      'timed_out',
+      'blocked',
+      'cancelled'
+    ]
+    const onCancel = vi.fn()
+    const onRetry = vi.fn()
+    const onFollowUp = vi.fn()
+
+    const distinctLabels = new Set<string>()
+    for (const status of allStatuses) {
+      const meta = describeDelegationStatus(status)
+      expect(meta).toBe(DELEGATION_STATUS_META[status])
+      distinctLabels.add(meta.label)
+    }
+    expect(distinctLabels.size).toBe(9)
+
+    const trace = sampleParallelTrace({
+      status: 'partial',
+      targets: allStatuses.map((status) => ({
+        targetBotId: `bot-${status}`,
+        targetBotName: `Bot ${status}`,
+        platformId: 'grok',
+        platformName: 'Grok Bot',
+        accountLabel: '测试账号',
+        accountHandle: `@${status}`,
+        status,
+        error:
+          status === 'blocked'
+            ? '循环委派守卫阻断（cycle_detected）'
+            : status === 'timed_out'
+              ? '上游响应超时（90s）'
+              : undefined
+      }))
+    })
+
+    act(() => {
+      root.render(
+        createElement(DelegationTraceCard, {
+          trace,
+          onCancel,
+          onRetry,
+          onFollowUp
+        })
+      )
+    })
+
+    // Verify queued (排队中, cancellable), timed_out (已超时, retryable), blocked (已阻断, NOT retryable)
+    expect(findByTestId(container, 'delegation-target-status-bot-queued')?.textContent).toContain('排队中')
+    expect(findByTestId(container, 'delegation-cancel-bot-queued')).toBeDefined()
+    expect(findByTestId(container, 'delegation-retry-bot-queued')).toBeUndefined()
+
+    expect(findByTestId(container, 'delegation-target-status-bot-timed_out')?.textContent).toContain('已超时')
+    expect(findByTestId(container, 'delegation-retry-bot-timed_out')).toBeDefined()
+
+    expect(findByTestId(container, 'delegation-target-status-bot-blocked')?.textContent).toContain('已阻断')
+    expect(findByTestId(container, 'delegation-target-error-bot-blocked')?.textContent).toContain('cycle_detected')
+    expect(findByTestId(container, 'delegation-retry-bot-blocked')).toBeUndefined()
+    expect(findByTestId(container, 'delegation-cancel-bot-blocked')).toBeUndefined()
+
+    act(() => {
+      clickNode(findByTestId(container, 'delegation-cancel-bot-queued'))
+      clickNode(findByTestId(container, 'delegation-retry-bot-timed_out'))
+    })
+    expect(onCancel).toHaveBeenCalledWith('req_del_20261226_01', 'bot-queued')
+    expect(onRetry).toHaveBeenCalledWith('req_del_20261226_01', 'bot-timed_out')
   })
 
   it('supports running cancel action, trace error banner, and empty targets state', () => {

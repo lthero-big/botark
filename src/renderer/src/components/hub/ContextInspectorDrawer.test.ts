@@ -8,8 +8,8 @@ import {
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ContextInspectorDrawer } from './ContextInspectorDrawer'
-import type { BotContextInspection } from './types'
+import { ContextInspectorDrawer, describeContextExcludedReason } from './ContextInspectorDrawer'
+import type { BotContextInspection, ContextExcludedReason, ContextExclusionReasonCode } from './types'
 
 function sampleInspection(overrides: Partial<BotContextInspection> = {}): BotContextInspection {
   return {
@@ -62,7 +62,7 @@ function sampleInspection(overrides: Partial<BotContextInspection> = {}): BotCon
       {
         id: 'exc-perm-1',
         label: '仅 @Dot 可见的私密备注',
-        reason: 'permission_denied',
+        reason: 'visibility_acl_denied',
         detail: '消息可见性 ACL 限定为 [bot-dot]，当前接收方无权读取。',
         charsSaved: 620,
         author: 'Lthero'
@@ -70,7 +70,7 @@ function sampleInspection(overrides: Partial<BotContextInspection> = {}): BotCon
       {
         id: 'exc-cursor-1',
         label: '第 1–14 轮历史原文',
-        reason: 'already_consumed_by_cursor',
+        reason: 'before_cursor_already_seen',
         detail: '已由 provider session 游标 #14 消费，无需重复发送。',
         charsSaved: 4800
       }
@@ -162,29 +162,24 @@ describe('ContextInspectorDrawer', () => {
       )
     })
 
-    // Collapsed by default
     expect(findByTestId(container, 'context-included-body-inc-summary-1')).toBeUndefined()
 
-    // Expand summary item
     act(() => {
       clickNode(findByTestId(container, 'context-included-toggle-inc-summary-1'))
     })
     const body = findByTestId(container, 'context-included-body-inc-summary-1')
     expect(body?.textContent).toContain('各方确认统一 conversation 模型')
 
-    // Jump to source message
     act(() => {
       clickNode(findByTestId(container, 'context-source-link-msg-03'))
     })
     expect(onJumpToMessage).toHaveBeenCalledWith('msg-03')
 
-    // Manual correction callback
     act(() => {
       clickNode(findByTestId(container, 'context-correct-inc-summary-1'))
     })
     expect(onCorrectSummary).toHaveBeenCalledWith(inspection.includedItems[1])
 
-    // Open budget settings
     act(() => {
       clickNode(findByTestId(container, 'context-open-budget'))
     })
@@ -207,14 +202,13 @@ describe('ContextInspectorDrawer', () => {
       )
     })
 
-    // Switch to Excluded tab
     act(() => {
       clickNode(findByTestId(container, 'context-tab-excluded'))
     })
     expect(findByTestId(container, 'context-excluded-exc-perm-1')?.textContent).toContain('权限不可见')
+    expect(findByTestId(container, 'context-excluded-exc-cursor-1')?.textContent).toContain('游标已消费')
     expect(findByTestId(container, 'context-excluded-exc-cursor-1')?.textContent).toContain('节省 4,800 字符')
 
-    // Switch to Payload tab and copy
     act(() => {
       clickNode(findByTestId(container, 'context-tab-payload'))
     })
@@ -226,11 +220,60 @@ describe('ContextInspectorDrawer', () => {
     expect(onCopyPayload).toHaveBeenCalledWith(inspection.compiledPrompt)
     expect(findByTestId(container, 'context-copy-payload')?.textContent).toContain('已复制')
 
-    // Escape closes drawer
     act(() => {
       pressKey(findByTestId(container, 'context-inspector-drawer'), 'Escape')
     })
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('losslessly maps and renders all 8 PR #6 ContextExclusionReasonCode values plus UI extensions', () => {
+    const backendCodes: readonly ContextExclusionReasonCode[] = [
+      'visibility_acl_denied',
+      'before_cursor_already_seen',
+      'retracted_message',
+      'thread_out_of_scope',
+      'budget_evicted_to_summary',
+      'system_or_internal_excluded',
+      'before_participant_join',
+      'cross_room_memory_blocked'
+    ]
+    const allReasons: readonly ContextExcludedReason[] = [
+      ...backendCodes,
+      'sensitive_redacted',
+      'attachment_on_demand'
+    ]
+
+    const inspection = sampleInspection({
+      excludedItems: allReasons.map((reason, idx) => ({
+        id: `exc-${reason}`,
+        label: `条目 ${idx + 1}`,
+        reason,
+        detail: `原因码 ${reason}`,
+        charsSaved: 100 * (idx + 1)
+      }))
+    })
+
+    act(() => {
+      root.render(
+        createElement(ContextInspectorDrawer, {
+          open: true,
+          inspection,
+          defaultTab: 'excluded'
+        })
+      )
+    })
+
+    const labels = new Set<string>()
+    for (const reason of allReasons) {
+      const desc = describeContextExcludedReason(reason)
+      expect(desc.code).toBe(reason)
+      expect(desc.label.length).toBeGreaterThan(0)
+      labels.add(desc.label)
+      const card = findByTestId(container, `context-excluded-exc-${reason}`)
+      expect(card?.textContent).toContain(desc.label)
+    }
+    // Every reason maps to its own distinct label (zero lossy collapsing)
+    expect(labels.size).toBe(allReasons.length)
   })
 
   it('renders error banner and stateless prefix cache hit rate', () => {

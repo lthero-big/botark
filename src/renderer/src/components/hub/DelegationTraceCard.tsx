@@ -1,9 +1,11 @@
 import { useCallback, useMemo, useState } from 'react'
 import {
   AlertCircle,
+  Ban,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock3,
   ExternalLink,
   GitCompareArrows,
   Loader2,
@@ -11,6 +13,7 @@ import {
   RotateCw,
   ShieldAlert,
   Square,
+  TimerOff,
   XCircle
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
@@ -40,50 +43,135 @@ const MODE_LABEL: Record<DelegationMode, string> = {
   parallel_compare: '多 Bot 并行比较'
 }
 
-const STATUS_META: Record<DelegationStatus, { label: string; pill: string; dot: string }> = {
+export interface DelegationStatusPresentation {
+  status: DelegationStatus
+  label: string
+  pill: string
+  dot: string
+  cancellable: boolean
+  retryable: boolean
+  followUpAllowed: boolean
+  awaitingApproval: boolean
+}
+
+/**
+ * Lossless 1:1 presentation mapping for all 9 canonical `DelegationStatus`
+ * values shared with `src/shared/hub/types.ts`.
+ */
+export const DELEGATION_STATUS_META: Readonly<Record<DelegationStatus, DelegationStatusPresentation>> = {
+  queued: {
+    status: 'queued',
+    label: '排队中',
+    pill: 'bg-sunken text-ink-secondary',
+    dot: 'bg-ink-muted',
+    cancellable: true,
+    retryable: false,
+    followUpAllowed: false,
+    awaitingApproval: false
+  },
+  pending_approval: {
+    status: 'pending_approval',
+    label: '待审批',
+    pill: 'bg-status-attention/12 text-status-attention-ink',
+    dot: 'bg-status-attention',
+    cancellable: true,
+    retryable: false,
+    followUpAllowed: false,
+    awaitingApproval: true
+  },
   running: {
+    status: 'running',
     label: '运行中',
     pill: 'bg-status-busy/12 text-status-busy-ink',
-    dot: 'bg-status-busy'
+    dot: 'bg-status-busy',
+    cancellable: true,
+    retryable: false,
+    followUpAllowed: false,
+    awaitingApproval: false
   },
   partial: {
+    status: 'partial',
     label: '部分成功',
     pill: 'bg-status-attention/12 text-status-attention-ink',
-    dot: 'bg-status-attention'
+    dot: 'bg-status-attention',
+    cancellable: false,
+    retryable: true,
+    followUpAllowed: true,
+    awaitingApproval: false
   },
   completed: {
+    status: 'completed',
     label: '已完成',
     pill: 'bg-status-online/10 text-status-online-ink',
-    dot: 'bg-status-online'
+    dot: 'bg-status-online',
+    cancellable: false,
+    retryable: false,
+    followUpAllowed: true,
+    awaitingApproval: false
   },
   failed: {
+    status: 'failed',
     label: '失败',
     pill: 'bg-status-error/10 text-status-error-ink',
-    dot: 'bg-status-error'
+    dot: 'bg-status-error',
+    cancellable: false,
+    retryable: true,
+    followUpAllowed: false,
+    awaitingApproval: false
   },
-  needs_approval: {
-    label: '需审批',
-    pill: 'bg-status-attention/12 text-status-attention-ink',
-    dot: 'bg-status-attention'
+  timed_out: {
+    status: 'timed_out',
+    label: '已超时',
+    pill: 'bg-status-error/10 text-status-error-ink',
+    dot: 'bg-status-error',
+    cancellable: false,
+    retryable: true,
+    followUpAllowed: false,
+    awaitingApproval: false
+  },
+  blocked: {
+    status: 'blocked',
+    label: '已阻断',
+    pill: 'bg-status-error/10 text-status-error-ink',
+    dot: 'bg-status-error',
+    cancellable: false,
+    retryable: false,
+    followUpAllowed: false,
+    awaitingApproval: false
   },
   cancelled: {
+    status: 'cancelled',
     label: '已取消',
     pill: 'bg-sunken text-status-offline-ink',
-    dot: 'bg-status-offline'
+    dot: 'bg-status-offline',
+    cancellable: false,
+    retryable: true,
+    followUpAllowed: false,
+    awaitingApproval: false
   }
+}
+
+export function describeDelegationStatus(status: DelegationStatus): DelegationStatusPresentation {
+  return DELEGATION_STATUS_META[status]
 }
 
 function StatusIcon({ status }: { status: DelegationStatus }) {
   const cls = 'size-3 shrink-0'
   switch (status) {
+    case 'queued':
+      return <Clock3 className={cls} aria-hidden />
     case 'running':
       return <Loader2 className={cn(cls, 'animate-spin')} aria-hidden />
     case 'completed':
       return <CheckCircle2 className={cls} aria-hidden />
-    case 'needs_approval':
+    case 'pending_approval':
       return <ShieldAlert className={cls} aria-hidden />
     case 'failed':
       return <AlertCircle className={cls} aria-hidden />
+    case 'timed_out':
+      return <TimerOff className={cls} aria-hidden />
+    case 'blocked':
+      return <Ban className={cls} aria-hidden />
     case 'cancelled':
       return <XCircle className={cls} aria-hidden />
     case 'partial':
@@ -120,7 +208,7 @@ function TargetPanel({
   onReject?: (requestId: string, targetBotId?: string) => void
   onOpenTraceConversation?: (traceConversationId: string, targetBotId: string) => void
 }) {
-  const meta = STATUS_META[target.status]
+  const meta = describeDelegationStatus(target.status)
   const latency = formatLatency(target.latencyMs)
   const rawId = `delegation-raw-${requestId}-${target.targetBotId}`
 
@@ -181,7 +269,7 @@ function TargetPanel({
       </div>
 
       {/* Approval Confirmation Gate */}
-      {target.status === 'needs_approval' && target.approvalContext && (
+      {meta.awaitingApproval && target.approvalContext && (
         <div
           role="region"
           aria-label={`${target.targetBotName} 委派审批`}
@@ -244,7 +332,7 @@ function TargetPanel({
         </div>
       )}
 
-      {/* Target Error */}
+      {/* Target Error / Block / Timeout Detail */}
       {target.error && (
         <p
           role="alert"
@@ -299,7 +387,7 @@ function TargetPanel({
 
       {/* Per-target Action Row */}
       <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
-        {(target.status === 'running' || target.status === 'needs_approval') && onCancel && (
+        {meta.cancellable && onCancel && (
           <Button
             size="sm"
             variant="ghost"
@@ -311,20 +399,19 @@ function TargetPanel({
             取消
           </Button>
         )}
-        {(target.status === 'failed' || target.status === 'cancelled' || target.status === 'partial') &&
-          onRetry && (
-            <Button
-              size="sm"
-              variant="secondary"
-              data-testid={`delegation-retry-${target.targetBotId}`}
-              onClick={() => onRetry(requestId, target.targetBotId)}
-              className="h-6 px-2.5 text-[11px]"
-            >
-              <RotateCw className="size-3" aria-hidden />
-              重试
-            </Button>
-          )}
-        {(target.status === 'completed' || target.status === 'partial') && onFollowUp && (
+        {meta.retryable && onRetry && (
+          <Button
+            size="sm"
+            variant="secondary"
+            data-testid={`delegation-retry-${target.targetBotId}`}
+            onClick={() => onRetry(requestId, target.targetBotId)}
+            className="h-6 px-2.5 text-[11px]"
+          >
+            <RotateCw className="size-3" aria-hidden />
+            重试
+          </Button>
+        )}
+        {meta.followUpAllowed && onFollowUp && (
           <Button
             size="sm"
             variant="secondary"
@@ -343,8 +430,9 @@ function TargetPanel({
 
 /**
  * Message-stream card tracking single or multi-bot parallel cross-bot
- * delegations with strict source attribution, approval gates, collapsible raw
- * replies, and cancel/retry/follow-up callbacks.
+ * delegations across all 9 canonical `DelegationStatus` states with strict
+ * source attribution, approval gates, collapsible raw replies, and
+ * cancel/retry/follow-up callbacks.
  */
 export function DelegationTraceCard({
   trace,
@@ -372,7 +460,7 @@ export function DelegationTraceCard({
   }, [])
 
   const isMultiTarget = trace.targets.length > 1
-  const statusMeta = STATUS_META[trace.status]
+  const statusMeta = describeDelegationStatus(trace.status)
 
   const completedCount = useMemo(
     () => trace.targets.filter((t) => t.status === 'completed').length,
@@ -479,7 +567,7 @@ export function DelegationTraceCard({
           </button>
           {trace.targets.map((target) => {
             const active = selectedTargetId === target.targetBotId
-            const dot = STATUS_META[target.status].dot
+            const dot = describeDelegationStatus(target.status).dot
             return (
               <button
                 key={target.targetBotId}
@@ -542,7 +630,7 @@ export function DelegationTraceCard({
           所有目标 Bot 均在隔离会话中执行，原始回复与主 Bot 总结严格区分。
         </span>
         <div className="flex shrink-0 items-center gap-1.5">
-          {(trace.status === 'running' || trace.status === 'needs_approval') && onCancel && (
+          {statusMeta.cancellable && onCancel && (
             <Button
               size="sm"
               variant="danger"
@@ -554,20 +642,19 @@ export function DelegationTraceCard({
               取消委派
             </Button>
           )}
-          {(trace.status === 'failed' || trace.status === 'partial' || trace.status === 'cancelled') &&
-            onRetry && (
-              <Button
-                size="sm"
-                variant="secondary"
-                data-testid="delegation-retry-all"
-                onClick={() => onRetry(trace.requestId)}
-                className="h-7 px-2.5 text-[11.5px]"
-              >
-                <RotateCw className="size-3" aria-hidden />
-                {trace.status === 'partial' ? '重试失败项' : '重新委派'}
-              </Button>
-            )}
-          {(trace.status === 'completed' || trace.status === 'partial') && onFollowUp && (
+          {statusMeta.retryable && onRetry && (
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="delegation-retry-all"
+              onClick={() => onRetry(trace.requestId)}
+              className="h-7 px-2.5 text-[11.5px]"
+            >
+              <RotateCw className="size-3" aria-hidden />
+              {trace.status === 'partial' ? '重试失败项' : '重新委派'}
+            </Button>
+          )}
+          {statusMeta.followUpAllowed && onFollowUp && (
             <Button
               size="sm"
               variant="primary"

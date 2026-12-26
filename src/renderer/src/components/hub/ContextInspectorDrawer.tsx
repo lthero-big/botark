@@ -61,21 +61,42 @@ const ITEM_KIND_TONE: Record<ContextItemKind, string> = {
 }
 
 const EXCLUDED_REASON_LABEL: Record<ContextExcludedReason, string> = {
-  permission_denied: '权限不可见',
-  budget_trimmed: '预算裁剪',
-  already_consumed_by_cursor: '游标已消费',
+  visibility_acl_denied: '权限不可见',
+  before_cursor_already_seen: '游标已消费',
+  retracted_message: '消息已撤回',
+  thread_out_of_scope: '线程/分支隔离',
+  budget_evicted_to_summary: '预算裁剪入摘要',
+  system_or_internal_excluded: '系统/内部消息',
+  before_participant_join: '入群前历史隔离',
+  cross_room_memory_blocked: '跨房间记忆隔离',
   sensitive_redacted: '敏感内容拦截',
-  branch_isolated: '分支隔离',
   attachment_on_demand: '附件按需未加载'
 }
 
 const EXCLUDED_REASON_TONE: Record<ContextExcludedReason, string> = {
-  permission_denied: 'bg-status-error/10 text-status-error-ink',
-  budget_trimmed: 'bg-status-attention/12 text-status-attention-ink',
-  already_consumed_by_cursor: 'bg-sunken text-ink-secondary',
+  visibility_acl_denied: 'bg-status-error/10 text-status-error-ink',
+  before_cursor_already_seen: 'bg-sunken text-ink-secondary',
+  retracted_message: 'bg-sunken text-ink-secondary',
+  thread_out_of_scope: 'bg-sunken text-ink-secondary',
+  budget_evicted_to_summary: 'bg-status-attention/12 text-status-attention-ink',
+  system_or_internal_excluded: 'bg-sunken text-ink-secondary',
+  before_participant_join: 'bg-sunken text-ink-secondary',
+  cross_room_memory_blocked: 'bg-status-error/10 text-status-error-ink',
   sensitive_redacted: 'bg-status-error/10 text-status-error-ink',
-  branch_isolated: 'bg-sunken text-ink-secondary',
   attachment_on_demand: 'bg-accent-50 text-accent-700'
+}
+
+/** Lossless presentation descriptor for any backend or UI context exclusion reason code. */
+export function describeContextExcludedReason(reason: ContextExcludedReason): {
+  code: ContextExcludedReason
+  label: string
+  toneClassName: string
+} {
+  return {
+    code: reason,
+    label: EXCLUDED_REASON_LABEL[reason],
+    toneClassName: EXCLUDED_REASON_TONE[reason]
+  }
 }
 
 function formatNumber(n: number): string {

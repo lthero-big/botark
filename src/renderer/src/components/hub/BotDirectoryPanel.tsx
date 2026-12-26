@@ -2,12 +2,15 @@ import { useMemo, useState } from 'react'
 import {
   AlertCircle,
   Bot,
+  Cloud,
+  Laptop,
   MessageSquare,
   RotateCcw,
   Search,
   Send,
   ShieldCheck,
   Users,
+  WifiOff,
   X
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
@@ -43,7 +46,10 @@ const CAPABILITY_OPTIONS: readonly { id: BotCapabilityTag; label: string }[] = [
   { id: 'design', label: '设计' },
   { id: 'coding', label: '编码' },
   { id: 'analysis', label: '分析' },
-  { id: 'execution', label: '执行' }
+  { id: 'execution', label: '执行' },
+  { id: 'reasoning', label: '推理' },
+  { id: 'multimodal', label: '多模态' },
+  { id: 'mcp_native', label: '原生 MCP' }
 ]
 
 const CAPABILITY_LABEL: Record<BotCapabilityTag, string> = {
@@ -51,7 +57,10 @@ const CAPABILITY_LABEL: Record<BotCapabilityTag, string> = {
   design: '设计',
   coding: '编码',
   analysis: '分析',
-  execution: '执行'
+  execution: '执行',
+  reasoning: '推理',
+  multimodal: '多模态',
+  mcp_native: '原生 MCP'
 }
 
 const SCOPE_OPTIONS: readonly { value: BotCallableScope; label: string; hint: string }[] = [
@@ -60,6 +69,11 @@ const SCOPE_OPTIONS: readonly { value: BotCallableScope; label: string; hint: st
   { value: 'allowlist', label: '仅白名单好友', hint: '仅允许指定好友 Bot 发起咨询' },
   { value: 'authorized', label: '所有受权好友', hint: '允许通讯录内已授权好友咨询' }
 ]
+
+/** Returns true when a bot requires a local desktop bridge node that is currently offline. */
+export function isDesktopLocalBotOffline(entry: BotDirectoryEntry): boolean {
+  return entry.targetLocality === 'desktop_local' && entry.desktopNodeStatus === 'offline'
+}
 
 function botMonogram(name: string, emoji?: string): string {
   if (emoji && emoji.trim()) return emoji.trim()
@@ -70,8 +84,8 @@ function botMonogram(name: string, emoji?: string): string {
 
 /**
  * Authorized Bot friends directory with group/capability filtering, explicit
- * duplicate-name account disambiguation, enable/disable toggle, and callable
- * scope authorization.
+ * duplicate-name account disambiguation, desktop-offline local degradation,
+ * enable/disable toggle, and callable scope authorization.
  */
 export function BotDirectoryPanel({
   entries,
@@ -115,6 +129,11 @@ export function BotDirectoryPanel({
     return dups
   }, [entries])
 
+  const offlineDesktopLocalCount = useMemo(
+    () => entries.filter((entry) => isDesktopLocalBotOffline(entry)).length,
+    [entries]
+  )
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     return entries.filter((entry) => {
@@ -129,6 +148,7 @@ export function BotDirectoryPanel({
         entry.accountHandle,
         entry.model ?? '',
         entry.groupName,
+        entry.ownerDeviceId ?? '',
         entry.description ?? ''
       ]
         .join(' ')
@@ -185,7 +205,7 @@ export function BotDirectoryPanel({
             value={search}
             aria-label="搜索 Bot 好友"
             data-testid="directory-search"
-            placeholder="搜索名称、平台、账户句柄、模型或 Bot ID…"
+            placeholder="搜索名称、平台、账户句柄、模型、设备或 Bot ID…"
             onChange={(event) => setSearch(event.target.value)}
             className="h-8 pl-8 pr-8 text-[12.5px]"
           />
@@ -250,7 +270,7 @@ export function BotDirectoryPanel({
             data-testid="directory-cap-all"
             onClick={() => setCapability('all')}
             className={cn(
-              'press h-6 rounded-full px-2.5 text-[11px] font-medium transition-colors',
+              'press h-6 rounded-full px-2.5 text-[11.5px] font-medium transition-colors',
               capability === 'all'
                 ? 'bg-ink text-main'
                 : 'bg-hover text-ink-secondary hover:bg-active hover:text-ink'
@@ -268,7 +288,7 @@ export function BotDirectoryPanel({
                 data-testid={`directory-cap-${cap.id}`}
                 onClick={() => setCapability(active ? 'all' : cap.id)}
                 className={cn(
-                  'press h-6 rounded-full px-2.5 text-[11px] font-medium transition-colors',
+                  'press h-6 rounded-full px-2.5 text-[11.5px] font-medium transition-colors',
                   active
                     ? 'bg-ink text-main'
                     : 'bg-hover text-ink-secondary hover:bg-active hover:text-ink'
@@ -283,6 +303,19 @@ export function BotDirectoryPanel({
 
       {/* Content */}
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
+        {offlineDesktopLocalCount > 0 && !error && !loading && (
+          <div
+            role="status"
+            data-testid="directory-desktop-offline-banner"
+            className="mb-3 flex items-start gap-2 rounded-xl border border-status-attention/30 bg-status-attention/10 px-3 py-2 text-[12px] text-status-attention-ink"
+          >
+            <WifiOff className="mt-0.5 size-4 shrink-0" aria-hidden />
+            <p className="min-w-0 flex-1 leading-4">
+              当前有 {offlineDesktopLocalCount} 个桌面本地节点 Bot 处于离线降级态（本地能力暂不可用）；云端受权 Bot 仍可正常访问与委派。
+            </p>
+          </div>
+        )}
+
         {error ? (
           <div
             role="alert"
@@ -346,8 +379,13 @@ export function BotDirectoryPanel({
           <ul className="grid grid-cols-1 gap-3 lg:grid-cols-2" aria-label="Bot 好友列表">
             {filtered.map((entry) => {
               const isDuplicateName = duplicateNames.has(entry.name.trim().toLowerCase())
+              const desktopLocalOffline = isDesktopLocalBotOffline(entry)
+              const locality = entry.targetLocality ?? 'cloud'
               const canDelegate =
-                entry.enabled && entry.acceptsDelegation && entry.callableScope !== 'none'
+                entry.enabled &&
+                entry.acceptsDelegation &&
+                entry.callableScope !== 'none' &&
+                !desktopLocalOffline
 
               return (
                 <li
@@ -355,7 +393,11 @@ export function BotDirectoryPanel({
                   data-testid={`directory-card-${entry.botId}`}
                   className={cn(
                     'flex flex-col gap-3 rounded-2xl border bg-surface p-3.5 shadow-soft transition-colors',
-                    entry.enabled ? 'border-line' : 'border-line/70 opacity-75'
+                    desktopLocalOffline
+                      ? 'border-status-attention/35'
+                      : entry.enabled
+                        ? 'border-line'
+                        : 'border-line/70 opacity-75'
                   )}
                 >
                   {/* Identity header */}
@@ -379,7 +421,7 @@ export function BotDirectoryPanel({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <h3 className="truncate text-[14px] font-semibold text-ink">{entry.name}</h3>
-                        <StatusBadge status={entry.status} />
+                        <StatusBadge status={desktopLocalOffline ? 'offline' : entry.status} />
                         {isDuplicateName && (
                           <span
                             data-testid={`directory-disambiguate-${entry.botId}`}
@@ -413,6 +455,19 @@ export function BotDirectoryPanel({
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-ink-muted">
                         <span className="font-mono">ID: {entry.botId}</span>
                         <span>分组: {entry.groupName}</span>
+                        <span
+                          data-testid={`directory-locality-${entry.botId}`}
+                          className="inline-flex items-center gap-1"
+                        >
+                          {locality === 'desktop_local' ? (
+                            <Laptop className="size-3 text-ink-secondary" aria-hidden />
+                          ) : (
+                            <Cloud className="size-3 text-accent-600" aria-hidden />
+                          )}
+                          {locality === 'desktop_local'
+                            ? `桌面本地${entry.ownerDeviceId ? ` (${entry.ownerDeviceId})` : ''}`
+                            : '云端可用'}
+                        </span>
                         {entry.supportsMcpNative !== undefined && (
                           <span className="inline-flex items-center gap-1">
                             <ShieldCheck className="size-3 text-accent-600" aria-hidden />
@@ -429,6 +484,24 @@ export function BotDirectoryPanel({
                       onCheckedChange={(checked) => onToggleEnabled?.(entry.botId, checked)}
                     />
                   </div>
+
+                  {/* Desktop Offline Degradation Notice (§7.2) */}
+                  {desktopLocalOffline && (
+                    <div
+                      role="status"
+                      data-testid={`directory-desktop-offline-${entry.botId}`}
+                      className="flex items-start gap-2 rounded-xl border border-status-attention/30 bg-status-attention/10 px-2.5 py-2 text-[11.5px] text-status-attention-ink"
+                    >
+                      <WifiOff className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+                      <div className="min-w-0 flex-1">
+                        <p className="font-medium leading-4">桌面离线 · 本地能力暂不可用</p>
+                        <p className="mt-0.5 text-[11px] opacity-85">
+                          {entry.ownerDeviceId ? `设备 ${entry.ownerDeviceId} 已断开连接，` : ''}
+                          可等待桌面节点恢复或改选云端受权 Bot。
+                        </p>
+                      </div>
+                    </div>
+                  )}
 
                   {entry.description && (
                     <p className="line-clamp-2 text-[12px] leading-4 text-ink-secondary">
@@ -496,12 +569,17 @@ export function BotDirectoryPanel({
                           size="sm"
                           variant="secondary"
                           disabled={!canDelegate}
+                          title={
+                            desktopLocalOffline
+                              ? '桌面离线 · 本地能力暂不可用'
+                              : undefined
+                          }
                           data-testid={`directory-delegate-${entry.botId}`}
                           onClick={() => onDelegateToBot(entry)}
                           className="h-7 px-2.5 text-[11.5px]"
                         >
                           <Send className="size-3.5" aria-hidden />
-                          发起委派
+                          {desktopLocalOffline ? '节点离线' : '发起委派'}
                         </Button>
                       )}
                     </div>

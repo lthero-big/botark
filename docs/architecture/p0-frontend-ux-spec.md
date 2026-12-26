@@ -71,17 +71,17 @@
 | :--- | :--- | :--- |
 | **Refero MCP** | **可用（已实测调用）** | 已调用 `refero_search_styles`、`refero_get_style`、`refero_search_flows`、`refero_get_flow`、`refero_search_screens`，获取真实 Flow ID、步骤拆解与页面 URL |
 | **Folio MCP** (`design.lthero.com`) | **可用（已实测调用）** | 已调用 `semantic_search`（组件与设计原子）、`search_components`、`get_component`，检索可复用交互、弹簧动效原子及 Folio 内已归档的 `21st.dev` / `Mobbin` 标本 |
+| **Mobbin MCP** | **可用（已实测调用）** | 已调用 `search_flows`（iOS/Web），实测检索 `Grok Bot` iOS 回复消息流程与 `Notion` Web 接入 AI Connector 流程，并结合 Folio 已归档 Mobbin 标本 |
 | **21st MCP（独立服务）** | **未挂载（不可用）** | 当前运行时未配置独立 `21st` MCP Server，未编造直接调用；与 21st.dev 相关的可复用组件证据均如实取自 Folio MCP 索引的真实条目与源链接 |
-| **Mobbin MCP（独立服务）** | **未挂载（不可用）** | 当前运行时未配置独立 `Mobbin` MCP Server，未编造直接调用；Mobbin 参考取自 Folio MCP 已归档条目，并由 Refero iOS Flows 补齐移动端步骤拆解 |
 
 ### 8 条核心操作 Flow 参考证据与选择理由
 
 | # | 核心操作 Flow | 实测 MCP 参考来源（真实 ID 与链接） | 选择理由与借鉴要点（贴合 BotArk Sand，不照搬） | 桌面端 ↔ 移动端一致性规则 |
 | :--- | :--- | :--- | :--- | :--- |
-| **F1** | **初次接入 / 账号绑定** | Refero Flow `#7723` Factory Onboarding (`https://refero.design/flows/7723`)；Flow `#9917` Integrations Review & Connect (`https://refero.design/flows/9917`) | Factory 将“账号身份 → 组织/个人作用域分离 → 本地 Bridge 激活”分步隔离且每步给出明确状态反馈；`#9917` 在连接第三方后原位切换为 `Connected + Manage`，不打断当前列表上下文 | 桌面端分步向导弹窗与移动端单页栈步骤一一对应；均显式区分个人/工作账户句柄，不自动上传 Cookie/密钥 |
+| **F1** | **初次接入 / 账号绑定** | Refero Flow `#7723` Factory Onboarding (`https://refero.design/flows/7723`)；Flow `#9917` Integrations Review & Connect (`https://refero.design/flows/9917`)；Mobbin Web Flow Notion *Connecting an AI connector* (`https://mobbin.com/flows/7ebf1f4f-6b89-4d52-805f-7d201d4a8e8e?tab=screens`) | Factory 与 Notion 将“账号身份 → 作用域分离 → 连接器授权确认 → 本地 Bridge 激活”分步隔离且每步给出明确状态反馈；`#9917` 在连接第三方后原位切换为 `Connected + Manage`，不打断当前列表上下文 | 桌面端分步向导弹窗与移动端单页栈步骤一一对应；均显式区分个人/工作账户句柄，不自动上传 Cookie/密钥 |
 | **F2** | **设备配对与跨端同步** | Refero iOS Flow `#12607` WhatsApp QR Scanner (`https://refero.design/flows/12607`)；Flow `#4150` Mozi Scan-to-Connect (`https://refero.design/flows/4150`) | 四步闭环极简：`扫码识别 → 底部加载握手 → 明确成功确认卡（含设备/连接信息） → 直达可用列表`；未确认前不静默跳转 | 桌面端展示一次性 QR + 设备撤销列表；移动端复用 4 步闭环并在配对后立即显示 Hub 增量游标同步状态 |
 | **F3** | **会话列表 / 私聊 / 群聊** | Refero iOS Flow `#11665` XChat Create & Start Conversation (`https://refero.design/flows/11665`)；Folio `ui-mobbin-gumloop-agents` (`https://design.lthero.com/item/ui-mobbin-gumloop-agents`, 源 `https://mobbin.com/screens/7da1e89d-5538-412a-98f7-cb2b50e52fe9`) | XChat 将“新建单聊”与“多选成员建群”收敛在同一入口路径，创建后直接进入会话并回写主列表；Gumloop 用清晰分区分开常用智能体与近期活动 | 桌面 Sidebar 与移动端会话 Tab 共用同一分组结构（置顶 / 私聊 / 群聊与董事会），新建 DM 与群聊共用统一选人壳层 |
-| **F4** | **消息收发、引用、线程与搜索** | Refero iOS Flow `#12625` WhatsApp Chat Message Actions (`https://refero.design/flows/12625`)；Flow `#12666` In-chat Search (`https://refero.design/flows/12666`)；Flow `#11212` Thread Reply (`https://refero.design/flows/11212`)；Folio `news-x-agent-citations` (`https://design.lthero.com/item/news-x-agent-citations`) & `ui-21st-chip-reorder` (`https://design.lthero.com/item/ui-21st-chip-reorder`) | `#12625` 明确区分快速反应条与次级消息操作（回复/转发/复制/删除）；`#12666` 强调会话内原位高亮与无结果反馈；`news-x-agent-citations` 用轻量灰底胶囊+展开来源列表实现可追溯引用；`ui-21st-chip-reorder` 给出上下文胶囊键盘可访问排序范式 | 桌面悬停操作条 / 快捷键 `R` 与移动端长按动作菜单暴露完全一致的语义动作集（引用、线程、上下文透视、编辑、撤回） |
+| **F4** | **消息收发、引用、线程与搜索** | Mobbin iOS Flow Grok Bot *Replying to a message* (`https://mobbin.com/flows/b9eebd78-52fd-4e95-95b5-b0e9590448d1?tab=screens`) & BFF *Replying to a thread* (`https://mobbin.com/flows/7ae29136-ab85-4910-8497-beabd901a713?tab=screens`)；Refero iOS Flow `#12625` / `#12666` / `#11212`；Folio `news-x-agent-citations` & `ui-21st-chip-reorder` | Grok Bot iOS 展示清晰的单消息引用回复反馈；`#12625` 明确区分快速反应条与次级消息操作（回复/转发/复制/删除）；`#12666` 强调会话内原位高亮与无结果反馈；`news-x-agent-citations` 用轻量灰底胶囊+展开来源列表实现可追溯引用；`ui-21st-chip-reorder` 给出上下文胶囊键盘可访问排序范式 | 桌面悬停操作条 / 快捷键 `R` 与移动端长按动作菜单暴露完全一致的语义动作集（引用、线程、上下文透视、编辑、撤回） |
 | **F5** | **Bot 好友通讯录 / 委派 / 结果** | Refero Screen `#097157ee` Jace AI Integrations (`https://refero.design/pages/097157ee-9360-41e8-8697-5aed6ca347ff`)；Folio `ui-21st-tool-call-indicator` (`https://design.lthero.com/item/ui-21st-tool-call-indicator`, 源 `https://21st.dev/@mmrahmanbappi/components/tool-call-indicator`) & `ui-21st-kuratlielia-chip-group` (`https://design.lthero.com/item/ui-21st-kuratlielia-chip-group`) | Jace AI 提供“搜索 + 分类芯片 + 卡片网格”清晰信息架构；`tool-call-indicator` 的“运行态状态胶囊 → 完成勾 + 摘要 → 点击展开原始过程/耗时 + 重试”状态机与 BotArk `DelegationTraceCard` 高度契合；`chip-group` 给出键盘可访问多维筛选与已选保持可见范式 | 桌面双列卡片/并行双栏对比，移动端退化为单列卡片 + 顶部目标分段切换，保留完整来源归属与原始回复折叠态 |
 | **F6** | **调度 / 配额 / 实例管理** | Refero Flow `#8713` ElevenLabs Usage Analytics (`https://refero.design/flows/8713`)；Flow `#3851` Cohere Billing Usage (`https://refero.design/flows/3851`)；Flow `#12535` Cushion Workspace Members (`https://refero.design/flows/12535`)；Screen `#865a7bf8` Anthropic Usage (`https://refero.design/pages/865a7bf8-9a2a-4a62-8709-2fa28f9f0dbb`) | Anthropic/ElevenLabs/Cohere 以单屏可读的数值汇总 + 维度筛选 + 明细表呈现用量；Cushion 对移除/停用成员提供二次确认与列表即时计数刷新 | 桌面 `ContextInspectorDrawer` + `LiveRunsOverviewPanel` 与移动端卡片共享同一指标语义（Token、重复率、游标、耗时、卡死态与停止确认） |
 | **F7** | **安全与委派审批** | Refero Flow `#683` Intercom Install & Permissions (`https://refero.design/flows/683`)；Flow `#1316` Stripe Permissions Modal (`https://refero.design/flows/1316`)；Folio `ui-solid-glass-ask-card` (`https://design.lthero.com/item/ui-solid-glass-ask-card`) | Intercom/Stripe 采用“默认摘要 + 可展开权限范围明细 + 明确授权/拒绝按钮 + 授权后状态回显”；`ask-card` 的核心原则“琥珀眉题待决态 → 决策后原地置灰留档”直接适用于聊天流内委派审批与董事会交接确认 | 审批卡在桌面端与移动端展示相同字段（原因、新接收方/敏感标记、发送字符数、已隔离私密条数、批准/拒绝），绝不自动决策 |
@@ -107,12 +107,12 @@ flowchart TD
 
 ### 真实移动小屏一致性验收基线（375px / 390×844 视口）
 
-> 注：本基线用于校验通用组件与桌面↔移动流程一致性，不替代 `RHEA-616` 的移动端独立原型验收。
+> **诚实范围声明**：本基线用于校验通用组件响应式规则与桌面↔移动语义一致性；**本 PR 交付的 3 个桌面/通用 React 组件及 Node 单测不替代 `RHEA-616` 独占负责的独立移动端可点击原型与真机/小屏实测验收**。
 
 1. **无横向溢出**：在 `375px` 宽度下，`ContextInspectorDrawer`、`BotDirectoryPanel`、`DelegationTraceCard` 所有卡片、等宽 `request_id`/`botId` 与筛选栏均可自动换行或横向滚动，页面根容器 `scrollWidth <= clientWidth`。
 2. **触控与可读性**：移动端关键操作按钮（审批、重试、取消、开关、折叠原始回复）可点击热区通过间距/最小尺寸满足移动端拇指操作；状态文案保持 `status-*-ink` AA 对比度。
 3. **并行比较小屏降级**：`DelegationTraceCard` 在 `< 768px`（`grid-cols-1 md:grid-cols-2`）自动从双列并排降级为单列堆叠，并可点击顶部目标 Tab 聚焦单个 Bot，避免窄屏文本挤压。
-4. **流程状态零分叉**：上述 F1–F8 的状态枚举（`running / partial / completed / failed / needs_approval / cancelled`、`online / busy / attention / offline / error`、6 类上下文排除原因）在桌面、Web、iOS、Android 间保持 1:1 映射。
+4. **流程状态零分叉**：上述 F1–F8 的状态枚举（`DelegationStatus` 9 态：`queued / pending_approval / running / partial / completed / failed / timed_out / blocked / cancelled`；`HubPresenceStatus` 5 态；`ContextExclusionReasonCode` 8 项权威后端排除原因 + 2 项 UI 展示扩展；`ExternalTaskAuthorityStatus` 7 态）在桌面、Web、iOS、Android 间保持 1:1 映射。
 
 ---
 
@@ -203,8 +203,10 @@ flowchart LR
   - **账户标签与句柄**（如 `工作账号 · @lthero-work`）+ **模型版本**（如 `grok-4` / `gemini-2.5-pro`）+ 稳定 `botId` 短码
   - 当列表中存在同名 Bot 时，高亮“同名多账号提示”胶囊，强制通过账户句柄区分。
 - **能力标签与筛选**：
-  - 标准化 5 大能力标签：`检索 (search)`、`设计 (design)`、`编码 (coding)`、`分析 (analysis)`、`执行 (execution)`。
-  - 顶部支持关键词搜索（匹配名称、平台、账户、模型、Bot ID）、分组芯片（`全部` + 自定义分组）与能力多选/单选过滤。
+  - 标准化 8 类能力标签（与后端 `src/shared/hub/types.ts` `BotCapabilityTag` 1:1 对齐）：`检索 (search)`、`设计 (design)`、`编码 (coding)`、`分析 (analysis)`、`执行 (execution)`、`推理 (reasoning)`、`多模态 (multimodal)`、`原生 MCP (mcp_native)`。
+  - 顶部支持关键词搜索（匹配名称、平台、账户、模型、所属设备、Bot ID）、分组芯片（`全部` + 自定义分组）与能力过滤。
+- **节点归属与桌面离线降级**：
+  - 每个条目携带 `targetLocality`（`cloud` / `desktop_local`）、`ownerDeviceId`（桌面桥接设备 ID）与 `desktopNodeStatus`（`online` / `offline`）；当 `desktop_local` Bot 所属桌面离线时，顶部与卡片内显式展示 `桌面离线 · 本地能力暂不可用` 并禁用即时委派，同时 `cloud` Bot 保持完全可用。
 - **授权与可见性控制（零未授权枚举）**：
   - 启停开关（`SwitchPill`）：控制该 Bot 是否参与 Hub 活跃调度。
   - **接收跨 Bot 委派范围**（`callableScope`）：
@@ -239,13 +241,13 @@ sequenceDiagram
 ```
 
 - **卡片视觉与状态机**（`DelegationTraceCard`）：
-  - **头部归属区**：明确标识 `主 Bot (@Dot) 委派咨询`、`模式徽章`（同步 / 异步 / 并行比较）、`request_id` 等宽标识、调用链深度（如 `深度 1/3`，防自发循环互问）以及聚合状态徽章（`运行中` / `部分成功` / `已完成` / `需审批` / `失败` / `已取消`）。
+  - **头部归属区**：明确标识 `主 Bot (@Dot) 委派咨询`、`模式徽章`（同步 / 异步 / 并行比较）、`request_id` 等宽标识、调用链深度（如 `深度 1/3`，防自发循环互问）以及完整 9 态聚合状态徽章（与后端 `DelegationStatus` 1:1 对齐：`queued 排队中` / `pending_approval 待审批` / `running 运行中` / `partial 部分成功` / `completed 已完成` / `failed 失败` / `timed_out 已超时` / `blocked 已阻断` / `cancelled 已取消`）。
   - **单目标 vs 多 Bot 并行比较态**：
     - 单目标：紧凑单栏，顶部呈现目标 Bot 身份（名称、平台、账户句柄、模型）+ 状态 + 耗时，主体为摘要与可折叠“查看原始回复”。
-    - 多 Bot 并行比较（≥ 2 目标）：支持**并排/卡片网格对比**与**单目标聚焦切换**，清晰标出每个目标的独立状态（如 Grok 已完成、Muse 运行中、Gemini 失败），支持对单个失败目标重试而不重发已成功目标。
+    - 多 Bot 并行比较（≥ 2 目标）：支持**并排/卡片网格对比**与**单目标聚焦切换**，清晰标出每个目标的独立状态（如 Grok 已完成、Muse 运行中、Gemini 失败），支持对单个失败/超时目标重试而不重发已成功目标。
   - **绝不伪装目标 Bot 发言**：原始回复区域始终包裹在独立 `bg-sunken` 来源面板中，顶部固定显示“来自 `{targetBotName}` · `{platformName}` · `{accountHandle}` 的原始回复（独立会话 `{traceConversationId}`）”。
-  - **审批门禁内嵌态（`needs_approval`）**：展示触发原因（首次向新接收方发送 / 检测到敏感上下文）、将发送的最小上下文摘要与字符数、已自动剔除的私密历史条数，提供明确按钮：`批准本次` / `拒绝`。
-  - **生命周期回调**：进行中支持`取消`；失败/部分成功支持`重试`（可按单目标或整体）；完成后支持`在原线程追问`（携带关联 `request_id` 续问目标 Bot，不丢失上下文）。
+  - **审批门禁内嵌态（`pending_approval`）**：展示触发原因（首次向新接收方发送 / 检测到敏感上下文）、将发送的最小上下文摘要与字符数、已自动剔除的私密历史条数，提供明确按钮：`批准本次发送` / `拒绝`。
+  - **生命周期回调**：`queued`/`pending_approval`/`running` 支持`取消`；`failed`/`timed_out`/`partial`/`cancelled` 支持`重试`（`blocked` 显式展示阻断原因且不允许静默重试）；`completed`/`partial` 支持`追问`（携带关联 `request_id` 续问目标 Bot）。
 
 ---
 
@@ -320,7 +322,7 @@ sequenceDiagram
 
 ### 7.2 与原生移动端（iOS SwiftUI / Android Compose）的契约对齐
 
-1. **增量事件同步与断线反馈**：配合 P2 独立 Hub 的增量游标 API（替代当前桌面强依赖的 `snapshot-patch-v1`），Web/iOS/Android 共用同一组只读状态枚举（`HubPresenceStatus`、`DelegationStatus`、`ContextExcludedReason`、`MulticaTaskStatus`）。
+1. **增量事件同步与断线反馈**：配合 P2 独立 Hub 的增量游标 API（替代当前桌面强依赖的 `snapshot-patch-v1`），Web/iOS/Android 共用同一组只读状态枚举（`HubPresenceStatus`、`DelegationStatus`、`ContextExclusionReasonCode` / `ContextExcludedReason`、`ExternalTaskAuthorityStatus`）。
 2. **离线与桌面节点降级提示**：当手机端连接云端 Hub 但桌面端离线时，需要桌面本地文件/本地 CLI 工具的 Bot 在通讯录与委派选择器中明确标注 `桌面离线 · 本地能力暂不可用`（可选“排队待桌面恢复”或“改选云端受权 Bot”），绝不静默超时。
 3. **本地隐私边界**：移动端与 Web 端绝不展示、也不通过网络拉取明文 Cookie/API Key；上下文透视器中敏感脱敏发生在 Hub/发送前，客户端仅展示脱敏后结果。
 
@@ -348,13 +350,24 @@ sequenceDiagram
 3. `BotDirectoryPanel.tsx`：Bot 好友通讯录（搜索、分组、能力标签多维筛选、同名多账号显式区分、启停开关、可调用范围授权切换、空态与一键重置筛选）。
 4. `DelegationTraceCard.tsx`：会话嵌入式跨 Bot 委派追踪卡（单目标与多 Bot 并行比较、来源归属铁律、`request_id` 与调用深度、全状态机渲染、审批门禁交互、可折叠原始回复、取消/重试/追问回调）。
 
-### 8.2 Stage 2 与后端契约（`src/shared/hub/types.ts`）的映射计划
+### 8.2 Stage 2 与后端权威契约（PR #6 `src/shared/hub/types.ts`）的映射计划
 
-Stage 2 接入主界面时，仅需在 `src/renderer/src/services/hubViewAdapters.ts` 中编写纯映射函数，无需改动上述组件内部实现：
+> **交付范围诚实声明**：本 PR 交付的 `ContextInspectorDrawer`、`BotDirectoryPanel`、`DelegationTraceCard` 3 个通用组件及 Node 单测仅覆盖桌面端与通用视图模型/状态契约，**不替代 `RHEA-616` 独占负责的独立移动端可点击原型与真机/小屏实测验收**。
 
-- `CompiledContextReport`（后端 `src/shared/hub/contextCompiler.ts`）→ `BotContextInspection`
-- `AuthorizedBotDirectoryItem` + `AdapterCapabilities`（`src/adapters/capabilities.ts`）→ `BotDirectoryEntry`
-- `DelegationRunRecord` + `DelegationApprovalRequest`（`src/shared/hub/delegationGuard.ts`）→ `DelegationTrace`
+Stage 2 接入主界面时，在 `src/renderer/src/services/hubViewAdapters.ts` 中编写无损纯映射函数，严格绑定 PR #6 `src/shared/hub/types.ts`（`d4bee77`）实际导出的权威类型：
+
+| 前端视图模型（`src/renderer/src/components/hub/types.ts`） | 后端权威导出符号（`src/shared/hub/types.ts`） | 辅助来源 / 映射说明 |
+| :--- | :--- | :--- |
+| `BotContextInspection` / `ContextIncludedItem` / `ContextExcludedItem` | `CompiledContextReport`、`ContextInclusionEntry`、`ContextExclusionEntry`、`ContextExclusionReasonCode`、`BotConversationCursor`、`TraceableSummaryEntry` | `ContextExcludedReason` 直接包含全部 8 个后端 `ContextExclusionReasonCode`，外加 `sensitive_redacted` / `attachment_on_demand` 两个 UI 展示扩展，零重命名冲突 |
+| `BotDirectoryEntry`（含 `ownerDeviceId` / `targetLocality` / `desktopNodeStatus`） | `BotDirectoryEntry`、`BotFriendVisibilityPolicy`、`BotCapabilityTag`、`BotOnlineStatus`、`RegisteredDevice` | 叠加 `AdapterCapabilities`（`src/adapters/capabilities.ts`，RHEA-618）提供 `supportsMcpNative`；通过 `RegisteredDevice.online` 派生 `desktopNodeStatus` |
+| `DelegationTrace` / `DelegationTargetResult` | `DelegationRequest`、`DelegationResponse`、`DelegationStatus`、`DelegationMode`、`DelegationProvenance`、`DelegationAuditRecord` | `DelegationStatus` 9 态 1:1 透传，通过 `DELEGATION_STATUS_META` / `describeDelegationStatus()` 显式无损渲染，绝不丢失 `queued` / `timed_out` / `blocked` 语义 |
+| 董事会收敛视图与权威任务进度卡（Stage 2 组件） | `DecisionDocument`、`DecisionRevision`、`DecisionDissentRecord`、`DecisionApprovalRecord`、`ExternalTaskRef`、`ExternalTaskAuthorityStatus` | `ExternalTaskRef.authorityStatus` 严格只读映射 Multica MCP 权威态，前端绝不本地伪造 `done` |
+
+#### 核心枚举 1:1 对齐校验表
+
+- **`DelegationStatus`（9/9 零漂移）**：`queued`（排队中）、`pending_approval`（待审批）、`running`（运行中）、`partial`（部分成功）、`completed`（已完成）、`failed`（失败）、`timed_out`（已超时）、`blocked`（已阻断）、`cancelled`（已取消）。
+- **`ContextExclusionReasonCode`（8/8 权威码 + 2 项 UI 展示扩展）**：`visibility_acl_denied`（权限不可见）、`before_cursor_already_seen`（游标已消费）、`retracted_message`（消息已撤回）、`thread_out_of_scope`（线程/分支隔离）、`budget_evicted_to_summary`（预算裁剪入摘要）、`system_or_internal_excluded`（系统/内部消息）、`before_participant_join`（入群前历史隔离）、`cross_room_memory_blocked`（跨房间记忆隔离）；UI 展示扩展：`sensitive_redacted`（敏感内容拦截）、`attachment_on_demand`（附件按需未加载）。
+- **`BotCapabilityTag`（8/8 零漂移）**：`search`、`design`、`coding`、`analysis`、`execution`、`reasoning`、`multimodal`、`mcp_native`。
 
 ### 8.3 待用户（Lthero）确认的关键 UX 决策点
 

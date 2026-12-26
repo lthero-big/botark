@@ -1,18 +1,27 @@
-export { ContextInspectorDrawer } from './ContextInspectorDrawer'
+export { ContextInspectorDrawer, describeContextExcludedReason } from './ContextInspectorDrawer'
 export type { ContextInspectorDrawerProps, ContextInspectorTab } from './ContextInspectorDrawer'
-export { BotDirectoryPanel } from './BotDirectoryPanel'
+export { BotDirectoryPanel, isDesktopLocalBotOffline } from './BotDirectoryPanel'
 export type { BotDirectoryPanelProps } from './BotDirectoryPanel'
-export { DelegationTraceCard } from './DelegationTraceCard'
-export type { DelegationTraceCardProps } from './DelegationTraceCard'
+export {
+  DELEGATION_STATUS_META,
+  DelegationTraceCard,
+  describeDelegationStatus
+} from './DelegationTraceCard'
+export type {
+  DelegationStatusPresentation,
+  DelegationTraceCardProps
+} from './DelegationTraceCard'
 export type {
   BotCallableScope,
   BotCapabilityTag,
   BotContextInspection,
   BotDirectoryEntry,
   BotDirectoryGroup,
+  BotTargetLocality,
   ContextCursorState,
   ContextExcludedItem,
   ContextExcludedReason,
+  ContextExclusionReasonCode,
   ContextIncludedItem,
   ContextItemKind,
   ContextSensitivityAlert,
@@ -21,5 +30,6 @@ export type {
   DelegationStatus,
   DelegationTargetResult,
   DelegationTrace,
+  DesktopNodeStatus,
   HubPresenceStatus
 } from './types'
