@@ -50,6 +50,13 @@ import { todayCancelLogin } from './today/todayClient'
 import { applyAllStoredProxies } from './muse/accountProxy'
 import { closeAllLocalProxyBridges } from './localProxyBridge'
 import { hardenVaultFilePermissions, registerVaultIpc } from './securityVault'
+import {
+  getDesktopServerProfileStore,
+  registerDesktopServerIpc,
+  shouldAutoStartLegacyLanSync,
+  stopDesktopExecutionNode
+} from './desktopServer/desktopServerIpc'
+import { attachDesktopNetworkSecurity } from './desktopServer/networkSecurity'
 import { getAppWindowIcon } from './appIcon'
 import { resolveUserDataDir } from './portableDataDir'
 
@@ -209,6 +216,12 @@ function createMainWindow(): BrowserWindow {
   const views = attachWebViewManager(win)
   attachMuseSessionManager(win, views)
 
+  // Dynamic strict CSP for registered Hub origins + fail-closed TLS certificate verification.
+  attachDesktopNetworkSecurity(win, {
+    getProfiles: () => getDesktopServerProfileStore().listProfiles(),
+    devServerOrigin: !app.isPackaged ? process.env['ELECTRON_RENDERER_URL'] : undefined
+  })
+
   const showMainWindow = (): void => {
     if (win.isDestroyed()) return
     if (!win.isVisible()) win.show()
@@ -308,6 +321,7 @@ app.on('before-quit', (event) => {
     stopWorkspaces(),
     stopWorkspacePortals(),
     stopDispatchConnector({ awaitPending: true }),
+    stopDesktopExecutionNode(),
     stopMobileSyncServer(),
     stopPeerSync(),
     closeAllLocalProxyBridges()
@@ -345,8 +359,11 @@ app.whenReady().then(async () => {
   registerTodayIpc(() => mainWindow)
   registerTranscriptExportIpc(() => mainWindow)
   registerMobileSyncIpc()
+  registerDesktopServerIpc(() => mainWindow)
   registerPeerSyncIpc()
-  void autoStartMobileSyncServer()
+  if (shouldAutoStartLegacyLanSync()) {
+    void autoStartMobileSyncServer()
+  }
   registerVaultIpc()
   registerWorkspaceIpc(() => mainWindow)
   registerWorkspacePortalIpc(() => mainWindow)

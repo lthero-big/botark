@@ -1,0 +1,485 @@
+import { randomBytes } from 'node:crypto'
+import http from 'node:http'
+import https from 'node:https'
+import type { TLSSocket } from 'node:tls'
+import type {
+  ExecutionNodeOnlineStatus,
+  HubExecutionNodeStatus,
+  HubHandshakeInfo,
+  HubProfileKind
+} from '@shared/hub/types'
+import {
+  normalizeCertFingerprintSha256,
+  validateDesktopServerEndpoint,
+  type DesktopServerCompatibilityView,
+  type DesktopServerTestConnectionResult
+} from '@shared/desktopServerBridge'
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 8_000
+const MAX_RESPONSE_BYTES = 1024 * 1024
+
+interface LowLevelJsonResponse {
+  readonly statusCode: number
+  readonly body: Record<string, unknown>
+  readonly latencyMs: number
+  readonly tlsProtocol?: string
+  readonly certPinVerified?: boolean
+}
+
+export interface SecureHubRequestOptions {
+  readonly endpointUrl: string
+  readonly kind?: HubProfileKind
+  readonly allowIsolatedLoopback?: boolean
+  readonly legacyLanOptInConfirmed?: boolean
+  readonly trustedCertPinSha256?: string
+  readonly path: string
+  readonly method: 'GET' | 'POST'
+  readonly headers?: Record<string, string>
+  readonly jsonBody?: Record<string, unknown>
+  readonly timeoutMs?: number
+}
+
+export class DesktopHubTransportError extends Error {
+  readonly code: string
+  readonly statusCode?: number
+
+  constructor(code: string, message: string, statusCode?: number) {
+    super(message)
+    this.name = 'DesktopHubTransportError'
+    this.code = code
+    this.statusCode = statusCode
+  }
+}
+
+export async function sendSecureHubJsonRequest(
+  options: SecureHubRequestOptions
+): Promise<LowLevelJsonResponse> {
+  const endpointCheck = validateDesktopServerEndpoint({
+    endpointUrl: options.endpointUrl,
+    kind: options.kind,
+    allowIsolatedLoopback: options.allowIsolatedLoopback,
+    legacyLanOptInConfirmed: options.legacyLanOptInConfirmed
+  })
+  if (!endpointCheck.ok) {
+    throw new DesktopHubTransportError(
+      endpointCheck.detailCode ?? endpointCheck.code,
+      endpointCheck.message
+    )
+  }
+
+  let expectedPin: string | null = null
+  if (options.trustedCertPinSha256 && options.trustedCertPinSha256.trim()) {
+    expectedPin = normalizeCertFingerprintSha256(options.trustedCertPinSha256)
+    if (!expectedPin) {
+      throw new DesktopHubTransportError(
+        'invalid_cert_pin',
+        'trustedCertPinSha256 must be a valid SHA-256 hex fingerprint.'
+      )
+    }
+  }
+
+  const targetUrl = new URL(options.path, endpointCheck.normalizedOrigin)
+  const isHttps = targetUrl.protocol === 'https:'
+  const payload = options.jsonBody ? Buffer.from(JSON.stringify(options.jsonBody), 'utf8') : undefined
+  const timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, 30_000))
+  const startedAt = Date.now()
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(payload.byteLength) } : {}),
+    ...(options.headers ?? {})
+  }
+
+  return new Promise<LowLevelJsonResponse>((resolve, reject) => {
+    let settled = false
+    let tlsProtocol: string | undefined
+    let certPinVerified: boolean | undefined
+
+    const finishReject = (err: Error) => {
+      if (settled) return
+      settled = true
+      reject(err)
+    }
+
+    const onResponse = (res: http.IncomingMessage) => {
+      if (isHttps) {
+        const tlsSocket = res.socket as TLSSocket | undefined
+        tlsProtocol = tlsSocket?.getProtocol?.() ?? undefined
+        if (expectedPin) {
+          const peerCert = tlsSocket?.getPeerCertificate?.()
+          const actualPin = peerCert?.fingerprint256
+            ? normalizeCertFingerprintSha256(peerCert.fingerprint256)
+            : null
+          if (!actualPin || actualPin !== expectedPin) {
+            res.destroy()
+            finishReject(
+              new DesktopHubTransportError(
+                'cert_pin_mismatch',
+                'Remote Hub TLS certificate SHA-256 fingerprint does not match trustedCertPinSha256.'
+              )
+            )
+            return
+          }
+          certPinVerified = true
+        }
+      }
+
+      const chunks: Buffer[] = []
+      let totalBytes = 0
+      res.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.byteLength
+        if (totalBytes > MAX_RESPONSE_BYTES) {
+          res.destroy()
+          finishReject(
+            new DesktopHubTransportError('response_too_large', 'Hub response exceeded 1 MiB limit.')
+          )
+          return
+        }
+        chunks.push(chunk)
+      })
+      res.on('end', () => {
+        if (settled) return
+        settled = true
+        const latencyMs = Math.max(0, Date.now() - startedAt)
+        const rawText = Buffer.concat(chunks).toString('utf8').trim()
+        let body: Record<string, unknown> = {}
+        if (rawText) {
+          try {
+            const parsed = JSON.parse(rawText) as unknown
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              body = parsed as Record<string, unknown>
+            }
+          } catch {
+            finishReject(
+              new DesktopHubTransportError(
+                'invalid_json_response',
+                `Hub returned malformed JSON (HTTP ${res.statusCode ?? 0}).`,
+                res.statusCode
+              )
+            )
+            return
+          }
+        }
+        resolve({
+          statusCode: res.statusCode ?? 0,
+          body,
+          latencyMs,
+          tlsProtocol,
+          certPinVerified
+        })
+      })
+      res.on('error', (error) => {
+        finishReject(new DesktopHubTransportError('network_error', error.message))
+      })
+    }
+
+    const req = isHttps
+      ? https.request(
+          targetUrl,
+          {
+            method: options.method,
+            headers,
+            timeout: timeoutMs,
+            // Strict TLS 1.3 and strict certificate validation (fail-closed; never bypassable).
+            minVersion: 'TLSv1.3',
+            rejectUnauthorized: true
+          },
+          onResponse
+        )
+      : http.request(
+          targetUrl,
+          {
+            method: options.method,
+            headers,
+            timeout: timeoutMs
+          },
+          onResponse
+        )
+
+    req.on('timeout', () => {
+      req.destroy()
+      finishReject(new DesktopHubTransportError('timeout', `Hub request timed out after ${timeoutMs}ms.`))
+    })
+    req.on('error', (error) => {
+      finishReject(new DesktopHubTransportError('network_error', error.message))
+    })
+
+    if (payload) req.write(payload)
+    req.end()
+  })
+}
+
+function parseHandshakeInfo(body: Record<string, unknown>): HubHandshakeInfo | null {
+  const candidate =
+    body['handshake'] && typeof body['handshake'] === 'object' && !Array.isArray(body['handshake'])
+      ? (body['handshake'] as Record<string, unknown>)
+      : body
+
+  if (
+    typeof candidate['hubId'] !== 'string' ||
+    typeof candidate['protocolVersion'] !== 'string' ||
+    typeof candidate['minClientVersion'] !== 'string'
+  ) {
+    return null
+  }
+
+  return {
+    hubId: candidate['hubId'],
+    hubVersion: typeof candidate['hubVersion'] === 'string' ? candidate['hubVersion'] : '0.0.0',
+    protocolVersion: candidate['protocolVersion'],
+    supportedProtocolVersions: Array.isArray(candidate['supportedProtocolVersions'])
+      ? candidate['supportedProtocolVersions'].map(String)
+      : [candidate['protocolVersion']],
+    minClientVersion: candidate['minClientVersion'],
+    ...(typeof candidate['recommendedClientVersion'] === 'string'
+      ? { recommendedClientVersion: candidate['recommendedClientVersion'] }
+      : {}),
+    readOnlyDegradedSupported: Boolean(candidate['readOnlyDegradedSupported']),
+    ...(Array.isArray(candidate['capabilities'])
+      ? { capabilities: candidate['capabilities'].map(String) }
+      : {}),
+    ...(typeof candidate['wsPath'] === 'string' ? { wsPath: candidate['wsPath'] } : {}),
+    ...(typeof candidate['serverTimeMs'] === 'number' ? { serverTimeMs: candidate['serverTimeMs'] } : {})
+  }
+}
+
+function parseCompatibility(body: Record<string, unknown>): DesktopServerCompatibilityView | undefined {
+  const compat = body['compatibility']
+  if (!compat || typeof compat !== 'object' || Array.isArray(compat)) return undefined
+  const rec = compat as Record<string, unknown>
+  if (typeof rec['compatible'] !== 'boolean' || typeof rec['minClientVersion'] !== 'string') {
+    return undefined
+  }
+  return {
+    compatible: rec['compatible'],
+    upgradeRequired: Boolean(rec['upgradeRequired']),
+    mode: typeof rec['mode'] === 'string' ? rec['mode'] : 'unknown',
+    reasonCode: typeof rec['reasonCode'] === 'string' ? rec['reasonCode'] : 'unknown',
+    minClientVersion: rec['minClientVersion']
+  }
+}
+
+export interface ProbeHubHealthParams {
+  readonly expectedHubId?: string
+  readonly endpointUrl: string
+  readonly kind?: HubProfileKind
+  readonly allowIsolatedLoopback?: boolean
+  readonly legacyLanOptInConfirmed?: boolean
+  readonly trustedCertPinSha256?: string
+  readonly clientVersion?: string
+  readonly timeoutMs?: number
+  readonly now?: () => number
+}
+
+export async function probeHubHealth(
+  params: ProbeHubHealthParams
+): Promise<DesktopServerTestConnectionResult> {
+  const endpointCheck = validateDesktopServerEndpoint({
+    endpointUrl: params.endpointUrl,
+    kind: params.kind,
+    allowIsolatedLoopback: params.allowIsolatedLoopback,
+    legacyLanOptInConfirmed: params.legacyLanOptInConfirmed
+  })
+  if (!endpointCheck.ok) {
+    return {
+      ok: false,
+      hubId: params.expectedHubId,
+      errorCode: endpointCheck.detailCode ?? endpointCheck.code,
+      errorMessage: endpointCheck.message
+    }
+  }
+
+  try {
+    const response = await sendSecureHubJsonRequest({
+      endpointUrl: endpointCheck.normalizedOrigin,
+      kind: params.kind,
+      allowIsolatedLoopback: params.allowIsolatedLoopback,
+      legacyLanOptInConfirmed: params.legacyLanOptInConfirmed,
+      trustedCertPinSha256: params.trustedCertPinSha256,
+      path: '/api/hub/v1/health',
+      method: 'GET',
+      headers: params.clientVersion ? { 'X-Client-Version': params.clientVersion } : undefined,
+      timeoutMs: params.timeoutMs
+    })
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      return {
+        ok: false,
+        hubId: params.expectedHubId,
+        domain: endpointCheck.domain,
+        latencyMs: response.latencyMs,
+        enforcedMinTlsVersion: endpointCheck.enforcedMinTlsVersion,
+        errorCode:
+          typeof response.body['code'] === 'string'
+            ? response.body['code']
+            : `http_${response.statusCode}`,
+        errorMessage:
+          typeof response.body['message'] === 'string'
+            ? response.body['message']
+            : `Hub health check failed with HTTP ${response.statusCode}.`
+      }
+    }
+
+    const handshake = parseHandshakeInfo(response.body)
+    if (!handshake) {
+      return {
+        ok: false,
+        hubId: params.expectedHubId,
+        domain: endpointCheck.domain,
+        latencyMs: response.latencyMs,
+        enforcedMinTlsVersion: endpointCheck.enforcedMinTlsVersion,
+        errorCode: 'invalid_handshake',
+        errorMessage: 'Hub /api/hub/v1/health response did not contain a valid HubHandshakeInfo payload.'
+      }
+    }
+
+    if (params.expectedHubId && handshake.hubId !== params.expectedHubId) {
+      return {
+        ok: false,
+        hubId: params.expectedHubId,
+        domain: endpointCheck.domain,
+        latencyMs: response.latencyMs,
+        enforcedMinTlsVersion: endpointCheck.enforcedMinTlsVersion,
+        errorCode: 'hub_identity_mismatch',
+        errorMessage: `Hub identity mismatch: profile expects "${params.expectedHubId}" but remote endpoint advertised "${handshake.hubId}".`
+      }
+    }
+
+    const nowMs = (params.now ?? Date.now)()
+    const serverTimeMs = handshake.serverTimeMs
+    const clockSkewMs = typeof serverTimeMs === 'number' ? serverTimeMs - nowMs : undefined
+    const compatibility = parseCompatibility(response.body)
+
+    return {
+      ok: true,
+      hubId: handshake.hubId,
+      domain: endpointCheck.domain,
+      protocolVersion: handshake.protocolVersion,
+      minClientVersion: handshake.minClientVersion,
+      latencyMs: response.latencyMs,
+      enforcedMinTlsVersion: endpointCheck.enforcedMinTlsVersion,
+      handshake,
+      serverTimeMs,
+      clockSkewMs,
+      tlsProtocol: response.tlsProtocol,
+      certPinVerified: response.certPinVerified,
+      compatibility
+    }
+  } catch (error) {
+    if (error instanceof DesktopHubTransportError) {
+      return {
+        ok: false,
+        hubId: params.expectedHubId,
+        domain: endpointCheck.domain,
+        enforcedMinTlsVersion: endpointCheck.enforcedMinTlsVersion,
+        errorCode: error.code,
+        errorMessage: error.message
+      }
+    }
+    return {
+      ok: false,
+      hubId: params.expectedHubId,
+      domain: endpointCheck.domain,
+      enforcedMinTlsVersion: endpointCheck.enforcedMinTlsVersion,
+      errorCode: 'hub_offline',
+      errorMessage: error instanceof Error ? error.message : String(error)
+    }
+  }
+}
+
+export interface PostExecutionNodeStatusParams {
+  readonly endpointUrl: string
+  readonly kind?: HubProfileKind
+  readonly allowIsolatedLoopback?: boolean
+  readonly legacyLanOptInConfirmed?: boolean
+  readonly trustedCertPinSha256?: string
+  readonly accessToken: string
+  readonly nodeId: string
+  readonly displayName: string
+  readonly platform: 'mac' | 'windows' | 'linux'
+  readonly status: ExecutionNodeOnlineStatus
+  readonly exposedBotKeys: readonly string[]
+  readonly offlineReason?: string
+  readonly timeoutMs?: number
+  readonly now?: () => number
+}
+
+export type PostExecutionNodeStatusResult =
+  | { readonly ok: true; readonly node: HubExecutionNodeStatus; readonly latencyMs: number }
+  | { readonly ok: false; readonly errorCode: string; readonly errorMessage: string; readonly statusCode?: number }
+
+export async function postExecutionNodeStatus(
+  params: PostExecutionNodeStatusParams
+): Promise<PostExecutionNodeStatusResult> {
+  const nowMs = (params.now ?? Date.now)()
+  const nonce = randomBytes(16).toString('hex')
+  const idempotencyKey = `node-status:${params.nodeId}:${params.status}:${nowMs}:${nonce.slice(0, 8)}`
+
+  try {
+    const response = await sendSecureHubJsonRequest({
+      endpointUrl: params.endpointUrl,
+      kind: params.kind,
+      allowIsolatedLoopback: params.allowIsolatedLoopback,
+      legacyLanOptInConfirmed: params.legacyLanOptInConfirmed,
+      trustedCertPinSha256: params.trustedCertPinSha256,
+      path: '/api/hub/v1/nodes/status',
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'X-Hub-Timestamp': String(nowMs),
+        'X-Hub-Nonce': nonce,
+        'Idempotency-Key': idempotencyKey
+      },
+      jsonBody: {
+        nodeId: params.nodeId,
+        displayName: params.displayName,
+        platform: params.platform,
+        status: params.status,
+        exposedBotKeys: [...params.exposedBotKeys],
+        ...(params.offlineReason ? { offlineReason: params.offlineReason } : {})
+      },
+      timeoutMs: params.timeoutMs
+    })
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      return {
+        ok: false,
+        statusCode: response.statusCode,
+        errorCode:
+          typeof response.body['code'] === 'string'
+            ? response.body['code']
+            : `http_${response.statusCode}`,
+        errorMessage:
+          typeof response.body['message'] === 'string'
+            ? response.body['message']
+            : `Execution node heartbeat failed with HTTP ${response.statusCode}.`
+      }
+    }
+
+    const node = response.body['node'] as HubExecutionNodeStatus | undefined
+    if (!node || typeof node !== 'object' || typeof node.nodeId !== 'string') {
+      return {
+        ok: false,
+        statusCode: response.statusCode,
+        errorCode: 'invalid_node_response',
+        errorMessage: 'Hub /api/hub/v1/nodes/status did not return a valid node status record.'
+      }
+    }
+
+    return { ok: true, node, latencyMs: response.latencyMs }
+  } catch (error) {
+    if (error instanceof DesktopHubTransportError) {
+      return {
+        ok: false,
+        statusCode: error.statusCode,
+        errorCode: error.code,
+        errorMessage: error.message
+      }
+    }
+    return {
+      ok: false,
+      errorCode: 'network_error',
+      errorMessage: error instanceof Error ? error.message : String(error)
+    }
+  }
+}
