@@ -405,7 +405,7 @@ describe('RHEA-654 Unified Workspace & AC-7 Zero-Regression Verification', () =>
     })
     const drawerContainer = mount(createElement(HubOpsDrawer))
     expect(drawerContainer.textContent).toContain('Bot 通讯录与委派')
-    expect(drawerContainer.textContent).toContain('四元组 Bot 通讯录')
+    expect(drawerContainer.textContent).toContain('可发现 Bot 好友网络')
 
     // SettingsView hosts unified Server & Sync without legacy Mobile Sync nav button
     useBotStore.setState({ settingsOpen: true, settingsTab: 'server-connection' })

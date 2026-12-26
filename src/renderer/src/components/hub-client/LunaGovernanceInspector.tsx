@@ -17,9 +17,13 @@ import {
   Users
 } from 'lucide-react'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
-import { buildBotRouteKey, type BotIdentityBadge } from '@shared/richMessage'
+import type { BotIdentityBadge } from '@shared/richMessage'
 import { BotIdentityHeader } from '@/components/rich/BotIdentityHeader'
 import { Button } from '@/components/ui/Button'
+import {
+  evaluateDelegationSafety,
+  resolveDiscoverableFriends
+} from '@/lib/botFriendNetwork'
 import { cn } from '@/lib/cn'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 
@@ -75,20 +79,23 @@ export function LunaGovernanceInspector({
   const [delegatingKey, setDelegatingKey] = useState<string | null>(null)
   const [delegationPrompt, setDelegationPrompt] = useState('')
   const [delegationBusy, setDelegationBusy] = useState(false)
+  const [delegationGuardError, setDelegationGuardError] = useState<string | null>(null)
 
-  const duplicateNames = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const bot of scoped?.bots ?? []) {
-      counts.set(bot.displayName, (counts.get(bot.displayName) ?? 0) + 1)
-    }
-    return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([name]) => name))
-  }, [scoped?.bots])
+  const discovery = useMemo(() => {
+    if (!session || !scoped) return null
+    return resolveDiscoverableFriends({
+      currentAccountId: session.accountId,
+      policy: scoped.policy,
+      bots: scoped.bots,
+      workspaceContacts: scoped.workspaceContacts
+    })
+  }, [session, scoped])
 
-  if (!profile || !session || !scoped) {
+  if (!profile || !session || !scoped || !discovery) {
     return null
   }
 
-  const currentMode = scoped.policy?.workspaceMode ?? 'isolated_account'
+  const currentMode = discovery.workspaceMode
   const activeConversationId = scoped.activeConversationId ?? scoped.previews[0]?.conversationId ?? ''
 
   const handleToggleMode = async (nextMode: 'shared_workspace' | 'isolated_account') => {
@@ -100,16 +107,33 @@ export function LunaGovernanceInspector({
 
   const handleSubmitDelegation = async (bot: HubBotDirectoryItem) => {
     if (!delegationPrompt.trim() || !activeConversationId) return
+    setDelegationGuardError(null)
+    const safety = evaluateDelegationSafety({
+      currentAccountId: session.accountId,
+      policy: scoped.policy,
+      sourceConversationId: activeConversationId,
+      targetRoute: bot.route,
+      instruction: delegationPrompt.trim(),
+      existingDelegations: scoped.delegations
+    })
+    if (!safety.allowed) {
+      setDelegationGuardError(safety.message)
+      return
+    }
     setDelegationBusy(true)
     const res = await createDelegation({
       sourceConversationId: activeConversationId,
       targetRoute: bot.route,
-      instruction: delegationPrompt.trim()
+      instruction: delegationPrompt.trim(),
+      idempotencyKey: safety.idempotencyKey
     })
     setDelegationBusy(false)
     if (res.ok) {
       setDelegationPrompt('')
       setDelegatingKey(null)
+      setDelegationGuardError(null)
+    } else {
+      setDelegationGuardError(res.error)
     }
   }
 
@@ -240,25 +264,35 @@ export function LunaGovernanceInspector({
               )}
             </section>
 
-            {/* 4-Tuple Bot Directory */}
+            {/* Real Discoverable Bot Friend Network (/directory/bots + /workspace/contacts) */}
             <section className="space-y-2" data-testid="bot-directory-list">
-              <div className="flex items-center justify-between px-0.5">
-                <h3 className="text-[12.5px] font-semibold text-ink">
-                  四元组 Bot 通讯录（{scoped.bots.length}）
-                </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                <div className="flex items-center gap-1.5">
+                  <h3 className="text-[12.5px] font-semibold text-ink">
+                    可发现 Bot 好友网络（{discovery.friends.length}）
+                  </h3>
+                  <span
+                    data-testid="workspace-contacts-grant-badge"
+                    className="rounded-full bg-sunken px-2 py-0.5 text-[10px] font-medium text-ink-secondary"
+                  >
+                    {currentMode === 'shared_workspace'
+                      ? `共享空间互为好友 · /workspace/contacts ${discovery.activeGrantCount} 条授权`
+                      : '隔离账号 · 跨账号严格不可见'}
+                  </span>
+                </div>
                 <button
                   type="button"
                   onClick={() => void syncActiveHub()}
                   className="inline-flex items-center gap-1 text-[11px] text-ink-muted hover:text-ink"
                 >
                   <RefreshCw className={cn('size-3', syncing && 'animate-spin')} aria-hidden />
-                  同步目录
+                  同步好友网络
                 </button>
               </div>
 
-              {scoped.bots.map((bot) => {
-                const routeKey = buildBotRouteKey(bot.route)
-                const isDup = duplicateNames.has(bot.displayName)
+              {discovery.friends.map((friend) => {
+                const { bot, routeKey } = friend
+                const isDup = friend.isDuplicateName
                 const isLocalOffline =
                   bot.locality === 'desktop_local_node' && bot.onlineStatus !== 'online'
                 const identity: BotIdentityBadge = {
@@ -286,6 +320,9 @@ export function LunaGovernanceInspector({
                     />
 
                     <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-accent-50 px-2 py-0.5 text-[10.5px] font-medium text-accent-700">
+                        {friend.relationshipLabel}
+                      </span>
                       {bot.locality === 'desktop_local_node' ? (
                         <span
                           className={cn(
@@ -322,10 +359,12 @@ export function LunaGovernanceInspector({
                       <Button
                         size="sm"
                         variant="secondary"
+                        disabled={!friend.canDelegate || !activeConversationId}
                         data-testid={`delegate-btn-${bot.route.accountId}-${bot.route.botId}`}
                         onClick={() => {
                           setDelegatingKey(isDelegating ? null : routeKey)
                           setDelegationPrompt('')
+                          setDelegationGuardError(null)
                         }}
                       >
                         <Sparkles className="size-3" aria-hidden />
@@ -354,10 +393,18 @@ export function LunaGovernanceInspector({
                         <textarea
                           rows={2}
                           value={delegationPrompt}
-                          onChange={(e) => setDelegationPrompt(e.target.value)}
-                          placeholder={`向「${bot.displayName} · ${bot.accountAlias}」下达独立委派指令…`}
+                          onChange={(e) => {
+                            setDelegationPrompt(e.target.value)
+                            setDelegationGuardError(null)
+                          }}
+                          placeholder={`向「${bot.displayName} · ${bot.accountAlias}」下达最小上下文委派指令…`}
                           className="w-full resize-none rounded-lg border border-line bg-main p-2 text-[12px] text-ink placeholder:text-ink-faint focus:border-accent-500"
                         />
+                        {delegationGuardError && (
+                          <p role="alert" className="text-[11px] font-medium text-status-error-ink">
+                            {delegationGuardError}
+                          </p>
+                        )}
                         <div className="flex justify-end gap-1.5">
                           <Button
                             size="sm"
@@ -609,6 +656,11 @@ export function LunaGovernanceInspector({
                         </span>
                       </div>
                       <p className="mt-1 text-ink-secondary">{del.instruction}</p>
+                      {del.replyText && (
+                        <p className="mt-1 rounded-lg bg-main px-2 py-1.5 text-[11px] leading-relaxed text-ink">
+                          原始回复：{del.replyText}
+                        </p>
+                      )}
                       {del.revokedReason && (
                         <p className="mt-1 inline-flex items-center gap-1 text-[11px] text-status-error-ink">
                           <ShieldAlert className="size-3" aria-hidden />

@@ -29,7 +29,7 @@ import {
 } from '@shared/richMessage'
 import { ContextInspectorDrawer } from '@/components/hub/ContextInspectorDrawer'
 import { DelegationTraceCard } from '@/components/hub/DelegationTraceCard'
-import type { BotContextInspection, DelegationTrace } from '@/components/hub/types'
+import type { BotContextInspection } from '@/components/hub/types'
 import { LongMessageInlineView } from '@/components/rich/LongMessageInlineView'
 import { RichMessageCard } from '@/components/rich/RichMessageCard'
 import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
@@ -38,6 +38,7 @@ import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
+import { toDelegationTraceView } from '@/lib/botFriendNetwork'
 import { platformDisplayName } from '@/lib/conversationExport'
 import {
   parseHubMessageContent,
@@ -47,6 +48,7 @@ import { getOfficialHttpsUrl, isKnownPlatformId, resolveExecutionBadge } from '@
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+import { FriendDelegationBar } from './FriendDelegationBar'
 
 export interface LunaChatPaneProps {
   readonly viewport?: 'desktop' | 'mobile'
@@ -82,11 +84,13 @@ export function LunaChatPane({
   const removeOfflineOutboxItem = useHubConnectionStore((s) => s.removeOfflineOutboxItem)
   const reconnectActive = useHubConnectionStore((s) => s.reconnectActive)
   const selectConversation = useHubConnectionStore((s) => s.selectConversation)
+  const createDelegation = useHubConnectionStore((s) => s.createDelegation)
   const dismissOfflineNodeAlert = useHubConnectionStore((s) => s.dismissOfflineNodeAlert)
 
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [selectedMentions, setSelectedMentions] = useState<BotRouteTuple[]>([])
+  const [followUpTargetKey, setFollowUpTargetKey] = useState<string | null>(null)
   const [replyTarget, setReplyTarget] = useState<{ messageId: string; preview: string } | null>(null)
   const [editingMsg, setEditingMsg] = useState<{ messageId: string; version: number } | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -200,42 +204,18 @@ export function LunaChatPane({
       : null
   const officialWebUrl = convKind === 'dm' ? getOfficialHttpsUrl(primaryPlatformId) : null
 
-  const conversationDelegations: readonly DelegationTrace[] = scoped.delegations
-    .filter((d) => d.sourceConversationId === activeConvId)
-    .map((d) => {
-      const targetPlatform: PlatformId = isKnownPlatformId(d.targetRoute.providerId)
-        ? d.targetRoute.providerId
-        : 'grok'
-      const mappedStatus =
-        d.status === 'completed'
-          ? ('completed' as const)
-          : d.status === 'revoked'
-            ? ('cancelled' as const)
-            : ('queued' as const)
-      return {
-        requestId: d.delegationId,
-        conversationId: d.sourceConversationId,
-        mode: 'async',
-        status: mappedStatus,
-        initiatorBotId: session.ownerId,
-        initiatorBotName: session.user?.displayName ?? session.accountId,
-        prompt: d.instruction,
-        createdAt: d.createdAtMs,
-        targets: [
-          {
-            targetBotId: d.targetRoute.botId,
-            targetBotName: d.targetDisplayName,
-            platformId: targetPlatform,
-            platformName: platformDisplayName(targetPlatform),
-            accountLabel: d.targetAccountAlias,
-            accountHandle: d.targetRoute.accountId,
-            status: mappedStatus,
-            summary: d.status === 'completed' ? d.instruction : undefined,
-            error: d.revokedReason
-          }
-        ]
-      }
-    })
+  const conversationDelegations = useMemo(() => {
+    const initiator = {
+      id: session.ownerId,
+      name: session.user?.displayName ?? session.accountId
+    }
+    return scoped.delegations
+      .filter((d) => d.sourceConversationId === activeConvId)
+      .map((d) => ({
+        raw: d,
+        trace: toDelegationTraceView(d, initiator)
+      }))
+  }, [scoped.delegations, activeConvId, session.ownerId, session.user?.displayName, session.accountId])
 
   const hubContextInspection: BotContextInspection | null = contextInspectorOpen
     ? {
@@ -611,11 +591,28 @@ export function LunaChatPane({
         </div>
       )}
 
-      {/* Conversation-scoped Cross-Bot Delegation Trace Cards */}
+      {/* Conversation-scoped Cross-Bot Delegation Trace Cards (real receipts + expandable verbatim reply) */}
       {conversationDelegations.length > 0 && (
         <div className="mx-3 mt-3 space-y-2 sm:mx-4" data-testid="chat-delegation-traces">
-          {conversationDelegations.map((trace) => (
-            <DelegationTraceCard key={trace.requestId} trace={trace} />
+          {conversationDelegations.map(({ raw, trace }) => (
+            <DelegationTraceCard
+              key={trace.requestId}
+              trace={trace}
+              defaultExpandedTargetIds={raw.replyText ? [raw.targetRoute.botId] : undefined}
+              onFollowUp={() => setFollowUpTargetKey(raw.targetRouteKey)}
+              onRetry={() => {
+                void createDelegation({
+                  sourceConversationId: raw.sourceConversationId,
+                  targetRoute: raw.targetRoute,
+                  instruction: raw.instruction
+                })
+              }}
+              onOpenTraceConversation={(traceConvId) => {
+                if (scoped.conversationsById[traceConvId]) {
+                  void selectConversation(traceConvId)
+                }
+              }}
+            />
           ))}
         </div>
       )}
@@ -843,6 +840,19 @@ export function LunaChatPane({
         className="shrink-0 border-t border-line bg-canvas/70 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-4"
         data-testid="chat-composer-form"
       >
+        {/* Real Discoverable Bot Friend Network & Controlled Cross-Bot Delegation (DM & Group) */}
+        <FriendDelegationBar
+          sourceConversationId={activeConvId}
+          currentBotRouteKey={
+            convKind === 'dm' && primaryBotParticipant?.route
+              ? buildBotRouteKey(primaryBotParticipant.route)
+              : null
+          }
+          quotedSnippet={replyTarget?.preview ?? null}
+          preselectedTargetKey={followUpTargetKey}
+          onClearPreselected={() => setFollowUpTargetKey(null)}
+        />
+
         {/* 4-Tuple @ Mention Selector for Group / Multi-Bot Conversations */}
         {conversationBots.length > 0 && (
           <div className="mb-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">

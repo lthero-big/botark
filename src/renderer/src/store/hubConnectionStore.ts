@@ -352,7 +352,16 @@ export interface HubConnectionStoreState {
     readonly sourceConversationId: string
     readonly targetRoute: BotRouteTuple
     readonly instruction: string
-  }) => Promise<{ ok: true; delegation: HubDelegationView } | { ok: false; error: string }>
+    readonly idempotencyKey?: string
+  }) => Promise<
+    | {
+        ok: true
+        delegation: HubDelegationView
+        routingReceipt?: HubBotRouteReceipt
+        deduplicated?: boolean
+      }
+    | { ok: false; error: string }
+  >
   readonly testBotDispatch: (
     conversationId: string,
     targetRoute: BotRouteTuple,
@@ -1915,7 +1924,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
-    createDelegation: async ({ sourceConversationId, targetRoute, instruction }) => {
+    createDelegation: async ({ sourceConversationId, targetRoute, instruction, idempotencyKey }) => {
       const profile = get().getActiveProfile()
       const accountId = get().activeAccountId
       if (!profile?.hubId || !accountId) {
@@ -1926,17 +1935,25 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           createHubDelegation(auth, {
             sourceConversationId,
             targetRoute,
-            instruction
+            instruction,
+            idempotencyKey
           })
         )
         await get().syncActiveHub()
         pushNotice(
           res.delegation.status === 'queued' ? 'warning' : 'success',
-          res.delegation.status === 'queued'
-            ? `委派已排队（目标节点离线）：${res.delegation.targetDisplayName} · ${res.delegation.targetAccountAlias}`
-            : `已通过四元组向「${res.delegation.targetDisplayName} (${res.delegation.targetAccountAlias})」完成委派`
+          res.deduplicated
+            ? `已命中防重复幂等回执：${res.delegation.targetDisplayName} (${res.delegation.delegationId})`
+            : res.delegation.status === 'queued'
+              ? `委派已排队（目标节点离线）：${res.delegation.targetDisplayName} · ${res.delegation.targetAccountAlias}`
+              : `已通过四元组向「${res.delegation.targetDisplayName} (${res.delegation.targetAccountAlias})」完成委派`
         )
-        return { ok: true, delegation: res.delegation }
+        return {
+          ok: true,
+          delegation: res.delegation,
+          routingReceipt: res.routingReceipt,
+          deduplicated: res.deduplicated
+        }
       } catch (err) {
         const msg = err instanceof HubClientError ? err.friendlyMessage : '发起跨 Bot 委派失败'
         pushNotice('error', msg)
