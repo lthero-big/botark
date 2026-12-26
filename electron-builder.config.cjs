@@ -99,7 +99,7 @@ module.exports = {
       { target: 'nsis', arch: ['x64'] },
       { target: 'portable', arch: ['x64'] }
     ],
-    icon: 'build/icon.png',
+    icon: 'build/icon.ico',
     artifactName: '${productName}-Setup-${version}-${arch}.${ext}'
   },
   portable: {
