@@ -15,6 +15,27 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 
+private const val ACTIVE_HUB = "activeHubKey"
+
+internal fun selectedHub(clients: List<HubClient>, key: String?) =
+    clients.singleOrNull { it.state.profile.key == key }
+
+private fun hubFailure(error: Exception, client: HubClient): String = when {
+    error is CancellationException -> throw error
+    error is ClockSkew -> "设备时钟偏差过大，请校时。"
+    error is InvalidPairing -> "配对码无效、已过期或已使用，请获取新码。"
+    error is Revoked -> "账号或设备授权已撤销，已清除该账号本机数据。"
+    error is NodeOffline -> NODE_NOTICE + if (error.queueable) "本地任务可排队，尚未提交。" else "请在桌面上线后重试。"
+    error is Unauthorized -> "认证失败，请检查账号权限。"
+    error is HubRejected && error.status == 403 -> "没有此操作的权限。"
+    error is HubRejected -> "服务器拒绝请求或协议不兼容（HTTP ${error.status}）。"
+    error is javax.net.ssl.SSLException -> "安全连接失败，请核对服务器地址与证书。"
+    error is java.io.IOException -> "网络不可达或连接中断，已保留待发队列。"
+    client.state.blocked -> "服务器身份或协议版本不兼容，已停止收发。"
+    error is IllegalArgumentException || error is NoSuchElementException -> "协议数据不兼容，请核对账号和服务器版本。"
+    else -> "操作失败（${error.javaClass.simpleName}），请检查本机存储与授权状态。"
+}
+
 internal object HubDirectory {
     @Synchronized fun reset() = clients.clear()
     private val clients = mutableMapOf<String, HubClient>()
@@ -69,9 +90,22 @@ internal object HubDirectory {
 internal fun HubPanel() {
     val context = LocalContext.current.applicationContext
     val vault = remember { SecureVault(context) }
-    var expanded by remember { mutableStateOf(false) }
     var clients by remember { mutableStateOf(emptyList<HubClient>()) }
     var selected by remember { mutableStateOf<HubClient?>(null) }
+    var expanded by remember { mutableStateOf(false) }
+    var loaded by remember { mutableStateOf(false) }
+    LaunchedEffect(vault) {
+        val (saved, active) = withContext(Dispatchers.IO) {
+            val entries = HubDirectory.load(vault)
+            val client = selectedHub(entries, vault.prefs.getString(ACTIVE_HUB, null))
+            // A previous tab may still be committing a blocking pair or refresh.
+            client?.let { synchronized(it) { entries to it } } ?: (entries to null)
+        }
+        clients = saved
+        selected = active
+        expanded = selected != null
+        loaded = true
+    }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
     var online by remember { mutableStateOf(false) }
@@ -80,6 +114,7 @@ internal fun HubPanel() {
     val scope = rememberCoroutineScope()
     fun select(next: HubClient?) {
         online = false
+        vault.prefs.edit().putString(ACTIVE_HUB, next?.state?.profile?.key).apply()
         selected = next
         notice = ""
     }
@@ -90,17 +125,9 @@ internal fun HubPanel() {
             try {
                 notice = withContext(Dispatchers.IO) { work() }
                 online = (!probeOnly || online) && client.state.grant != null && !client.state.blocked
-            } catch (e: NodeOffline) {
-                notice = NODE_NOTICE + if (e.queueable) "本地任务可排队，尚未提交。" else "请在桌面上线后重试。"
-            } catch (_: Revoked) {
-                online = false
-                notice = "设备授权已撤销，已清除该 Hub 的本机数据。"
-            } catch (_: java.io.IOException) {
-                online = false
-                notice = "Hub 不可达或请求失败，已保留待发队列。请检查网络与权限后重连。"
-            } catch (_: Exception) {
-                online = false
-                notice = "连接或授权失败。检查地址、权限和网络后重试。"
+            } catch (e: Exception) {
+                notice = hubFailure(e, client)
+                if (e !is NodeOffline) online = false
             } finally {
                 revision++
                 busy = false
@@ -109,10 +136,9 @@ internal fun HubPanel() {
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedButton(enabled = !busy, onClick = {
-            clients = HubDirectory.load(vault)
+        OutlinedButton(enabled = loaded && !busy, onClick = {
             expanded = !expanded
-            if (!expanded) select(null)
+            if (!expanded) online = false
         }) { Text(if (expanded) "收起 Hub" else "独立 Hub · 会话与连接") }
         if (!expanded) return@Column
         Text("独立 Hub 在本页前台同步。后台不保证提醒，请在桌面核对审批。")
@@ -175,11 +201,12 @@ internal fun HubPanel() {
                 Button(enabled = !busy && ticket.isNotBlank(), onClick = {
                     val code = ticket
                     ticket = ""
-                    run(current) {
+                    run(current, probeOnly = true) {
+                        // Pairing alone does not establish connectivity.
                         current.pair(code)
                         val policy = current.state.profile
                         val applied = current.setWorkspace(policy.workspace, policy.denied)
-                        current.sync()
+                        // The grant starts the foreground sync effect below.
                         if (applied) "已配对，Hub 已确认通讯范围" else "已配对，跨账号通讯关闭"
                     }
                 }) { Text("验证并配对") }
@@ -189,28 +216,46 @@ internal fun HubPanel() {
                     if (current.state.blocked) "版本或身份不兼容，已停止收发并保留队列" else "已同步"
                 }
                 val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-                var streaming by remember(room, online) { mutableStateOf(false) }
+                var streaming by remember(room) { mutableStateOf(false) }
                 if (online) Text(if (streaming) "实时推送" else "正在连接推送 · HTTP 同步可用")
                 current.nodeNotice?.let { Text(it) }
-                LaunchedEffect(current, lifecycle, online, room, state.grant.deviceId) {
-                    if (!online) return@LaunchedEffect
+                LaunchedEffect(current, lifecycle, room, state.grant.deviceId) {
                     lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
-                        while (isActive && online) {
+                        // Subscription lifetime follows the selected grant. A failed
+                        // HTTP request must not cancel its own recovery loop.
+                        while (isActive && current.state.grant != null) {
                             // Bursts need only one snapshot. Terminal signals always arrive last.
                             val signals = Channel<StreamSignal>(Channel.CONFLATED)
                             var handle: HubStream? = null
                             try {
                                 while (busy) delay(100)
-                                withContext(Dispatchers.IO) {
-                                    handle = current.listen(room) {
-                                        if (it != StreamSignal.PONG) signals.trySend(it)
+                                val target = room
+                                busy = true
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        current.sync(target)
+                                        if (!current.state.blocked) {
+                                            handle = current.listen(target) {
+                                                if (it != StreamSignal.PONG) signals.trySend(it)
+                                            }
+                                        }
                                     }
+                                    online = !current.state.blocked && current.state.grant != null
+                                    notice = if (current.state.grant == null) "账号或设备授权已撤销。"
+                                        else if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
+                                        else "已同步"
+                                } finally {
+                                    revision++
+                                    busy = false
                                 }
                                 while (isActive && online) {
                                     when (val signal = withTimeoutOrNull(15000) { signals.receive() }) {
                                         StreamSignal.READY -> streaming = true
                                         StreamSignal.PONG -> Unit
-                                        StreamSignal.DISCONNECTED -> break
+                                        StreamSignal.DISCONNECTED -> {
+                                            notice = "实时连接中断，正在重连。"
+                                            break
+                                        }
                                         StreamSignal.DEVICE_REVOKED, StreamSignal.MEMBERSHIP_REVOKED -> {
                                             online = false
                                             room = null
@@ -221,29 +266,20 @@ internal fun HubPanel() {
                                             return@repeatOnLifecycle
                                         }
                                         StreamSignal.EVENT, null -> {
-                                            streaming = true
                                             while (busy) delay(100)
                                             if (online) sync()
                                         }
                                     }
                                 }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Revoked) {
+                            } catch (e: Exception) {
+                                notice = hubFailure(e, current)
                                 online = false
-                                revision++
-                                notice = "会话已失效，已清除该账号本机数据。"
-                                return@repeatOnLifecycle
-                            } catch (_: Exception) {
-                                // Ticket or upgrade unavailable. Fall back to the authenticated snapshot.
                             } finally {
                                 streaming = false
                                 handle?.close()
                                 signals.close()
                             }
-                            delay(3000)
-                            if (online && !busy) sync()
-                            delay(12000)
+                            delay(if (current.state.blocked) 30_000L else 3_000L)
                         }
                     }
                 }
@@ -252,7 +288,7 @@ internal fun HubPanel() {
                 state.previews.forEach { entry ->
                     val preview = entry.jsonObject
                     val target = preview.field("conversationId")
-                    TextButton(enabled = !busy, onClick = { room = target; sync() }) {
+                    TextButton(enabled = !busy, onClick = { if (room == target) sync() else room = target }) {
                         Text("${preview.field("title")} · 未读 ${preview.field("unreadCount")}")
                     }
                 }

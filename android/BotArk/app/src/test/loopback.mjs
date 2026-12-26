@@ -6,11 +6,11 @@ const { HubStore, StandaloneHubServer } = await import(pathToFileURL(join(proces
 const instances = new Map()
 const lines = createInterface({ input: process.stdin })
 for await (const line of lines) {
-  const [cmd, hubId, arg] = line.split(' ')
+  const [cmd, hubId, arg, ttl] = line.split(' ')
   const old = instances.get(hubId)
   if (cmd === 'end') break
   if (cmd === 'start') {
-    const store = new HubStore({ hubId, dirPath: join(process.argv[2], hubId) })
+    const store = new HubStore({ hubId, accessTtlMs: ttl ? Number(ttl) : undefined, dirPath: join(process.argv[2], hubId) })
     const server = new StandaloneHubServer({
       store, hubId, host: '127.0.0.1', port: old?.port ?? 0,
       bootstrapToken: randomUUID(), minClientVersion: arg
@@ -23,7 +23,10 @@ for await (const line of lines) {
       ownerId: 'tester', allowedScopes: ['sync:read', 'sync:write'] })
     console.log(challenge.pairingToken)
   } else {
-    if (cmd === 'revoke') old.store.revokeDevice('tester', arg, 'admin', 'test')
+    // Inject an ambiguous auth close without revoking the actual device.
+    if (cmd === 'disconnect') {
+      for (const client of old.server.wsClients) client.conn.close(4401, 'unauthorized')
+    } else if (cmd === 'revoke') old.store.revokeDevice('tester', arg, 'admin', 'test')
     else if (cmd === 'stop') await old.server.stop()
     else throw Error('Unknown fixture command')
     console.log('ok')

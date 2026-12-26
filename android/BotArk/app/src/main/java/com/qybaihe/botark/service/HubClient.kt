@@ -40,6 +40,8 @@ internal fun versionNumber(value: String): Long {
 )
 
 internal class HubRejected(val status: Int) : IOException()
+internal class ClockSkew : IOException()
+internal class InvalidPairing : IOException()
 internal class Unauthorized : IOException()
 internal class NodeOffline(val queueable: Boolean) : IOException()
 internal const val NODE_NOTICE = "桌面本地执行节点离线，云端 Bot 可继续使用。"
@@ -47,19 +49,24 @@ internal class Revoked : IOException()
 internal fun JsonObject.field(name: String) = getValue(name).jsonPrimitive.content
 internal fun interface HubPort {
     fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject
+    fun requestAt(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?, timestamp: Long) =
+        request(profile, path, bearer, body, id)
 }
 
 internal class HttpsHub(
     internal val http: okhttp3.OkHttpClient = secureClient(loopback = BuildConfig.DEBUG).retryOnConnectionFailure(false).build()
 ) : HubPort {
-    override fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject {
+    override fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject =
+        requestAt(profile, path, bearer, body, id, System.currentTimeMillis())
+
+    override fun requestAt(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?, timestamp: Long): JsonObject {
         val url = profile.endpointUrl.toHttpUrl().newBuilder().addPathSegments("api/hub/v1")
         path.split('/').forEach { url.addPathSegment(it) }
         val builder = Request.Builder().url(url.build())
         bearer?.let { builder.header("Authorization", "Bearer $it") }
         id?.let { builder.header("Idempotency-Key", it) }
         body?.let {
-            builder.header("X-Hub-Timestamp", System.currentTimeMillis().toString())
+            builder.header("X-Hub-Timestamp", timestamp.toString())
                 .header("X-Hub-Nonce", UUID.randomUUID().toString())
                 .post(it.toString().toRequestBody("application/json".toMediaType()))
         }
@@ -69,7 +76,7 @@ internal class HttpsHub(
             val data = runCatching { Json.parseToJsonElement(source.readUtf8()).jsonObject }.getOrNull()
             if (data?.get("code")?.jsonPrimitive?.content?.lowercase() in setOf("device_revoked", "credential_revoked")) throw Revoked()
             if (response.code == 401) throw Unauthorized()
-            if (data == null) throw IOException()
+            if (data == null) throw HubRejected(response.code)
             if (response.code == 503 && data["code"] == JsonPrimitive("EXECUTION_NODE_OFFLINE")) {
                 throw NodeOffline(data["details"]?.jsonObject?.get("queueable") == JsonPrimitive(true))
             }
@@ -117,6 +124,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     }
 
     @Synchronized fun listen(room: String?, notify: (StreamSignal) -> Unit): HubStream {
+        if (offsetMs == null) probe()
         check(!state.blocked && state.grant != null)
         stream?.close()
         val ticket = call("ws/tickets", token(), buildJsonObject { put("ttlMs", 15000) }).field("ticket")
@@ -138,15 +146,21 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             state.history[room]?.get("resumeCursor")?.jsonPrimitive?.content)
     }
 
+    // Per client, never shared across origins through the pooled transport.
+    private var offsetMs: Long? = null
+    private fun serverNow() = now() + (offsetMs ?: 0L)
+
     // Public entry points are serialized per client. Replay at most once with the same id.
     private fun call(path: String, token: String? = null, body: JsonObject? = null, id: String? = null): JsonObject {
+        fun request(bearer: String?) = port.requestAt(profile, path, bearer, body, id, serverNow())
         try {
             return try {
-                port.request(profile, path, token, body, id)
+                request(token)
             } catch (e: Unauthorized) {
+                if (path == "pairing/complete") throw InvalidPairing()
                 if (path == "sessions/refresh") throw Revoked()
                 if (token == null) throw e
-                port.request(profile, path, token(force = true), body, id)
+                request(token(force = true))
             }
         } catch (e: Revoked) {
             if (state.grant != null) invalidate()
@@ -162,6 +176,14 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val minimum = hello["minClientVersion"]?.jsonPrimitive?.content
         val compatible = protocol == PROTOCOL && hello["hubId"]?.jsonPrimitive?.content == profile.hubId &&
             minimum != null && runCatching { versionNumber(minimum) <= versionNumber(version) }.getOrDefault(false)
+        if (compatible) {
+            val server = hello.getValue("serverTimeMs").jsonPrimitive.long
+            // Upper bound at receipt (server sampled after request start). This
+            // avoids underestimating age when the response leg is slower.
+            val offset = server - start
+            if (offset !in -60_000L..60_000L || server - now() !in -60_000L..60_000L) throw ClockSkew()
+            offsetMs = offset
+        }
         supportsWorkspace = compatible && (hello["capabilities"] as? JsonArray)
             ?.contains(JsonPrimitive(WORKSPACE_CAPABILITY)) == true
         val blocked = !compatible
@@ -175,7 +197,9 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         require(device.field("accountId") == profile.accountId)
         val grant = Grant(device.field("deviceId"), device.field("deviceKeyFingerprint"),
             data.field("accessToken"), data.field("refreshToken"), device.field("accessExpiresAtMs").toLong())
-        require(grant.expires - now() in 1..900_000 && grant.token.isNotBlank() && grant.refresh.isNotBlank())
+        val issued = device.field(if (previous == null) "createdAtMs" else "lastSeenAtMs").toLong()
+        require(grant.expires - issued in 1..900_000)
+        require(grant.expires - serverNow() in 1..900_000 && grant.token.isNotBlank() && grant.refresh.isNotBlank())
         require(grant.deviceId.isNotBlank() && grant.fingerprint.isNotBlank())
         if (previous != null) require(grant.deviceId == previous.deviceId && grant.fingerprint == previous.fingerprint)
         save(state.copy(grant = grant))
@@ -212,7 +236,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val grants = call("workspace/contacts", token()).getValue("grants").jsonArray
         require(grants.size <= 1000)
         val directory = state.directory(peers.map { it.state },
-            grants.map { Json.decodeFromJsonElement<ContactGrant>(it) }, now())
+            grants.map { Json.decodeFromJsonElement<ContactGrant>(it) }, serverNow())
         require(directory.distinctBy { it.grant.source to it.grant.target }.size == directory.size)
         return directory
     }
@@ -242,7 +266,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     private fun token(force: Boolean = false): String {
         val grant = checkNotNull(state.grant)
-        if (force || grant.expires - now() !in 5_001..900_000) {
+        if (force || grant.expires - serverNow() !in 5_001..900_000) {
             val start = now()
             val body = buildJsonObject {
                 put("refreshToken", grant.refresh)
