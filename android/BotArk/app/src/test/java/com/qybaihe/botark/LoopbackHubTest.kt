@@ -5,12 +5,12 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.Request
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.junit.Assert.*
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class LoopbackHubTest {
@@ -27,7 +27,6 @@ class LoopbackHubTest {
     }
 
     private fun withServers(test: ((String) -> String) -> Unit) {
-        assumeTrue(System.getenv("BOTARK_HUB_FIXTURE") != null)
         val dir = kotlin.io.path.createTempDirectory("android-hub").toFile()
         val node = ProcessBuilder("node", "--experimental-strip-types", "src/test/loopback.mjs", dir.path)
             .redirectError(ProcessBuilder.Redirect.INHERIT).start()
@@ -153,6 +152,35 @@ class LoopbackHubTest {
         } finally {
             observer.cancel()
         }
+    }
+
+    @Test fun readingChoiceSurvivesReloadUntilRevoked() = withServers { cmd ->
+        val a = pair(cmd, cmd("start a"), "a", "work")
+        a.create()
+        a.enqueue(room, "长".repeat(4000))
+        a.sync(room)
+        val id = a.state.history.getValue(room).getValue("messages").jsonArray.single().jsonObject.field("messageId")
+        var saved = ""
+        val reader = HubClient(a.state, http, "0.27.0") { saved = Json.encodeToString(it) }
+        reader.setExpanded(room, id, false)
+        val restored = HubClient(Json.decodeFromString<HubState>(saved), http, "0.27.0") { saved = Json.encodeToString(it) }
+        restored.sync(room)
+        assertEquals(false, restored.state.expanded[room]?.get(id))
+        restored.setExpanded(room, id, true)
+        assertEquals(true, restored.state.expanded[room]?.get(id))
+        cmd("revoke a ${a.state.grant!!.deviceId}")
+        val expired = restored.state.copy(grant = restored.state.grant!!.copy(expires = 0))
+        var refreshCode = 0
+        val observed = HttpsHub(http.http.newBuilder().addInterceptor { chain ->
+            chain.proceed(chain.request()).also {
+                if (it.request.url.encodedPath.endsWith("/sessions/refresh")) refreshCode = it.code
+            }
+        }.build())
+        val revoked = HubClient(expired, observed, "0.27.0") { saved = Json.encodeToString(it) }
+        assertThrows(Revoked::class.java) { revoked.sync(room) }
+        assertEquals(401, refreshCode)
+        assertEquals(HubState(expired.profile), Json.decodeFromString<HubState>(saved))
+        println("Reading preference restored, revoked refresh HTTP 401 cleared persisted state")
     }
 
     @Test fun liveResumeAndRevoke() = withServers { cmd ->
