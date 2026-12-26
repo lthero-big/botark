@@ -4,7 +4,26 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
+    inputs:
+      run_web_preview:
+        description: 'Run Web-First preview & site checks'
+        type: boolean
+        default: true
+      run_android:
+        description: 'Run Android build, unit tests & upload test-only debug APK'
+        type: boolean
+        default: false
+      run_desktop_package:
+        description: 'Run 3-OS Electron installer packaging (macos/windows/ubuntu)'
+        type: boolean
+        default: false
+  schedule:
+    # Daily off-peak regression at 03:17 UTC (avoids :00/:30 cron load spikes).
+    # Heavy layers run ONLY if `main` received >=1 commit in the last 24h
+    # (fail-closed to full run if the GitHub commits check fails).
+    - cron: '17 3 * * *'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -12,8 +31,40 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
+  changes:
+    name: Classify changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      run_web: ${{ steps.classify.outputs.run_web }}
+      run_site: ${{ steps.classify.outputs.run_site }}
+      run_android: ${{ steps.classify.outputs.run_android }}
+      run_desktop_package: ${{ steps.classify.outputs.run_desktop_package }}
+      should_run_schedule: ${{ steps.classify.outputs.should_run_schedule }}
+      fail_closed: ${{ steps.classify.outputs.fail_closed }}
+      reason: ${{ steps.classify.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Classify changed paths (fail-closed)
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          INPUT_WEB: ${{ inputs.run_web_preview }}
+          INPUT_ANDROID: ${{ inputs.run_android }}
+          INPUT_DESKTOP: ${{ inputs.run_desktop_package }}
+        run: node scripts/ci-classify-changes.mjs
+
   core-verify:
     name: Core Verify (Typecheck, Unit, Security & Assets)
     runs-on: ubuntu-latest
@@ -36,30 +87,10 @@ jobs:
       - name: Verify Electron main/preload/renderer bundle
         run: npx electron-vite build
 
-  # Transition bridge for existing main branch protection ("Typecheck, test & bundle").
-  # Prevents PR 1 from deadlocking old required checks AND uses `if: always()` with an
-  # explicit `success` assertion so a failing/cancelled `core-verify` turns this check RED
-  # instead of `skipped` (preventing any transition-window false green). Removed in PR 2
-  # after main branch protection switches to "Core Verify (...)" + "CI Gate".
-  verify:
-    name: Typecheck, test & bundle
-    needs: core-verify
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Enforce Core Verify gate result
-        env:
-          RES_CORE: ${{ needs.core-verify.result }}
-        run: |
-          set -euo pipefail
-          if [ "$RES_CORE" != "success" ]; then
-            echo "::error::Core Verify ended with '$RES_CORE' (expected 'success')"
-            exit 1
-          fi
-          echo "Transition bridge: Core Verify succeeded (will be retired in RHEA-644 PR 2)."
-
   web-preview:
     name: Web-First Preview & Site Check
+    needs: changes
+    if: ${{ success() && (needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_site == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -69,10 +100,13 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Build Web-First client bundle
+        if: ${{ needs.changes.outputs.run_web == 'true' }}
         run: npm run build:web
       - name: Build website bundle
+        if: ${{ needs.changes.outputs.run_site == 'true' }}
         run: npm run build:site
       - name: Upload Web-First preview bundle (static, no credentials)
+        if: ${{ needs.changes.outputs.run_web == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: botark-web-preview-dist
@@ -82,6 +116,8 @@ jobs:
 
   android:
     name: Android build & unit tests
+    needs: changes
+    if: ${{ success() && needs.changes.outputs.run_android == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -123,7 +159,8 @@ jobs:
 
   package:
     name: Package (${{ matrix.os }})
-    needs: core-verify
+    needs: [changes, core-verify]
+    if: ${{ success() && needs.changes.outputs.run_desktop_package == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -173,19 +210,28 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [core-verify, web-preview, android, package]
+    needs: [changes, core-verify, web-preview, android, package]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Enforce anti-false-green gate (PR 1 dual-green mode)
+      - name: Enforce Fail-Closed layered CI gate
         env:
+          RES_CHANGES: ${{ needs.changes.result }}
           RES_CORE: ${{ needs.core-verify.result }}
           RES_WEB: ${{ needs.web-preview.result }}
           RES_ANDROID: ${{ needs.android.result }}
           RES_PACKAGE: ${{ needs.package.result }}
+          RUN_WEB: ${{ needs.changes.outputs.run_web }}
+          RUN_SITE: ${{ needs.changes.outputs.run_site }}
+          RUN_ANDROID: ${{ needs.changes.outputs.run_android }}
+          RUN_DESKTOP: ${{ needs.changes.outputs.run_desktop_package }}
+          SHOULD_RUN_SCHEDULE: ${{ needs.changes.outputs.should_run_schedule }}
+          FAIL_CLOSED: ${{ needs.changes.outputs.fail_closed }}
+          REASON: ${{ needs.changes.outputs.reason }}
         run: |
           set -euo pipefail
           fail=0
+
           require_success() {
             local label="$1" res="$2"
             if [ "$res" != "success" ]; then
@@ -194,19 +240,79 @@ jobs:
             fi
           }
 
+          require_bool() {
+            local name="$1" val="$2"
+            if [ "$val" != "true" ] && [ "$val" != "false" ]; then
+              echo "::error::Invalid classifier output '$name'='$val' (expected 'true' or 'false')"
+              fail=1
+            fi
+          }
+
+          check_conditional() {
+            local label="$1" needed="$2" res="$3"
+            if [ "$needed" = "true" ]; then
+              if [ "$res" != "success" ]; then
+                echo "::error::Triggered job '$label' ended with '$res' (expected 'success')"
+                fail=1
+              fi
+            elif [ "$needed" = "false" ]; then
+              if [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
+                echo "::error::Non-triggered job '$label' ended abnormally with '$res' (expected 'skipped' or 'success')"
+                fail=1
+              fi
+            else
+              echo "::error::Invalid routing state for '$label': needed='$needed' (expected 'true' or 'false')"
+              fail=1
+            fi
+          }
+
+          require_success "Classify changed paths" "$RES_CHANGES"
           require_success "Core Verify (Typecheck, Unit, Security & Assets)" "$RES_CORE"
-          require_success "Web-First Preview & Site Check" "$RES_WEB"
-          require_success "Android build & unit tests" "$RES_ANDROID"
-          require_success "Package (macos/windows/ubuntu)" "$RES_PACKAGE"
+
+          require_bool "run_web" "$RUN_WEB"
+          require_bool "run_site" "$RUN_SITE"
+          require_bool "run_android" "$RUN_ANDROID"
+          require_bool "run_desktop_package" "$RUN_DESKTOP"
+          require_bool "should_run_schedule" "$SHOULD_RUN_SCHEDULE"
+          require_bool "fail_closed" "$FAIL_CLOSED"
+
+          if [ "$FAIL_CLOSED" = "true" ]; then
+            if [ "$RUN_WEB" != "true" ] || [ "$RUN_SITE" != "true" ] || [ "$RUN_ANDROID" != "true" ] || [ "$RUN_DESKTOP" != "true" ]; then
+              echo "::error::Fail-closed invariant violated: fail_closed=true requires all layers enabled (web=$RUN_WEB site=$RUN_SITE android=$RUN_ANDROID desktop=$RUN_DESKTOP)"
+              fail=1
+            fi
+          fi
+
+          if [ "$SHOULD_RUN_SCHEDULE" = "true" ]; then
+            if [ "$RUN_WEB" != "true" ] || [ "$RUN_SITE" != "true" ] || [ "$RUN_ANDROID" != "true" ] || [ "$RUN_DESKTOP" != "true" ]; then
+              echo "::error::Schedule invariant violated: should_run_schedule=true requires all layers enabled (web=$RUN_WEB site=$RUN_SITE android=$RUN_ANDROID desktop=$RUN_DESKTOP)"
+              fail=1
+            fi
+          fi
+
+          if [ "$RUN_WEB" = "true" ] || [ "$RUN_SITE" = "true" ]; then
+            NEED_WEB="true"
+          elif [ "$RUN_WEB" = "false" ] && [ "$RUN_SITE" = "false" ]; then
+            NEED_WEB="false"
+          else
+            NEED_WEB="invalid"
+          fi
+
+          check_conditional "Web-First Preview & Site Check" "$NEED_WEB" "$RES_WEB"
+          check_conditional "Android build & unit tests" "$RUN_ANDROID" "$RES_ANDROID"
+          check_conditional "Package (macos/windows/ubuntu)" "$RUN_DESKTOP" "$RES_PACKAGE"
 
           {
-            echo "### BotArk CI Gate Summary (PR 1 Dual-Green Transition)"
-            echo "| Job | Result |"
-            echo "|---|---|"
-            echo "| Core Verify (Typecheck, Unit, Security & Assets) | \`$RES_CORE\` |"
-            echo "| Web-First Preview & Site Check | \`$RES_WEB\` |"
-            echo "| Android build & unit tests | \`$RES_ANDROID\` |"
-            echo "| Package (3 OS) | \`$RES_PACKAGE\` |"
+            echo "### BotArk CI Gate Summary (Fail-Closed Layered CI)"
+            echo "- Routing reason: \`${REASON:-<missing>}\`"
+            echo "- Fail-closed fallback: \`${FAIL_CLOSED:-<missing>}\`"
+            echo "| Job | Triggered | Result |"
+            echo "|---|---|---|"
+            echo "| Classify changed paths | always | \`$RES_CHANGES\` |"
+            echo "| Core Verify (Typecheck, Unit, Security & Assets) | always | \`$RES_CORE\` |"
+            echo "| Web-First Preview & Site Check | \`$NEED_WEB\` (web=\`$RUN_WEB\`, site=\`$RUN_SITE\`) | \`$RES_WEB\` |"
+            echo "| Android build & unit tests | \`$RUN_ANDROID\` | \`$RES_ANDROID\` |"
+            echo "| Package (3 OS) | \`$RUN_DESKTOP\` | \`$RES_PACKAGE\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           [ "$fail" -eq 0 ]
