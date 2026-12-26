@@ -954,7 +954,7 @@ export async function createHubDelegation(
     readonly idempotencyKey?: string
     readonly requestId?: string
     readonly correlationId?: string
-    readonly humanApproved?: boolean
+    readonly approvalId?: string
   }
 ): Promise<{
   delegation: HubDelegationView
@@ -982,9 +982,31 @@ export async function createHubDelegation(
     },
     body: JSON.stringify({
       ...input,
-      humanApproved: input.humanApproved ?? true,
       idempotencyKey: idem
     })
+  })
+}
+
+export async function decideHubApproval(
+  auth: HubAuthParams,
+  approvalId: string,
+  decision: 'approved' | 'rejected'
+): Promise<{
+  approval: {
+    approvalId: string
+    status: 'pending' | 'approved' | 'rejected' | 'consumed'
+    decidedAtMs?: number
+    decidedByActorId?: string
+  }
+}> {
+  return requestJson(`${auth.endpointUrl}/api/hub/v1/approvals/${encodeURIComponent(approvalId)}/decide`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      ...buildReplayHeaders(auth.clockOffsetMs)
+    },
+    body: JSON.stringify({ decision })
   })
 }
 

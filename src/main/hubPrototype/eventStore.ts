@@ -87,6 +87,10 @@ import {
   isValidIdempotencyKey
 } from './id.ts'
 import { assertNoSecrets } from './secretGuard.ts'
+import type {
+  DelegationResponse,
+  DelegationTraceHop
+} from '../../shared/hub/types.ts'
 import {
   computeKeyFingerprint,
   createFileHubStores,
@@ -101,6 +105,9 @@ import {
   verifySyncEnvelopeSignature,
   type EventLogSnapshot,
   type HubStorageBundle,
+  type PersistedDelegationApproval,
+  type PersistedDelegationGuardState,
+  type PersistedDelegationIdempotencyEntry,
   type SecurityAuditAction,
   type SecurityAuditEntry,
   type SecurityAuditReason,
@@ -111,6 +118,8 @@ const DEFAULT_TENANT_ID = 'default'
 const DEFAULT_HUB_ID = 'hub-local-default'
 const DEFAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000
 const DEFAULT_MAX_IDEMPOTENCY_ENTRIES = 4096
+const DEFAULT_HTTP_REPLAY_SKEW_MS = 60 * 1000
+const DEFAULT_APPROVAL_TTL_MS = 10 * 60 * 1000
 const DEFAULT_ACCESS_TTL_MS = 15 * 60 * 1000
 const DEFAULT_REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_PAIRING_TTL_MS = 5 * 60 * 1000
@@ -485,6 +494,7 @@ export class HubStore {
     this.secState = this.loadSecurityState()
     this.envelopeReplayGuard = new ReplayGuard({
       now: this.now,
+      maxClockSkewMs: DEFAULT_HTTP_REPLAY_SKEW_MS,
       initialEntries: this.secState.seenNonces
     })
   }
@@ -530,7 +540,15 @@ export class HubStore {
       bots: Array.isArray(raw.bots) ? raw.bots : [],
       executionNodes: Array.isArray(raw.executionNodes) ? raw.executionNodes : [],
       delegations: Array.isArray(raw.delegations) ? raw.delegations : [],
-      workspaceGrants: Array.isArray(raw.workspaceGrants) ? raw.workspaceGrants : []
+      workspaceGrants: Array.isArray(raw.workspaceGrants) ? raw.workspaceGrants : [],
+      delegationGuardState:
+        raw.delegationGuardState && typeof raw.delegationGuardState === 'object'
+          ? {
+              traceByCorrelation: raw.delegationGuardState.traceByCorrelation ?? {},
+              hopsByCorrelation: raw.delegationGuardState.hopsByCorrelation ?? {},
+              idempotencyRecords: raw.delegationGuardState.idempotencyRecords ?? {}
+            }
+          : { traceByCorrelation: {}, hopsByCorrelation: {}, idempotencyRecords: {} }
     }
   }
 
@@ -552,7 +570,8 @@ export class HubStore {
       resourceGrants: Array.isArray(raw.resourceGrants) ? raw.resourceGrants : [],
       idempotency: Array.isArray(raw.idempotency) ? raw.idempotency : [],
       seenNonces: Array.isArray(raw.seenNonces) ? raw.seenNonces : [],
-      auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : []
+      auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : [],
+      delegationApprovals: Array.isArray(raw.delegationApprovals) ? raw.delegationApprovals : []
     }
   }
 
@@ -3510,6 +3529,264 @@ export class HubStore {
     }
     const found = this.findAccountPolicy(tenantId, targetAccountId)
     return found ? clone(found) : null
+  }
+
+  /**
+   * Internal server-only policy lookup for fail-closed cross-account ACL evaluation
+   * (never exposed directly over HTTP). Defaults to `isolated_account` when unset.
+   */
+  getAccountCollaborationStatusInternal(
+    tenantIdRaw: string | undefined,
+    accountId: string
+  ): {
+    mode: 'shared_workspace' | 'isolated_account'
+    workspaceId?: string
+    denied: readonly WorkspaceContactAction[]
+  } {
+    const tenantId = normalizeTenant(tenantIdRaw)
+    const found = this.findAccountPolicy(tenantId, accountId)
+    if (!found) {
+      return { mode: 'isolated_account', denied: [] }
+    }
+    return {
+      mode: found.collaborationMode,
+      ...(found.workspaceId ? { workspaceId: found.workspaceId } : {}),
+      denied: [...found.denied]
+    }
+  }
+
+  /**
+   * Persisted HTTP replay protection backed by `SecurityStateStore`:
+   * - Unified 60s clock skew window (`envelopeReplayGuard` persisted in `seenNonces`)
+   * - Persisted nonce deduplication surviving Hub restarts
+   * - Optional 64-wide `X-Hub-Client-Seq` sliding bitmap bound to the authenticated device
+   */
+  verifyHttpReplayProtection(
+    ctx: RequestContext,
+    params: { scopeKey: string; timestampMs: number; nonce: string; clientSeq?: number }
+  ): void {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    try {
+      this.envelopeReplayGuard.verifyAndConsume(params.scopeKey, params.timestampMs, params.nonce)
+      if (params.clientSeq !== undefined) {
+        const device = this.secState.devices.find(
+          (d) => d.tenantId === tenantId && d.deviceId === ctx.deviceId
+        )
+        if (!device) {
+          throw new HubError('UNAUTHORIZED', 'Device not registered for replay window tracking', 401)
+        }
+        device.replayWindow = verifyAndAdvanceReplayWindow(device.replayWindow, params.clientSeq)
+      }
+      this.persistSecurityState()
+    } catch (error) {
+      if (error instanceof HubError && error.code === 'REPLAY_DETECTED') {
+        this.recordAudit({
+          action: 'replay.blocked',
+          outcome: 'deny',
+          tenantId,
+          actorId: ctx.actorId,
+          deviceId: ctx.deviceId,
+          resourceKind: 'envelope',
+          reasonCode: 'REPLAY_DETECTED'
+        })
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Loads persisted anti-loop trace, correlation hop counters, and delegation
+   * idempotency records from `EventLogStore` so restart preserves all guardrails.
+   */
+  getPersistedDelegationGuardState(): {
+    traceByCorrelation: Map<string, DelegationTraceHop[]>
+    hopsByCorrelation: Map<string, number>
+    idempotencyRecords: Map<string, { requestId: string; payloadFingerprint: string; response: DelegationResponse }>
+    cachedResults: Map<string, Record<string, unknown>>
+  } {
+    const state: PersistedDelegationGuardState = (this.logState.delegationGuardState ??= {
+      traceByCorrelation: {},
+      hopsByCorrelation: {},
+      idempotencyRecords: {}
+    })
+    const traceByCorrelation = new Map<string, DelegationTraceHop[]>()
+    for (const [k, v] of Object.entries(state.traceByCorrelation)) {
+      traceByCorrelation.set(k, clone(v))
+    }
+    const hopsByCorrelation = new Map<string, number>()
+    for (const [k, v] of Object.entries(state.hopsByCorrelation)) {
+      hopsByCorrelation.set(k, v)
+    }
+    const idempotencyRecords = new Map<
+      string,
+      { requestId: string; payloadFingerprint: string; response: DelegationResponse }
+    >()
+    const cachedResults = new Map<string, Record<string, unknown>>()
+    for (const [k, entry] of Object.entries(state.idempotencyRecords)) {
+      idempotencyRecords.set(k, {
+        requestId: entry.requestId,
+        payloadFingerprint: entry.payloadFingerprint,
+        response: clone(entry.response)
+      })
+      if (entry.cachedResult) {
+        cachedResults.set(k, clone(entry.cachedResult))
+      }
+    }
+    return { traceByCorrelation, hopsByCorrelation, idempotencyRecords, cachedResults }
+  }
+
+  recordPersistedDelegationGuardState(params: {
+    correlationId: string
+    nextTrace: readonly DelegationTraceHop[]
+    nextChainHopCount: number
+    scopedIdempotencyKey?: string
+    idempotencyRecord?: PersistedDelegationIdempotencyEntry
+  }): void {
+    const state: PersistedDelegationGuardState = (this.logState.delegationGuardState ??= {
+      traceByCorrelation: {},
+      hopsByCorrelation: {},
+      idempotencyRecords: {}
+    })
+    state.traceByCorrelation[params.correlationId] = clone([...params.nextTrace])
+    state.hopsByCorrelation[params.correlationId] = params.nextChainHopCount
+    if (params.scopedIdempotencyKey && params.idempotencyRecord) {
+      state.idempotencyRecords[params.scopedIdempotencyKey] = clone(params.idempotencyRecord)
+    }
+    this.persistEventLog()
+  }
+
+  createDelegationApprovalTicket(
+    ctx: RequestContext,
+    input: {
+      sourceConversationId: string
+      targetRouteKey: string
+      callerRouteKey?: string
+      instructionHash: string
+      reasons: readonly string[]
+      ttlMs?: number
+    }
+  ): PersistedDelegationApproval {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const nowMs = this.now()
+    const approvalId = `appr_${generateUuidV7(nowMs)}`
+    const ticket: PersistedDelegationApproval = {
+      approvalId,
+      tenantId,
+      accountId,
+      requestedByActorId: ctx.actorId,
+      sourceConversationId: input.sourceConversationId,
+      targetRouteKey: input.targetRouteKey,
+      ...(input.callerRouteKey ? { callerRouteKey: input.callerRouteKey } : {}),
+      instructionHash: input.instructionHash,
+      reasons: [...input.reasons],
+      status: 'pending',
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + Math.max(30_000, Math.min(30 * 60 * 1000, input.ttlMs ?? DEFAULT_APPROVAL_TTL_MS))
+    }
+    const approvals = (this.secState.delegationApprovals ??= [])
+    approvals.push(ticket)
+    this.recordAudit({
+      action: 'delegation.denied',
+      outcome: 'deny',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'delegation',
+      resourceId: approvalId,
+      reasonCode: 'APPROVAL_REQUIRED'
+    })
+    this.persistSecurityState()
+    return clone(ticket)
+  }
+
+  decideDelegationApprovalTicket(
+    ctx: RequestContext,
+    approvalId: string,
+    decision: 'approved' | 'rejected'
+  ): PersistedDelegationApproval {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const approvals = (this.secState.delegationApprovals ??= [])
+    const ticket = approvals.find((t) => t.tenantId === tenantId && t.approvalId === approvalId)
+    if (!ticket) {
+      throw new HubError('NOT_FOUND', 'Approval ticket not found', 404)
+    }
+    if (ticket.accountId !== accountId) {
+      throw new HubError('FORBIDDEN', 'Cannot decide an approval ticket belonging to another account', 403)
+    }
+    const nowMs = this.now()
+    if (ticket.expiresAtMs <= nowMs) {
+      throw new HubError('FORBIDDEN', 'Approval ticket has expired', 403)
+    }
+    if (ticket.status !== 'pending') {
+      throw new HubError('CONFLICT', `Approval ticket is already ${ticket.status}`, 409)
+    }
+    ticket.status = decision
+    ticket.decidedAtMs = nowMs
+    ticket.decidedByActorId = ctx.actorId
+    this.recordAudit({
+      action: decision === 'approved' ? 'acl.allowed' : 'acl.denied',
+      outcome: decision === 'approved' ? 'allow' : 'deny',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'delegation',
+      resourceId: approvalId,
+      reasonCode: decision === 'approved' ? 'APPROVAL_GRANTED' : 'APPROVAL_REJECTED'
+    })
+    this.persistSecurityState()
+    return clone(ticket)
+  }
+
+  consumeApprovedDelegationTicket(
+    ctx: RequestContext,
+    input: {
+      approvalId: string
+      sourceConversationId: string
+      targetRouteKey: string
+      callerRouteKey?: string
+      instructionHash: string
+    }
+  ): PersistedDelegationApproval {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const approvals = (this.secState.delegationApprovals ??= [])
+    const ticket = approvals.find((t) => t.tenantId === tenantId && t.approvalId === input.approvalId)
+    if (!ticket) {
+      throw new HubError('FORBIDDEN', 'Approval ticket not found or invalid', 403)
+    }
+    if (ticket.accountId !== accountId) {
+      throw new HubError('FORBIDDEN', 'Approval ticket does not belong to authenticated account', 403)
+    }
+    const nowMs = this.now()
+    if (ticket.expiresAtMs <= nowMs) {
+      throw new HubError('FORBIDDEN', 'Approval ticket has expired', 403)
+    }
+    if (ticket.status !== 'approved') {
+      throw new HubError(
+        'FORBIDDEN',
+        `Approval ticket cannot be used (status=${ticket.status})`,
+        403
+      )
+    }
+    if (
+      ticket.sourceConversationId !== input.sourceConversationId ||
+      ticket.targetRouteKey !== input.targetRouteKey ||
+      (ticket.callerRouteKey ?? '') !== (input.callerRouteKey ?? '') ||
+      ticket.instructionHash !== input.instructionHash
+    ) {
+      throw new HubError(
+        'FORBIDDEN',
+        'Approval ticket binding mismatch (conversation, target, caller, or instruction changed)',
+        403
+      )
+    }
+    ticket.status = 'consumed'
+    ticket.consumedAtMs = nowMs
+    this.persistSecurityState()
+    return clone(ticket)
   }
 
   setAccountCollaborationPolicy(

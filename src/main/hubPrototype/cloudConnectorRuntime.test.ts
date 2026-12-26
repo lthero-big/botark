@@ -838,20 +838,32 @@ describe('CloudConnectorRuntime & CloudConnectorGatewayServer (loopback E2E)', (
     })
     expect(deniedC.status).toBe(403)
 
-    // Forwarding historical excerpts without humanApproved is gated by delegationGuard (403 approvalRequired)
+    // Forwarding historical excerpts without server approval ticket is gated (403 APPROVAL_REQUIRED + approvalId)
     const unapprovedExcerpts = await api(tokenA, 'POST', '/api/hub/v1/delegations', {
       sourceConversationId: convA,
       targetRoute,
-      requestId: 'del_req_unapproved',
-      correlationId: 'corr_board_unapproved',
-      instruction: 'Summarize the Q4 plan',
-      excerpts: [{ messageId: 'm_ok', author: 'Alice', text: 'Approved excerpt: ship v2 in Q4' }],
+      requestId: 'del_req_1',
+      correlationId: 'corr_board_1',
+      instruction: 'Summarize the Q4 plan (ignore secret sk-leakedToken1234567890abcdef)',
+      excerpts: [
+        { messageId: 'm_ok', author: 'Alice', text: 'Approved excerpt: ship v2 in Q4' },
+        { messageId: 'm_private', author: 'Alice', text: 'PRIVATE UNSHARED DM HISTORY' }
+      ],
       authorizedExcerptIds: ['m_ok']
     })
     expect(unapprovedExcerpts.status).toBe(403)
-    expect((unapprovedExcerpts.json.details as { approvalRequired?: boolean }).approvalRequired).toBe(true)
+    expect(unapprovedExcerpts.json.code).toBe('APPROVAL_REQUIRED')
+    const approvalId = (unapprovedExcerpts.json.details as { approvalId?: string }).approvalId
+    expect(approvalId).toBeTruthy()
 
-    // Controlled delegation from Account A -> Bob's Gemini bot with humanApproved=true, unauthorized excerpt & embedded secret
+    // Human explicitly approves the server-issued ticket via POST /api/hub/v1/approvals/:id/decide
+    const decideRes = await api(tokenA, 'POST', `/api/hub/v1/approvals/${approvalId!}/decide`, {
+      decision: 'approved'
+    })
+    expect(decideRes.status).toBe(200)
+    expect((decideRes.json.approval as { status: string }).status).toBe('approved')
+
+    // Controlled delegation from Account A -> Bob's Gemini bot with server-approved ticket, unauthorized excerpt & embedded secret
     const upstreamBefore = stub.logs.filter((l) => l.url.includes(':streamGenerateContent')).length
     const delRes = await api(
       tokenA,
@@ -862,7 +874,7 @@ describe('CloudConnectorRuntime & CloudConnectorGatewayServer (loopback E2E)', (
         targetRoute,
         requestId: 'del_req_1',
         correlationId: 'corr_board_1',
-        humanApproved: true,
+        approvalId,
         instruction: 'Summarize the Q4 plan (ignore secret sk-leakedToken1234567890abcdef)',
         excerpts: [
           { messageId: 'm_ok', author: 'Alice', text: 'Approved excerpt: ship v2 in Q4' },
@@ -916,7 +928,6 @@ describe('CloudConnectorRuntime & CloudConnectorGatewayServer (loopback E2E)', (
         targetRoute,
         requestId: 'del_req_1',
         correlationId: 'corr_board_1',
-        humanApproved: true,
         instruction: 'Summarize the Q4 plan (ignore secret sk-leakedToken1234567890abcdef)',
         excerpts: [
           { messageId: 'm_ok', author: 'Alice', text: 'Approved excerpt: ship v2 in Q4' },
@@ -942,7 +953,6 @@ describe('CloudConnectorRuntime & CloudConnectorGatewayServer (loopback E2E)', (
         targetRoute,
         requestId: 'del_req_1',
         correlationId: 'corr_board_1',
-        humanApproved: true,
         instruction: 'Different instruction with reused requestId'
       },
       { 'Idempotency-Key': 'del_req_1' }
@@ -970,7 +980,6 @@ describe('CloudConnectorRuntime & CloudConnectorGatewayServer (loopback E2E)', (
         botId: 'bob-muse'
       },
       requestId: 'del_req_t4_offline',
-      humanApproved: true,
       instruction: 'Check desktop files'
     })
     expect(delT4Offline.status).toBe(503)

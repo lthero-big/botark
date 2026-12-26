@@ -25,7 +25,9 @@ import {
   randomBytes,
   randomUUID
 } from 'node:crypto'
+import { lookup as dnsLookupDefault } from 'node:dns/promises'
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { dirname, join } from 'node:path'
 import {
   connectorState,
@@ -48,6 +50,8 @@ export type DsBotCloudTransportMode = 'channel' | 'mcp'
 export type CloudConnectorErrorCode =
   | 'LOCAL_NODE_ONLY'
   | 'EXECUTION_NODE_OFFLINE'
+  | 'CONNECTOR_NOT_ENROLLED'
+  | 'APPROVAL_REQUIRED'
   | 'INVALID_INPUT'
   | 'UNAUTHORIZED'
   | 'FORBIDDEN'
@@ -626,21 +630,141 @@ function assertValidId(value: string, fieldName: string): string {
   return trimmed
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase()
-  return lower === '127.0.0.1' || lower === 'localhost' || lower === '[::1]' || lower === '::1'
+export type DnsLookupAddress = { address: string; family: number }
+export type DnsLookupFn = (
+  hostname: string,
+  options: { all: true }
+) => Promise<readonly DnsLookupAddress[]>
+
+function normalizeHostname(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
 }
 
-function isCloudMetadataHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  return (
-    lower === '169.254.169.254' ||
-    lower === '169.254.170.2' ||
-    lower === 'metadata.google.internal' ||
+function isStrictLoopbackHost(hostname: string): boolean {
+  const norm = normalizeHostname(hostname)
+  return norm === '127.0.0.1' || norm === 'localhost' || norm === '::1'
+}
+
+function parseIpv6ToHextets(raw: string): number[] | null {
+  const clean = normalizeHostname(raw).split('%')[0] ?? ''
+  if (!clean) return null
+  const halves = clean.split('::')
+  if (halves.length > 2) return null
+
+  const parseSide = (part: string): number[] | null => {
+    if (!part) return []
+    const tokens = part.split(':')
+    const out: number[] = []
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1 || isIP(tok) !== 4) return null
+        const octets = tok.split('.').map((n) => Number(n))
+        if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+          return null
+        }
+        out.push(((octets[0]! << 8) | octets[1]!) & 0xffff)
+        out.push(((octets[2]! << 8) | octets[3]!) & 0xffff)
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null
+        out.push(Number.parseInt(tok, 16))
+      }
+    }
+    return out
+  }
+
+  const left = parseSide(halves[0] ?? '')
+  if (!left) return null
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null
+  }
+  const right = parseSide(halves[1] ?? '')
+  if (!right) return null
+  const missing = 8 - (left.length + right.length)
+  if (missing < 1) return null
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+/**
+ * Classifies an IPv4 or IPv6 literal (including IPv4-mapped `::ffff:a.b.c.d` and
+ * URL-normalized hex `::ffff:xxxx:xxxx`) into `public`, `loopback`, or `blocked`.
+ */
+export function classifyIpAddress(rawIp: string): 'public' | 'loopback' | 'blocked' {
+  const clean = normalizeHostname(rawIp).split('%')[0] ?? ''
+  const family = isIP(clean)
+  if (family === 4) {
+    const parts = clean.split('.').map((p) => Number(p))
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return 'blocked'
+    }
+    const [a, b] = parts as [number, number, number, number]
+    if (a === 127) return 'loopback' // 127.0.0.0/8
+    if (a === 0) return 'blocked' // 0.0.0.0/8
+    if (a === 10) return 'blocked' // 10.0.0.0/8 RFC1918
+    if (a === 172 && b >= 16 && b <= 31) return 'blocked' // 172.16.0.0/12 RFC1918
+    if (a === 192 && b === 168) return 'blocked' // 192.168.0.0/16 RFC1918
+    if (a === 100 && b >= 64 && b <= 127) return 'blocked' // 100.64.0.0/10 CGNAT
+    if (a === 169 && b === 254) return 'blocked' // 169.254.0.0/16 link-local / cloud metadata
+    if (a === 192 && b === 0 && parts[2] === 0) return 'blocked' // 192.0.0.0/24 IETF protocol
+    if (a === 198 && (b === 18 || b === 19)) return 'blocked' // 198.18.0.0/15 benchmark
+    if (a >= 224) return 'blocked' // multicast / reserved / broadcast
+    return 'public'
+  }
+  if (family === 6) {
+    const hextets = parseIpv6ToHextets(clean)
+    if (!hextets || hextets.length !== 8) return 'blocked'
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets as [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number
+    ]
+    if (hextets.every((h) => h === 0)) return 'blocked' // :: unspecified
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0 && h7 === 1) {
+      return 'loopback' // ::1
+    }
+    // IPv4-mapped IPv6 (`::ffff:0:0/96`, including URL-normalized hex `::ffff:a9fe:a9fe`)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+      const embeddedV4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`
+      return classifyIpAddress(embeddedV4)
+    }
+    // IPv4-compatible IPv6 (`::0:0/96`) or NAT64 well-known prefix (`64:ff9b::/96`)
+    if (
+      (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) ||
+      (h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0)
+    ) {
+      const embeddedV4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`
+      return classifyIpAddress(embeddedV4)
+    }
+    if ((h0 & 0xffc0) === 0xfe80) return 'blocked' // fe80::/10 link-local
+    if ((h0 & 0xffc0) === 0xfec0) return 'blocked' // fec0::/10 deprecated site-local
+    if ((h0 & 0xfe00) === 0xfc00) return 'blocked' // fc00::/7 ULA (includes fd00:ec2::254)
+    if ((h0 & 0xff00) === 0xff00) return 'blocked' // ff00::/8 multicast
+    return 'public'
+  }
+  return 'blocked'
+}
+
+function isBlockedSpecialHostname(hostname: string): boolean {
+  const lower = normalizeHostname(hostname)
+  if (!lower) return true
+  if (
     lower === 'metadata' ||
-    lower === 'fd00:ec2::254' ||
-    lower.startsWith('169.254.')
-  )
+    lower === 'metadata.goog' ||
+    lower === 'metadata.google.internal' ||
+    lower === 'instance-data' ||
+    lower === 'instance-data.ec2.internal' ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.localhost')
+  ) {
+    return true
+  }
+  return false
 }
 
 export function validateConnectorEndpointUrl(
@@ -660,25 +784,130 @@ export function validateConnectorEndpointUrl(
       400
     )
   }
-  if (isCloudMetadataHost(parsed.hostname)) {
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new CloudConnectorError('UNSAFE_ENDPOINT', `${options.label} must use HTTPS`, 400)
+  }
+
+  const host = normalizeHostname(parsed.hostname)
+  if (!host) {
+    throw new CloudConnectorError('UNSAFE_ENDPOINT', `${options.label} must have a valid hostname`, 400)
+  }
+
+  // Reject localhost / special metadata hostnames uniformly for BOTH http: and https:
+  if (host === 'localhost') {
+    if (!options.allowLoopback) {
+      throw new CloudConnectorError(
+        'UNSAFE_ENDPOINT',
+        `${options.label} must not target loopback host (loopback endpoints are disabled)`,
+        400
+      )
+    }
+    return parsed.href.replace(/\/+$/, '')
+  }
+
+  if (isBlockedSpecialHostname(host)) {
     throw new CloudConnectorError(
       'UNSAFE_ENDPOINT',
-      `${options.label} must not target cloud metadata endpoints`,
+      `${options.label} must not target cloud metadata or internal hostnames`,
       400
     )
   }
-  const loopback = isLoopbackHost(parsed.hostname)
-  if (parsed.protocol === 'https:') {
-    return parsed.href.replace(/\/+$/, '')
+
+  const ipFamily = isIP(host.split('%')[0] ?? '')
+  if (ipFamily !== 0) {
+    const cls = classifyIpAddress(host)
+    if (cls === 'blocked') {
+      throw new CloudConnectorError(
+        'UNSAFE_ENDPOINT',
+        `${options.label} must not target private, link-local, CGNAT, ULA, or metadata IP addresses`,
+        400
+      )
+    }
+    if (cls === 'loopback') {
+      if (!options.allowLoopback || (host !== '127.0.0.1' && host !== '::1')) {
+        throw new CloudConnectorError(
+          'UNSAFE_ENDPOINT',
+          `${options.label} must not target loopback IP addresses`,
+          400
+        )
+      }
+      return parsed.href.replace(/\/+$/, '')
+    }
   }
-  if (parsed.protocol === 'http:' && loopback && options.allowLoopback) {
-    return parsed.href.replace(/\/+$/, '')
+
+  // Non-loopback endpoints strictly require HTTPS
+  if (parsed.protocol !== 'https:') {
+    throw new CloudConnectorError(
+      'UNSAFE_ENDPOINT',
+      `${options.label} requires HTTPS (plaintext HTTP is prohibited for non-loopback endpoints)`,
+      400
+    )
   }
-  throw new CloudConnectorError(
-    'UNSAFE_ENDPOINT',
-    `${options.label} requires HTTPS (loopback HTTP is disabled in production)`,
-    400
-  )
+  return parsed.href.replace(/\/+$/, '')
+}
+
+/**
+ * Performs pre-request DNS resolution validation (anti-DNS-rebinding SSRF guard).
+ * Rejects the endpoint with `400 UNSAFE_ENDPOINT` if ANY resolved IP falls into
+ * private/RFC1918/CGNAT/link-local/ULA/metadata/disallowed-loopback ranges.
+ */
+export async function assertSafeOutboundEndpointDns(
+  rawUrl: string,
+  options: { allowLoopback: boolean; label: string; dnsLookup?: DnsLookupFn }
+): Promise<string> {
+  const validated = validateConnectorEndpointUrl(rawUrl, options)
+  const parsed = new URL(validated)
+  const host = normalizeHostname(parsed.hostname)
+  if (isIP(host.split('%')[0] ?? '') !== 0) {
+    return validated
+  }
+  if (host === 'localhost' && options.allowLoopback) {
+    return validated
+  }
+  const lookupFn: DnsLookupFn =
+    options.dnsLookup ??
+    (async (h, opts) => {
+      const results = await dnsLookupDefault(h, opts)
+      return results
+    })
+  let resolved: readonly DnsLookupAddress[]
+  try {
+    resolved = await lookupFn(host, { all: true })
+  } catch {
+    throw new CloudConnectorError(
+      'UNSAFE_ENDPOINT',
+      `${options.label} DNS resolution failed for host "${host}"`,
+      400
+    )
+  }
+  if (!resolved || resolved.length === 0) {
+    throw new CloudConnectorError(
+      'UNSAFE_ENDPOINT',
+      `${options.label} DNS resolution returned no addresses for host "${host}"`,
+      400
+    )
+  }
+  for (const entry of resolved) {
+    const cls = classifyIpAddress(entry.address)
+    if (cls === 'blocked') {
+      throw new CloudConnectorError(
+        'UNSAFE_ENDPOINT',
+        `${options.label} resolved to a blocked private/link-local/metadata IP address`,
+        400
+      )
+    }
+    if (cls === 'loopback') {
+      const addrNorm = normalizeHostname(entry.address)
+      if (!options.allowLoopback || (addrNorm !== '127.0.0.1' && addrNorm !== '::1')) {
+        throw new CloudConnectorError(
+          'UNSAFE_ENDPOINT',
+          `${options.label} resolved to a disallowed loopback IP address`,
+          400
+        )
+      }
+    }
+  }
+  return validated
 }
 
 function validateSecretMaterial(rawSecret: string | undefined, label: string): string {
@@ -826,6 +1055,10 @@ export class CloudConnectorVault {
     this.now = options.now ?? (() => Date.now())
     this.onAudit = options.onAudit
     this.loadFromDisk()
+  }
+
+  get loopbackEndpointsAllowed(): boolean {
+    return this.allowLoopbackEndpoints
   }
 
   private emitAudit(event: VaultAuditCallbackEvent): void {
@@ -1033,6 +1266,13 @@ export class CloudConnectorVault {
     const resolvedShowThinking = input.config?.showThinking ?? input.showThinking
     const resolvedLoopbackOverride =
       input.config?.loopbackEndpointOverride ?? input.loopbackEndpointOverride
+    if (resolvedLoopbackOverride?.trim() && !this.allowLoopbackEndpoints) {
+      throw new CloudConnectorError(
+        'UNSAFE_ENDPOINT',
+        'loopbackEndpointOverride is forbidden when loopback endpoints are disabled',
+        400
+      )
+    }
 
     const botId = input.botId?.trim()
       ? assertValidId(input.botId, 'botId')
@@ -1101,8 +1341,8 @@ export class CloudConnectorVault {
             allowLoopback: true,
             label: 'Qwen loopbackEndpointOverride'
           })
-          if (!isLoopbackHost(new URL(validated).hostname)) {
-            throw new CloudConnectorError('UNSAFE_ENDPOINT', 'Override must target loopback only', 400)
+          if (!isStrictLoopbackHost(new URL(validated).hostname)) {
+            throw new CloudConnectorError('UNSAFE_ENDPOINT', 'Override must target strict loopback only', 400)
           }
           config.loopbackEndpointOverride = validated
         }
@@ -1127,8 +1367,8 @@ export class CloudConnectorVault {
             allowLoopback: true,
             label: 'Doubao loopbackEndpointOverride'
           })
-          if (!isLoopbackHost(new URL(validated).hostname)) {
-            throw new CloudConnectorError('UNSAFE_ENDPOINT', 'Override must target loopback only', 400)
+          if (!isStrictLoopbackHost(new URL(validated).hostname)) {
+            throw new CloudConnectorError('UNSAFE_ENDPOINT', 'Override must target strict loopback only', 400)
           }
           config.loopbackEndpointOverride = validated
         }
@@ -1284,13 +1524,31 @@ export class CloudConnectorVault {
   }
 
   /**
+   * Non-unsealing authoritative connector metadata lookup for runtime ACL checks.
+   * Never decrypts or returns secret material.
+   */
+  inspectConnectorRecord(tenantId: string, connectorId: string): CloudConnectorPublicView | null {
+    const stored = this.records.get(connectorId)
+    if (!stored || stored.tenantId !== tenantId) return null
+    return this.toPublicView(stored)
+  }
+
+  /**
    * Trust Zone 2B internal unseal for authorized execution or connectivity test.
+   * Fail-closed: direct access requires matching BOTH `expectedOwnerId` and
+   * `expectedAccountId`; cross-account `allowSharedWorkspace` requires a verified
+   * `expectedTargetAccountId` matching `stored.accountId`.
    * NEVER expose the returned secret material to HTTP/WS responses or logs.
    */
   openSecretForExecution(
     tenantId: string,
     connectorId: string,
-    options: { expectedOwnerId?: string; expectedAccountId?: string; allowSharedWorkspace?: boolean } = {}
+    options: {
+      expectedOwnerId?: string
+      expectedAccountId?: string
+      allowSharedWorkspace?: boolean
+      expectedTargetAccountId?: string
+    }
   ): {
     registration: Registration
     record: CloudConnectorPublicView
@@ -1302,14 +1560,21 @@ export class CloudConnectorVault {
     if (!stored || stored.tenantId !== tenantId) {
       throw new CloudConnectorError('NOT_FOUND', 'Connector not found', 404)
     }
-    if (
-      !options.allowSharedWorkspace &&
-      options.expectedAccountId &&
-      stored.accountId !== options.expectedAccountId &&
-      options.expectedOwnerId &&
-      stored.ownerId !== options.expectedOwnerId
-    ) {
-      throw new CloudConnectorError('FORBIDDEN', 'Connector access denied', 403)
+    if (options.allowSharedWorkspace === true) {
+      const targetAcc = options.expectedTargetAccountId?.trim()
+      if (!targetAcc || stored.accountId !== targetAcc) {
+        throw new CloudConnectorError(
+          'FORBIDDEN',
+          'Cross-account connector access denied (verified target account mismatch)',
+          403
+        )
+      }
+    } else {
+      const expOwner = options.expectedOwnerId?.trim()
+      const expAcc = options.expectedAccountId?.trim()
+      if (!expOwner || !expAcc || stored.ownerId !== expOwner || stored.accountId !== expAcc) {
+        throw new CloudConnectorError('FORBIDDEN', 'Connector access denied', 403)
+      }
     }
     if (stored.revoked || !stored.sealedSecret) {
       throw new CloudConnectorError('REVOKED', 'Connector has been revoked', 403)
@@ -1394,7 +1659,12 @@ export class CloudConnectorVault {
     if (!record || record.tenantId !== actor.tenantId) {
       throw new CloudConnectorError('NOT_FOUND', 'Connector not found', 404)
     }
-    if (record.ownerId !== actor.ownerId && record.accountId !== actor.accountId) {
+    if (
+      !actor.ownerId?.trim() ||
+      !actor.accountId?.trim() ||
+      record.ownerId !== actor.ownerId ||
+      record.accountId !== actor.accountId
+    ) {
       throw new CloudConnectorError('FORBIDDEN', 'Connector access denied', 403)
     }
     if (!opts.allowRevoked && (record.revoked || !record.sealedSecret)) {

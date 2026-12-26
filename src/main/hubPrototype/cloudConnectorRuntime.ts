@@ -20,7 +20,7 @@
  *    zero-conflict `CloudConnectorGatewayServer` wrapper (aligned with `UserAuthGatewayServer`
  *    in `userAuth.ts`, keeping `httpServer.ts` & `userAuth.ts` untouched).
  */
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
   createServer as createHttpServer,
   request as httpRequest,
@@ -43,10 +43,10 @@ import {
 } from '../../shared/hub/cloudConnectorContract.ts'
 import {
   evaluateDelegationGuard,
+  redactSecretsInText,
   resolveDelegationBudget,
   scopedIdempotencyKey,
-  type DelegationGuardState,
-  type IdempotencyRecord
+  type DelegationGuardState
 } from '../../shared/hub/delegationGuard.ts'
 import type {
   BotDirectoryEntry,
@@ -54,6 +54,7 @@ import type {
   DelegationContextExcerpt,
   DelegationRequest,
   DelegationResponse,
+  DelegationSensitivityLevel,
   DelegationTraceHop,
   HubPlatformId
 } from '../../shared/hub/types.ts'
@@ -89,11 +90,11 @@ import {
   assertNoUrlQueryToken,
   assertSafeBindPolicy,
   RateLimiter,
-  ReplayGuard,
   type HubTlsConfig
 } from './security.ts'
 import { writeHttpUpgradeRejection } from './wsTransport.ts'
 import {
+  assertSafeOutboundEndpointDns,
   CloudConnectorError,
   CloudConnectorVault,
   getCatalogEntry,
@@ -101,6 +102,7 @@ import {
   type CloudConnectorNonSecretConfig,
   type CloudConnectorPublicView,
   type CloudConnectorSecretPayload,
+  type DnsLookupFn,
   type EnrollConnectorInput,
   type VaultActorContext
 } from './cloudConnectorVault.ts'
@@ -179,8 +181,8 @@ export interface ControlledDelegationInput {
   budget?: Partial<DelegationBudget>
   trace?: readonly DelegationTraceHop[]
   allowPrimaryThreadPollution?: boolean
-  /** Explicit human confirmation for forwarding excerpts/artifacts or stateful targets. */
-  humanApproved?: boolean
+  /** Server-issued single-use approval ticket ID obtained via `POST /api/hub/v1/approvals/:id/decide`. */
+  approvalId?: string
   idempotencyKey?: string
 }
 
@@ -216,6 +218,10 @@ export interface CloudConnectorRuntimeOptions {
   store: HubStore
   vault: CloudConnectorVault
   fetchImpl?: RuntimeFetchFn
+  /** Optional DNS lookup override for testing DNS-rebinding protection. */
+  dnsLookup?: DnsLookupFn
+  /** Explicit isolated lab toggle for synthetic T1/T3 friend relay. Default `false` (fail-closed). */
+  allowSyntheticRelay?: boolean
   desktopNodeTtlMs?: number
   now?: () => number
   onRunEvent?: (event: RunEvent) => void
@@ -286,24 +292,32 @@ export class CloudConnectorRuntime {
   readonly store: HubStore
   readonly vault: CloudConnectorVault
   private readonly fetchImpl: RuntimeFetchFn
+  private readonly dnsLookup?: DnsLookupFn
+  private readonly allowSyntheticRelay: boolean
   private readonly desktopNodeTtlMs: number
   private readonly now: () => number
   private readonly onRunEvent?: (event: RunEvent) => void
 
   private readonly activeRuns = new Map<string, ActiveConnectorRun>()
   private readonly chunksByKey = new Map<string, ConnectorRunChunk>()
-  private readonly serverTraceByCorrelation = new Map<string, DelegationTraceHop[]>()
-  private readonly serverHopsByCorrelation = new Map<string, number>()
-  private readonly delegationIdempotency = new Map<string, IdempotencyRecord>()
-  private readonly delegationResultCache = new Map<string, ControlledDelegationResult>()
 
   constructor(options: CloudConnectorRuntimeOptions) {
     this.store = options.store
     this.vault = options.vault
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init))
+    this.dnsLookup = options.dnsLookup
+    this.allowSyntheticRelay = options.allowSyntheticRelay === true
     this.desktopNodeTtlMs = Math.max(5_000, options.desktopNodeTtlMs ?? DEFAULT_DESKTOP_NODE_TTL_MS)
     this.now = options.now ?? (() => Date.now())
     this.onRunEvent = options.onRunEvent
+  }
+
+  private async verifyOutboundTargetUrl(url: string, label: string): Promise<void> {
+    await assertSafeOutboundEndpointDns(url, {
+      allowLoopback: this.vault.loopbackEndpointsAllowed,
+      label,
+      dnsLookup: this.dnsLookup
+    })
   }
 
   private toActor(ctx: RequestContext): VaultActorContext {
@@ -388,15 +402,23 @@ export class CloudConnectorRuntime {
     try {
       let modelCount: number | undefined
       if (opened.record.providerId === 'gemini') {
+        const baseUrl = opened.config.baseUrl || GEMINI_BASE_URL
+        await this.verifyOutboundTargetUrl(baseUrl, 'Gemini baseUrl')
         const models = await geminiFetchModels(
           {
-            baseUrl: opened.config.baseUrl || GEMINI_BASE_URL,
+            baseUrl,
             apiKey: opened.secret.apiKey!
           },
           { signal, fetchImpl: this.fetchImpl }
         )
         modelCount = models.length
       } else if (opened.record.providerId === 'qwen') {
+        const endpointUrl =
+          opened.config.loopbackEndpointOverride ||
+          (opened.config.region === 'intl'
+            ? 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions'
+            : 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions')
+        await this.verifyOutboundTargetUrl(endpointUrl, 'Qwen endpoint')
         const models = await qwenVerifyConnection(
           {
             region: opened.config.region || 'cn',
@@ -408,6 +430,10 @@ export class CloudConnectorRuntime {
         )
         modelCount = models.length
       } else if (opened.record.providerId === 'doubao') {
+        const endpointUrl =
+          opened.config.loopbackEndpointOverride ||
+          'https://ark.cn-beijing.volces.com/api/v3/chat/completions'
+        await this.verifyOutboundTargetUrl(endpointUrl, 'Doubao endpoint')
         const models = await doubaoVerifyConnection(
           {
             apiKey: opened.secret.apiKey!,
@@ -418,8 +444,10 @@ export class CloudConnectorRuntime {
         )
         modelCount = models.length
       } else if (opened.record.providerId === 'hermes') {
+        await this.verifyOutboundTargetUrl(opened.config.gatewayUrl || '', 'Hermes gatewayUrl')
         await this.probeHermesGateway(opened.config, opened.secret, signal)
       } else if (opened.record.providerId === 'ds-bot') {
+        await this.verifyOutboundTargetUrl(opened.config.gatewayUrl || '', 'DS-Bot gatewayUrl')
         await this.probeDsBotGateway(opened.config, opened.secret, signal)
       } else {
         throw new CloudConnectorError('LOCAL_NODE_ONLY', 'Platform cannot be tested from Hub cloud', 403)
@@ -433,6 +461,9 @@ export class CloudConnectorRuntime {
         ...(modelCount !== undefined ? { modelCount } : {})
       }
     } catch (error) {
+      if (error instanceof CloudConnectorError && error.code === 'UNSAFE_ENDPOINT') {
+        throw error
+      }
       const errorCode = sanitizeUpstreamErrorCode(error)
       const updated = this.vault.recordTestResult(actor, connectorId, { ok: false, errorCode })
       return {
@@ -592,54 +623,88 @@ export class CloudConnectorRuntime {
       )
     }
 
-    // Resolve enrolled cloud connector
+    // Resolve enrolled cloud connector via authoritative non-unsealing lookup first
+    // (prevents Confused Deputy attacks where caller pairs a victim connectorId with a forged partner route shell)
     let connectorId = input.connectorId?.trim()
-    if (!connectorId) {
-      const matched = this.vault.findActiveConnectorByRoute(actor.tenantId, {
+    let authoritative: CloudConnectorPublicView | null = null
+    if (connectorId) {
+      authoritative = this.vault.inspectConnectorRecord(actor.tenantId, connectorId)
+      if (!authoritative) {
+        throw new CloudConnectorError('NOT_FOUND', 'Connector not found', 404)
+      }
+      if (
+        authoritative.providerId !== input.providerId ||
+        authoritative.accountId !== input.accountId ||
+        authoritative.botId !== input.botId
+      ) {
+        throw new CloudConnectorError(
+          'FORBIDDEN',
+          'connectorId does not match authoritative target route (providerId/accountId/botId)',
+          403
+        )
+      }
+    } else {
+      authoritative = this.vault.findActiveConnectorByRoute(actor.tenantId, {
         hubId: this.vault.hubId,
         providerId: input.providerId,
         accountId: input.accountId,
         botId: input.botId
       })
-      if (!matched) {
+      if (!authoritative) {
         throw new CloudConnectorError(
           'NOT_FOUND',
           `No active Hub cloud connector enrolled for ${input.providerId}/${input.accountId}/${input.botId}`,
           404
         )
       }
-      connectorId = matched.connectorId
+      connectorId = authoritative.connectorId
     }
 
-    // Determine collaboration membership for cross-account execution via HubStore visibility
-    const sameAccount = actor.accountId === input.accountId
-    const callerPolicy = this.store.getAccountCollaborationPolicy(ctx, actor.accountId)
-    const visibleForCaller = sameAccount
-      ? true
-      : this.store
-          .listVisibleBots(ctx, { providerId: input.providerId })
-          .some(
-            (b) =>
-              b.route.hubId === this.vault.hubId &&
-              b.route.providerId === input.providerId &&
-              b.route.accountId === input.accountId &&
-              b.route.botId === input.botId &&
-              b.enabled
-          )
+    const targetAccountId = authoritative.accountId
+    const sameAccount = actor.accountId === targetAccountId
+    const callerStatus = this.store.getAccountCollaborationStatusInternal(actor.tenantId, actor.accountId)
+    const targetStatus = this.store.getAccountCollaborationStatusInternal(actor.tenantId, targetAccountId)
 
-    const allowSharedWorkspace =
-      !sameAccount &&
-      visibleForCaller &&
-      callerPolicy?.collaborationMode === 'shared_workspace' &&
-      Boolean(callerPolicy.workspaceId)
+    let allowSharedWorkspace = false
+    if (!sameAccount) {
+      const canCollaborate =
+        this.store.canAccountsCollaborate(actor.tenantId, actor.accountId, targetAccountId) &&
+        callerStatus.mode === 'shared_workspace' &&
+        targetStatus.mode === 'shared_workspace' &&
+        Boolean(callerStatus.workspaceId) &&
+        callerStatus.workspaceId === targetStatus.workspaceId &&
+        !callerStatus.denied.includes('DIRECTORY') &&
+        !targetStatus.denied.includes('DIRECTORY')
+
+      const visibleForCaller = this.store
+        .listVisibleBots(ctx, { providerId: authoritative.providerId })
+        .some(
+          (b) =>
+            b.route.hubId === this.vault.hubId &&
+            b.route.providerId === authoritative.providerId &&
+            b.route.accountId === targetAccountId &&
+            b.route.botId === authoritative.botId &&
+            b.enabled
+        )
+
+      if (!canCollaborate || !visibleForCaller) {
+        throw new CloudConnectorError(
+          'FORBIDDEN',
+          'Cross-account connector execution denied (target account is isolated or outside shared workspace)',
+          403
+        )
+      }
+      allowSharedWorkspace = true
+    }
 
     const opened = this.vault.openSecretForExecution(actor.tenantId, connectorId, {
       expectedOwnerId: actor.ownerId,
       expectedAccountId: actor.accountId,
-      allowSharedWorkspace
+      allowSharedWorkspace,
+      ...(allowSharedWorkspace ? { expectedTargetAccountId: targetAccountId } : {})
     })
 
-    // Authorize with frozen RHEA-649 contract (`evaluateCommand`)
+    // Authorize with frozen RHEA-649 contract (`evaluateCommand`) using truthful per-account policies
     const requestId = input.requestId?.trim() || `run_${randomBytes(8).toString('hex')}`
     const messageId = input.messageId?.trim() || `msg_${randomBytes(6).toString('hex')}`
     const nowMs = this.now()
@@ -655,7 +720,6 @@ export class CloudConnectorRuntime {
       messageId
     }
 
-    const sharedWorkspaceId = callerPolicy?.workspaceId || 'default'
     const contractPolicy: Policy = {
       grant: command,
       caller: {
@@ -663,12 +727,12 @@ export class CloudConnectorRuntime {
         providerId: input.callerRoute?.providerId ?? opened.registration.providerId,
         accountId: actor.accountId,
         botId: input.callerRoute?.botId ?? opened.registration.botId,
-        mode: allowSharedWorkspace ? 'shared' : 'isolated',
-        workspaceId: sharedWorkspaceId
+        mode: callerStatus.mode === 'shared_workspace' ? 'shared' : 'isolated',
+        workspaceId: callerStatus.workspaceId || 'default'
       },
       target: {
-        mode: allowSharedWorkspace ? 'shared' : 'isolated',
-        workspaceId: sharedWorkspaceId
+        mode: targetStatus.mode === 'shared_workspace' ? 'shared' : 'isolated',
+        workspaceId: targetStatus.workspaceId || 'default'
       },
       issuedAtMs: nowMs,
       expiresAtMs: nowMs + 600_000,
@@ -887,16 +951,47 @@ export class CloudConnectorRuntime {
     const requestId = input.requestId?.trim() || input.idempotencyKey?.trim() || `delreq_${randomBytes(6).toString('hex')}`
     const correlationId = input.correlationId?.trim() || `corr_${randomBytes(6).toString('hex')}`
 
-    // Build Hub-authoritative visible BotDirectoryEntry list for delegationGuard
+    // Build Hub-authoritative visible BotDirectoryEntry list + genuine caller authorization
     const visibleBots = this.store.listVisibleBots(ctx)
+    const workspaceGrants = this.store.listWorkspaceContactGrants(ctx)
     const callerBotKey = input.callerRoute
       ? `${input.callerRoute.hubId}::${input.callerRoute.providerId}::${input.callerRoute.accountId}::${input.callerRoute.botId}`
       : undefined
     const targetBotKey = `${input.targetRoute.hubId}::${input.targetRoute.providerId}::${input.targetRoute.accountId}::${input.targetRoute.botId}`
 
+    // Pre-validate callerRoute ownership when Bot-to-Bot delegation is requested
+    if (input.callerRoute && input.callerRoute.accountId !== actor.accountId) {
+      throw new CloudConnectorError(
+        'FORBIDDEN',
+        'callerRoute.accountId does not match authenticated account',
+        403
+      )
+    }
+
+    const sameAccountBotKeys = visibleBots
+      .filter((b) => b.route.accountId === actor.accountId && b.enabled)
+      .map((b) => `${b.route.hubId}::${b.route.providerId}::${b.route.accountId}::${b.route.botId}`)
+
     const directoryEntries: BotDirectoryEntry[] = visibleBots.map((bot) => {
       const botKey = `${bot.route.hubId}::${bot.route.providerId}::${bot.route.accountId}::${bot.route.botId}`
       const caps = ADAPTER_CAPABILITIES[bot.route.providerId]
+
+      // Truthfully derive allowedCallerBotIds ONLY from HubStore ownership or explicit DELEGATE grants
+      const grantedCallerKeys = workspaceGrants
+        .filter(
+          (g) =>
+            g.actions.includes('DELEGATE') &&
+            `${g.target.hubId}::${g.target.providerId}::${g.target.accountId}::${g.target.botId}` === botKey
+        )
+        .map((g) => `${g.source.hubId}::${g.source.providerId}::${g.source.accountId}::${g.source.botId}`)
+
+      const allowedCallerBotIds = Array.from(
+        new Set([
+          ...(bot.route.accountId === actor.accountId ? sameAccountBotKeys.filter((k) => k !== botKey) : []),
+          ...grantedCallerKeys
+        ])
+      )
+
       return {
         botId: botKey,
         tenantId: actor.tenantId,
@@ -914,15 +1009,40 @@ export class CloudConnectorRuntime {
         adapterCapabilities: caps,
         visibilityPolicy: {
           allowHumanDirect: true,
-          allowedCallerBotIds: callerBotKey ? [callerBotKey] : [],
-          requireApprovalForNewCallers: false
+          allowedCallerBotIds,
+          requireApprovalForNewCallers: Boolean(input.callerRoute)
         }
       }
     })
 
+    // Server-derived sensitivity classification (client can NEVER downgrade)
+    const callerStatus = this.store.getAccountCollaborationStatusInternal(actor.tenantId, actor.accountId)
+    const targetStatus = this.store.getAccountCollaborationStatusInternal(
+      actor.tenantId,
+      input.targetRoute.accountId
+    )
+    const isCrossWorkspace =
+      input.targetRoute.accountId !== actor.accountId &&
+      !(
+        callerStatus.mode === 'shared_workspace' &&
+        targetStatus.mode === 'shared_workspace' &&
+        Boolean(callerStatus.workspaceId) &&
+        callerStatus.workspaceId === targetStatus.workspaceId
+      )
+    const hasSecretInPayload =
+      redactSecretsInText(input.instruction).redactedCount > 0 ||
+      (input.excerpts ?? []).some((ex) => redactSecretsInText(ex.text).redactedCount > 0)
+    const serverSensitivityLevel: DelegationSensitivityLevel = isCrossWorkspace
+      ? 'cross_workspace'
+      : hasSecretInPayload
+        ? 'sensitive'
+        : 'normal'
+
     const effectiveBudget = resolveDelegationBudget(undefined, input.budget)
     const callerKey = input.callerRoute ? `bot:${callerBotKey!}` : `human:${actor.ownerId}`
     const idemKey = scopedIdempotencyKey(actor.tenantId, actor.accountId, callerKey, requestId)
+
+    const persistedGuard = this.store.getPersistedDelegationGuardState()
 
     const delegationReq: DelegationRequest = {
       requestId,
@@ -936,7 +1056,7 @@ export class CloudConnectorRuntime {
       mode: 'sync',
       context: {
         explicitInstruction: input.instruction,
-        sensitivityLevel: 'normal',
+        sensitivityLevel: serverSensitivityLevel,
         userExplicitlyRequested: !input.callerRoute,
         ...(input.excerpts ? { excerpts: input.excerpts } : {}),
         ...(input.authorizedExcerptIds ? { authorizedExcerptIds: input.authorizedExcerptIds } : {}),
@@ -952,16 +1072,17 @@ export class CloudConnectorRuntime {
       directory: directoryEntries,
       authenticatedPrincipalId: actor.ownerId,
       verifiedHumanTurnTrigger: !input.callerRoute,
-      serverTraceByCorrelationId: this.serverTraceByCorrelation,
-      chainHopCountByCorrelationId: this.serverHopsByCorrelation,
-      idempotencyRecords: this.delegationIdempotency,
+      serverSensitivityLevel,
+      serverTraceByCorrelationId: persistedGuard.traceByCorrelation,
+      chainHopCountByCorrelationId: persistedGuard.hopsByCorrelation,
+      idempotencyRecords: persistedGuard.idempotencyRecords,
       nowMs: this.now()
     }
 
     const verdict = evaluateDelegationGuard(delegationReq, guardState)
     if (verdict.decision === 'deduplicated') {
-      const cached = this.delegationResultCache.get(idemKey)
-      if (cached) {
+      const cached = persistedGuard.cachedResults.get(idemKey) as ControlledDelegationResult | undefined
+      if (cached && cached.delegation && cached.routingReceipt) {
         return { ...cached, deduplicated: true }
       }
       const existingDelegation = this.store
@@ -1036,15 +1157,6 @@ export class CloudConnectorRuntime {
       })
     }
 
-    if (verdict.decision === 'require_approval' && input.humanApproved !== true) {
-      throw new CloudConnectorError(
-        'DELEGATION_DENIED',
-        `Delegation requires explicit human approval (${verdict.approvalReasons.join(', ')})`,
-        403,
-        { approvalRequired: true, reasons: verdict.approvalReasons, auditId: verdict.audit.auditId }
-      )
-    }
-
     // Build minimal authorized prompt (NEVER full DM history!)
     const minimalPromptParts = [verdict.trimmedContext.explicitInstruction]
     for (const excerpt of verdict.trimmedContext.excerpts) {
@@ -1052,20 +1164,108 @@ export class CloudConnectorRuntime {
     }
     const minimalPrompt = minimalPromptParts.join('\n\n')
 
-    // Pre-check desktop execution node honesty BEFORE mutating store for T4 or desktop_local_node targets
+    // Unconditional desktop execution node honesty for ALL T4 & unapproved T2 (`!catalog.canEnrollInHub`)
+    // regardless of what `locality` the directory record advertises!
     const targetBot = visibleBots.find(
       (b) =>
         `${b.route.hubId}::${b.route.providerId}::${b.route.accountId}::${b.route.botId}` === targetBotKey
     )
     const catalog = getCatalogEntry(input.targetRoute.providerId)
     const requiresDesktopNode =
-      !catalog ||
-      catalog.tier === 'T4' ||
-      targetBot?.locality === 'desktop_local_node' ||
-      (!catalog.canEnrollInHub && targetBot?.locality !== 'cloud_bot')
+      !catalog || !catalog.canEnrollInHub || targetBot?.locality === 'desktop_local_node'
 
     if (requiresDesktopNode) {
       this.assertDesktopExecutionNodeOnline(ctx, input.targetRoute.providerId, targetBotKey)
+    }
+
+    // Unforgeable server-side approval ticket gate (NEVER trusts client-supplied `humanApproved`!)
+    if (verdict.decision === 'require_approval') {
+      const instructionHash = createHash('sha256')
+        .update(
+          JSON.stringify({
+            sourceConversationId: input.sourceConversationId,
+            targetRouteKey: targetBotKey,
+            callerRouteKey: callerBotKey ?? '',
+            instruction: minimalPrompt,
+            excerpts: verdict.trimmedContext.excerpts,
+            artifacts: verdict.trimmedContext.authorizedArtifactIds
+          }),
+          'utf8'
+        )
+        .digest('hex')
+
+      const approvalId = input.approvalId?.trim()
+      if (approvalId) {
+        try {
+          this.store.consumeApprovedDelegationTicket(ctx, {
+            approvalId,
+            sourceConversationId: input.sourceConversationId,
+            targetRouteKey: targetBotKey,
+            callerRouteKey: callerBotKey,
+            instructionHash
+          })
+        } catch (err) {
+          throw new CloudConnectorError(
+            'APPROVAL_REQUIRED',
+            err instanceof Error ? err.message : 'Approval ticket invalid or already consumed',
+            403,
+            {
+              approvalRequired: true,
+              approvalId,
+              reasons: verdict.approvalReasons,
+              auditId: verdict.audit.auditId
+            }
+          )
+        }
+      } else {
+        const ticket = this.store.createDelegationApprovalTicket(ctx, {
+          sourceConversationId: input.sourceConversationId,
+          targetRouteKey: targetBotKey,
+          callerRouteKey: callerBotKey,
+          instructionHash,
+          reasons: verdict.approvalReasons
+        })
+        throw new CloudConnectorError(
+          'APPROVAL_REQUIRED',
+          `Delegation requires server-verified human approval (${verdict.approvalReasons.join(', ')})`,
+          403,
+          {
+            approvalRequired: true,
+            approvalId: ticket.approvalId,
+            expiresAtMs: ticket.expiresAtMs,
+            reasons: verdict.approvalReasons,
+            auditId: verdict.audit.auditId
+          }
+        )
+      }
+    }
+
+    // Check cloud connector readiness BEFORE creating delegation record so unenrolled targets fail cleanly
+    let connector: CloudConnectorPublicView | null = null
+    if (!requiresDesktopNode) {
+      connector = this.vault.findActiveConnectorByRoute(actor.tenantId, input.targetRoute)
+      if (!connector) {
+        if (this.vault.hasRevokedConnectorForRoute(actor.tenantId, input.targetRoute)) {
+          throw new CloudConnectorError(
+            'REVOKED',
+            `Target cloud connector has been revoked (${targetBotKey})`,
+            403
+          )
+        }
+        const canUseSyntheticRelay =
+          this.allowSyntheticRelay === true &&
+          catalog.canEnrollInHub &&
+          targetBot?.locality === 'cloud_bot' &&
+          targetBot.onlineStatus === 'online'
+        if (!canUseSyntheticRelay) {
+          throw new CloudConnectorError(
+            'CONNECTOR_NOT_ENROLLED',
+            `Target cloud connector is not enrolled in Hub vault (${targetBotKey})`,
+            503,
+            { targetRoute: input.targetRoute, providerId: input.targetRoute.providerId }
+          )
+        }
+      }
     }
 
     // Persist delegation record in HubStore (also enforces HubStore workspace & secret guards)
@@ -1077,9 +1277,12 @@ export class CloudConnectorRuntime {
       idempotencyKey: requestId
     })
 
-    // Record authoritative trace hop for anti-loop enforcement on nested chains
-    this.serverTraceByCorrelation.set(correlationId, [...verdict.nextTrace])
-    this.serverHopsByCorrelation.set(correlationId, verdict.nextChainHopCount)
+    // Persist authoritative trace hop for anti-loop enforcement across Hub restarts
+    this.store.recordPersistedDelegationGuardState({
+      correlationId,
+      nextTrace: verdict.nextTrace,
+      nextChainHopCount: verdict.nextChainHopCount
+    })
 
     if (requiresDesktopNode) {
       const dispatchedResult: ControlledDelegationResult = {
@@ -1099,17 +1302,17 @@ export class CloudConnectorRuntime {
       return dispatchedResult
     }
 
-    // Target is a cloud bot: prefer enrolled Trust Zone 2B T1/T3 connector for real upstream execution
-    const connector = this.vault.findActiveConnectorByRoute(actor.tenantId, input.targetRoute)
     let outputText: string
     let attributionName: string
     let resolvedConnectorId: string | undefined
 
     if (connector) {
+      const isCrossAccount = input.targetRoute.accountId !== actor.accountId
       const opened = this.vault.openSecretForExecution(actor.tenantId, connector.connectorId, {
         expectedOwnerId: actor.ownerId,
         expectedAccountId: actor.accountId,
-        allowSharedWorkspace: true
+        allowSharedWorkspace: isCrossAccount,
+        ...(isCrossAccount ? { expectedTargetAccountId: input.targetRoute.accountId } : {})
       })
 
       outputText = await this.invokeUpstreamStreaming({
@@ -1124,22 +1327,10 @@ export class CloudConnectorRuntime {
       assertTextContainsNoSecrets(outputText, opened.sensitiveValues)
       attributionName = opened.record.alias
       resolvedConnectorId = connector.connectorId
-    } else if (this.vault.hasRevokedConnectorForRoute(actor.tenantId, input.targetRoute)) {
-      throw new CloudConnectorError(
-        'REVOKED',
-        `Target cloud connector has been revoked (${targetBotKey})`,
-        403
-      )
-    } else if (targetBot && targetBot.locality === 'cloud_bot' && targetBot.onlineStatus === 'online') {
-      // Honest Hub-routed synthetic cloud bot relay (e.g. 152 lab synthetic shared-workspace friend fixture)
-      attributionName = `${targetBot.displayName} · ${targetBot.accountAlias}`
-      outputText = `[Synthetic Hub Relay] 已接收共享空间受控委派（最小上下文 ${verdict.trimmedContext.transmittedBytes}B，已隔离原私聊历史与密钥），指令摘要：${minimalPrompt.slice(0, 220)}`
     } else {
-      throw new CloudConnectorError(
-        'NOT_FOUND',
-        `Target cloud connector is not enrolled or has been revoked (${targetBotKey})`,
-        404
-      )
+      // Explicit lab-only synthetic relay (only reachable when allowSyntheticRelay=true & T1/T3)
+      attributionName = `${targetBot!.displayName} · ${targetBot!.accountAlias}`
+      outputText = `[Synthetic Hub Relay] 已接收共享空间受控委派（最小上下文 ${verdict.trimmedContext.transmittedBytes}B，已隔离原私聊历史与密钥），指令摘要：${minimalPrompt.slice(0, 220)}`
     }
 
     // Persist final delegation replyText into HubStore so GET /api/hub/v1/delegations & DelegationTraceCard reflect it
@@ -1210,12 +1401,18 @@ export class CloudConnectorRuntime {
         verifiedAtMs: completedAtMs
       }
     }
-    this.delegationIdempotency.set(verdict.scopedIdempotencyKey, {
-      requestId,
-      payloadFingerprint: verdict.taskFingerprint,
-      response: responseRecord
+    this.store.recordPersistedDelegationGuardState({
+      correlationId,
+      nextTrace: verdict.nextTrace,
+      nextChainHopCount: verdict.nextChainHopCount,
+      scopedIdempotencyKey: verdict.scopedIdempotencyKey,
+      idempotencyRecord: {
+        requestId,
+        payloadFingerprint: verdict.taskFingerprint,
+        response: responseRecord,
+        cachedResult: result as unknown as Record<string, unknown>
+      }
     })
-    this.delegationResultCache.set(verdict.scopedIdempotencyKey, result)
     return result
   }
 
@@ -1230,9 +1427,11 @@ export class CloudConnectorRuntime {
     onDelta?: (delta: string, fullText: string) => void
   }): Promise<string> {
     if (params.providerId === 'gemini') {
+      const baseUrl = params.config.baseUrl || GEMINI_BASE_URL
+      await this.verifyOutboundTargetUrl(baseUrl, 'Gemini baseUrl')
       const outcome = await geminiStreamGenerate({
         endpoint: {
-          baseUrl: params.config.baseUrl || GEMINI_BASE_URL,
+          baseUrl,
           apiKey: params.secret.apiKey!
         },
         model: params.config.model || GEMINI_MODEL,
@@ -1251,6 +1450,12 @@ export class CloudConnectorRuntime {
     }
 
     if (params.providerId === 'qwen') {
+      const endpointUrl =
+        params.config.loopbackEndpointOverride ||
+        (params.config.region === 'intl'
+          ? 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions'
+          : 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions')
+      await this.verifyOutboundTargetUrl(endpointUrl, 'Qwen endpoint')
       const messages = [
         ...(!params.isolatedRun && params.config.systemInstruction
           ? [{ role: 'system' as const, content: params.config.systemInstruction }]
@@ -1275,6 +1480,10 @@ export class CloudConnectorRuntime {
     }
 
     if (params.providerId === 'doubao') {
+      const endpointUrl =
+        params.config.loopbackEndpointOverride ||
+        'https://ark.cn-beijing.volces.com/api/v3/chat/completions'
+      await this.verifyOutboundTargetUrl(endpointUrl, 'Doubao endpoint')
       const messages = [
         ...(!params.isolatedRun && params.config.systemInstruction
           ? [{ role: 'system' as const, content: params.config.systemInstruction }]
@@ -1298,10 +1507,12 @@ export class CloudConnectorRuntime {
     }
 
     if (params.providerId === 'hermes') {
+      await this.verifyOutboundTargetUrl(params.config.gatewayUrl || '', 'Hermes gatewayUrl')
       return this.streamHermesGateway(params.config, params.secret, params.prompt, params.signal, params.onDelta)
     }
 
     if (params.providerId === 'ds-bot') {
+      await this.verifyOutboundTargetUrl(params.config.gatewayUrl || '', 'DS-Bot gatewayUrl')
       return this.streamDsBotGateway(params.config, params.secret, params.prompt, params.signal, params.onDelta)
     }
 
@@ -1601,7 +1812,6 @@ export interface CloudConnectorRouteHandlerOptions {
   store: HubStore
   runtime: CloudConnectorRuntime
   requireReplayHeaders?: boolean
-  replayGuard?: ReplayGuard
   now?: () => number
 }
 
@@ -1613,7 +1823,8 @@ export type ComposableHubRouteHandler = (
 
 /**
  * Pure composable HTTP route handler for all RHEA-653 cloud connector,
- * run execution/cancellation, chunk retrieval, and controlled delegation routes.
+ * run execution/cancellation, chunk retrieval, human approval decisions,
+ * and controlled delegation routes.
  * Returns `true` if handled, `false` to fall through to the wrapped Hub server.
  */
 export function createCloudConnectorRouteHandler(
@@ -1621,7 +1832,6 @@ export function createCloudConnectorRouteHandler(
 ): ComposableHubRouteHandler {
   const { store, runtime } = options
   const requireReplay = options.requireReplayHeaders ?? false
-  const replayGuard = options.replayGuard ?? new ReplayGuard({ maxClockSkewMs: 300_000, now: options.now })
 
   const authenticate = (req: IncomingMessage, scope: DeviceScope): { device: DeviceGrantView; ctx: RequestContext } => {
     const token = parseBearerToken(req)
@@ -1639,14 +1849,28 @@ export function createCloudConnectorRouteHandler(
   }
 
   const enforceReplay = (req: IncomingMessage, ctx: RequestContext): void => {
-    if (!requireReplay) return
     const tsRaw = req.headers['x-hub-timestamp']
     const nonce = req.headers['x-hub-nonce']
+    const seqRaw = req.headers['x-hub-client-seq']
+    const hasAnyReplayHeader = tsRaw !== undefined || nonce !== undefined || seqRaw !== undefined
+    if (!requireReplay && !hasAnyReplayHeader) return
     if (typeof tsRaw !== 'string' || typeof nonce !== 'string') {
-      throw new HubError('REPLAY_DETECTED', 'Missing replay protection headers', 400)
+      throw new HubError('REPLAY_DETECTED', 'Missing replay protection headers', 401)
     }
     const tsMs = Number(tsRaw)
-    replayGuard.verifyAndConsume(`conn:${ctx.deviceId}`, tsMs, nonce)
+    let clientSeq: number | undefined
+    if (seqRaw !== undefined) {
+      if (typeof seqRaw !== 'string' || !/^\d+$/.test(seqRaw.trim())) {
+        throw new HubError('REPLAY_DETECTED', 'Invalid X-Hub-Client-Seq header', 401)
+      }
+      clientSeq = Number(seqRaw.trim())
+    }
+    store.verifyHttpReplayProtection(ctx, {
+      scopeKey: `conn:${ctx.deviceId}`,
+      timestampMs: tsMs,
+      nonce: nonce.trim(),
+      ...(clientSeq !== undefined ? { clientSeq } : {})
+    })
   }
 
   return async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> => {
@@ -1776,7 +2000,34 @@ export function createCloudConnectorRouteHandler(
       return true
     }
 
-    // 10. POST /api/hub/v1/delegations (controlled cross-bot delegation loop)
+    // 10. POST /api/hub/v1/approvals/:id/decide (authenticated human approval decision)
+    const approvalMatch = /^\/api\/hub\/v1\/approvals\/([^/]+)\/decide$/.exec(pathname)
+    if (method === 'POST' && approvalMatch) {
+      const { device, ctx } = authenticate(req, 'sync:write')
+      enforceReplay(req, ctx)
+      if (!device.ownerId || device.ownerId.startsWith('bot:') || device.ownerId.startsWith('service:')) {
+        throw new CloudConnectorError(
+          'FORBIDDEN',
+          'Only an authenticated human session may decide delegation approvals',
+          403
+        )
+      }
+      const approvalId = decodeSegment(approvalMatch[1]!)
+      const body = await readJsonBody(req)
+      const decision = body['decision']
+      if (decision !== 'approved' && decision !== 'rejected') {
+        throw new CloudConnectorError(
+          'INVALID_INPUT',
+          'decision must be "approved" or "rejected"',
+          400
+        )
+      }
+      const approval = store.decideDelegationApprovalTicket(ctx, approvalId, decision)
+      sendJson(res, 200, { ok: true, approval })
+      return true
+    }
+
+    // 11. POST /api/hub/v1/delegations (controlled cross-bot delegation loop)
     if (method === 'POST' && pathname === '/api/hub/v1/delegations') {
       const { ctx } = authenticate(req, 'sync:write')
       enforceReplay(req, ctx)
@@ -1807,7 +2058,7 @@ export function createCloudConnectorRouteHandler(
             : undefined,
         trace: Array.isArray(body['trace']) ? (body['trace'] as DelegationTraceHop[]) : undefined,
         allowPrimaryThreadPollution: body['allowPrimaryThreadPollution'] === true,
-        humanApproved: body['humanApproved'] === true,
+        approvalId: typeof body['approvalId'] === 'string' ? body['approvalId'] : undefined,
         idempotencyKey: idempotencyHeader
       })
       sendJson(res, result.deduplicated ? 200 : 201, { ok: true, ...result })

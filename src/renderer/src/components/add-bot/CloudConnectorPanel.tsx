@@ -52,9 +52,9 @@ export function WebCloudConnectorStep({
     platformId === 'gemini'
       ? GEMINI_BASE_URL
       : platformId === 'hermes'
-        ? 'http://127.0.0.1:8642'
+        ? 'https://your-gateway.example.com'
         : platformId === 'ds-bot'
-          ? 'http://127.0.0.1:8797/mcp'
+          ? 'https://your-gateway.example.com/mcp'
           : ''
   )
   const [region, setRegion] = useState<'cn' | 'intl'>('cn')
@@ -240,13 +240,17 @@ export function WebCloudConnectorStep({
           {isT3 ? (
             <>
               <label className="block space-y-1">
-                <span className="font-medium text-ink-secondary">私网网关地址（Endpoint URL）</span>
+                <span className="font-medium text-ink-secondary">私网网关地址（Endpoint URL · 需 HTTPS）</span>
                 <input
                   type="url"
                   required
                   value={endpointUrl}
                   onChange={(e) => setEndpointUrl(e.target.value)}
-                  placeholder={platformId === 'hermes' ? 'http://127.0.0.1:8642' : 'http://127.0.0.1:8797/mcp'}
+                  placeholder={
+                    platformId === 'hermes'
+                      ? 'https://your-gateway.example.com'
+                      : 'https://your-gateway.example.com/mcp'
+                  }
                   className="h-9 w-full rounded-xl border border-line bg-surface px-3 font-mono text-[12.5px] text-ink outline-none focus:border-accent-500"
                 />
               </label>
@@ -254,10 +258,12 @@ export function WebCloudConnectorStep({
                 <span className="font-medium text-ink-secondary">访问令牌（Token）</span>
                 <input
                   type="password"
+                  required
                   autoComplete="off"
+                  spellCheck={false}
                   value={secret}
                   onChange={(e) => setSecret(e.target.value)}
-                  placeholder="粘贴网关 Token（仅提交至已授权 Hub）"
+                  placeholder="粘贴网关 Token（必填，仅提交至已授权 Hub）"
                   className="h-9 w-full rounded-xl border border-line bg-surface px-3 text-[13px] text-ink outline-none focus:border-accent-500"
                 />
               </label>
@@ -362,7 +368,7 @@ export function WebCloudConnectorStep({
               <Button
                 type="submit"
                 variant="primary"
-                disabled={busy || (isT3 ? !endpointUrl.trim() : !secret.trim())}
+                disabled={busy || !secret.trim() || (isT3 && !endpointUrl.trim())}
                 data-testid={`submit-cloud-connector-${platformId}`}
               >
                 {busy ? '提交授权中…' : '通过中央服务器连接'}

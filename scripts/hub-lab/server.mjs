@@ -10,6 +10,7 @@
  *   lightweight process (`BOTARK_HUB_START_PROXY=true` or `--with-proxy`) to stay well under 512MB RAM.
  * - Idempotently seeds ONLY synthetic test user/directory/starter rooms on first boot (zero real credentials).
  */
+import { hkdfSync } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
@@ -119,11 +120,35 @@ const userStore = new UserAuthStore({
 })
 
 // Trust Zone 2B: physically isolated `connectors-vault.json` (atomic 0600 AES-256-GCM)
-const allowLoopbackConnectors = process.env.BOTARK_HUB_ALLOW_LOOPBACK_CONNECTORS !== 'false'
+// Key domain separation via HKDF-SHA256 so the connector vault never shares the HubStore master key directly.
+const vaultMasterKey = Buffer.from(
+  hkdfSync(
+    'sha256',
+    Buffer.from(masterKey, 'base64url'),
+    Buffer.from(hubId, 'utf8'),
+    Buffer.from('botark-tz2b-vault-v1', 'utf8'),
+    32
+  )
+).toString('base64url')
+
+// Fail-closed lab toggles: MUST be explicitly opted in via environment variables.
+const allowLoopbackConnectors = process.env.BOTARK_HUB_ALLOW_LOOPBACK_CONNECTORS === 'true'
+if (allowLoopbackConnectors) {
+  console.warn(
+    '[botark-hub-lab] WARNING: BOTARK_HUB_ALLOW_LOOPBACK_CONNECTORS=true enabled (isolated loopback stub testing only; never enable in production)'
+  )
+}
+const allowSyntheticRelay = process.env.BOTARK_HUB_ALLOW_SYNTHETIC_RELAY === 'true'
+if (allowSyntheticRelay) {
+  console.warn(
+    '[botark-hub-lab] WARNING: BOTARK_HUB_ALLOW_SYNTHETIC_RELAY=true enabled (isolated 152 lab synthetic T1/T3 friend relay only; T2/T4 still require online desktop node)'
+  )
+}
+
 const connectorVault = new CloudConnectorVault({
   hubId,
   dirPath: dataDir,
-  encryptionKeyBase64Url: masterKey,
+  encryptionKeyBase64Url: vaultMasterKey,
   allowLoopbackEndpoints: allowLoopbackConnectors,
   onAudit: (ev) =>
     store.recordAudit({
@@ -140,7 +165,8 @@ const connectorVault = new CloudConnectorVault({
 
 const connectorRuntime = new CloudConnectorRuntime({
   store,
-  vault: connectorVault
+  vault: connectorVault,
+  allowSyntheticRelay
 })
 
 // Idempotent synthetic test user & fixture seed (ONLY synthetic data; never overwrites existing state)
@@ -467,7 +493,7 @@ const gateway = new CloudConnectorGatewayServer({
 
 const hubInfo = await gateway.start()
 console.log(
-  `[botark-hub-lab] Hub core + Trust Zone 2B connector gateway listening on ${hubInfo.baseUrl} (hubId=${hubId}, dataDir=${dataDir}, encrypted=AES-256-GCM, loopbackConnectors=${allowLoopbackConnectors})`
+  `[botark-hub-lab] Hub core + Trust Zone 2B connector gateway listening on ${hubInfo.baseUrl} (hubId=${hubId}, dataDir=${dataDir}, encrypted=AES-256-GCM+HKDF, loopbackConnectors=${allowLoopbackConnectors}, syntheticRelay=${allowSyntheticRelay})`
 )
 
 let proxy = null

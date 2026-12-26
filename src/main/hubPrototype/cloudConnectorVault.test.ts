@@ -148,7 +148,12 @@ describe('CloudConnectorVault (Trust Zone 2B)', () => {
       allowLoopbackEndpoints: true
     })
     expect(reloaded.listConnectors(actorA)).toHaveLength(5)
-    expect(reloaded.openSecretForExecution(actorA.tenantId, gView.connectorId).secret.apiKey).toBe(
+    expect(
+      reloaded.openSecretForExecution(actorA.tenantId, gView.connectorId, {
+        expectedOwnerId: actorA.ownerId,
+        expectedAccountId: actorA.accountId
+      }).secret.apiKey
+    ).toBe(
       syntheticGeminiKey
     )
 
@@ -305,7 +310,12 @@ describe('CloudConnectorVault (Trust Zone 2B)', () => {
     expect(revoked.state).toBe('unsupported')
     expect(vault.listConnectors(actorA)).toHaveLength(0)
 
-    expect(() => vault.openSecretForExecution(actorA.tenantId, created.connectorId)).toThrow(
+    expect(() =>
+      vault.openSecretForExecution(actorA.tenantId, created.connectorId, {
+        expectedOwnerId: actorA.ownerId,
+        expectedAccountId: actorA.accountId
+      })
+    ).toThrow(
       CloudConnectorError
     )
 
@@ -315,7 +325,12 @@ describe('CloudConnectorVault (Trust Zone 2B)', () => {
       dirPath: dir,
       encryptionKeyBase64Url: masterKey
     })
-    expect(() => reloaded.openSecretForExecution(actorA.tenantId, created.connectorId)).toThrow(
+    expect(() =>
+      reloaded.openSecretForExecution(actorA.tenantId, created.connectorId, {
+        expectedOwnerId: actorA.ownerId,
+        expectedAccountId: actorA.accountId
+      })
+    ).toThrow(
       CloudConnectorError
     )
     expect(audits.some((a) => a.action === 'connector.revoked' && a.resourceId === created.connectorId)).toBe(
