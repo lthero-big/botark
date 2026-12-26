@@ -2,12 +2,14 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import {
   ArrowLeft,
   Check,
+  ChevronRight,
   Copy,
   CornerUpLeft,
   Edit3,
+  Eye,
   FileText,
+  Globe,
   MonitorOff,
-  PanelRight,
   RefreshCw,
   Search,
   Send,
@@ -16,6 +18,7 @@ import {
   WifiOff,
   X
 } from 'lucide-react'
+import type { PlatformId } from '@adapters/types'
 import type { BotRouteTuple } from '@shared/hub/types'
 import {
   buildBotRouteKey,
@@ -24,15 +27,28 @@ import {
   type NativeWebFallback,
   type RichMessageEnvelope
 } from '@shared/richMessage'
+import { ContextInspectorDrawer } from '@/components/hub/ContextInspectorDrawer'
+import { DelegationTraceCard } from '@/components/hub/DelegationTraceCard'
+import type { BotContextInspection } from '@/components/hub/types'
 import { LongMessageInlineView } from '@/components/rich/LongMessageInlineView'
 import { RichMessageCard } from '@/components/rich/RichMessageCard'
+import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
+import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
+import { IconButton } from '@/components/ui/IconButton'
+import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
+import { toDelegationTraceView } from '@/lib/botFriendNetwork'
+import { platformDisplayName } from '@/lib/conversationExport'
 import {
   parseHubMessageContent,
   type HubRichActionReceipt
 } from '@/lib/hubMessageParser'
+import { getOfficialHttpsUrl, isKnownPlatformId, resolveExecutionBadge } from '@/lib/platformCapabilities'
+import { shortcutLabel } from '@/lib/shortcuts'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+import { FriendDelegationBar } from './FriendDelegationBar'
 
 export interface LunaChatPaneProps {
   readonly viewport?: 'desktop' | 'mobile'
@@ -68,11 +84,13 @@ export function LunaChatPane({
   const removeOfflineOutboxItem = useHubConnectionStore((s) => s.removeOfflineOutboxItem)
   const reconnectActive = useHubConnectionStore((s) => s.reconnectActive)
   const selectConversation = useHubConnectionStore((s) => s.selectConversation)
+  const createDelegation = useHubConnectionStore((s) => s.createDelegation)
   const dismissOfflineNodeAlert = useHubConnectionStore((s) => s.dismissOfflineNodeAlert)
 
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [selectedMentions, setSelectedMentions] = useState<BotRouteTuple[]>([])
+  const [followUpTargetKey, setFollowUpTargetKey] = useState<string | null>(null)
   const [replyTarget, setReplyTarget] = useState<{ messageId: string; preview: string } | null>(null)
   const [editingMsg, setEditingMsg] = useState<{ messageId: string; version: number } | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -81,6 +99,9 @@ export function LunaChatPane({
   const [canvasDoc, setCanvasDoc] = useState<{ title: string; markdown: string } | null>(null)
   const [editingOutboxKey, setEditingOutboxKey] = useState<string | null>(null)
   const [editingOutboxText, setEditingOutboxText] = useState('')
+  const contextInspectorOpen = useUnifiedSurfaceStore((s) => s.contextInspectorOpen)
+  const setContextInspectorOpen = useUnifiedSurfaceStore((s) => s.setContextInspectorOpen)
+  const toggleContextInspector = useUnifiedSurfaceStore((s) => s.toggleContextInspector)
 
   const activeConvId = scoped?.activeConversationId ?? null
 
@@ -162,6 +183,78 @@ export function LunaChatPane({
   const convTitle = activeConv?.title ?? activePreview?.title ?? activeConvId
   const convKind = activeConv?.kind ?? activePreview?.kind ?? 'dm'
   const participantCount = activeConv?.participants.length ?? 0
+  const primaryBotParticipant = conversationBots[0]
+  const primaryPlatformId: PlatformId = isKnownPlatformId(primaryBotParticipant?.route?.providerId)
+    ? primaryBotParticipant.route.providerId
+    : isKnownPlatformId(primaryBotParticipant?.platformId)
+      ? primaryBotParticipant.platformId
+      : 'grok'
+  const primaryDirBot = primaryBotParticipant?.route
+    ? scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(primaryBotParticipant.route!))
+    : undefined
+  const execBadge =
+    convKind === 'dm'
+      ? resolveExecutionBadge({
+          platformId: primaryPlatformId,
+          isElectron,
+          hubLocality: primaryDirBot?.locality,
+          hubOnlineStatus: primaryDirBot?.onlineStatus,
+          nodes: scoped.nodes
+        })
+      : null
+  const officialWebUrl = convKind === 'dm' ? getOfficialHttpsUrl(primaryPlatformId) : null
+
+  const conversationDelegations = useMemo(() => {
+    const initiator = {
+      id: session.ownerId,
+      name: session.user?.displayName ?? session.accountId
+    }
+    return scoped.delegations
+      .filter((d) => d.sourceConversationId === activeConvId)
+      .map((d) => ({
+        raw: d,
+        trace: toDelegationTraceView(d, initiator)
+      }))
+  }, [scoped.delegations, activeConvId, session.ownerId, session.user?.displayName, session.accountId])
+
+  const hubContextInspection: BotContextInspection | null = contextInspectorOpen
+    ? {
+        turnId: `hub_${activeConvId}_${rawMessages.length}`,
+        botId: primaryBotParticipant?.route?.botId ?? activeConvId,
+        botName: convTitle,
+        platformId: primaryPlatformId,
+        platformName: platformDisplayName(primaryPlatformId),
+        accountLabel: session.accountId,
+        compiledAt: Date.now(),
+        estimatedTokens: rawMessages.reduce((sum, m) => sum + Math.max(1, Math.ceil(m.text.length / 3)), 0),
+        tokenBudget: 128_000,
+        totalChars: rawMessages.reduce((sum, m) => sum + m.text.length, 0),
+        duplicateBytes: 0,
+        duplicateRate: 0,
+        compiledPrompt: rawMessages
+          .slice(-20)
+          .map((m) => `[${m.authorId}] ${m.text}`)
+          .join('\n\n'),
+        cursor: {
+          mode: 'stateful',
+          providerSessionId: activeConvId,
+          cursorPosition: activeConv?.latestSeq ?? rawMessages.length,
+          totalMessages: rawMessages.length
+        },
+        includedItems: rawMessages.slice(-20).map((m) => ({
+          id: m.messageId,
+          kind: m.replyToMessageId ? 'quote' : 'raw_message',
+          title: `${m.authorId} · seq #${m.seq}`,
+          author: m.authorId,
+          preview: m.text.slice(0, 140),
+          chars: m.text.length,
+          estimatedTokens: Math.max(1, Math.ceil(m.text.length / 3)),
+          sourceMessageIds: [m.messageId]
+        })),
+        excludedItems: [],
+        sensitivityAlerts: []
+      }
+    : null
 
   const toggleMentionRoute = (route: BotRouteTuple) => {
     const key = buildBotRouteKey(route)
@@ -229,8 +322,8 @@ export function LunaChatPane({
       className="relative flex h-full min-h-0 flex-col bg-main"
       data-testid="luna-chat-pane"
     >
-      {/* Luna Chat Header */}
-      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-main px-3 py-2.5 sm:px-4">
+      {/* Unified Codex-style Chat Header with clickable top Bot/Group capsule + right-panel toggle */}
+      <header className="flex h-[54px] shrink-0 items-center justify-between gap-2 border-b border-line bg-main px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2">
           {viewport === 'mobile' && onBackMobile && (
             <button
@@ -243,77 +336,114 @@ export function LunaChatPane({
               <ArrowLeft className="size-4" aria-hidden />
             </button>
           )}
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2
-                className="truncate text-[14.5px] font-semibold text-ink"
-                data-testid="active-conversation-title"
-              >
-                {convTitle}
-              </h2>
-              <span className="shrink-0 rounded-full bg-sunken px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary">
-                {convKind === 'group' ? '群聊' : convKind === 'delegation' ? '委派' : '私聊'}
+
+          {/* Top Codex-style Bot/Conversation Capsule: click opens/closes collapsible right InfoPanel / Group Inspector */}
+          <button
+            type="button"
+            data-capsule
+            data-testid="luna-header-capsule"
+            onClick={() => onToggleInspector?.()}
+            aria-expanded={inspectorOpen}
+            className="no-drag group press flex h-10 min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-full border-[0.5px] border-line-strong bg-main pr-3 pl-2 shadow-float hover:bg-surface"
+          >
+            {convKind === 'dm' ? (
+              <BotAvatar
+                emoji=""
+                seed={primaryBotParticipant?.route ? buildBotRouteKey(primaryBotParticipant.route) : activeConvId}
+                platformId={primaryPlatformId}
+                status={execBadge?.kind === 'node_offline' ? 'offline' : 'online'}
+                followPointer
+                size="xs"
+                ringClassName="ring-main"
+              />
+            ) : (
+              <span className="grid size-6 shrink-0 place-items-center rounded-full bg-accent-600 text-white" aria-hidden>
+                <Users className="size-3.5" />
               </span>
-            </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-muted">
-              <span className="inline-flex items-center gap-1">
-                <Users className="size-3" aria-hidden />
-                {participantCount || 2} 位成员
-              </span>
-              <span>·</span>
-              <span className="font-mono">{profile.hubId}</span>
-              <span>·</span>
-              <span
-                className={cn(
-                  'font-medium',
-                  wsStatus === 'connected' ? 'text-status-online-ink' : 'text-status-attention-ink'
+            )}
+            <span className="flex min-w-0 flex-col items-start">
+              <span className="flex max-w-full min-w-0 items-center gap-1.5">
+                <h2
+                  className="truncate text-[14px] leading-[18px] font-medium text-ink"
+                  data-testid="active-conversation-title"
+                >
+                  {convTitle}
+                </h2>
+                {execBadge ? (
+                  <span className={cn('hidden shrink-0 rounded-full px-1.5 py-0.2 text-[10px] font-medium sm:inline-flex', execBadge.toneClass)}>
+                    {execBadge.label}
+                  </span>
+                ) : (
+                  <span className="shrink-0 rounded-full bg-sunken px-1.5 py-0.2 text-[10px] font-medium text-ink-secondary">
+                    {convKind === 'group' ? `群聊 · ${participantCount || 2}人` : '委派'}
+                  </span>
                 )}
-              >
-                {wsStatus === 'connected'
-                  ? 'WS 实时推送'
-                  : wsStatus === 'reconnecting'
-                    ? 'WS 自动重连中…'
-                    : '未连实时流'}
               </span>
-            </div>
-          </div>
+              <span className="-mt-0.5 flex max-w-full items-center gap-1.5 truncate text-[10.5px] leading-[13px] text-ink-muted">
+                <span className="font-mono">{profile.hubId}</span>
+                <span>·</span>
+                <span
+                  className={cn(
+                    'font-medium',
+                    wsStatus === 'connected' ? 'text-status-online-ink' : 'text-status-attention-ink'
+                  )}
+                >
+                  {wsStatus === 'connected'
+                    ? 'WS 实时同步'
+                    : wsStatus === 'reconnecting'
+                      ? 'WS 重连中…'
+                      : '同步已暂停'}
+                </span>
+              </span>
+            </span>
+            <ChevronRight
+              aria-hidden
+              className="size-3.5 shrink-0 text-ink-muted transition-transform group-hover:translate-x-0.5"
+            />
+          </button>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
+          <IconButton
+            label="上下文透视"
+            active={contextInspectorOpen}
+            onClick={toggleContextInspector}
+          >
+            <Eye />
+          </IconButton>
+          {officialWebUrl && (
+            <IconButton
+              label="打开官方原生网页"
+              onClick={() => window.open(officialWebUrl, '_blank', 'noopener,noreferrer')}
+            >
+              <Globe />
+            </IconButton>
+          )}
+          <IconButton
+            label="会话内搜索"
+            active={searchOpen}
             onClick={() => {
               setSearchOpen((v) => !v)
               if (searchOpen) setSearchQuery('')
             }}
-            aria-label="会话内搜索"
-            className={cn(
-              'press-icon grid size-8 place-items-center rounded-full border border-line text-ink-secondary hover:bg-hover hover:text-ink',
-              searchOpen && 'border-accent-400 bg-accent-50 text-accent-700'
-            )}
           >
-            <Search className="size-3.5" aria-hidden />
-          </button>
-          <button
-            type="button"
+            <Search />
+          </IconButton>
+          <IconButton
+            label="拉取最新消息"
             onClick={() => void selectConversation(activeConvId)}
-            aria-label="拉取最新消息"
-            className="press-icon grid size-8 place-items-center rounded-full border border-line text-ink-secondary hover:bg-hover hover:text-ink"
           >
-            <RefreshCw className="size-3.5" aria-hidden />
-          </button>
+            <RefreshCw />
+          </IconButton>
           {viewport === 'desktop' && onToggleInspector && (
-            <button
-              type="button"
+            <IconButton
+              label={inspectorOpen ? '隐藏右侧详情' : '显示右侧详情'}
+              shortcut={shortcutLabel('I')}
+              active={inspectorOpen}
               onClick={onToggleInspector}
-              aria-label={inspectorOpen ? '隐藏右侧通讯录与安全栏' : '展开右侧通讯录与安全栏'}
-              className={cn(
-                'press-icon grid size-8 place-items-center rounded-full border border-line text-ink-secondary hover:bg-hover hover:text-ink',
-                inspectorOpen && 'bg-sunken text-ink'
-              )}
             >
-              <PanelRight className="size-3.5" aria-hidden />
-            </button>
+              <ArkDrawerToggleSvg active={inspectorOpen} />
+            </IconButton>
           )}
         </div>
       </header>
@@ -457,6 +587,32 @@ export function LunaChatPane({
                 </div>
               )}
             </div>
+          ))}
+        </div>
+      )}
+
+      {/* Conversation-scoped Cross-Bot Delegation Trace Cards (real receipts + expandable verbatim reply) */}
+      {conversationDelegations.length > 0 && (
+        <div className="mx-3 mt-3 space-y-2 sm:mx-4" data-testid="chat-delegation-traces">
+          {conversationDelegations.map(({ raw, trace }) => (
+            <DelegationTraceCard
+              key={trace.requestId}
+              trace={trace}
+              defaultExpandedTargetIds={raw.replyText ? [raw.targetRoute.botId] : undefined}
+              onFollowUp={() => setFollowUpTargetKey(raw.targetRouteKey)}
+              onRetry={() => {
+                void createDelegation({
+                  sourceConversationId: raw.sourceConversationId,
+                  targetRoute: raw.targetRoute,
+                  instruction: raw.instruction
+                })
+              }}
+              onOpenTraceConversation={(traceConvId) => {
+                if (scoped.conversationsById[traceConvId]) {
+                  void selectConversation(traceConvId)
+                }
+              }}
+            />
           ))}
         </div>
       )}
@@ -684,6 +840,19 @@ export function LunaChatPane({
         className="shrink-0 border-t border-line bg-canvas/70 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-4"
         data-testid="chat-composer-form"
       >
+        {/* Real Discoverable Bot Friend Network & Controlled Cross-Bot Delegation (DM & Group) */}
+        <FriendDelegationBar
+          sourceConversationId={activeConvId}
+          currentBotRouteKey={
+            convKind === 'dm' && primaryBotParticipant?.route
+              ? buildBotRouteKey(primaryBotParticipant.route)
+              : null
+          }
+          quotedSnippet={replyTarget?.preview ?? null}
+          preselectedTargetKey={followUpTargetKey}
+          onClearPreselected={() => setFollowUpTargetKey(null)}
+        />
+
         {/* 4-Tuple @ Mention Selector for Group / Multi-Bot Conversations */}
         {conversationBots.length > 0 && (
           <div className="mb-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">
@@ -810,6 +979,13 @@ export function LunaChatPane({
             </article>
           </div>
         </div>
+      )}
+      {contextInspectorOpen && (
+        <ContextInspectorDrawer
+          open={contextInspectorOpen}
+          inspection={hubContextInspection}
+          onClose={() => setContextInspectorOpen(false)}
+        />
       )}
     </section>
   )

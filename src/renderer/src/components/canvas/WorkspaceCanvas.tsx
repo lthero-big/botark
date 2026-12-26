@@ -1,12 +1,18 @@
 import { useCallback, useMemo, useState, type KeyboardEvent } from 'react'
-import { Check, ChevronDown, Coffee, CornerDownLeft, Search, Send } from 'lucide-react'
+import { Check, ChevronDown, Coffee, CornerDownLeft, Globe, MonitorOff, Plus, Search, Send, Server, Users, Wifi, WifiOff } from 'lucide-react'
+import type { PlatformId } from '@adapters/types'
+import { buildBotRouteKey } from '@shared/richMessage'
 import { PaneHeader } from '@/components/layout/PaneHeader'
-import { AccountAvatar } from '@/components/ui/Avatar'
+import { AccountAvatar, BotAvatar } from '@/components/ui/Avatar'
 import { ArkPromptSparkSvg, ArkRelayOrbSvg, ArkWorkspaceVaultSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/SegmentedControl'
+import { isElectron } from '@/lib/bridge'
+import { cn } from '@/lib/cn'
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { formatConversationPreviewText } from '@/lib/hubMessageParser'
+import { isKnownPlatformId, resolveExecutionBadge } from '@/lib/platformCapabilities'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { submitCanvasBrief, openCanvasSource } from './canvasNavigation'
 import { ArtifactsGallery } from './ArtifactsGallery'
@@ -20,7 +26,9 @@ import { collectWorkspaceDecisionItems, WorkspaceDecisionInbox } from '@/compone
 import { WorkspaceRoomsCard } from './WorkspaceRoomsCard'
 import { useNormalizedQuotas, useQuotaSnapshots } from '@/components/workspace/quotaSnapshotStore'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePrefsStore } from '@/store/prefsStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { useRooms } from '@/rooms/roomStore'
 import {
   collectArtifacts,
@@ -158,6 +166,148 @@ function QuickBriefComposer() {
         </Button>
       </div>
       {error && <p className="mt-1.5 text-[12px] text-status-error-ink">{desktopNotice(error)}</p>}
+    </section>
+  )
+}
+
+function MultiSourceSyncOverviewCard() {
+  const setAddBotOpen = useBotStore((s) => s.setAddBotOpen)
+  const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
+  const openHubOpsDrawer = useUnifiedSurfaceStore((s) => s.openHubOpsDrawer)
+  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
+  const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
+  const hubSession = useHubConnectionStore((s) => s.getActiveSession())
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const wsStatus = useHubConnectionStore((s) => s.wsStatus)
+  const selectHubConversation = useHubConnectionStore((s) => s.selectConversation)
+
+  const connected = Boolean(hubProfile?.hubId && hubSession && hubScope)
+  const nodes = hubScope?.nodes ?? []
+  const onlineNodeCount = nodes.filter((n) => n.status === 'online').length
+  const offlineNodeCount = nodes.filter((n) => n.status !== 'online').length
+  const recentSynced = (hubScope?.previews ?? []).slice(0, 4)
+
+  const openSyncedConversation = (conversationId: string) => {
+    useBotStore.setState({ settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
+    setActiveSurface('hub-conversation')
+    void selectHubConversation(conversationId)
+  }
+
+  return (
+    <section
+      className="rounded-2xl border border-line bg-surface p-3.5 shadow-soft"
+      data-testid="workspace-sync-overview-card"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span
+            className={cn(
+              'grid size-7 place-items-center rounded-xl',
+              connected ? 'bg-status-online/12 text-status-online-ink' : 'bg-sunken text-ink-muted'
+            )}
+          >
+            {connected ? <Wifi className="size-3.5" aria-hidden /> : <WifiOff className="size-3.5" aria-hidden />}
+          </span>
+          <div>
+            <h3 className="text-[13px] font-semibold text-ink">
+              {desktopCopy('多来源会话与执行节点', 'Multi-source sessions & execution nodes')}
+            </h3>
+            <p className="text-[11px] text-ink-muted">
+              {connected && hubProfile
+                ? `${hubProfile.displayName} (${hubProfile.hubId}) · ${wsStatus === 'connected' ? 'WS 实时同步' : '自动重连中'} · 仅同步账号元数据与会话，不上传本地密钥`
+                : desktopCopy(
+                    '连接中央服务器后可跨设备同步私聊、群聊与任务状态；本机工作台与 14 平台能力随时可用。',
+                    'Connect a central Hub to sync DMs, groups, and task status across devices while keeping local credentials private.'
+                  )}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {connected && nodes.length > 0 && (
+            <span
+              className={cn(
+                'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                offlineNodeCount > 0
+                  ? 'bg-status-error/10 text-status-error-ink'
+                  : 'bg-status-online/10 text-status-online-ink'
+              )}
+            >
+              {offlineNodeCount > 0 ? <MonitorOff className="size-3" aria-hidden /> : <Server className="size-3" aria-hidden />}
+              {offlineNodeCount > 0
+                ? `节点离线 ${offlineNodeCount} · 云端可用`
+                : `桌面节点在线 ${onlineNodeCount}`}
+            </span>
+          )}
+          <Button size="sm" variant="secondary" onClick={() => openHubOpsDrawer('server')}>
+            <Server className="size-3.5" aria-hidden />
+            {connected ? desktopCopy('服务器与设备', 'Server & devices') : desktopCopy('连接中央服务器', 'Connect server')}
+          </Button>
+          <Button size="sm" variant="secondary" onClick={() => openHubOpsDrawer('directory')}>
+            <Users className="size-3.5" aria-hidden />
+            {desktopCopy('Bot 通讯录', 'Bot directory')}
+          </Button>
+          <Button size="sm" variant="secondary" onClick={() => setSettingsOpen(true, 'proxy-pool')}>
+            <Globe className="size-3.5" aria-hidden />
+            {desktopCopy('代理处理', 'Proxy pool')}
+          </Button>
+          <Button size="sm" variant="primary" onClick={() => setAddBotOpen(true)}>
+            <Plus className="size-3.5" aria-hidden />
+            {desktopCopy('添加 14 平台 Bot', 'Add Bot (14 platforms)')}
+          </Button>
+        </div>
+      </div>
+
+      {recentSynced.length > 0 && hubScope && (
+        <div className="mt-3 grid gap-2 sm:grid-cols-2">
+          {recentSynced.map((conv) => {
+            const fullConv = hubScope.conversationsById[conv.conversationId]
+            const botP = fullConv?.participants.find((p) => p.kind === 'bot')
+            const routeKey = botP?.route ? buildBotRouteKey(botP.route) : undefined
+            const dirBot = routeKey
+              ? hubScope.bots.find((b) => buildBotRouteKey(b.route) === routeKey)
+              : undefined
+            const platformId: PlatformId = isKnownPlatformId(botP?.route?.providerId)
+              ? botP.route.providerId
+              : 'grok'
+            const execBadge = resolveExecutionBadge({
+              platformId,
+              isElectron,
+              hubLocality: dirBot?.locality,
+              hubOnlineStatus: dirBot?.onlineStatus,
+              nodes
+            })
+            return (
+              <button
+                key={conv.conversationId}
+                type="button"
+                onClick={() => openSyncedConversation(conv.conversationId)}
+                className="press flex items-center gap-2.5 rounded-xl border border-line bg-main px-3 py-2 text-left transition-colors hover:bg-hover"
+              >
+                <BotAvatar
+                  emoji=""
+                  seed={routeKey ?? conv.conversationId}
+                  platformId={platformId}
+                  status={execBadge.kind === 'node_offline' ? 'offline' : 'online'}
+                  size="sm"
+                  ringClassName="ring-main"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-[12.5px] font-semibold text-ink">{conv.title}</span>
+                    <span className={cn('shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] font-medium', execBadge.toneClass)}>
+                      {conv.kind === 'group' ? '云端群聊' : execBadge.label}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 truncate text-[11px] text-ink-muted">
+                    {formatConversationPreviewText(conv.lastMessagePreview) || `来源：${hubProfile?.displayName ?? hubScope.hubId}`}
+                  </p>
+                </div>
+              </button>
+            )
+          })}
+        </div>
+      )}
     </section>
   )
 }
@@ -362,6 +512,8 @@ export function WorkspaceCanvas() {
             </div>
 
             <QuickBriefComposer />
+
+            <MultiSourceSyncOverviewCard />
 
             <WorkspaceRoomsCard />
 

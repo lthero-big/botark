@@ -1,7 +1,7 @@
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { HarkBrowserCard } from '../hark/HarkBrowserCard'
 import { MuseBrowserCard } from '../muse/MuseBrowserCard'
-import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import type { AttachmentMeta, PlatformId } from '@adapters/types'
 import { createId } from '@shared/id'
@@ -17,6 +17,14 @@ import { BotOutboxPanel } from '@/components/outbox/OutboxPanel'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { getPlatformInspector } from '@/components/info/platformInspector'
+import { ContextInspectorDrawer } from '@/components/hub/ContextInspectorDrawer'
+import { DelegationTraceCard } from '@/components/hub/DelegationTraceCard'
+import type { BotContextInspection } from '@/components/hub/types'
+import { FriendDelegationBar } from '@/components/hub-client/FriendDelegationBar'
+import { toDelegationTraceView } from '@/lib/botFriendNetwork'
+import { platformDisplayName } from '@/lib/conversationExport'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 const OnboardingStage = lazy(() =>
   import('@/components/onboarding/OnboardingGuide').then(({ OnboardingStage }) => ({ default: OnboardingStage }))
 )
@@ -225,6 +233,14 @@ export function ChatArea() {
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
   const activeDocument = useBotStore((s) => s.activeDocument)
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
+  const contextInspectorOpen = useUnifiedSurfaceStore((s) => s.contextInspectorOpen)
+  const setContextInspectorOpen = useUnifiedSurfaceStore((s) => s.setContextInspectorOpen)
+  const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
+  const hubSession = useHubConnectionStore((s) => s.getActiveSession())
+  const hubScoped = useHubConnectionStore((s) => s.getActiveScopedData())
+  const createHubDelegation = useHubConnectionStore((s) => s.createDelegation)
+  const [followUpFriendKey, setFollowUpFriendKey] = useState<string | null>(null)
+  const replyQuoteForBot = useBotStore((s) => (s.selectedBotId ? s.replyingTo[s.selectedBotId]?.quote : undefined))
   const hasPendingDsBotSecrets = useDsBotSecretsStore((s) => {
     if (bot?.platformId !== 'ds-bot' || !bot.activeAccountId || (bot.selectedAgentId ?? '').startsWith('room:')) return false
     const view = s.byAccount[bot.activeAccountId]
@@ -340,6 +356,72 @@ export function ChatArea() {
     (accountId: string) => void openCueLogin(accountId, false),
     [openCueLogin]
   )
+
+  const contextInspection = useMemo<BotContextInspection | null>(() => {
+    if (!contextInspectorOpen || !bot) return null
+    const recent = messages.slice(-20)
+    const includedItems = recent.map((m) => ({
+      id: m.id,
+      kind: (m.replyQuote ? 'quote' : 'raw_message') as 'quote' | 'raw_message',
+      title: m.role === 'user' ? '用户消息' : `${bot.name} 回复`,
+      author: m.role === 'user' ? 'You' : bot.name,
+      preview: m.text.slice(0, 140),
+      chars: m.text.length,
+      estimatedTokens: Math.max(1, Math.ceil(m.text.length / 3)),
+      sourceMessageIds: [m.id]
+    }))
+    const totalChars = includedItems.reduce((sum, item) => sum + item.chars, 0)
+    const estimatedTokens = includedItems.reduce((sum, item) => sum + item.estimatedTokens, 0)
+    return {
+      turnId: `turn_${bot.id}_${messages.length}`,
+      botId: bot.id,
+      botName: bot.name,
+      platformId: bot.platformId,
+      platformName: platformDisplayName(bot.platformId),
+      accountLabel: activeAccount?.displayName ?? activeAccount?.handle ?? bot.activeAccountId,
+      compiledAt: Date.now(),
+      estimatedTokens,
+      tokenBudget: 128_000,
+      totalChars,
+      duplicateBytes: 0,
+      duplicateRate: 0,
+      compiledPrompt: recent.map((m) => `[${m.role}] ${m.text}`).join('\n\n'),
+      cursor: {
+        mode: 'stateful',
+        providerSessionId: bot.activeSessionId,
+        cursorPosition: messages.length,
+        totalMessages: messages.length
+      },
+      includedItems,
+      excludedItems: [],
+      sensitivityAlerts: []
+    }
+  }, [contextInspectorOpen, bot, messages, activeAccount])
+
+  const hubDelegationSourceConvId = useMemo(() => {
+    if (!hubScoped) return null
+    return hubScoped.activeConversationId ?? hubScoped.previews[0]?.conversationId ?? null
+  }, [hubScoped])
+
+  const dmDelegations = useMemo(() => {
+    if (!hubScoped || !hubSession || !hubDelegationSourceConvId) return []
+    const initiator = {
+      id: hubSession.ownerId,
+      name: hubSession.user?.displayName ?? hubSession.accountId
+    }
+    return hubScoped.delegations
+      .filter((d) => d.sourceConversationId === hubDelegationSourceConvId)
+      .slice(0, 3)
+      .map((d) => ({
+        raw: d,
+        trace: toDelegationTraceView(d, initiator)
+      }))
+  }, [hubScoped, hubSession, hubDelegationSourceConvId])
+
+  const currentBotRouteKey = useMemo(() => {
+    if (!bot || !hubProfile?.hubId) return null
+    return `${hubProfile.hubId}::${bot.platformId}::${bot.activeAccountId || 'unbound'}::${bot.id}`
+  }, [bot, hubProfile?.hubId])
 
   if (!bot) {
     return (
@@ -482,10 +564,41 @@ export function ChatArea() {
             {activeAccount && (
               <OfflineRichActionsBar bot={bot} accountId={activeAccount.id} canSend={canSend} />
             )}
+            {dmDelegations.length > 0 && (
+              <div className="mx-auto mb-2 w-full max-w-[720px] space-y-2 px-4" data-testid="dm-delegation-traces">
+                {dmDelegations.map(({ raw, trace }) => (
+                  <DelegationTraceCard
+                    key={trace.requestId}
+                    trace={trace}
+                    defaultExpandedTargetIds={raw.replyText ? [raw.targetRoute.botId] : undefined}
+                    onFollowUp={() => setFollowUpFriendKey(raw.targetRouteKey)}
+                    onRetry={() => {
+                      void createHubDelegation({
+                        sourceConversationId: raw.sourceConversationId,
+                        targetRoute: raw.targetRoute,
+                        instruction: raw.instruction
+                      })
+                    }}
+                  />
+                ))}
+              </div>
+            )}
           </>
         )}
         <div className={showWebSession && activeAccount ? 'hidden' : 'contents'}>
           <BotOutboxPanel botId={bot.id} accountId={bot.activeAccountId} />
+          {hubDelegationSourceConvId && (
+            <div className="px-4">
+              <FriendDelegationBar
+                compact
+                sourceConversationId={hubDelegationSourceConvId}
+                currentBotRouteKey={currentBotRouteKey}
+                quotedSnippet={replyQuoteForBot ?? null}
+                preselectedTargetKey={followUpFriendKey}
+                onClearPreselected={() => setFollowUpFriendKey(null)}
+              />
+            </div>
+          )}
           <ChatComposer
             key={draftTarget.instanceKey}
             draftKey={draftTarget.draftKey}
@@ -516,6 +629,17 @@ export function ChatArea() {
         />
       )}
       <ShareConversationDialog bot={bot} messages={messages} />
+      {contextInspectorOpen && (
+        <ContextInspectorDrawer
+          open={contextInspectorOpen}
+          inspection={contextInspection}
+          onClose={() => setContextInspectorOpen(false)}
+          onJumpToMessage={(msgId) => {
+            setContextInspectorOpen(false)
+            focusChatMessage(bot.id, msgId)
+          }}
+        />
+      )}
     </div>
   )
 }

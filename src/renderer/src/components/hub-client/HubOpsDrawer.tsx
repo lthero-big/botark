@@ -1,0 +1,296 @@
+import { useState, type FormEvent } from 'react'
+import { Server, ShieldCheck, Users, X } from 'lucide-react'
+import type { BotRouteTuple, ConversationKind } from '@shared/hub/types'
+import { buildBotRouteKey } from '@shared/richMessage'
+import { Button } from '@/components/ui/Button'
+import { cn } from '@/lib/cn'
+import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+import { LunaGovernanceInspector } from './LunaGovernanceInspector'
+import { ServerConnectionPanel } from './ServerConnectionPanel'
+
+/**
+ * On-demand modal drawer for low-frequency global Hub operations:
+ * - Server connection, multi-Hub switching, device & security management
+ * - 4-tuple Bot Directory & shared_workspace / isolated_account delegation
+ *
+ * Replaces permanent stacking in the right-side inspector so the right pane
+ * stays a clean, collapsible context inspector (per-Bot InfoPanel or Group details).
+ */
+export function HubOpsDrawer() {
+  const activeTab = useUnifiedSurfaceStore((s) => s.hubOpsDrawer)
+  const openHubOpsDrawer = useUnifiedSurfaceStore((s) => s.openHubOpsDrawer)
+  const closeHubOpsDrawer = useUnifiedSurfaceStore((s) => s.closeHubOpsDrawer)
+  const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
+  const activeProfile = useHubConnectionStore((s) => s.getActiveProfile())
+  const activeSession = useHubConnectionStore((s) => s.getActiveSession())
+  const activeScope = useHubConnectionStore((s) => s.getActiveScopedData())
+
+  if (!activeTab) return null
+
+  const hasConnectedSession = Boolean(activeProfile?.hubId && activeSession && activeScope)
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={activeTab === 'directory' ? 'Bot 好友通讯录与跨 Bot 委派' : '连接服务器与设备安全'}
+      data-testid="hub-ops-drawer"
+      data-drawer-tab={activeTab}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 sm:p-6"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) closeHubOpsDrawer()
+      }}
+    >
+      <div className="flex max-h-[90vh] w-full max-w-[840px] flex-col overflow-hidden rounded-3xl border border-line bg-canvas shadow-dialog">
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-main px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <div className="inline-flex rounded-xl border border-line bg-canvas p-0.5" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'server'}
+                data-testid="hub-ops-tab-server"
+                onClick={() => openHubOpsDrawer('server')}
+                className={cn(
+                  'press inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium transition-colors',
+                  activeTab === 'server'
+                    ? 'bg-ink text-main'
+                    : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                )}
+              >
+                <Server className="size-3.5" aria-hidden />
+                连接服务器与安全
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'directory'}
+                data-testid="hub-ops-tab-directory"
+                onClick={() => openHubOpsDrawer('directory')}
+                className={cn(
+                  'press inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium transition-colors',
+                  activeTab === 'directory'
+                    ? 'bg-ink text-main'
+                    : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                )}
+              >
+                <Users className="size-3.5" aria-hidden />
+                Bot 通讯录与委派
+                {hasConnectedSession && activeScope && (
+                  <span className="rounded-full bg-white/15 px-1.5 text-[10.5px] tabular-nums">
+                    {activeScope.bots.length}
+                  </span>
+                )}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                closeHubOpsDrawer()
+                setSettingsOpen(true, 'server-connection')
+              }}
+            >
+              <ShieldCheck className="size-3.5" aria-hidden />
+              在设置页中打开
+            </Button>
+            <button
+              type="button"
+              aria-label="关闭弹窗"
+              data-testid="close-hub-ops-drawer-btn"
+              onClick={closeHubOpsDrawer}
+              className="press-icon grid size-8 place-items-center rounded-full border border-line text-ink-secondary hover:bg-hover hover:text-ink"
+            >
+              <X className="size-4" aria-hidden />
+            </button>
+          </div>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
+          {activeTab === 'server' ? (
+            <div className="space-y-5">
+              <ServerConnectionPanel onConnected={() => closeHubOpsDrawer()} />
+              {hasConnectedSession && (
+                <div className="overflow-hidden rounded-2xl border border-line bg-canvas">
+                  <LunaGovernanceInspector
+                    activeTab="security"
+                    hideHeaderTabs
+                    onTabChange={(next) => openHubOpsDrawer(next === 'contacts' ? 'directory' : 'server')}
+                    onOpenServerManager={() => openHubOpsDrawer('server')}
+                    viewport="desktop"
+                  />
+                </div>
+              )}
+            </div>
+          ) : hasConnectedSession ? (
+            <div className="overflow-hidden rounded-2xl border border-line bg-canvas">
+              <LunaGovernanceInspector
+                activeTab="contacts"
+                hideHeaderTabs
+                onTabChange={(next) => openHubOpsDrawer(next === 'contacts' ? 'directory' : 'server')}
+                onOpenServerManager={() => openHubOpsDrawer('server')}
+                viewport="desktop"
+              />
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-line bg-main px-6 py-12 text-center">
+              <Users className="size-8 text-ink-faint" aria-hidden />
+              <h3 className="text-[14.5px] font-semibold text-ink">连接中央服务器后即可查看授权 Bot 通讯录</h3>
+              <p className="max-w-[420px] text-[12.5px] leading-relaxed text-ink-secondary">
+                Bot 通讯录严格按四元组与共享/隔离策略鉴权：仅展示同 Hub 已显式授权共享的 Bot，隔离账号间完全不可见、不可委派。
+              </p>
+              <Button onClick={() => openHubOpsDrawer('server')}>
+                <Server className="size-3.5" aria-hidden />
+                前往连接服务器
+              </Button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function HubNewConversationDialog() {
+  const open = useUnifiedSurfaceStore((s) => s.newHubConversationOpen)
+  const setOpen = useUnifiedSurfaceStore((s) => s.setNewHubConversationOpen)
+  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
+  const activeScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const createConversation = useHubConnectionStore((s) => s.createConversation)
+
+  const [kind, setKind] = useState<ConversationKind>('group')
+  const [title, setTitle] = useState('')
+  const [selectedRoutes, setSelectedRoutes] = useState<BotRouteTuple[]>([])
+  const [busy, setBusy] = useState(false)
+
+  if (!open || !activeScope) return null
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!title.trim() || busy) return
+    setBusy(true)
+    const res = await createConversation({
+      kind,
+      title: title.trim(),
+      botRoutes: selectedRoutes
+    })
+    setBusy(false)
+    if (res.ok) {
+      setTitle('')
+      setSelectedRoutes([])
+      setOpen(false)
+      useBotStore.setState({ settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
+      setActiveSurface('hub-conversation')
+    }
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="新建中央服务器私聊或群聊"
+      data-testid="new-conversation-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setOpen(false)
+      }}
+    >
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        className="w-full max-w-[480px] space-y-4 rounded-3xl border border-line bg-main p-5 shadow-dialog"
+      >
+        <div className="flex items-center justify-between">
+          <h2 className="text-[15px] font-semibold text-ink">新建服务器会话</h2>
+          <button
+            type="button"
+            aria-label="关闭新建会话弹窗"
+            onClick={() => setOpen(false)}
+            className="grid size-8 place-items-center rounded-full text-ink-muted hover:bg-hover hover:text-ink"
+          >
+            <X className="size-4" aria-hidden />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          {(['dm', 'group'] as const).map((item) => (
+            <button
+              key={item}
+              type="button"
+              onClick={() => setKind(item)}
+              className={cn(
+                'press min-h-[38px] rounded-xl border text-[12.5px] font-medium',
+                kind === item
+                  ? 'border-ink bg-ink text-main'
+                  : 'border-line bg-canvas text-ink-secondary hover:bg-hover'
+              )}
+            >
+              {item === 'dm' ? '私聊会话' : '多 Bot 群聊'}
+            </button>
+          ))}
+        </div>
+
+        <label className="block space-y-1">
+          <span className="text-[12px] font-medium text-ink-secondary">会话标题</span>
+          <input
+            type="text"
+            required
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder={kind === 'group' ? '例如：发布前架构复核群' : '例如：与 Dot 深入讨论'}
+            className="h-10 w-full rounded-xl border border-line bg-canvas px-3 text-[13px] text-ink focus:border-accent-500"
+          />
+        </label>
+
+        <div className="space-y-1.5">
+          <span className="text-[12px] font-medium text-ink-secondary">
+            按四元组选择参与 Bot（同名账号自动消歧）：
+          </span>
+          <div className="max-h-[180px] space-y-1.5 overflow-y-auto rounded-xl border border-line bg-canvas p-2">
+            {activeScope.bots.map((bot) => {
+              const key = buildBotRouteKey(bot.route)
+              const checked = selectedRoutes.some((r) => buildBotRouteKey(r) === key)
+              return (
+                <label
+                  key={key}
+                  className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-hover"
+                >
+                  <span className="flex items-center gap-2 text-[12.5px] text-ink">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setSelectedRoutes((prev) =>
+                          checked
+                            ? prev.filter((r) => buildBotRouteKey(r) !== key)
+                            : [...prev, bot.route]
+                        )
+                      }
+                    />
+                    <span className="font-medium">{bot.displayName}</span>
+                    <span className="rounded bg-sunken px-1.5 py-0.5 text-[10.5px] text-ink-muted">
+                      {bot.accountAlias} · {bot.route.providerId}
+                    </span>
+                  </span>
+                </label>
+              )
+            })}
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="secondary" onClick={() => setOpen(false)}>
+            取消
+          </Button>
+          <Button type="submit" disabled={busy || !title.trim()}>
+            {busy ? '创建中…' : '创建会话'}
+          </Button>
+        </div>
+      </form>
+    </div>
+  )
+}

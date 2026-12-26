@@ -136,14 +136,15 @@ export function AppShell({ sidebar, main, aside, asideOpen }: AppShellProps) {
             aria-label={t('Bot details')}
             aria-hidden={!asideOpen}
             inert={!asideOpen}
+            data-testid="unified-right-aside"
             className={cn(
               'flex shrink-0 flex-col overflow-hidden border-line bg-main transition-[width] duration-[420ms] ease-spring-shape motion-reduce:transition-none',
-              asideOpen ? 'w-[300px] border-l' : 'w-0'
+              asideOpen ? 'w-[320px] border-l' : 'w-0'
             )}
           >
             <div
               className={cn(
-                'flex h-full w-[300px] flex-col transition-opacity duration-200',
+                'flex h-full w-[320px] flex-col transition-opacity duration-200',
                 asideOpen ? 'opacity-100' : 'opacity-0'
               )}
             >

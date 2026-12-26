@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useWebSessionView } from '@/hooks/useWebSessionView'
 import { getBridge } from '@/lib/bridge'
+import { getOfficialHttpsUrl } from '@/lib/platformCapabilities'
 import { useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount } from '@/types'
 import { t } from '@/lib/i18n'
@@ -28,6 +29,7 @@ export function WebSessionPane({ bot, account }: WebSessionPaneProps) {
   const targetUrl = useBotStore((s) => s.webSessionTargetUrl)
   const closeWebSession = useBotStore((s) => s.closeWebSession)
   const activeUrl = targetUrl || platform.homeUrl
+  const safeExternalUrl = getOfficialHttpsUrl(bot.platformId)
   const viewId = `${bot.id}::${account.id}`
 
   const state = useWebSessionView({
@@ -97,10 +99,36 @@ export function WebSessionPane({ bot, account }: WebSessionPaneProps) {
       <div ref={containerRef} className="relative flex min-h-0 flex-1 items-center justify-center">
         <div className="flex max-w-sm animate-veil-in flex-col items-center gap-2 px-6 text-center text-[13px] text-ink-muted">
           {state.status === 'unsupported' && (
-            <>
-              <Globe className="size-5 text-ink-faint" aria-hidden />
-              <p>{t('Web sessions open in the desktop app')}</p>
-            </>
+            <div className="flex flex-col items-center gap-3 rounded-2xl border border-line bg-surface p-6 shadow-soft">
+              <Globe className="size-6 text-accent-600" aria-hidden />
+              <div className="space-y-1">
+                <p className="text-[14px] font-semibold text-ink">
+                  {desktopCopy('官方原生网页会话', 'Official native web session')} · {platform.name}
+                </p>
+                <p className="text-[12px] leading-relaxed text-ink-secondary">
+                  {desktopCopy(
+                    '嵌入式隔离浏览窗口由桌面端提供；在浏览器中可直接打开官方受控 HTTPS 页面，原有对话与右侧详情保持不变。',
+                    'Embedded isolated web views run in the desktop app. In a browser you can open the official HTTPS page directly.'
+                  )}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {safeExternalUrl && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => window.open(safeExternalUrl, '_blank', 'noopener,noreferrer')}
+                  >
+                    <ExternalLink className="size-3.5" aria-hidden />
+                    {desktopCopy('打开官方网页会话', 'Open official web page')}
+                  </Button>
+                )}
+                <Button size="sm" variant="secondary" onClick={closeWebSession}>
+                  <ArrowLeft className="size-3.5" aria-hidden />
+                  {desktopCopy('返回对话', 'Back to conversation')}
+                </Button>
+              </div>
+            </div>
           )}
           {state.status === 'loading' && (
             <p className="shimmer-text">{t('Opening {name}…', { name: platform.name })}</p>
