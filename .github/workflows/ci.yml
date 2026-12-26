@@ -19,6 +19,10 @@ on:
         description: 'Run 3-OS Electron installer packaging (macos/windows/ubuntu)'
         type: boolean
         default: false
+      run_rust_hub:
+        description: 'Run Rust Hub cargo tests & dual-stack parity verification'
+        type: boolean
+        default: false
   schedule:
     # Daily off-peak regression at 03:17 UTC (avoids :00/:30 cron load spikes).
     # Heavy layers run ONLY if `main` received >=1 commit in the last 24h
@@ -42,6 +46,7 @@ jobs:
       run_site: ${{ steps.classify.outputs.run_site }}
       run_android: ${{ steps.classify.outputs.run_android }}
       run_desktop_package: ${{ steps.classify.outputs.run_desktop_package }}
+      run_rust_hub: ${{ steps.classify.outputs.run_rust_hub }}
       should_run_schedule: ${{ steps.classify.outputs.should_run_schedule }}
       fail_closed: ${{ steps.classify.outputs.fail_closed }}
       reason: ${{ steps.classify.outputs.reason }}
@@ -63,6 +68,7 @@ jobs:
           INPUT_WEB: ${{ inputs.run_web_preview }}
           INPUT_ANDROID: ${{ inputs.run_android }}
           INPUT_DESKTOP: ${{ inputs.run_desktop_package }}
+          INPUT_RUST_HUB: ${{ inputs.run_rust_hub }}
         run: node scripts/ci-classify-changes.mjs
 
   core-verify:
@@ -208,9 +214,38 @@ jobs:
             release/*.blockmap
             release/latest*.yml
 
+  rust-hub:
+    name: Rust Hub Verify (Cargo & Dual-Stack Parity)
+    needs: changes
+    if: ${{ success() && needs.changes.outputs.run_rust_hub == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/botark-hub/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/botark-hub/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Cargo test (--locked)
+        working-directory: rust/botark-hub
+        run: cargo test --locked
+      - name: Build botark-hub binary (--locked)
+        working-directory: rust/botark-hub
+        run: cargo build --locked --bin botark-hub
+      - name: Dual-stack Hub parity verification (ephemeral loopback)
+        run: node --experimental-strip-types tests/rust-hub-compat/run-rust-parity.mjs --bin-path rust/botark-hub/target/debug/botark-hub
+
   ci-gate:
     name: CI Gate
-    needs: [changes, core-verify, web-preview, android, package]
+    needs: [changes, core-verify, web-preview, android, package, rust-hub]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -221,10 +256,12 @@ jobs:
           RES_WEB: ${{ needs.web-preview.result }}
           RES_ANDROID: ${{ needs.android.result }}
           RES_PACKAGE: ${{ needs.package.result }}
+          RES_RUST_HUB: ${{ needs.rust-hub.result }}
           RUN_WEB: ${{ needs.changes.outputs.run_web }}
           RUN_SITE: ${{ needs.changes.outputs.run_site }}
           RUN_ANDROID: ${{ needs.changes.outputs.run_android }}
           RUN_DESKTOP: ${{ needs.changes.outputs.run_desktop_package }}
+          RUN_RUST_HUB: ${{ needs.changes.outputs.run_rust_hub }}
           SHOULD_RUN_SCHEDULE: ${{ needs.changes.outputs.should_run_schedule }}
           FAIL_CLOSED: ${{ needs.changes.outputs.fail_closed }}
           REASON: ${{ needs.changes.outputs.reason }}
@@ -273,19 +310,20 @@ jobs:
           require_bool "run_site" "$RUN_SITE"
           require_bool "run_android" "$RUN_ANDROID"
           require_bool "run_desktop_package" "$RUN_DESKTOP"
+          require_bool "run_rust_hub" "$RUN_RUST_HUB"
           require_bool "should_run_schedule" "$SHOULD_RUN_SCHEDULE"
           require_bool "fail_closed" "$FAIL_CLOSED"
 
           if [ "$FAIL_CLOSED" = "true" ]; then
-            if [ "$RUN_WEB" != "true" ] || [ "$RUN_SITE" != "true" ] || [ "$RUN_ANDROID" != "true" ] || [ "$RUN_DESKTOP" != "true" ]; then
-              echo "::error::Fail-closed invariant violated: fail_closed=true requires all layers enabled (web=$RUN_WEB site=$RUN_SITE android=$RUN_ANDROID desktop=$RUN_DESKTOP)"
+            if [ "$RUN_WEB" != "true" ] || [ "$RUN_SITE" != "true" ] || [ "$RUN_ANDROID" != "true" ] || [ "$RUN_DESKTOP" != "true" ] || [ "$RUN_RUST_HUB" != "true" ]; then
+              echo "::error::Fail-closed invariant violated: fail_closed=true requires all layers enabled (web=$RUN_WEB site=$RUN_SITE android=$RUN_ANDROID desktop=$RUN_DESKTOP rustHub=$RUN_RUST_HUB)"
               fail=1
             fi
           fi
 
           if [ "$SHOULD_RUN_SCHEDULE" = "true" ]; then
-            if [ "$RUN_WEB" != "true" ] || [ "$RUN_SITE" != "true" ] || [ "$RUN_ANDROID" != "true" ] || [ "$RUN_DESKTOP" != "true" ]; then
-              echo "::error::Schedule invariant violated: should_run_schedule=true requires all layers enabled (web=$RUN_WEB site=$RUN_SITE android=$RUN_ANDROID desktop=$RUN_DESKTOP)"
+            if [ "$RUN_WEB" != "true" ] || [ "$RUN_SITE" != "true" ] || [ "$RUN_ANDROID" != "true" ] || [ "$RUN_DESKTOP" != "true" ] || [ "$RUN_RUST_HUB" != "true" ]; then
+              echo "::error::Schedule invariant violated: should_run_schedule=true requires all layers enabled (web=$RUN_WEB site=$RUN_SITE android=$RUN_ANDROID desktop=$RUN_DESKTOP rustHub=$RUN_RUST_HUB)"
               fail=1
             fi
           fi
@@ -301,6 +339,7 @@ jobs:
           check_conditional "Web-First Preview & Site Check" "$NEED_WEB" "$RES_WEB"
           check_conditional "Android build & unit tests" "$RUN_ANDROID" "$RES_ANDROID"
           check_conditional "Package (macos/windows/ubuntu)" "$RUN_DESKTOP" "$RES_PACKAGE"
+          check_conditional "Rust Hub Verify (Cargo & Dual-Stack Parity)" "$RUN_RUST_HUB" "$RES_RUST_HUB"
 
           {
             echo "### BotArk CI Gate Summary (Fail-Closed Layered CI)"
@@ -313,6 +352,7 @@ jobs:
             echo "| Web-First Preview & Site Check | \`$NEED_WEB\` (web=\`$RUN_WEB\`, site=\`$RUN_SITE\`) | \`$RES_WEB\` |"
             echo "| Android build & unit tests | \`$RUN_ANDROID\` | \`$RES_ANDROID\` |"
             echo "| Package (3 OS) | \`$RUN_DESKTOP\` | \`$RES_PACKAGE\` |"
+            echo "| Rust Hub Verify (Cargo & Dual-Stack Parity) | \`$RUN_RUST_HUB\` | \`$RES_RUST_HUB\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           [ "$fail" -eq 0 ]

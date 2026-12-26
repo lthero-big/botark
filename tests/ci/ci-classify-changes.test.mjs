@@ -44,7 +44,45 @@ test('pure Web/UI renderer changes run web-preview only (skip Android & Desktop 
   assert.equal(res.run_site, false)
   assert.equal(res.run_android, false)
   assert.equal(res.run_desktop_package, false)
+  assert.equal(res.run_rust_hub, false)
   assert.equal(res.fail_closed, false)
+})
+
+test('pure Rust Hub path changes run rust-hub only (skip Web, Site, Android & 3-OS Desktop Package)', () => {
+  for (const files of [
+    ['rust/botark-hub/src/server.rs', 'rust/botark-hub/Cargo.lock'],
+    ['tests/rust-hub-compat/verify-hub-parity.mjs'],
+    ['scripts/rust-hub-lab/rollback-drill.sh']
+  ]) {
+    const res = classifyEvent({
+      eventName: 'pull_request',
+      headRef: 'feat/rhea-630-rust-hub',
+      files
+    })
+    assert.equal(res.run_rust_hub, true, JSON.stringify(files))
+    assert.equal(res.run_web, false, JSON.stringify(files))
+    assert.equal(res.run_site, false, JSON.stringify(files))
+    assert.equal(res.run_android, false, JSON.stringify(files))
+    assert.equal(res.run_desktop_package, false, JSON.stringify(files))
+    assert.equal(res.fail_closed, false, JSON.stringify(files))
+  }
+})
+
+test('unrelated docs, brand icons, site, android, and non-Rust paths do NOT trigger rust-hub', () => {
+  for (const files of [
+    ['docs/README.md'],
+    ['build/icon.png', 'build/icon.ico', 'build/icon.icns'],
+    ['site/index.html'],
+    ['android/BotArk/app/src/main/java/com/qybaihe/botark/MainActivity.kt'],
+    ['src/main/grok/client.ts', 'tests/hub-security/access.test.mjs']
+  ]) {
+    const res = classifyEvent({
+      eventName: 'pull_request',
+      headRef: 'feat/non-rust',
+      files
+    })
+    assert.equal(res.run_rust_hub, false, JSON.stringify(files))
+  }
 })
 
 test('pure site changes run site build only (skip Android & Desktop Package)', () => {
@@ -128,6 +166,19 @@ test('PR labels ci:package-desktop and ci:full force expected layers', () => {
   assert.equal(full.run_site, true)
   assert.equal(full.run_android, true)
   assert.equal(full.run_desktop_package, true)
+  assert.equal(full.run_rust_hub, true)
+
+  const rustOnly = classifyEvent({
+    eventName: 'pull_request',
+    headRef: 'feat/small-doc',
+    labels: ['ci:rust'],
+    files: ['docs/README.md']
+  })
+  assert.equal(rustOnly.run_rust_hub, true)
+  assert.equal(rustOnly.run_web, false)
+  assert.equal(rustOnly.run_site, false)
+  assert.equal(rustOnly.run_android, false)
+  assert.equal(rustOnly.run_desktop_package, false)
 })
 
 test('integration/*, rc/*, and release/* branches force full cross-platform checks', () => {
@@ -141,10 +192,11 @@ test('integration/*, rc/*, and release/* branches force full cross-platform chec
     assert.equal(res.run_site, true, branch)
     assert.equal(res.run_android, true, branch)
     assert.equal(res.run_desktop_package, true, branch)
+    assert.equal(res.run_rust_hub, true, branch)
   }
 })
 
-test('workflow_dispatch honors explicit boolean inputs', () => {
+test('workflow_dispatch honors explicit boolean inputs (run_rust_hub defaults to false)', () => {
   const res = classifyEvent({
     eventName: 'workflow_dispatch',
     dispatchInputs: {
@@ -157,7 +209,19 @@ test('workflow_dispatch honors explicit boolean inputs', () => {
   assert.equal(res.run_site, false)
   assert.equal(res.run_android, true)
   assert.equal(res.run_desktop_package, true)
+  assert.equal(res.run_rust_hub, false)
   assert.equal(res.fail_closed, false)
+
+  const rustDispatch = classifyEvent({
+    eventName: 'workflow_dispatch',
+    dispatchInputs: {
+      run_web_preview: 'false',
+      run_rust_hub: 'true'
+    }
+  })
+  assert.equal(rustDispatch.run_rust_hub, true)
+  assert.equal(rustDispatch.run_web, false)
+  assert.equal(rustDispatch.run_desktop_package, false)
 })
 
 test('schedule runs full regression only when main had commits within 24h, skips when idle, fail-closes on error', () => {
@@ -177,6 +241,7 @@ test('schedule runs full regression only when main had commits within 24h, skips
   assert.equal(active.run_desktop_package, true)
   assert.equal(active.run_android, true)
   assert.equal(active.run_web, true)
+  assert.equal(active.run_rust_hub, true)
   assert.equal(active.fail_closed, false)
 
   const idle = classifyEvent({
@@ -188,6 +253,7 @@ test('schedule runs full regression only when main had commits within 24h, skips
   assert.equal(idle.run_desktop_package, false)
   assert.equal(idle.run_android, false)
   assert.equal(idle.run_web, false)
+  assert.equal(idle.run_rust_hub, false)
 
   const errored = classifyEvent({
     eventName: 'schedule',
@@ -197,6 +263,7 @@ test('schedule runs full regression only when main had commits within 24h, skips
   assert.equal(errored.should_run_schedule, true)
   assert.equal(errored.run_desktop_package, true)
   assert.equal(errored.run_android, true)
+  assert.equal(errored.run_rust_hub, true)
   assert.equal(errored.fail_closed, true)
 })
 
@@ -209,6 +276,7 @@ test('fail-closed fallback enables all layers on API error, 0 files, >=300 files
   assert.equal(apiErr.run_desktop_package, true)
   assert.equal(apiErr.run_android, true)
   assert.equal(apiErr.run_web, true)
+  assert.equal(apiErr.run_rust_hub, true)
 
   const zeroFiles = classifyEvent({ eventName: 'pull_request', files: [] })
   assert.equal(zeroFiles.fail_closed, true)
@@ -242,6 +310,7 @@ test('formatGitHubOutputs emits clean single-line key=value pairs', () => {
   assert.match(formatted, /^run_web=true$/m)
   assert.match(formatted, /^run_android=false$/m)
   assert.match(formatted, /^run_desktop_package=false$/m)
+  assert.match(formatted, /^run_rust_hub=false$/m)
   assert.match(formatted, /^fail_closed=false$/m)
 })
 
@@ -256,6 +325,7 @@ test('workflow/classifier changes trigger full cross-platform verification, whil
     assert.equal(res.run_site, true, wfFile)
     assert.equal(res.run_android, true, wfFile)
     assert.equal(res.run_desktop_package, true, wfFile)
+    assert.equal(res.run_rust_hub, true, wfFile)
     assert.equal(res.should_run_schedule, false, wfFile)
     assert.equal(res.fail_closed, false, wfFile)
     assert.match(res.reason, /workflow_changed_full_verify/)
@@ -348,10 +418,22 @@ test('resolveEventFromEnv handles PR, push GITHUB_REF_NAME, schedule, and malfor
   )
   assert.equal(missingRepoSchedule.should_run_schedule, true)
   assert.equal(missingRepoSchedule.run_desktop_package, true)
+  assert.equal(missingRepoSchedule.run_rust_hub, true)
   assert.equal(missingRepoSchedule.fail_closed, true)
+
+  const rustDispatchEnv = resolveEventFromEnv({
+    EVENT_NAME: 'workflow_dispatch',
+    INPUT_WEB: 'false',
+    INPUT_ANDROID: 'false',
+    INPUT_DESKTOP: 'false',
+    INPUT_RUST_HUB: 'true'
+  })
+  assert.equal(rustDispatchEnv.run_rust_hub, true)
+  assert.equal(rustDispatchEnv.run_web, false)
+  assert.equal(rustDispatchEnv.run_desktop_package, false)
 })
 
-test('ci.yml structure removes transition verify bridge, wires changes + schedule, and keeps required check names', () => {
+test('ci.yml structure removes transition verify bridge, wires changes + schedule + rust-hub, and keeps required check names', () => {
   const ciYaml = readFileSync(resolve(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8')
 
   // Transition bridge job removed
@@ -363,6 +445,16 @@ test('ci.yml structure removes transition verify bridge, wires changes + schedul
   assert.match(ciYaml, /name:\s*CI Gate/)
   assert.match(ciYaml, /name:\s*Web-First Preview & Site Check/)
   assert.match(ciYaml, /name:\s*Android build & unit tests/)
+  assert.match(ciYaml, /name:\s*Rust Hub Verify \(Cargo & Dual-Stack Parity\)/)
+
+  // Rust Hub path-triggered job wiring
+  assert.match(ciYaml, /run_rust_hub:\s*\$\{\{\s*steps\.classify\.outputs\.run_rust_hub\s*\}\}/)
+  assert.match(ciYaml, /INPUT_RUST_HUB:\s*\$\{\{\s*inputs\.run_rust_hub\s*\}\}/)
+  assert.match(ciYaml, /if:\s*\$\{\{\s*success\(\) && needs\.changes\.outputs\.run_rust_hub == 'true'\s*\}\}/)
+  assert.match(ciYaml, /cargo test --locked/)
+  assert.match(ciYaml, /cargo build --locked --bin botark-hub/)
+  assert.match(ciYaml, /tests\/rust-hub-compat\/run-rust-parity\.mjs --bin-path rust\/botark-hub\/target\/debug\/botark-hub/)
+  assert.match(ciYaml, /needs:\s*\[changes, core-verify, web-preview, android, package, rust-hub\]/)
 
   // Triggers, permissions, concurrency
   assert.match(ciYaml, /pull-requests:\s*read/)
@@ -398,10 +490,12 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
     RES_WEB: 'success',
     RES_ANDROID: 'success',
     RES_PACKAGE: 'success',
+    RES_RUST_HUB: 'success',
     RUN_WEB: 'true',
     RUN_SITE: 'true',
     RUN_ANDROID: 'true',
     RUN_DESKTOP: 'true',
+    RUN_RUST_HUB: 'true',
     SHOULD_RUN_SCHEDULE: 'false',
     FAIL_CLOSED: 'false',
     REASON: 'test'
@@ -434,12 +528,14 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
       RUN_SITE: 'false',
       RUN_ANDROID: 'false',
       RUN_DESKTOP: 'false',
+      RUN_RUST_HUB: 'false',
       RES_WEB: 'success',
       RES_ANDROID: 'skipped',
-      RES_PACKAGE: 'skipped'
+      RES_PACKAGE: 'skipped',
+      RES_RUST_HUB: 'skipped'
     }).status,
     0,
-    'web-only PR with android & package skipped must pass'
+    'web-only PR with android, package & rust-hub skipped must pass'
   )
   assert.equal(
     runGate({
@@ -447,9 +543,26 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
       RUN_SITE: 'false',
       RUN_ANDROID: 'false',
       RUN_DESKTOP: 'false',
+      RUN_RUST_HUB: 'true',
       RES_WEB: 'skipped',
       RES_ANDROID: 'skipped',
       RES_PACKAGE: 'skipped',
+      RES_RUST_HUB: 'success'
+    }).status,
+    0,
+    'pure Rust PR with web/android/package skipped and rust-hub succeeded must pass'
+  )
+  assert.equal(
+    runGate({
+      RUN_WEB: 'false',
+      RUN_SITE: 'false',
+      RUN_ANDROID: 'false',
+      RUN_DESKTOP: 'false',
+      RUN_RUST_HUB: 'false',
+      RES_WEB: 'skipped',
+      RES_ANDROID: 'skipped',
+      RES_PACKAGE: 'skipped',
+      RES_RUST_HUB: 'skipped',
       REASON: 'pure_brand_icons_asset_check_only(files=3)'
     }).status,
     0,
@@ -463,7 +576,7 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
 
   // Fail-closed rejection cases (MUST exit non-zero)
   const mustFailCases = [
-    ['changes failure', { RES_CHANGES: 'failure', RES_WEB: 'skipped', RES_ANDROID: 'skipped', RES_PACKAGE: 'skipped' }],
+    ['changes failure', { RES_CHANGES: 'failure', RES_WEB: 'skipped', RES_ANDROID: 'skipped', RES_PACKAGE: 'skipped', RES_RUST_HUB: 'skipped' }],
     ['changes cancelled', { RES_CHANGES: 'cancelled' }],
     ['core-verify failure', { RES_CORE: 'failure' }],
     ['core-verify cancelled', { RES_CORE: 'cancelled' }],
@@ -475,12 +588,20 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
     ['triggered android cancelled', { RUN_ANDROID: 'true', RES_ANDROID: 'cancelled' }],
     ['triggered package failure (e.g. 1 of 3 OS failed)', { RUN_DESKTOP: 'true', RES_PACKAGE: 'failure' }],
     ['triggered package skipped', { RUN_DESKTOP: 'true', RES_PACKAGE: 'skipped' }],
+    ['triggered rust-hub skipped (false green attempt)', { RUN_RUST_HUB: 'true', RES_RUST_HUB: 'skipped' }],
+    ['triggered rust-hub failure', { RUN_RUST_HUB: 'true', RES_RUST_HUB: 'failure' }],
+    ['triggered rust-hub cancelled', { RUN_RUST_HUB: 'true', RES_RUST_HUB: 'cancelled' }],
+    ['non-triggered rust-hub failed abnormally', { RUN_RUST_HUB: 'false', RES_RUST_HUB: 'failure' }],
     ['non-triggered android failed abnormally', { RUN_ANDROID: 'false', RES_ANDROID: 'failure' }],
     ['non-triggered package cancelled abnormally', { RUN_DESKTOP: 'false', RES_PACKAGE: 'cancelled' }],
     ['empty RUN_DESKTOP output must not fall through to skipped', { RUN_DESKTOP: '', RES_PACKAGE: 'skipped' }],
+    ['empty RUN_RUST_HUB output must not fall through to skipped', { RUN_RUST_HUB: '', RES_RUST_HUB: 'skipped' }],
     ['malformed RUN_ANDROID output', { RUN_ANDROID: 'yes', RES_ANDROID: 'skipped' }],
-    ['fail_closed=true with a layer disabled violates invariant', { FAIL_CLOSED: 'true', RUN_DESKTOP: 'false', RES_PACKAGE: 'skipped' }],
-    ['should_run_schedule=true with a layer disabled violates invariant', { SHOULD_RUN_SCHEDULE: 'true', RUN_ANDROID: 'false', RES_ANDROID: 'skipped' }]
+    ['malformed RUN_RUST_HUB output', { RUN_RUST_HUB: 'yes', RES_RUST_HUB: 'skipped' }],
+    ['fail_closed=true with desktop disabled violates invariant', { FAIL_CLOSED: 'true', RUN_DESKTOP: 'false', RES_PACKAGE: 'skipped' }],
+    ['fail_closed=true with rust-hub disabled violates invariant', { FAIL_CLOSED: 'true', RUN_RUST_HUB: 'false', RES_RUST_HUB: 'skipped' }],
+    ['should_run_schedule=true with android disabled violates invariant', { SHOULD_RUN_SCHEDULE: 'true', RUN_ANDROID: 'false', RES_ANDROID: 'skipped' }],
+    ['should_run_schedule=true with rust-hub disabled violates invariant', { SHOULD_RUN_SCHEDULE: 'true', RUN_RUST_HUB: 'false', RES_RUST_HUB: 'skipped' }]
   ]
 
   for (const [label, overrides] of mustFailCases) {
