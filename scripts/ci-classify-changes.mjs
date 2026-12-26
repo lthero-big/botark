@@ -41,12 +41,15 @@ const ANDROID_PATH_RE = /^(android\/|scripts\/android-version\.mjs$|package\.jso
 const DESKTOP_PACKAGE_PATH_RE =
   /^(electron-builder\.config\.cjs$|electron\.vite\.config\.ts$|tsconfig\.node\.json$|src\/main\/(index|updater|appIcon|portableDataDir|webContentsViewManager|settingsMenu)\.ts$|src\/preload\/|resources\/|package\.json$|package-lock\.json$|\.github\/workflows\/ci\.yml$|scripts\/ci-classify-changes\.mjs$)/
 
+const RUST_HUB_PATH_RE = /^(rust\/|tests\/rust-hub-compat\/|scripts\/rust-hub-lab\/)/
+
 function makeFullResult(reason, extra = {}) {
   return {
     run_web: true,
     run_site: true,
     run_android: true,
     run_desktop_package: true,
+    run_rust_hub: true,
     should_run_schedule: extra.should_run_schedule ?? false,
     fail_closed: extra.fail_closed ?? false,
     reason
@@ -94,6 +97,7 @@ export function classifyChangedFiles(files, options = {}) {
   const forceDesktop = labelSet.has('ci:package-desktop')
   const forceAndroid = labelSet.has('ci:android')
   const forceWeb = labelSet.has('ci:web')
+  const forceRustHub = labelSet.has('ci:rust')
 
   const matchAny = (re) => normalizedFiles.some((f) => re.test(f))
 
@@ -109,17 +113,19 @@ export function classifyChangedFiles(files, options = {}) {
   const runDesktopPackage =
     forceDesktop ||
     normalizedFiles.some((f) => !PURE_BUILD_ICON_RE.test(f) && DESKTOP_PACKAGE_PATH_RE.test(f))
+  const runRustHub = forceRustHub || matchAny(RUST_HUB_PATH_RE)
 
   const onlyBuildIcons = normalizedFiles.every((f) => PURE_BUILD_ICON_RE.test(f))
   const reason = onlyBuildIcons
     ? `pure_brand_icons_asset_check_only(files=${normalizedFiles.length})`
-    : `files=${normalizedFiles.length},web=${runWeb},site=${runSite},android=${runAndroid},desktop=${runDesktopPackage}`
+    : `files=${normalizedFiles.length},web=${runWeb},site=${runSite},android=${runAndroid},desktop=${runDesktopPackage},rustHub=${runRustHub}`
 
   return {
     run_web: runWeb,
     run_site: runSite,
     run_android: runAndroid,
     run_desktop_package: runDesktopPackage,
+    run_rust_hub: runRustHub,
     should_run_schedule: false,
     fail_closed: false,
     reason
@@ -150,14 +156,16 @@ export function classifyEvent(context) {
     const runWeb = toBool(dispatchInputs.run_web_preview, true)
     const runAndroid = toBool(dispatchInputs.run_android, false)
     const runDesktop = toBool(dispatchInputs.run_desktop_package, false)
+    const runRustHub = toBool(dispatchInputs.run_rust_hub, false)
     return {
       run_web: runWeb,
       run_site: runWeb,
       run_android: runAndroid,
       run_desktop_package: runDesktop,
+      run_rust_hub: runRustHub,
       should_run_schedule: false,
       fail_closed: false,
-      reason: `workflow_dispatch(web=${runWeb},android=${runAndroid},desktop=${runDesktop})`
+      reason: `workflow_dispatch(web=${runWeb},android=${runAndroid},desktop=${runDesktop},rustHub=${runRustHub})`
     }
   }
 
@@ -185,6 +193,7 @@ export function classifyEvent(context) {
       run_site: false,
       run_android: false,
       run_desktop_package: false,
+      run_rust_hub: false,
       should_run_schedule: false,
       fail_closed: false,
       reason: 'schedule_no_commits_24h'
@@ -213,6 +222,7 @@ export function formatGitHubOutputs(result) {
     `run_site=${Boolean(result.run_site)}`,
     `run_android=${Boolean(result.run_android)}`,
     `run_desktop_package=${Boolean(result.run_desktop_package)}`,
+    `run_rust_hub=${Boolean(result.run_rust_hub)}`,
     `should_run_schedule=${Boolean(result.should_run_schedule)}`,
     `fail_closed=${Boolean(result.fail_closed)}`,
     `reason=${String(result.reason).replace(/[\r\n]+/g, ' ')}`
@@ -252,7 +262,8 @@ export function resolveEventFromEnv(env = process.env, options = {}) {
       dispatchInputs: {
         run_web_preview: env.INPUT_WEB,
         run_android: env.INPUT_ANDROID,
-        run_desktop_package: env.INPUT_DESKTOP
+        run_desktop_package: env.INPUT_DESKTOP,
+        run_rust_hub: env.INPUT_RUST_HUB
       }
     })
   }

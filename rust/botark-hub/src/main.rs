@@ -1,0 +1,509 @@
+//! BotArk Standalone Rust Hub CLI & Daemon (`botark-hub`).
+//!
+//! Subcommands:
+//! - `serve` (default): starts the Tokio + Axum Rust Hub server (strict loopback bind by default,
+//!   optional `--web-dist <dir>` same-origin static SPA mount, AES-256-GCM + HKDF TZ2B storage).
+//! - `migrate`: idempotently migrates a synthetic TS 5-file encrypted directory into a Rust
+//!   storage backend (`encrypted-files` or `sqlite`) with digest & decryption verification.
+//! - `export`: exports a Rust storage backend back to a TS-compatible 5-file encrypted directory
+//!   for lossless rollback.
+
+use botark_hub::crypto::decode_master_key;
+use botark_hub::delegation::DelegationEngine;
+use botark_hub::hub_state::{HubConfig, HubEngine, DEFAULT_ACCESS_TTL_MS};
+use botark_hub::security::{assert_safe_bind_policy, is_loopback_host};
+use botark_hub::server::{build_router, AppState};
+use botark_hub::storage::{
+    export_backend_to_ts_dir, migrate_ts_dir_to_backend, EncryptedFileStorageBackend,
+    SqliteStorageBackend, StorageBackend,
+};
+use clap::{Parser, Subcommand};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+#[derive(Parser, Debug)]
+#[command(name = "botark-hub", version, about = "BotArk Standalone Rust Hub Core Server")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    /// Optional KEY=VALUE environment file (loaded without overriding existing env vars)
+    #[arg(long)]
+    env_file: Option<PathBuf>,
+
+    /// Bind host (default 127.0.0.1; non-loopback rejected unless --allow-non-loopback)
+    #[arg(long)]
+    host: Option<String>,
+
+    /// Bind port (default 18851; 0 for ephemeral)
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// Optional secondary same-origin bind port (e.g. 18852) serving the identical Axum router
+    #[arg(long, alias = "proxy-port")]
+    web_port: Option<u16>,
+
+    /// Data directory for encrypted state persistence
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Optional built Web dist directory to mount same-origin with SPA fallback
+    #[arg(long)]
+    web_dist: Option<PathBuf>,
+
+    /// Storage backend: encrypted-files (default) | sqlite
+    #[arg(long)]
+    storage_backend: Option<String>,
+
+    /// Explicitly permit non-loopback bind (fail-closed by default)
+    #[arg(long, default_value_t = false)]
+    allow_non_loopback: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Start the Rust Hub HTTP/WS server
+    Serve {
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long, alias = "proxy-port")]
+        web_port: Option<u16>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        web_dist: Option<PathBuf>,
+        #[arg(long)]
+        storage_backend: Option<String>,
+        #[arg(long, default_value_t = false)]
+        allow_non_loopback: bool,
+    },
+    /// Idempotently migrate a synthetic TS 5-file encrypted data directory into Rust Hub storage
+    Migrate {
+        #[arg(long)]
+        from_ts_dir: PathBuf,
+        #[arg(long)]
+        to_dir: PathBuf,
+        #[arg(long, default_value = "sqlite")]
+        to_backend: String,
+        #[arg(long, env = "BOTARK_HUB_MASTER_KEY")]
+        master_key: String,
+        #[arg(long, env = "BOTARK_HUB_ID", default_value = "hub-152-lab")]
+        hub_id: String,
+    },
+    /// Lossless rollback export from Rust Hub storage back to TS 5-file encrypted format
+    Export {
+        #[arg(long)]
+        from_dir: PathBuf,
+        #[arg(long, default_value = "sqlite")]
+        from_backend: String,
+        #[arg(long)]
+        to_ts_dir: PathBuf,
+        #[arg(long, env = "BOTARK_HUB_MASTER_KEY")]
+        master_key: String,
+        #[arg(long, env = "BOTARK_HUB_ID", default_value = "hub-152-lab")]
+        hub_id: String,
+    },
+}
+
+fn load_env_file(path: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().to_string();
+            let mut val = v.trim().to_string();
+            if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+            {
+                val = val[1..val.len() - 1].to_string();
+            }
+            if !key.is_empty() {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
+
+fn env_or(file_env: &HashMap<String, String>, key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| file_env.get(key).cloned().filter(|s| !s.is_empty()))
+}
+
+fn build_backend(
+    backend_kind: &str,
+    dir: &Path,
+    master_key: &str,
+    hub_id: &str,
+) -> Result<Arc<dyn StorageBackend>, String> {
+    match backend_kind.trim().to_ascii_lowercase().as_str() {
+        "encrypted-files" | "files" => {
+            let b = EncryptedFileStorageBackend::new(dir, master_key, hub_id)
+                .map_err(|e| e.to_string())?;
+            Ok(Arc::new(b))
+        }
+        "sqlite" => {
+            let b = SqliteStorageBackend::new(dir, master_key, hub_id)
+                .map_err(|e| e.to_string())?;
+            Ok(Arc::new(b))
+        }
+        other => Err(format!(
+            "Unsupported storage backend '{}' (expected encrypted-files | sqlite)",
+            other
+        )),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Some(Commands::Migrate {
+            from_ts_dir,
+            to_dir,
+            to_backend,
+            master_key,
+            hub_id,
+        }) => {
+            let target = match build_backend(&to_backend, &to_dir, &master_key, &hub_id) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[botark-hub migrate] FATAL: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            match migrate_ts_dir_to_backend(&from_ts_dir, target.as_ref(), &master_key, &hub_id) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[botark-hub migrate] FAILED: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Commands::Export {
+            from_dir,
+            from_backend,
+            to_ts_dir,
+            master_key,
+            hub_id,
+        }) => {
+            let source = match build_backend(&from_backend, &from_dir, &master_key, &hub_id) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[botark-hub export] FATAL: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            match export_backend_to_ts_dir(source.as_ref(), &to_ts_dir, &master_key, &hub_id) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[botark-hub export] FAILED: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Commands::Serve {
+            env_file,
+            host,
+            port,
+            web_port,
+            data_dir,
+            web_dist,
+            storage_backend,
+            allow_non_loopback,
+        }) => {
+            run_serve(
+                env_file,
+                host,
+                port,
+                web_port,
+                data_dir,
+                web_dist,
+                storage_backend,
+                allow_non_loopback,
+            )
+            .await;
+        }
+        None => {
+            run_serve(
+                cli.env_file,
+                cli.host,
+                cli.port,
+                cli.web_port,
+                cli.data_dir,
+                cli.web_dist,
+                cli.storage_backend,
+                cli.allow_non_loopback,
+            )
+            .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_serve(
+    env_file: Option<PathBuf>,
+    host_arg: Option<String>,
+    port_arg: Option<u16>,
+    proxy_port_arg: Option<u16>,
+    data_dir_arg: Option<PathBuf>,
+    web_dist_arg: Option<PathBuf>,
+    storage_backend_arg: Option<String>,
+    allow_non_loopback: bool,
+) {
+    let file_env = env_file
+        .as_deref()
+        .map(load_env_file)
+        .unwrap_or_default();
+
+    let host = host_arg
+        .or_else(|| env_or(&file_env, "BOTARK_HUB_HOST"))
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = port_arg.unwrap_or_else(|| {
+        env_or(&file_env, "BOTARK_HUB_PORT")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(18851)
+    });
+    let proxy_port = proxy_port_arg
+        .or_else(|| env_or(&file_env, "BOTARK_WEB_PORT").and_then(|s| s.parse().ok()))
+        .or_else(|| env_or(&file_env, "BOTARK_PROXY_PORT").and_then(|s| s.parse().ok()));
+
+    if let Err(e) = assert_safe_bind_policy(&host, allow_non_loopback) {
+        eprintln!("[botark-hub] FATAL: {}", e.message);
+        std::process::exit(1);
+    }
+    if !is_loopback_host(&host) && !allow_non_loopback {
+        eprintln!(
+            "[botark-hub] FATAL: refusing non-loopback host \"{}\"",
+            host
+        );
+        std::process::exit(1);
+    }
+
+    let master_key = match env_or(&file_env, "BOTARK_HUB_MASTER_KEY") {
+        Some(k) if decode_master_key(&k).is_ok() => k,
+        _ => {
+            eprintln!("[botark-hub] FATAL: BOTARK_HUB_MASTER_KEY must be set to a 32-byte base64url AES-256-GCM key");
+            std::process::exit(1);
+        }
+    };
+    let bootstrap_token = match env_or(&file_env, "BOTARK_HUB_BOOTSTRAP_TOKEN") {
+        Some(t) if t.len() >= 16 => t,
+        _ => {
+            eprintln!("[botark-hub] FATAL: BOTARK_HUB_BOOTSTRAP_TOKEN must be set (>= 16 chars)");
+            std::process::exit(1);
+        }
+    };
+
+    let hub_id = env_or(&file_env, "BOTARK_HUB_ID").unwrap_or_else(|| "hub-rust-lab".to_string());
+    let data_dir = data_dir_arg
+        .or_else(|| env_or(&file_env, "BOTARK_HUB_DATA_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("./botark-rust-hub-data"));
+    let web_dist_dir = web_dist_arg
+        .or_else(|| env_or(&file_env, "BOTARK_WEB_DIST").map(PathBuf::from));
+    let backend_kind = storage_backend_arg
+        .or_else(|| env_or(&file_env, "BOTARK_HUB_STORAGE_BACKEND"))
+        .unwrap_or_else(|| "encrypted-files".to_string());
+
+    let storage = match build_backend(&backend_kind, &data_dir, &master_key, &hub_id) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[botark-hub] FATAL: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let build_commit = env_or(&file_env, "BOTARK_BUILD_COMMIT")
+        .unwrap_or_else(|| option_env!("BOTARK_BUILD_COMMIT").unwrap_or("rust-dev").to_string());
+    let access_ttl_ms = env_or(&file_env, "BOTARK_HUB_ACCESS_TTL_MS")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_ACCESS_TTL_MS)
+        .clamp(60_000, DEFAULT_ACCESS_TTL_MS);
+
+    let mut allowed_origins = vec![
+        format!("http://{}:{}", host, port),
+        format!("http://localhost:{}", port),
+        "https://netcup-de.tail416d55.ts.net:8443".to_string(),
+    ];
+    if let Some(pp) = proxy_port {
+        allowed_origins.push(format!("http://{}:{}", host, pp));
+        allowed_origins.push(format!("http://localhost:{}", pp));
+    }
+    if let Some(extra) = env_or(&file_env, "BOTARK_ALLOWED_ORIGINS") {
+        for item in extra.split(',') {
+            let trimmed = item.trim().trim_end_matches('/');
+            if !trimmed.is_empty() && trimmed != "*" && trimmed != "null" {
+                allowed_origins.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let config = HubConfig {
+        hub_id: hub_id.clone(),
+        bootstrap_token,
+        master_key_base64url: master_key,
+        build_commit: build_commit.clone(),
+        deployment_mode: env_or(&file_env, "BOTARK_DEPLOYMENT_MODE")
+            .unwrap_or_else(|| "152_isolated_rust_hub_lab".to_string()),
+        access_ttl_ms,
+        allow_self_registration: env_or(&file_env, "BOTARK_HUB_ALLOW_SELF_REGISTER").as_deref()
+            == Some("true"),
+        require_replay_headers: env_or(&file_env, "BOTARK_HUB_REQUIRE_REPLAY").as_deref()
+            != Some("false"),
+        allow_loopback_connectors: env_or(&file_env, "BOTARK_HUB_ALLOW_LOOPBACK_CONNECTORS")
+            .as_deref()
+            == Some("true"),
+        allow_synthetic_relay: env_or(&file_env, "BOTARK_HUB_ALLOW_SYNTHETIC_RELAY").as_deref()
+            == Some("true"),
+        allowed_origins,
+        web_dist_dir,
+        ..HubConfig::default()
+    };
+
+    let hub = match HubEngine::new(config, storage) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[botark-hub] FATAL: failed to initialize HubEngine: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    // Idempotent synthetic lab seeding (only when BOTARK_SEED_USERNAME + BOTARK_SEED_PASSWORD are set)
+    if let (Some(u), Some(p)) = (
+        env_or(&file_env, "BOTARK_SEED_USERNAME"),
+        env_or(&file_env, "BOTARK_SEED_PASSWORD"),
+    ) {
+        let tenant = env_or(&file_env, "BOTARK_SEED_TENANT_ID").unwrap_or_else(|| "default".into());
+        let uid = env_or(&file_env, "BOTARK_SEED_USER_ID").unwrap_or_else(|| "usr_lab_tester".into());
+        let acc = env_or(&file_env, "BOTARK_SEED_ACCOUNT_ID").unwrap_or_else(|| "acct_lab_main".into());
+        let dname = env_or(&file_env, "BOTARK_SEED_DISPLAY_NAME")
+            .unwrap_or_else(|| "BotArk Lab Tester".into());
+        match hub.seed_synthetic_lab_fixtures(&u, &p, &tenant, &uid, &acc, &dname) {
+            Ok(created) => {
+                if created {
+                    tracing::info!(username = %u, user_id = %uid, "Seeded synthetic test user & fixtures");
+                }
+            }
+            Err(e) => {
+                eprintln!("[botark-hub] FATAL: synthetic fixture seeding failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let state = AppState {
+        hub: Arc::clone(&hub),
+        delegation: DelegationEngine::new(),
+    };
+    let app = build_router(state);
+
+    let bind_addr = format!("{}:{}", host, port);
+    let listener = match TcpListener::bind(&bind_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[botark-hub] FATAL: failed to bind {}: {}", bind_addr, e);
+            std::process::exit(1);
+        }
+    };
+    let actual_addr = listener.local_addr().unwrap();
+    tracing::info!(
+        listen = %actual_addr,
+        hub_id = %hub_id,
+        build_commit = %build_commit,
+        backend = %backend_kind,
+        web_dist_mounted = hub.web_dist_mounted(),
+        "BotArk Rust Hub listening"
+    );
+
+    let secondary = if let Some(pp) = proxy_port {
+        if pp != actual_addr.port() {
+            let p_addr = format!("{}:{}", host, pp);
+            let p_listener = TcpListener::bind(&p_addr).await.unwrap_or_else(|e| {
+                eprintln!("[botark-hub] FATAL: failed to bind secondary {}: {}", p_addr, e);
+                std::process::exit(1);
+            });
+            tracing::info!(listen = %p_listener.local_addr().unwrap(), "BotArk Rust Hub secondary same-origin listener active");
+            let app_clone = app.clone();
+            Some(tokio::spawn(async move {
+                let _ = axum::serve(
+                    p_listener,
+                    app_clone.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(shutdown_signal())
+                .await;
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Err(e) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    {
+        eprintln!("[botark-hub] server error: {}", e);
+    }
+
+    if let Some(handle) = secondary {
+        handle.abort();
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

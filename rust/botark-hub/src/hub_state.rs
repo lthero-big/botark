@@ -1,0 +1,6219 @@
+//! Core BotArk Rust Hub Engine: unified auth/users, device management (22+ pagination,
+//! revocation + instant WS kick, archiving with audit preservation), pairing, WS tickets,
+//! conversations/messages/edits/physical shredding/search/pin/cursors/snapshots,
+//! multi-account workspace collaboration, 4-tuple bot directory, execution nodes,
+//! delegations, approvals, audit log, and Trust Zone 2B connectors.
+
+use crate::connectors::{
+    default_capabilities_for_provider, get_catalog_entry, ConnectorRunChunk, ConnectorVaultState,
+    EnrollConnectorInput, UpdateConnectorConfigInput,
+};
+use crate::context_governance::ContextGovernanceEngine;
+use crate::crypto::{
+    compute_key_fingerprint, decode_base64url_tolerant, generate_uuid_v7, hash_password_scrypt,
+    now_ms, random_base64url, random_hex, safe_equal_str, seal_bound_cursor, sha256_hex,
+    unseal_bound_cursor, verify_password_scrypt, verify_sync_envelope_signature,
+};
+use crate::error::{HubError, HubResult};
+use crate::models::*;
+use crate::security::{
+    assert_no_secrets, create_initial_replay_window, is_valid_entity_id, is_valid_idempotency_key,
+    is_valid_username, verify_and_advance_replay_window, LoginFailureTracker, RateLimiter,
+    ReplayGuard, DEFAULT_HTTP_REPLAY_SKEW_MS,
+};
+use crate::storage::StorageBackend;
+use http::StatusCode;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
+use tokio::sync::mpsc;
+
+pub const DEFAULT_TENANT_ID: &str = "default";
+pub const DEFAULT_HUB_VERSION: &str = "0.27.0";
+pub const DEFAULT_PROTOCOL_VERSION: &str = "hub-protocol/1.0";
+pub const DEFAULT_MIN_CLIENT_VERSION: &str = "0.27.0";
+pub const WS_PATH: &str = "/api/hub/v1/ws";
+pub const DEFAULT_ACCESS_TTL_MS: i64 = 15 * 60 * 1000;
+pub const DEFAULT_REFRESH_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_PAIRING_TTL_MS: i64 = 5 * 60 * 1000;
+pub const DEFAULT_WS_TICKET_TTL_MS: i64 = 30 * 1000;
+pub const DEFAULT_ONLINE_HEARTBEAT_WINDOW_MS: i64 = 2 * 60 * 1000;
+pub const DEFAULT_DESKTOP_NODE_TTL_MS: i64 = 90 * 1000;
+const DEFAULT_APPROVAL_TTL_MS: i64 = 10 * 60 * 1000;
+const DEFAULT_IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const MAX_IDEMPOTENCY_ENTRIES: usize = 4096;
+const MAX_AUDIT_ENTRIES: usize = 4096;
+const MAX_TEXT_CHARS: usize = 64 * 1024;
+const DEFAULT_PULL_LIMIT: usize = 50;
+const MAX_PULL_LIMIT: usize = 200;
+
+pub const USER_AUTH_ENDPOINTS: &[&str] = &[
+    "/api/hub/v1/auth/register",
+    "/api/hub/v1/auth/login",
+    "/api/hub/v1/auth/refresh",
+    "/api/hub/v1/auth/me",
+    "/api/hub/v1/auth/devices",
+    "/api/hub/v1/auth/devices/:deviceId/revoke",
+    "/api/hub/v1/auth/devices/:deviceId/archive",
+    "/api/hub/v1/auth/devices/archive-revoked",
+    "/api/hub/v1/auth/logout",
+];
+
+const ALLOWED_PLATFORMS: &[&str] = &["mac", "windows", "linux", "ios", "android", "web", "cli"];
+const ALLOWED_SCOPES: &[&str] = &[
+    "sync:read",
+    "sync:write",
+    "device:manage",
+    "tool:invoke",
+    "attachment:read",
+];
+const ALLOWED_BOT_PLATFORMS: &[&str] = &[
+    "meta-muse",
+    "grok",
+    "hark",
+    "dot",
+    "hermes",
+    "antigravity",
+    "cue",
+    "ds-bot",
+    "gemini",
+    "gemini-web",
+    "qwen",
+    "doubao",
+    "orca",
+    "today",
+];
+const ALLOWED_WORKSPACE_ACTIONS: &[&str] = &["DIRECTORY", "MESSAGE", "GROUP", "DELEGATE"];
+
+const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
+    "pairing.issued",
+    "pairing.completed",
+    "pairing.rejected",
+    "ws.ticket_issued",
+    "ws.connected",
+    "ws.revoked_disconnect",
+    "auth.failed",
+    "auth.expired",
+    "auth.revoked",
+    "session.refreshed",
+    "session.replay_revoked",
+    "device.revoked",
+    "stream.closed",
+    "envelope.verified",
+    "envelope.rejected",
+    "replay.blocked",
+    "rate_limited",
+    "acl.denied",
+    "secret.blocked",
+    "tool.authorized",
+    "tool.denied",
+    "attachment.authorized",
+    "attachment.denied",
+    "message.deleted",
+    "account.policy_updated",
+    "delegation.created",
+    "delegation.denied",
+    "delegation.revoked",
+    "node.status_updated",
+    "dispatch.node_offline",
+    "unknown",
+];
+
+const ALLOWED_AUDIT_REASONS: &[&str] = &[
+    "OK",
+    "UNAUTHORIZED",
+    "TOKEN_EXPIRED",
+    "DEVICE_REVOKED",
+    "PEER_MISMATCH",
+    "FINGERPRINT_MISMATCH",
+    "SIGNATURE_INVALID",
+    "REPLAY_DETECTED",
+    "RATE_LIMITED",
+    "FORBIDDEN",
+    "SECRET_REJECTED",
+    "MEMBERSHIP_REVOKED",
+    "CLIENT_CLOSED",
+    "CONTENT_SHREDDED",
+    "ACCOUNT_ISOLATED",
+    "EXECUTION_NODE_OFFLINE",
+    "AMBIGUOUS_NAME_ROUTING",
+];
+
+#[derive(Debug, Clone)]
+pub enum WsOutgoingSignal {
+    Text(String),
+    RevokeAndClose {
+        code: u16,
+        reason: String,
+        frame_json: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveWsSession {
+    pub ws_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub owner_id: String,
+    pub device_id: String,
+    pub subscribed_conversations: HashSet<String>,
+    pub tx: mpsc::UnboundedSender<WsOutgoingSignal>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HubConfig {
+    pub hub_id: String,
+    pub bootstrap_token: String,
+    pub master_key_base64url: String,
+    pub build_commit: String,
+    pub deployment_mode: String,
+    pub access_ttl_ms: i64,
+    pub allow_self_registration: bool,
+    pub require_replay_headers: bool,
+    pub allow_loopback_connectors: bool,
+    pub allow_synthetic_relay: bool,
+    pub allowed_origins: Vec<String>,
+    pub web_dist_dir: Option<std::path::PathBuf>,
+    pub pre_auth_max_requests: usize,
+    pub login_max_failures: usize,
+    pub online_heartbeat_window_ms: i64,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            hub_id: "hub-rust-local".to_string(),
+            bootstrap_token: "bootstrap-rust-hub-default-token-123456".to_string(),
+            master_key_base64url: crate::crypto::generate_master_key_base64url(),
+            build_commit: "dev".to_string(),
+            deployment_mode: "rust_hub_isolated_lab".to_string(),
+            access_ttl_ms: DEFAULT_ACCESS_TTL_MS,
+            allow_self_registration: false,
+            require_replay_headers: true,
+            allow_loopback_connectors: false,
+            allow_synthetic_relay: false,
+            allowed_origins: Vec::new(),
+            web_dist_dir: None,
+            pre_auth_max_requests: 2000,
+            login_max_failures: 5,
+            online_heartbeat_window_ms: DEFAULT_ONLINE_HEARTBEAT_WINDOW_MS,
+        }
+    }
+}
+
+pub struct HubInner {
+    pub event_log: EventLogSnapshot,
+    pub content_slots: ContentSlotsSnapshot,
+    pub security_state: SecurityStateSnapshot,
+    pub users_state: UserAuthStateSnapshot,
+    pub vault: ConnectorVaultState,
+    pub replay_guard: ReplayGuard,
+    pub auth_replay_guard: ReplayGuard,
+    pub pre_auth_limiter: RateLimiter,
+    pub device_limiter: RateLimiter,
+    pub login_failures: LoginFailureTracker,
+    pub ws_sessions: HashMap<String, ActiveWsSession>,
+    pub run_chunks: HashMap<String, ConnectorRunChunk>,
+}
+
+pub struct HubEngine {
+    pub config: HubConfig,
+    pub storage: Arc<dyn StorageBackend>,
+    pub context_governance: Arc<ContextGovernanceEngine>,
+    pub inner: RwLock<HubInner>,
+}
+
+fn normalize_tenant(tenant_id: Option<&str>) -> String {
+    tenant_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TENANT_ID)
+        .to_string()
+}
+
+fn conv_composite_key(tenant_id: &str, conversation_id: &str) -> String {
+    format!("{}::{}", tenant_id, conversation_id)
+}
+
+fn normalize_audit_action(raw: &str) -> String {
+    if ALLOWED_AUDIT_ACTIONS.contains(&raw) {
+        raw.to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn normalize_audit_reason(raw: Option<&str>) -> String {
+    if let Some(r) = raw {
+        if ALLOWED_AUDIT_REASONS.contains(&r) {
+            return r.to_string();
+        }
+        return match r {
+            "LOCAL_NODE_ONLY" | "APPROVAL_REQUIRED" | "APPROVAL_REJECTED" => {
+                "FORBIDDEN".to_string()
+            }
+            "APPROVAL_GRANTED" => "OK".to_string(),
+            _ => "OK".to_string(),
+        };
+    }
+    "OK".to_string()
+}
+
+fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<&str> = raw.trim().split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let a = parts[0].parse().ok()?;
+    let b = parts[1].parse().ok()?;
+    let c = parts[2].parse().ok()?;
+    Some((a, b, c))
+}
+
+impl HubEngine {
+    pub fn new(config: HubConfig, storage: Arc<dyn StorageBackend>) -> HubResult<Arc<Self>> {
+        let event_log = storage.load_event_log()?.unwrap_or_default();
+        let content_slots = storage.load_content_slots()?.unwrap_or_default();
+        let mut security_state = storage
+            .load_security_state()?
+            .unwrap_or_else(|| SecurityStateSnapshot::new_with_secret(random_base64url(32)));
+        if security_state.cursor_secret_base64_url.len() < 16 {
+            security_state.cursor_secret_base64_url = random_base64url(32);
+        }
+        let users_state = storage.load_users_state()?.unwrap_or_default();
+        let vault_snap = storage.load_connectors_vault()?;
+        let vault = ConnectorVaultState::new(
+            config.hub_id.clone(),
+            &config.master_key_base64url,
+            config.allow_loopback_connectors,
+            vault_snap,
+        )?;
+
+        let replay_guard = ReplayGuard::new(
+            DEFAULT_HTTP_REPLAY_SKEW_MS,
+            8192,
+            &security_state.seen_nonces,
+        );
+        let auth_replay_guard = ReplayGuard::new(
+            DEFAULT_HTTP_REPLAY_SKEW_MS,
+            8192,
+            &users_state.seen_nonces,
+        );
+        let pre_auth_limiter = RateLimiter::new(config.pre_auth_max_requests, 60_000);
+        let device_limiter = RateLimiter::new(2000, 60_000);
+        let login_failures = LoginFailureTracker::new(config.login_max_failures, 60_000);
+
+        Ok(Arc::new(Self {
+            config,
+            storage,
+            context_governance: ContextGovernanceEngine::new(),
+            inner: RwLock::new(HubInner {
+                event_log,
+                content_slots,
+                security_state,
+                users_state,
+                vault,
+                replay_guard,
+                auth_replay_guard,
+                pre_auth_limiter,
+                device_limiter,
+                login_failures,
+                ws_sessions: HashMap::new(),
+                run_chunks: HashMap::new(),
+            }),
+        }))
+    }
+
+    fn persist_event_log(&self, inner: &HubInner) -> HubResult<()> {
+        self.storage.save_event_log(&inner.event_log)
+    }
+
+    fn persist_content_slots(&self, inner: &HubInner) -> HubResult<()> {
+        self.storage.save_content_slots(&inner.content_slots)
+    }
+
+    fn persist_security_state(&self, inner: &mut HubInner) -> HubResult<()> {
+        inner.security_state.seen_nonces = inner.replay_guard.export_entries(now_ms());
+        self.storage.save_security_state(&inner.security_state)
+    }
+
+    fn persist_users_state(&self, inner: &mut HubInner) -> HubResult<()> {
+        inner.users_state.seen_nonces = inner.auth_replay_guard.export_entries(now_ms());
+        self.storage.save_users_state(&inner.users_state)
+    }
+
+    fn persist_vault(&self, inner: &HubInner) -> HubResult<()> {
+        self.storage.save_connectors_vault(&inner.vault.to_snapshot())
+    }
+
+    // -----------------------------------------------------------------------
+    // Handshake, Health & Stats
+    // -----------------------------------------------------------------------
+
+    pub fn handshake_info(&self) -> HubHandshakeInfo {
+        HubHandshakeInfo {
+            hub_id: self.config.hub_id.clone(),
+            hub_version: DEFAULT_HUB_VERSION.to_string(),
+            protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
+            supported_protocol_versions: vec![DEFAULT_PROTOCOL_VERSION.to_string()],
+            min_client_version: DEFAULT_MIN_CLIENT_VERSION.to_string(),
+            recommended_client_version: Some(DEFAULT_HUB_VERSION.to_string()),
+            read_only_degraded_supported: true,
+            capabilities: vec!["workspace-contacts/1".to_string()],
+            supported_transports: vec![
+                "http".to_string(),
+                "ws".to_string(),
+                "bearer_header_auth".to_string(),
+                "ws_ticket_auth".to_string(),
+            ],
+            ws_path: WS_PATH.to_string(),
+            server_time_ms: now_ms(),
+        }
+    }
+
+    pub fn web_dist_mounted(&self) -> bool {
+        self.config
+            .web_dist_dir
+            .as_ref()
+            .map(|d| d.join("index.html").is_file())
+            .unwrap_or(false)
+    }
+
+    pub fn health_payload(&self, client_version: Option<&str>) -> Value {
+        let hs = self.handshake_info();
+        let inner = self.inner.read().unwrap();
+        let web_mounted = self.web_dist_mounted();
+
+        let compatibility = client_version.map(|cv| {
+            let parsed_client = parse_semver(cv);
+            let parsed_min = parse_semver(&hs.min_client_version).unwrap_or((0, 27, 0));
+            match parsed_client {
+                None => json!({
+                    "compatible": false,
+                    "upgradeRequired": true,
+                    "mode": "upgrade_required_blocked",
+                    "reasonCode": "invalid_client_version",
+                    "clientVersion": cv,
+                    "minClientVersion": hs.min_client_version,
+                    "preserveLocalData": true,
+                    "preserveOfflineOutbox": true
+                }),
+                Some(v) if v < parsed_min => json!({
+                    "compatible": false,
+                    "upgradeRequired": true,
+                    "mode": "read_only_degraded",
+                    "reasonCode": "client_version_below_hub_minimum",
+                    "clientVersion": cv,
+                    "minClientVersion": hs.min_client_version,
+                    "preserveLocalData": true,
+                    "preserveOfflineOutbox": true
+                }),
+                Some(_) => json!({
+                    "compatible": true,
+                    "upgradeRequired": false,
+                    "mode": "full",
+                    "reasonCode": "ok",
+                    "clientVersion": cv,
+                    "minClientVersion": hs.min_client_version,
+                    "preserveLocalData": true,
+                    "preserveOfflineOutbox": true
+                }),
+            }
+        });
+
+        let mut payload = json!({
+            "ok": true,
+            "runtime": "rust",
+            "storageBackend": self.storage.backend_name(),
+            "protocol": "hub-prototype-v1",
+            "hubId": hs.hub_id,
+            "hubVersion": hs.hub_version,
+            "buildCommit": self.config.build_commit,
+            "protocolVersion": hs.protocol_version,
+            "supportedProtocolVersions": hs.supported_protocol_versions,
+            "minClientVersion": hs.min_client_version,
+            "recommendedClientVersion": hs.recommended_client_version,
+            "readOnlyDegradedSupported": hs.read_only_degraded_supported,
+            "capabilities": hs.capabilities,
+            "supportedTransports": hs.supported_transports,
+            "wsPath": hs.ws_path,
+            "serverTimeMs": hs.server_time_ms,
+            "handshake": hs,
+            "deploymentMode": self.config.deployment_mode,
+            "tlsEnabled": false,
+            "replayProtection": self.config.require_replay_headers,
+            "webDistMounted": web_mounted,
+            "proxy": {
+                "ok": true,
+                "webDistMounted": web_mounted,
+                "mode": if web_mounted { "web_dist_mounted" } else { "diagnostic_status_page" },
+                "buildCommit": self.config.build_commit
+            },
+            "auth": {
+                "enabled": true,
+                "protocol": "botark-user-auth/1.0",
+                "selfRegistrationEnabled": self.config.allow_self_registration,
+                "endpoints": USER_AUTH_ENDPOINTS
+            },
+            "stats": {
+                "latestLogSeq": inner.event_log.latest_log_seq,
+                "minRetainedLogSeq": inner.event_log.min_retained_log_seq,
+                "conversationCount": inner.event_log.conversations.len(),
+                "retainedEventCount": inner.event_log.events.len(),
+                "deviceCount": inner.security_state.devices.len(),
+                "auditEntryCount": inner.security_state.audit_log.len(),
+                "activeStreamCount": inner.ws_sessions.len(),
+                "userCount": inner.users_state.users.len(),
+                "persistedAuthNonces": inner.users_state.seen_nonces.len(),
+                "activeWsConnections": inner.ws_sessions.len()
+            }
+        });
+        if let Some(comp) = compatibility {
+            payload["compatibility"] = comp;
+        }
+        payload
+    }
+
+    // -----------------------------------------------------------------------
+    // Audit Logging (Strictly Allowlisted, Zero Free-Text)
+    // -----------------------------------------------------------------------
+
+    fn push_audit(
+        inner: &mut HubInner,
+        action: &str,
+        outcome: &str,
+        tenant_id: Option<&str>,
+        actor_id: Option<&str>,
+        device_id: Option<&str>,
+        conversation_id: Option<&str>,
+        resource_kind: Option<&str>,
+        resource_id: Option<&str>,
+        reason_code: Option<&str>,
+    ) {
+        let ts = now_ms();
+        let entry = SecurityAuditEntry {
+            audit_id: format!("aud_{}", generate_uuid_v7(ts)),
+            at_ms: ts,
+            action: normalize_audit_action(action),
+            outcome: if outcome == "allow" {
+                "allow".to_string()
+            } else {
+                "deny".to_string()
+            },
+            tenant_id: tenant_id.map(String::from),
+            actor_id: actor_id.map(String::from),
+            device_id: device_id.map(String::from),
+            conversation_id: conversation_id.map(String::from),
+            resource_kind: resource_kind.map(String::from),
+            resource_id: resource_id.map(String::from),
+            reason_code: normalize_audit_reason(reason_code),
+        };
+        inner.security_state.audit_log.push(entry);
+        if inner.security_state.audit_log.len() > MAX_AUDIT_ENTRIES {
+            let excess = inner.security_state.audit_log.len() - MAX_AUDIT_ENTRIES;
+            inner.security_state.audit_log.drain(0..excess);
+        }
+    }
+
+    pub fn list_audit_entries(&self, tenant_id: Option<&str>) -> Vec<SecurityAuditEntry> {
+        let inner = self.inner.read().unwrap();
+        inner
+            .security_state
+            .audit_log
+            .iter()
+            .filter(|e| tenant_id.is_none_or(|t| e.tenant_id.as_deref() == Some(t)))
+            .cloned()
+            .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Pre-Auth Rate Limit & Replay Protection
+    // -----------------------------------------------------------------------
+
+    pub fn enforce_pre_auth_rate_limit(&self, client_ip: &str) -> HubResult<()> {
+        let mut inner = self.inner.write().unwrap();
+        let res = inner
+            .pre_auth_limiter
+            .consume(&format!("pre:{}", client_ip), now_ms());
+        if res.is_err() {
+            Self::push_audit(
+                &mut inner,
+                "rate_limited",
+                "deny",
+                None,
+                None,
+                None,
+                None,
+                Some("device"),
+                None,
+                Some("RATE_LIMITED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+        }
+        res
+    }
+
+    pub fn verify_auth_replay(
+        &self,
+        scope_key: &str,
+        ts_header: Option<&str>,
+        nonce_header: Option<&str>,
+    ) -> HubResult<()> {
+        let has_either = ts_header.is_some() || nonce_header.is_some();
+        if !self.config.require_replay_headers && !has_either {
+            return Ok(());
+        }
+        let ts = ts_header
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .ok_or_else(|| {
+                HubError::new(
+                    "REPLAY_DETECTED",
+                    "Invalid or missing request timestamp",
+                    StatusCode::UNAUTHORIZED,
+                )
+            })?;
+        let nonce = nonce_header.map(str::trim).unwrap_or("");
+        let mut inner = self.inner.write().unwrap();
+        let res = inner
+            .auth_replay_guard
+            .verify_and_consume(scope_key, ts, nonce, now_ms());
+        if res.is_err() {
+            Self::push_audit(
+                &mut inner,
+                "replay.blocked",
+                "deny",
+                None,
+                None,
+                None,
+                None,
+                Some("envelope"),
+                None,
+                Some("REPLAY_DETECTED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return res;
+        }
+        self.persist_users_state(&mut inner)
+    }
+
+    pub fn verify_http_replay(
+        &self,
+        ctx: &RequestContext,
+        scope_key: &str,
+        ts_header: Option<&str>,
+        nonce_header: Option<&str>,
+        client_seq_header: Option<&str>,
+    ) -> HubResult<()> {
+        let has_any = ts_header.is_some() || nonce_header.is_some() || client_seq_header.is_some();
+        if !self.config.require_replay_headers && !has_any {
+            return Ok(());
+        }
+        let ts = ts_header
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .ok_or_else(|| {
+                HubError::new(
+                    "REPLAY_DETECTED",
+                    "Invalid or missing request timestamp",
+                    StatusCode::UNAUTHORIZED,
+                )
+            })?;
+        let nonce = nonce_header.map(str::trim).unwrap_or("");
+        let client_seq = match client_seq_header {
+            Some(raw) => {
+                let v = raw.trim().parse::<u64>().map_err(|_| {
+                    HubError::new(
+                        "REPLAY_DETECTED",
+                        "Invalid X-Hub-Client-Seq header",
+                        StatusCode::UNAUTHORIZED,
+                    )
+                })?;
+                Some(v)
+            }
+            None => None,
+        };
+
+        let mut inner = self.inner.write().unwrap();
+        let res = (|| -> HubResult<()> {
+            inner
+                .replay_guard
+                .verify_and_consume(scope_key, ts, nonce, now_ms())?;
+            if let Some(seq) = client_seq {
+                let dev = inner
+                    .security_state
+                    .devices
+                    .iter_mut()
+                    .find(|d| d.tenant_id == ctx.tenant_id && d.device_id == ctx.device_id)
+                    .ok_or_else(|| {
+                        HubError::unauthorized("Device not registered for replay window tracking")
+                    })?;
+                dev.replay_window = verify_and_advance_replay_window(&dev.replay_window, seq)?;
+            }
+            Ok(())
+        })();
+
+        if res.is_err() {
+            Self::push_audit(
+                &mut inner,
+                "replay.blocked",
+                "deny",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                None,
+                Some("envelope"),
+                None,
+                Some("REPLAY_DETECTED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return res;
+        }
+        self.persist_security_state(&mut inner)
+    }
+
+    pub fn verify_signed_envelope(
+        &self,
+        envelope: &SignedSyncEnvelope,
+        peer_id: Option<&str>,
+    ) -> HubResult<DeviceGrantView> {
+        let mut inner = self.inner.write().unwrap();
+        let now = now_ms();
+        let idx = inner
+            .security_state
+            .devices
+            .iter()
+            .position(|d| d.device_id == envelope.device_id)
+            .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
+
+        let (
+            tenant_id,
+            account_id,
+            owner_id,
+            revoked,
+            expired,
+            session_ok,
+            peer_ok,
+            fp_ok,
+            sig_ok,
+            scopes,
+        ) = {
+            let d = &inner.security_state.devices[idx];
+            (
+                d.tenant_id.clone(),
+                d.account_id.clone(),
+                d.owner_id.clone(),
+                d.revoked_at_ms.is_some(),
+                now >= d.access_expires_at_ms,
+                d.session_id == envelope.session_id,
+                d.bound_peer_id
+                    .as_deref()
+                    .zip(peer_id)
+                    .is_none_or(|(b, p)| b == p),
+                safe_equal_str(&d.device_key_fingerprint, &envelope.device_key_fingerprint),
+                verify_sync_envelope_signature(envelope, &d.signing_key_base64_url),
+                d.scopes.clone(),
+            )
+        };
+
+        if revoked {
+            return Err(HubError::new(
+                "DEVICE_REVOKED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        if expired {
+            return Err(HubError::new(
+                "TOKEN_EXPIRED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        if !session_ok || !peer_ok {
+            return Err(HubError::unauthorized("Authentication failed"));
+        }
+        if !fp_ok || !sig_ok {
+            return Err(HubError::new(
+                "SIGNATURE_INVALID",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        if tenant_id != envelope.tenant_id || account_id != envelope.account_id {
+            return Err(HubError::forbidden(
+                "Envelope tenant or account does not match session",
+            ));
+        }
+
+        let scope_key = format!("env:{}:{}", tenant_id, envelope.device_id);
+        inner
+            .replay_guard
+            .verify_and_consume(&scope_key, envelope.sent_at_ms, &envelope.nonce, now)?;
+        let next_win = verify_and_advance_replay_window(
+            &inner.security_state.devices[idx].replay_window,
+            envelope.client_seq,
+        )?;
+        inner.security_state.devices[idx].replay_window = next_win;
+        inner.security_state.devices[idx].last_seen_at_ms = now;
+
+        let req_scope = match (envelope.resource_type.as_str(), envelope.action.as_str()) {
+            ("tool", _) | (_, "execute") => "tool:invoke",
+            ("attachment", _) => "attachment:read",
+            ("device", "write") => "device:manage",
+            (_, "write") => "sync:write",
+            _ => "sync:read",
+        };
+        if !scopes.iter().any(|s| s == req_scope) {
+            return Err(HubError::forbidden(
+                "Insufficient device scope for requested action",
+            ));
+        }
+
+        let view = DeviceGrantView::from(&inner.security_state.devices[idx]);
+        Self::push_audit(
+            &mut inner,
+            "envelope.verified",
+            "allow",
+            Some(&tenant_id),
+            Some(&owner_id),
+            Some(&view.device_id),
+            None,
+            Some("envelope"),
+            Some(&envelope.envelope_id),
+            Some("OK"),
+        );
+        self.persist_security_state(&mut inner)?;
+        Ok(view)
+    }
+
+    // -----------------------------------------------------------------------
+    // User Auth (`users-state.json`)
+    // -----------------------------------------------------------------------
+
+    pub fn create_user(
+        &self,
+        username_raw: &str,
+        password: &str,
+        display_name: Option<&str>,
+        tenant_id_raw: Option<&str>,
+        account_id_raw: Option<&str>,
+        user_id_raw: Option<&str>,
+        role_raw: Option<&str>,
+    ) -> HubResult<HubUserView> {
+        let username = username_raw.trim().to_ascii_lowercase();
+        if !is_valid_username(&username) {
+            return Err(HubError::invalid_input(
+                "Username must be 3-32 lowercase alphanumeric characters (., _, - allowed after first char)",
+            ));
+        }
+        let tenant_id = normalize_tenant(tenant_id_raw);
+        if !is_valid_entity_id(&tenant_id) {
+            return Err(HubError::invalid_input("Invalid tenantId"));
+        }
+        let display: String = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&username)
+            .chars()
+            .take(64)
+            .collect();
+        assert_no_secrets(&display, Some(&json!({ "username": username, "tenantId": tenant_id })))?;
+
+        let ts = now_ms();
+        let user_id = match user_id_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => format!("usr_{}", generate_uuid_v7(ts)),
+        };
+        if !is_valid_entity_id(&user_id) {
+            return Err(HubError::invalid_input("Invalid userId"));
+        }
+        let account_id = account_id_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&user_id)
+            .to_string();
+        if !is_valid_entity_id(&account_id) {
+            return Err(HubError::invalid_input("Invalid accountId"));
+        }
+        let role = if role_raw == Some("admin") {
+            "admin".to_string()
+        } else {
+            "user".to_string()
+        };
+        let password_hash = hash_password_scrypt(password)?;
+
+        let mut inner = self.inner.write().unwrap();
+        if inner
+            .users_state
+            .users
+            .iter()
+            .any(|u| u.tenant_id == tenant_id && u.username == username)
+        {
+            return Err(HubError::conflict(
+                "CONFLICT",
+                format!(
+                    "User \"{}\" already exists in tenant \"{}\"",
+                    username, tenant_id
+                ),
+            ));
+        }
+        if inner
+            .users_state
+            .users
+            .iter()
+            .any(|u| u.tenant_id == tenant_id && u.user_id == user_id)
+        {
+            return Err(HubError::conflict(
+                "CONFLICT",
+                format!("User ID \"{}\" already exists", user_id),
+            ));
+        }
+
+        let rec = HubUserRecord {
+            user_id,
+            username,
+            display_name: display,
+            tenant_id,
+            account_id,
+            role,
+            password_hash,
+            disabled: false,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+            last_login_at_ms: None,
+        };
+        let view = HubUserView::from(&rec);
+        inner.users_state.users.push(rec);
+        self.persist_users_state(&mut inner)?;
+        Ok(view)
+    }
+
+    pub fn ensure_user(
+        &self,
+        username: &str,
+        password: &str,
+        display_name: Option<&str>,
+        tenant_id: Option<&str>,
+        account_id: Option<&str>,
+        user_id: Option<&str>,
+        role: Option<&str>,
+    ) -> HubResult<(HubUserView, bool)> {
+        let norm_user = username.trim().to_ascii_lowercase();
+        let norm_tenant = normalize_tenant(tenant_id);
+        {
+            let inner = self.inner.read().unwrap();
+            if let Some(existing) = inner
+                .users_state
+                .users
+                .iter()
+                .find(|u| u.tenant_id == norm_tenant && u.username == norm_user)
+            {
+                return Ok((HubUserView::from(existing), false));
+            }
+        }
+        let created = self.create_user(
+            username,
+            password,
+            display_name,
+            tenant_id,
+            account_id,
+            user_id,
+            role,
+        )?;
+        Ok((created, true))
+    }
+
+    pub fn authenticate_password_and_login(
+        &self,
+        client_ip: &str,
+        username_raw: &str,
+        password: &str,
+        tenant_id_raw: Option<&str>,
+        device_name_raw: Option<&str>,
+        platform_raw: Option<&str>,
+        peer_id_raw: Option<&str>,
+        requested_scopes: Option<Vec<String>>,
+    ) -> HubResult<(HubUserView, IssuedDeviceCredentials)> {
+        let username = username_raw.trim().to_ascii_lowercase();
+        let tenant_id = normalize_tenant(tenant_id_raw);
+        let fail_key = format!(
+            "login-fail:{}:{}:{}",
+            client_ip,
+            tenant_id,
+            if username.is_empty() { "_" } else { &username }
+        );
+
+        let now = now_ms();
+        let stored_hash_opt = {
+            let mut inner = self.inner.write().unwrap();
+            if let Err(e) = inner.login_failures.assert_not_blocked(&fail_key, now) {
+                Self::push_audit(
+                    &mut inner,
+                    "rate_limited",
+                    "deny",
+                    Some(&tenant_id),
+                    None,
+                    None,
+                    None,
+                    Some("device"),
+                    None,
+                    Some("RATE_LIMITED"),
+                );
+                let _ = self.persist_security_state(&mut inner);
+                return Err(e);
+            }
+            inner
+                .users_state
+                .users
+                .iter()
+                .find(|u| u.tenant_id == tenant_id && u.username == username)
+                .map(|u| (u.password_hash.clone(), u.disabled))
+        };
+
+        // Run scrypt outside write lock to avoid blocking concurrent requests!
+        let valid = match stored_hash_opt {
+            None => {
+                let _ = verify_password_scrypt(password, "invalid-placeholder");
+                false
+            }
+            Some((hash, disabled)) => verify_password_scrypt(password, &hash) && !disabled,
+        };
+
+        if !valid {
+            let mut inner = self.inner.write().unwrap();
+            inner.login_failures.record_failure(&fail_key, now_ms());
+            Self::push_audit(
+                &mut inner,
+                "auth.failed",
+                "deny",
+                Some(&tenant_id),
+                None,
+                None,
+                None,
+                Some("device"),
+                None,
+                Some("UNAUTHORIZED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::unauthorized("Authentication failed"));
+        }
+
+        let platform = normalize_platform(platform_raw)?;
+        let device_name = device_name_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{}-client", platform));
+        let scopes = resolve_requested_scopes(requested_scopes)?;
+
+        let mut inner = self.inner.write().unwrap();
+        inner.login_failures.clear(&fail_key);
+
+        let user_view = {
+            let rec = inner
+                .users_state
+                .users
+                .iter_mut()
+                .find(|u| u.tenant_id == tenant_id && u.username == username)
+                .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
+            let ts = now_ms();
+            rec.last_login_at_ms = Some(ts);
+            rec.updated_at_ms = ts;
+            HubUserView::from(&*rec)
+        };
+        self.persist_users_state(&mut inner)?;
+
+        let issued = self.register_device_locked(
+            &mut inner,
+            &user_view.tenant_id,
+            &user_view.account_id,
+            &user_view.user_id,
+            &device_name,
+            &platform,
+            peer_id_raw.map(str::trim).filter(|s| !s.is_empty()),
+            scopes,
+        )?;
+        Ok((user_view, issued))
+    }
+
+    pub fn get_user_by_id(&self, user_id: &str, tenant_id: &str) -> Option<HubUserView> {
+        let inner = self.inner.read().unwrap();
+        inner
+            .users_state
+            .users
+            .iter()
+            .find(|u| u.tenant_id == tenant_id && u.user_id == user_id)
+            .map(HubUserView::from)
+    }
+
+    // -----------------------------------------------------------------------
+    // Device Registration, Auth, Refresh Rotation, Revoke + WS Kick, Archive
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_device_locked(
+        &self,
+        inner: &mut HubInner,
+        tenant_id: &str,
+        account_id: &str,
+        owner_id: &str,
+        device_name: &str,
+        platform: &str,
+        bound_peer_id: Option<&str>,
+        scopes: Vec<String>,
+    ) -> HubResult<IssuedDeviceCredentials> {
+        if !is_valid_entity_id(owner_id) {
+            return Err(HubError::invalid_input("Invalid ownerId"));
+        }
+        let dev_name = device_name.trim();
+        if dev_name.is_empty() || dev_name.len() > 80 {
+            return Err(HubError::invalid_input("Device name must be 1-80 characters"));
+        }
+        if !ALLOWED_PLATFORMS.contains(&platform) {
+            return Err(HubError::invalid_input(format!(
+                "Unsupported device platform: {}",
+                platform
+            )));
+        }
+
+        let ts = now_ms();
+        let device_id = format!("dev_{}", generate_uuid_v7(ts));
+        let session_id = format!("sess_{}", generate_uuid_v7(ts));
+        let access_token = format!("hubacc_{}", random_base64url(32));
+        let refresh_token = format!("hubref_{}", random_base64url(32));
+        let signing_key = random_base64url(32);
+        let fingerprint = compute_key_fingerprint(&signing_key);
+
+        let rec = DeviceGrantRecord {
+            device_id: device_id.clone(),
+            tenant_id: tenant_id.to_string(),
+            account_id: account_id.to_string(),
+            owner_id: owner_id.to_string(),
+            device_name: dev_name.to_string(),
+            platform: platform.to_string(),
+            bound_peer_id: bound_peer_id.map(String::from),
+            device_key_fingerprint: fingerprint.clone(),
+            access_token_hash: sha256_hex(&access_token),
+            access_expires_at_ms: ts + self.config.access_ttl_ms,
+            refresh_token_hash: sha256_hex(&refresh_token),
+            refresh_expires_at_ms: ts + DEFAULT_REFRESH_TTL_MS,
+            used_refresh_token_hashes: Vec::new(),
+            signing_key_base64_url: signing_key.clone(),
+            replay_window: create_initial_replay_window(),
+            session_id: session_id.clone(),
+            scopes: scopes.clone(),
+            created_at_ms: ts,
+            last_seen_at_ms: ts,
+            revoked_at_ms: None,
+            archived_at_ms: None,
+            archived_by: None,
+        };
+        let view = DeviceGrantView::from(&rec);
+        let cred = ShortLivedSessionCredential {
+            session_token_id: session_id.clone(),
+            tenant_id: tenant_id.to_string(),
+            account_id: account_id.to_string(),
+            principal_id: owner_id.to_string(),
+            device_id: device_id.clone(),
+            device_key_fingerprint: fingerprint,
+            issued_at_ms: ts,
+            expires_at_ms: rec.access_expires_at_ms,
+            revoked_at_ms: None,
+            scopes: scopes.clone(),
+        };
+
+        inner.security_state.devices.push(rec);
+        let mut payload = serde_json::Map::new();
+        payload.insert("deviceId".into(), json!(device_id));
+        payload.insert("sessionId".into(), json!(session_id));
+        payload.insert("deviceName".into(), json!(dev_name));
+        payload.insert("platform".into(), json!(platform));
+        payload.insert("scopes".into(), json!(scopes));
+        Self::append_event_locked(
+            inner,
+            tenant_id,
+            "__hub__",
+            0,
+            "device.registered",
+            owner_id,
+            &device_id,
+            ts,
+            None,
+            MessageVisibility::Restricted {
+                allowed_participant_ids: vec![owner_id.to_string()],
+            },
+            None,
+            payload,
+        );
+
+        self.persist_event_log(inner)?;
+        self.persist_security_state(inner)?;
+
+        Ok(IssuedDeviceCredentials {
+            device: view,
+            access_token,
+            refresh_token,
+            signing_key_base64_url: signing_key,
+            credential: cred,
+        })
+    }
+
+    pub fn authenticate_device_token(
+        &self,
+        raw_token: &str,
+        required_scope: Option<&str>,
+    ) -> HubResult<(DeviceGrantView, RequestContext)> {
+        let clean = raw_token.trim();
+        if clean.is_empty() {
+            return Err(HubError::unauthorized("Authentication failed"));
+        }
+        let incoming_hash = sha256_hex(clean);
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+
+        let pos = inner
+            .security_state
+            .devices
+            .iter()
+            .position(|d| safe_equal_str(&d.access_token_hash, &incoming_hash));
+
+        let Some(idx) = pos else {
+            Self::push_audit(
+                &mut inner,
+                "auth.failed",
+                "deny",
+                None,
+                None,
+                None,
+                None,
+                Some("device"),
+                None,
+                Some("UNAUTHORIZED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::unauthorized("Authentication failed"));
+        };
+
+        let (tenant_id, account_id, owner_id, device_id, revoked, expired, has_scope) = {
+            let d = &inner.security_state.devices[idx];
+            (
+                d.tenant_id.clone(),
+                d.account_id.clone(),
+                d.owner_id.clone(),
+                d.device_id.clone(),
+                d.revoked_at_ms.is_some(),
+                now >= d.access_expires_at_ms,
+                required_scope.is_none_or(|s| d.scopes.iter().any(|x| x == s)),
+            )
+        };
+
+        if revoked {
+            Self::push_audit(
+                &mut inner,
+                "auth.revoked",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(&device_id),
+                None,
+                Some("device"),
+                Some(&device_id),
+                Some("DEVICE_REVOKED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::new(
+                "DEVICE_REVOKED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+
+        if expired {
+            Self::push_audit(
+                &mut inner,
+                "auth.expired",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(&device_id),
+                None,
+                Some("device"),
+                Some(&device_id),
+                Some("TOKEN_EXPIRED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::new(
+                "TOKEN_EXPIRED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+
+        if !has_scope {
+            Self::push_audit(
+                &mut inner,
+                "acl.denied",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(&device_id),
+                None,
+                Some("device"),
+                Some(&device_id),
+                Some("FORBIDDEN"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::forbidden("Insufficient device scope"));
+        }
+
+        inner
+            .device_limiter
+            .consume(&format!("dev:{}", device_id), now)?;
+        inner.security_state.devices[idx].last_seen_at_ms = now;
+        let view = DeviceGrantView::from(&inner.security_state.devices[idx]);
+        self.persist_security_state(&mut inner)?;
+        let ctx = RequestContext {
+            tenant_id,
+            account_id,
+            actor_id: owner_id,
+            device_id,
+            peer_id: view.bound_peer_id.clone(),
+        };
+        Ok((view, ctx))
+    }
+
+    pub fn refresh_device_session(
+        &self,
+        raw_refresh_token: &str,
+        expected_device_id: Option<&str>,
+        expected_fp: Option<&str>,
+    ) -> HubResult<(Option<HubUserView>, IssuedDeviceCredentials)> {
+        let clean = raw_refresh_token.trim();
+        if clean.is_empty() {
+            return Err(HubError::unauthorized("Authentication failed"));
+        }
+        let incoming_hash = sha256_hex(clean);
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+
+        // 1. Reuse detection -> immediate revocation + WS kick!
+        if let Some(idx) = inner.security_state.devices.iter().position(|d| {
+            d.used_refresh_token_hashes
+                .iter()
+                .any(|old| safe_equal_str(old, &incoming_hash))
+        }) {
+            let (tenant_id, owner_id, device_id, already_revoked) = {
+                let d = &inner.security_state.devices[idx];
+                (
+                    d.tenant_id.clone(),
+                    d.owner_id.clone(),
+                    d.device_id.clone(),
+                    d.revoked_at_ms.is_some(),
+                )
+            };
+            if !already_revoked {
+                inner.security_state.devices[idx].revoked_at_ms = Some(now);
+                Self::disconnect_device_ws_locked(&mut inner, &tenant_id, &device_id, "device_revoked", now);
+                let mut payload = serde_json::Map::new();
+                payload.insert("revokedDeviceId".into(), json!(device_id));
+                payload.insert("reason".into(), json!("refresh_token_reuse"));
+                Self::append_event_locked(
+                    &mut inner,
+                    &tenant_id,
+                    "__hub__",
+                    0,
+                    "device.revoked",
+                    &owner_id,
+                    &device_id,
+                    now,
+                    None,
+                    MessageVisibility::Restricted {
+                        allowed_participant_ids: vec![owner_id.clone()],
+                    },
+                    None,
+                    payload,
+                );
+                let _ = self.persist_event_log(&inner);
+            }
+            Self::push_audit(
+                &mut inner,
+                "session.replay_revoked",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(&device_id),
+                None,
+                Some("device"),
+                Some(&device_id),
+                Some("REPLAY_DETECTED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::new(
+                "REPLAY_DETECTED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+
+        let Some(idx) = inner
+            .security_state
+            .devices
+            .iter()
+            .position(|d| safe_equal_str(&d.refresh_token_hash, &incoming_hash))
+        else {
+            Self::push_audit(
+                &mut inner,
+                "auth.failed",
+                "deny",
+                None,
+                None,
+                None,
+                None,
+                Some("device"),
+                None,
+                Some("UNAUTHORIZED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::unauthorized("Authentication failed"));
+        };
+
+        let (tenant_id, owner_id, device_id, fp, revoked, expired) = {
+            let d = &inner.security_state.devices[idx];
+            (
+                d.tenant_id.clone(),
+                d.owner_id.clone(),
+                d.device_id.clone(),
+                d.device_key_fingerprint.clone(),
+                d.revoked_at_ms.is_some(),
+                now >= d.refresh_expires_at_ms,
+            )
+        };
+
+        if let Some(exp_dev) = expected_device_id {
+            if exp_dev != device_id {
+                return Err(HubError::unauthorized("Authentication failed"));
+            }
+        }
+        if let Some(exp_fp) = expected_fp {
+            if !safe_equal_str(&fp, exp_fp) {
+                return Err(HubError::unauthorized("Authentication failed"));
+            }
+        }
+        if revoked {
+            return Err(HubError::new(
+                "DEVICE_REVOKED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        if expired {
+            return Err(HubError::new(
+                "TOKEN_EXPIRED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+
+        let next_access = format!("hubacc_{}", random_base64url(32));
+        let next_refresh = format!("hubref_{}", random_base64url(32));
+        let next_signing = random_base64url(32);
+
+        let (view, cred) = {
+            let rec = &mut inner.security_state.devices[idx];
+            rec.used_refresh_token_hashes.push(rec.refresh_token_hash.clone());
+            if rec.used_refresh_token_hashes.len() > 32 {
+                let excess = rec.used_refresh_token_hashes.len() - 32;
+                rec.used_refresh_token_hashes.drain(0..excess);
+            }
+            rec.session_id = format!("sess_{}", generate_uuid_v7(now));
+            rec.access_token_hash = sha256_hex(&next_access);
+            rec.access_expires_at_ms = now + self.config.access_ttl_ms;
+            rec.refresh_token_hash = sha256_hex(&next_refresh);
+            rec.refresh_expires_at_ms = now + DEFAULT_REFRESH_TTL_MS;
+            rec.signing_key_base64_url = next_signing.clone();
+            rec.last_seen_at_ms = now;
+
+            let view = DeviceGrantView::from(&*rec);
+            let cred = ShortLivedSessionCredential {
+                session_token_id: rec.session_id.clone(),
+                tenant_id: rec.tenant_id.clone(),
+                account_id: rec.account_id.clone(),
+                principal_id: rec.owner_id.clone(),
+                device_id: rec.device_id.clone(),
+                device_key_fingerprint: rec.device_key_fingerprint.clone(),
+                issued_at_ms: now,
+                expires_at_ms: rec.access_expires_at_ms,
+                revoked_at_ms: None,
+                scopes: rec.scopes.clone(),
+            };
+            (view, cred)
+        };
+
+        Self::push_audit(
+            &mut inner,
+            "session.refreshed",
+            "allow",
+            Some(&tenant_id),
+            Some(&owner_id),
+            Some(&device_id),
+            None,
+            Some("device"),
+            Some(&device_id),
+            Some("OK"),
+        );
+        self.persist_security_state(&mut inner)?;
+
+        let user = inner
+            .users_state
+            .users
+            .iter()
+            .find(|u| u.tenant_id == tenant_id && u.user_id == owner_id)
+            .map(HubUserView::from);
+
+        Ok((
+            user,
+            IssuedDeviceCredentials {
+                device: view,
+                access_token: next_access,
+                refresh_token: next_refresh,
+                signing_key_base64_url: next_signing,
+                credential: cred,
+            },
+        ))
+    }
+
+    pub fn list_managed_devices(
+        &self,
+        current: &DeviceGrantView,
+        status_filter: &str,
+        query: Option<&str>,
+        include_archived: bool,
+        limit: usize,
+        offset: usize,
+    ) -> HubResult<Value> {
+        let status_norm = status_filter.trim().to_ascii_lowercase();
+        if !matches!(
+            status_norm.as_str(),
+            "all" | "current" | "online" | "offline" | "revoked"
+        ) {
+            return Err(HubError::invalid_input(format!(
+                "Invalid status filter \"{}\" (expected all|current|online|offline|revoked)",
+                status_norm
+            )));
+        }
+
+        let inner = self.inner.read().unwrap();
+        let now = now_ms();
+        let (visible_pool, counts) =
+            self.classify_owner_devices_locked(&inner, current, now, include_archived);
+        let q_lower = query.map(|q| q.trim().to_ascii_lowercase()).unwrap_or_default();
+
+        let status_rank = |s: &str| match s {
+            "current" => 0,
+            "online" => 1,
+            "offline" => 2,
+            _ => 3,
+        };
+
+        let mut filtered: Vec<ManagedDeviceListItem> = visible_pool
+            .iter()
+            .filter(|d| {
+                if status_norm != "all" && d.status != status_norm {
+                    return false;
+                }
+                if !q_lower.is_empty() {
+                    let hay = format!(
+                        "{} {} {}",
+                        d.device.device_id, d.device.device_name, d.device.platform
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(&q_lower) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        filtered.sort_by(|a, b| {
+            status_rank(&a.status)
+                .cmp(&status_rank(&b.status))
+                .then_with(|| b.has_active_ws.cmp(&a.has_active_ws))
+                .then_with(|| a.archived.cmp(&b.archived))
+                .then_with(|| b.device.last_seen_at_ms.cmp(&a.device.last_seen_at_ms))
+        });
+
+        let total = filtered.len();
+        let page: Vec<ManagedDeviceListItem> = filtered
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect();
+        let has_more = offset + page.len() < total;
+        let audit_count = inner
+            .security_state
+            .audit_log
+            .iter()
+            .filter(|e| e.tenant_id.as_deref() == Some(current.tenant_id.as_str()))
+            .count();
+
+        Ok(json!({
+            "ok": true,
+            "currentDeviceId": current.device_id,
+            "totalCount": total,
+            "filteredCount": total,
+            "unfilteredTotalCount": visible_pool.len(),
+            "counts": counts,
+            "limit": limit,
+            "offset": offset,
+            "hasMore": has_more,
+            "includeArchived": include_archived,
+            "auditEntryCount": audit_count,
+            "devices": page
+        }))
+    }
+
+    fn classify_owner_devices_locked(
+        &self,
+        inner: &HubInner,
+        current: &DeviceGrantView,
+        now: i64,
+        include_archived: bool,
+    ) -> (Vec<ManagedDeviceListItem>, ManagedDeviceStatusCounts) {
+        let all_classified: Vec<ManagedDeviceListItem> = inner
+            .security_state
+            .devices
+            .iter()
+            .filter(|d| d.owner_id == current.owner_id && d.tenant_id == current.tenant_id)
+            .map(|d| {
+                let is_current = d.device_id == current.device_id;
+                let archived = d.archived_at_ms.is_some();
+                let is_revoked = d.revoked_at_ms.is_some();
+                let token_status = if is_revoked {
+                    "revoked"
+                } else if now >= d.access_expires_at_ms {
+                    "access_expired"
+                } else {
+                    "active"
+                };
+                let has_active_ws = !is_revoked
+                    && inner
+                        .ws_sessions
+                        .values()
+                        .any(|s| s.device_id == d.device_id && s.tenant_id == d.tenant_id);
+                let hb_fresh = !is_revoked
+                    && token_status == "active"
+                    && (now - d.last_seen_at_ms) <= self.config.online_heartbeat_window_ms;
+
+                let status = if is_revoked {
+                    "revoked"
+                } else if is_current {
+                    "current"
+                } else if has_active_ws || hb_fresh {
+                    "online"
+                } else {
+                    "offline"
+                };
+
+                ManagedDeviceListItem {
+                    device: DeviceGrantView::from(d),
+                    is_current,
+                    status: status.to_string(),
+                    token_status: token_status.to_string(),
+                    has_active_ws,
+                    online: status == "current" || status == "online",
+                    archived,
+                }
+            })
+            .collect();
+
+        let archived_count = all_classified.iter().filter(|d| d.archived).count();
+        let visible_pool: Vec<ManagedDeviceListItem> = if include_archived {
+            all_classified
+        } else {
+            all_classified.into_iter().filter(|d| !d.archived).collect()
+        };
+
+        let mut counts = ManagedDeviceStatusCounts {
+            all: visible_pool.len(),
+            archived: archived_count,
+            ..Default::default()
+        };
+        for d in &visible_pool {
+            match d.status.as_str() {
+                "current" => counts.current += 1,
+                "online" => counts.online += 1,
+                "offline" => counts.offline += 1,
+                "revoked" => counts.revoked += 1,
+                _ => {}
+            }
+        }
+        (visible_pool, counts)
+    }
+
+    pub fn revoke_device(
+        &self,
+        owner_id: &str,
+        target_device_id: &str,
+        actor_device_id: &str,
+        tenant_id: &str,
+        forbid_self: bool,
+    ) -> HubResult<DeviceGrantView> {
+        let mut inner = self.inner.write().unwrap();
+        if forbid_self && target_device_id == actor_device_id {
+            Self::push_audit(
+                &mut inner,
+                "acl.denied",
+                "deny",
+                Some(tenant_id),
+                Some(owner_id),
+                Some(actor_device_id),
+                None,
+                Some("device"),
+                Some(target_device_id),
+                Some("FORBIDDEN"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::new(
+                "CANNOT_REVOKE_CURRENT_DEVICE",
+                "不能通过远程设备管理接口撤销当前会话设备，请改用退出登录（POST /api/hub/v1/auth/logout）流程。",
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+
+        let idx = inner
+            .security_state
+            .devices
+            .iter()
+            .position(|d| d.device_id == target_device_id)
+            .ok_or_else(|| HubError::not_found(format!("Device not found: {}", target_device_id)))?;
+
+        if inner.security_state.devices[idx].owner_id != owner_id
+            || inner.security_state.devices[idx].tenant_id != tenant_id
+        {
+            Self::push_audit(
+                &mut inner,
+                "acl.denied",
+                "deny",
+                Some(tenant_id),
+                Some(owner_id),
+                Some(actor_device_id),
+                None,
+                Some("device"),
+                Some(target_device_id),
+                Some("FORBIDDEN"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::forbidden(
+                "Only the device owner may revoke this device",
+            ));
+        }
+
+        let now = now_ms();
+        if inner.security_state.devices[idx].revoked_at_ms.is_none() {
+            inner.security_state.devices[idx].revoked_at_ms = Some(now);
+            Self::disconnect_device_ws_locked(
+                &mut inner,
+                tenant_id,
+                target_device_id,
+                "device_revoked",
+                now,
+            );
+            let mut payload = serde_json::Map::new();
+            payload.insert("revokedDeviceId".into(), json!(target_device_id));
+            Self::append_event_locked(
+                &mut inner,
+                tenant_id,
+                "__hub__",
+                0,
+                "device.revoked",
+                owner_id,
+                actor_device_id,
+                now,
+                None,
+                MessageVisibility::Restricted {
+                    allowed_participant_ids: vec![owner_id.to_string()],
+                },
+                None,
+                payload,
+            );
+            self.persist_event_log(&inner)?;
+            Self::push_audit(
+                &mut inner,
+                "device.revoked",
+                "allow",
+                Some(tenant_id),
+                Some(owner_id),
+                Some(actor_device_id),
+                None,
+                Some("device"),
+                Some(target_device_id),
+                Some("DEVICE_REVOKED"),
+            );
+            self.persist_security_state(&mut inner)?;
+        }
+
+        Ok(DeviceGrantView::from(&inner.security_state.devices[idx]))
+    }
+
+    pub fn archive_revoked_device(
+        &self,
+        current: &DeviceGrantView,
+        target_device_id: &str,
+    ) -> HubResult<Value> {
+        let mut inner = self.inner.write().unwrap();
+        let idx = inner
+            .security_state
+            .devices
+            .iter()
+            .position(|d| d.device_id == target_device_id)
+            .ok_or_else(|| HubError::not_found(format!("Device not found: {}", target_device_id)))?;
+
+        if inner.security_state.devices[idx].owner_id != current.owner_id
+            || inner.security_state.devices[idx].tenant_id != current.tenant_id
+        {
+            return Err(HubError::forbidden(
+                "Only the device owner may archive this device",
+            ));
+        }
+        if target_device_id == current.device_id
+            || inner.security_state.devices[idx].revoked_at_ms.is_none()
+        {
+            return Err(HubError::conflict(
+                "CONFLICT",
+                "Only revoked remote devices can be archived; active or current devices cannot be archived",
+            ));
+        }
+
+        let now = now_ms();
+        if inner.security_state.devices[idx].archived_at_ms.is_none() {
+            inner.security_state.devices[idx].archived_at_ms = Some(now);
+            inner.security_state.devices[idx].archived_by = Some(current.owner_id.clone());
+            Self::push_audit(
+                &mut inner,
+                "device.revoked",
+                "allow",
+                Some(&current.tenant_id),
+                Some(&current.owner_id),
+                Some(&current.device_id),
+                None,
+                Some("device"),
+                Some(target_device_id),
+                Some("DEVICE_REVOKED"),
+            );
+            self.persist_security_state(&mut inner)?;
+        }
+
+        let dev_view = DeviceGrantView::from(&inner.security_state.devices[idx]);
+        let (_, counts) = self.classify_owner_devices_locked(&inner, current, now, false);
+        let audit_count = inner
+            .security_state
+            .audit_log
+            .iter()
+            .filter(|e| e.tenant_id.as_deref() == Some(current.tenant_id.as_str()))
+            .count();
+        Ok(json!({
+            "ok": true,
+            "device": dev_view,
+            "auditEntryCount": audit_count,
+            "counts": counts
+        }))
+    }
+
+    pub fn archive_all_revoked_devices(&self, current: &DeviceGrantView) -> HubResult<Value> {
+        let mut inner = self.inner.write().unwrap();
+        let now = now_ms();
+        let mut archived_ids = Vec::new();
+        for d in &mut inner.security_state.devices {
+            if d.owner_id != current.owner_id || d.tenant_id != current.tenant_id {
+                continue;
+            }
+            if d.device_id == current.device_id || d.revoked_at_ms.is_none() || d.archived_at_ms.is_some() {
+                continue;
+            }
+            d.archived_at_ms = Some(now);
+            d.archived_by = Some(current.owner_id.clone());
+            archived_ids.push(d.device_id.clone());
+        }
+        if !archived_ids.is_empty() {
+            Self::push_audit(
+                &mut inner,
+                "device.revoked",
+                "allow",
+                Some(&current.tenant_id),
+                Some(&current.owner_id),
+                Some(&current.device_id),
+                None,
+                Some("device"),
+                archived_ids.first().map(String::as_str),
+                Some("DEVICE_REVOKED"),
+            );
+            self.persist_security_state(&mut inner)?;
+        }
+        let (_, counts) = self.classify_owner_devices_locked(&inner, current, now, false);
+        let audit_count = inner
+            .security_state
+            .audit_log
+            .iter()
+            .filter(|e| e.tenant_id.as_deref() == Some(current.tenant_id.as_str()))
+            .count();
+        Ok(json!({
+            "ok": true,
+            "archivedCount": archived_ids.len(),
+            "archivedDeviceIds": archived_ids,
+            "auditEntryCount": audit_count,
+            "counts": counts
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Pairing Challenges
+    // -----------------------------------------------------------------------
+
+    pub fn issue_pairing_challenge(
+        &self,
+        tenant_id: Option<&str>,
+        account_id: Option<&str>,
+        owner_id: &str,
+        bound_peer_id: Option<&str>,
+        allowed_scopes: Option<Vec<String>>,
+        ttl_ms: Option<i64>,
+    ) -> HubResult<PairingChallengeView> {
+        if !is_valid_entity_id(owner_id) {
+            return Err(HubError::invalid_input("Invalid ownerId"));
+        }
+        let tenant = normalize_tenant(tenant_id);
+        let account = account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(owner_id)
+            .to_string();
+        let scopes = resolve_requested_scopes(allowed_scopes)?;
+        let now = now_ms();
+        let bounded_ttl = ttl_ms.unwrap_or(DEFAULT_PAIRING_TTL_MS).clamp(5_000, 30 * 60 * 1000);
+        let challenge_id = format!("pair_{}", generate_uuid_v7(now));
+        let pairing_token = format!("hubpair_{}", random_base64url(24));
+        let expires_at_ms = now + bounded_ttl;
+
+        let mut inner = self.inner.write().unwrap();
+        inner.security_state.pairing_challenges.push(PersistedPairingChallenge {
+            challenge_id: challenge_id.clone(),
+            tenant_id: tenant.clone(),
+            account_id: account.clone(),
+            owner_id: owner_id.to_string(),
+            bound_peer_id: bound_peer_id.map(String::from),
+            token_hash: sha256_hex(&pairing_token),
+            allowed_scopes: scopes.clone(),
+            created_at_ms: now,
+            expires_at_ms,
+            consumed_at_ms: None,
+        });
+        Self::push_audit(
+            &mut inner,
+            "pairing.issued",
+            "allow",
+            Some(&tenant),
+            Some(owner_id),
+            None,
+            None,
+            Some("pairing"),
+            Some(&challenge_id),
+            Some("OK"),
+        );
+        self.persist_security_state(&mut inner)?;
+        Ok(PairingChallengeView {
+            challenge_id,
+            tenant_id: tenant,
+            account_id: account,
+            owner_id: owner_id.to_string(),
+            bound_peer_id: bound_peer_id.map(String::from),
+            pairing_token,
+            expires_at_ms,
+            allowed_scopes: scopes,
+        })
+    }
+
+    pub fn complete_pairing(
+        &self,
+        pairing_token: &str,
+        device_name: &str,
+        platform_raw: Option<&str>,
+        peer_id: Option<&str>,
+        requested_scopes: Option<Vec<String>>,
+    ) -> HubResult<IssuedDeviceCredentials> {
+        let token_hash = sha256_hex(pairing_token.trim());
+        let platform = normalize_platform(platform_raw)?;
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+
+        let idx = inner
+            .security_state
+            .pairing_challenges
+            .iter()
+            .position(|c| safe_equal_str(&c.token_hash, &token_hash))
+            .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
+
+        let (tenant_id, account_id, owner_id, bound_peer, allowed, consumed, expired) = {
+            let c = &inner.security_state.pairing_challenges[idx];
+            (
+                c.tenant_id.clone(),
+                c.account_id.clone(),
+                c.owner_id.clone(),
+                c.bound_peer_id.clone(),
+                c.allowed_scopes.clone(),
+                c.consumed_at_ms.is_some(),
+                now >= c.expires_at_ms,
+            )
+        };
+        if consumed || expired {
+            return Err(HubError::unauthorized("Authentication failed"));
+        }
+        if let Some(ref bp) = bound_peer {
+            if peer_id != Some(bp.as_str()) {
+                return Err(HubError::unauthorized("Authentication failed"));
+            }
+        }
+        let scopes = match requested_scopes {
+            Some(req) => {
+                for s in &req {
+                    if !allowed.contains(s) {
+                        return Err(HubError::forbidden("Requested scope exceeds pairing allowance"));
+                    }
+                }
+                req
+            }
+            None => allowed,
+        };
+        inner.security_state.pairing_challenges[idx].consumed_at_ms = Some(now);
+        self.register_device_locked(
+            &mut inner,
+            &tenant_id,
+            &account_id,
+            &owner_id,
+            device_name,
+            &platform,
+            peer_id,
+            scopes,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // WebSocket Tickets & Live Session Registry
+    // -----------------------------------------------------------------------
+
+    pub fn issue_ws_ticket(&self, ctx: &RequestContext, ttl_ms: Option<i64>) -> HubResult<WsTicketView> {
+        let mut inner = self.inner.write().unwrap();
+        let now = now_ms();
+        let bounded = ttl_ms.unwrap_or(DEFAULT_WS_TICKET_TTL_MS).clamp(1_000, 60_000);
+        let ticket_id = format!("wst_{}", generate_uuid_v7(now));
+        let ticket = format!("hubwst_{}", random_base64url(24));
+        let expires_at_ms = now + bounded;
+
+        inner
+            .security_state
+            .ws_tickets
+            .retain(|t| t.consumed_at_ms.is_none() && t.expires_at_ms > now);
+        inner.security_state.ws_tickets.push(PersistedWsTicket {
+            ticket_id: ticket_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            account_id: ctx.account_id.clone(),
+            owner_id: ctx.actor_id.clone(),
+            device_id: ctx.device_id.clone(),
+            token_hash: sha256_hex(&ticket),
+            created_at_ms: now,
+            expires_at_ms,
+            consumed_at_ms: None,
+        });
+        Self::push_audit(
+            &mut inner,
+            "ws.ticket_issued",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            None,
+            Some("stream"),
+            Some(&ticket_id),
+            Some("OK"),
+        );
+        self.persist_security_state(&mut inner)?;
+        Ok(WsTicketView {
+            ticket_id,
+            ticket,
+            device_id: ctx.device_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            account_id: ctx.account_id.clone(),
+            expires_at_ms,
+            ws_path: WS_PATH.to_string(),
+        })
+    }
+
+    pub fn consume_ws_ticket(
+        &self,
+        raw_ticket: &str,
+        required_scope: &str,
+    ) -> HubResult<(DeviceGrantView, RequestContext)> {
+        let clean = raw_ticket.trim();
+        if clean.is_empty() {
+            return Err(HubError::unauthorized("Authentication failed"));
+        }
+        let incoming_hash = sha256_hex(clean);
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+
+        let idx = inner
+            .security_state
+            .ws_tickets
+            .iter()
+            .position(|t| safe_equal_str(&t.token_hash, &incoming_hash))
+            .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
+
+        let (tenant_id, device_id, ticket_id, owner_id, consumed, expired) = {
+            let t = &inner.security_state.ws_tickets[idx];
+            (
+                t.tenant_id.clone(),
+                t.device_id.clone(),
+                t.ticket_id.clone(),
+                t.owner_id.clone(),
+                t.consumed_at_ms.is_some(),
+                now >= t.expires_at_ms,
+            )
+        };
+
+        if consumed {
+            Self::push_audit(
+                &mut inner,
+                "replay.blocked",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(&device_id),
+                None,
+                Some("stream"),
+                Some(&ticket_id),
+                Some("REPLAY_DETECTED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::new(
+                "REPLAY_DETECTED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        if expired {
+            return Err(HubError::new(
+                "TOKEN_EXPIRED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        inner.security_state.ws_tickets[idx].consumed_at_ms = Some(now);
+
+        let dev_idx = inner
+            .security_state
+            .devices
+            .iter()
+            .position(|d| d.tenant_id == tenant_id && d.device_id == device_id)
+            .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
+
+        let d = &mut inner.security_state.devices[dev_idx];
+        if d.revoked_at_ms.is_some() {
+            return Err(HubError::new(
+                "DEVICE_REVOKED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        if now >= d.access_expires_at_ms {
+            return Err(HubError::new(
+                "TOKEN_EXPIRED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        if !d.scopes.iter().any(|s| s == required_scope) {
+            return Err(HubError::forbidden("Insufficient device scope"));
+        }
+        d.last_seen_at_ms = now;
+        let view = DeviceGrantView::from(&*d);
+        self.persist_security_state(&mut inner)?;
+        let ctx = RequestContext {
+            tenant_id: view.tenant_id.clone(),
+            account_id: view.account_id.clone(),
+            actor_id: view.owner_id.clone(),
+            device_id: view.device_id.clone(),
+            peer_id: view.bound_peer_id.clone(),
+        };
+        Ok((view, ctx))
+    }
+
+    pub fn register_ws_session(
+        &self,
+        device: &DeviceGrantView,
+        tx: mpsc::UnboundedSender<WsOutgoingSignal>,
+    ) -> String {
+        let mut inner = self.inner.write().unwrap();
+        let ws_id = format!("ws_{}", random_hex(6));
+        inner.ws_sessions.insert(
+            ws_id.clone(),
+            ActiveWsSession {
+                ws_id: ws_id.clone(),
+                tenant_id: device.tenant_id.clone(),
+                account_id: device.account_id.clone(),
+                owner_id: device.owner_id.clone(),
+                device_id: device.device_id.clone(),
+                subscribed_conversations: HashSet::new(),
+                tx,
+            },
+        );
+        Self::push_audit(
+            &mut inner,
+            "ws.connected",
+            "allow",
+            Some(&device.tenant_id),
+            Some(&device.owner_id),
+            Some(&device.device_id),
+            None,
+            Some("stream"),
+            Some(&ws_id),
+            Some("OK"),
+        );
+        let _ = self.persist_security_state(&mut inner);
+        ws_id
+    }
+
+    pub fn unregister_ws_session(&self, ws_id: &str) {
+        let mut inner = self.inner.write().unwrap();
+        inner.ws_sessions.remove(ws_id);
+    }
+
+    pub fn subscribe_ws_conversation(
+        &self,
+        ws_id: &str,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        after_cursor: Option<&str>,
+    ) -> HubResult<ConversationSyncPullResult> {
+        let pulled = self.pull_conversation_events(ctx, conversation_id, after_cursor, Some(200))?;
+        let mut inner = self.inner.write().unwrap();
+        if let Some(sess) = inner.ws_sessions.get_mut(ws_id) {
+            sess.subscribed_conversations.insert(conversation_id.to_string());
+        }
+        Ok(pulled)
+    }
+
+    fn disconnect_device_ws_locked(
+        inner: &mut HubInner,
+        tenant_id: &str,
+        device_id: &str,
+        reason: &str,
+        occurred_at_ms: i64,
+    ) {
+        let matching_ids: Vec<String> = inner
+            .ws_sessions
+            .values()
+            .filter(|s| s.tenant_id == tenant_id && s.device_id == device_id)
+            .map(|s| s.ws_id.clone())
+            .collect();
+        for ws_id in matching_ids {
+            if let Some(sess) = inner.ws_sessions.remove(&ws_id) {
+                let frame = json!({
+                    "type": "session.revoked",
+                    "reason": reason,
+                    "code": reason,
+                    "deviceId": device_id,
+                    "occurredAtMs": occurred_at_ms,
+                    "terminateStreams": true
+                })
+                .to_string();
+                let _ = sess.tx.send(WsOutgoingSignal::RevokeAndClose {
+                    code: 4401,
+                    reason: reason.to_string(),
+                    frame_json: frame,
+                });
+                Self::push_audit(
+                    inner,
+                    "ws.revoked_disconnect",
+                    "allow",
+                    Some(tenant_id),
+                    Some(&sess.owner_id),
+                    Some(device_id),
+                    None,
+                    Some("stream"),
+                    Some(&ws_id),
+                    Some("DEVICE_REVOKED"),
+                );
+            }
+        }
+    }
+
+    fn broadcast_event_locked(&self, inner: &HubInner, event: &HubEvent) {
+        if event.conversation_id == "__hub__" {
+            return;
+        }
+        let secret = match decode_base64url_tolerant(&inner.security_state.cursor_secret_base64_url) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let kind = if event.event_type == "message.edited" || event.event_type == "message.deleted" {
+            "patch"
+        } else {
+            "event"
+        };
+
+        for sess in inner.ws_sessions.values() {
+            if sess.tenant_id != event.tenant_id {
+                continue;
+            }
+            if !sess.subscribed_conversations.contains(&event.conversation_id) {
+                continue;
+            }
+            if !event.visibility.can_see(&sess.owner_id) {
+                continue;
+            }
+            let visible_pos = inner
+                .event_log
+                .events
+                .iter()
+                .filter(|e| {
+                    e.tenant_id == event.tenant_id
+                        && e.conversation_id == event.conversation_id
+                        && e.visibility.can_see(&sess.owner_id)
+                })
+                .count();
+            let projected = Self::project_event(inner, event, visible_pos);
+            let cursor = seal_bound_cursor(
+                &BoundCursorPayload {
+                    v: 1,
+                    tenant_id: sess.tenant_id.clone(),
+                    actor_id: sess.owner_id.clone(),
+                    device_id: sess.device_id.clone(),
+                    scope: format!("conv:{}", event.conversation_id),
+                    visible_pos,
+                    internal_seq: event.conversation_seq,
+                },
+                &secret,
+            )
+            .unwrap_or_default();
+            let frame = json!({
+                "type": "event",
+                "kind": kind,
+                "hubId": self.config.hub_id,
+                "conversationId": event.conversation_id,
+                "opaqueCursor": cursor,
+                "event": projected
+            })
+            .to_string();
+            let _ = sess.tx.send(WsOutgoingSignal::Text(frame));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Event Appending, Projection & Hydration Helpers
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_event_locked(
+        inner: &mut HubInner,
+        tenant_id: &str,
+        conversation_id: &str,
+        conversation_seq: u64,
+        event_type: &str,
+        actor_id: &str,
+        device_id: &str,
+        occurred_at_ms: i64,
+        idempotency_key: Option<String>,
+        visibility: MessageVisibility,
+        content_slot_id: Option<String>,
+        payload: serde_json::Map<String, Value>,
+    ) -> HubEvent {
+        inner.event_log.latest_log_seq += 1;
+        let event = HubEvent {
+            event_id: format!("evt_{}", generate_uuid_v7(occurred_at_ms)),
+            tenant_id: tenant_id.to_string(),
+            log_seq: inner.event_log.latest_log_seq,
+            conversation_id: conversation_id.to_string(),
+            conversation_seq,
+            event_type: event_type.to_string(),
+            actor_id: actor_id.to_string(),
+            device_id: device_id.to_string(),
+            occurred_at_ms,
+            idempotency_key,
+            visibility,
+            content_slot_id,
+            payload,
+        };
+        inner.event_log.events.push(event.clone());
+        event
+    }
+
+    fn hydrate_message(inner: &HubInner, rec: &HubMessageRecord) -> HubMessage {
+        let text = if rec.status == "deleted" {
+            String::new()
+        } else {
+            inner
+                .content_slots
+                .slots
+                .get(&rec.current_content_slot_id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let revisions = rec
+            .revisions
+            .iter()
+            .map(|r| MessageRevision {
+                version: r.version,
+                text: if rec.status == "deleted" {
+                    String::new()
+                } else {
+                    inner
+                        .content_slots
+                        .slots
+                        .get(&r.content_slot_id)
+                        .cloned()
+                        .unwrap_or_default()
+                },
+                edited_by: r.edited_by.clone(),
+                edited_at_ms: r.edited_at_ms,
+                device_id: r.device_id.clone(),
+            })
+            .collect();
+        HubMessage {
+            tenant_id: rec.tenant_id.clone(),
+            message_id: rec.message_id.clone(),
+            conversation_id: rec.conversation_id.clone(),
+            seq: rec.seq,
+            thread_id: rec.thread_id.clone(),
+            parent_message_id: rec.parent_message_id.clone(),
+            reply_to_message_id: rec.reply_to_message_id.clone(),
+            author_id: rec.author_id.clone(),
+            author_kind: rec.author_kind.clone(),
+            author_device_id: rec.author_device_id.clone(),
+            text,
+            version: rec.version,
+            status: rec.status.clone(),
+            visibility: rec.visibility.clone(),
+            created_at_ms: rec.created_at_ms,
+            updated_at_ms: rec.updated_at_ms,
+            deleted_at_ms: rec.deleted_at_ms,
+            deleted_by: rec.deleted_by.clone(),
+            revisions,
+            audit: rec.audit.clone(),
+            external_ref: rec.external_ref.clone(),
+        }
+    }
+
+    fn project_event(inner: &HubInner, event: &HubEvent, visible_seq: usize) -> ProjectedHubEvent {
+        let allow_keys: &[&str] = match event.event_type.as_str() {
+            "conversation.created" => &["kind", "title", "participantIds"],
+            "participant.added" => &["participant"],
+            "participant.updated" => &["participantId", "patch"],
+            "participant.removed" => &["participantId"],
+            "message.created" => &[
+                "messageId",
+                "threadId",
+                "parentMessageId",
+                "replyToMessageId",
+                "authorId",
+                "authorKind",
+                "version",
+                "contentSha256",
+                "externalRef",
+                "mentions",
+                "routingReceipts",
+            ],
+            "message.edited" => &["messageId", "previousVersion", "version", "contentSha256"],
+            "message.deleted" => &["messageId", "deletedBy", "reason"],
+            "attachment.attached" => &["attachmentId", "parentMessageId", "name", "mimeType", "sizeBytes"],
+            "cursor.acked" => &["deviceId", "lastAckedSeq", "lastReadSeq"],
+            "device.registered" => &["deviceId", "sessionId", "deviceName", "platform", "scopes"],
+            "device.revoked" => &["revokedDeviceId", "reason"],
+            "delegation.created" => &[
+                "delegationId",
+                "delegationConversationId",
+                "targetRoute",
+                "targetDisplayName",
+                "targetAccountAlias",
+                "targetProviderId",
+                "locality",
+                "status",
+            ],
+            "delegation.revoked" => &["delegationId", "targetRoute", "reason"],
+            "account.collaboration_updated" => &["accountId", "collaborationMode", "workspaceId"],
+            "node.status_updated" => &["nodeId", "accountId", "status", "offlineReason"],
+            _ => &[],
+        };
+
+        let mut safe_payload = serde_json::Map::new();
+        for k in allow_keys {
+            if let Some(v) = event.payload.get(*k) {
+                safe_payload.insert((*k).to_string(), v.clone());
+            }
+        }
+        if matches!(event.event_type.as_str(), "message.created" | "message.edited") {
+            if let Some(ref slot_id) = event.content_slot_id {
+                let text = inner
+                    .content_slots
+                    .slots
+                    .get(slot_id)
+                    .cloned()
+                    .unwrap_or_default();
+                safe_payload.insert("text".to_string(), Value::String(text));
+            }
+        }
+        ProjectedHubEvent {
+            event_id: event.event_id.clone(),
+            conversation_id: event.conversation_id.clone(),
+            visible_seq,
+            event_type: event.event_type.clone(),
+            actor_id: event.actor_id.clone(),
+            occurred_at_ms: event.occurred_at_ms,
+            payload: safe_payload,
+        }
+    }
+
+    fn require_active_participant<'a>(
+        inner: &'a HubInner,
+        tenant_id: &str,
+        conversation_id: &str,
+        actor_id: &str,
+        account_id: &str,
+    ) -> HubResult<(&'a HubConversation, &'a HubParticipant)> {
+        let conv = inner
+            .event_log
+            .conversations
+            .iter()
+            .find(|c| c.tenant_id == tenant_id && c.conversation_id == conversation_id)
+            .ok_or_else(|| {
+                HubError::not_found(format!("Conversation not found: {}", conversation_id))
+            })?;
+
+        let participant = conv
+            .participants
+            .iter()
+            .find(|p| p.participant_id == actor_id && p.left_at_ms.is_none())
+            .ok_or_else(|| HubError::forbidden("Caller is not an active participant of this conversation"))?;
+
+        if conv.kind == "dm" && !account_id.is_empty() && conv.account_id != account_id {
+            return Err(HubError::forbidden("DM conversation belongs to another account"));
+        }
+        if conv.kind == "group" && !account_id.is_empty() && conv.account_id != account_id {
+            let has_policy = Self::find_account_policy(inner, tenant_id, account_id).is_some()
+                || Self::find_account_policy(inner, tenant_id, &conv.account_id).is_some();
+            if has_policy && !Self::can_accounts_collaborate_locked(inner, tenant_id, account_id, &conv.account_id) {
+                return Err(HubError::forbidden(
+                    "Cross-account group access denied by account isolation policy",
+                ));
+            }
+        }
+        Ok((conv, participant))
+    }
+
+    fn build_watermark(
+        inner: &HubInner,
+        conv: &HubConversation,
+        ctx: &RequestContext,
+    ) -> ConversationReadWatermark {
+        let cursor = inner.event_log.cursors.iter().find(|c| {
+            c.tenant_id == conv.tenant_id
+                && c.conversation_id == conv.conversation_id
+                && c.participant_id == ctx.actor_id
+                && c.device_id == ctx.device_id
+        });
+        let last_read = cursor.map(|c| c.last_read_seq).unwrap_or(0);
+        let last_delivered = cursor.map(|c| c.last_acked_seq).unwrap_or(0);
+        let key = conv_composite_key(&conv.tenant_id, &conv.conversation_id);
+        let unread_count = inner
+            .event_log
+            .messages_by_conversation
+            .get(&key)
+            .map(|msgs| {
+                msgs.iter()
+                    .filter(|m| {
+                        m.status == "active"
+                            && m.seq > last_read
+                            && m.author_id != ctx.actor_id
+                            && m.visibility.can_see(&ctx.actor_id)
+                    })
+                    .count() as u64
+            })
+            .unwrap_or(0);
+        ConversationReadWatermark {
+            conversation_id: conv.conversation_id.clone(),
+            principal_id: ctx.actor_id.clone(),
+            last_read_seq: last_read,
+            last_delivered_seq: last_delivered,
+            unread_count,
+            unread_mention_count: 0,
+            updated_at_ms: cursor.map(|c| c.updated_at_ms).unwrap_or(conv.updated_at_ms),
+        }
+    }
+
+    fn lookup_idempotency(
+        inner: &HubInner,
+        ledger_key: Option<&str>,
+        payload_hash: &str,
+        now: i64,
+    ) -> HubResult<Option<Value>> {
+        let Some(k) = ledger_key else {
+            return Ok(None);
+        };
+        if let Some(entry) = inner
+            .security_state
+            .idempotency
+            .iter()
+            .find(|e| e.key == k && e.expires_at_ms > now)
+        {
+            if entry.payload_hash != payload_hash {
+                return Err(HubError::conflict(
+                    "IDEMPOTENCY_CONFLICT",
+                    "Idempotency key already used with different payload",
+                ));
+            }
+            return Ok(Some(entry.response.clone()));
+        }
+        Ok(None)
+    }
+
+    fn record_idempotency(
+        inner: &mut HubInner,
+        ledger_key: Option<String>,
+        payload_hash: String,
+        event_id: String,
+        response: Value,
+        now: i64,
+    ) {
+        let Some(key) = ledger_key else {
+            return;
+        };
+        inner
+            .security_state
+            .idempotency
+            .retain(|e| e.expires_at_ms > now && e.key != key);
+        inner.security_state.idempotency.push(PersistedIdempotencyEntry {
+            key,
+            payload_hash,
+            event_id,
+            response,
+            expires_at_ms: now + DEFAULT_IDEMPOTENCY_TTL_MS,
+        });
+        if inner.security_state.idempotency.len() > MAX_IDEMPOTENCY_ENTRIES {
+            let excess = inner.security_state.idempotency.len() - MAX_IDEMPOTENCY_ENTRIES;
+            inner.security_state.idempotency.drain(0..excess);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Conversations, Participants, Messages, Search, Pin, Attachments, Sync
+    // -----------------------------------------------------------------------
+
+    pub fn create_conversation(
+        &self,
+        ctx: &RequestContext,
+        conversation_id_opt: Option<&str>,
+        kind: &str,
+        title: &str,
+        participants_raw: Vec<Value>,
+        parent_conversation_id: Option<String>,
+        parent_message_id: Option<String>,
+        idempotency_key: Option<&str>,
+    ) -> HubResult<(HubConversation, bool)> {
+        if !matches!(kind, "dm" | "group" | "thread" | "delegation") {
+            return Err(HubError::invalid_input(format!(
+                "Unsupported conversation kind: {}",
+                kind
+            )));
+        }
+        let clean_title = title.trim();
+        if clean_title.is_empty() || clean_title.len() > 200 {
+            return Err(HubError::invalid_input(
+                "Conversation title must be 1-200 characters",
+            ));
+        }
+        assert_no_secrets(clean_title, None)?;
+
+        let ledger_key = match idempotency_key {
+            Some(k) => {
+                if !is_valid_idempotency_key(k) {
+                    return Err(HubError::invalid_input("Invalid idempotencyKey format"));
+                }
+                Some(format!(
+                    "createConversation:{}:{}:{}:{}",
+                    ctx.tenant_id, ctx.actor_id, ctx.device_id, k
+                ))
+            }
+            None => None,
+        };
+        let payload_hash = sha256_hex(
+            &json!({
+                "kind": kind,
+                "title": clean_title,
+                "participants": participants_raw
+            })
+            .to_string(),
+        );
+
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        if let Some(cached) = Self::lookup_idempotency(&inner, ledger_key.as_deref(), &payload_hash, now)? {
+            if let Ok(conv) = serde_json::from_value::<HubConversation>(cached) {
+                return Ok((conv, true));
+            }
+        }
+
+        let conv_id = match conversation_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                if !is_valid_entity_id(id) {
+                    return Err(HubError::invalid_input("Invalid conversationId"));
+                }
+                if inner
+                    .event_log
+                    .conversations
+                    .iter()
+                    .any(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == id)
+                {
+                    return Err(HubError::conflict(
+                        "CONFLICT",
+                        format!("Conversation already exists: {}", id),
+                    ));
+                }
+                id.to_string()
+            }
+            None => format!("conv_{}", generate_uuid_v7(now)),
+        };
+
+        let mut participants = Vec::new();
+        for p in participants_raw {
+            let pid = p
+                .get("participantId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if pid.is_empty() {
+                return Err(HubError::invalid_input("participantId is required"));
+            }
+            let pkind = p.get("kind").and_then(|v| v.as_str()).unwrap_or("human").to_string();
+            let role = p.get("role").and_then(|v| v.as_str()).unwrap_or("member").to_string();
+            let dname = p
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&pid)
+                .trim()
+                .to_string();
+            assert_no_secrets(&dname, None)?;
+            let route = p
+                .get("route")
+                .and_then(|v| serde_json::from_value::<BotRouteTuple>(v.clone()).ok());
+            participants.push(HubParticipant {
+                participant_id: pid,
+                kind: pkind,
+                role,
+                display_name: dname,
+                platform_id: p.get("platformId").and_then(|v| v.as_str()).map(String::from),
+                account_id: p.get("accountId").and_then(|v| v.as_str()).map(String::from),
+                account_alias: p.get("accountAlias").and_then(|v| v.as_str()).map(String::from),
+                route,
+                muted: None,
+                joined_at_ms: now,
+                left_at_ms: None,
+            });
+        }
+
+        if !participants.iter().any(|p| p.participant_id == ctx.actor_id) {
+            participants.insert(
+                0,
+                HubParticipant {
+                    participant_id: ctx.actor_id.clone(),
+                    kind: "human".to_string(),
+                    role: "owner".to_string(),
+                    display_name: ctx.actor_id.clone(),
+                    platform_id: None,
+                    account_id: Some(ctx.account_id.clone()),
+                    account_alias: None,
+                    route: None,
+                    muted: None,
+                    joined_at_ms: now,
+                    left_at_ms: None,
+                },
+            );
+        }
+
+        let conv = HubConversation {
+            tenant_id: ctx.tenant_id.clone(),
+            account_id: ctx.account_id.clone(),
+            conversation_id: conv_id.clone(),
+            kind: kind.to_string(),
+            title: clean_title.to_string(),
+            created_by: ctx.actor_id.clone(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            latest_seq: 1,
+            pinned: Some(false),
+            parent_conversation_id,
+            parent_message_id,
+            participants,
+        };
+
+        let p_ids: Vec<String> = conv
+            .participants
+            .iter()
+            .map(|p| p.participant_id.clone())
+            .collect();
+        let mut ev_payload = serde_json::Map::new();
+        ev_payload.insert("kind".into(), json!(conv.kind));
+        ev_payload.insert("title".into(), json!(conv.title));
+        ev_payload.insert("participantIds".into(), json!(p_ids));
+
+        let ev = Self::append_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            &conv_id,
+            1,
+            "conversation.created",
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            idempotency_key.map(String::from),
+            MessageVisibility::All,
+            None,
+            ev_payload,
+        );
+        inner.event_log.conversations.push(conv.clone());
+        let key = conv_composite_key(&ctx.tenant_id, &conv_id);
+        inner
+            .event_log
+            .messages_by_conversation
+            .entry(key)
+            .or_default();
+
+        Self::record_idempotency(
+            &mut inner,
+            ledger_key,
+            payload_hash,
+            ev.event_id,
+            serde_json::to_value(&conv).unwrap_or(Value::Null),
+            now,
+        );
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        Ok((conv, false))
+    }
+
+    pub fn add_participant(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        participant_val: Value,
+    ) -> HubResult<HubParticipant> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        let (_, caller) = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        if caller.role != "owner" && caller.role != "admin" {
+            return Err(HubError::forbidden("Only owner/admin may add participants"));
+        }
+
+        let pid = participant_val
+            .get("participantId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if pid.is_empty() {
+            return Err(HubError::invalid_input("participantId is required"));
+        }
+        let dname = participant_val
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&pid)
+            .trim()
+            .to_string();
+        assert_no_secrets(&dname, None)?;
+        let participant = HubParticipant {
+            participant_id: pid.clone(),
+            kind: participant_val
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bot")
+                .to_string(),
+            role: participant_val
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bot")
+                .to_string(),
+            display_name: dname,
+            platform_id: participant_val
+                .get("platformId")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            account_id: participant_val
+                .get("accountId")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            account_alias: participant_val
+                .get("accountAlias")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            route: participant_val
+                .get("route")
+                .and_then(|v| serde_json::from_value::<BotRouteTuple>(v.clone()).ok()),
+            muted: None,
+            joined_at_ms: now,
+            left_at_ms: None,
+        };
+
+        let seq = {
+            let conv = inner
+                .event_log
+                .conversations
+                .iter_mut()
+                .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+                .unwrap();
+            conv.participants.retain(|p| p.participant_id != pid);
+            conv.participants.push(participant.clone());
+            conv.latest_seq += 1;
+            conv.updated_at_ms = now;
+            conv.latest_seq
+        };
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("participant".into(), serde_json::to_value(&participant).unwrap());
+        let ev = Self::append_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            conversation_id,
+            seq,
+            "participant.added",
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            None,
+            MessageVisibility::All,
+            None,
+            payload,
+        );
+        self.broadcast_event_locked(&inner, &ev);
+        self.persist_event_log(&inner)?;
+        Ok(participant)
+    }
+
+    pub fn remove_participant(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        target_participant_id: &str,
+    ) -> HubResult<HubParticipant> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        let (_, caller) = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        if target_participant_id != ctx.actor_id && caller.role != "owner" && caller.role != "admin" {
+            return Err(HubError::forbidden(
+                "Only owner/admin or self may remove a participant",
+            ));
+        }
+
+        let (removed, seq) = {
+            let conv = inner
+                .event_log
+                .conversations
+                .iter_mut()
+                .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+                .unwrap();
+            let p = conv
+                .participants
+                .iter_mut()
+                .find(|p| p.participant_id == target_participant_id && p.left_at_ms.is_none())
+                .ok_or_else(|| HubError::not_found("Participant not found"))?;
+            p.left_at_ms = Some(now);
+            let out = p.clone();
+            conv.latest_seq += 1;
+            conv.updated_at_ms = now;
+            (out, conv.latest_seq)
+        };
+
+        // Immediately close any WS sessions of removed participant subscribed to this room!
+        let to_kick: Vec<String> = inner
+            .ws_sessions
+            .values()
+            .filter(|s| {
+                s.tenant_id == ctx.tenant_id
+                    && s.owner_id == target_participant_id
+                    && s.subscribed_conversations.contains(conversation_id)
+            })
+            .map(|s| s.ws_id.clone())
+            .collect();
+        for ws_id in to_kick {
+            if let Some(sess) = inner.ws_sessions.remove(&ws_id) {
+                let frame = json!({
+                    "type": "session.revoked",
+                    "reason": "membership_revoked",
+                    "code": "room_membership_revoked",
+                    "deviceId": sess.device_id,
+                    "conversationId": conversation_id,
+                    "occurredAtMs": now,
+                    "terminateStreams": true
+                })
+                .to_string();
+                let _ = sess.tx.send(WsOutgoingSignal::RevokeAndClose {
+                    code: 4403,
+                    reason: "membership_revoked".to_string(),
+                    frame_json: frame,
+                });
+            }
+        }
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("participantId".into(), json!(target_participant_id));
+        let ev = Self::append_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            conversation_id,
+            seq,
+            "participant.removed",
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            None,
+            MessageVisibility::All,
+            None,
+            payload,
+        );
+        self.broadcast_event_locked(&inner, &ev);
+        self.persist_event_log(&inner)?;
+        Ok(removed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_message(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        text: &str,
+        thread_id: Option<String>,
+        parent_message_id: Option<String>,
+        reply_to_message_id: Option<String>,
+        visibility_opt: Option<MessageVisibility>,
+        mentions: Option<Vec<BotRouteTuple>>,
+        metadata: Option<&Value>,
+        idempotency_key: Option<&str>,
+    ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
+        self.post_message_with_id(
+            ctx,
+            conversation_id,
+            None,
+            text,
+            thread_id,
+            parent_message_id,
+            reply_to_message_id,
+            visibility_opt,
+            mentions,
+            metadata,
+            idempotency_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_message_with_id(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        explicit_message_id_opt: Option<&str>,
+        text: &str,
+        thread_id: Option<String>,
+        parent_message_id: Option<String>,
+        reply_to_message_id: Option<String>,
+        visibility_opt: Option<MessageVisibility>,
+        mentions: Option<Vec<BotRouteTuple>>,
+        metadata: Option<&Value>,
+        idempotency_key: Option<&str>,
+    ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
+        if text.trim().is_empty() || text.len() > MAX_TEXT_CHARS {
+            return Err(HubError::invalid_input(
+                "Message text must be non-empty and within 64 KiB",
+            ));
+        }
+
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        if let Err(e) = assert_no_secrets(text, metadata) {
+            Self::push_audit(
+                &mut inner,
+                "secret.blocked",
+                "deny",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                Some(conversation_id),
+                Some("message"),
+                None,
+                Some("SECRET_REJECTED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(e);
+        }
+
+        let author_kind = {
+            let (_, caller) = Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            if caller.role == "observer" {
+                return Err(HubError::forbidden("Observer participants cannot post messages"));
+            }
+            if caller.muted == Some(true) {
+                return Err(HubError::forbidden("Muted participants cannot post messages"));
+            }
+            caller.kind.clone()
+        };
+
+        let ledger_key = match idempotency_key {
+            Some(k) => {
+                if !is_valid_idempotency_key(k) {
+                    return Err(HubError::invalid_input("Invalid idempotencyKey format"));
+                }
+                Some(format!(
+                    "postMessage:{}:{}:{}:{}:{}",
+                    ctx.tenant_id, ctx.actor_id, ctx.device_id, conversation_id, k
+                ))
+            }
+            None => None,
+        };
+        let payload_hash = sha256_hex(
+            &json!({
+                "tenantId": ctx.tenant_id,
+                "conversationId": conversation_id,
+                "text": text,
+                "threadId": thread_id,
+                "parentMessageId": parent_message_id,
+                "replyToMessageId": reply_to_message_id,
+                "mentions": mentions
+            })
+            .to_string(),
+        );
+        if let Some(cached) = Self::lookup_idempotency(&inner, ledger_key.as_deref(), &payload_hash, now)? {
+            if let Ok(msg) = serde_json::from_value::<HubMessage>(cached) {
+                return Ok((msg, true, None));
+            }
+        }
+
+        // Validate mentions & compute routing receipts
+        let routing_receipts = if let Some(ref m_list) = mentions {
+            let mut receipts = Vec::new();
+            for tuple in m_list {
+                self.validate_route_tuple(tuple)?;
+                if let Some(bot) = inner
+                    .event_log
+                    .bots
+                    .iter()
+                    .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == tuple.route_key())
+                {
+                    receipts.push(Self::build_routing_receipt_locked(&inner, &ctx.tenant_id, bot));
+                }
+            }
+            Some(receipts)
+        } else {
+            None
+        };
+
+        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+        let content_sha256 = sha256_hex(text);
+
+        // Strict client-generated messageId idempotent deduplication (RHEA-668 §3.3)
+        let explicit_message_id: Option<String> = match explicit_message_id_opt {
+            Some(raw_id) => {
+                let trimmed_id = raw_id.trim();
+                if !is_valid_entity_id(trimmed_id) {
+                    return Err(HubError::invalid_input("Invalid messageId format"));
+                }
+                if let Some(existing) = inner
+                    .event_log
+                    .messages_by_conversation
+                    .get(&key)
+                    .and_then(|list| list.iter().find(|m| m.message_id == trimmed_id))
+                {
+                    let same_author = existing.author_id == ctx.actor_id;
+                    let initial_rev_text = existing
+                        .revisions
+                        .first()
+                        .and_then(|r| inner.content_slots.slots.get(&r.content_slot_id));
+                    let matches_content = existing.audit.content_sha256 == content_sha256
+                        || initial_rev_text.is_some_and(|t| sha256_hex(t) == content_sha256);
+                    let same_payload = matches_content
+                        && existing.thread_id == thread_id
+                        && existing.parent_message_id == parent_message_id
+                        && existing.reply_to_message_id == reply_to_message_id;
+                    if !same_author || !same_payload {
+                        return Err(HubError::conflict(
+                            "IDEMPOTENCY_CONFLICT",
+                            format!(
+                                "messageId \"{}\" was already committed with different content or author",
+                                trimmed_id
+                            ),
+                        ));
+                    }
+                    let hydrated = Self::hydrate_message(&inner, existing);
+                    return Ok((hydrated, true, routing_receipts));
+                }
+                Some(trimmed_id.to_string())
+            }
+            None => None,
+        };
+
+        if let Some(ref r_id) = reply_to_message_id {
+            let exists = inner
+                .event_log
+                .messages_by_conversation
+                .get(&key)
+                .is_some_and(|list| list.iter().any(|m| &m.message_id == r_id));
+            if !exists {
+                return Err(HubError::not_found(format!(
+                    "replyToMessageId not found: {}",
+                    r_id
+                )));
+            }
+        }
+        if let Some(ref p_id) = parent_message_id {
+            let exists = inner
+                .event_log
+                .messages_by_conversation
+                .get(&key)
+                .is_some_and(|list| list.iter().any(|m| &m.message_id == p_id));
+            if !exists {
+                return Err(HubError::not_found(format!(
+                    "parentMessageId not found: {}",
+                    p_id
+                )));
+            }
+        }
+
+        let visibility = match visibility_opt {
+            None | Some(MessageVisibility::All) => MessageVisibility::All,
+            Some(MessageVisibility::Restricted {
+                mut allowed_participant_ids,
+            }) => {
+                if !allowed_participant_ids.contains(&ctx.actor_id) {
+                    allowed_participant_ids.push(ctx.actor_id.clone());
+                }
+                MessageVisibility::Restricted {
+                    allowed_participant_ids,
+                }
+            }
+        };
+
+        let seq = {
+            let conv = inner
+                .event_log
+                .conversations
+                .iter_mut()
+                .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+                .unwrap();
+            conv.latest_seq += 1;
+            conv.updated_at_ms = now;
+            conv.latest_seq
+        };
+
+        let message_id = explicit_message_id.unwrap_or_else(|| format!("msg_{}", generate_uuid_v7(now)));
+        let content_slot_id = format!("slot_msg_{}", generate_uuid_v7(now));
+        inner
+            .content_slots
+            .slots
+            .insert(content_slot_id.clone(), text.to_string());
+
+        let mut ev_payload = serde_json::Map::new();
+        ev_payload.insert("messageId".into(), json!(message_id));
+        if let Some(ref t) = thread_id {
+            ev_payload.insert("threadId".into(), json!(t));
+        }
+        if let Some(ref p) = parent_message_id {
+            ev_payload.insert("parentMessageId".into(), json!(p));
+        }
+        if let Some(ref r) = reply_to_message_id {
+            ev_payload.insert("replyToMessageId".into(), json!(r));
+        }
+        ev_payload.insert("authorId".into(), json!(ctx.actor_id));
+        ev_payload.insert("authorKind".into(), json!(author_kind));
+        ev_payload.insert("version".into(), json!(1));
+        ev_payload.insert("contentSha256".into(), json!(content_sha256));
+        if let Some(ref m) = mentions {
+            ev_payload.insert("mentions".into(), json!(m));
+        }
+        if let Some(ref r) = routing_receipts {
+            ev_payload.insert("routingReceipts".into(), json!(r));
+        }
+
+        let event = Self::append_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            conversation_id,
+            seq,
+            "message.created",
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            idempotency_key.map(String::from),
+            visibility.clone(),
+            Some(content_slot_id.clone()),
+            ev_payload,
+        );
+
+        let record = HubMessageRecord {
+            tenant_id: ctx.tenant_id.clone(),
+            message_id: message_id.clone(),
+            conversation_id: conversation_id.to_string(),
+            seq,
+            thread_id,
+            parent_message_id,
+            reply_to_message_id,
+            author_id: ctx.actor_id.clone(),
+            author_kind,
+            author_device_id: ctx.device_id.clone(),
+            current_content_slot_id: content_slot_id.clone(),
+            version: 1,
+            status: "active".to_string(),
+            visibility,
+            created_at_ms: now,
+            updated_at_ms: now,
+            deleted_at_ms: None,
+            deleted_by: None,
+            revisions: vec![MessageRevisionMeta {
+                version: 1,
+                content_slot_id,
+                edited_by: ctx.actor_id.clone(),
+                edited_at_ms: now,
+                device_id: ctx.device_id.clone(),
+            }],
+            audit: MessageAuditMeta {
+                created_event_id: event.event_id.clone(),
+                created_by: ctx.actor_id.clone(),
+                created_device_id: ctx.device_id.clone(),
+                idempotency_key: idempotency_key.map(String::from),
+                last_event_id: event.event_id.clone(),
+                content_sha256,
+                deleted_audit_reason: None,
+            },
+            external_ref: None,
+        };
+
+        let hydrated = Self::hydrate_message(&inner, &record);
+        inner
+            .event_log
+            .messages_by_conversation
+            .entry(key)
+            .or_default()
+            .push(record);
+
+        Self::record_idempotency(
+            &mut inner,
+            ledger_key,
+            payload_hash,
+            event.event_id.clone(),
+            serde_json::to_value(&hydrated).unwrap_or(Value::Null),
+            now,
+        );
+        self.broadcast_event_locked(&inner, &event);
+        self.persist_content_slots(&inner)?;
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+
+        Ok((hydrated, false, routing_receipts))
+    }
+
+    pub fn edit_message(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        message_id: &str,
+        text: &str,
+        expected_version: u32,
+        idempotency_key: Option<&str>,
+    ) -> HubResult<(HubMessage, bool)> {
+        if text.trim().is_empty() || text.len() > MAX_TEXT_CHARS {
+            return Err(HubError::invalid_input(
+                "Edited message text must be non-empty and within 64 KiB",
+            ));
+        }
+        if expected_version < 1 {
+            return Err(HubError::invalid_input(
+                "expectedVersion must be a positive integer",
+            ));
+        }
+
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        assert_no_secrets(text, None)?;
+        let caller_role = {
+            let (_, caller) = Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            caller.role.clone()
+        };
+
+        let ledger_key = idempotency_key.map(|k| {
+            format!(
+                "editMessage:{}:{}:{}:{}:{}",
+                ctx.tenant_id, ctx.actor_id, ctx.device_id, conversation_id, k
+            )
+        });
+        let payload_hash = sha256_hex(
+            &json!({
+                "conversationId": conversation_id,
+                "messageId": message_id,
+                "text": text,
+                "expectedVersion": expected_version
+            })
+            .to_string(),
+        );
+        if let Some(cached) = Self::lookup_idempotency(&inner, ledger_key.as_deref(), &payload_hash, now)? {
+            if let Ok(msg) = serde_json::from_value::<HubMessage>(cached) {
+                return Ok((msg, true));
+            }
+        }
+
+        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+        let msg_idx = inner
+            .event_log
+            .messages_by_conversation
+            .get(&key)
+            .and_then(|list| list.iter().position(|m| m.message_id == message_id))
+            .ok_or_else(|| HubError::not_found(format!("Message not found: {}", message_id)))?;
+
+        {
+            let rec = &inner.event_log.messages_by_conversation[&key][msg_idx];
+            if rec.author_id != ctx.actor_id && caller_role != "owner" && caller_role != "admin" {
+                return Err(HubError::forbidden(
+                    "Only author or owner/admin may edit this message",
+                ));
+            }
+            if rec.status == "deleted" {
+                return Err(HubError::with_details(
+                    "DELETED_CONFLICT",
+                    "Cannot edit a deleted message (delete-wins)",
+                    StatusCode::CONFLICT,
+                    json!({
+                        "messageId": rec.message_id,
+                        "deletedAtMs": rec.deleted_at_ms,
+                        "deletedBy": rec.deleted_by
+                    }),
+                ));
+            }
+            if rec.version != expected_version {
+                let mut details = json!({
+                    "messageId": rec.message_id,
+                    "expectedVersion": expected_version,
+                    "currentVersion": rec.version,
+                    "updatedAtMs": rec.updated_at_ms
+                });
+                if rec.visibility.can_see(&ctx.actor_id) {
+                    let cur_txt = inner
+                        .content_slots
+                        .slots
+                        .get(&rec.current_content_slot_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    details["currentText"] = json!(cur_txt);
+                }
+                return Err(HubError::with_details(
+                    "VERSION_CONFLICT",
+                    format!(
+                        "Version conflict: expected {}, current is {}",
+                        expected_version, rec.version
+                    ),
+                    StatusCode::CONFLICT,
+                    details,
+                ));
+            }
+        }
+
+        let seq = {
+            let conv = inner
+                .event_log
+                .conversations
+                .iter_mut()
+                .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+                .unwrap();
+            conv.latest_seq += 1;
+            conv.updated_at_ms = now;
+            conv.latest_seq
+        };
+
+        let content_slot_id = format!("slot_msg_{}", generate_uuid_v7(now));
+        let content_sha256 = sha256_hex(text);
+        inner
+            .content_slots
+            .slots
+            .insert(content_slot_id.clone(), text.to_string());
+
+        let (prev_ver, next_ver, vis) = {
+            let rec = &inner.event_log.messages_by_conversation[&key][msg_idx];
+            (rec.version, rec.version + 1, rec.visibility.clone())
+        };
+
+        let mut ev_payload = serde_json::Map::new();
+        ev_payload.insert("messageId".into(), json!(message_id));
+        ev_payload.insert("previousVersion".into(), json!(prev_ver));
+        ev_payload.insert("version".into(), json!(next_ver));
+        ev_payload.insert("contentSha256".into(), json!(content_sha256));
+
+        let event = Self::append_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            conversation_id,
+            seq,
+            "message.edited",
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            idempotency_key.map(String::from),
+            vis,
+            Some(content_slot_id.clone()),
+            ev_payload,
+        );
+
+        let rec = &mut inner.event_log.messages_by_conversation.get_mut(&key).unwrap()[msg_idx];
+        rec.current_content_slot_id = content_slot_id.clone();
+        rec.version = next_ver;
+        rec.updated_at_ms = now;
+        rec.revisions.push(MessageRevisionMeta {
+            version: next_ver,
+            content_slot_id,
+            edited_by: ctx.actor_id.clone(),
+            edited_at_ms: now,
+            device_id: ctx.device_id.clone(),
+        });
+        rec.audit.last_event_id = event.event_id.clone();
+        rec.audit.content_sha256 = content_sha256;
+        let rec_clone = rec.clone();
+
+        let hydrated = Self::hydrate_message(&inner, &rec_clone);
+        Self::record_idempotency(
+            &mut inner,
+            ledger_key,
+            payload_hash,
+            event.event_id.clone(),
+            serde_json::to_value(&hydrated).unwrap_or(Value::Null),
+            now,
+        );
+        self.broadcast_event_locked(&inner, &event);
+        self.persist_content_slots(&inner)?;
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        Ok((hydrated, false))
+    }
+
+    pub fn delete_message(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        message_id: &str,
+        reason: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> HubResult<(HubMessage, bool)> {
+        if let Some(r) = reason {
+            assert_no_secrets(r, None)?;
+        }
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        let caller_role = {
+            let (_, caller) = Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            caller.role.clone()
+        };
+
+        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+        let msg_idx = inner
+            .event_log
+            .messages_by_conversation
+            .get(&key)
+            .and_then(|list| list.iter().position(|m| m.message_id == message_id))
+            .ok_or_else(|| HubError::not_found(format!("Message not found: {}", message_id)))?;
+
+        {
+            let rec = &inner.event_log.messages_by_conversation[&key][msg_idx];
+            if rec.author_id != ctx.actor_id && caller_role != "owner" && caller_role != "admin" {
+                return Err(HubError::forbidden(
+                    "Only author or owner/admin may delete this message",
+                ));
+            }
+            if rec.status == "deleted" {
+                return Ok((Self::hydrate_message(&inner, rec), true));
+            }
+        }
+
+        // Physically shred all revision slots + attachment slots!
+        let (slot_ids, vis) = {
+            let rec = &inner.event_log.messages_by_conversation[&key][msg_idx];
+            let mut ids: Vec<String> = rec
+                .revisions
+                .iter()
+                .map(|r| r.content_slot_id.clone())
+                .collect();
+            ids.push(rec.current_content_slot_id.clone());
+            for att in &inner.event_log.attachments {
+                if att.tenant_id == ctx.tenant_id && att.parent_message_id == rec.message_id {
+                    ids.push(att.content_slot_id.clone());
+                }
+            }
+            (ids, rec.visibility.clone())
+        };
+        for slot in slot_ids {
+            inner.content_slots.slots.remove(&slot);
+        }
+
+        let seq = {
+            let conv = inner
+                .event_log
+                .conversations
+                .iter_mut()
+                .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+                .unwrap();
+            conv.latest_seq += 1;
+            conv.updated_at_ms = now;
+            conv.latest_seq
+        };
+
+        let mut ev_payload = serde_json::Map::new();
+        ev_payload.insert("messageId".into(), json!(message_id));
+        ev_payload.insert("deletedBy".into(), json!(ctx.actor_id));
+        if let Some(r) = reason {
+            ev_payload.insert("reason".into(), json!(r));
+        }
+
+        let event = Self::append_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            conversation_id,
+            seq,
+            "message.deleted",
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            idempotency_key.map(String::from),
+            vis,
+            None,
+            ev_payload,
+        );
+
+        let rec_clone = {
+            let rec = &mut inner.event_log.messages_by_conversation.get_mut(&key).unwrap()[msg_idx];
+            rec.status = "deleted".to_string();
+            rec.deleted_at_ms = Some(now);
+            rec.deleted_by = Some(ctx.actor_id.clone());
+            rec.updated_at_ms = now;
+            rec.audit.last_event_id = event.event_id.clone();
+            rec.audit.deleted_audit_reason = reason.map(String::from);
+            rec.clone()
+        };
+
+        let hydrated = Self::hydrate_message(&inner, &rec_clone);
+        Self::push_audit(
+            &mut inner,
+            "message.deleted",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(conversation_id),
+            Some("message"),
+            Some(message_id),
+            Some("CONTENT_SHREDDED"),
+        );
+        self.broadcast_event_locked(&inner, &event);
+        self.persist_content_slots(&inner)?;
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        Ok((hydrated, false))
+    }
+
+    pub fn search_messages(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> HubResult<Vec<HubMessage>> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inner = self.inner.read().unwrap();
+        let mut results = Vec::new();
+        for conv in &inner.event_log.conversations {
+            if conv.tenant_id != ctx.tenant_id {
+                continue;
+            }
+            if let Some(cid) = conversation_id {
+                if conv.conversation_id != cid {
+                    continue;
+                }
+            }
+            if Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                &conv.conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let key = conv_composite_key(&ctx.tenant_id, &conv.conversation_id);
+            if let Some(msgs) = inner.event_log.messages_by_conversation.get(&key) {
+                for m in msgs {
+                    if m.status != "active" || !m.visibility.can_see(&ctx.actor_id) {
+                        continue;
+                    }
+                    let hydrated = Self::hydrate_message(&inner, m);
+                    if hydrated.text.to_ascii_lowercase().contains(&q) {
+                        results.push(hydrated);
+                        if results.len() >= limit.clamp(1, 200) {
+                            return Ok(results);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn set_conversation_pinned(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        pinned: bool,
+    ) -> HubResult<HubConversation> {
+        let mut inner = self.inner.write().unwrap();
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let conv = inner
+            .event_log
+            .conversations
+            .iter_mut()
+            .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+            .unwrap();
+        conv.pinned = Some(pinned);
+        conv.updated_at_ms = now_ms();
+        let out = conv.clone();
+        self.persist_event_log(&inner)?;
+        Ok(out)
+    }
+
+    pub fn list_conversation_previews(
+        &self,
+        ctx: &RequestContext,
+    ) -> HubResult<Vec<LightweightConversationPreview>> {
+        let inner = self.inner.read().unwrap();
+        let mut previews = Vec::new();
+        for conv in &inner.event_log.conversations {
+            if conv.tenant_id != ctx.tenant_id {
+                continue;
+            }
+            if Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                &conv.conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let key = conv_composite_key(&ctx.tenant_id, &conv.conversation_id);
+            let visible_msgs: Vec<&HubMessageRecord> = inner
+                .event_log
+                .messages_by_conversation
+                .get(&key)
+                .map(|v| {
+                    v.iter()
+                        .filter(|m| m.status == "active" && m.visibility.can_see(&ctx.actor_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let last_vis = visible_msgs.last().copied();
+            let last_preview = last_vis.and_then(|m| {
+                inner
+                    .content_slots
+                    .slots
+                    .get(&m.current_content_slot_id)
+                    .map(|t| t.chars().take(140).collect::<String>())
+            });
+            let wm = Self::build_watermark(&inner, conv, ctx);
+            previews.push(LightweightConversationPreview {
+                conversation_id: conv.conversation_id.clone(),
+                kind: conv.kind.clone(),
+                title: conv.title.clone(),
+                last_visible_seq: visible_msgs.len(),
+                last_message_preview: last_preview,
+                last_message_author: last_vis.map(|m| m.author_id.clone()),
+                last_activity_at_ms: last_vis.map(|m| m.updated_at_ms).unwrap_or(conv.updated_at_ms),
+                unread_count: wm.unread_count,
+                pinned: conv.pinned.unwrap_or(false),
+            });
+        }
+        previews.sort_by(|a, b| b.last_activity_at_ms.cmp(&a.last_activity_at_ms));
+        Ok(previews)
+    }
+
+    pub fn get_conversation_snapshot(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+    ) -> HubResult<ConversationSnapshot> {
+        let inner = self.inner.read().unwrap();
+        let (conv, _) = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+        let messages = inner
+            .event_log
+            .messages_by_conversation
+            .get(&key)
+            .map(|list| {
+                list.iter()
+                    .filter(|m| m.visibility.can_see(&ctx.actor_id))
+                    .map(|m| Self::hydrate_message(&inner, m))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let visible_pos = inner
+            .event_log
+            .events
+            .iter()
+            .filter(|e| {
+                e.tenant_id == ctx.tenant_id
+                    && e.conversation_id == conversation_id
+                    && e.visibility.can_see(&ctx.actor_id)
+            })
+            .count();
+        let secret = decode_base64url_tolerant(&inner.security_state.cursor_secret_base64_url)
+            .map_err(|_| HubError::internal("Invalid cursor secret"))?;
+        let resume_cursor = seal_bound_cursor(
+            &BoundCursorPayload {
+                v: 1,
+                tenant_id: ctx.tenant_id.clone(),
+                actor_id: ctx.actor_id.clone(),
+                device_id: ctx.device_id.clone(),
+                scope: format!("conv:{}", conversation_id),
+                visible_pos,
+                internal_seq: conv.latest_seq,
+            },
+            &secret,
+        )?;
+        let watermark = Self::build_watermark(&inner, conv, ctx);
+        Ok(ConversationSnapshot {
+            conversation: conv.clone(),
+            resume_cursor,
+            messages,
+            watermark,
+        })
+    }
+
+    pub fn pull_conversation_events(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        after_cursor: Option<&str>,
+        limit_opt: Option<usize>,
+    ) -> HubResult<ConversationSyncPullResult> {
+        let inner = self.inner.read().unwrap();
+        let (conv, _) = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let scope = format!("conv:{}", conversation_id);
+        let secret = decode_base64url_tolerant(&inner.security_state.cursor_secret_base64_url)
+            .map_err(|_| HubError::internal("Invalid cursor secret"))?;
+
+        let (after_seq, mut visible_pos) = match after_cursor {
+            Some(cur) if !cur.trim().is_empty() => {
+                let parsed = unseal_bound_cursor(
+                    cur.trim(),
+                    &ctx.tenant_id,
+                    &ctx.actor_id,
+                    &ctx.device_id,
+                    &scope,
+                    &secret,
+                )?;
+                (parsed.internal_seq, parsed.visible_pos)
+            }
+            _ => (0u64, 0usize),
+        };
+
+        let limit = limit_opt.unwrap_or(DEFAULT_PULL_LIMIT).clamp(1, MAX_PULL_LIMIT);
+        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+        let min_retained = inner
+            .event_log
+            .min_retained_seq_by_conversation
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+
+        if after_seq < min_retained {
+            let opaque_cursor = seal_bound_cursor(
+                &BoundCursorPayload {
+                    v: 1,
+                    tenant_id: ctx.tenant_id.clone(),
+                    actor_id: ctx.actor_id.clone(),
+                    device_id: ctx.device_id.clone(),
+                    scope,
+                    visible_pos,
+                    internal_seq: conv.latest_seq,
+                },
+                &secret,
+            )?;
+            return Ok(ConversationSyncPullResult {
+                conversation_id: conversation_id.to_string(),
+                opaque_cursor,
+                requires_snapshot: true,
+                has_more: false,
+                events: Vec::new(),
+            });
+        }
+
+        let mut visible = Vec::new();
+        let mut next_seq = after_seq;
+        let mut has_more = false;
+        for ev in &inner.event_log.events {
+            if ev.tenant_id != ctx.tenant_id || ev.conversation_id != conversation_id {
+                continue;
+            }
+            if ev.conversation_seq <= after_seq {
+                continue;
+            }
+            if !ev.visibility.can_see(&ctx.actor_id) {
+                if visible.len() < limit {
+                    next_seq = ev.conversation_seq;
+                }
+                continue;
+            }
+            if visible.len() >= limit {
+                has_more = true;
+                break;
+            }
+            visible_pos += 1;
+            visible.push(Self::project_event(&inner, ev, visible_pos));
+            next_seq = ev.conversation_seq;
+        }
+
+        let opaque_cursor = seal_bound_cursor(
+            &BoundCursorPayload {
+                v: 1,
+                tenant_id: ctx.tenant_id.clone(),
+                actor_id: ctx.actor_id.clone(),
+                device_id: ctx.device_id.clone(),
+                scope,
+                visible_pos,
+                internal_seq: next_seq,
+            },
+            &secret,
+        )?;
+        Ok(ConversationSyncPullResult {
+            conversation_id: conversation_id.to_string(),
+            opaque_cursor,
+            requires_snapshot: false,
+            has_more,
+            events: visible,
+        })
+    }
+
+    pub fn pull_global_events(
+        &self,
+        ctx: &RequestContext,
+        after_cursor: Option<&str>,
+        limit_opt: Option<usize>,
+    ) -> HubResult<GlobalSyncPullResult> {
+        let inner = self.inner.read().unwrap();
+        let scope = "global";
+        let secret = decode_base64url_tolerant(&inner.security_state.cursor_secret_base64_url)
+            .map_err(|_| HubError::internal("Invalid cursor secret"))?;
+
+        let (after_log_seq, mut visible_pos) = match after_cursor {
+            Some(cur) if !cur.trim().is_empty() => {
+                let parsed = unseal_bound_cursor(
+                    cur.trim(),
+                    &ctx.tenant_id,
+                    &ctx.actor_id,
+                    &ctx.device_id,
+                    scope,
+                    &secret,
+                )?;
+                (parsed.internal_seq, parsed.visible_pos)
+            }
+            _ => (0u64, 0usize),
+        };
+
+        let limit = limit_opt.unwrap_or(DEFAULT_PULL_LIMIT).clamp(1, MAX_PULL_LIMIT);
+        if after_log_seq < inner.event_log.min_retained_log_seq {
+            let opaque_cursor = seal_bound_cursor(
+                &BoundCursorPayload {
+                    v: 1,
+                    tenant_id: ctx.tenant_id.clone(),
+                    actor_id: ctx.actor_id.clone(),
+                    device_id: ctx.device_id.clone(),
+                    scope: scope.to_string(),
+                    visible_pos,
+                    internal_seq: inner.event_log.latest_log_seq,
+                },
+                &secret,
+            )?;
+            return Ok(GlobalSyncPullResult {
+                opaque_cursor,
+                requires_snapshot: true,
+                has_more: false,
+                events: Vec::new(),
+            });
+        }
+
+        let member_convs: HashSet<String> = inner
+            .event_log
+            .conversations
+            .iter()
+            .filter(|c| {
+                c.tenant_id == ctx.tenant_id
+                    && Self::require_active_participant(
+                        &inner,
+                        &ctx.tenant_id,
+                        &c.conversation_id,
+                        &ctx.actor_id,
+                        &ctx.account_id,
+                    )
+                    .is_ok()
+            })
+            .map(|c| c.conversation_id.clone())
+            .collect();
+
+        let mut visible = Vec::new();
+        let mut next_log_seq = after_log_seq;
+        let mut has_more = false;
+        for ev in &inner.event_log.events {
+            if ev.log_seq <= after_log_seq {
+                continue;
+            }
+            let in_scope = ev.tenant_id == ctx.tenant_id
+                && (ev.conversation_id == "__hub__" || member_convs.contains(&ev.conversation_id));
+            if !in_scope || !ev.visibility.can_see(&ctx.actor_id) {
+                if visible.len() < limit {
+                    next_log_seq = ev.log_seq;
+                }
+                continue;
+            }
+            if visible.len() >= limit {
+                has_more = true;
+                break;
+            }
+            visible_pos += 1;
+            visible.push(Self::project_event(&inner, ev, visible_pos));
+            next_log_seq = ev.log_seq;
+        }
+
+        let opaque_cursor = seal_bound_cursor(
+            &BoundCursorPayload {
+                v: 1,
+                tenant_id: ctx.tenant_id.clone(),
+                actor_id: ctx.actor_id.clone(),
+                device_id: ctx.device_id.clone(),
+                scope: scope.to_string(),
+                visible_pos,
+                internal_seq: next_log_seq,
+            },
+            &secret,
+        )?;
+        Ok(GlobalSyncPullResult {
+            opaque_cursor,
+            requires_snapshot: false,
+            has_more,
+            events: visible,
+        })
+    }
+
+    pub fn ack_cursor(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        last_acked_seq: u64,
+        last_read_seq: Option<u64>,
+    ) -> HubResult<DeviceCursorState> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+
+        let read_seq = last_read_seq.unwrap_or(last_acked_seq).min(last_acked_seq);
+        let state = if let Some(existing) = inner.event_log.cursors.iter_mut().find(|c| {
+            c.tenant_id == ctx.tenant_id
+                && c.device_id == ctx.device_id
+                && c.participant_id == ctx.actor_id
+                && c.conversation_id == conversation_id
+        }) {
+            existing.last_acked_seq = existing.last_acked_seq.max(last_acked_seq);
+            existing.last_read_seq = existing.last_read_seq.max(read_seq);
+            existing.updated_at_ms = now;
+            existing.clone()
+        } else {
+            let s = DeviceCursorState {
+                tenant_id: ctx.tenant_id.clone(),
+                device_id: ctx.device_id.clone(),
+                participant_id: ctx.actor_id.clone(),
+                conversation_id: conversation_id.to_string(),
+                last_acked_seq,
+                last_read_seq: read_seq,
+                updated_at_ms: now,
+            };
+            inner.event_log.cursors.push(s.clone());
+            s
+        };
+        self.persist_event_log(&inner)?;
+        Ok(state)
+    }
+
+    pub fn fetch_attachment(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        attachment_id: &str,
+    ) -> HubResult<HubAttachmentView> {
+        let inner = self.inner.read().unwrap();
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let att = inner
+            .event_log
+            .attachments
+            .iter()
+            .find(|a| {
+                a.tenant_id == ctx.tenant_id
+                    && a.conversation_id == conversation_id
+                    && a.attachment_id == attachment_id
+            })
+            .ok_or_else(|| HubError::not_found("Attachment not found"))?;
+        let data = inner
+            .content_slots
+            .slots
+            .get(&att.content_slot_id)
+            .cloned()
+            .ok_or_else(|| HubError::not_found("Attachment content was shredded"))?;
+        Ok(HubAttachmentView {
+            attachment_id: att.attachment_id.clone(),
+            tenant_id: att.tenant_id.clone(),
+            account_id: att.account_id.clone(),
+            conversation_id: att.conversation_id.clone(),
+            parent_message_id: att.parent_message_id.clone(),
+            name: att.name.clone(),
+            mime_type: att.mime_type.clone(),
+            size_bytes: att.size_bytes,
+            data,
+            created_at_ms: att.created_at_ms,
+            created_by: att.created_by.clone(),
+        })
+    }
+
+    pub fn authorize_resource_access(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        resource_kind: &str,
+        resource_id: &str,
+        agent_id: Option<&str>,
+    ) -> HubResult<ResourcePermissionGrant> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let grant = inner
+            .security_state
+            .resource_grants
+            .iter()
+            .find(|g| {
+                g.tenant_id == ctx.tenant_id
+                    && g.conversation_id == conversation_id
+                    && g.resource_kind == resource_kind
+                    && g.resource_id == resource_id
+                    && g.participant_id == ctx.actor_id
+                    && g.revoked_at_ms.is_none()
+                    && g.expires_at_ms.is_none_or(|exp| exp > now)
+                    && g.agent_id
+                        .as_deref()
+                        .is_none_or(|a| Some(a) == agent_id)
+            })
+            .cloned();
+        let Some(g) = grant else {
+            Self::push_audit(
+                &mut inner,
+                if resource_kind == "tool" {
+                    "tool.denied"
+                } else {
+                    "attachment.denied"
+                },
+                "deny",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                Some(conversation_id),
+                Some(resource_kind),
+                Some(resource_id),
+                Some("FORBIDDEN"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::forbidden("Resource access not authorized"));
+        };
+        Self::push_audit(
+            &mut inner,
+            if resource_kind == "tool" {
+                "tool.authorized"
+            } else {
+                "attachment.authorized"
+            },
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(conversation_id),
+            Some(resource_kind),
+            Some(resource_id),
+            Some("OK"),
+        );
+        self.persist_security_state(&mut inner)?;
+        Ok(g)
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-Account Collaboration Policy, Directory, Nodes & Delegations
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn find_account_policy<'a>(
+        inner: &'a HubInner,
+        tenant_id: &str,
+        account_id: &str,
+    ) -> Option<&'a HubAccountCollaborationPolicy> {
+        inner
+            .event_log
+            .account_policies
+            .iter()
+            .find(|p| p.tenant_id == tenant_id && p.account_id == account_id)
+    }
+
+    pub(crate) fn can_accounts_collaborate_locked(
+        inner: &HubInner,
+        tenant_id: &str,
+        acc_a: &str,
+        acc_b: &str,
+    ) -> bool {
+        if acc_a == acc_b {
+            return true;
+        }
+        let (Some(pa), Some(pb)) = (
+            Self::find_account_policy(inner, tenant_id, acc_a),
+            Self::find_account_policy(inner, tenant_id, acc_b),
+        ) else {
+            return false;
+        };
+        pa.collaboration_mode == "shared_workspace"
+            && pb.collaboration_mode == "shared_workspace"
+            && pa.workspace_id.is_some()
+            && pa.workspace_id == pb.workspace_id
+    }
+
+    pub fn get_account_collaboration_policy(
+        &self,
+        ctx: &RequestContext,
+        target_account_id: Option<&str>,
+    ) -> HubResult<Option<HubAccountCollaborationPolicy>> {
+        let target = target_account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ctx.account_id);
+        if target != ctx.account_id {
+            return Err(HubError::forbidden(
+                "Cannot read another account collaboration policy directly",
+            ));
+        }
+        let inner = self.inner.read().unwrap();
+        Ok(Self::find_account_policy(&inner, &ctx.tenant_id, target).cloned())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_account_collaboration_policy(
+        &self,
+        ctx: &RequestContext,
+        target_account_id: Option<&str>,
+        account_alias: Option<&str>,
+        provider_id: Option<&str>,
+        mode_raw: &str,
+        workspace_id_opt: Option<&str>,
+        denied_opt: Option<Vec<String>>,
+    ) -> HubResult<(HubAccountCollaborationPolicy, AccountCollaborationImpact, bool)> {
+        let target = target_account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ctx.account_id);
+        if target != ctx.account_id {
+            return Err(HubError::forbidden(
+                "Cannot update another account collaboration policy",
+            ));
+        }
+
+        let norm_mode = match mode_raw.trim() {
+            "shared_workspace" => "shared_workspace",
+            "isolated_account" | "isolated" => "isolated_account",
+            other => {
+                return Err(HubError::invalid_input(format!(
+                    "Invalid workspaceMode/collaborationMode: {}",
+                    other
+                )))
+            }
+        };
+
+        let workspace_id = if norm_mode == "shared_workspace" {
+            let ws = workspace_id_opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HubError::invalid_input("workspaceId is required for shared_workspace mode")
+                })?;
+            Some(ws.to_string())
+        } else {
+            None
+        };
+
+        let mut denied = Vec::new();
+        if let Some(list) = denied_opt {
+            for item in list {
+                if !ALLOWED_WORKSPACE_ACTIONS.contains(&item.as_str()) {
+                    return Err(HubError::invalid_input(format!(
+                        "Unsupported workspace ContactAction: {}",
+                        item
+                    )));
+                }
+                if !denied.contains(&item) {
+                    denied.push(item);
+                }
+            }
+        }
+
+        let now = now_ms();
+        let next_rev = format!("rev_{}", generate_uuid_v7(now));
+        let mut inner = self.inner.write().unwrap();
+
+        let prev = Self::find_account_policy(&inner, &ctx.tenant_id, target).cloned();
+        let alias = account_alias
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| prev.as_ref().map(|p| p.account_alias.clone()))
+            .unwrap_or_else(|| target.to_string());
+        let provider = provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| prev.as_ref().map(|p| p.provider_id.clone()))
+            .unwrap_or_else(|| "gemini".to_string());
+
+        let policy = HubAccountCollaborationPolicy {
+            hub_id: self.config.hub_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            account_id: target.to_string(),
+            account_alias: alias.clone(),
+            provider_id: provider,
+            collaboration_mode: norm_mode.to_string(),
+            workspace_mode: norm_mode.to_string(),
+            workspace_id: workspace_id.clone(),
+            revision: next_rev.clone(),
+            denied,
+            updated_at_ms: now,
+            updated_by: ctx.actor_id.clone(),
+        };
+
+        if let Some(pos) = inner
+            .event_log
+            .account_policies
+            .iter()
+            .position(|p| p.tenant_id == ctx.tenant_id && p.account_id == target)
+        {
+            inner.event_log.account_policies[pos] = policy.clone();
+        } else {
+            inner.event_log.account_policies.push(policy.clone());
+        }
+
+        // Propagate mode/workspace/alias to this account's bots
+        for bot in &mut inner.event_log.bots {
+            if bot.tenant_id == ctx.tenant_id && bot.route.account_id == target {
+                bot.collaboration_mode = norm_mode.to_string();
+                bot.workspace_id = workspace_id.clone();
+                bot.account_alias = alias.clone();
+                bot.disambiguation_label = format!("{} · {} ({})", bot.display_name, alias, bot.provider_id);
+            }
+        }
+
+        let mut revoked_delegations = Vec::new();
+        let mut revoked_grants = Vec::new();
+        if norm_mode == "isolated_account" {
+            for del in &mut inner.event_log.delegations {
+                if del.tenant_id == ctx.tenant_id
+                    && (del.caller_account_id == target || del.target_route.account_id == target)
+                    && del.caller_account_id != del.target_route.account_id
+                    && del.status != "revoked"
+                {
+                    del.status = "revoked".to_string();
+                    del.revoked_at_ms = Some(now);
+                    del.revoked_reason = Some("account_isolated".to_string());
+                    revoked_delegations.push(del.delegation_id.clone());
+                }
+            }
+            for g in &mut inner.event_log.workspace_grants {
+                if g.tenant_id.as_deref() == Some(ctx.tenant_id.as_str())
+                    && (g.source.account_id == target || g.target.account_id == target)
+                    && g.revoked_at_ms.is_none()
+                {
+                    g.revoked_at_ms = Some(now);
+                    revoked_grants.push(g.grant_id.clone());
+                }
+            }
+        }
+
+        let impact = AccountCollaborationImpact {
+            previous_mode: prev.as_ref().map(|p| p.collaboration_mode.clone()),
+            previous_workspace_id: prev.as_ref().and_then(|p| p.workspace_id.clone()),
+            previous_revision: prev.as_ref().map(|p| p.revision.clone()),
+            next_mode: norm_mode.to_string(),
+            next_workspace_id: workspace_id.clone(),
+            next_revision: next_rev,
+            revoked_group_conversation_ids: Vec::new(),
+            revoked_delegation_ids: revoked_delegations,
+            revoked_grant_ids: revoked_grants,
+            closed_stream_count: 0,
+            dm_history_migrated: false,
+            credentials_isolated: true,
+        };
+
+        Self::push_audit(
+            &mut inner,
+            "account.policy_updated",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            None,
+            Some("account"),
+            Some(target),
+            Some("OK"),
+        );
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        Ok((policy, impact, false))
+    }
+
+    pub fn validate_route_tuple(&self, tuple: &BotRouteTuple) -> HubResult<()> {
+        if tuple.hub_id.trim().is_empty()
+            || tuple.provider_id.trim().is_empty()
+            || tuple.account_id.trim().is_empty()
+            || tuple.bot_id.trim().is_empty()
+        {
+            return Err(HubError::new(
+                "AMBIGUOUS_NAME_ROUTING_FORBIDDEN",
+                "Bot routing MUST specify full 4-tuple (hubId, providerId, accountId, botId)",
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+        if !ALLOWED_BOT_PLATFORMS.contains(&tuple.provider_id.as_str()) {
+            return Err(HubError::invalid_input(format!(
+                "Unsupported providerId: {}",
+                tuple.provider_id
+            )));
+        }
+        if tuple.hub_id != self.config.hub_id {
+            return Err(HubError::forbidden(format!(
+                "Bot route hubId \"{}\" does not match this Hub \"{}\"",
+                tuple.hub_id, self.config.hub_id
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_bot(
+        &self,
+        ctx: &RequestContext,
+        provider_id: &str,
+        bot_id: &str,
+        display_name: &str,
+        locality_opt: Option<&str>,
+        execution_node_id: Option<&str>,
+        online_status_opt: Option<&str>,
+        capabilities: Option<Vec<String>>,
+        accepts_delegation: Option<bool>,
+        enabled: Option<bool>,
+    ) -> HubResult<HubBotDirectoryItem> {
+        let dname = display_name.trim();
+        if dname.is_empty() || dname.len() > 120 {
+            return Err(HubError::invalid_input(
+                "Bot displayName must be 1-120 characters",
+            ));
+        }
+        assert_no_secrets(dname, None)?;
+        if !ALLOWED_BOT_PLATFORMS.contains(&provider_id) {
+            return Err(HubError::invalid_input(format!(
+                "Unsupported providerId: {}",
+                provider_id
+            )));
+        }
+        let bid = bot_id.trim();
+        if bid.is_empty() || bid.contains("::") || bid.len() > 128 {
+            return Err(HubError::invalid_input("Invalid botId"));
+        }
+        let locality = locality_opt.unwrap_or("cloud_bot");
+        if locality != "cloud_bot" && locality != "desktop_local_node" {
+            return Err(HubError::invalid_input(format!(
+                "Unsupported bot locality: {}",
+                locality
+            )));
+        }
+        if locality == "desktop_local_node"
+            && execution_node_id.map(str::trim).unwrap_or("").is_empty()
+        {
+            return Err(HubError::invalid_input(
+                "executionNodeId is required for desktop_local_node bots",
+            ));
+        }
+
+        let mut inner = self.inner.write().unwrap();
+        let policy = Self::find_account_policy(&inner, &ctx.tenant_id, &ctx.account_id).cloned();
+        let account_alias = policy
+            .as_ref()
+            .map(|p| p.account_alias.clone())
+            .unwrap_or_else(|| ctx.account_id.clone());
+        let collab_mode = policy
+            .as_ref()
+            .map(|p| p.collaboration_mode.clone())
+            .unwrap_or_else(|| "isolated_account".to_string());
+        let workspace_id = policy.and_then(|p| p.workspace_id);
+
+        let route = BotRouteTuple {
+            hub_id: self.config.hub_id.clone(),
+            provider_id: provider_id.to_string(),
+            account_id: ctx.account_id.clone(),
+            bot_id: bid.to_string(),
+        };
+        let route_key = route.route_key();
+        let record = HubBotDirectoryItem {
+            route,
+            route_key: route_key.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            display_name: dname.to_string(),
+            account_alias: account_alias.clone(),
+            provider_id: provider_id.to_string(),
+            collaboration_mode: collab_mode,
+            workspace_id,
+            locality: locality.to_string(),
+            execution_node_id: execution_node_id.map(|s| s.trim().to_string()),
+            online_status: online_status_opt.unwrap_or("online").to_string(),
+            capabilities: capabilities.unwrap_or_else(|| vec!["reasoning".to_string()]),
+            accepts_delegation: accepts_delegation.unwrap_or(true),
+            enabled: enabled.unwrap_or(true),
+            disambiguation_label: format!("{} · {} ({})", dname, account_alias, provider_id),
+        };
+
+        if let Some(pos) = inner
+            .event_log
+            .bots
+            .iter()
+            .position(|b| b.tenant_id == ctx.tenant_id && b.route_key == route_key)
+        {
+            inner.event_log.bots[pos] = record.clone();
+        } else {
+            inner.event_log.bots.push(record.clone());
+        }
+        self.persist_event_log(&inner)?;
+
+        let mut out = record;
+        out.online_status = Self::resolve_bot_online_status_locked(&inner, &ctx.tenant_id, &out);
+        Ok(out)
+    }
+
+    fn resolve_bot_online_status_locked(
+        inner: &HubInner,
+        tenant_id: &str,
+        bot: &HubBotDirectoryItem,
+    ) -> String {
+        if bot.locality == "cloud_bot" {
+            return if bot.enabled {
+                bot.online_status.clone()
+            } else {
+                "offline".to_string()
+            };
+        }
+        let node = bot.execution_node_id.as_deref().and_then(|nid| {
+            inner
+                .event_log
+                .execution_nodes
+                .iter()
+                .find(|n| n.tenant_id == tenant_id && n.node_id == nid)
+        });
+        match node {
+            None => "offline".to_string(),
+            Some(n) if n.status == "offline" => "offline".to_string(),
+            Some(n) if n.status == "degraded" => "busy".to_string(),
+            Some(_) => {
+                if bot.enabled {
+                    "online".to_string()
+                } else {
+                    "offline".to_string()
+                }
+            }
+        }
+    }
+
+    pub fn list_visible_bots(
+        &self,
+        ctx: &RequestContext,
+        provider_filter: Option<&str>,
+        display_name_filter: Option<&str>,
+    ) -> Vec<HubBotDirectoryItem> {
+        let inner = self.inner.read().unwrap();
+        let caller_policy = Self::find_account_policy(&inner, &ctx.tenant_id, &ctx.account_id);
+        let caller_denies_dir = caller_policy
+            .map(|p| p.denied.iter().any(|d| d == "DIRECTORY"))
+            .unwrap_or(false);
+
+        let mut out = Vec::new();
+        for bot in &inner.event_log.bots {
+            if bot.tenant_id != ctx.tenant_id || !bot.enabled {
+                continue;
+            }
+            let is_self = bot.route.account_id == ctx.account_id;
+            if !is_self {
+                if caller_denies_dir {
+                    continue;
+                }
+                if !Self::can_accounts_collaborate_locked(
+                    &inner,
+                    &ctx.tenant_id,
+                    &ctx.account_id,
+                    &bot.route.account_id,
+                ) {
+                    continue;
+                }
+                if let Some(tp) =
+                    Self::find_account_policy(&inner, &ctx.tenant_id, &bot.route.account_id)
+                {
+                    if tp.denied.iter().any(|d| d == "DIRECTORY") {
+                        continue;
+                    }
+                }
+            }
+            if let Some(pf) = provider_filter {
+                if bot.provider_id != pf {
+                    continue;
+                }
+            }
+            if let Some(df) = display_name_filter {
+                if bot.display_name != df {
+                    continue;
+                }
+            }
+            let mut item = bot.clone();
+            item.online_status =
+                Self::resolve_bot_online_status_locked(&inner, &ctx.tenant_id, &item);
+            out.push(item);
+        }
+        out
+    }
+
+    pub fn report_execution_node_status(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+        display_name: &str,
+        platform: &str,
+        status: &str,
+        exposed_bot_keys: Vec<String>,
+        offline_reason: Option<String>,
+    ) -> HubResult<HubExecutionNodeStatus> {
+        let nid = node_id.trim();
+        if !is_valid_entity_id(nid) {
+            return Err(HubError::invalid_input("Invalid execution nodeId"));
+        }
+        if !matches!(platform, "mac" | "windows" | "linux") {
+            return Err(HubError::invalid_input(format!(
+                "Unsupported node platform: {}",
+                platform
+            )));
+        }
+        if !matches!(status, "online" | "offline" | "degraded") {
+            return Err(HubError::invalid_input(format!(
+                "Unsupported node status: {}",
+                status
+            )));
+        }
+        let dname = if display_name.trim().is_empty() {
+            nid.to_string()
+        } else {
+            display_name.trim().to_string()
+        };
+        assert_no_secrets(&dname, None)?;
+        if let Some(ref r) = offline_reason {
+            assert_no_secrets(r, None)?;
+        }
+
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        let rec = HubExecutionNodeStatus {
+            hub_id: self.config.hub_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            node_id: nid.to_string(),
+            account_id: ctx.account_id.clone(),
+            owner_id: ctx.actor_id.clone(),
+            display_name: dname,
+            platform: platform.to_string(),
+            status: status.to_string(),
+            exposed_bot_keys,
+            last_heartbeat_at_ms: now,
+            offline_reason: offline_reason.clone(),
+        };
+
+        if let Some(pos) = inner
+            .event_log
+            .execution_nodes
+            .iter()
+            .position(|n| n.tenant_id == ctx.tenant_id && n.node_id == nid)
+        {
+            if inner.event_log.execution_nodes[pos].account_id != ctx.account_id
+                && inner.event_log.execution_nodes[pos].owner_id != ctx.actor_id
+            {
+                return Err(HubError::forbidden(
+                    "Cannot update execution node owned by another account",
+                ));
+            }
+            inner.event_log.execution_nodes[pos] = rec.clone();
+        } else {
+            inner.event_log.execution_nodes.push(rec.clone());
+        }
+
+        Self::push_audit(
+            &mut inner,
+            "node.status_updated",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            None,
+            Some("node"),
+            Some(nid),
+            Some(if status == "offline" {
+                "EXECUTION_NODE_OFFLINE"
+            } else {
+                "OK"
+            }),
+        );
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        Ok(rec)
+    }
+
+    pub fn list_execution_nodes(&self, ctx: &RequestContext) -> Vec<HubExecutionNodeStatus> {
+        let inner = self.inner.read().unwrap();
+        inner
+            .event_log
+            .execution_nodes
+            .iter()
+            .filter(|n| {
+                n.tenant_id == ctx.tenant_id
+                    && Self::can_accounts_collaborate_locked(
+                        &inner,
+                        &ctx.tenant_id,
+                        &ctx.account_id,
+                        &n.account_id,
+                    )
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn check_desktop_execution_node(
+        &self,
+        ctx: &RequestContext,
+        provider_id: &str,
+        target_bot_key: Option<&str>,
+    ) -> HubResult<Value> {
+        let catalog = get_catalog_entry(provider_id)
+            .ok_or_else(|| HubError::invalid_input("Valid providerId query parameter is required"))?;
+        let nodes = self.list_execution_nodes(ctx);
+        let now = now_ms();
+        let live = nodes.into_iter().find(|n| {
+            n.status == "online"
+                && (now - n.last_heartbeat_at_ms) <= DEFAULT_DESKTOP_NODE_TTL_MS
+                && target_bot_key.is_none_or(|k| {
+                    n.exposed_bot_keys.is_empty() || n.exposed_bot_keys.iter().any(|x| x == k)
+                })
+        });
+        if let Some(node) = live {
+            Ok(json!({
+                "ok": true,
+                "code": "OK",
+                "online": true,
+                "providerId": provider_id,
+                "tier": catalog.tier,
+                "locality": "desktop_local_node",
+                "state": "ready",
+                "node": node,
+                "nativeWebUrl": catalog.native_web_url
+            }))
+        } else {
+            let guidance = match &catalog.native_web_url {
+                Some(url) => format!(
+                    "Desktop execution node is offline for {}. Start BotArk Desktop to execute locally, or open the official web app at {}.",
+                    provider_id, url
+                ),
+                None => format!(
+                    "Desktop execution node is offline for {}. Start BotArk Desktop to execute locally.",
+                    provider_id
+                ),
+            };
+            Ok(json!({
+                "ok": false,
+                "code": "EXECUTION_NODE_OFFLINE",
+                "online": false,
+                "providerId": provider_id,
+                "tier": catalog.tier,
+                "locality": "desktop_local_node",
+                "state": "desktop_offline",
+                "nativeWebUrl": catalog.native_web_url,
+                "guidance": guidance
+            }))
+        }
+    }
+
+    fn build_routing_receipt_locked(
+        inner: &HubInner,
+        tenant_id: &str,
+        bot: &HubBotDirectoryItem,
+    ) -> HubBotRouteReceipt {
+        if bot.locality == "cloud_bot" {
+            return HubBotRouteReceipt {
+                route: bot.route.clone(),
+                route_key: bot.route_key.clone(),
+                display_name: bot.display_name.clone(),
+                account_alias: bot.account_alias.clone(),
+                provider_id: bot.provider_id.clone(),
+                locality: bot.locality.clone(),
+                execution_node_id: bot.execution_node_id.clone(),
+                delivery_status: "routed_cloud".to_string(),
+                queueable: false,
+                error_code: None,
+                error_message: None,
+            };
+        }
+        let online = Self::resolve_bot_online_status_locked(inner, tenant_id, bot) == "online";
+        if online {
+            HubBotRouteReceipt {
+                route: bot.route.clone(),
+                route_key: bot.route_key.clone(),
+                display_name: bot.display_name.clone(),
+                account_alias: bot.account_alias.clone(),
+                provider_id: bot.provider_id.clone(),
+                locality: bot.locality.clone(),
+                execution_node_id: bot.execution_node_id.clone(),
+                delivery_status: "routed_local_node".to_string(),
+                queueable: false,
+                error_code: None,
+                error_message: None,
+            }
+        } else {
+            HubBotRouteReceipt {
+                route: bot.route.clone(),
+                route_key: bot.route_key.clone(),
+                display_name: bot.display_name.clone(),
+                account_alias: bot.account_alias.clone(),
+                provider_id: bot.provider_id.clone(),
+                locality: bot.locality.clone(),
+                execution_node_id: bot.execution_node_id.clone(),
+                delivery_status: "node_offline_queueable".to_string(),
+                queueable: true,
+                error_code: Some("EXECUTION_NODE_OFFLINE".to_string()),
+                error_message: Some("Target desktop execution node is currently offline".to_string()),
+            }
+        }
+    }
+
+    pub fn dispatch_to_bots(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        target_routes: Vec<BotRouteTuple>,
+        fail_on_all_offline: bool,
+    ) -> HubResult<Value> {
+        let inner = self.inner.read().unwrap();
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let mut receipts = Vec::new();
+        for r in &target_routes {
+            self.validate_route_tuple(r)?;
+            let bot = inner
+                .event_log
+                .bots
+                .iter()
+                .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == r.route_key())
+                .ok_or_else(|| HubError::not_found(format!("Bot not found: {}", r.route_key())))?;
+            if bot.route.account_id != ctx.account_id
+                && !Self::can_accounts_collaborate_locked(
+                    &inner,
+                    &ctx.tenant_id,
+                    &ctx.account_id,
+                    &bot.route.account_id,
+                )
+            {
+                return Err(HubError::forbidden("Target bot account is isolated"));
+            }
+            receipts.push(Self::build_routing_receipt_locked(&inner, &ctx.tenant_id, bot));
+        }
+        let any_offline = receipts
+            .iter()
+            .any(|r| r.delivery_status == "node_offline_queueable");
+        if fail_on_all_offline
+            && !receipts.is_empty()
+            && receipts
+                .iter()
+                .all(|r| r.delivery_status == "node_offline_queueable")
+        {
+            return Err(HubError::with_details(
+                "EXECUTION_NODE_OFFLINE",
+                "All target desktop execution nodes are offline",
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "receipts": receipts }),
+            ));
+        }
+        Ok(json!({
+            "ok": true,
+            "receipts": receipts,
+            "anyNodeOffline": any_offline
+        }))
+    }
+
+    pub fn list_workspace_contact_grants(&self, ctx: &RequestContext) -> Vec<WorkspaceContactGrant> {
+        let inner = self.inner.read().unwrap();
+        let now = now_ms();
+        let Some(caller_pol) = Self::find_account_policy(&inner, &ctx.tenant_id, &ctx.account_id) else {
+            return Vec::new();
+        };
+        if caller_pol.collaboration_mode != "shared_workspace" || caller_pol.workspace_id.is_none() {
+            return Vec::new();
+        }
+        let ws_id = caller_pol.workspace_id.as_deref().unwrap();
+        let my_bots: Vec<&HubBotDirectoryItem> = inner
+            .event_log
+            .bots
+            .iter()
+            .filter(|b| b.tenant_id == ctx.tenant_id && b.enabled && b.route.account_id == ctx.account_id)
+            .collect();
+        let peer_bots: Vec<&HubBotDirectoryItem> = inner
+            .event_log
+            .bots
+            .iter()
+            .filter(|b| {
+                b.tenant_id == ctx.tenant_id
+                    && b.enabled
+                    && b.route.account_id != ctx.account_id
+                    && Self::can_accounts_collaborate_locked(
+                        &inner,
+                        &ctx.tenant_id,
+                        &ctx.account_id,
+                        &b.route.account_id,
+                    )
+            })
+            .collect();
+
+        let mut grants = Vec::new();
+        for src in &my_bots {
+            for tgt in &peer_bots {
+                let actions: Vec<String> = ALLOWED_WORKSPACE_ACTIONS
+                    .iter()
+                    .filter(|a| !caller_pol.denied.iter().any(|d| d == *a))
+                    .map(|s| (*s).to_string())
+                    .collect();
+                grants.push(WorkspaceContactGrant {
+                    grant_id: format!(
+                        "grant_{}",
+                        &sha256_hex(&format!("{}|{}|{}", ws_id, src.route_key, tgt.route_key))[..16]
+                    ),
+                    workspace_id: ws_id.to_string(),
+                    source: src.route.clone(),
+                    target: tgt.route.clone(),
+                    actions,
+                    expires_at_ms: now + 5 * 60 * 1000,
+                    tenant_id: Some(ctx.tenant_id.clone()),
+                    revoked_at_ms: None,
+                });
+            }
+        }
+        grants
+    }
+
+    pub fn list_delegations(&self, ctx: &RequestContext) -> Vec<HubDelegationRecord> {
+        let inner = self.inner.read().unwrap();
+        inner
+            .event_log
+            .delegations
+            .iter()
+            .filter(|d| {
+                d.tenant_id == ctx.tenant_id
+                    && (d.caller_account_id == ctx.account_id || d.caller_actor_id == ctx.actor_id)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn create_delegation_record(
+        &self,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        target_route: &BotRouteTuple,
+        caller_route: Option<&BotRouteTuple>,
+        instruction: &str,
+        reply_text: Option<String>,
+        status: &str,
+    ) -> HubResult<(HubDelegationRecord, HubBotRouteReceipt)> {
+        self.validate_route_tuple(target_route)?;
+        assert_no_secrets(instruction, None)?;
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            source_conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let bot = inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == target_route.route_key())
+            .cloned()
+            .ok_or_else(|| HubError::not_found("Target bot not found in directory"))?;
+        if bot.route.account_id != ctx.account_id
+            && !Self::can_accounts_collaborate_locked(
+                &inner,
+                &ctx.tenant_id,
+                &ctx.account_id,
+                &bot.route.account_id,
+            )
+        {
+            return Err(HubError::forbidden(
+                "Target bot belongs to an isolated account",
+            ));
+        }
+
+        let receipt = Self::build_routing_receipt_locked(&inner, &ctx.tenant_id, &bot);
+        let delegation_id = format!("delg_{}", generate_uuid_v7(now));
+        let rec = HubDelegationRecord {
+            delegation_id: delegation_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            hub_id: self.config.hub_id.clone(),
+            source_conversation_id: source_conversation_id.to_string(),
+            delegation_conversation_id: format!("conv_delg_{}", random_hex(6)),
+            caller_account_id: ctx.account_id.clone(),
+            caller_actor_id: ctx.actor_id.clone(),
+            caller_route: caller_route.cloned(),
+            target_route: target_route.clone(),
+            target_route_key: bot.route_key.clone(),
+            target_display_name: bot.display_name.clone(),
+            target_account_alias: bot.account_alias.clone(),
+            target_provider_id: bot.provider_id.clone(),
+            locality: bot.locality.clone(),
+            execution_node_id: bot.execution_node_id.clone(),
+            instruction: instruction.to_string(),
+            status: status.to_string(),
+            reply_text,
+            created_at_ms: now,
+            updated_at_ms: now,
+            revoked_at_ms: None,
+            revoked_reason: None,
+            provenance: HubDelegationProvenance {
+                hub_id: target_route.hub_id.clone(),
+                provider_id: target_route.provider_id.clone(),
+                account_id: target_route.account_id.clone(),
+                bot_id: target_route.bot_id.clone(),
+                account_alias: bot.account_alias.clone(),
+                display_name: bot.display_name.clone(),
+                impersonation_forbidden: true,
+            },
+        };
+        inner.event_log.delegations.push(rec.clone());
+        Self::push_audit(
+            &mut inner,
+            "delegation.created",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(source_conversation_id),
+            Some("delegation"),
+            Some(&delegation_id),
+            Some("OK"),
+        );
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        Ok((rec, receipt))
+    }
+
+    // -----------------------------------------------------------------------
+    // Server-Side Unforgeable Delegation Approval Tickets
+    // -----------------------------------------------------------------------
+
+    pub fn create_delegation_approval_ticket(
+        &self,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        target_route_key: &str,
+        caller_route_key: Option<&str>,
+        instruction_hash: &str,
+        reasons: Vec<String>,
+    ) -> HubResult<PersistedDelegationApproval> {
+        let now = now_ms();
+        let approval_id = format!("appr_{}", generate_uuid_v7(now));
+        let ticket = PersistedDelegationApproval {
+            approval_id: approval_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            account_id: ctx.account_id.clone(),
+            requested_by_actor_id: ctx.actor_id.clone(),
+            source_conversation_id: source_conversation_id.to_string(),
+            target_route_key: target_route_key.to_string(),
+            caller_route_key: caller_route_key.map(String::from),
+            instruction_hash: instruction_hash.to_string(),
+            reasons,
+            status: "pending".to_string(),
+            created_at_ms: now,
+            expires_at_ms: now + DEFAULT_APPROVAL_TTL_MS,
+            decided_at_ms: None,
+            decided_by_actor_id: None,
+            consumed_at_ms: None,
+        };
+        let mut inner = self.inner.write().unwrap();
+        inner.security_state.delegation_approvals.push(ticket.clone());
+        Self::push_audit(
+            &mut inner,
+            "delegation.denied",
+            "deny",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(source_conversation_id),
+            Some("delegation"),
+            Some(&approval_id),
+            Some("APPROVAL_REQUIRED"),
+        );
+        self.persist_security_state(&mut inner)?;
+        Ok(ticket)
+    }
+
+    pub fn decide_delegation_approval_ticket(
+        &self,
+        ctx: &RequestContext,
+        approval_id: &str,
+        decision: &str,
+    ) -> HubResult<PersistedDelegationApproval> {
+        if ctx.actor_id.starts_with("bot:") || ctx.actor_id.starts_with("service:") {
+            return Err(HubError::forbidden(
+                "Only an authenticated human session may decide delegation approvals",
+            ));
+        }
+        if decision != "approved" && decision != "rejected" {
+            return Err(HubError::invalid_input(
+                "decision must be \"approved\" or \"rejected\"",
+            ));
+        }
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        let idx = inner
+            .security_state
+            .delegation_approvals
+            .iter()
+            .position(|t| t.tenant_id == ctx.tenant_id && t.approval_id == approval_id)
+            .ok_or_else(|| HubError::not_found("Approval ticket not found"))?;
+        {
+            let t = &inner.security_state.delegation_approvals[idx];
+            if t.account_id != ctx.account_id {
+                return Err(HubError::forbidden(
+                    "Cannot decide an approval ticket belonging to another account",
+                ));
+            }
+            if t.expires_at_ms <= now {
+                return Err(HubError::forbidden("Approval ticket has expired"));
+            }
+            if t.status != "pending" {
+                return Err(HubError::conflict(
+                    "CONFLICT",
+                    format!("Approval ticket is already {}", t.status),
+                ));
+            }
+        }
+        let updated = {
+            let t = &mut inner.security_state.delegation_approvals[idx];
+            t.status = decision.to_string();
+            t.decided_at_ms = Some(now);
+            t.decided_by_actor_id = Some(ctx.actor_id.clone());
+            t.clone()
+        };
+        Self::push_audit(
+            &mut inner,
+            if decision == "approved" { "acl.allowed" } else { "acl.denied" },
+            if decision == "approved" { "allow" } else { "deny" },
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            None,
+            Some("delegation"),
+            Some(approval_id),
+            Some(if decision == "approved" {
+                "APPROVAL_GRANTED"
+            } else {
+                "APPROVAL_REJECTED"
+            }),
+        );
+        self.persist_security_state(&mut inner)?;
+        Ok(updated)
+    }
+
+    pub fn consume_approved_delegation_ticket(
+        &self,
+        ctx: &RequestContext,
+        approval_id: &str,
+        source_conversation_id: &str,
+        target_route_key: &str,
+        caller_route_key: Option<&str>,
+        instruction_hash: &str,
+    ) -> HubResult<PersistedDelegationApproval> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        let idx = inner
+            .security_state
+            .delegation_approvals
+            .iter()
+            .position(|t| t.tenant_id == ctx.tenant_id && t.approval_id == approval_id)
+            .ok_or_else(|| HubError::forbidden("Approval ticket not found or invalid"))?;
+        {
+            let t = &inner.security_state.delegation_approvals[idx];
+            if t.account_id != ctx.account_id {
+                return Err(HubError::forbidden(
+                    "Approval ticket does not belong to authenticated account",
+                ));
+            }
+            if t.expires_at_ms <= now {
+                return Err(HubError::forbidden("Approval ticket has expired"));
+            }
+            if t.status != "approved" {
+                return Err(HubError::forbidden(format!(
+                    "Approval ticket cannot be used (status={})",
+                    t.status
+                )));
+            }
+            if t.source_conversation_id != source_conversation_id
+                || t.target_route_key != target_route_key
+                || t.caller_route_key.as_deref().unwrap_or("") != caller_route_key.unwrap_or("")
+                || t.instruction_hash != instruction_hash
+            {
+                return Err(HubError::forbidden(
+                    "Approval ticket binding mismatch (conversation, target, caller, or instruction changed)",
+                ));
+            }
+        }
+        let consumed = {
+            let t = &mut inner.security_state.delegation_approvals[idx];
+            t.status = "consumed".to_string();
+            t.consumed_at_ms = Some(now);
+            t.clone()
+        };
+        self.persist_security_state(&mut inner)?;
+        Ok(consumed)
+    }
+
+    // -----------------------------------------------------------------------
+    // Cloud Connector Vault Facade (persists & syncs directory)
+    // -----------------------------------------------------------------------
+
+    pub fn enroll_connector(
+        &self,
+        ctx: &RequestContext,
+        input: &EnrollConnectorInput,
+    ) -> HubResult<CloudConnectorPublicView> {
+        let view = {
+            let mut inner = self.inner.write().unwrap();
+            let res = inner.vault.enroll(ctx, input);
+            match res {
+                Ok(v) => {
+                    Self::push_audit(
+                        &mut inner,
+                        "acl.allowed",
+                        "allow",
+                        Some(&ctx.tenant_id),
+                        Some(&ctx.actor_id),
+                        Some(&ctx.device_id),
+                        None,
+                        Some("tool"),
+                        Some(&v.connector_id),
+                        Some("OK"),
+                    );
+                    self.persist_vault(&inner)?;
+                    self.persist_security_state(&mut inner)?;
+                    v
+                }
+                Err(e) => {
+                    Self::push_audit(
+                        &mut inner,
+                        "acl.denied",
+                        "deny",
+                        Some(&ctx.tenant_id),
+                        Some(&ctx.actor_id),
+                        Some(&ctx.device_id),
+                        None,
+                        Some("tool"),
+                        Some(&input.provider_id),
+                        Some(&e.code),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Err(e);
+                }
+            }
+        };
+
+        let catalog = get_catalog_entry(&view.provider_id);
+        let _ = self.register_bot(
+            ctx,
+            &view.provider_id,
+            &view.bot_id,
+            &view.alias,
+            Some(if view.locality == "desktop_local_node" {
+                "desktop_local_node"
+            } else {
+                "cloud_bot"
+            }),
+            None,
+            Some("online"),
+            Some(default_capabilities_for_provider(&view.provider_id)),
+            Some(catalog.is_some_and(|c| c.isolated_delegation != "none")),
+            Some(true),
+        );
+        Ok(view)
+    }
+
+    /// Enrolls a T1/T3 cloud connector idempotently and ensures a DM conversation
+    /// (`idempotencyKey: "connector_dm_" + connectorId`) exists for `(owner, bot)` (RHEA-665 §2.4).
+    pub fn enroll_connector_with_conversation(
+        &self,
+        ctx: &RequestContext,
+        input: &EnrollConnectorInput,
+    ) -> HubResult<(CloudConnectorPublicView, Option<String>)> {
+        let view = self.enroll_connector(ctx, input)?;
+        let bot_route = BotRouteTuple {
+            hub_id: view.hub_id.clone(),
+            provider_id: view.provider_id.clone(),
+            account_id: view.account_id.clone(),
+            bot_id: view.bot_id.clone(),
+        };
+        let bot_participant_id = bot_route.route_key();
+        let dm_participants = vec![
+            json!({
+                "participantId": ctx.actor_id,
+                "kind": "human",
+                "role": "owner",
+                "displayName": ctx.actor_id
+            }),
+            json!({
+                "participantId": bot_participant_id,
+                "kind": "bot",
+                "role": "bot",
+                "displayName": view.alias,
+                "platformId": view.provider_id,
+                "accountId": view.account_id,
+                "route": bot_route
+            }),
+        ];
+        let idem_key = format!("connector_dm_{}", view.connector_id);
+        let conv_id = self
+            .create_conversation(
+                ctx,
+                None,
+                "dm",
+                &view.alias,
+                dm_participants,
+                None,
+                None,
+                Some(&idem_key),
+            )
+            .ok()
+            .map(|(c, _)| c.conversation_id);
+        Ok((view, conv_id))
+    }
+
+    /// Updates non-secret connector config (preserving sealed key unless rotated) and syncs
+    /// updated displayName/alias into the Hub bot directory (RHEA-665 §2.3).
+    pub fn update_connector_config(
+        &self,
+        ctx: &RequestContext,
+        connector_id: &str,
+        input: &UpdateConnectorConfigInput,
+    ) -> HubResult<CloudConnectorPublicView> {
+        let view = {
+            let mut inner = self.inner.write().unwrap();
+            let v = inner.vault.update_config(ctx, connector_id, input)?;
+            Self::push_audit(
+                &mut inner,
+                "connector.updated",
+                "allow",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                None,
+                Some("tool"),
+                Some(&v.connector_id),
+                Some("OK"),
+            );
+            self.persist_vault(&inner)?;
+            self.persist_security_state(&mut inner)?;
+            v
+        };
+        let catalog = get_catalog_entry(&view.provider_id);
+        let _ = self.register_bot(
+            ctx,
+            &view.provider_id,
+            &view.bot_id,
+            &view.alias,
+            Some(if view.locality == "desktop_local_node" {
+                "desktop_local_node"
+            } else {
+                "cloud_bot"
+            }),
+            None,
+            Some(if view.revoked { "offline" } else { "online" }),
+            Some(default_capabilities_for_provider(&view.provider_id)),
+            Some(catalog.is_some_and(|c| c.isolated_delegation != "none")),
+            Some(!view.revoked),
+        );
+        Ok(view)
+    }
+
+    pub fn save_connector_models_cache(
+        &self,
+        ctx: &RequestContext,
+        connector_id: &str,
+        models: &[GeminiModel],
+    ) -> HubResult<CloudConnectorPublicView> {
+        let mut inner = self.inner.write().unwrap();
+        let v = inner.vault.save_models_cache(ctx, connector_id, models)?;
+        self.persist_vault(&inner)?;
+        Ok(v)
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-Bot Incremental Cursors, Persisted RoomMemory & Offline Replay (RHEA-668)
+    // -----------------------------------------------------------------------
+
+    pub fn get_bot_cursor(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        bot_route_key: &str,
+    ) -> HubResult<Option<BotConversationCursor>> {
+        let inner = self.inner.read().unwrap();
+        let _ = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let composite = format!("{}::{}::{}", ctx.tenant_id, conversation_id, bot_route_key);
+        Ok(inner.event_log.bot_cursors.get(&composite).cloned())
+    }
+
+    pub fn save_bot_cursor(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        bot_route_key: &str,
+        cursor: BotConversationCursor,
+    ) -> HubResult<BotConversationCursor> {
+        let mut inner = self.inner.write().unwrap();
+        let _ = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let composite = format!("{}::{}::{}", ctx.tenant_id, conversation_id, bot_route_key);
+        inner
+            .event_log
+            .bot_cursors
+            .insert(composite, cursor.clone());
+        self.persist_event_log(&inner)?;
+        Ok(cursor)
+    }
+
+    pub fn get_persisted_room_memory(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+    ) -> HubResult<Option<PersistedHubRoomMemory>> {
+        let inner = self.inner.read().unwrap();
+        let _ = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let composite = conv_composite_key(&ctx.tenant_id, conversation_id);
+        Ok(inner.event_log.room_memories.get(&composite).cloned())
+    }
+
+    pub fn save_persisted_room_memory(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        memory: PersistedHubRoomMemory,
+    ) -> HubResult<PersistedHubRoomMemory> {
+        let mut inner = self.inner.write().unwrap();
+        let _ = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let composite = conv_composite_key(&ctx.tenant_id, conversation_id);
+        inner
+            .event_log
+            .room_memories
+            .insert(composite, memory.clone());
+        self.persist_event_log(&inner)?;
+        Ok(memory)
+    }
+
+    /// Replays an offline client mutation queue (`create`, `edit`, `retract`) idempotently
+    /// in order, returning per-item outcomes and a fresh opaque `resumeCursor` (RHEA-668 §3.4).
+    pub fn replay_offline_queue(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        items: &[OfflineQueueReplayItem],
+    ) -> HubResult<OfflineQueueReplayResult> {
+        let _ = self.get_conversation_snapshot(ctx, conversation_id)?;
+        let mut outcomes = Vec::with_capacity(items.len());
+
+        for item in items {
+            match item {
+                OfflineQueueReplayItem::Create {
+                    mutation_id,
+                    message_id,
+                    idempotency_key,
+                    text,
+                    thread_id,
+                    parent_message_id,
+                    reply_to_message_id,
+                    visibility,
+                } => {
+                    match self.post_message_with_id(
+                        ctx,
+                        conversation_id,
+                        message_id.as_deref(),
+                        text,
+                        thread_id.clone(),
+                        parent_message_id.clone(),
+                        reply_to_message_id.clone(),
+                        visibility.clone(),
+                        None,
+                        None,
+                        Some(idempotency_key.as_str()),
+                    ) {
+                        Ok((msg, dedup, _)) => outcomes.push(OfflineQueueReplayItemOutcome {
+                            mutation_id: mutation_id.clone(),
+                            kind: "create".to_string(),
+                            status: if dedup { "deduplicated" } else { "applied" }.to_string(),
+                            message_id: Some(msg.message_id),
+                            seq: Some(msg.seq),
+                            version: Some(msg.version),
+                            current_version: None,
+                            server_text: None,
+                            error_code: None,
+                            error_message: None,
+                        }),
+                        Err(err) => {
+                            let st = if err.code == "IDEMPOTENCY_CONFLICT" {
+                                "idempotency_conflict"
+                            } else {
+                                "error"
+                            };
+                            outcomes.push(OfflineQueueReplayItemOutcome {
+                                mutation_id: mutation_id.clone(),
+                                kind: "create".to_string(),
+                                status: st.to_string(),
+                                message_id: message_id.clone(),
+                                seq: None,
+                                version: None,
+                                current_version: None,
+                                server_text: None,
+                                error_code: Some(err.code),
+                                error_message: Some(err.message),
+                            });
+                        }
+                    }
+                }
+                OfflineQueueReplayItem::Edit {
+                    mutation_id,
+                    idempotency_key,
+                    message_id,
+                    base_version,
+                    next_text,
+                } => {
+                    match self.edit_message(
+                        ctx,
+                        conversation_id,
+                        message_id,
+                        next_text,
+                        *base_version,
+                        Some(idempotency_key.as_str()),
+                    ) {
+                        Ok((msg, dedup)) => outcomes.push(OfflineQueueReplayItemOutcome {
+                            mutation_id: mutation_id.clone(),
+                            kind: "edit".to_string(),
+                            status: if dedup { "deduplicated" } else { "applied" }.to_string(),
+                            message_id: Some(msg.message_id),
+                            seq: None,
+                            version: Some(msg.version),
+                            current_version: None,
+                            server_text: None,
+                            error_code: None,
+                            error_message: None,
+                        }),
+                        Err(err) => {
+                            let (status_str, cur_ver, srv_text) = match err.code.as_str() {
+                                "DELETED_CONFLICT" => ("rejected_tombstoned", None, None),
+                                "VERSION_CONFLICT" => {
+                                    let snap = self.get_conversation_snapshot(ctx, conversation_id).ok();
+                                    let found = snap.and_then(|s| {
+                                        s.messages.into_iter().find(|m| &m.message_id == message_id)
+                                    });
+                                    (
+                                        "conflict_version_mismatch",
+                                        found.as_ref().map(|m| m.version),
+                                        found.map(|m| m.text),
+                                    )
+                                }
+                                "IDEMPOTENCY_CONFLICT" => ("idempotency_conflict", None, None),
+                                _ => ("error", None, None),
+                            };
+                            outcomes.push(OfflineQueueReplayItemOutcome {
+                                mutation_id: mutation_id.clone(),
+                                kind: "edit".to_string(),
+                                status: status_str.to_string(),
+                                message_id: Some(message_id.clone()),
+                                seq: None,
+                                version: None,
+                                current_version: cur_ver,
+                                server_text: srv_text,
+                                error_code: Some(err.code),
+                                error_message: Some(err.message),
+                            });
+                        }
+                    }
+                }
+                OfflineQueueReplayItem::Retract {
+                    mutation_id,
+                    idempotency_key,
+                    message_id,
+                    base_version,
+                    reason,
+                } => {
+                    // Check if already deleted (tombstoned) vs version mismatch
+                    let pre_check = {
+                        let inner = self.inner.read().unwrap();
+                        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+                        inner
+                            .event_log
+                            .messages_by_conversation
+                            .get(&key)
+                            .and_then(|list| list.iter().find(|m| &m.message_id == message_id))
+                            .map(|m| (m.status.clone(), m.version))
+                    };
+                    if let Some((ref st, cur_v)) = pre_check {
+                        if st == "deleted" {
+                            // Check if this exact idempotency_key was already committed
+                            let was_same_idem = {
+                                let inner = self.inner.read().unwrap();
+                                let lk = format!(
+                                    "deleteMessage:{}:{}:{}:{}:{}",
+                                    ctx.tenant_id,
+                                    ctx.actor_id,
+                                    ctx.device_id,
+                                    conversation_id,
+                                    idempotency_key
+                                );
+                                inner
+                                    .security_state
+                                    .idempotency
+                                    .iter()
+                                    .any(|e| e.key == lk)
+                            };
+                            if was_same_idem {
+                                outcomes.push(OfflineQueueReplayItemOutcome {
+                                    mutation_id: mutation_id.clone(),
+                                    kind: "retract".to_string(),
+                                    status: "deduplicated".to_string(),
+                                    message_id: Some(message_id.clone()),
+                                    seq: None,
+                                    version: Some(cur_v),
+                                    current_version: None,
+                                    server_text: None,
+                                    error_code: None,
+                                    error_message: None,
+                                });
+                            } else {
+                                outcomes.push(OfflineQueueReplayItemOutcome {
+                                    mutation_id: mutation_id.clone(),
+                                    kind: "retract".to_string(),
+                                    status: "rejected_tombstoned".to_string(),
+                                    message_id: Some(message_id.clone()),
+                                    seq: None,
+                                    version: None,
+                                    current_version: Some(cur_v),
+                                    server_text: None,
+                                    error_code: Some("DELETED_CONFLICT".to_string()),
+                                    error_message: Some("Message was already deleted".to_string()),
+                                });
+                            }
+                            continue;
+                        }
+                        if *base_version > 0 && cur_v != *base_version {
+                            outcomes.push(OfflineQueueReplayItemOutcome {
+                                mutation_id: mutation_id.clone(),
+                                kind: "retract".to_string(),
+                                status: "conflict_version_mismatch".to_string(),
+                                message_id: Some(message_id.clone()),
+                                seq: None,
+                                version: None,
+                                current_version: Some(cur_v),
+                                server_text: None,
+                                error_code: Some("VERSION_CONFLICT".to_string()),
+                                error_message: Some("Message version mismatch".to_string()),
+                            });
+                            continue;
+                        }
+                    }
+
+                    match self.delete_message(
+                        ctx,
+                        conversation_id,
+                        message_id,
+                        reason.as_deref(),
+                        Some(idempotency_key.as_str()),
+                    ) {
+                        Ok((msg, dedup)) => outcomes.push(OfflineQueueReplayItemOutcome {
+                            mutation_id: mutation_id.clone(),
+                            kind: "retract".to_string(),
+                            status: if dedup { "deduplicated" } else { "applied" }.to_string(),
+                            message_id: Some(msg.message_id),
+                            seq: None,
+                            version: Some(msg.version),
+                            current_version: None,
+                            server_text: None,
+                            error_code: None,
+                            error_message: None,
+                        }),
+                        Err(err) => outcomes.push(OfflineQueueReplayItemOutcome {
+                            mutation_id: mutation_id.clone(),
+                            kind: "retract".to_string(),
+                            status: if err.code == "DELETED_CONFLICT" {
+                                "rejected_tombstoned"
+                            } else if err.code == "IDEMPOTENCY_CONFLICT" {
+                                "idempotency_conflict"
+                            } else {
+                                "error"
+                            }
+                            .to_string(),
+                            message_id: Some(message_id.clone()),
+                            seq: None,
+                            version: None,
+                            current_version: None,
+                            server_text: None,
+                            error_code: Some(err.code),
+                            error_message: Some(err.message),
+                        }),
+                    }
+                }
+            }
+        }
+
+        let snap = self.get_conversation_snapshot(ctx, conversation_id)?;
+        Ok(OfflineQueueReplayResult {
+            conversation_id: conversation_id.to_string(),
+            resume_cursor: snap.resume_cursor,
+            latest_seq: snap.conversation.latest_seq,
+            outcomes,
+        })
+    }
+
+    pub fn list_connectors(
+        &self,
+        ctx: &RequestContext,
+        include_revoked: bool,
+    ) -> Vec<CloudConnectorPublicView> {
+        let inner = self.inner.read().unwrap();
+        inner.vault.list(ctx, include_revoked)
+    }
+
+    pub fn get_connector(
+        &self,
+        ctx: &RequestContext,
+        connector_id: &str,
+    ) -> HubResult<CloudConnectorPublicView> {
+        let inner = self.inner.read().unwrap();
+        inner.vault.get(ctx, connector_id)
+    }
+
+    pub fn revoke_connector(
+        &self,
+        ctx: &RequestContext,
+        connector_id: &str,
+    ) -> HubResult<CloudConnectorPublicView> {
+        let view = {
+            let mut inner = self.inner.write().unwrap();
+            let v = inner.vault.revoke(ctx, connector_id)?;
+            Self::push_audit(
+                &mut inner,
+                "acl.allowed",
+                "allow",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                None,
+                Some("tool"),
+                Some(&v.connector_id),
+                Some("OK"),
+            );
+            self.persist_vault(&inner)?;
+            self.persist_security_state(&mut inner)?;
+            v
+        };
+        let _ = self.register_bot(
+            ctx,
+            &view.provider_id,
+            &view.bot_id,
+            &view.alias,
+            Some("cloud_bot"),
+            None,
+            Some("offline"),
+            Some(default_capabilities_for_provider(&view.provider_id)),
+            Some(false),
+            Some(false),
+        );
+        Ok(view)
+    }
+
+    // -----------------------------------------------------------------------
+    // Idempotent Synthetic Lab Seeder (matches `scripts/hub-lab/server.mjs`)
+    // -----------------------------------------------------------------------
+
+    pub fn seed_synthetic_lab_fixtures(
+        &self,
+        username: &str,
+        password: &str,
+        tenant_id: &str,
+        user_id: &str,
+        account_id: &str,
+        display_name: &str,
+    ) -> HubResult<bool> {
+        let (user, created) = self.ensure_user(
+            username,
+            password,
+            Some(display_name),
+            Some(tenant_id),
+            Some(account_id),
+            Some(user_id),
+            Some("admin"),
+        )?;
+
+        let seed_ctx = RequestContext {
+            tenant_id: user.tenant_id.clone(),
+            account_id: user.account_id.clone(),
+            actor_id: user.user_id.clone(),
+            device_id: "hub-lab-seeder".to_string(),
+            peer_id: None,
+        };
+
+        let is_empty = self.inner.read().unwrap().event_log.conversations.is_empty();
+        if is_empty {
+            let hub_id = self.config.hub_id.clone();
+            let local_grok = BotRouteTuple {
+                hub_id: hub_id.clone(),
+                provider_id: "grok".into(),
+                account_id: user.account_id.clone(),
+                bot_id: "synth-grok".into(),
+            };
+            let cloud_gemini = BotRouteTuple {
+                hub_id: hub_id.clone(),
+                provider_id: "gemini".into(),
+                account_id: user.account_id.clone(),
+                bot_id: "synth-gemini".into(),
+            };
+            let local_desktop = BotRouteTuple {
+                hub_id: hub_id.clone(),
+                provider_id: "hermes".into(),
+                account_id: user.account_id.clone(),
+                bot_id: "synth-local-desktop".into(),
+            };
+
+            self.register_bot(
+                &seed_ctx,
+                "grok",
+                "synth-grok",
+                "Grok (Desktop Node · Pending Auth)",
+                Some("desktop_local_node"),
+                Some("node_synth_desktop"),
+                Some("offline"),
+                Some(vec!["search".into(), "analysis".into()]),
+                Some(true),
+                Some(true),
+            )?;
+            self.register_bot(
+                &seed_ctx,
+                "gemini",
+                "synth-gemini",
+                "Gemini (Synthetic Cloud)",
+                Some("cloud_bot"),
+                None,
+                Some("online"),
+                Some(vec!["analysis".into(), "coding".into()]),
+                Some(true),
+                Some(true),
+            )?;
+            self.register_bot(
+                &seed_ctx,
+                "hermes",
+                "synth-local-desktop",
+                "Local Desktop Node (Synthetic Offline)",
+                Some("desktop_local_node"),
+                Some("node_synth_desktop"),
+                Some("offline"),
+                Some(vec!["execution".into()]),
+                Some(true),
+                Some(true),
+            )?;
+            self.report_execution_node_status(
+                &seed_ctx,
+                "node_synth_desktop",
+                "Synthetic Desktop Node",
+                "windows",
+                "offline",
+                vec![local_grok.route_key(), local_desktop.route_key()],
+                Some("Synthetic lab fixture: desktop execution node offline".into()),
+            )?;
+
+            self.create_conversation(
+                &seed_ctx,
+                Some("conv_lab_welcome_dm"),
+                "dm",
+                "Grok (Desktop Node · Pending Auth)",
+                vec![
+                    json!({
+                        "participantId": user.user_id,
+                        "kind": "human",
+                        "role": "owner",
+                        "displayName": user.display_name
+                    }),
+                    json!({
+                        "participantId": local_grok.route_key(),
+                        "kind": "bot",
+                        "role": "bot",
+                        "displayName": "Grok (Desktop Node · Pending Auth)",
+                        "platformId": "grok",
+                        "accountId": user.account_id,
+                        "route": local_grok
+                    }),
+                ],
+                None,
+                None,
+                Some("seed-lab-welcome-dm"),
+            )?;
+            self.post_message(
+                &seed_ctx,
+                "conv_lab_welcome_dm",
+                "[Synthetic Fixture] BotArk Rust Hub initialized. Zero real provider credentials stored.",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("seed-lab-welcome-dm-msg-1"),
+            )?;
+
+            self.create_conversation(
+                &seed_ctx,
+                Some("conv_lab_boardroom"),
+                "group",
+                "Synthetic Boardroom (Cloud + Local Node)",
+                vec![
+                    json!({
+                        "participantId": user.user_id,
+                        "kind": "human",
+                        "role": "owner",
+                        "displayName": user.display_name
+                    }),
+                    json!({
+                        "participantId": local_grok.route_key(),
+                        "kind": "bot",
+                        "role": "bot",
+                        "displayName": "Grok (Desktop Node · Pending Auth)",
+                        "platformId": "grok",
+                        "accountId": user.account_id,
+                        "route": local_grok
+                    }),
+                    json!({
+                        "participantId": cloud_gemini.route_key(),
+                        "kind": "bot",
+                        "role": "bot",
+                        "displayName": "Gemini (Synthetic Cloud)",
+                        "platformId": "gemini",
+                        "accountId": user.account_id,
+                        "route": cloud_gemini
+                    }),
+                    json!({
+                        "participantId": local_desktop.route_key(),
+                        "kind": "bot",
+                        "role": "bot",
+                        "displayName": "Local Desktop Node (Synthetic Offline)",
+                        "platformId": "hermes",
+                        "accountId": user.account_id,
+                        "route": local_desktop
+                    }),
+                ],
+                None,
+                None,
+                Some("seed-lab-boardroom"),
+            )?;
+            self.post_message(
+                &seed_ctx,
+                "conv_lab_boardroom",
+                "[Synthetic Fixture] Multi-device incremental sync verification room ready.",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("seed-lab-boardroom-msg-1"),
+            )?;
+        }
+
+        // Idempotent Friend Network fixtures (shared_workspace + isolated_account control)
+        let partner_ctx = RequestContext {
+            tenant_id: user.tenant_id.clone(),
+            account_id: "acct_lab_partner".to_string(),
+            actor_id: "usr_lab_partner".to_string(),
+            device_id: "hub-lab-seeder".to_string(),
+            peer_id: None,
+        };
+        let isolated_ctx = RequestContext {
+            tenant_id: user.tenant_id.clone(),
+            account_id: "acct_lab_isolated".to_string(),
+            actor_id: "usr_lab_isolated".to_string(),
+            device_id: "hub-lab-seeder".to_string(),
+            peer_id: None,
+        };
+
+        let existing_lab_pol = self.get_account_collaboration_policy(&seed_ctx, None)?;
+        let ws_id = existing_lab_pol
+            .as_ref()
+            .filter(|p| p.collaboration_mode == "shared_workspace")
+            .and_then(|p| p.workspace_id.clone())
+            .unwrap_or_else(|| "ws_lab_boardroom".to_string());
+        if existing_lab_pol.is_none() {
+            self.set_account_collaboration_policy(
+                &seed_ctx,
+                None,
+                Some("Lab 主账号"),
+                Some("gemini"),
+                "shared_workspace",
+                Some(&ws_id),
+                None,
+            )?;
+        }
+        if self
+            .get_account_collaboration_policy(&partner_ctx, None)?
+            .is_none()
+        {
+            self.set_account_collaboration_policy(
+                &partner_ctx,
+                None,
+                Some("协作伙伴账号"),
+                Some("gemini"),
+                "shared_workspace",
+                Some(&ws_id),
+                None,
+            )?;
+        }
+        if self
+            .get_account_collaboration_policy(&isolated_ctx, None)?
+            .is_none()
+        {
+            self.set_account_collaboration_policy(
+                &isolated_ctx,
+                None,
+                Some("隔离对照账号"),
+                Some("gemini"),
+                "isolated_account",
+                None,
+                None,
+            )?;
+        }
+
+        self.register_bot(
+            &partner_ctx,
+            "gemini",
+            "synth-gemini-partner",
+            "Gemini (Synthetic Cloud)",
+            Some("cloud_bot"),
+            None,
+            Some("online"),
+            Some(vec!["analysis".into(), "reasoning".into()]),
+            Some(true),
+            Some(true),
+        )?;
+        self.register_bot(
+            &partner_ctx,
+            "qwen",
+            "synth-qwen-partner",
+            "Qwen Advisor (Partner Cloud)",
+            Some("cloud_bot"),
+            None,
+            Some("online"),
+            Some(vec!["coding".into(), "analysis".into()]),
+            Some(true),
+            Some(true),
+        )?;
+        self.register_bot(
+            &partner_ctx,
+            "meta-muse",
+            "synth-muse-offline",
+            "Muse Desktop (Synthetic Offline)",
+            Some("desktop_local_node"),
+            Some("node_synth_desktop"),
+            Some("offline"),
+            Some(vec!["design".into(), "execution".into()]),
+            Some(true),
+            Some(true),
+        )?;
+        self.register_bot(
+            &isolated_ctx,
+            "gemini",
+            "synth-isolated-bot",
+            "Isolated Control Bot (Hidden)",
+            Some("cloud_bot"),
+            None,
+            Some("online"),
+            Some(vec!["analysis".into()]),
+            Some(true),
+            Some(true),
+        )?;
+
+        Ok(created)
+    }
+}
+
+fn normalize_platform(raw: Option<&str>) -> HubResult<String> {
+    let s = raw
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("web")
+        .to_ascii_lowercase();
+    if !ALLOWED_PLATFORMS.contains(&s.as_str()) {
+        return Err(HubError::invalid_input(format!(
+            "Unsupported device platform: {}",
+            s
+        )));
+    }
+    Ok(s)
+}
+
+fn resolve_requested_scopes(raw: Option<Vec<String>>) -> HubResult<Vec<String>> {
+    match raw {
+        None => Ok(ALLOWED_SCOPES.iter().map(|s| (*s).to_string()).collect()),
+        Some(list) => {
+            if list.is_empty() {
+                return Err(HubError::invalid_input(
+                    "requestedScopes must be a non-empty array when provided",
+                ));
+            }
+            let mut out = Vec::new();
+            for item in list {
+                if !ALLOWED_SCOPES.contains(&item.as_str()) {
+                    return Err(HubError::invalid_input(format!(
+                        "Unsupported device scope: {}",
+                        item
+                    )));
+                }
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
