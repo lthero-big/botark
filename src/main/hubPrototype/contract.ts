@@ -8,31 +8,59 @@
  * (`node --test scripts/test-hub-prototype.ts`), and remains language-agnostic for future Rust Hub.
  */
 import type {
+  AccountCollaborationMode,
+  AccountCollaborationModeInput,
+  BotCapabilityTag,
+  BotExecutionLocality,
+  BotOnlineStatus,
+  BotRouteTuple,
   ConversationKind,
   ErasableContentStore as CanonicalErasableContentStore,
   EventLogStore as CanonicalEventLogStore,
+  ExecutionNodeOnlineStatus,
+  HubAccountCollaborationPolicy,
   HubAuthAction,
   HubAuthResourceType,
+  HubBotDirectoryItem,
+  HubExecutionNodeStatus,
   HubHandshakeInfo,
+  HubPlatformId,
   HubProfile,
   HubSyncSecurityDenyCode,
+  HubTransportCapability,
   ParticipantRole,
   PublicSyncErrorCode,
-  SecurityStateStore as CanonicalSecurityStateStore
+  SecurityStateStore as CanonicalSecurityStateStore,
+  WorkspaceContactAction,
+  WorkspaceContactGrant
 } from '../../shared/hub/types.ts'
 
 export type {
+  AccountCollaborationMode,
+  AccountCollaborationModeInput,
+  BotCapabilityTag,
+  BotExecutionLocality,
+  BotOnlineStatus,
+  BotRouteTuple,
   CanonicalErasableContentStore,
   CanonicalEventLogStore,
   CanonicalSecurityStateStore,
   ConversationKind,
+  ExecutionNodeOnlineStatus,
+  HubAccountCollaborationPolicy,
   HubAuthAction,
   HubAuthResourceType,
+  HubBotDirectoryItem,
+  HubExecutionNodeStatus,
   HubHandshakeInfo,
+  HubPlatformId,
   HubProfile,
   HubSyncSecurityDenyCode,
+  HubTransportCapability,
   ParticipantRole,
-  PublicSyncErrorCode
+  PublicSyncErrorCode,
+  WorkspaceContactAction,
+  WorkspaceContactGrant
 }
 
 export type ParticipantKind = 'human' | 'bot'
@@ -44,6 +72,9 @@ export interface HubParticipant {
   displayName: string
   platformId?: string
   accountId?: string
+  accountAlias?: string
+  /** Canonical 4-tuple `(hubId, providerId, accountId, botId)` for bot participants. */
+  route?: BotRouteTuple
   muted?: boolean
   joinedAtMs: number
   leftAtMs?: number
@@ -197,6 +228,10 @@ export type HubEventType =
   | 'cursor.acked'
   | 'device.registered'
   | 'device.revoked'
+  | 'delegation.created'
+  | 'delegation.revoked'
+  | 'account.collaboration_updated'
+  | 'node.status_updated'
 
 /**
  * Append-only event metadata stored in `EventLogStore`.
@@ -461,6 +496,94 @@ export interface HubPushStream {
   close(reason?: string): void
 }
 
+export interface WsTicketView {
+  ticketId: string
+  ticket: string
+  deviceId: string
+  tenantId: string
+  accountId: string
+  expiresAtMs: number
+  wsPath: string
+}
+
+export interface HubBotRouteReceipt {
+  route: BotRouteTuple
+  routeKey: string
+  displayName: string
+  accountAlias: string
+  providerId: HubPlatformId
+  locality: BotExecutionLocality
+  executionNodeId?: string
+  deliveryStatus: 'routed_cloud' | 'routed_local_node' | 'node_offline_queueable'
+  queueable: boolean
+  errorCode?: 'EXECUTION_NODE_OFFLINE'
+  errorMessage?: string
+}
+
+export interface HubDelegationRecord {
+  delegationId: string
+  tenantId: string
+  hubId: string
+  sourceConversationId: string
+  delegationConversationId: string
+  callerAccountId: string
+  callerActorId: string
+  callerRoute?: BotRouteTuple
+  targetRoute: BotRouteTuple
+  targetRouteKey: string
+  targetDisplayName: string
+  targetAccountAlias: string
+  targetProviderId: HubPlatformId
+  locality: BotExecutionLocality
+  executionNodeId?: string
+  instruction: string
+  status: 'completed' | 'queued' | 'revoked'
+  replyText?: string
+  createdAtMs: number
+  updatedAtMs: number
+  revokedAtMs?: number
+  revokedReason?: string
+  provenance: {
+    hubId: string
+    providerId: HubPlatformId
+    accountId: string
+    botId: string
+    accountAlias: string
+    displayName: string
+    impersonationForbidden: true
+  }
+}
+
+export interface WorkspaceActionResult {
+  requestId: string
+  workspaceId: string
+  grantId: string
+  source: BotRouteTuple
+  target: BotRouteTuple
+  action: Exclude<WorkspaceContactAction, 'DIRECTORY'>
+  status: 'accepted' | 'completed'
+  deduplicated: boolean
+  routingReceipt: HubBotRouteReceipt
+  delegationId?: string
+  delegationConversationId?: string
+  conversationId?: string
+}
+
+export interface AccountCollaborationImpact {
+  previousMode?: AccountCollaborationMode
+  previousWorkspaceId?: string
+  previousRevision?: string
+  nextMode: AccountCollaborationMode
+  nextWorkspaceId?: string
+  nextRevision: string
+  revokedGroupConversationIds: string[]
+  revokedDelegationIds: string[]
+  revokedGrantIds: string[]
+  closedStreamCount: number
+  dmHistoryMigrated: false
+  credentialsIsolated: true
+}
+
 export type HubErrorCode =
   | 'UNAUTHORIZED'
   | 'TOKEN_EXPIRED'
@@ -480,6 +603,8 @@ export type HubErrorCode =
   | 'SECRET_REJECTED'
   | 'INVALID_INPUT'
   | 'CURSOR_EXPIRED'
+  | 'EXECUTION_NODE_OFFLINE'
+  | 'AMBIGUOUS_NAME_ROUTING_FORBIDDEN'
 
 export class HubError extends Error {
   readonly code: HubErrorCode
@@ -514,6 +639,8 @@ export interface CreateConversationInput {
     displayName: string
     platformId?: string
     accountId?: string
+    accountAlias?: string
+    route?: BotRouteTuple
   }>
   parentConversationId?: string
   parentMessageId?: string
@@ -527,6 +654,8 @@ export interface PostMessageInput {
   parentMessageId?: string
   replyToMessageId?: string
   visibility?: MessageVisibility
+  /** Explicit 4-tuple `@` mentions `(hubId, providerId, accountId, botId)`. Name-only mentions are rejected. */
+  mentions?: readonly BotRouteTuple[]
   metadata?: Record<string, unknown>
   externalRef?: ExternalTaskLink
   idempotencyKey?: string

@@ -23,13 +23,18 @@ import {
   HubError,
   type DeviceCursorState,
   type DeviceGrantRecord,
+  type HubAccountCollaborationPolicy,
   type HubAttachmentRecord,
+  type HubBotDirectoryItem,
   type HubConversation,
+  type HubDelegationRecord,
   type HubEvent,
+  type HubExecutionNodeStatus,
   type HubMessageRecord,
   type ReplayWindowState,
   type ResourcePermissionGrant,
-  type SignedSyncEnvelope
+  type SignedSyncEnvelope,
+  type WorkspaceContactGrant
 } from './contract.ts'
 
 // ---------------------------------------------------------------------------
@@ -153,6 +158,11 @@ export interface EventLogSnapshot {
   attachments: HubAttachmentRecord[]
   events: HubEvent[]
   cursors: DeviceCursorState[]
+  accountPolicies?: HubAccountCollaborationPolicy[]
+  bots?: HubBotDirectoryItem[]
+  executionNodes?: HubExecutionNodeStatus[]
+  delegations?: HubDelegationRecord[]
+  workspaceGrants?: Array<WorkspaceContactGrant & { tenantId: string; revokedAtMs?: number }>
 }
 
 export interface EventLogStore {
@@ -198,12 +208,25 @@ export interface PersistedNonceEntry {
   expiresAtMs: number
 }
 
+export interface PersistedWsTicket {
+  ticketId: string
+  tenantId: string
+  accountId: string
+  ownerId: string
+  deviceId: string
+  tokenHash: string
+  createdAtMs: number
+  expiresAtMs: number
+  consumedAtMs?: number
+}
+
 /** Persisted security state surviving restarts (devices, revocations, nonces, tickets, idempotency, audit). */
 export interface SecurityStateSnapshot {
   schemaVersion: 1
   cursorSecretBase64Url: string
   devices: DeviceGrantRecord[]
   pairingChallenges: PersistedPairingChallenge[]
+  wsTickets?: PersistedWsTicket[]
   resourceGrants: ResourcePermissionGrant[]
   idempotency: PersistedIdempotencyEntry[]
   seenNonces: PersistedNonceEntry[]
@@ -619,6 +642,9 @@ export const ALLOWED_AUDIT_ACTIONS = [
   'pairing.issued',
   'pairing.completed',
   'pairing.rejected',
+  'ws.ticket_issued',
+  'ws.connected',
+  'ws.revoked_disconnect',
   'auth.failed',
   'auth.expired',
   'auth.revoked',
@@ -637,6 +663,12 @@ export const ALLOWED_AUDIT_ACTIONS = [
   'attachment.authorized',
   'attachment.denied',
   'message.deleted',
+  'account.policy_updated',
+  'delegation.created',
+  'delegation.denied',
+  'delegation.revoked',
+  'node.status_updated',
+  'dispatch.node_offline',
   'unknown'
 ] as const
 
@@ -658,7 +690,10 @@ export const ALLOWED_AUDIT_REASONS = [
   'SECRET_REJECTED',
   'MEMBERSHIP_REVOKED',
   'CLIENT_CLOSED',
-  'CONTENT_SHREDDED'
+  'CONTENT_SHREDDED',
+  'ACCOUNT_ISOLATED',
+  'EXECUTION_NODE_OFFLINE',
+  'AMBIGUOUS_NAME_ROUTING'
 ] as const
 
 export type SecurityAuditReason = (typeof ALLOWED_AUDIT_REASONS)[number]
@@ -678,7 +713,7 @@ export interface SecurityAuditEntry {
   actorId?: string
   deviceId?: string
   conversationId?: string
-  resourceKind?: 'device' | 'room' | 'message' | 'tool' | 'attachment' | 'pairing' | 'stream' | 'envelope'
+  resourceKind?: 'device' | 'room' | 'message' | 'tool' | 'attachment' | 'pairing' | 'stream' | 'envelope' | 'account' | 'delegation' | 'node'
   resourceId?: string
   reasonCode: SecurityAuditReason
 }
@@ -697,7 +732,7 @@ export function normalizeAuditReason(raw?: string): SecurityAuditReason {
 // ---------------------------------------------------------------------------
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost'])
-const FORBIDDEN_URL_TOKEN_PARAMS = ['token', 'access_token', 'auth', 'bearer', 'secret', 'api_key']
+const FORBIDDEN_URL_TOKEN_PARAMS = ['token', 'access_token', 'auth', 'bearer', 'secret', 'api_key', 'ticket', 'ws_ticket']
 
 export function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(host.trim().toLowerCase())

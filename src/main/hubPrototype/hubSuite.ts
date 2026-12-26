@@ -15,6 +15,7 @@ import {
   HubError,
   HubStore,
   StandaloneHubServer,
+  connectRfc6455WebSocket,
   createConversationId,
   createEventId,
   createMessageId,
@@ -23,7 +24,8 @@ import {
   generateUuidV7,
   importLegacySnapshotDryRun,
   isValidHubUuidId,
-  signSyncEnvelope
+  signSyncEnvelope,
+  type WsConnectError
 } from './index.ts'
 
 export interface HubTestCase {
@@ -1211,6 +1213,1361 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
       assert.equal(secondRun.reusedConversations, 2)
       assert.equal(secondRun.importedMessages, 0)
       assert.equal(secondRun.skippedDuplicateMessages, 5)
+    }
+  },
+
+  // =========================================================================
+  // 10. RHEA-632 Real HTTP/WS Handshake, Live Push, Revocation & AC-8A
+  //     Dual-Account Shared/Isolated + Dual Real Loopback Hub Integration
+  // =========================================================================
+  {
+    suite: 'RHEA-632 Handshake, Live WS & Dual Real Hub E2E',
+    name: 'returns full HubHandshakeInfo on /health & /handshake (with workspace-contacts/1, minClientVersion check, and stable refresh fingerprint)',
+    run: async () => {
+      let now = BASE_NOW
+      const store = new HubStore({ hubId: 'hub-android-compat', now: () => now })
+      const server = new StandaloneHubServer({
+        store,
+        hubId: 'hub-android-compat',
+        hubVersion: '0.28.0',
+        protocolVersion: 'hub-protocol/1.0',
+        minClientVersion: '0.27.0',
+        bootstrapToken: 'boot-rhea632-handshake',
+        host: '127.0.0.1',
+        port: 0,
+        now: () => now
+      })
+      const { baseUrl } = await server.start()
+      let n = 0
+      const replayHeaders = () => ({
+        'X-Hub-Timestamp': String(now),
+        'X-Hub-Nonce': `hs_nonce_${++n}`
+      })
+
+      try {
+        // 1. /health returns full HubHandshakeInfo required by Android PR #16 HubClient.kt
+        const okRes = await fetch(`${baseUrl}/api/hub/v1/health?clientVersion=0.27.0`)
+        assert.equal(okRes.status, 200)
+        const okJson = (await okRes.json()) as Record<string, unknown>
+        assert.equal(okJson['ok'], true)
+        assert.equal(okJson['hubId'], 'hub-android-compat')
+        assert.equal(okJson['protocolVersion'], 'hub-protocol/1.0')
+        assert.equal(okJson['minClientVersion'], '0.27.0')
+        assert.equal(okJson['wsPath'], '/api/hub/v1/ws')
+        assert.equal(okJson['serverTimeMs'], now)
+        assert.ok(Array.isArray(okJson['capabilities']))
+        assert.ok((okJson['capabilities'] as string[]).includes('workspace-contacts/1'))
+        assert.ok(Array.isArray(okJson['supportedTransports']))
+        assert.ok((okJson['supportedTransports'] as string[]).includes('ws'))
+        assert.ok((okJson['supportedTransports'] as string[]).includes('ws_ticket_auth'))
+        const compatOk = okJson['compatibility'] as Record<string, unknown>
+        assert.equal(compatOk['compatible'], true)
+        assert.equal(compatOk['upgradeRequired'], false)
+        assert.equal(compatOk['mode'], 'full')
+
+        // 2. Client version below minClientVersion triggers upgrade notice while preserving local data/outbox
+        const oldRes = await fetch(`${baseUrl}/api/hub/v1/handshake?clientVersion=0.26.9`)
+        assert.equal(oldRes.status, 200)
+        const oldJson = (await oldRes.json()) as Record<string, unknown>
+        const compatOld = oldJson['compatibility'] as Record<string, unknown>
+        assert.equal(compatOld['compatible'], false)
+        assert.equal(compatOld['upgradeRequired'], true)
+        assert.equal(compatOld['reasonCode'], 'client_version_below_hub_minimum')
+        assert.equal(compatOld['preserveLocalData'], true)
+        assert.equal(compatOld['preserveOfflineOutbox'], true)
+
+        // 3. Pairing + sessions/refresh preserves deviceKeyFingerprint (Android HubClient.accept invariant)
+        const chRes = await fetch(`${baseUrl}/api/hub/v1/pairing/challenges`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer boot-rhea632-handshake',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            tenantId: 't-hs',
+            accountId: 'acct-android',
+            ownerId: 'user-alice',
+            allowedScopes: ['sync:read', 'sync:write']
+          })
+        })
+        assert.equal(chRes.status, 201)
+        const { challenge } = (await chRes.json()) as { challenge: { pairingToken: string } }
+
+        const pairRes = await fetch(`${baseUrl}/api/hub/v1/pairing/complete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...replayHeaders() },
+          body: JSON.stringify({
+            pairingToken: challenge.pairingToken,
+            deviceName: 'BotArk Android',
+            platform: 'android',
+            requestedScopes: ['sync:read', 'sync:write']
+          })
+        })
+        assert.equal(pairRes.status, 201)
+        const paired = (await pairRes.json()) as {
+          device: { deviceId: string; deviceKeyFingerprint: string; accountId: string }
+          refreshToken: string
+        }
+        assert.equal(paired.device.accountId, 'acct-android')
+
+        now += 60_000
+        // Mismatched fingerprint on refresh rejected with opaque 401
+        const badFpRes = await fetch(`${baseUrl}/api/hub/v1/sessions/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...replayHeaders() },
+          body: JSON.stringify({
+            refreshToken: paired.refreshToken,
+            deviceId: paired.device.deviceId,
+            publicKeyFingerprint: '0000000000000000'
+          })
+        })
+        assert.equal(badFpRes.status, 401)
+
+        // Valid refresh rotates tokens and keeps pinned deviceKeyFingerprint identical
+        const refRes = await fetch(`${baseUrl}/api/hub/v1/sessions/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...replayHeaders() },
+          body: JSON.stringify({
+            refreshToken: paired.refreshToken,
+            deviceId: paired.device.deviceId,
+            publicKeyFingerprint: paired.device.deviceKeyFingerprint
+          })
+        })
+        assert.equal(refRes.status, 200)
+        const refreshed = (await refRes.json()) as {
+          device: { deviceId: string; deviceKeyFingerprint: string }
+          accessToken: string
+          refreshToken: string
+        }
+        assert.equal(refreshed.device.deviceId, paired.device.deviceId)
+        assert.equal(refreshed.device.deviceKeyFingerprint, paired.device.deviceKeyFingerprint)
+        assert.notEqual(refreshed.refreshToken, paired.refreshToken)
+      } finally {
+        await server.stop()
+      }
+    }
+  },
+
+  {
+    suite: 'RHEA-632 Handshake, Live WS & Dual Real Hub E2E',
+    name: 'supports real foreground WS push (Bearer + one-time ticket, bans ?token=), cursor replay on reconnect, and instant session.revoked cut-off on device revoke & room leave',
+    run: async () => {
+      const now = BASE_NOW
+      const store = new HubStore({ hubId: 'hub-ws-live', now: () => now })
+      const server = new StandaloneHubServer({
+        store,
+        hubId: 'hub-ws-live',
+        bootstrapToken: 'boot-rhea632-ws',
+        host: '127.0.0.1',
+        port: 0,
+        now: () => now
+      })
+      const { baseUrl, wsUrl } = await server.start()
+      let n = 0
+      const replayHeaders = () => ({
+        'X-Hub-Timestamp': String(now),
+        'X-Hub-Nonce': `ws_nonce_${++n}`
+      })
+
+      const pairDevice = async (
+        ownerId: string,
+        accountId: string,
+        deviceName: string,
+        platform: 'mac' | 'android' | 'web'
+      ) => {
+        const chRes = await fetch(`${baseUrl}/api/hub/v1/pairing/challenges`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer boot-rhea632-ws',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            tenantId: 't-ws',
+            accountId,
+            ownerId,
+            allowedScopes: ['sync:read', 'sync:write', 'device:manage']
+          })
+        })
+        const { challenge } = (await chRes.json()) as { challenge: { pairingToken: string } }
+        const pRes = await fetch(`${baseUrl}/api/hub/v1/pairing/complete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...replayHeaders() },
+          body: JSON.stringify({
+            pairingToken: challenge.pairingToken,
+            deviceName,
+            platform
+          })
+        })
+        return (await pRes.json()) as { device: { deviceId: string }; accessToken: string }
+      }
+
+      try {
+        const mac = await pairDevice('user-alice', 'acct-alice', 'Alice Mac', 'mac')
+        const phone = await pairDevice('user-alice', 'acct-alice', 'Alice Android', 'android')
+        const obs = await pairDevice('user-obs', 'acct-alice', 'Observer Web', 'web')
+
+        // 1. URL ?token= and ?ticket= strictly forbidden on WS upgrade
+        for (const badQuery of ['?token=leak_secret', '?ticket=leak_ticket']) {
+          let err: WsConnectError | null = null
+          try {
+            await connectRfc6455WebSocket(`${wsUrl}${badQuery}`)
+          } catch (e) {
+            err = e as WsConnectError
+          }
+          assert.ok(err)
+          assert.equal(err.statusCode, 401)
+          assert.equal(err.body?.['code'], 'URL_TOKEN_FORBIDDEN')
+        }
+
+        // 2. Unauthenticated / invalid token WS upgrade returns uniform opaque 401
+        let unauthErr: WsConnectError | null = null
+        try {
+          await connectRfc6455WebSocket(wsUrl, {
+            headers: { Authorization: 'Bearer invalid_ws_token' }
+          })
+        } catch (e) {
+          unauthErr = e as WsConnectError
+        }
+        assert.ok(unauthErr)
+        assert.equal(unauthErr.statusCode, 401)
+        assert.deepEqual(unauthErr.body, {
+          ok: false,
+          code: 'UNAUTHORIZED',
+          message: 'Authentication failed'
+        })
+
+        // 3. Create group conversation with Alice & Observer
+        const convRes = await fetch(`${baseUrl}/api/hub/v1/conversations`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${mac.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            kind: 'group',
+            title: 'WS Live Sync Room',
+            participants: [
+              { participantId: 'user-alice', kind: 'human', role: 'owner', displayName: 'Alice' },
+              { participantId: 'user-obs', kind: 'human', role: 'observer', displayName: 'Observer' }
+            ]
+          })
+        })
+        const convId = ((await convRes.json()) as { data: { conversationId: string } }).data.conversationId
+
+        // 4. Issue one-time short-lived WS ticket for phone & verify single-use
+        const ticketRes = await fetch(`${baseUrl}/api/hub/v1/ws/tickets`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${phone.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({ ttlMs: 15_000 })
+        })
+        assert.equal(ticketRes.status, 201)
+        const { ticket: phoneTicket } = (await ticketRes.json()) as { ticket: string }
+
+        const macWs = await connectRfc6455WebSocket(`${wsUrl}?conversationId=${convId}`, {
+          headers: { Authorization: `Bearer ${mac.accessToken}` }
+        })
+        await macWs.waitForMessage((m) => m['type'] === 'subscribed')
+
+        const phoneWs = await connectRfc6455WebSocket(`${wsUrl}?conversationId=${convId}`, {
+          headers: { 'X-Hub-Ws-Ticket': phoneTicket }
+        })
+        const ready = await phoneWs.waitForMessage((m) => m['type'] === 'ws.ready')
+        assert.equal(ready['hubId'], 'hub-ws-live')
+        assert.equal(ready['deviceId'], phone.device.deviceId)
+        await phoneWs.waitForMessage((m) => m['type'] === 'subscribed')
+
+        // Reusing the consumed one-time WS ticket fails with opaque 401
+        let reuseErr: WsConnectError | null = null
+        try {
+          await connectRfc6455WebSocket(wsUrl, { headers: { 'X-Hub-Ws-Ticket': phoneTicket } })
+        } catch (e) {
+          reuseErr = e as WsConnectError
+        }
+        assert.ok(reuseErr)
+        assert.equal(reuseErr.statusCode, 401)
+        assert.equal(reuseErr.body?.['code'], 'UNAUTHORIZED')
+
+        // 5. Real-time WS send on Mac -> live push on Phone
+        macWs.sendJson({
+          type: 'message.send',
+          conversationId: convId,
+          text: 'Live WS message #1',
+          idempotencyKey: 'ws-msg-1'
+        })
+        const ack1 = await macWs.waitForMessage(
+          (m) => m['type'] === 'ack' && m['idempotencyKey'] === 'ws-msg-1'
+        )
+        assert.equal(ack1['deduplicated'], false)
+
+        const pushed1 = await phoneWs.waitForMessage(
+          (m) =>
+            m['type'] === 'event' &&
+            (m['event'] as Record<string, unknown>)['type'] === 'message.created' &&
+            ((m['event'] as Record<string, unknown>)['payload'] as Record<string, unknown>)['text'] ===
+              'Live WS message #1'
+        )
+        const phoneLastCursor = String(pushed1['opaqueCursor'])
+        assert.ok(phoneLastCursor.startsWith('cur_'))
+
+        // 6. Phone disconnects -> Mac sends #2 and #3 -> Phone reconnects with afterCursor and replays exact delta!
+        phoneWs.close(1000, 'backgrounded')
+        await phoneWs.closedPromise
+
+        for (const num of [2, 3]) {
+          await fetch(`${baseUrl}/api/hub/v1/conversations/${convId}/messages`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${mac.accessToken}`,
+              'Idempotency-Key': `http-delta-${num}`,
+              ...replayHeaders()
+            },
+            body: JSON.stringify({ text: `Missed delta #${num}` })
+          })
+        }
+
+        // Reconnect phone using browser-compatible Sec-WebSocket-Protocol ticket transport!
+        const ticketRes2 = await fetch(`${baseUrl}/api/hub/v1/ws/tickets`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${phone.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({})
+        })
+        const { ticket: phoneTicket2 } = (await ticketRes2.json()) as { ticket: string }
+
+        const phoneWs2 = await connectRfc6455WebSocket(
+          `${wsUrl}?conversationId=${convId}&afterCursor=${encodeURIComponent(phoneLastCursor)}`,
+          { protocols: ['botark-hub-v1', `botark-ticket.${phoneTicket2}`] }
+        )
+        const sub2 = await phoneWs2.waitForMessage((m) => m['type'] === 'subscribed')
+        assert.equal(sub2['replayedCount'], 2)
+        const replayedTexts = phoneWs2.messages
+          .filter((m) => m['type'] === 'event')
+          .map((m) => ((m['event'] as Record<string, unknown>)['payload'] as Record<string, unknown>)['text'])
+        assert.deepEqual(replayedTexts, ['Missed delta #2', 'Missed delta #3'])
+
+        // 7. Device revocation immediately pushes `session.revoked` and closes Phone WS (4401)
+        const preIssuedTicketRes = await fetch(`${baseUrl}/api/hub/v1/ws/tickets`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${phone.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({})
+        })
+        const { ticket: preIssuedTicket } = (await preIssuedTicketRes.json()) as { ticket: string }
+
+        const revokeRes = await fetch(`${baseUrl}/api/hub/v1/devices/${phone.device.deviceId}/revoke`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${mac.accessToken}`, ...replayHeaders() }
+        })
+        assert.equal(revokeRes.status, 200)
+
+        const revokedFrame = await phoneWs2.waitForMessage((m) => m['type'] === 'session.revoked')
+        assert.equal(revokedFrame['reason'], 'device_revoked')
+        assert.equal(revokedFrame['deviceId'], phone.device.deviceId)
+        assert.equal(revokedFrame['terminateStreams'], true)
+        const closedInfo = await phoneWs2.closedPromise
+        assert.equal(closedInfo.code, 4401)
+
+        // Revoked device cannot reconnect WS via old Bearer token OR pre-issued ticket (opaque 401!)
+        const revokedHeaderCases: Array<Record<string, string>> = [
+          { Authorization: `Bearer ${phone.accessToken}` },
+          { 'X-Hub-Ws-Ticket': preIssuedTicket }
+        ]
+        for (const headers of revokedHeaderCases) {
+          let revErr: WsConnectError | null = null
+          try {
+            await connectRfc6455WebSocket(wsUrl, { headers })
+          } catch (e) {
+            revErr = e as WsConnectError
+          }
+          assert.ok(revErr)
+          assert.equal(revErr.statusCode, 401)
+          assert.deepEqual(revErr.body, unauthErr.body)
+        }
+
+        // 8. Room leave immediately pushes `session.revoked` (`membership_revoked`) and closes Observer WS (4403)
+        const obsWs = await connectRfc6455WebSocket(`${wsUrl}?conversationId=${convId}`, {
+          headers: { Authorization: `Bearer ${obs.accessToken}` }
+        })
+        await obsWs.waitForMessage((m) => m['type'] === 'subscribed')
+
+        const kickRes = await fetch(
+          `${baseUrl}/api/hub/v1/conversations/${convId}/participants/user-obs`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${mac.accessToken}`, ...replayHeaders() }
+          }
+        )
+        assert.equal(kickRes.status, 200)
+
+        const kickFrame = await obsWs.waitForMessage((m) => m['type'] === 'session.revoked')
+        assert.equal(kickFrame['reason'], 'membership_revoked')
+        assert.equal(kickFrame['conversationId'], convId)
+        const obsClosed = await obsWs.closedPromise
+        assert.equal(obsClosed.code, 4403)
+
+        macWs.close()
+        await macWs.closedPromise
+      } finally {
+        await server.stop()
+      }
+    }
+  },
+
+  {
+    suite: 'RHEA-632 Handshake, Live WS & Dual Real Hub E2E',
+    name: 'enforces dual-account same-name Bot 4-tuple routing in shared_workspace vs isolated_account, AC-8A workspace/membership/contacts/actions, instant revocation on switch, and zero DM leakage',
+    run: async () => {
+      const now = BASE_NOW
+      const hubId = 'hub-collab-main'
+      const store = new HubStore({ hubId, now: () => now })
+      const server = new StandaloneHubServer({
+        store,
+        hubId,
+        bootstrapToken: 'boot-rhea632-collab',
+        host: '127.0.0.1',
+        port: 0,
+        now: () => now
+      })
+      const { baseUrl, wsUrl } = await server.start()
+      let n = 0
+      const replayHeaders = () => ({
+        'X-Hub-Timestamp': String(now),
+        'X-Hub-Nonce': `collab_nonce_${++n}`
+      })
+
+      const pairAccount = async (accountId: string, deviceName: string) => {
+        const chRes = await fetch(`${baseUrl}/api/hub/v1/pairing/challenges`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer boot-rhea632-collab',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            tenantId: 't-collab',
+            accountId,
+            ownerId: 'user-alice',
+            allowedScopes: ['sync:read', 'sync:write', 'device:manage']
+          })
+        })
+        const { challenge } = (await chRes.json()) as { challenge: { pairingToken: string } }
+        const pRes = await fetch(`${baseUrl}/api/hub/v1/pairing/complete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...replayHeaders() },
+          body: JSON.stringify({
+            pairingToken: challenge.pairingToken,
+            deviceName,
+            platform: 'android'
+          })
+        })
+        return (await pRes.json()) as { device: { deviceId: string }; accessToken: string }
+      }
+
+      try {
+        const acctA = await pairAccount('acct-grok-a', 'Android Grok Work')
+        const acctB = await pairAccount('acct-grok-b', 'Android Grok Personal')
+
+        const routeA = { hubId, providerId: 'grok', accountId: 'acct-grok-a', botId: 'daily-news' }
+        const routeB = { hubId, providerId: 'grok', accountId: 'acct-grok-b', botId: 'daily-news' }
+
+        // 1. Configure BOTH accounts initially as isolated (accepting both 'isolated' alias and 'isolated_account')
+        const initA = await fetch(`${baseUrl}/api/hub/v1/accounts/policy`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            accountAlias: 'Grok 工作号',
+            providerId: 'grok',
+            collaborationMode: 'isolated'
+          })
+        })
+        assert.equal(initA.status, 200)
+        assert.equal(((await initA.json()) as { workspaceMode: string }).workspaceMode, 'isolated_account')
+
+        const initB = await fetch(`${baseUrl}/api/hub/v1/accounts/policy`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctB.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            accountAlias: 'Grok 个人号',
+            providerId: 'grok',
+            workspaceMode: 'isolated_account'
+          })
+        })
+        assert.equal(initB.status, 200)
+
+        // Register identical displayName ("每日新闻推荐") AND identical botId ("daily-news") under BOTH accounts!
+        for (const [creds, botId] of [
+          [acctA, 'daily-news'],
+          [acctB, 'daily-news']
+        ] as const) {
+          const reg = await fetch(`${baseUrl}/api/hub/v1/directory/bots`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${creds.accessToken}`,
+              ...replayHeaders()
+            },
+            body: JSON.stringify({
+              providerId: 'grok',
+              botId,
+              displayName: '每日新闻推荐',
+              locality: 'cloud_bot',
+              capabilities: ['search', 'writing'],
+              acceptsDelegation: true
+            })
+          })
+          assert.equal(reg.status, 201)
+        }
+
+        // Seed private DM in Account A (must NEVER leak to Account B in either isolated or shared mode!)
+        const dmARes = await fetch(`${baseUrl}/api/hub/v1/conversations`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            kind: 'dm',
+            title: 'Account A Private News DM',
+            participants: [
+              { participantId: 'user-alice', kind: 'human', role: 'owner', displayName: 'Alice' },
+              { participantId: `${hubId}::grok::acct-grok-a::daily-news`, kind: 'bot', role: 'bot', displayName: '每日新闻推荐', route: routeA }
+            ]
+          })
+        })
+        assert.equal(dmARes.status, 201)
+        const dmAId = ((await dmARes.json()) as { data: { conversationId: string } }).data.conversationId
+
+        await fetch(`${baseUrl}/api/hub/v1/conversations/${dmAId}/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({ text: 'PRIVATE_DM_HISTORY_ONLY_FOR_ACCOUNT_A' })
+        })
+
+        // 2. Isolated mode verification: Account A cannot see, group-add, or delegate to Account B's bot
+        const isoDirA = (await (
+          await fetch(`${baseUrl}/api/hub/v1/directory/bots`, {
+            headers: { Authorization: `Bearer ${acctA.accessToken}` }
+          })
+        ).json()) as { bots: Array<{ route: { accountId: string } }> }
+        assert.deepEqual(
+          isoDirA.bots.map((b) => b.route.accountId),
+          ['acct-grok-a']
+        )
+
+        const isoContactsA = (await (
+          await fetch(`${baseUrl}/api/hub/v1/workspace/contacts`, {
+            headers: { Authorization: `Bearer ${acctA.accessToken}` }
+          })
+        ).json()) as { grants: unknown[] }
+        assert.equal(isoContactsA.grants.length, 0)
+
+        const isoDelRes = await fetch(`${baseUrl}/api/hub/v1/delegations`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            sourceConversationId: dmAId,
+            targetRoute: routeB,
+            instruction: 'Should be rejected while isolated'
+          })
+        })
+        assert.equal(isoDelRes.status, 403)
+
+        // 3. Join shared_workspace via AC-8A `workspace/membership`
+        const memA = await fetch(`${baseUrl}/api/hub/v1/workspace/membership`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            'Idempotency-Key': 'rev-a-1',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            workspaceMode: 'shared_workspace',
+            workspaceId: 'ws-board',
+            revision: 'rev-a-1',
+            denied: []
+          })
+        })
+        assert.equal(memA.status, 200)
+        const memAJson = (await memA.json()) as { revision: string; accountId: string }
+        assert.equal(memAJson.revision, 'rev-a-1')
+        assert.equal(memAJson.accountId, 'acct-grok-a')
+
+        const memB = await fetch(`${baseUrl}/api/hub/v1/workspace/membership`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctB.accessToken}`,
+            'Idempotency-Key': 'rev-b-1',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            workspaceMode: 'shared_workspace',
+            workspaceId: 'ws-board',
+            revision: 'rev-b-1',
+            denied: []
+          })
+        })
+        assert.equal(memB.status, 200)
+        const memBJson = (await memB.json()) as { revision: string; accountId: string }
+        assert.equal(memBJson.revision, 'rev-b-1')
+        assert.equal(memBJson.accountId, 'acct-grok-b')
+
+        // Private DM of Account A MUST remain strictly invisible to Account B even inside shared_workspace!
+        const dmLeakSnap = await fetch(`${baseUrl}/api/hub/v1/conversations/${dmAId}/snapshot`, {
+          headers: { Authorization: `Bearer ${acctB.accessToken}` }
+        })
+        assert.equal(dmLeakSnap.status, 403)
+        const previewsB = (await (
+          await fetch(`${baseUrl}/api/hub/v1/conversations/previews`, {
+            headers: { Authorization: `Bearer ${acctB.accessToken}` }
+          })
+        ).json()) as { previews: Array<{ conversationId: string }> }
+        assert.equal(previewsB.previews.some((p) => p.conversationId === dmAId), false)
+
+        // 4. Shared directory returns BOTH same-name bots with distinct 4-tuples & aliases (zero merging)
+        const sharedDirA = (await (
+          await fetch(`${baseUrl}/api/hub/v1/directory/bots`, {
+            headers: { Authorization: `Bearer ${acctA.accessToken}` }
+          })
+        ).json()) as {
+          bots: Array<{
+            displayName: string
+            accountAlias: string
+            providerId: string
+            route: { hubId: string; providerId: string; accountId: string; botId: string }
+          }>
+        }
+        assert.equal(sharedDirA.bots.length, 2)
+        assert.deepEqual(
+          sharedDirA.bots.map((b) => [b.displayName, b.accountAlias, b.route.accountId, b.route.botId]),
+          [
+            ['每日新闻推荐', 'Grok 工作号', 'acct-grok-a', 'daily-news'],
+            ['每日新闻推荐', 'Grok 个人号', 'acct-grok-b', 'daily-news']
+          ]
+        )
+
+        // 5. Group chat with BOTH same-name bots + strict 4-tuple `@` routing (name-only rejected!)
+        const groupRes = await fetch(`${baseUrl}/api/hub/v1/conversations`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            kind: 'group',
+            title: 'Dual Grok News Boardroom',
+            participants: [
+              { participantId: 'user-alice', kind: 'human', role: 'owner', displayName: 'Alice' },
+              { participantId: `${hubId}::grok::acct-grok-a::daily-news`, kind: 'bot', role: 'bot', displayName: '每日新闻推荐', route: routeA },
+              { participantId: `${hubId}::grok::acct-grok-b::daily-news`, kind: 'bot', role: 'bot', displayName: '每日新闻推荐', route: routeB }
+            ]
+          })
+        })
+        assert.equal(groupRes.status, 201)
+        const groupId = ((await groupRes.json()) as { data: { conversationId: string } }).data.conversationId
+
+        // Name-only @ mention MUST be rejected
+        const badMention = await fetch(`${baseUrl}/api/hub/v1/conversations/${groupId}/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            text: '@每日新闻推荐 summarize AI news',
+            mentions: [{ displayName: '每日新闻推荐' }]
+          })
+        })
+        assert.equal(badMention.status, 400)
+        assert.equal(((await badMention.json()) as { code: string }).code, 'AMBIGUOUS_NAME_ROUTING_FORBIDDEN')
+
+        // Exact 4-tuple @ mention routes ONLY to Grok Personal (acct-grok-b)
+        const goodMention = await fetch(`${baseUrl}/api/hub/v1/conversations/${groupId}/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            text: '@每日新闻推荐(个人号) compare morning headlines',
+            mentions: [routeB]
+          })
+        })
+        assert.equal(goodMention.status, 201)
+        const goodMentionJson = (await goodMention.json()) as {
+          routingReceipts: Array<{ route: { accountId: string }; accountAlias: string; deliveryStatus: string }>
+        }
+        assert.equal(goodMentionJson.routingReceipts.length, 1)
+        assert.equal(goodMentionJson.routingReceipts[0]!.route.accountId, 'acct-grok-b')
+        assert.equal(goodMentionJson.routingReceipts[0]!.accountAlias, 'Grok 个人号')
+        assert.equal(goodMentionJson.routingReceipts[0]!.deliveryStatus, 'routed_cloud')
+
+        // 6. AC-8A `workspace/contacts` & `workspace/actions` (MESSAGE / GROUP / DELEGATE) with idempotency
+        const contactsRes = await fetch(`${baseUrl}/api/hub/v1/workspace/contacts`, {
+          headers: { Authorization: `Bearer ${acctA.accessToken}` }
+        })
+        assert.equal(contactsRes.status, 200)
+        const { grants } = (await contactsRes.json()) as {
+          grants: Array<{
+            grantId: string
+            workspace: string
+            source: typeof routeA
+            target: typeof routeB
+            actions: string[]
+            botDisplayName: string
+            sourceName: string
+            sourceRevision: string
+            targetRevision: string
+            expiresAtMs: number
+          }>
+        }
+        assert.equal(grants.length, 1)
+        const grant1 = grants[0]!
+        assert.deepEqual(grant1.source, routeA)
+        assert.deepEqual(grant1.target, routeB)
+        assert.equal(grant1.workspace, 'ws-board')
+        assert.equal(grant1.botDisplayName, '每日新闻推荐')
+        assert.equal(grant1.sourceName, '每日新闻推荐')
+        assert.equal(grant1.sourceRevision, 'rev-a-1')
+        assert.equal(grant1.targetRevision, 'rev-b-1')
+        assert.deepEqual(grant1.actions, ['DIRECTORY', 'MESSAGE', 'GROUP', 'DELEGATE'])
+
+        const actRes = await fetch(`${baseUrl}/api/hub/v1/workspace/actions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            'Idempotency-Key': 'ws-act-del-1',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            workspaceId: 'ws-board',
+            grantId: grant1.grantId,
+            source: routeA,
+            target: routeB,
+            action: 'DELEGATE',
+            request: 'Compare top 3 tech news items'
+          })
+        })
+        assert.equal(actRes.status, 201)
+        const actJson = (await actRes.json()) as Record<string, unknown>
+        assert.equal(actJson['requestId'], 'ws-act-del-1')
+        assert.equal(actJson['status'], 'completed')
+        assert.deepEqual(actJson['target'], routeB)
+        assert.equal(JSON.stringify(actJson).includes('PRIVATE_DM_HISTORY'), false)
+
+        // Idempotent retry deduplicates cleanly
+        const actRetry = await fetch(`${baseUrl}/api/hub/v1/workspace/actions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            'Idempotency-Key': 'ws-act-del-1',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            workspaceId: 'ws-board',
+            grantId: grant1.grantId,
+            source: routeA,
+            target: routeB,
+            action: 'DELEGATE',
+            request: 'Compare top 3 tech news items'
+          })
+        })
+        assert.equal(actRetry.status, 200)
+        assert.equal(((await actRetry.json()) as { deduplicated: boolean }).deduplicated, true)
+
+        // 7. Live WS on shared group for Account B -> switch Account B `shared_workspace -> isolated_account`
+        const acctBWs = await connectRfc6455WebSocket(`${wsUrl}?conversationId=${groupId}`, {
+          headers: { Authorization: `Bearer ${acctB.accessToken}` }
+        })
+        await acctBWs.waitForMessage((m) => m['type'] === 'subscribed')
+
+        const exitB = await fetch(`${baseUrl}/api/hub/v1/workspace/membership`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctB.accessToken}`,
+            'Idempotency-Key': 'rev-b-exit',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            workspaceMode: 'isolated_account',
+            revision: 'rev-b-exit',
+            denied: []
+          })
+        })
+        assert.equal(exitB.status, 200)
+        const exitJson = (await exitB.json()) as {
+          impact: {
+            revokedGroupConversationIds: string[]
+            revokedDelegationIds: string[]
+            revokedGrantIds: string[]
+            dmHistoryMigrated: boolean
+            credentialsIsolated: boolean
+          }
+        }
+        assert.ok(exitJson.impact.revokedGroupConversationIds.includes(groupId))
+        assert.ok(exitJson.impact.revokedDelegationIds.length >= 1)
+        assert.ok(exitJson.impact.revokedGrantIds.includes(grant1.grantId))
+        assert.equal(exitJson.impact.dmHistoryMigrated, false)
+        assert.equal(exitJson.impact.credentialsIsolated, true)
+
+        // Account B's live WS on Account A's shared group is immediately cut off!
+        const wsRev = await acctBWs.waitForMessage((m) => m['type'] === 'session.revoked')
+        assert.equal(wsRev['reason'], 'membership_revoked')
+        assert.equal((await acctBWs.closedPromise).code, 4403)
+
+        // Directory & group @ & delegation immediately revoked for Account A
+        const afterExitDir = (await (
+          await fetch(`${baseUrl}/api/hub/v1/directory/bots`, {
+            headers: { Authorization: `Bearer ${acctA.accessToken}` }
+          })
+        ).json()) as { bots: Array<{ route: { accountId: string } }> }
+        assert.deepEqual(
+          afterExitDir.bots.map((b) => b.route.accountId),
+          ['acct-grok-a']
+        )
+
+        const mentionAfterExit = await fetch(`${baseUrl}/api/hub/v1/conversations/${groupId}/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            ...replayHeaders()
+          },
+          body: JSON.stringify({ text: 'Try @B after isolation', mentions: [routeB] })
+        })
+        assert.equal(mentionAfterExit.status, 403)
+
+        // 8. Rejoining ws-board later NEVER re-enables old grantId from before exit!
+        const rejoinB = await fetch(`${baseUrl}/api/hub/v1/workspace/membership`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctB.accessToken}`,
+            'Idempotency-Key': 'rev-b-rejoin',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            workspaceMode: 'shared_workspace',
+            workspaceId: 'ws-board',
+            revision: 'rev-b-rejoin',
+            denied: []
+          })
+        })
+        assert.equal(rejoinB.status, 200)
+
+        const staleGrantAttempt = await fetch(`${baseUrl}/api/hub/v1/workspace/actions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${acctA.accessToken}`,
+            'Idempotency-Key': 'ws-act-stale-1',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            workspaceId: 'ws-board',
+            grantId: grant1.grantId,
+            source: routeA,
+            target: routeB,
+            action: 'MESSAGE',
+            request: 'Must reject stale pre-exit grant'
+          })
+        })
+        assert.equal(staleGrantAttempt.status, 403)
+
+        // Private DM of Account A remained 100% intact throughout all switches
+        const dmASnap = (await (
+          await fetch(`${baseUrl}/api/hub/v1/conversations/${dmAId}/snapshot`, {
+            headers: { Authorization: `Bearer ${acctA.accessToken}` }
+          })
+        ).json()) as { messages: Array<{ text: string }> }
+        assert.deepEqual(
+          dmASnap.messages.map((m) => m.text),
+          ['PRIVATE_DM_HISTORY_ONLY_FOR_ACCOUNT_A']
+        )
+      } finally {
+        await server.stop()
+      }
+    }
+  },
+
+  {
+    suite: 'RHEA-632 Handshake, Live WS & Dual Real Hub E2E',
+    name: 'routes cloud bots normally while desktop execution node is offline and returns explicit queueable EXECUTION_NODE_OFFLINE (503) for offline local-node bots',
+    run: async () => {
+      const now = BASE_NOW
+      const hubId = 'hub-locality'
+      const store = new HubStore({ hubId, now: () => now })
+      const server = new StandaloneHubServer({
+        store,
+        hubId,
+        bootstrapToken: 'boot-rhea632-nodes',
+        host: '127.0.0.1',
+        port: 0,
+        now: () => now
+      })
+      const { baseUrl } = await server.start()
+      let n = 0
+      const replayHeaders = () => ({
+        'X-Hub-Timestamp': String(now),
+        'X-Hub-Nonce': `node_nonce_${++n}`
+      })
+
+      try {
+        const chRes = await fetch(`${baseUrl}/api/hub/v1/pairing/challenges`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer boot-rhea632-nodes',
+            ...replayHeaders()
+          },
+          body: JSON.stringify({
+            tenantId: 't-nodes',
+            accountId: 'acct-main',
+            ownerId: 'user-alice',
+            allowedScopes: ['sync:read', 'sync:write']
+          })
+        })
+        const { challenge } = (await chRes.json()) as { challenge: { pairingToken: string } }
+        const pairRes = await fetch(`${baseUrl}/api/hub/v1/pairing/complete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...replayHeaders() },
+          body: JSON.stringify({
+            pairingToken: challenge.pairingToken,
+            deviceName: 'Alice Phone',
+            platform: 'android'
+          })
+        })
+        const { accessToken } = (await pairRes.json()) as { accessToken: string }
+
+        const cloudRoute = { hubId, providerId: 'grok', accountId: 'acct-main', botId: 'grok-cloud' }
+        const localRoute = { hubId, providerId: 'hermes', accountId: 'acct-main', botId: 'hermes-mac' }
+
+        // Register cloud bot & desktop-local-node bot
+        await fetch(`${baseUrl}/api/hub/v1/directory/bots`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...replayHeaders() },
+          body: JSON.stringify({
+            providerId: 'grok',
+            botId: 'grok-cloud',
+            displayName: 'Grok Cloud',
+            locality: 'cloud_bot',
+            acceptsDelegation: true
+          })
+        })
+        await fetch(`${baseUrl}/api/hub/v1/directory/bots`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...replayHeaders() },
+          body: JSON.stringify({
+            providerId: 'hermes',
+            botId: 'hermes-mac',
+            displayName: 'Hermes Local Coder',
+            locality: 'desktop_local_node',
+            executionNodeId: 'node-mac-studio',
+            acceptsDelegation: true
+          })
+        })
+
+        // Report desktop node ONLINE first
+        const onlineRes = await fetch(`${baseUrl}/api/hub/v1/nodes/status`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...replayHeaders() },
+          body: JSON.stringify({
+            nodeId: 'node-mac-studio',
+            displayName: 'Alice Mac Studio',
+            platform: 'mac',
+            status: 'online',
+            exposedBotKeys: [`${hubId}::hermes::acct-main::hermes-mac`]
+          })
+        })
+        assert.equal(onlineRes.status, 200)
+
+        const convRes = await fetch(`${baseUrl}/api/hub/v1/conversations`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...replayHeaders() },
+          body: JSON.stringify({
+            kind: 'group',
+            title: 'Hybrid Cloud + Desktop Room',
+            participants: [
+              { participantId: 'user-alice', kind: 'human', role: 'owner', displayName: 'Alice' },
+              { participantId: `${hubId}::grok::acct-main::grok-cloud`, kind: 'bot', role: 'bot', displayName: 'Grok Cloud', route: cloudRoute },
+              { participantId: `${hubId}::hermes::acct-main::hermes-mac`, kind: 'bot', role: 'bot', displayName: 'Hermes Local Coder', route: localRoute }
+            ]
+          })
+        })
+        const convId = ((await convRes.json()) as { data: { conversationId: string } }).data.conversationId
+
+        // While desktop node is online, local bot dispatch succeeds
+        const localOk = await fetch(`${baseUrl}/api/hub/v1/conversations/${convId}/dispatch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...replayHeaders() },
+          body: JSON.stringify({ targetRoutes: [localRoute], text: 'Run local build' })
+        })
+        assert.equal(localOk.status, 200)
+        assert.equal(
+          ((await localOk.json()) as { receipts: Array<{ deliveryStatus: string }> }).receipts[0]!.deliveryStatus,
+          'routed_local_node'
+        )
+
+        // Desktop node goes OFFLINE
+        await fetch(`${baseUrl}/api/hub/v1/nodes/status`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...replayHeaders() },
+          body: JSON.stringify({
+            nodeId: 'node-mac-studio',
+            displayName: 'Alice Mac Studio',
+            platform: 'mac',
+            status: 'offline',
+            offlineReason: 'Desktop sleeping'
+          })
+        })
+
+        // Directory dynamically reflects cloud=online vs local=offline
+        const dirJson = (await (
+          await fetch(`${baseUrl}/api/hub/v1/directory/bots`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+          })
+        ).json()) as { bots: Array<{ route: { botId: string }; onlineStatus: string }> }
+        assert.equal(dirJson.bots.find((b) => b.route.botId === 'grok-cloud')?.onlineStatus, 'online')
+        assert.equal(dirJson.bots.find((b) => b.route.botId === 'hermes-mac')?.onlineStatus, 'offline')
+
+        // Cloud bot delegation & dispatch STILL succeed while desktop is offline
+        const cloudDel = await fetch(`${baseUrl}/api/hub/v1/delegations`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...replayHeaders() },
+          body: JSON.stringify({
+            sourceConversationId: convId,
+            targetRoute: cloudRoute,
+            instruction: 'Cloud summary while laptop sleeps'
+          })
+        })
+        assert.equal(cloudDel.status, 201)
+        assert.equal(
+          ((await cloudDel.json()) as { routingReceipt: { deliveryStatus: string } }).routingReceipt.deliveryStatus,
+          'routed_cloud'
+        )
+
+        // Local node bot dispatch & delegation explicitly fail with 503 EXECUTION_NODE_OFFLINE + queueable: true
+        const localOfflineDispatch = await fetch(`${baseUrl}/api/hub/v1/conversations/${convId}/dispatch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...replayHeaders() },
+          body: JSON.stringify({ targetRoutes: [localRoute], text: 'Run local test' })
+        })
+        assert.equal(localOfflineDispatch.status, 503)
+        const offDispJson = (await localOfflineDispatch.json()) as {
+          code: string
+          details: { queueable: boolean; locality: string }
+        }
+        assert.equal(offDispJson.code, 'EXECUTION_NODE_OFFLINE')
+        assert.equal(offDispJson.details.queueable, true)
+        assert.equal(offDispJson.details.locality, 'desktop_local_node')
+
+        const localOfflineDel = await fetch(`${baseUrl}/api/hub/v1/delegations`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...replayHeaders() },
+          body: JSON.stringify({
+            sourceConversationId: convId,
+            targetRoute: localRoute,
+            instruction: 'Access local repo while desktop sleeps'
+          })
+        })
+        assert.equal(localOfflineDel.status, 503)
+        assert.equal(((await localOfflineDel.json()) as { code: string }).code, 'EXECUTION_NODE_OFFLINE')
+
+        // Mixed group @ mention returns per-target receipts: cloud routed + local offline queueable
+        const mixedMsg = await fetch(`${baseUrl}/api/hub/v1/conversations/${convId}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...replayHeaders() },
+          body: JSON.stringify({
+            text: 'Hybrid mention',
+            mentions: [cloudRoute, localRoute]
+          })
+        })
+        assert.equal(mixedMsg.status, 201)
+        const mixedJson = (await mixedMsg.json()) as {
+          routingReceipts: Array<{ route: { botId: string }; deliveryStatus: string; queueable: boolean; errorCode?: string }>
+        }
+        assert.equal(mixedJson.routingReceipts[0]!.deliveryStatus, 'routed_cloud')
+        assert.equal(mixedJson.routingReceipts[1]!.deliveryStatus, 'node_offline_queueable')
+        assert.equal(mixedJson.routingReceipts[1]!.queueable, true)
+        assert.equal(mixedJson.routingReceipts[1]!.errorCode, 'EXECUTION_NODE_OFFLINE')
+      } finally {
+        await server.stop()
+      }
+    }
+  },
+
+  {
+    suite: 'RHEA-632 Handshake, Live WS & Dual Real Hub E2E',
+    name: 'runs two independent loopback HTTP/WS Hub servers (Hub A <-> Hub B): Hub A offline error -> switch Hub B zero cross-leakage -> Hub A restart & outbox flush recovery',
+    run: async () => {
+      await withTempDir(async (dir) => {
+        const now = BASE_NOW
+        const hubADir = join(dir, 'hub-a')
+        const hubBDir = join(dir, 'hub-b')
+        const SHARED_CONV_ID = 'conv_shared_same_id'
+        const SHARED_ACCOUNT_ID = 'acct_lthero'
+
+        const storeA1 = new HubStore({ hubId: 'hub-work-a', dirPath: hubADir, now: () => now })
+        const serverA1 = new StandaloneHubServer({
+          store: storeA1,
+          hubId: 'hub-work-a',
+          bootstrapToken: 'boot-hub-a',
+          host: '127.0.0.1',
+          port: 0,
+          now: () => now
+        })
+        const storeB = new HubStore({ hubId: 'hub-personal-b', dirPath: hubBDir, now: () => now })
+        const serverB = new StandaloneHubServer({
+          store: storeB,
+          hubId: 'hub-personal-b',
+          bootstrapToken: 'boot-hub-b',
+          host: '127.0.0.1',
+          port: 0,
+          now: () => now
+        })
+
+        const infoA1 = await serverA1.start()
+        const infoB = await serverB.start()
+        let serverA2: StandaloneHubServer | null = null
+        let n = 0
+        const replayHeaders = () => ({
+          'X-Hub-Timestamp': String(now),
+          'X-Hub-Nonce': `dual_nonce_${++n}`
+        })
+
+        const pairOn = async (baseUrl: string, bootToken: string, tenantId: string, deviceName: string) => {
+          const chRes = await fetch(`${baseUrl}/api/hub/v1/pairing/challenges`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${bootToken}`,
+              ...replayHeaders()
+            },
+            body: JSON.stringify({
+              tenantId,
+              accountId: SHARED_ACCOUNT_ID,
+              ownerId: 'user-lthero',
+              allowedScopes: ['sync:read', 'sync:write']
+            })
+          })
+          const { challenge } = (await chRes.json()) as { challenge: { pairingToken: string } }
+          const pRes = await fetch(`${baseUrl}/api/hub/v1/pairing/complete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...replayHeaders() },
+            body: JSON.stringify({
+              pairingToken: challenge.pairingToken,
+              deviceName,
+              platform: 'android'
+            })
+          })
+          return (await pRes.json()) as { device: { deviceId: string }; accessToken: string }
+        }
+
+        try {
+          // Verify both independent loopback Hubs advertise distinct hubIds on /health
+          const healthA = (await (await fetch(`${infoA1.baseUrl}/api/hub/v1/health`)).json()) as {
+            hubId: string
+            protocolVersion: string
+          }
+          const healthB = (await (await fetch(`${infoB.baseUrl}/api/hub/v1/health`)).json()) as {
+            hubId: string
+            protocolVersion: string
+          }
+          assert.equal(healthA.hubId, 'hub-work-a')
+          assert.equal(healthB.hubId, 'hub-personal-b')
+          assert.equal(healthA.protocolVersion, 'hub-protocol/1.0')
+          assert.equal(healthB.protocolVersion, 'hub-protocol/1.0')
+
+          const credsA = await pairOn(infoA1.baseUrl, 'boot-hub-a', 'tenant-a', 'Phone-on-HubA')
+          const credsB = await pairOn(infoB.baseUrl, 'boot-hub-b', 'tenant-b', 'Phone-on-HubB')
+
+          // Create IDENTICAL conversationId on BOTH Hubs
+          for (const [url, token, title] of [
+            [infoA1.baseUrl, credsA.accessToken, 'Hub A Work Room'],
+            [infoB.baseUrl, credsB.accessToken, 'Hub B Personal Room']
+          ] as const) {
+            const cRes = await fetch(`${url}/api/hub/v1/conversations`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+                ...replayHeaders()
+              },
+              body: JSON.stringify({
+                conversationId: SHARED_CONV_ID,
+                kind: 'group',
+                title,
+                participants: [
+                  { participantId: 'user-lthero', kind: 'human', role: 'owner', displayName: 'Lthero' }
+                ]
+              })
+            })
+            assert.equal(cRes.status, 201)
+          }
+
+          // Connect WS to Hub A & send message #1
+          const wsA1 = await connectRfc6455WebSocket(`${infoA1.wsUrl}?conversationId=${SHARED_CONV_ID}`, {
+            headers: { Authorization: `Bearer ${credsA.accessToken}` }
+          })
+          await wsA1.waitForMessage((m) => m['type'] === 'subscribed')
+          wsA1.sendJson({
+            type: 'message.send',
+            conversationId: SHARED_CONV_ID,
+            text: 'HUB_A_INITIAL_WORK_MSG',
+            idempotencyKey: 'hub-a-msg-1'
+          })
+          const evA1 = await wsA1.waitForMessage(
+            (m) => m['type'] === 'event' && (m['event'] as Record<string, unknown>)['type'] === 'message.created'
+          )
+          const hubACursor = String(evA1['opaqueCursor'])
+
+          // 1. Hub A goes OFFLINE -> explicit network error; client queues offline outbox ONLY in Hub A namespace
+          await serverA1.stop()
+          await wsA1.closedPromise
+
+          let hubAOfflineErr = false
+          try {
+            await fetch(`${infoA1.baseUrl}/api/hub/v1/health`)
+          } catch {
+            hubAOfflineErr = true
+          }
+          assert.equal(hubAOfflineErr, true)
+
+          const outboxByHub = new Map<string, Array<{ idempotencyKey: string; text: string }>>([
+            ['hub-work-a', [{ idempotencyKey: 'hub-a-offline-1', text: 'QUEUED_FOR_HUB_A_ONLY' }]],
+            ['hub-personal-b', []]
+          ])
+
+          // 2. Switch to Hub B while Hub A is down -> real HTTP + WS send/receive succeeds with ZERO cross-leakage
+          const wsB = await connectRfc6455WebSocket(`${infoB.wsUrl}?conversationId=${SHARED_CONV_ID}`, {
+            headers: { Authorization: `Bearer ${credsB.accessToken}` }
+          })
+          await wsB.waitForMessage((m) => m['type'] === 'subscribed')
+          wsB.sendJson({
+            type: 'message.send',
+            conversationId: SHARED_CONV_ID,
+            text: 'HUB_B_PERSONAL_MSG_WHILE_A_DOWN',
+            idempotencyKey: 'hub-b-msg-1'
+          })
+          const evB = await wsB.waitForMessage(
+            (m) => m['type'] === 'event' && (m['event'] as Record<string, unknown>)['type'] === 'message.created'
+          )
+          assert.equal(evB['hubId'], 'hub-personal-b')
+          assert.equal(
+            ((evB['event'] as Record<string, unknown>)['payload'] as Record<string, unknown>)['text'],
+            'HUB_B_PERSONAL_MSG_WHILE_A_DOWN'
+          )
+
+          // Hub B snapshot contains ONLY Hub B data (zero Hub A messages or outbox items!)
+          const snapB = (await (
+            await fetch(`${infoB.baseUrl}/api/hub/v1/conversations/${SHARED_CONV_ID}/snapshot`, {
+              headers: { Authorization: `Bearer ${credsB.accessToken}` }
+            })
+          ).json()) as { messages: Array<{ text: string }> }
+          assert.deepEqual(
+            snapB.messages.map((m) => m.text),
+            ['HUB_B_PERSONAL_MSG_WHILE_A_DOWN']
+          )
+          assert.equal(outboxByHub.get('hub-personal-b')!.length, 0)
+          wsB.close()
+          await wsB.closedPromise
+
+          // 3. Hub A comes back ONLINE (new server process reloading persisted hubADir!) -> flush Hub A outbox + WS cursor replay
+          const storeA2 = new HubStore({ hubId: 'hub-work-a', dirPath: hubADir, now: () => now })
+          serverA2 = new StandaloneHubServer({
+            store: storeA2,
+            hubId: 'hub-work-a',
+            bootstrapToken: 'boot-hub-a',
+            host: '127.0.0.1',
+            port: 0,
+            now: () => now
+          })
+          const infoA2 = await serverA2.start()
+
+          for (const queued of outboxByHub.get('hub-work-a')!) {
+            const flushRes = await fetch(`${infoA2.baseUrl}/api/hub/v1/conversations/${SHARED_CONV_ID}/messages`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${credsA.accessToken}`,
+                'Idempotency-Key': queued.idempotencyKey,
+                ...replayHeaders()
+              },
+              body: JSON.stringify({ text: queued.text })
+            })
+            assert.equal(flushRes.status, 201)
+          }
+          outboxByHub.set('hub-work-a', [])
+
+          // Reconnect WS to restarted Hub A with previous cursor -> replays ONLY the flushed offline message!
+          const wsA2 = await connectRfc6455WebSocket(
+            `${infoA2.wsUrl}?conversationId=${SHARED_CONV_ID}&afterCursor=${encodeURIComponent(hubACursor)}`,
+            { headers: { Authorization: `Bearer ${credsA.accessToken}` } }
+          )
+          const subA2 = await wsA2.waitForMessage((m) => m['type'] === 'subscribed')
+          assert.equal(subA2['hubId'], 'hub-work-a')
+          assert.equal(subA2['replayedCount'], 1)
+          const replayedA = wsA2.messages
+            .filter((m) => m['type'] === 'event')
+            .map((m) => ((m['event'] as Record<string, unknown>)['payload'] as Record<string, unknown>)['text'])
+          assert.deepEqual(replayedA, ['QUEUED_FOR_HUB_A_ONLY'])
+
+          // Final Hub A snapshot has BOTH Hub A messages and ZERO Hub B leakage
+          const snapA = (await (
+            await fetch(`${infoA2.baseUrl}/api/hub/v1/conversations/${SHARED_CONV_ID}/snapshot`, {
+              headers: { Authorization: `Bearer ${credsA.accessToken}` }
+            })
+          ).json()) as { messages: Array<{ text: string }> }
+          assert.deepEqual(
+            snapA.messages.map((m) => m.text),
+            ['HUB_A_INITIAL_WORK_MSG', 'QUEUED_FOR_HUB_A_ONLY']
+          )
+          wsA2.close()
+          await wsA2.closedPromise
+        } finally {
+          await serverA1.stop()
+          if (serverA2) await serverA2.stop()
+          await serverB.stop()
+        }
+      })
     }
   }
 ]

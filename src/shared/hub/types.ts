@@ -1546,8 +1546,20 @@ export interface WebBrowserSecurityNotice {
   readonly warnings: readonly string[]
 }
 
+export type HubTransportCapability =
+  | 'http'
+  | 'https'
+  | 'ws'
+  | 'wss'
+  | 'bearer_header_auth'
+  | 'ws_ticket_auth'
+
+export const WORKSPACE_CONTACTS_CAPABILITY = 'workspace-contacts/1' as const
+
+export type WorkspaceContactAction = 'DIRECTORY' | 'MESSAGE' | 'GROUP' | 'DELEGATE'
+
 /**
- * Authoritative Hub handshake metadata returned on `/v1/handshake` or WS open.
+ * Authoritative Hub handshake metadata returned on `/api/hub/v1/health`, `/api/hub/v1/handshake`, or WS open.
  * Pure JSON object so future Rust Hub and all TS/Kotlin/Swift/Web clients share one contract.
  */
 export interface HubHandshakeInfo {
@@ -1558,6 +1570,98 @@ export interface HubHandshakeInfo {
   readonly minClientVersion: string
   readonly recommendedClientVersion?: string
   readonly readOnlyDegradedSupported: boolean
+  readonly capabilities?: readonly string[]
+  readonly supportedTransports?: readonly HubTransportCapability[]
+  readonly wsPath?: string
+  readonly serverTimeMs?: number
+}
+
+/**
+ * Canonical 4-tuple Bot routing identity `(hubId, providerId, accountId, botId)`.
+ * All directory, group `@`, and cross-bot delegation routes MUST address bots by this tuple
+ * and NEVER match or merge by displayName.
+ */
+export interface BotRouteTuple {
+  readonly hubId: string
+  readonly providerId: HubPlatformId
+  readonly accountId: string
+  readonly botId: string
+}
+
+export function formatBotRouteKey(tuple: BotRouteTuple): string {
+  const parts = [tuple.hubId, tuple.providerId, tuple.accountId, tuple.botId].map((p) => p.trim())
+  if (parts.some((p) => !p || p.includes('::'))) {
+    throw new Error('Invalid BotRouteTuple: all four segments (hubId, providerId, accountId, botId) must be non-empty and must not contain "::".')
+  }
+  return parts.join('::')
+}
+
+/** Canonical collaboration mode aligned with PR #15 / PR #16 (`'isolated'` accepted as input alias). */
+export type AccountCollaborationMode = 'shared_workspace' | 'isolated_account'
+export type AccountCollaborationModeInput = AccountCollaborationMode | 'isolated'
+
+export interface HubAccountCollaborationPolicy {
+  readonly hubId: string
+  readonly tenantId: string
+  readonly accountId: string
+  readonly accountAlias: string
+  readonly providerId: HubPlatformId
+  readonly ownerId: string
+  readonly collaborationMode: AccountCollaborationMode
+  readonly workspaceMode: AccountCollaborationMode
+  readonly workspaceId?: string
+  readonly revision: string
+  readonly denied: readonly WorkspaceContactAction[]
+  readonly updatedAtMs: number
+}
+
+export interface WorkspaceContactGrant {
+  readonly source: BotRouteTuple
+  readonly target: BotRouteTuple
+  readonly workspace: string
+  readonly actions: readonly WorkspaceContactAction[]
+  readonly grantId: string
+  readonly expiresAtMs: number
+  readonly botDisplayName: string
+  readonly sourceName: string
+  readonly sourceRevision: string
+  readonly targetRevision: string
+}
+
+export type BotExecutionLocality = 'cloud_bot' | 'desktop_local_node'
+
+export type ExecutionNodeOnlineStatus = 'online' | 'offline' | 'degraded'
+
+export interface HubExecutionNodeStatus {
+  readonly hubId: string
+  readonly tenantId: string
+  readonly nodeId: string
+  readonly accountId: string
+  readonly ownerId: string
+  readonly displayName: string
+  readonly platform: 'mac' | 'windows' | 'linux'
+  readonly status: ExecutionNodeOnlineStatus
+  readonly exposedBotKeys: readonly string[]
+  readonly lastHeartbeatAtMs: number
+  readonly offlineReason?: string
+}
+
+export interface HubBotDirectoryItem {
+  readonly route: BotRouteTuple
+  readonly routeKey: string
+  readonly tenantId: string
+  readonly displayName: string
+  readonly accountAlias: string
+  readonly providerId: HubPlatformId
+  readonly collaborationMode: AccountCollaborationMode
+  readonly workspaceId?: string
+  readonly locality: BotExecutionLocality
+  readonly executionNodeId?: string
+  readonly onlineStatus: BotOnlineStatus
+  readonly capabilities: readonly BotCapabilityTag[]
+  readonly acceptsDelegation: boolean
+  readonly enabled: boolean
+  readonly disambiguationLabel: string
 }
 
 /**

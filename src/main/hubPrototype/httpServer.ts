@@ -1,25 +1,47 @@
 /**
- * Minimal Standalone HTTP/HTTPS Hub Prototype (RHEA-614, Adversarial Review Hardened).
+ * Standalone HTTP/HTTPS + WebSocket/WSS Hub Prototype (RHEA-614 / RHEA-632).
  *
- * Security gates enforced on every HTTP/HTTPS request:
+ * Security gates enforced on every HTTP/HTTPS & WS/WSS request:
  * - Fail-closed non-loopback bind policy: strictly requires TLS 1.3 (`minVersion: 'TLSv1.3'`).
  * - Pre-auth rate limiting runs BEFORE token verification to block credential stuffing & DoS.
  * - Uniform opaque `401 UNAUTHORIZED` response on authentication failures (prevents device ID
  *   enumeration while recording exact internal reason codes in the server-side audit log).
- * - Strictly forbids URL query tokens (`?token=`, `?access_token=`, etc.) per RFC 6750 §2.3.
- * - Server derives `(tenantId, accountId, actorId, deviceId)` strictly from verified session.
- * - Anti-replay headers (`X-Hub-Timestamp`, `X-Hub-Nonce`) enforced on pairing & mutations.
+ * - Strictly forbids URL query tokens (`?token=`, `?access_token=`, `?ticket=`, etc.) per RFC 6750 §2.3.
+ * - Real foreground RFC 6455 WebSocket/WSS push route (`/api/hub/v1/ws`) authenticating via
+ *   `Authorization: Bearer` header or single-use short-lived WS handshake ticket (`X-Hub-Ws-Ticket`
+ *   or `Sec-WebSocket-Protocol: botark-ticket.<ticket>`), with instant `session.revoked` push +
+ *   active close (`4401`/`4403`) on `device_revoked` or room-leave.
+ * - Standard `/api/hub/v1/health` & `/api/hub/v1/handshake` returning canonical `HubHandshakeInfo`
+ *   (`hubId`, `protocolVersion`, `minClientVersion`, `capabilities: ['workspace-contacts/1']`,
+ *   `supportedTransports`, `wsPath`, `serverTimeMs`).
+ * - Multi-account `shared_workspace` vs `isolated_account` collaboration, AC-8A `workspace/membership`,
+ *   `workspace/contacts`, `workspace/actions`, 4-tuple `(hubId, providerId, accountId, botId)`
+ *   directory/group `@`/delegation routing, and cloud vs offline desktop execution node routing.
  */
 import { timingSafeEqual } from 'node:crypto'
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
+import type { Duplex } from 'node:stream'
 import {
   HubError,
+  type AccountCollaborationModeInput,
+  type BotCapabilityTag,
+  type BotExecutionLocality,
+  type BotOnlineStatus,
+  type BotRouteTuple,
   type CreateConversationInput,
   type DeviceGrantView,
   type DeviceScope,
+  type ExecutionNodeOnlineStatus,
+  type HubHandshakeInfo,
+  type HubPlatformId,
+  type HubPushStream,
+  type HubTransportCapability,
   type MessageVisibility,
-  type RequestContext
+  type ParticipantKind,
+  type ParticipantRole,
+  type RequestContext,
+  type WorkspaceContactAction
 } from './contract.ts'
 import type { HubStore, RegisterDeviceInput } from './eventStore.ts'
 import {
@@ -29,12 +51,30 @@ import {
   ReplayGuard,
   type HubTlsConfig
 } from './security.ts'
+import {
+  acceptWebSocketUpgrade,
+  writeHttpUpgradeRejection,
+  type Rfc6455Connection
+} from './wsTransport.ts'
 
 const MAX_BODY_BYTES = 1024 * 1024
+const DEFAULT_HUB_VERSION = '0.27.0'
+const DEFAULT_PROTOCOL_VERSION = 'hub-protocol/1.0'
+const DEFAULT_MIN_CLIENT_VERSION = '0.27.0'
+const WORKSPACE_CONTACTS_CAPABILITY = 'workspace-contacts/1'
+const WS_PATH = '/api/hub/v1/ws'
 
 export interface StandaloneHubServerOptions {
   store: HubStore
   bootstrapToken: string
+  hubId?: string
+  hubVersion?: string
+  protocolVersion?: string
+  supportedProtocolVersions?: readonly string[]
+  minClientVersion?: string
+  recommendedClientVersion?: string
+  readOnlyDegradedSupported?: boolean
+  capabilities?: readonly string[]
   host?: string
   port?: number
   tls?: HubTlsConfig
@@ -45,11 +85,40 @@ export interface StandaloneHubServerOptions {
   preAuthRateLimit?: { maxRequests: number; windowMs: number }
 }
 
+interface ActiveWsClient {
+  readonly wsId: string
+  readonly conn: Rfc6455Connection
+  readonly device: DeviceGrantView
+  readonly ctx: RequestContext
+  readonly streams: Map<string, HubPushStream>
+}
+
 function safeEqualString(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8')
   const bufB = Buffer.from(b, 'utf8')
   if (bufA.length !== bufB.length) return false
   return timingSafeEqual(bufA, bufB)
+}
+
+function parseSemverTuple(raw: string): [number, number, number] | null {
+  const parts = raw.trim().split('.')
+  if (parts.length !== 3) return null
+  const nums: number[] = []
+  for (const part of parts) {
+    if (!/^(0|[1-9][0-9]{0,3})$/.test(part)) return null
+    nums.push(Number(part))
+  }
+  return [nums[0]!, nums[1]!, nums[2]!]
+}
+
+function compareSemver(a: string, b: string): number | null {
+  const pa = parseSemverTuple(a)
+  const pb = parseSemverTuple(b)
+  if (!pa || !pb) return null
+  for (let i = 0; i < 3; i++) {
+    if (pa[i]! !== pb[i]!) return pa[i]! - pb[i]!
+  }
+  return 0
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -109,6 +178,9 @@ function headerIdempotencyKey(req: IncomingMessage, body: Record<string, unknown
   if (typeof body['idempotencyKey'] === 'string' && body['idempotencyKey'].trim()) {
     return body['idempotencyKey'].trim()
   }
+  if (typeof body['requestId'] === 'string' && body['requestId'].trim()) {
+    return body['requestId'].trim()
+  }
   return undefined
 }
 
@@ -121,15 +193,27 @@ function decodeSegment(raw: string): string {
 }
 
 export class StandaloneHubServer {
+  readonly hubId: string
   private readonly store: HubStore
   private readonly bootstrapToken: string
+  private readonly hubVersion: string
+  private readonly protocolVersion: string
+  private readonly supportedProtocolVersions: readonly string[]
+  private readonly minClientVersion: string
+  private readonly recommendedClientVersion: string | undefined
+  private readonly readOnlyDegradedSupported: boolean
+  private readonly capabilities: readonly string[]
   private readonly host: string
   private readonly requestedPort: number
   private readonly tls: HubTlsConfig | undefined
   private readonly requireReplayHeaders: boolean
+  private readonly now: () => number
   private readonly replayGuard: ReplayGuard
   private readonly preAuthLimiter: RateLimiter
   private readonly rateLimiter: RateLimiter
+  private readonly wsClients = new Set<ActiveWsClient>()
+  private wsSeq = 0
+  private unsubscribeRevocation: (() => void) | null = null
   private server: HttpServer | HttpsServer | null = null
   private listeningPort: number | null = null
 
@@ -137,21 +221,30 @@ export class StandaloneHubServer {
     const host = options.host ?? '127.0.0.1'
     assertSafeBindPolicy(host, options.tls)
     this.store = options.store
+    this.hubId = options.hubId?.trim() || options.store.hubId
     this.bootstrapToken = options.bootstrapToken
+    this.hubVersion = options.hubVersion ?? DEFAULT_HUB_VERSION
+    this.protocolVersion = options.protocolVersion ?? DEFAULT_PROTOCOL_VERSION
+    this.supportedProtocolVersions = options.supportedProtocolVersions ?? [this.protocolVersion]
+    this.minClientVersion = options.minClientVersion ?? DEFAULT_MIN_CLIENT_VERSION
+    this.recommendedClientVersion = options.recommendedClientVersion ?? this.hubVersion
+    this.readOnlyDegradedSupported = options.readOnlyDegradedSupported ?? true
+    this.capabilities = options.capabilities ?? [WORKSPACE_CONTACTS_CAPABILITY]
     this.host = host
     this.requestedPort = options.port ?? 0
     this.tls = options.tls
     this.requireReplayHeaders = options.requireReplayHeaders ?? true
-    this.replayGuard = new ReplayGuard({ now: options.now })
+    this.now = options.now ?? Date.now
+    this.replayGuard = new ReplayGuard({ now: this.now })
     this.preAuthLimiter = new RateLimiter({
       maxRequests: options.preAuthRateLimit?.maxRequests ?? 240,
       windowMs: options.preAuthRateLimit?.windowMs ?? 60_000,
-      now: options.now
+      now: this.now
     })
     this.rateLimiter = new RateLimiter({
       maxRequests: options.rateLimit?.maxRequests ?? 120,
       windowMs: options.rateLimit?.windowMs ?? 60_000,
-      now: options.now
+      now: this.now
     })
   }
 
@@ -163,9 +256,47 @@ export class StandaloneHubServer {
     return `${scheme}://${this.host}:${this.listeningPort}`
   }
 
-  start(): Promise<{ host: string; port: number; baseUrl: string }> {
+  get wsUrl(): string {
+    if (this.listeningPort === null) {
+      throw new Error('StandaloneHubServer is not listening')
+    }
+    const scheme = this.tls ? 'wss' : 'ws'
+    return `${scheme}://${this.host}:${this.listeningPort}${WS_PATH}`
+  }
+
+  get activeWsConnectionCount(): number {
+    return this.wsClients.size
+  }
+
+  getHandshakeInfo(): HubHandshakeInfo {
+    const transports: HubTransportCapability[] = this.tls
+      ? ['https', 'wss', 'bearer_header_auth', 'ws_ticket_auth']
+      : ['http', 'ws', 'bearer_header_auth', 'ws_ticket_auth']
+    return {
+      hubId: this.hubId,
+      hubVersion: this.hubVersion,
+      protocolVersion: this.protocolVersion,
+      supportedProtocolVersions: [...this.supportedProtocolVersions],
+      minClientVersion: this.minClientVersion,
+      ...(this.recommendedClientVersion
+        ? { recommendedClientVersion: this.recommendedClientVersion }
+        : {}),
+      readOnlyDegradedSupported: this.readOnlyDegradedSupported,
+      capabilities: [...this.capabilities],
+      supportedTransports: transports,
+      wsPath: WS_PATH,
+      serverTimeMs: this.now()
+    }
+  }
+
+  start(): Promise<{ host: string; port: number; baseUrl: string; wsUrl: string }> {
     if (this.server && this.listeningPort !== null) {
-      return Promise.resolve({ host: this.host, port: this.listeningPort, baseUrl: this.baseUrl })
+      return Promise.resolve({
+        host: this.host,
+        port: this.listeningPort,
+        baseUrl: this.baseUrl,
+        wsUrl: this.wsUrl
+      })
     }
     return new Promise((resolve, reject) => {
       const handler = (req: IncomingMessage, res: ServerResponse) => {
@@ -182,18 +313,39 @@ export class StandaloneHubServer {
             handler
           )
         : createHttpServer(handler)
+
+      server.on('upgrade', (req, socket, head) => {
+        this.handleUpgrade(req, socket, head)
+      })
+
+      this.unsubscribeRevocation = this.store.onDeviceRevoked((info) => {
+        this.disconnectRevokedDeviceWs(info.tenantId, info.deviceId, info.reason, info.occurredAtMs)
+      })
+
       server.once('error', reject)
       server.listen(this.requestedPort, this.host, () => {
         const addr = server.address()
         const port = typeof addr === 'object' && addr ? addr.port : this.requestedPort
         this.server = server
         this.listeningPort = port
-        resolve({ host: this.host, port, baseUrl: this.baseUrl })
+        resolve({ host: this.host, port, baseUrl: this.baseUrl, wsUrl: this.wsUrl })
       })
     })
   }
 
   stop(): Promise<void> {
+    if (this.unsubscribeRevocation) {
+      this.unsubscribeRevocation()
+      this.unsubscribeRevocation = null
+    }
+    for (const client of [...this.wsClients]) {
+      for (const stream of client.streams.values()) {
+        stream.close('CLIENT_CLOSED')
+      }
+      client.streams.clear()
+      client.conn.close(1001, 'server_shutdown')
+      this.wsClients.delete(client)
+    }
     const server = this.server
     this.server = null
     this.listeningPort = null
@@ -202,6 +354,353 @@ export class StandaloneHubServer {
       server.close(() => resolve())
       server.closeAllConnections()
     })
+  }
+
+  private disconnectRevokedDeviceWs(
+    tenantId: string,
+    deviceId: string,
+    reason: 'device_revoked' | 'token_expired',
+    occurredAtMs: number
+  ): void {
+    for (const client of [...this.wsClients]) {
+      if (client.device.tenantId !== tenantId || client.device.deviceId !== deviceId) continue
+      client.conn.sendJson({
+        type: 'session.revoked',
+        reason,
+        code: reason,
+        deviceId,
+        occurredAtMs,
+        terminateStreams: true
+      })
+      for (const stream of client.streams.values()) {
+        stream.close(reason === 'device_revoked' ? 'DEVICE_REVOKED' : 'TOKEN_EXPIRED')
+      }
+      client.streams.clear()
+      client.conn.close(4401, reason)
+      this.wsClients.delete(client)
+      this.store.recordAudit({
+        action: 'ws.revoked_disconnect',
+        outcome: 'allow',
+        tenantId,
+        actorId: client.device.ownerId,
+        deviceId,
+        resourceKind: 'stream',
+        resourceId: client.wsId,
+        reasonCode: reason === 'device_revoked' ? 'DEVICE_REVOKED' : 'TOKEN_EXPIRED'
+      })
+    }
+  }
+
+  private authenticateWsUpgrade(
+    req: IncomingMessage
+  ): { device: DeviceGrantView; ctx: RequestContext; selectedProtocol?: string } {
+    const authHeader = req.headers['authorization']
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice(7).trim()
+      const device = this.store.authenticateDeviceToken(token, 'sync:read')
+      this.enforceRateLimit(`dev:${device.deviceId}`, device.ownerId, device.deviceId, device.tenantId)
+      return {
+        device,
+        ctx: {
+          tenantId: device.tenantId,
+          accountId: device.accountId,
+          actorId: device.ownerId,
+          deviceId: device.deviceId
+        }
+      }
+    }
+
+    const ticketHeader = req.headers['x-hub-ws-ticket']
+    if (typeof ticketHeader === 'string' && ticketHeader.trim()) {
+      const device = this.store.consumeWsTicket(ticketHeader.trim(), 'sync:read')
+      this.enforceRateLimit(`dev:${device.deviceId}`, device.ownerId, device.deviceId, device.tenantId)
+      return {
+        device,
+        ctx: {
+          tenantId: device.tenantId,
+          accountId: device.accountId,
+          actorId: device.ownerId,
+          deviceId: device.deviceId
+        }
+      }
+    }
+
+    const protoHeader = req.headers['sec-websocket-protocol']
+    if (typeof protoHeader === 'string' && protoHeader.trim()) {
+      const protos = protoHeader.split(',').map((p) => p.trim()).filter(Boolean)
+      const ticketProto = protos.find((p) => p.startsWith('botark-ticket.'))
+      if (ticketProto) {
+        const rawTicket = ticketProto.slice('botark-ticket.'.length).trim()
+        const device = this.store.consumeWsTicket(rawTicket, 'sync:read')
+        this.enforceRateLimit(`dev:${device.deviceId}`, device.ownerId, device.deviceId, device.tenantId)
+        const selectedProtocol = protos.includes('botark-hub-v1') ? 'botark-hub-v1' : undefined
+        return {
+          device,
+          ctx: {
+            tenantId: device.tenantId,
+            accountId: device.accountId,
+            actorId: device.ownerId,
+            deviceId: device.deviceId
+          },
+          ...(selectedProtocol ? { selectedProtocol } : {})
+        }
+      }
+    }
+
+    throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
+  }
+
+  private subscribeWsToConversation(
+    client: ActiveWsClient,
+    conversationId: string,
+    afterCursor?: string
+  ): void {
+    const existing = client.streams.get(conversationId)
+    if (existing) {
+      existing.close('CLIENT_CLOSED')
+      client.streams.delete(conversationId)
+    }
+
+    const pulled = this.store.pullConversationEvents(client.ctx, conversationId, {
+      ...(afterCursor ? { afterCursor } : {}),
+      limit: 200
+    })
+
+    for (const ev of pulled.events) {
+      client.conn.sendJson({
+        type: 'event',
+        kind: ev.type === 'message.edited' || ev.type === 'message.deleted' ? 'patch' : 'event',
+        hubId: this.hubId,
+        conversationId,
+        opaqueCursor: pulled.opaqueCursor,
+        event: ev
+      })
+    }
+
+    const stream = this.store.openStream(client.ctx, conversationId, {
+      onFrame: (frame) => {
+        client.conn.sendJson({
+          type: 'event',
+          kind: frame.kind,
+          hubId: this.hubId,
+          conversationId: frame.conversationId,
+          opaqueCursor: frame.opaqueCursor,
+          event: frame.event
+        })
+      },
+      onClose: (reason) => {
+        client.streams.delete(conversationId)
+        if (reason === 'MEMBERSHIP_REVOKED' && !client.conn.closed) {
+          client.conn.sendJson({
+            type: 'session.revoked',
+            reason: 'membership_revoked',
+            code: 'room_membership_revoked',
+            deviceId: client.device.deviceId,
+            conversationId,
+            occurredAtMs: this.now(),
+            terminateStreams: true
+          })
+          client.conn.close(4403, 'membership_revoked')
+          this.wsClients.delete(client)
+        }
+      }
+    })
+    client.streams.set(conversationId, stream)
+    client.conn.sendJson({
+      type: 'subscribed',
+      hubId: this.hubId,
+      conversationId,
+      opaqueCursor: pulled.opaqueCursor,
+      requiresSnapshot: pulled.requiresSnapshot,
+      replayedCount: pulled.events.length
+    })
+  }
+
+  private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    try {
+      this.enforcePreAuthRateLimit(req)
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      assertNoUrlQueryToken(url.searchParams)
+
+      if (url.pathname !== WS_PATH) {
+        writeHttpUpgradeRejection(socket, 404, 'Not Found', {
+          ok: false,
+          code: 'NOT_FOUND',
+          message: `Unknown WebSocket route: ${url.pathname}`
+        })
+        return
+      }
+
+      const { device, ctx, selectedProtocol } = this.authenticateWsUpgrade(req)
+      const initialConvId = url.searchParams.get('conversationId')?.trim() || undefined
+      const initialAfterCursor = url.searchParams.get('afterCursor')?.trim() || undefined
+
+      const wsId = `ws_${++this.wsSeq}`
+      let activeClient!: ActiveWsClient
+
+      const conn = acceptWebSocketUpgrade(
+        req,
+        socket,
+        head,
+        { ...(selectedProtocol ? { selectedProtocol } : {}) },
+        {
+          onText: (rawText) => {
+            try {
+              const msg = JSON.parse(rawText) as Record<string, unknown>
+              const type = typeof msg['type'] === 'string' ? msg['type'] : ''
+              if (type === 'ping') {
+                conn.sendJson({ type: 'pong', hubId: this.hubId, serverTimeMs: this.now() })
+                return
+              }
+              if (type === 'subscribe') {
+                const convId = typeof msg['conversationId'] === 'string' ? msg['conversationId'].trim() : ''
+                const afterCursor =
+                  typeof msg['afterCursor'] === 'string' ? msg['afterCursor'].trim() : undefined
+                if (!convId) {
+                  conn.sendJson({ type: 'error', code: 'INVALID_INPUT', message: 'conversationId is required' })
+                  return
+                }
+                this.subscribeWsToConversation(activeClient, convId, afterCursor)
+                return
+              }
+              if (type === 'message.send') {
+                if (!device.scopes.includes('sync:write')) {
+                  conn.sendJson({ type: 'error', code: 'FORBIDDEN', message: 'Insufficient device scope' })
+                  return
+                }
+                const convId = typeof msg['conversationId'] === 'string' ? msg['conversationId'].trim() : ''
+                const text = typeof msg['text'] === 'string' ? msg['text'] : ''
+                const idempotencyKey =
+                  typeof msg['idempotencyKey'] === 'string' ? msg['idempotencyKey'].trim() : undefined
+                const replyToMessageId =
+                  typeof msg['replyToMessageId'] === 'string' ? msg['replyToMessageId'].trim() : undefined
+                const mentions = Array.isArray(msg['mentions'])
+                  ? (msg['mentions'] as BotRouteTuple[])
+                  : undefined
+                const result = this.store.postMessage(ctx, {
+                  conversationId: convId,
+                  text,
+                  ...(replyToMessageId ? { replyToMessageId } : {}),
+                  ...(mentions ? { mentions } : {}),
+                  ...(idempotencyKey ? { idempotencyKey } : {})
+                })
+                conn.sendJson({
+                  type: 'ack',
+                  idempotencyKey,
+                  conversationId: convId,
+                  messageId: result.data.messageId,
+                  seq: result.data.seq,
+                  deduplicated: result.deduplicated,
+                  ...(result.routingReceipts ? { routingReceipts: result.routingReceipts } : {})
+                })
+                return
+              }
+              conn.sendJson({ type: 'error', code: 'INVALID_INPUT', message: `Unsupported WS message type: ${type}` })
+            } catch (error) {
+              if (error instanceof HubError) {
+                if (error.code === 'DEVICE_REVOKED' || error.code === 'TOKEN_EXPIRED') {
+                  const reason = error.code === 'DEVICE_REVOKED' ? 'device_revoked' : 'token_expired'
+                  conn.sendJson({
+                    type: 'session.revoked',
+                    reason,
+                    code: reason,
+                    deviceId: device.deviceId,
+                    occurredAtMs: this.now(),
+                    terminateStreams: true
+                  })
+                  conn.close(4401, reason)
+                  this.wsClients.delete(activeClient)
+                  return
+                }
+                conn.sendJson({
+                  type: 'error',
+                  code: error.code,
+                  message: error.message,
+                  ...(error.details ? { details: error.details } : {})
+                })
+                return
+              }
+              conn.sendJson({ type: 'error', code: 'INVALID_INPUT', message: 'Malformed WebSocket JSON frame' })
+            }
+          },
+          onClose: () => {
+            for (const stream of activeClient.streams.values()) {
+              stream.close('CLIENT_CLOSED')
+            }
+            activeClient.streams.clear()
+            this.wsClients.delete(activeClient)
+          }
+        }
+      )
+
+      activeClient = {
+        wsId,
+        conn,
+        device,
+        ctx,
+        streams: new Map()
+      }
+      this.wsClients.add(activeClient)
+
+      this.store.recordAudit({
+        action: 'ws.connected',
+        outcome: 'allow',
+        tenantId: device.tenantId,
+        actorId: device.ownerId,
+        deviceId: device.deviceId,
+        resourceKind: 'stream',
+        resourceId: wsId,
+        reasonCode: 'OK'
+      })
+
+      conn.sendJson({
+        type: 'ws.ready',
+        hubId: this.hubId,
+        protocolVersion: this.protocolVersion,
+        minClientVersion: this.minClientVersion,
+        capabilities: [...this.capabilities],
+        deviceId: device.deviceId,
+        accountId: device.accountId,
+        serverTimeMs: this.now()
+      })
+
+      if (initialConvId) {
+        try {
+          this.subscribeWsToConversation(activeClient, initialConvId, initialAfterCursor)
+        } catch (error) {
+          if (error instanceof HubError) {
+            conn.sendJson({ type: 'error', code: error.code, message: error.message })
+            if (error.status === 403 || error.status === 401) {
+              conn.close(error.status === 403 ? 4403 : 4401, error.code.toLowerCase())
+              this.wsClients.delete(activeClient)
+            }
+          }
+        }
+      }
+    } catch (error) {
+      if (error instanceof HubError) {
+        if (error.status === 401 && error.code !== 'URL_TOKEN_FORBIDDEN') {
+          writeHttpUpgradeRejection(socket, 401, 'Unauthorized', {
+            ok: false,
+            code: 'UNAUTHORIZED',
+            message: 'Authentication failed'
+          })
+          return
+        }
+        const statusText = error.status === 429 ? 'Too Many Requests' : error.status === 403 ? 'Forbidden' : 'Unauthorized'
+        writeHttpUpgradeRejection(socket, error.status, statusText, {
+          ok: false,
+          code: error.code,
+          message: error.message
+        })
+        return
+      }
+      writeHttpUpgradeRejection(socket, 500, 'Internal Server Error', {
+        ok: false,
+        code: 'INTERNAL_ERROR',
+        message: 'Unexpected WebSocket upgrade error'
+      })
+    }
   }
 
   private enforcePreAuthRateLimit(req: IncomingMessage): void {
@@ -285,6 +784,68 @@ export class StandaloneHubServer {
     }
   }
 
+  private buildHealthPayload(req: IncomingMessage, url: URL): Record<string, unknown> {
+    const handshake = this.getHandshakeInfo()
+    const clientVersion =
+      url.searchParams.get('clientVersion')?.trim() ||
+      (typeof req.headers['x-client-version'] === 'string'
+        ? req.headers['x-client-version'].trim()
+        : undefined)
+
+    let compatibility: Record<string, unknown> | undefined
+    if (clientVersion) {
+      const cmp = compareSemver(clientVersion, this.minClientVersion)
+      if (cmp === null) {
+        compatibility = {
+          compatible: false,
+          upgradeRequired: true,
+          mode: 'upgrade_required_blocked',
+          reasonCode: 'invalid_client_version',
+          clientVersion,
+          minClientVersion: this.minClientVersion,
+          preserveLocalData: true,
+          preserveOfflineOutbox: true
+        }
+      } else if (cmp < 0) {
+        compatibility = {
+          compatible: false,
+          upgradeRequired: true,
+          mode: this.readOnlyDegradedSupported ? 'read_only_degraded' : 'upgrade_required_blocked',
+          reasonCode: 'client_version_below_hub_minimum',
+          clientVersion,
+          minClientVersion: this.minClientVersion,
+          preserveLocalData: true,
+          preserveOfflineOutbox: true
+        }
+      } else {
+        compatibility = {
+          compatible: true,
+          upgradeRequired: false,
+          mode: 'full',
+          reasonCode: 'ok',
+          clientVersion,
+          minClientVersion: this.minClientVersion,
+          preserveLocalData: true,
+          preserveOfflineOutbox: true
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      protocol: 'hub-prototype-v1',
+      ...handshake,
+      handshake,
+      ...(compatibility ? { compatibility } : {}),
+      tlsEnabled: Boolean(this.tls),
+      replayProtection: this.requireReplayHeaders,
+      stats: {
+        ...this.store.getStats(),
+        activeWsConnections: this.wsClients.size
+      }
+    }
+  }
+
   private async route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const method = (req.method ?? 'GET').toUpperCase()
@@ -297,14 +858,21 @@ export class StandaloneHubServer {
       // 2. Forbid URL query tokens on every endpoint (RFC 6750 §2.3).
       assertNoUrlQueryToken(url.searchParams)
 
-      if (method === 'GET' && pathname === '/api/hub/v1/health') {
-        sendJson(res, 200, {
-          ok: true,
-          protocol: 'hub-prototype-v1',
-          tlsEnabled: Boolean(this.tls),
-          replayProtection: this.requireReplayHeaders,
-          stats: this.store.getStats()
-        })
+      if (
+        method === 'GET' &&
+        (pathname === '/api/hub/v1/health' || pathname === '/api/hub/v1/handshake')
+      ) {
+        sendJson(res, 200, this.buildHealthPayload(req, url))
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/hub/v1/ws/tickets') {
+        const { ctx } = this.authenticate(req, 'sync:read')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const body = await readJsonBody(req)
+        const ttlMs = typeof body['ttlMs'] === 'number' ? body['ttlMs'] : undefined
+        const ticket = this.store.issueWsTicket(ctx, ttlMs)
+        sendJson(res, 201, { ok: true, ...ticket })
         return
       }
 
@@ -347,7 +915,11 @@ export class StandaloneHubServer {
         this.enforceRateLimit('session:refresh')
         this.enforceReplayProtection(req, 'session:refresh')
         const body = await readJsonBody(req)
-        const refreshed = this.store.refreshDeviceSession(String(body['refreshToken'] ?? ''))
+        const refreshed = this.store.refreshDeviceSession(String(body['refreshToken'] ?? ''), {
+          deviceId: typeof body['deviceId'] === 'string' ? body['deviceId'] : undefined,
+          publicKeyFingerprint:
+            typeof body['publicKeyFingerprint'] === 'string' ? body['publicKeyFingerprint'] : undefined
+        })
         sendJson(res, 200, { ok: true, ...refreshed })
         return
       }
@@ -361,6 +933,230 @@ export class StandaloneHubServer {
         sendJson(res, 200, { ok: true, device: revoked })
         return
       }
+
+      // ---------------------------------------------------------------------
+      // Multi-Account Collaboration Policy & AC-8A Workspace Contacts/Actions
+      // ---------------------------------------------------------------------
+
+      if (method === 'GET' && pathname === '/api/hub/v1/accounts/policy') {
+        const { ctx } = this.authenticate(req, 'sync:read')
+        const policy = this.store.getAccountCollaborationPolicy(ctx)
+        sendJson(res, 200, { ok: true, policy })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/hub/v1/accounts/policy') {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const body = await readJsonBody(req)
+        const idempotencyKey = headerIdempotencyKey(req, body)
+        const result = this.store.setAccountCollaborationPolicy(ctx, {
+          accountId: typeof body['accountId'] === 'string' ? body['accountId'] : undefined,
+          accountAlias: typeof body['accountAlias'] === 'string' ? body['accountAlias'] : undefined,
+          providerId: typeof body['providerId'] === 'string' ? (body['providerId'] as HubPlatformId) : undefined,
+          collaborationMode: body['collaborationMode'] as AccountCollaborationModeInput | undefined,
+          workspaceMode: body['workspaceMode'] as AccountCollaborationModeInput | undefined,
+          workspaceId:
+            typeof body['workspaceId'] === 'string' || body['workspaceId'] === null
+              ? (body['workspaceId'] as string | null)
+              : undefined,
+          revision: typeof body['revision'] === 'string' ? body['revision'] : undefined,
+          denied: Array.isArray(body['denied']) ? (body['denied'] as WorkspaceContactAction[]) : undefined,
+          idempotencyKey
+        })
+        sendJson(res, 200, {
+          ok: true,
+          accountId: result.policy.accountId,
+          workspaceMode: result.policy.workspaceMode,
+          ...(result.policy.workspaceId ? { workspaceId: result.policy.workspaceId } : {}),
+          revision: result.policy.revision,
+          denied: result.policy.denied,
+          ...result
+        })
+        return
+      }
+
+      const acctCollabMatch = /^\/api\/hub\/v1\/accounts\/([^/]+)\/collaboration$/.exec(pathname)
+      if ((method === 'PATCH' || method === 'POST') && acctCollabMatch) {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const targetAccountId = decodeSegment(acctCollabMatch[1]!)
+        const body = await readJsonBody(req)
+        const idempotencyKey = headerIdempotencyKey(req, body)
+        const result = this.store.setAccountCollaborationPolicy(ctx, {
+          accountId: targetAccountId,
+          accountAlias: typeof body['accountAlias'] === 'string' ? body['accountAlias'] : undefined,
+          providerId: typeof body['providerId'] === 'string' ? (body['providerId'] as HubPlatformId) : undefined,
+          collaborationMode: body['collaborationMode'] as AccountCollaborationModeInput | undefined,
+          workspaceMode: body['workspaceMode'] as AccountCollaborationModeInput | undefined,
+          workspaceId:
+            typeof body['workspaceId'] === 'string' || body['workspaceId'] === null
+              ? (body['workspaceId'] as string | null)
+              : undefined,
+          revision: typeof body['revision'] === 'string' ? body['revision'] : undefined,
+          denied: Array.isArray(body['denied']) ? (body['denied'] as WorkspaceContactAction[]) : undefined,
+          idempotencyKey
+        })
+        sendJson(res, 200, {
+          ok: true,
+          accountId: result.policy.accountId,
+          workspaceMode: result.policy.workspaceMode,
+          ...(result.policy.workspaceId ? { workspaceId: result.policy.workspaceId } : {}),
+          revision: result.policy.revision,
+          denied: result.policy.denied,
+          ...result
+        })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/hub/v1/workspace/membership') {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const body = await readJsonBody(req)
+        const idempotencyKey = headerIdempotencyKey(req, body)
+        const result = this.store.setAccountCollaborationPolicy(ctx, {
+          accountAlias: typeof body['accountAlias'] === 'string' ? body['accountAlias'] : undefined,
+          providerId: typeof body['providerId'] === 'string' ? (body['providerId'] as HubPlatformId) : undefined,
+          workspaceMode: body['workspaceMode'] as AccountCollaborationModeInput | undefined,
+          collaborationMode: body['collaborationMode'] as AccountCollaborationModeInput | undefined,
+          workspaceId:
+            typeof body['workspaceId'] === 'string' || body['workspaceId'] === null
+              ? (body['workspaceId'] as string | null)
+              : undefined,
+          revision: typeof body['revision'] === 'string' ? body['revision'] : undefined,
+          denied: Array.isArray(body['denied']) ? (body['denied'] as WorkspaceContactAction[]) : undefined,
+          idempotencyKey
+        })
+        sendJson(res, 200, {
+          ok: true,
+          accountId: result.policy.accountId,
+          workspaceMode: result.policy.workspaceMode,
+          ...(result.policy.workspaceId ? { workspaceId: result.policy.workspaceId } : {}),
+          revision: result.policy.revision,
+          denied: result.policy.denied,
+          policy: result.policy,
+          impact: result.impact,
+          deduplicated: result.deduplicated
+        })
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/hub/v1/workspace/contacts') {
+        const { ctx } = this.authenticate(req, 'sync:read')
+        const grants = this.store.listWorkspaceContactGrants(ctx)
+        sendJson(res, 200, { ok: true, grants })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/hub/v1/workspace/actions') {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const body = await readJsonBody(req)
+        const requestId = headerIdempotencyKey(req, body) ?? ''
+        const result = this.store.executeWorkspaceAction(ctx, {
+          requestId,
+          workspaceId: String(body['workspaceId'] ?? ''),
+          grantId: String(body['grantId'] ?? ''),
+          source: body['source'] as BotRouteTuple,
+          target: body['target'] as BotRouteTuple,
+          action: body['action'] as WorkspaceContactAction,
+          request: typeof body['request'] === 'string' ? body['request'] : undefined,
+          conversationId: typeof body['conversationId'] === 'string' ? body['conversationId'] : undefined
+        })
+        sendJson(res, result.deduplicated ? 200 : 201, { ok: true, ...result })
+        return
+      }
+
+      // ---------------------------------------------------------------------
+      // 4-Tuple Bot Directory, Execution Nodes & Delegations
+      // ---------------------------------------------------------------------
+
+      if (method === 'POST' && pathname === '/api/hub/v1/directory/bots') {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const body = await readJsonBody(req)
+        const bot = this.store.registerBot(ctx, {
+          providerId: body['providerId'] as HubPlatformId,
+          botId: String(body['botId'] ?? ''),
+          displayName: String(body['displayName'] ?? ''),
+          locality: body['locality'] as BotExecutionLocality | undefined,
+          executionNodeId:
+            typeof body['executionNodeId'] === 'string' ? body['executionNodeId'] : undefined,
+          onlineStatus: body['onlineStatus'] as BotOnlineStatus | undefined,
+          capabilities: Array.isArray(body['capabilities'])
+            ? (body['capabilities'] as BotCapabilityTag[])
+            : undefined,
+          acceptsDelegation:
+            typeof body['acceptsDelegation'] === 'boolean' ? body['acceptsDelegation'] : undefined,
+          enabled: typeof body['enabled'] === 'boolean' ? body['enabled'] : undefined
+        })
+        sendJson(res, 201, { ok: true, bot })
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/hub/v1/directory/bots') {
+        const { ctx } = this.authenticate(req, 'sync:read')
+        const providerId = url.searchParams.get('providerId')?.trim() as HubPlatformId | undefined
+        const displayName = url.searchParams.get('displayName')?.trim() || undefined
+        const bots = this.store.listVisibleBots(ctx, {
+          ...(providerId ? { providerId } : {}),
+          ...(displayName ? { displayName } : {})
+        })
+        sendJson(res, 200, { ok: true, bots })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/hub/v1/nodes/status') {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const body = await readJsonBody(req)
+        const node = this.store.reportExecutionNodeStatus(ctx, {
+          nodeId: String(body['nodeId'] ?? ''),
+          displayName: String(body['displayName'] ?? ''),
+          platform: (body['platform'] as 'mac' | 'windows' | 'linux') ?? 'mac',
+          status: body['status'] as ExecutionNodeOnlineStatus,
+          exposedBotKeys: Array.isArray(body['exposedBotKeys'])
+            ? (body['exposedBotKeys'] as string[])
+            : undefined,
+          offlineReason: typeof body['offlineReason'] === 'string' ? body['offlineReason'] : undefined
+        })
+        sendJson(res, 200, { ok: true, node })
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/hub/v1/nodes/status') {
+        const { ctx } = this.authenticate(req, 'sync:read')
+        const nodes = this.store.listExecutionNodes(ctx)
+        sendJson(res, 200, { ok: true, nodes })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/hub/v1/delegations') {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const body = await readJsonBody(req)
+        const idempotencyKey = headerIdempotencyKey(req, body)
+        const result = this.store.createDelegation(ctx, {
+          sourceConversationId: String(body['sourceConversationId'] ?? ''),
+          targetRoute: body['targetRoute'] as BotRouteTuple,
+          callerRoute: body['callerRoute'] as BotRouteTuple | undefined,
+          instruction: String(body['instruction'] ?? ''),
+          idempotencyKey
+        })
+        sendJson(res, result.deduplicated ? 200 : 201, { ok: true, ...result })
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/hub/v1/delegations') {
+        const { ctx } = this.authenticate(req, 'sync:read')
+        const delegations = this.store.listDelegations(ctx)
+        sendJson(res, 200, { ok: true, delegations })
+        return
+      }
+
+      // ---------------------------------------------------------------------
+      // Conversations, Participants, Messages, Dispatch, Snapshots & Cursors
+      // ---------------------------------------------------------------------
 
       if (method === 'GET' && pathname === '/api/hub/v1/conversations/previews') {
         const { ctx } = this.authenticate(req, 'sync:read')
@@ -391,6 +1187,57 @@ export class StandaloneHubServer {
         return
       }
 
+      const addParticipantMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/participants$/.exec(pathname)
+      if (method === 'POST' && addParticipantMatch) {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const conversationId = decodeSegment(addParticipantMatch[1]!)
+        const body = await readJsonBody(req)
+        const result = this.store.addParticipant(ctx, conversationId, {
+          participantId: String(body['participantId'] ?? ''),
+          kind: (body['kind'] as ParticipantKind) ?? 'bot',
+          role: (body['role'] as ParticipantRole) ?? 'bot',
+          displayName: String(body['displayName'] ?? ''),
+          platformId: typeof body['platformId'] === 'string' ? body['platformId'] : undefined,
+          accountId: typeof body['accountId'] === 'string' ? body['accountId'] : undefined,
+          accountAlias: typeof body['accountAlias'] === 'string' ? body['accountAlias'] : undefined,
+          route: body['route'] as BotRouteTuple | undefined
+        })
+        sendJson(res, 201, { ok: true, ...result })
+        return
+      }
+
+      const removeParticipantMatch =
+        /^\/api\/hub\/v1\/conversations\/([^/]+)\/participants\/([^/]+)$/.exec(pathname)
+      if (method === 'DELETE' && removeParticipantMatch) {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const conversationId = decodeSegment(removeParticipantMatch[1]!)
+        const participantId = decodeSegment(removeParticipantMatch[2]!)
+        const result = this.store.removeParticipant(ctx, conversationId, participantId)
+        sendJson(res, 200, { ok: true, ...result })
+        return
+      }
+
+      const dispatchMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/dispatch$/.exec(pathname)
+      if (method === 'POST' && dispatchMatch) {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const conversationId = decodeSegment(dispatchMatch[1]!)
+        const body = await readJsonBody(req)
+        const result = this.store.dispatchToBots(ctx, {
+          conversationId,
+          targetRoutes: Array.isArray(body['targetRoutes'])
+            ? (body['targetRoutes'] as BotRouteTuple[])
+            : [],
+          text: typeof body['text'] === 'string' ? body['text'] : undefined,
+          failOnAllOffline:
+            typeof body['failOnAllOffline'] === 'boolean' ? body['failOnAllOffline'] : undefined
+        })
+        sendJson(res, 200, { ok: true, ...result })
+        return
+      }
+
       const postMsgMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/messages$/.exec(pathname)
       if (method === 'POST' && postMsgMatch) {
         const { ctx } = this.authenticate(req, 'sync:write')
@@ -405,6 +1252,7 @@ export class StandaloneHubServer {
           parentMessageId: typeof body['parentMessageId'] === 'string' ? body['parentMessageId'] : undefined,
           replyToMessageId: typeof body['replyToMessageId'] === 'string' ? body['replyToMessageId'] : undefined,
           visibility: body['visibility'] as MessageVisibility | undefined,
+          mentions: Array.isArray(body['mentions']) ? (body['mentions'] as BotRouteTuple[]) : undefined,
           metadata:
             body['metadata'] && typeof body['metadata'] === 'object' && !Array.isArray(body['metadata'])
               ? (body['metadata'] as Record<string, unknown>)

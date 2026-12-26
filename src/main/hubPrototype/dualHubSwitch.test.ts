@@ -9,9 +9,11 @@
  *    and clean switch-back + offline outbox recovery once Hub A comes back online.
  */
 import { describe, expect, it } from 'vitest'
-import type { HubSessionScopes } from '../../shared/hub/types'
+import type { HubHandshakeInfo, HubSessionScopes } from '../../shared/hub/types'
 import { HubProfileManager } from '../../shared/mobileClient/hubProfileManager'
 import { HubStore } from './eventStore.ts'
+import { StandaloneHubServer } from './httpServer.ts'
+import { connectRfc6455WebSocket } from './wsTransport.ts'
 
 const BASE_TIME = Date.parse('2026-12-26T07:00:00.000Z')
 
@@ -310,5 +312,155 @@ describe('Dual Isolated HubStore Integration (Hub A ↔ Hub B switching, isolati
       'QUEUED_WHILE_HUB_A_OFFLINE'
     ])
     expect(hubAFinal.some((m) => m.text.includes('HUB_B'))).toBe(false)
+  })
+
+  it('probes, switches, streams over real loopback HTTP/WS dual StandaloneHubServer instances (Hub A <-> Hub B) with HubProfileManager', async () => {
+    const now = BASE_TIME
+    const storeA = new HubStore({ hubId: 'hub-live-a', now: () => now })
+    const serverA = new StandaloneHubServer({
+      store: storeA,
+      hubId: 'hub-live-a',
+      protocolVersion: 'hub-protocol/1.0',
+      minClientVersion: '0.27.0',
+      bootstrapToken: 'boot-live-a',
+      host: '127.0.0.1',
+      port: 0,
+      now: () => now
+    })
+    const storeB = new HubStore({ hubId: 'hub-live-b', now: () => now })
+    const serverB = new StandaloneHubServer({
+      store: storeB,
+      hubId: 'hub-live-b',
+      protocolVersion: 'hub-protocol/1.0',
+      minClientVersion: '0.27.0',
+      bootstrapToken: 'boot-live-b',
+      host: '127.0.0.1',
+      port: 0,
+      now: () => now
+    })
+
+    const infoA = await serverA.start()
+    const infoB = await serverB.start()
+    let nonce = 0
+    const replayHeaders = () => ({
+      'X-Hub-Timestamp': String(now),
+      'X-Hub-Nonce': `mgr_nonce_${++nonce}`
+    })
+
+    try {
+      const manager = new HubProfileManager({ clientPlatform: 'android' })
+      expect(
+        manager.addProfile({
+          hubId: 'hub-live-a',
+          displayName: 'Live Hub A',
+          endpointUrl: infoA.baseUrl,
+          allowIsolatedLoopback: true,
+          nowMs: now
+        }).ok
+      ).toBe(true)
+      expect(
+        manager.addProfile({
+          hubId: 'hub-live-b',
+          displayName: 'Live Hub B',
+          endpointUrl: infoB.baseUrl,
+          allowIsolatedLoopback: true,
+          nowMs: now
+        }).ok
+      ).toBe(true)
+
+      const realProbe = async (profile: { endpointUrl: string }) => {
+        const start = Date.now()
+        const res = await fetch(`${profile.endpointUrl}/api/hub/v1/health`)
+        const json = (await res.json()) as { handshake: HubHandshakeInfo }
+        return { latencyMs: Math.max(1, Date.now() - start), handshake: json.handshake }
+      }
+
+      const probeA = await manager.testConnection('hub-live-a', realProbe, now)
+      const probeB = await manager.testConnection('hub-live-b', realProbe, now)
+      expect(probeA.ok).toBe(true)
+      expect(probeA.hubId).toBe('hub-live-a')
+      expect(probeA.protocolVersion).toBe('hub-protocol/1.0')
+      expect(probeA.minClientVersion).toBe('0.27.0')
+      expect(probeB.ok).toBe(true)
+      expect(probeB.hubId).toBe('hub-live-b')
+
+      // Pair independent devices on Hub A & Hub B and verify live WS delivery on Hub B after Hub A stops
+      const pair = async (baseUrl: string, boot: string, tenantId: string) => {
+        const ch = await (
+          await fetch(`${baseUrl}/api/hub/v1/pairing/challenges`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${boot}`, ...replayHeaders() },
+            body: JSON.stringify({
+              tenantId,
+              accountId: 'acct_dual',
+              ownerId: 'user-lthero',
+              allowedScopes: ['sync:read', 'sync:write']
+            })
+          })
+        ).json() as { challenge: { pairingToken: string } }
+        return (await (
+          await fetch(`${baseUrl}/api/hub/v1/pairing/complete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...replayHeaders() },
+            body: JSON.stringify({
+              pairingToken: ch.challenge.pairingToken,
+              deviceName: 'Android Live',
+              platform: 'android'
+            })
+          })
+        ).json()) as { device: { deviceId: string }; accessToken: string }
+      }
+
+      const credsA = await pair(infoA.baseUrl, 'boot-live-a', 't-live-a')
+      const credsB = await pair(infoB.baseUrl, 'boot-live-b', 't-live-b')
+
+      const convBRes = await fetch(`${infoB.baseUrl}/api/hub/v1/conversations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${credsB.accessToken}`,
+          ...replayHeaders()
+        },
+        body: JSON.stringify({
+          conversationId: 'conv_live_dual',
+          kind: 'group',
+          title: 'Hub B Live WS Room',
+          participants: [{ participantId: 'user-lthero', kind: 'human', role: 'owner', displayName: 'Lthero' }]
+        })
+      })
+      expect(convBRes.status).toBe(201)
+
+      // Stop Hub A -> HubProfileManager probe explicitly marks Hub A offline
+      await serverA.stop()
+      const offlineA = await manager.testConnection('hub-live-a', realProbe, now + 1_000)
+      expect(offlineA.ok).toBe(false)
+      expect(offlineA.errorCode).toBe('hub_offline')
+      expect(credsA.device.deviceId).not.toBe(credsB.device.deviceId)
+
+      // Hub B remains live over real WS while Hub A is down
+      const wsB = await connectRfc6455WebSocket(`${infoB.wsUrl}?conversationId=conv_live_dual`, {
+        headers: { Authorization: `Bearer ${credsB.accessToken}` }
+      })
+      const readyB = await wsB.waitForMessage((m) => m['type'] === 'ws.ready')
+      expect(readyB['hubId']).toBe('hub-live-b')
+      await wsB.waitForMessage((m) => m['type'] === 'subscribed')
+      wsB.sendJson({
+        type: 'message.send',
+        conversationId: 'conv_live_dual',
+        text: 'LIVE_WS_ON_HUB_B_DURING_A_OUTAGE',
+        idempotencyKey: 'live-b-1'
+      })
+      const evB = await wsB.waitForMessage(
+        (m) => m['type'] === 'event' && (m['event'] as Record<string, unknown>)['type'] === 'message.created'
+      )
+      expect(((evB['event'] as Record<string, unknown>)['payload'] as Record<string, unknown>)['text']).toBe(
+        'LIVE_WS_ON_HUB_B_DURING_A_OUTAGE'
+      )
+      wsB.close()
+      await wsB.closedPromise
+    } finally {
+      await serverA.stop()
+      await serverB.stop()
+    }
   })
 })

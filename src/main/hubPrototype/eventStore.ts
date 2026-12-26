@@ -19,7 +19,14 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   HubError,
+  type AccountCollaborationImpact,
+  type AccountCollaborationMode,
+  type AccountCollaborationModeInput,
   type AckCursorInput,
+  type BotCapabilityTag,
+  type BotExecutionLocality,
+  type BotOnlineStatus,
+  type BotRouteTuple,
   type ConversationReadWatermark,
   type ConversationSnapshot,
   type ConversationSyncPullResult,
@@ -30,16 +37,23 @@ import {
   type DeviceGrantView,
   type DeviceScope,
   type EditMessageInput,
+  type ExecutionNodeOnlineStatus,
   type GlobalSyncPullResult,
+  type HubAccountCollaborationPolicy,
   type HubAttachmentRecord,
   type HubAttachmentView,
   type HubAuthAction,
+  type HubBotDirectoryItem,
+  type HubBotRouteReceipt,
   type HubConversation,
+  type HubDelegationRecord,
   type HubEvent,
   type HubEventStoreContract,
+  type HubExecutionNodeStatus,
   type HubMessage,
   type HubMessageRecord,
   type HubParticipant,
+  type HubPlatformId,
   type HubPushStream,
   type LightweightConversationPreview,
   type MessageVisibility,
@@ -57,7 +71,11 @@ import {
   type SignedSyncEnvelope,
   type StreamDeliveryFrame,
   type SyncCursorRequest,
-  type SyncCursorResponse
+  type SyncCursorResponse,
+  type WorkspaceActionResult,
+  type WorkspaceContactAction,
+  type WorkspaceContactGrant,
+  type WsTicketView
 } from './contract.ts'
 import {
   createConversationId,
@@ -90,18 +108,39 @@ import {
 } from './security.ts'
 
 const DEFAULT_TENANT_ID = 'default'
+const DEFAULT_HUB_ID = 'hub-local-default'
 const DEFAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000
 const DEFAULT_MAX_IDEMPOTENCY_ENTRIES = 4096
 const DEFAULT_ACCESS_TTL_MS = 15 * 60 * 1000
 const DEFAULT_REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_PAIRING_TTL_MS = 5 * 60 * 1000
+const DEFAULT_WS_TICKET_TTL_MS = 30 * 1000
 const DEFAULT_PULL_LIMIT = 50
 const MAX_PULL_LIMIT = 200
 const MAX_TEXT_CHARS = 64 * 1024
 const MAX_AUDIT_ENTRIES = 4096
 const ALLOWED_PLATFORMS = new Set(['mac', 'windows', 'linux', 'ios', 'android', 'web', 'cli'])
+const ALLOWED_NODE_PLATFORMS = new Set(['mac', 'windows', 'linux'])
+const ALLOWED_BOT_PLATFORMS = new Set<HubPlatformId>([
+  'meta-muse',
+  'grok',
+  'hark',
+  'dot',
+  'hermes',
+  'antigravity',
+  'cue',
+  'ds-bot',
+  'gemini',
+  'gemini-web',
+  'qwen',
+  'doubao',
+  'orca',
+  'today'
+])
 
 export interface HubStoreOptions {
+  /** Stable identifier of this standalone Hub instance (bound into 4-tuple bot routes & handshake). */
+  hubId?: string
   /** Inject custom `EventLogStore` + `ErasableContentStore` + `SecurityStateStore`. */
   stores?: HubStorageBundle
   /** Directory path shorthand creating the 3 separated atomic `0600` file stores. */
@@ -114,6 +153,70 @@ export interface HubStoreOptions {
   accessTtlMs?: number
   refreshTtlMs?: number
   pairingTtlMs?: number
+}
+
+export interface StreamEventCallbacks {
+  onFrame?: (frame: StreamDeliveryFrame) => void
+  onClose?: (reason: string) => void
+}
+
+export interface DeviceRevocationNotification {
+  tenantId: string
+  deviceId: string
+  reason: 'device_revoked' | 'token_expired'
+  occurredAtMs: number
+}
+
+export interface SetAccountCollaborationInput {
+  accountId?: string
+  accountAlias?: string
+  providerId?: HubPlatformId
+  collaborationMode?: AccountCollaborationModeInput
+  workspaceMode?: AccountCollaborationModeInput
+  workspaceId?: string | null
+  revision?: string
+  denied?: readonly WorkspaceContactAction[]
+  idempotencyKey?: string
+}
+
+export interface ExecuteWorkspaceActionInput {
+  requestId: string
+  workspaceId: string
+  grantId: string
+  source: BotRouteTuple
+  target: BotRouteTuple
+  action: WorkspaceContactAction
+  request?: string
+  conversationId?: string
+}
+
+export interface RegisterHubBotInput {
+  providerId: HubPlatformId
+  botId: string
+  displayName: string
+  locality?: BotExecutionLocality
+  executionNodeId?: string
+  onlineStatus?: BotOnlineStatus
+  capabilities?: readonly BotCapabilityTag[]
+  acceptsDelegation?: boolean
+  enabled?: boolean
+}
+
+export interface ReportExecutionNodeInput {
+  nodeId: string
+  displayName: string
+  platform: 'mac' | 'windows' | 'linux'
+  status: ExecutionNodeOnlineStatus
+  exposedBotKeys?: readonly string[]
+  offlineReason?: string
+}
+
+export interface CreateDelegationInput {
+  sourceConversationId: string
+  targetRoute: BotRouteTuple
+  callerRoute?: BotRouteTuple
+  instruction: string
+  idempotencyKey?: string
 }
 
 export interface RegisterDeviceInput {
@@ -158,6 +261,89 @@ interface InternalStreamSubscription extends HubPushStream {
   _closeReason?: string
   _delivered: StreamDeliveryFrame[]
   _visiblePos: number
+  _accountId?: string
+  _onFrame?: (frame: StreamDeliveryFrame) => void
+  _onClose?: (reason: string) => void
+}
+
+const ALLOWED_WORKSPACE_ACTIONS = new Set<WorkspaceContactAction>([
+  'DIRECTORY',
+  'MESSAGE',
+  'GROUP',
+  'DELEGATE'
+])
+const DEFAULT_WORKSPACE_GRANT_TTL_MS = 5 * 60 * 1000
+
+function normalizeCollaborationMode(
+  raw: unknown
+): AccountCollaborationMode {
+  if (raw === 'shared_workspace') return 'shared_workspace'
+  if (raw === 'isolated_account' || raw === 'isolated') return 'isolated_account'
+  throw new HubError(
+    'INVALID_INPUT',
+    `Invalid workspaceMode/collaborationMode: ${String(raw)} (expected "shared_workspace" | "isolated_account" | "isolated")`,
+    400
+  )
+}
+
+function normalizeDeniedActions(raw: unknown): WorkspaceContactAction[] {
+  if (raw === undefined || raw === null) return []
+  if (!Array.isArray(raw)) {
+    throw new HubError('INVALID_INPUT', 'denied must be an array of ContactAction values', 400)
+  }
+  const out = new Set<WorkspaceContactAction>()
+  for (const item of raw) {
+    if (typeof item !== 'string' || !ALLOWED_WORKSPACE_ACTIONS.has(item as WorkspaceContactAction)) {
+      throw new HubError('INVALID_INPUT', `Unsupported workspace ContactAction: ${String(item)}`, 400)
+    }
+    out.add(item as WorkspaceContactAction)
+  }
+  return [...out]
+}
+
+function buildBotRouteKey(tuple: BotRouteTuple): string {
+  return `${tuple.hubId}::${tuple.providerId}::${tuple.accountId}::${tuple.botId}`
+}
+
+function normalizeRouteTuple(raw: unknown, expectedHubId: string): BotRouteTuple {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new HubError(
+      'AMBIGUOUS_NAME_ROUTING_FORBIDDEN',
+      'Bot routing requires an explicit 4-tuple (hubId, providerId, accountId, botId)',
+      400
+    )
+  }
+  const obj = raw as Record<string, unknown>
+  const hubId = typeof obj['hubId'] === 'string' ? obj['hubId'].trim() : ''
+  const providerId = typeof obj['providerId'] === 'string' ? obj['providerId'].trim() : ''
+  const accountId = typeof obj['accountId'] === 'string' ? obj['accountId'].trim() : ''
+  const botId = typeof obj['botId'] === 'string' ? obj['botId'].trim() : ''
+  if (!hubId || !providerId || !accountId || !botId) {
+    throw new HubError(
+      'AMBIGUOUS_NAME_ROUTING_FORBIDDEN',
+      'Bot routing MUST specify full 4-tuple (hubId, providerId, accountId, botId); name-only routing is forbidden',
+      400
+    )
+  }
+  if ([hubId, providerId, accountId, botId].some((s) => s.includes('::'))) {
+    throw new HubError('INVALID_INPUT', 'Bot route tuple segments must not contain "::"', 400)
+  }
+  if (!ALLOWED_BOT_PLATFORMS.has(providerId as HubPlatformId)) {
+    throw new HubError('INVALID_INPUT', `Unsupported providerId: ${providerId}`, 400)
+  }
+  if (hubId !== expectedHubId) {
+    throw new HubError(
+      'FORBIDDEN',
+      `Bot route hubId "${hubId}" does not match this Hub "${expectedHubId}"`,
+      403
+    )
+  }
+  return {
+    hubId,
+    providerId: providerId as HubPlatformId,
+    accountId,
+    botId
+  }
 }
 
 function sha256Hex(value: string): string {
@@ -193,7 +379,12 @@ function createEmptyEventLog(): EventLogSnapshot {
     messagesByConversation: {},
     attachments: [],
     events: [],
-    cursors: []
+    cursors: [],
+    accountPolicies: [],
+    bots: [],
+    executionNodes: [],
+    delegations: [],
+    workspaceGrants: []
   }
 }
 
@@ -203,6 +394,7 @@ function createEmptySecurityState(): SecurityStateSnapshot {
     cursorSecretBase64Url: randomBytes(32).toString('base64url'),
     devices: [],
     pairingChallenges: [],
+    wsTickets: [],
     resourceGrants: [],
     idempotency: [],
     seenNonces: [],
@@ -262,6 +454,7 @@ function requiredScopeForAction(
 }
 
 export class HubStore {
+  readonly hubId: string
   readonly stores: HubStorageBundle
   private readonly now: () => number
   private readonly idempotencyTtlMs: number
@@ -271,10 +464,12 @@ export class HubStore {
   private readonly pairingTtlMs: number
   private readonly envelopeReplayGuard: ReplayGuard
   private readonly activeStreams = new Map<string, InternalStreamSubscription>()
+  private readonly revocationListeners = new Set<(info: DeviceRevocationNotification) => void>()
   private logState: EventLogSnapshot
   private secState: SecurityStateSnapshot
 
   constructor(options: HubStoreOptions = {}) {
+    this.hubId = options.hubId?.trim() || DEFAULT_HUB_ID
     this.stores =
       options.stores ??
       (options.dirPath
@@ -292,6 +487,23 @@ export class HubStore {
       now: this.now,
       initialEntries: this.secState.seenNonces
     })
+  }
+
+  onDeviceRevoked(listener: (info: DeviceRevocationNotification) => void): () => void {
+    this.revocationListeners.add(listener)
+    return () => {
+      this.revocationListeners.delete(listener)
+    }
+  }
+
+  private emitDeviceRevoked(info: DeviceRevocationNotification): void {
+    for (const listener of this.revocationListeners) {
+      try {
+        listener(info)
+      } catch {
+        /* isolate listener failures */
+      }
+    }
   }
 
   private get cursorSecret(): Buffer {
@@ -313,7 +525,12 @@ export class HubStore {
       messagesByConversation: raw.messagesByConversation ?? {},
       attachments: Array.isArray(raw.attachments) ? raw.attachments : [],
       events: Array.isArray(raw.events) ? raw.events : [],
-      cursors: Array.isArray(raw.cursors) ? raw.cursors : []
+      cursors: Array.isArray(raw.cursors) ? raw.cursors : [],
+      accountPolicies: Array.isArray(raw.accountPolicies) ? raw.accountPolicies : [],
+      bots: Array.isArray(raw.bots) ? raw.bots : [],
+      executionNodes: Array.isArray(raw.executionNodes) ? raw.executionNodes : [],
+      delegations: Array.isArray(raw.delegations) ? raw.delegations : [],
+      workspaceGrants: Array.isArray(raw.workspaceGrants) ? raw.workspaceGrants : []
     }
   }
 
@@ -331,6 +548,7 @@ export class HubStore {
           : randomBytes(32).toString('base64url'),
       devices: Array.isArray(raw.devices) ? raw.devices : [],
       pairingChallenges: Array.isArray(raw.pairingChallenges) ? raw.pairingChallenges : [],
+      wsTickets: Array.isArray(raw.wsTickets) ? raw.wsTickets : [],
       resourceGrants: Array.isArray(raw.resourceGrants) ? raw.resourceGrants : [],
       idempotency: Array.isArray(raw.idempotency) ? raw.idempotency : [],
       seenNonces: Array.isArray(raw.seenNonces) ? raw.seenNonces : [],
@@ -401,14 +619,29 @@ export class HubStore {
         'authorKind',
         'version',
         'contentSha256',
-        'externalRef'
+        'externalRef',
+        'mentions',
+        'routingReceipts'
       ],
       'message.edited': ['messageId', 'previousVersion', 'version', 'contentSha256'],
       'message.deleted': ['messageId', 'deletedBy', 'reason'],
       'attachment.attached': ['attachmentId', 'parentMessageId', 'name', 'mimeType', 'sizeBytes'],
       'cursor.acked': ['deviceId', 'lastAckedSeq', 'lastReadSeq'],
       'device.registered': ['deviceId', 'sessionId', 'deviceName', 'platform', 'scopes'],
-      'device.revoked': ['revokedDeviceId', 'reason']
+      'device.revoked': ['revokedDeviceId', 'reason'],
+      'delegation.created': [
+        'delegationId',
+        'delegationConversationId',
+        'targetRoute',
+        'targetDisplayName',
+        'targetAccountAlias',
+        'targetProviderId',
+        'locality',
+        'status'
+      ],
+      'delegation.revoked': ['delegationId', 'targetRoute', 'reason'],
+      'account.collaboration_updated': ['accountId', 'collaborationMode', 'workspaceId'],
+      'node.status_updated': ['nodeId', 'accountId', 'status', 'offlineReason']
     }
     for (const key of allowKeysByType[event.type]) {
       if (event.payload[key] !== undefined) {
@@ -613,12 +846,18 @@ export class HubStore {
         },
         this.cursorSecret
       )
-      stream._delivered.push({
+      const frame: StreamDeliveryFrame = {
         kind: event.type === 'message.edited' || event.type === 'message.deleted' ? 'patch' : 'event',
         conversationId: event.conversationId,
         opaqueCursor,
         event: projected
-      })
+      }
+      stream._delivered.push(frame)
+      try {
+        stream._onFrame?.(frame)
+      } catch {
+        /* isolate stream callback errors */
+      }
     }
   }
 
@@ -683,7 +922,12 @@ export class HubStore {
     return conv
   }
 
-  private requireActiveParticipant(conv: HubConversation, actorId: string, deviceId?: string): HubParticipant {
+  private requireActiveParticipant(
+    conv: HubConversation,
+    actorId: string,
+    deviceId?: string,
+    accountId?: string
+  ): HubParticipant {
     const participant = conv.participants.find(
       (p) => p.participantId === actorId && p.leftAtMs === undefined
     )
@@ -700,6 +944,44 @@ export class HubStore {
         reasonCode: 'FORBIDDEN'
       })
       throw new HubError('FORBIDDEN', 'Not an active conversation participant', 403)
+    }
+    // Strict DM account boundary: DM history is NEVER shared across accounts even in shared_workspace.
+    if (conv.kind === 'dm' && accountId && conv.accountId !== accountId) {
+      this.recordAudit({
+        action: 'acl.denied',
+        outcome: 'deny',
+        tenantId: conv.tenantId,
+        actorId,
+        deviceId,
+        conversationId: conv.conversationId,
+        resourceKind: 'room',
+        resourceId: conv.conversationId,
+        reasonCode: 'ACCOUNT_ISOLATED'
+      })
+      throw new HubError('FORBIDDEN', 'DM conversation belongs to a different account', 403)
+    }
+    // Cross-account group access requires active shared_workspace collaboration whenever
+    // either account is governed by a HubAccountCollaborationPolicy.
+    if (
+      conv.kind === 'group' &&
+      accountId &&
+      conv.accountId !== accountId &&
+      (this.findAccountPolicy(conv.tenantId, accountId) !== undefined ||
+        this.findAccountPolicy(conv.tenantId, conv.accountId) !== undefined) &&
+      !this.canAccountsCollaborate(conv.tenantId, accountId, conv.accountId)
+    ) {
+      this.recordAudit({
+        action: 'acl.denied',
+        outcome: 'deny',
+        tenantId: conv.tenantId,
+        actorId,
+        deviceId,
+        conversationId: conv.conversationId,
+        resourceKind: 'room',
+        resourceId: conv.conversationId,
+        reasonCode: 'ACCOUNT_ISOLATED'
+      })
+      throw new HubError('FORBIDDEN', 'Cross-account group access revoked or account isolated', 403)
     }
     return participant
   }
@@ -1198,7 +1480,10 @@ export class HubStore {
     return toDeviceView(record)
   }
 
-  refreshDeviceSession(rawRefreshToken: string): IssuedDeviceCredentials {
+  refreshDeviceSession(
+    rawRefreshToken: string,
+    binding?: { deviceId?: string; publicKeyFingerprint?: string }
+  ): IssuedDeviceCredentials {
     const clean = rawRefreshToken.trim()
     if (!clean) {
       throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
@@ -1211,6 +1496,12 @@ export class HubStore {
         if (record.revokedAtMs === undefined) {
           record.revokedAtMs = nowMs
           this.terminateStreams((s) => s.deviceId === record.deviceId, 'DEVICE_REVOKED')
+          this.emitDeviceRevoked({
+            tenantId: record.tenantId,
+            deviceId: record.deviceId,
+            reason: 'device_revoked',
+            occurredAtMs: nowMs
+          })
           this.appendEvent({
             tenantId: record.tenantId,
             conversationId: '__hub__',
@@ -1238,6 +1529,35 @@ export class HubStore {
       }
 
       if (safeEqualHex(record.refreshTokenHash, incomingHash)) {
+        if (binding?.deviceId && binding.deviceId !== record.deviceId) {
+          this.recordAudit({
+            action: 'auth.failed',
+            outcome: 'deny',
+            tenantId: record.tenantId,
+            actorId: record.ownerId,
+            deviceId: record.deviceId,
+            resourceKind: 'device',
+            resourceId: record.deviceId,
+            reasonCode: 'PEER_MISMATCH'
+          })
+          throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
+        }
+        if (
+          binding?.publicKeyFingerprint &&
+          !safeEqualHex(record.deviceKeyFingerprint, binding.publicKeyFingerprint)
+        ) {
+          this.recordAudit({
+            action: 'auth.failed',
+            outcome: 'deny',
+            tenantId: record.tenantId,
+            actorId: record.ownerId,
+            deviceId: record.deviceId,
+            resourceKind: 'device',
+            resourceId: record.deviceId,
+            reasonCode: 'FINGERPRINT_MISMATCH'
+          })
+          throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
+        }
         if (record.revokedAtMs !== undefined) {
           throw new HubError('DEVICE_REVOKED', 'Authentication failed', 401)
         }
@@ -1268,7 +1588,7 @@ export class HubStore {
         record.refreshTokenHash = sha256Hex(nextRefreshToken)
         record.refreshExpiresAtMs = nowMs + this.refreshTtlMs
         record.signingKeyBase64Url = nextSigningKey
-        record.deviceKeyFingerprint = computeKeyFingerprint(nextSigningKey)
+        // Preserve pinned device identity fingerprint across token refreshes (Android HubClient contract).
         record.lastSeenAtMs = nowMs
 
         this.recordAudit({
@@ -1328,6 +1648,12 @@ export class HubStore {
       const nowMs = this.now()
       record.revokedAtMs = nowMs
       this.terminateStreams((s) => s.deviceId === deviceId, 'DEVICE_REVOKED')
+      this.emitDeviceRevoked({
+        tenantId: record.tenantId,
+        deviceId,
+        reason: 'device_revoked',
+        occurredAtMs: nowMs
+      })
       this.appendEvent({
         tenantId: record.tenantId,
         conversationId: '__hub__',
@@ -1361,15 +1687,168 @@ export class HubStore {
       .map(toDeviceView)
   }
 
+  /**
+   * Issues a short-lived, single-use WebSocket handshake ticket bound to an authenticated device
+   * so Web/mobile clients never pass Bearer tokens in URL query parameters (`?token=`).
+   */
+  issueWsTicket(ctx: RequestContext, ttlMs = DEFAULT_WS_TICKET_TTL_MS): WsTicketView {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const nowMs = this.now()
+    const boundedTtl = Math.min(60_000, Math.max(1_000, Math.floor(ttlMs)))
+    const ticketId = `wst_${generateUuidV7(nowMs)}`
+    const ticket = `hubwst_${randomBytes(24).toString('base64url')}`
+    const expiresAtMs = nowMs + boundedTtl
+
+    const tickets = (this.secState.wsTickets ??= [])
+    // Prune expired/consumed tickets to keep state compact.
+    this.secState.wsTickets = tickets.filter((t) => t.consumedAtMs === undefined && t.expiresAtMs > nowMs)
+    this.secState.wsTickets.push({
+      ticketId,
+      tenantId,
+      accountId,
+      ownerId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      tokenHash: sha256Hex(ticket),
+      createdAtMs: nowMs,
+      expiresAtMs
+    })
+    this.recordAudit({
+      action: 'ws.ticket_issued',
+      outcome: 'allow',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'stream',
+      resourceId: ticketId,
+      reasonCode: 'OK'
+    })
+    return {
+      ticketId,
+      ticket,
+      deviceId: ctx.deviceId,
+      tenantId,
+      accountId,
+      expiresAtMs,
+      wsPath: '/api/hub/v1/ws'
+    }
+  }
+
+  consumeWsTicket(rawTicket: string, requiredScope: DeviceScope = 'sync:read'): DeviceGrantView {
+    const clean = rawTicket.trim()
+    if (!clean) {
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
+    }
+    const incomingHash = sha256Hex(clean)
+    const nowMs = this.now()
+    const tickets = (this.secState.wsTickets ??= [])
+    const match = tickets.find((t) => safeEqualHex(t.tokenHash, incomingHash))
+    if (!match) {
+      this.recordAudit({
+        action: 'auth.failed',
+        outcome: 'deny',
+        resourceKind: 'stream',
+        reasonCode: 'UNAUTHORIZED'
+      })
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
+    }
+    if (match.consumedAtMs !== undefined) {
+      this.recordAudit({
+        action: 'replay.blocked',
+        outcome: 'deny',
+        tenantId: match.tenantId,
+        actorId: match.ownerId,
+        deviceId: match.deviceId,
+        resourceKind: 'stream',
+        resourceId: match.ticketId,
+        reasonCode: 'REPLAY_DETECTED'
+      })
+      throw new HubError('REPLAY_DETECTED', 'Authentication failed', 401)
+    }
+    if (nowMs >= match.expiresAtMs) {
+      this.recordAudit({
+        action: 'auth.expired',
+        outcome: 'deny',
+        tenantId: match.tenantId,
+        actorId: match.ownerId,
+        deviceId: match.deviceId,
+        resourceKind: 'stream',
+        resourceId: match.ticketId,
+        reasonCode: 'TOKEN_EXPIRED'
+      })
+      throw new HubError('TOKEN_EXPIRED', 'Authentication failed', 401)
+    }
+    match.consumedAtMs = nowMs
+
+    const device = this.secState.devices.find(
+      (d) =>
+        d.deviceId === match.deviceId &&
+        d.tenantId === match.tenantId &&
+        d.accountId === match.accountId &&
+        d.ownerId === match.ownerId
+    )
+    if (!device) {
+      this.persistSecurityState()
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
+    }
+    if (device.revokedAtMs !== undefined) {
+      this.recordAudit({
+        action: 'auth.revoked',
+        outcome: 'deny',
+        tenantId: device.tenantId,
+        actorId: device.ownerId,
+        deviceId: device.deviceId,
+        resourceKind: 'stream',
+        resourceId: match.ticketId,
+        reasonCode: 'DEVICE_REVOKED'
+      })
+      throw new HubError('DEVICE_REVOKED', 'Authentication failed', 401)
+    }
+    if (nowMs >= device.accessExpiresAtMs) {
+      this.recordAudit({
+        action: 'auth.expired',
+        outcome: 'deny',
+        tenantId: device.tenantId,
+        actorId: device.ownerId,
+        deviceId: device.deviceId,
+        resourceKind: 'stream',
+        resourceId: match.ticketId,
+        reasonCode: 'TOKEN_EXPIRED'
+      })
+      throw new HubError('TOKEN_EXPIRED', 'Authentication failed', 401)
+    }
+    if (!device.scopes.includes(requiredScope)) {
+      this.recordAudit({
+        action: 'acl.denied',
+        outcome: 'deny',
+        tenantId: device.tenantId,
+        actorId: device.ownerId,
+        deviceId: device.deviceId,
+        resourceKind: 'stream',
+        resourceId: match.ticketId,
+        reasonCode: 'FORBIDDEN'
+      })
+      throw new HubError('FORBIDDEN', 'Insufficient device scope', 403)
+    }
+    device.lastSeenAtMs = nowMs
+    this.persistSecurityState()
+    return toDeviceView(device)
+  }
+
   // ---------------------------------------------------------------------------
   // Live Push Stream Subscriptions (Instant Cut-Off on Revoke / Leave)
   // ---------------------------------------------------------------------------
 
-  openStream(ctx: RequestContext, conversationId: string): HubPushStream {
+  openStream(
+    ctx: RequestContext,
+    conversationId: string,
+    callbacks?: StreamEventCallbacks
+  ): HubPushStream {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
     const conv = this.getConversationMutable(tenantId, conversationId)
-    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
 
     const streamId = `str_${generateUuidV7(this.now())}`
     const visiblePos = this.countVisibleEvents(tenantId, conversationId, ctx.actorId)
@@ -1386,6 +1865,9 @@ export class HubStore {
       _closeReason: undefined,
       _delivered: [],
       _visiblePos: visiblePos,
+      _accountId: ctx.accountId,
+      _onFrame: callbacks?.onFrame,
+      _onClose: callbacks?.onClose,
       get closed() {
         return this._closed
       },
@@ -1400,6 +1882,11 @@ export class HubStore {
         this._closed = true
         this._closeReason = reason
         activeStreams.delete(streamId)
+        try {
+          this._onClose?.(reason)
+        } catch {
+          /* isolate close callback errors */
+        }
         recordAudit({
           action: 'stream.closed',
           outcome: 'allow',
@@ -1714,18 +2201,68 @@ export class HubStore {
     const seenIds = new Set<string>()
     const participants: HubParticipant[] = []
     for (const p of input.participants) {
-      if (!isValidEntityId(p.participantId)) {
-        throw new HubError('INVALID_INPUT', `Invalid participantId: ${p.participantId}`, 400)
+      let normalizedRoute: BotRouteTuple | undefined
+      let participantId = p.participantId
+      let participantAccountId = p.accountId
+      let participantPlatformId = p.platformId
+      let participantAccountAlias = p.accountAlias
+
+      if (p.route) {
+        normalizedRoute = normalizeRouteTuple(p.route, this.hubId)
+        const routeKey = buildBotRouteKey(normalizedRoute)
+        const registered = this.findBotRecord(tenantId, routeKey)
+        if (!registered || !registered.enabled) {
+          throw new HubError('NOT_FOUND', `Bot route not registered or disabled: ${routeKey}`, 404)
+        }
+        participantAccountId = normalizedRoute.accountId
+        participantPlatformId = normalizedRoute.providerId
+        participantAccountAlias = registered.accountAlias
+        if (!participantId || !participantId.trim()) {
+          participantId = routeKey
+        }
       }
-      if (seenIds.has(p.participantId)) continue
-      seenIds.add(p.participantId)
+
+      if (!isValidEntityId(participantId) && !normalizedRoute) {
+        throw new HubError('INVALID_INPUT', `Invalid participantId: ${participantId}`, 400)
+      }
+      if (
+        participantAccountId &&
+        participantAccountId !== accountId &&
+        (normalizedRoute !== undefined ||
+          this.findAccountPolicy(tenantId, accountId) !== undefined ||
+          this.findAccountPolicy(tenantId, participantAccountId) !== undefined)
+      ) {
+        if (input.kind === 'dm') {
+          throw new HubError('FORBIDDEN', 'DM conversations cannot include cross-account participants', 403)
+        }
+        if (!this.canAccountsCollaborate(tenantId, accountId, participantAccountId)) {
+          this.recordAudit({
+            action: 'acl.denied',
+            outcome: 'deny',
+            tenantId,
+            actorId: ctx.actorId,
+            deviceId: ctx.deviceId,
+            resourceKind: 'room',
+            reasonCode: 'ACCOUNT_ISOLATED'
+          })
+          throw new HubError(
+            'FORBIDDEN',
+            `Account "${participantAccountId}" is isolated or not in the same shared workspace`,
+            403
+          )
+        }
+      }
+      if (seenIds.has(participantId)) continue
+      seenIds.add(participantId)
       participants.push({
-        participantId: p.participantId,
+        participantId,
         kind: p.kind,
         role: p.role,
-        displayName: p.displayName.trim() || p.participantId,
-        ...(p.platformId ? { platformId: p.platformId } : {}),
-        ...(p.accountId ? { accountId: p.accountId } : {}),
+        displayName: p.displayName.trim() || participantId,
+        ...(participantPlatformId ? { platformId: participantPlatformId } : {}),
+        ...(participantAccountId ? { accountId: participantAccountId } : {}),
+        ...(participantAccountAlias ? { accountAlias: participantAccountAlias } : {}),
+        ...(normalizedRoute ? { route: normalizedRoute } : {}),
         joinedAtMs: nowMs
       })
     }
@@ -1821,32 +2358,83 @@ export class HubStore {
       displayName: string
       platformId?: string
       accountId?: string
+      accountAlias?: string
+      route?: BotRouteTuple
     }
   ): MutationResult<HubParticipant> {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
     const conv = this.getConversationMutable(tenantId, conversationId)
-    const caller = this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId)
+    const caller = this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
     if (caller.role !== 'owner' && caller.role !== 'admin') {
       throw new HubError('FORBIDDEN', 'Only owner/admin may add participants', 403)
     }
     if (conv.kind === 'dm') {
       throw new HubError('CONFLICT', 'Cannot add a third participant to a DM conversation', 409)
     }
+    let normalizedRoute: BotRouteTuple | undefined
+    let targetId = participant.participantId
+    let targetAccountId = participant.accountId
+    let targetPlatformId = participant.platformId
+    let targetAccountAlias = participant.accountAlias
+
+    if (participant.route) {
+      normalizedRoute = normalizeRouteTuple(participant.route, this.hubId)
+      const routeKey = buildBotRouteKey(normalizedRoute)
+      const registered = this.findBotRecord(tenantId, routeKey)
+      if (!registered || !registered.enabled) {
+        throw new HubError('NOT_FOUND', `Bot route not registered or disabled: ${routeKey}`, 404)
+      }
+      targetAccountId = normalizedRoute.accountId
+      targetPlatformId = normalizedRoute.providerId
+      targetAccountAlias = registered.accountAlias
+      if (!targetId || !targetId.trim()) targetId = routeKey
+    }
+
+    if (
+      targetAccountId &&
+      targetAccountId !== callerAccountId &&
+      (normalizedRoute !== undefined ||
+        this.findAccountPolicy(tenantId, callerAccountId) !== undefined ||
+        this.findAccountPolicy(tenantId, targetAccountId) !== undefined)
+    ) {
+      if (!this.canAccountsCollaborate(tenantId, callerAccountId, targetAccountId)) {
+        this.recordAudit({
+          action: 'acl.denied',
+          outcome: 'deny',
+          tenantId,
+          actorId: ctx.actorId,
+          deviceId: ctx.deviceId,
+          conversationId,
+          resourceKind: 'room',
+          resourceId: conversationId,
+          reasonCode: 'ACCOUNT_ISOLATED'
+        })
+        throw new HubError(
+          'FORBIDDEN',
+          `Account "${targetAccountId}" is isolated or not in the same shared workspace`,
+          403
+        )
+      }
+    }
+
     const existing = conv.participants.find(
-      (p) => p.participantId === participant.participantId && p.leftAtMs === undefined
+      (p) => p.participantId === targetId && p.leftAtMs === undefined
     )
     if (existing) {
-      throw new HubError('CONFLICT', `Participant already active: ${participant.participantId}`, 409)
+      throw new HubError('CONFLICT', `Participant already active: ${targetId}`, 409)
     }
     const nowMs = this.now()
     const added: HubParticipant = {
-      participantId: participant.participantId,
+      participantId: targetId,
       kind: participant.kind,
       role: participant.role,
-      displayName: participant.displayName.trim() || participant.participantId,
-      ...(participant.platformId ? { platformId: participant.platformId } : {}),
-      ...(participant.accountId ? { accountId: participant.accountId } : {}),
+      displayName: participant.displayName.trim() || targetId,
+      ...(targetPlatformId ? { platformId: targetPlatformId } : {}),
+      ...(targetAccountId ? { accountId: targetAccountId } : {}),
+      ...(targetAccountAlias ? { accountAlias: targetAccountAlias } : {}),
+      ...(normalizedRoute ? { route: normalizedRoute } : {}),
       joinedAtMs: nowMs
     }
     conv.participants.push(added)
@@ -1963,11 +2551,14 @@ export class HubStore {
   // Messages: Post, Edit (CAS + Delete-Wins), Physical Erasure & Offline CAS
   // ---------------------------------------------------------------------------
 
-  postMessage(ctx: RequestContext, input: PostMessageInput): MutationResult<HubMessage> {
+  postMessage(
+    ctx: RequestContext,
+    input: PostMessageInput
+  ): MutationResult<HubMessage> & { routingReceipts?: HubBotRouteReceipt[] } {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
     const conv = this.getConversationMutable(tenantId, input.conversationId)
-    const caller = this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId)
+    const caller = this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
     if (caller.role === 'observer') {
       throw new HubError('FORBIDDEN', 'Observer participants cannot post messages', 403)
     }
@@ -1980,6 +2571,14 @@ export class HubStore {
       throw new HubError('INVALID_INPUT', 'Message text must be non-empty and within 64 KiB', 400)
     }
     this.enforceSecretGuard(ctx, text, input.metadata, input.conversationId)
+
+    let normalizedMentions: BotRouteTuple[] | undefined
+    let routingReceipts: HubBotRouteReceipt[] | undefined
+    if (input.mentions && input.mentions.length > 0) {
+      const resolved = this.resolveAndRouteConversationMentions(ctx, conv, input.mentions)
+      normalizedMentions = resolved.mentions
+      routingReceipts = resolved.receipts
+    }
 
     const visibility = this.normalizeVisibility(conv, ctx.actorId, input.visibility)
     const nowMs = this.now()
@@ -1995,6 +2594,7 @@ export class HubStore {
         parentMessageId: input.parentMessageId ?? null,
         replyToMessageId: input.replyToMessageId ?? null,
         visibility,
+        mentions: normalizedMentions ?? null,
         externalRef: input.externalRef ?? null
       })
     )
@@ -2040,6 +2640,8 @@ export class HubStore {
           authorKind: caller.kind,
           version: 1,
           contentSha256,
+          ...(normalizedMentions ? { mentions: normalizedMentions } : {}),
+          ...(routingReceipts ? { routingReceipts } : {}),
           ...(input.externalRef ? { externalRef: input.externalRef } : {})
         }
       },
@@ -2087,7 +2689,12 @@ export class HubStore {
     const hydrated = this.hydrateMessage(record)
     this.recordIdempotent(ledgerKey, payloadHash, event.eventId, hydrated, nowMs)
     this.persistAll()
-    return { data: hydrated, event: clone(event), deduplicated: false }
+    return {
+      data: hydrated,
+      event: clone(event),
+      deduplicated: false,
+      ...(routingReceipts ? { routingReceipts } : {})
+    }
   }
 
   editMessage(ctx: RequestContext, input: EditMessageInput): MutationResult<HubMessage> {
@@ -2409,7 +3016,7 @@ export class HubStore {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
     const conv = this.getConversationMutable(tenantId, conversationId)
-    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
 
     const scope = `conv:${conversationId}`
     let afterInternalSeq = 0
@@ -2537,9 +3144,21 @@ export class HubStore {
     const memberConvIds = new Set<string>()
     for (const conv of this.logState.conversations) {
       if (conv.tenantId !== tenantId) continue
-      if (conv.participants.some((p) => p.participantId === ctx.actorId && p.leftAtMs === undefined)) {
-        memberConvIds.add(conv.conversationId)
+      if (!conv.participants.some((p) => p.participantId === ctx.actorId && p.leftAtMs === undefined)) {
+        continue
       }
+      if (conv.kind === 'dm' && ctx.accountId && conv.accountId !== ctx.accountId) continue
+      if (
+        conv.kind === 'group' &&
+        ctx.accountId &&
+        conv.accountId !== ctx.accountId &&
+        (this.findAccountPolicy(tenantId, ctx.accountId) !== undefined ||
+          this.findAccountPolicy(tenantId, conv.accountId) !== undefined) &&
+        !this.canAccountsCollaborate(tenantId, ctx.accountId, conv.accountId)
+      ) {
+        continue
+      }
+      memberConvIds.add(conv.conversationId)
     }
 
     const visible: ProjectedHubEvent[] = []
@@ -2592,7 +3211,7 @@ export class HubStore {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
     const conv = this.getConversationMutable(tenantId, conversationId)
-    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
 
     const key = convCompositeKey(tenantId, conversationId)
     const messages = (this.logState.messagesByConversation[key] ?? [])
@@ -2632,6 +3251,17 @@ export class HubStore {
         (p) => p.participantId === ctx.actorId && p.leftAtMs === undefined
       )
       if (!active) continue
+      if (conv.kind === 'dm' && ctx.accountId && conv.accountId !== ctx.accountId) continue
+      if (
+        conv.kind === 'group' &&
+        ctx.accountId &&
+        conv.accountId !== ctx.accountId &&
+        (this.findAccountPolicy(tenantId, ctx.accountId) !== undefined ||
+          this.findAccountPolicy(tenantId, conv.accountId) !== undefined) &&
+        !this.canAccountsCollaborate(tenantId, ctx.accountId, conv.accountId)
+      ) {
+        continue
+      }
 
       const key = convCompositeKey(tenantId, conv.conversationId)
       const visibleMessages = (this.logState.messagesByConversation[key] ?? []).filter(
@@ -2825,5 +3455,1304 @@ export class HubStore {
       allowed.add(id)
     }
     return { mode: 'restricted', allowedParticipantIds: [...allowed] }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Multi-Account Shared Workspace vs Isolated Account, 4-Tuple Bot Directory,
+  // Execution Node Locality & AC-8A Workspace Contacts / Actions / Delegations
+  // ---------------------------------------------------------------------------
+
+  private findAccountPolicy(tenantId: string, accountId: string): HubAccountCollaborationPolicy | undefined {
+    const policies = (this.logState.accountPolicies ??= [])
+    return policies.find((p) => p.tenantId === tenantId && p.accountId === accountId)
+  }
+
+  private findBotRecord(tenantId: string, routeKey: string): HubBotDirectoryItem | undefined {
+    const bots = (this.logState.bots ??= [])
+    return bots.find((b) => b.tenantId === tenantId && b.routeKey === routeKey)
+  }
+
+  private resolveExecutionNode(tenantId: string, nodeId?: string): HubExecutionNodeStatus | undefined {
+    if (!nodeId) return undefined
+    const nodes = (this.logState.executionNodes ??= [])
+    return nodes.find((n) => n.tenantId === tenantId && n.nodeId === nodeId)
+  }
+
+  private resolveBotOnlineStatus(tenantId: string, bot: HubBotDirectoryItem): BotOnlineStatus {
+    if (bot.locality === 'cloud_bot') {
+      return bot.enabled ? bot.onlineStatus : 'offline'
+    }
+    const node = this.resolveExecutionNode(tenantId, bot.executionNodeId)
+    if (!node || node.status === 'offline') return 'offline'
+    if (node.status === 'degraded') return 'busy'
+    return bot.enabled ? 'online' : 'offline'
+  }
+
+  canAccountsCollaborate(tenantId: string, accountA: string, accountB: string): boolean {
+    if (accountA === accountB) return true
+    const policyA = this.findAccountPolicy(tenantId, accountA)
+    const policyB = this.findAccountPolicy(tenantId, accountB)
+    if (!policyA || !policyB) return false
+    if (policyA.collaborationMode !== 'shared_workspace' || policyB.collaborationMode !== 'shared_workspace') {
+      return false
+    }
+    if (!policyA.workspaceId || !policyB.workspaceId) return false
+    return policyA.workspaceId === policyB.workspaceId
+  }
+
+  getAccountCollaborationPolicy(ctx: RequestContext, accountId?: string): HubAccountCollaborationPolicy | null {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const targetAccountId = accountId?.trim() || callerAccountId
+    if (targetAccountId !== callerAccountId) {
+      throw new HubError('FORBIDDEN', 'Cannot read another account collaboration policy directly', 403)
+    }
+    const found = this.findAccountPolicy(tenantId, targetAccountId)
+    return found ? clone(found) : null
+  }
+
+  setAccountCollaborationPolicy(
+    ctx: RequestContext,
+    input: SetAccountCollaborationInput
+  ): { policy: HubAccountCollaborationPolicy; impact: AccountCollaborationImpact; deduplicated: boolean } {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const targetAccountId = input.accountId?.trim() || callerAccountId
+    if (targetAccountId !== callerAccountId) {
+      this.recordAudit({
+        action: 'acl.denied',
+        outcome: 'deny',
+        tenantId,
+        actorId: ctx.actorId,
+        deviceId: ctx.deviceId,
+        resourceKind: 'account',
+        resourceId: targetAccountId,
+        reasonCode: 'FORBIDDEN'
+      })
+      throw new HubError('FORBIDDEN', 'Account may only update its own collaboration policy', 403)
+    }
+
+    const rawMode = input.workspaceMode ?? input.collaborationMode
+    const mode = normalizeCollaborationMode(rawMode)
+    const rawWs = typeof input.workspaceId === 'string' ? input.workspaceId.trim() : ''
+    if (mode === 'shared_workspace' && !rawWs) {
+      throw new HubError('INVALID_INPUT', 'workspaceId is required when workspaceMode is "shared_workspace"', 400)
+    }
+    if (rawWs && !/^[a-zA-Z0-9_.-]{1,128}$/.test(rawWs)) {
+      throw new HubError('INVALID_INPUT', 'Invalid workspaceId format', 400)
+    }
+    const workspaceId = mode === 'shared_workspace' ? rawWs : undefined
+    const denied = mode === 'shared_workspace' ? normalizeDeniedActions(input.denied) : []
+
+    const policies = (this.logState.accountPolicies ??= [])
+    const existingIdx = policies.findIndex(
+      (p) => p.tenantId === tenantId && p.accountId === targetAccountId
+    )
+    const previous = existingIdx >= 0 ? policies[existingIdx]! : undefined
+
+    const nowMs = this.now()
+    const revision =
+      typeof input.revision === 'string' && input.revision.trim()
+        ? input.revision.trim()
+        : `rev_${generateUuidV7(nowMs)}`
+
+    // Idempotent retry on identical revision + payload
+    const idempotencyKey = input.idempotencyKey?.trim() || (input.revision ? `wsrev:${revision}` : undefined)
+    const ledgerKey = idempotencyKey
+      ? this.makeIdempotencyLedgerKey('setAccountCollaborationPolicy', ctx, targetAccountId, idempotencyKey)
+      : undefined
+    const payloadHash = sha256Hex(
+      JSON.stringify({
+        tenantId,
+        accountId: targetAccountId,
+        mode,
+        workspaceId: workspaceId ?? null,
+        revision,
+        denied: [...denied].sort(),
+        accountAlias: input.accountAlias?.trim() ?? null,
+        providerId: input.providerId ?? null
+      })
+    )
+    const dedup = this.lookupIdempotent<{
+      policy: HubAccountCollaborationPolicy
+      impact: AccountCollaborationImpact
+    }>(ledgerKey, payloadHash, nowMs)
+    if (dedup) {
+      return { ...dedup.data, deduplicated: true }
+    }
+
+    const providerId: HubPlatformId = input.providerId ?? previous?.providerId ?? 'grok'
+    if (!ALLOWED_BOT_PLATFORMS.has(providerId)) {
+      throw new HubError('INVALID_INPUT', `Unsupported providerId: ${String(providerId)}`, 400)
+    }
+    const accountAlias = input.accountAlias?.trim() || previous?.accountAlias || targetAccountId
+    this.enforceSecretGuard(ctx, accountAlias)
+
+    const nextPolicy: HubAccountCollaborationPolicy = {
+      hubId: this.hubId,
+      tenantId,
+      accountId: targetAccountId,
+      accountAlias,
+      providerId,
+      ownerId: ctx.actorId,
+      collaborationMode: mode,
+      workspaceMode: mode,
+      ...(workspaceId ? { workspaceId } : {}),
+      revision,
+      denied,
+      updatedAtMs: nowMs
+    }
+
+    if (existingIdx >= 0) {
+      policies[existingIdx] = nextPolicy
+    } else {
+      policies.push(nextPolicy)
+    }
+
+    // Keep registered bots under this account synced with updated alias/mode/workspace.
+    const bots = (this.logState.bots ??= [])
+    for (let i = 0; i < bots.length; i++) {
+      const bot = bots[i]!
+      if (bot.tenantId === tenantId && bot.route.accountId === targetAccountId) {
+        bots[i] = {
+          ...bot,
+          accountAlias,
+          collaborationMode: mode,
+          ...(workspaceId ? { workspaceId } : { workspaceId: undefined }),
+          disambiguationLabel: `${bot.displayName} · ${accountAlias} (${bot.providerId})`
+        }
+      }
+    }
+
+    // Immediately invalidate ALL previously issued workspace contact grants involving this account
+    // (old revision MUST NEVER be reused even after leaving & rejoining the same workspace!).
+    const grants = (this.logState.workspaceGrants ??= [])
+    const revokedGrantIds: string[] = []
+    for (const grant of grants) {
+      if (grant.tenantId !== tenantId || grant.revokedAtMs !== undefined) continue
+      const touchesAccount =
+        grant.source.accountId === targetAccountId || grant.target.accountId === targetAccountId
+      if (!touchesAccount) continue
+      const matchesRevision =
+        (grant.source.accountId !== targetAccountId || grant.sourceRevision === revision) &&
+        (grant.target.accountId !== targetAccountId || grant.targetRevision === revision)
+      if (!matchesRevision || mode !== 'shared_workspace' || grant.workspace !== workspaceId) {
+        grant.revokedAtMs = nowMs
+        revokedGrantIds.push(grant.grantId)
+      }
+    }
+
+    // Immediately revoke cross-account group memberships, streams, and active delegations when leaving
+    // a shared workspace, switching to isolated_account, or denying DIRECTORY/GROUP/DELEGATE.
+    const revokedGroupConversationIds: string[] = []
+    const revokedDelegationIds: string[] = []
+    let closedStreamCount = 0
+
+    const groupDisallowed =
+      mode !== 'shared_workspace' || denied.includes('DIRECTORY') || denied.includes('GROUP')
+    const delegateDisallowed =
+      mode !== 'shared_workspace' || denied.includes('DIRECTORY') || denied.includes('DELEGATE')
+
+    for (const conv of this.logState.conversations) {
+      if (conv.tenantId !== tenantId || conv.kind !== 'group') continue
+      let convTouched = false
+
+      if (conv.accountId !== targetAccountId) {
+        const stillCollaborating =
+          !groupDisallowed && this.canAccountsCollaborate(tenantId, targetAccountId, conv.accountId)
+        if (!stillCollaborating) {
+          for (const p of conv.participants) {
+            if (p.leftAtMs === undefined && p.accountId === targetAccountId) {
+              p.leftAtMs = nowMs
+              convTouched = true
+              conv.latestSeq += 1
+              conv.updatedAtMs = nowMs
+              this.appendEvent(
+                {
+                  tenantId,
+                  conversationId: conv.conversationId,
+                  conversationSeq: conv.latestSeq,
+                  type: 'participant.removed',
+                  actorId: ctx.actorId,
+                  deviceId: ctx.deviceId,
+                  occurredAtMs: nowMs,
+                  visibility: { mode: 'all' },
+                  payload: { participantId: p.participantId }
+                },
+                conv
+              )
+            }
+          }
+          const closed = this.terminateStreams(
+            (s) =>
+              s.tenantId === tenantId &&
+              s.conversationId === conv.conversationId &&
+              s._accountId === targetAccountId,
+            'MEMBERSHIP_REVOKED'
+          )
+          if (closed > 0) {
+            closedStreamCount += closed
+            convTouched = true
+          }
+        }
+      } else {
+        // Group owned by targetAccountId: revoke cross-account participants no longer authorized.
+        for (const p of conv.participants) {
+          if (p.leftAtMs !== undefined || !p.accountId || p.accountId === targetAccountId) continue
+          const stillCollaborating =
+            !groupDisallowed && this.canAccountsCollaborate(tenantId, targetAccountId, p.accountId)
+          if (!stillCollaborating) {
+            p.leftAtMs = nowMs
+            convTouched = true
+            conv.latestSeq += 1
+            conv.updatedAtMs = nowMs
+            this.appendEvent(
+              {
+                tenantId,
+                conversationId: conv.conversationId,
+                conversationSeq: conv.latestSeq,
+                type: 'participant.removed',
+                actorId: ctx.actorId,
+                deviceId: ctx.deviceId,
+                occurredAtMs: nowMs,
+                visibility: { mode: 'all' },
+                payload: { participantId: p.participantId }
+              },
+              conv
+            )
+            closedStreamCount += this.terminateStreams(
+              (s) =>
+                s.tenantId === tenantId &&
+                s.conversationId === conv.conversationId &&
+                s._accountId === p.accountId,
+              'MEMBERSHIP_REVOKED'
+            )
+          }
+        }
+      }
+
+      if (convTouched) {
+        revokedGroupConversationIds.push(conv.conversationId)
+      }
+    }
+
+    const delegations = (this.logState.delegations ??= [])
+    for (const del of delegations) {
+      if (del.tenantId !== tenantId || del.status === 'revoked') continue
+      if (del.callerAccountId === del.targetRoute.accountId) continue
+      const touches =
+        del.callerAccountId === targetAccountId || del.targetRoute.accountId === targetAccountId
+      if (!touches) continue
+      const stillAllowed =
+        !delegateDisallowed &&
+        this.canAccountsCollaborate(tenantId, del.callerAccountId, del.targetRoute.accountId)
+      if (!stillAllowed) {
+        del.status = 'revoked'
+        del.revokedAtMs = nowMs
+        del.updatedAtMs = nowMs
+        del.revokedReason = 'collaboration_mode_revoked'
+        revokedDelegationIds.push(del.delegationId)
+        this.appendEvent({
+          tenantId,
+          conversationId: del.delegationConversationId,
+          conversationSeq: 0,
+          type: 'delegation.revoked',
+          actorId: ctx.actorId,
+          deviceId: ctx.deviceId,
+          occurredAtMs: nowMs,
+          visibility: { mode: 'all' },
+          payload: {
+            delegationId: del.delegationId,
+            targetRoute: del.targetRoute,
+            reason: 'collaboration_mode_revoked'
+          }
+        })
+        this.recordAudit({
+          action: 'delegation.revoked',
+          outcome: 'allow',
+          tenantId,
+          actorId: ctx.actorId,
+          deviceId: ctx.deviceId,
+          resourceKind: 'delegation',
+          resourceId: del.delegationId,
+          reasonCode: 'ACCOUNT_ISOLATED'
+        })
+      }
+    }
+
+    const event = this.appendEvent({
+      tenantId,
+      conversationId: '__hub__',
+      conversationSeq: 0,
+      type: 'account.collaboration_updated',
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      occurredAtMs: nowMs,
+      visibility: { mode: 'restricted', allowedParticipantIds: [ctx.actorId] },
+      payload: {
+        accountId: targetAccountId,
+        collaborationMode: mode,
+        workspaceId: workspaceId ?? null
+      }
+    })
+
+    const impact: AccountCollaborationImpact = {
+      ...(previous ? { previousMode: previous.collaborationMode } : {}),
+      ...(previous?.workspaceId ? { previousWorkspaceId: previous.workspaceId } : {}),
+      ...(previous?.revision ? { previousRevision: previous.revision } : {}),
+      nextMode: mode,
+      ...(workspaceId ? { nextWorkspaceId: workspaceId } : {}),
+      nextRevision: revision,
+      revokedGroupConversationIds,
+      revokedDelegationIds,
+      revokedGrantIds,
+      closedStreamCount,
+      dmHistoryMigrated: false,
+      credentialsIsolated: true
+    }
+
+    this.recordAudit({
+      action: 'account.policy_updated',
+      outcome: 'allow',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'account',
+      resourceId: targetAccountId,
+      reasonCode: 'OK'
+    })
+
+    const response = { policy: clone(nextPolicy), impact }
+    this.recordIdempotent(ledgerKey, payloadHash, event.eventId, response, nowMs)
+    this.persistAll()
+    return { ...response, deduplicated: false }
+  }
+
+  registerBot(ctx: RequestContext, input: RegisterHubBotInput): HubBotDirectoryItem {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const displayName = input.displayName.trim()
+    if (!displayName || displayName.length > 120) {
+      throw new HubError('INVALID_INPUT', 'Bot displayName must be 1-120 characters', 400)
+    }
+    this.enforceSecretGuard(ctx, displayName)
+    if (!ALLOWED_BOT_PLATFORMS.has(input.providerId)) {
+      throw new HubError('INVALID_INPUT', `Unsupported providerId: ${String(input.providerId)}`, 400)
+    }
+    const botId = input.botId.trim()
+    if (!botId || botId.includes('::') || botId.length > 128) {
+      throw new HubError('INVALID_INPUT', 'Invalid botId', 400)
+    }
+
+    const locality: BotExecutionLocality = input.locality ?? 'cloud_bot'
+    if (locality !== 'cloud_bot' && locality !== 'desktop_local_node') {
+      throw new HubError('INVALID_INPUT', `Unsupported bot locality: ${String(locality)}`, 400)
+    }
+    if (locality === 'desktop_local_node' && (!input.executionNodeId || !input.executionNodeId.trim())) {
+      throw new HubError('INVALID_INPUT', 'executionNodeId is required for desktop_local_node bots', 400)
+    }
+
+    const policy = this.findAccountPolicy(tenantId, accountId)
+    const accountAlias = policy?.accountAlias ?? accountId
+    const collaborationMode: AccountCollaborationMode = policy?.collaborationMode ?? 'isolated_account'
+    const workspaceId = policy?.workspaceId
+
+    const route: BotRouteTuple = {
+      hubId: this.hubId,
+      providerId: input.providerId,
+      accountId,
+      botId
+    }
+    const routeKey = buildBotRouteKey(route)
+    const record: HubBotDirectoryItem = {
+      route,
+      routeKey,
+      tenantId,
+      displayName,
+      accountAlias,
+      providerId: input.providerId,
+      collaborationMode,
+      ...(workspaceId ? { workspaceId } : {}),
+      locality,
+      ...(input.executionNodeId?.trim() ? { executionNodeId: input.executionNodeId.trim() } : {}),
+      onlineStatus: input.onlineStatus ?? 'online',
+      capabilities: input.capabilities ? [...new Set(input.capabilities)] : ['reasoning'],
+      acceptsDelegation: input.acceptsDelegation ?? true,
+      enabled: input.enabled ?? true,
+      disambiguationLabel: `${displayName} · ${accountAlias} (${input.providerId})`
+    }
+
+    const bots = (this.logState.bots ??= [])
+    const idx = bots.findIndex((b) => b.tenantId === tenantId && b.routeKey === routeKey)
+    if (idx >= 0) bots[idx] = record
+    else bots.push(record)
+
+    this.persistEventLog()
+    return clone({ ...record, onlineStatus: this.resolveBotOnlineStatus(tenantId, record) })
+  }
+
+  listVisibleBots(
+    ctx: RequestContext,
+    filter?: { providerId?: HubPlatformId; displayName?: string }
+  ): HubBotDirectoryItem[] {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const callerPolicy = this.findAccountPolicy(tenantId, callerAccountId)
+    const callerDeniesDir = callerPolicy?.denied.includes('DIRECTORY') ?? false
+
+    const bots = (this.logState.bots ??= [])
+    const out: HubBotDirectoryItem[] = []
+    for (const bot of bots) {
+      if (bot.tenantId !== tenantId || !bot.enabled) continue
+      const isSelf = bot.route.accountId === callerAccountId
+      if (!isSelf) {
+        if (callerDeniesDir) continue
+        if (!this.canAccountsCollaborate(tenantId, callerAccountId, bot.route.accountId)) continue
+        const targetPolicy = this.findAccountPolicy(tenantId, bot.route.accountId)
+        if (targetPolicy?.denied.includes('DIRECTORY')) continue
+      }
+      if (filter?.providerId && bot.providerId !== filter.providerId) continue
+      if (filter?.displayName && bot.displayName !== filter.displayName) continue
+      out.push(clone({ ...bot, onlineStatus: this.resolveBotOnlineStatus(tenantId, bot) }))
+    }
+    return out
+  }
+
+  reportExecutionNodeStatus(ctx: RequestContext, input: ReportExecutionNodeInput): HubExecutionNodeStatus {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const nodeId = input.nodeId.trim()
+    if (!isValidEntityId(nodeId)) {
+      throw new HubError('INVALID_INPUT', 'Invalid execution nodeId', 400)
+    }
+    if (!ALLOWED_NODE_PLATFORMS.has(input.platform)) {
+      throw new HubError('INVALID_INPUT', `Unsupported node platform: ${String(input.platform)}`, 400)
+    }
+    if (!['online', 'offline', 'degraded'].includes(input.status)) {
+      throw new HubError('INVALID_INPUT', `Unsupported node status: ${String(input.status)}`, 400)
+    }
+    const displayName = input.displayName.trim() || nodeId
+    this.enforceSecretGuard(ctx, displayName)
+    if (input.offlineReason) this.enforceSecretGuard(ctx, input.offlineReason)
+
+    const nowMs = this.now()
+    const record: HubExecutionNodeStatus = {
+      hubId: this.hubId,
+      tenantId,
+      nodeId,
+      accountId,
+      ownerId: ctx.actorId,
+      displayName,
+      platform: input.platform,
+      status: input.status,
+      exposedBotKeys: input.exposedBotKeys ? [...new Set(input.exposedBotKeys)] : [],
+      lastHeartbeatAtMs: nowMs,
+      ...(input.offlineReason ? { offlineReason: input.offlineReason } : {})
+    }
+
+    const nodes = (this.logState.executionNodes ??= [])
+    const idx = nodes.findIndex((n) => n.tenantId === tenantId && n.nodeId === nodeId)
+    if (idx >= 0) {
+      if (nodes[idx]!.accountId !== accountId && nodes[idx]!.ownerId !== ctx.actorId) {
+        throw new HubError('FORBIDDEN', 'Cannot update execution node owned by another account', 403)
+      }
+      nodes[idx] = record
+    } else {
+      nodes.push(record)
+    }
+
+    this.appendEvent({
+      tenantId,
+      conversationId: '__hub__',
+      conversationSeq: 0,
+      type: 'node.status_updated',
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      occurredAtMs: nowMs,
+      visibility: { mode: 'restricted', allowedParticipantIds: [ctx.actorId] },
+      payload: {
+        nodeId: record.nodeId,
+        accountId: record.accountId,
+        status: record.status,
+        ...(record.offlineReason ? { offlineReason: record.offlineReason } : {})
+      }
+    })
+    this.recordAudit({
+      action: 'node.status_updated',
+      outcome: 'allow',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'node',
+      resourceId: nodeId,
+      reasonCode: record.status === 'offline' ? 'EXECUTION_NODE_OFFLINE' : 'OK'
+    })
+    this.persistAll()
+    return clone(record)
+  }
+
+  listExecutionNodes(ctx: RequestContext): HubExecutionNodeStatus[] {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const nodes = (this.logState.executionNodes ??= [])
+    return nodes
+      .filter(
+        (n) =>
+          n.tenantId === tenantId &&
+          this.canAccountsCollaborate(tenantId, callerAccountId, n.accountId)
+      )
+      .map(clone)
+  }
+
+  private buildRoutingReceipt(
+    ctx: RequestContext,
+    tenantId: string,
+    bot: HubBotDirectoryItem
+  ): HubBotRouteReceipt {
+    if (bot.locality === 'cloud_bot') {
+      return {
+        route: clone(bot.route),
+        routeKey: bot.routeKey,
+        displayName: bot.displayName,
+        accountAlias: bot.accountAlias,
+        providerId: bot.providerId,
+        locality: 'cloud_bot',
+        deliveryStatus: 'routed_cloud',
+        queueable: false
+      }
+    }
+    const node = this.resolveExecutionNode(tenantId, bot.executionNodeId)
+    if (node && node.status === 'online') {
+      return {
+        route: clone(bot.route),
+        routeKey: bot.routeKey,
+        displayName: bot.displayName,
+        accountAlias: bot.accountAlias,
+        providerId: bot.providerId,
+        locality: 'desktop_local_node',
+        executionNodeId: bot.executionNodeId,
+        deliveryStatus: 'routed_local_node',
+        queueable: false
+      }
+    }
+    this.recordAudit({
+      action: 'dispatch.node_offline',
+      outcome: 'deny',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'node',
+      resourceId: bot.executionNodeId ?? bot.routeKey,
+      reasonCode: 'EXECUTION_NODE_OFFLINE'
+    })
+    return {
+      route: clone(bot.route),
+      routeKey: bot.routeKey,
+      displayName: bot.displayName,
+      accountAlias: bot.accountAlias,
+      providerId: bot.providerId,
+      locality: 'desktop_local_node',
+      ...(bot.executionNodeId ? { executionNodeId: bot.executionNodeId } : {}),
+      deliveryStatus: 'node_offline_queueable',
+      queueable: true,
+      errorCode: 'EXECUTION_NODE_OFFLINE',
+      errorMessage:
+        node?.offlineReason ??
+        `Desktop execution node "${bot.executionNodeId ?? 'unknown'}" is offline; message can be queued`
+    }
+  }
+
+  private resolveAndRouteConversationMentions(
+    ctx: RequestContext,
+    conv: HubConversation,
+    rawMentions: readonly BotRouteTuple[]
+  ): { mentions: BotRouteTuple[]; receipts: HubBotRouteReceipt[] } {
+    const tenantId = conv.tenantId
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const mentions: BotRouteTuple[] = []
+    const receipts: HubBotRouteReceipt[] = []
+
+    for (const raw of rawMentions) {
+      const tuple = normalizeRouteTuple(raw, this.hubId)
+      const routeKey = buildBotRouteKey(tuple)
+      const bot = this.findBotRecord(tenantId, routeKey)
+      if (!bot || !bot.enabled) {
+        throw new HubError('NOT_FOUND', `Mentioned bot route not found: ${routeKey}`, 404)
+      }
+      if (!this.canAccountsCollaborate(tenantId, callerAccountId, bot.route.accountId)) {
+        this.recordAudit({
+          action: 'acl.denied',
+          outcome: 'deny',
+          tenantId,
+          actorId: ctx.actorId,
+          deviceId: ctx.deviceId,
+          conversationId: conv.conversationId,
+          resourceKind: 'room',
+          resourceId: routeKey,
+          reasonCode: 'ACCOUNT_ISOLATED'
+        })
+        throw new HubError('FORBIDDEN', `Cannot mention bot in isolated account: ${routeKey}`, 403)
+      }
+      const inRoom = conv.participants.some(
+        (p) =>
+          p.leftAtMs === undefined &&
+          (p.participantId === routeKey ||
+            (p.route && buildBotRouteKey(p.route) === routeKey))
+      )
+      if (!inRoom) {
+        throw new HubError(
+          'FORBIDDEN',
+          `Mentioned bot is not an active participant in conversation "${conv.conversationId}": ${routeKey}`,
+          403
+        )
+      }
+      mentions.push(tuple)
+      receipts.push(this.buildRoutingReceipt(ctx, tenantId, bot))
+    }
+
+    return { mentions, receipts }
+  }
+
+  dispatchToBots(
+    ctx: RequestContext,
+    input: {
+      conversationId: string
+      targetRoutes: readonly BotRouteTuple[]
+      text?: string
+      failOnAllOffline?: boolean
+    }
+  ): { receipts: HubBotRouteReceipt[]; anyNodeOffline: boolean } {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, input.conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+    if (!Array.isArray(input.targetRoutes) || input.targetRoutes.length === 0) {
+      throw new HubError(
+        'AMBIGUOUS_NAME_ROUTING_FORBIDDEN',
+        'targetRoutes must contain at least one explicit 4-tuple (hubId, providerId, accountId, botId)',
+        400
+      )
+    }
+    if (input.text) this.enforceSecretGuard(ctx, input.text, undefined, input.conversationId)
+
+    const { receipts } = this.resolveAndRouteConversationMentions(ctx, conv, input.targetRoutes)
+    const anyNodeOffline = receipts.some((r) => r.deliveryStatus === 'node_offline_queueable')
+    const allOffline = receipts.every((r) => r.deliveryStatus === 'node_offline_queueable')
+    if (allOffline && (input.failOnAllOffline ?? true)) {
+      throw new HubError(
+        'EXECUTION_NODE_OFFLINE',
+        receipts[0]?.errorMessage ?? 'Target desktop execution node is offline',
+        503,
+        {
+          queueable: true,
+          locality: 'desktop_local_node',
+          receipts
+        }
+      )
+    }
+    return { receipts, anyNodeOffline }
+  }
+
+  createDelegation(
+    ctx: RequestContext,
+    input: CreateDelegationInput
+  ): { delegation: HubDelegationRecord; routingReceipt: HubBotRouteReceipt; deduplicated: boolean } {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const sourceConv = this.getConversationMutable(tenantId, input.sourceConversationId)
+    this.requireActiveParticipant(sourceConv, ctx.actorId, ctx.deviceId, ctx.accountId)
+
+    const targetRoute = normalizeRouteTuple(input.targetRoute, this.hubId)
+    const callerRoute = input.callerRoute ? normalizeRouteTuple(input.callerRoute, this.hubId) : undefined
+    if (callerRoute && callerRoute.accountId !== callerAccountId) {
+      throw new HubError('FORBIDDEN', 'callerRoute.accountId does not match authenticated account', 403)
+    }
+
+    const instruction = input.instruction.trim()
+    if (!instruction || instruction.length > MAX_TEXT_CHARS) {
+      throw new HubError('INVALID_INPUT', 'Delegation instruction must be 1-65536 characters', 400)
+    }
+    this.enforceSecretGuard(ctx, instruction, undefined, input.sourceConversationId)
+
+    const targetRouteKey = buildBotRouteKey(targetRoute)
+    const targetBot = this.findBotRecord(tenantId, targetRouteKey)
+    if (!targetBot || !targetBot.enabled || !targetBot.acceptsDelegation) {
+      this.recordAudit({
+        action: 'delegation.denied',
+        outcome: 'deny',
+        tenantId,
+        actorId: ctx.actorId,
+        deviceId: ctx.deviceId,
+        resourceKind: 'delegation',
+        resourceId: targetRouteKey,
+        reasonCode: 'FORBIDDEN'
+      })
+      throw new HubError('FORBIDDEN', `Target bot not available for delegation: ${targetRouteKey}`, 403)
+    }
+
+    if (callerAccountId !== targetRoute.accountId) {
+      const callerPolicy = this.findAccountPolicy(tenantId, callerAccountId)
+      const targetPolicy = this.findAccountPolicy(tenantId, targetRoute.accountId)
+      const allowed =
+        this.canAccountsCollaborate(tenantId, callerAccountId, targetRoute.accountId) &&
+        !callerPolicy?.denied.includes('DIRECTORY') &&
+        !callerPolicy?.denied.includes('DELEGATE') &&
+        !targetPolicy?.denied.includes('DIRECTORY') &&
+        !targetPolicy?.denied.includes('DELEGATE')
+      if (!allowed) {
+        this.recordAudit({
+          action: 'delegation.denied',
+          outcome: 'deny',
+          tenantId,
+          actorId: ctx.actorId,
+          deviceId: ctx.deviceId,
+          resourceKind: 'delegation',
+          resourceId: targetRouteKey,
+          reasonCode: 'ACCOUNT_ISOLATED'
+        })
+        throw new HubError(
+          'FORBIDDEN',
+          `Cross-account delegation denied (account isolated or DELEGATE restricted): ${targetRouteKey}`,
+          403
+        )
+      }
+    }
+
+    const nowMs = this.now()
+    const ledgerKey = input.idempotencyKey
+      ? this.makeIdempotencyLedgerKey('createDelegation', ctx, targetRouteKey, input.idempotencyKey)
+      : undefined
+    const payloadHash = sha256Hex(
+      JSON.stringify({
+        tenantId,
+        sourceConversationId: input.sourceConversationId,
+        targetRouteKey,
+        callerRoute: callerRoute ? buildBotRouteKey(callerRoute) : null,
+        instruction
+      })
+    )
+    const existing = this.lookupIdempotent<{
+      delegation: HubDelegationRecord
+      routingReceipt: HubBotRouteReceipt
+    }>(ledgerKey, payloadHash, nowMs)
+    if (existing) return { ...existing.data, deduplicated: true }
+
+    const receipt = this.buildRoutingReceipt(ctx, tenantId, targetBot)
+    if (receipt.deliveryStatus === 'node_offline_queueable') {
+      throw new HubError('EXECUTION_NODE_OFFLINE', receipt.errorMessage ?? 'Target node offline', 503, {
+        queueable: true,
+        locality: 'desktop_local_node',
+        nodeId: targetBot.executionNodeId,
+        targetRoute
+      })
+    }
+
+    // Isolated traceable delegation sub-conversation (never pollutes private DMs!)
+    const delegationConv = this.createConversation(ctx, {
+      kind: 'delegation',
+      title: `Delegation → ${targetBot.disambiguationLabel}`,
+      participants: [
+        { participantId: ctx.actorId, kind: 'human', role: 'owner', displayName: ctx.actorId, accountId: callerAccountId },
+        {
+          participantId: targetRouteKey,
+          kind: 'bot',
+          role: 'bot',
+          displayName: targetBot.displayName,
+          platformId: targetBot.providerId,
+          accountId: targetBot.route.accountId,
+          accountAlias: targetBot.accountAlias,
+          route: targetRoute
+        }
+      ],
+      parentConversationId: input.sourceConversationId
+    }).data
+
+    this.postMessage(ctx, {
+      conversationId: delegationConv.conversationId,
+      text: instruction
+    })
+
+    const delegationId = `del_${generateUuidV7(nowMs)}`
+    const record: HubDelegationRecord = {
+      delegationId,
+      tenantId,
+      hubId: this.hubId,
+      sourceConversationId: input.sourceConversationId,
+      delegationConversationId: delegationConv.conversationId,
+      callerAccountId,
+      callerActorId: ctx.actorId,
+      ...(callerRoute ? { callerRoute } : {}),
+      targetRoute,
+      targetRouteKey,
+      targetDisplayName: targetBot.displayName,
+      targetAccountAlias: targetBot.accountAlias,
+      targetProviderId: targetBot.providerId,
+      locality: targetBot.locality,
+      ...(targetBot.executionNodeId ? { executionNodeId: targetBot.executionNodeId } : {}),
+      instruction,
+      status: 'completed',
+      replyText: `[${targetBot.disambiguationLabel}] Routed delegation accepted via ${receipt.deliveryStatus}`,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      provenance: {
+        hubId: targetRoute.hubId,
+        providerId: targetRoute.providerId,
+        accountId: targetRoute.accountId,
+        botId: targetRoute.botId,
+        accountAlias: targetBot.accountAlias,
+        displayName: targetBot.displayName,
+        impersonationForbidden: true
+      }
+    }
+
+    const delegations = (this.logState.delegations ??= [])
+    delegations.push(record)
+    const event = this.appendEvent({
+      tenantId,
+      conversationId: delegationConv.conversationId,
+      conversationSeq: 0,
+      type: 'delegation.created',
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      occurredAtMs: nowMs,
+      visibility: { mode: 'all' },
+      payload: {
+        delegationId: record.delegationId,
+        delegationConversationId: record.delegationConversationId,
+        targetRoute: record.targetRoute,
+        targetDisplayName: record.targetDisplayName,
+        targetAccountAlias: record.targetAccountAlias,
+        targetProviderId: record.targetProviderId,
+        locality: record.locality,
+        status: record.status
+      }
+    })
+    this.recordAudit({
+      action: 'delegation.created',
+      outcome: 'allow',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'delegation',
+      resourceId: delegationId,
+      reasonCode: 'OK'
+    })
+    const result = { delegation: clone(record), routingReceipt: receipt }
+    this.recordIdempotent(ledgerKey, payloadHash, event.eventId, result, nowMs)
+    this.persistAll()
+    return { ...result, deduplicated: false }
+  }
+
+  listDelegations(ctx: RequestContext): HubDelegationRecord[] {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const delegations = (this.logState.delegations ??= [])
+    return delegations
+      .filter(
+        (d) =>
+          d.tenantId === tenantId &&
+          (d.callerAccountId === callerAccountId ||
+            (d.targetRoute.accountId === callerAccountId &&
+              d.status !== 'revoked' &&
+              this.canAccountsCollaborate(tenantId, callerAccountId, d.callerAccountId)))
+      )
+      .map(clone)
+  }
+
+  // ---------------------------------------------------------------------------
+  // AC-8A Android-Aligned Workspace Contacts & Actions (`workspace/contacts`, `workspace/actions`)
+  // ---------------------------------------------------------------------------
+
+  listWorkspaceContactGrants(ctx: RequestContext): WorkspaceContactGrant[] {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const callerPolicy = this.findAccountPolicy(tenantId, callerAccountId)
+    if (
+      !callerPolicy ||
+      callerPolicy.collaborationMode !== 'shared_workspace' ||
+      !callerPolicy.workspaceId ||
+      !callerPolicy.revision ||
+      callerPolicy.denied.includes('DIRECTORY')
+    ) {
+      return []
+    }
+
+    const nowMs = this.now()
+    const bots = (this.logState.bots ??= []).filter((b) => b.tenantId === tenantId && b.enabled)
+    const sourceBots = bots.filter((b) => b.route.accountId === callerAccountId)
+    if (sourceBots.length === 0) return []
+
+    const grantsStore = (this.logState.workspaceGrants ??= [])
+    const out: WorkspaceContactGrant[] = []
+    let mutated = false
+
+    for (const targetBot of bots) {
+      if (targetBot.route.accountId === callerAccountId) continue
+      const targetPolicy = this.findAccountPolicy(tenantId, targetBot.route.accountId)
+      if (
+        !targetPolicy ||
+        targetPolicy.collaborationMode !== 'shared_workspace' ||
+        targetPolicy.workspaceId !== callerPolicy.workspaceId ||
+        !targetPolicy.revision ||
+        targetPolicy.denied.includes('DIRECTORY')
+      ) {
+        continue
+      }
+
+      const actions: WorkspaceContactAction[] = ['DIRECTORY', 'MESSAGE', 'GROUP', 'DELEGATE'].filter(
+        (a): a is WorkspaceContactAction => {
+          const action = a as WorkspaceContactAction
+          if (callerPolicy.denied.includes(action) || targetPolicy.denied.includes(action)) return false
+          if (action === 'DELEGATE' && !targetBot.acceptsDelegation) return false
+          return true
+        }
+      )
+      if (!actions.includes('DIRECTORY')) continue
+
+      for (const sourceBot of sourceBots) {
+        const existing = grantsStore.find(
+          (g) =>
+            g.tenantId === tenantId &&
+            g.revokedAtMs === undefined &&
+            g.expiresAtMs > nowMs &&
+            g.workspace === callerPolicy.workspaceId &&
+            buildBotRouteKey(g.source) === sourceBot.routeKey &&
+            buildBotRouteKey(g.target) === targetBot.routeKey &&
+            g.sourceRevision === callerPolicy.revision &&
+            g.targetRevision === targetPolicy.revision &&
+            g.actions.length === actions.length &&
+            actions.every((a) => g.actions.includes(a))
+        )
+        if (existing) {
+          out.push({
+            source: clone(existing.source),
+            target: clone(existing.target),
+            workspace: existing.workspace,
+            actions: [...existing.actions],
+            grantId: existing.grantId,
+            expiresAtMs: existing.expiresAtMs,
+            botDisplayName: existing.botDisplayName,
+            sourceName: existing.sourceName,
+            sourceRevision: existing.sourceRevision,
+            targetRevision: existing.targetRevision
+          })
+          continue
+        }
+
+        const created: WorkspaceContactGrant & { tenantId: string } = {
+          tenantId,
+          source: clone(sourceBot.route),
+          target: clone(targetBot.route),
+          workspace: callerPolicy.workspaceId,
+          actions,
+          grantId: `wgrt_${generateUuidV7(nowMs)}`,
+          expiresAtMs: nowMs + DEFAULT_WORKSPACE_GRANT_TTL_MS,
+          botDisplayName: targetBot.displayName,
+          sourceName: sourceBot.displayName,
+          sourceRevision: callerPolicy.revision,
+          targetRevision: targetPolicy.revision
+        }
+        grantsStore.push(created)
+        mutated = true
+        out.push({
+          source: clone(created.source),
+          target: clone(created.target),
+          workspace: created.workspace,
+          actions: [...created.actions],
+          grantId: created.grantId,
+          expiresAtMs: created.expiresAtMs,
+          botDisplayName: created.botDisplayName,
+          sourceName: created.sourceName,
+          sourceRevision: created.sourceRevision,
+          targetRevision: created.targetRevision
+        })
+      }
+    }
+
+    if (mutated) this.persistEventLog()
+    return out
+  }
+
+  executeWorkspaceAction(
+    ctx: RequestContext,
+    input: ExecuteWorkspaceActionInput
+  ): WorkspaceActionResult {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const requestId = input.requestId.trim()
+    if (!requestId || !isValidIdempotencyKey(requestId)) {
+      throw new HubError('INVALID_INPUT', 'Valid requestId / Idempotency-Key is required', 400)
+    }
+
+    const source = normalizeRouteTuple(input.source, this.hubId)
+    const target = normalizeRouteTuple(input.target, this.hubId)
+    if (source.accountId !== callerAccountId) {
+      throw new HubError('FORBIDDEN', 'source.accountId must match authenticated caller account', 403)
+    }
+    if (source.accountId === target.accountId) {
+      throw new HubError('INVALID_INPUT', 'Workspace cross-account action requires distinct source and target accounts', 400)
+    }
+    if (input.action !== 'MESSAGE' && input.action !== 'GROUP' && input.action !== 'DELEGATE') {
+      throw new HubError('INVALID_INPUT', `Unsupported workspace action: ${String(input.action)}`, 400)
+    }
+
+    const workspaceId = input.workspaceId.trim()
+    const grantId = input.grantId.trim()
+    if (!workspaceId || !grantId) {
+      throw new HubError('INVALID_INPUT', 'workspaceId and grantId are required', 400)
+    }
+
+    const payloadInput = input.action === 'GROUP' ? (input.conversationId ?? '').trim() : (input.request ?? '').trim()
+    if (!payloadInput || payloadInput.length > MAX_TEXT_CHARS) {
+      throw new HubError(
+        'INVALID_INPUT',
+        input.action === 'GROUP' ? 'conversationId is required for GROUP action' : 'request text is required',
+        400
+      )
+    }
+    this.enforceSecretGuard(ctx, payloadInput)
+
+    const nowMs = this.now()
+    const ledgerKey = this.makeIdempotencyLedgerKey(
+      'executeWorkspaceAction',
+      ctx,
+      `${workspaceId}:${grantId}`,
+      requestId
+    )
+    const payloadHash = sha256Hex(
+      JSON.stringify({
+        tenantId,
+        workspaceId,
+        grantId,
+        source: buildBotRouteKey(source),
+        target: buildBotRouteKey(target),
+        action: input.action,
+        payloadInput
+      })
+    )
+    const dedup = this.lookupIdempotent<WorkspaceActionResult>(ledgerKey, payloadHash, nowMs)
+    if (dedup) {
+      return { ...dedup.data, deduplicated: true }
+    }
+
+    // Independent server-side re-verification of grant, revisions, 4-tuples, actions, and expiry!
+    const grantsStore = (this.logState.workspaceGrants ??= [])
+    const grant = grantsStore.find((g) => g.tenantId === tenantId && g.grantId === grantId)
+    const sourcePolicy = this.findAccountPolicy(tenantId, source.accountId)
+    const targetPolicy = this.findAccountPolicy(tenantId, target.accountId)
+
+    const grantValid =
+      Boolean(grant) &&
+      grant!.revokedAtMs === undefined &&
+      grant!.expiresAtMs > nowMs &&
+      grant!.workspace === workspaceId &&
+      buildBotRouteKey(grant!.source) === buildBotRouteKey(source) &&
+      buildBotRouteKey(grant!.target) === buildBotRouteKey(target) &&
+      Boolean(sourcePolicy) &&
+      Boolean(targetPolicy) &&
+      sourcePolicy!.collaborationMode === 'shared_workspace' &&
+      targetPolicy!.collaborationMode === 'shared_workspace' &&
+      sourcePolicy!.workspaceId === workspaceId &&
+      targetPolicy!.workspaceId === workspaceId &&
+      sourcePolicy!.revision === grant!.sourceRevision &&
+      targetPolicy!.revision === grant!.targetRevision &&
+      grant!.actions.includes('DIRECTORY') &&
+      grant!.actions.includes(input.action) &&
+      !sourcePolicy!.denied.includes('DIRECTORY') &&
+      !targetPolicy!.denied.includes('DIRECTORY') &&
+      !sourcePolicy!.denied.includes(input.action) &&
+      !targetPolicy!.denied.includes(input.action)
+
+    if (!grantValid) {
+      this.recordAudit({
+        action: 'delegation.denied',
+        outcome: 'deny',
+        tenantId,
+        actorId: ctx.actorId,
+        deviceId: ctx.deviceId,
+        resourceKind: 'delegation',
+        resourceId: grantId,
+        reasonCode: 'ACCOUNT_ISOLATED'
+      })
+      throw new HubError(
+        'FORBIDDEN',
+        'Workspace contact grant is invalid, expired, superseded by newer revision, or action denied',
+        403
+      )
+    }
+
+    const targetRouteKey = buildBotRouteKey(target)
+    const targetBot = this.findBotRecord(tenantId, targetRouteKey)
+    if (!targetBot || !targetBot.enabled) {
+      throw new HubError('NOT_FOUND', `Target bot not registered or disabled: ${targetRouteKey}`, 404)
+    }
+
+    const receipt = this.buildRoutingReceipt(ctx, tenantId, targetBot)
+    if (receipt.deliveryStatus === 'node_offline_queueable') {
+      throw new HubError('EXECUTION_NODE_OFFLINE', receipt.errorMessage ?? 'Target execution node offline', 503, {
+        queueable: true,
+        locality: 'desktop_local_node',
+        nodeId: targetBot.executionNodeId,
+        target
+      })
+    }
+
+    let status: 'accepted' | 'completed' = 'accepted'
+    let delegationId: string | undefined
+    let delegationConversationId: string | undefined
+    let conversationId: string | undefined
+
+    if (input.action === 'GROUP') {
+      conversationId = payloadInput
+      const existingConv = this.logState.conversations.find(
+        (c) => c.tenantId === tenantId && c.conversationId === conversationId
+      )
+      if (existingConv) {
+        this.requireActiveParticipant(existingConv, ctx.actorId, ctx.deviceId, ctx.accountId)
+        const alreadyIn = existingConv.participants.some(
+          (p) =>
+            p.leftAtMs === undefined &&
+            (p.participantId === targetRouteKey ||
+              (p.route && buildBotRouteKey(p.route) === targetRouteKey))
+        )
+        if (!alreadyIn) {
+          this.addParticipant(ctx, conversationId, {
+            participantId: targetRouteKey,
+            kind: 'bot',
+            role: 'bot',
+            displayName: targetBot.displayName,
+            platformId: targetBot.providerId,
+            accountId: targetBot.route.accountId,
+            accountAlias: targetBot.accountAlias,
+            route: target
+          })
+        }
+      }
+      status = 'completed'
+    } else if (input.action === 'DELEGATE') {
+      // Isolated delegation sub-conversation; zero DM history or credentials attached!
+      const delConv = this.createConversation(ctx, {
+        kind: 'delegation',
+        title: `Workspace Delegation → ${targetBot.disambiguationLabel}`,
+        participants: [
+          {
+            participantId: ctx.actorId,
+            kind: 'human',
+            role: 'owner',
+            displayName: ctx.actorId,
+            accountId: callerAccountId
+          },
+          {
+            participantId: targetRouteKey,
+            kind: 'bot',
+            role: 'bot',
+            displayName: targetBot.displayName,
+            platformId: targetBot.providerId,
+            accountId: targetBot.route.accountId,
+            accountAlias: targetBot.accountAlias,
+            route: target
+          }
+        ]
+      }).data
+      this.postMessage(ctx, { conversationId: delConv.conversationId, text: payloadInput })
+      delegationId = `del_${generateUuidV7(nowMs)}`
+      delegationConversationId = delConv.conversationId
+      const delRec: HubDelegationRecord = {
+        delegationId,
+        tenantId,
+        hubId: this.hubId,
+        sourceConversationId: delConv.conversationId,
+        delegationConversationId: delConv.conversationId,
+        callerAccountId,
+        callerActorId: ctx.actorId,
+        callerRoute: source,
+        targetRoute: target,
+        targetRouteKey,
+        targetDisplayName: targetBot.displayName,
+        targetAccountAlias: targetBot.accountAlias,
+        targetProviderId: targetBot.providerId,
+        locality: targetBot.locality,
+        ...(targetBot.executionNodeId ? { executionNodeId: targetBot.executionNodeId } : {}),
+        instruction: payloadInput,
+        status: 'completed',
+        replyText: `[${targetBot.disambiguationLabel}] Workspace delegation routed via ${receipt.deliveryStatus}`,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        provenance: {
+          hubId: target.hubId,
+          providerId: target.providerId,
+          accountId: target.accountId,
+          botId: target.botId,
+          accountAlias: targetBot.accountAlias,
+          displayName: targetBot.displayName,
+          impersonationForbidden: true
+        }
+      }
+      ;(this.logState.delegations ??= []).push(delRec)
+      status = 'completed'
+    } else {
+      // MESSAGE: direct cross-account contact delivery without attaching any DM history/credentials.
+      status = 'accepted'
+    }
+
+    const event = this.appendEvent({
+      tenantId,
+      conversationId: delegationConversationId ?? conversationId ?? '__hub__',
+      conversationSeq: 0,
+      type: 'delegation.created',
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      occurredAtMs: nowMs,
+      idempotencyKey: requestId,
+      visibility: { mode: 'restricted', allowedParticipantIds: [ctx.actorId] },
+      payload: {
+        delegationId: delegationId ?? requestId,
+        delegationConversationId: delegationConversationId ?? conversationId ?? '__hub__',
+        targetRoute: target,
+        targetDisplayName: targetBot.displayName,
+        targetAccountAlias: targetBot.accountAlias,
+        targetProviderId: targetBot.providerId,
+        locality: targetBot.locality,
+        status
+      }
+    })
+
+    const result: WorkspaceActionResult = {
+      requestId,
+      workspaceId,
+      grantId,
+      source,
+      target,
+      action: input.action,
+      status,
+      deduplicated: false,
+      routingReceipt: receipt,
+      ...(delegationId ? { delegationId } : {}),
+      ...(delegationConversationId ? { delegationConversationId } : {}),
+      ...(conversationId ? { conversationId } : {})
+    }
+    this.recordIdempotent(ledgerKey, payloadHash, event.eventId, result, nowMs)
+    this.recordAudit({
+      action: 'delegation.created',
+      outcome: 'allow',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'delegation',
+      resourceId: grantId,
+      reasonCode: 'OK'
+    })
+    this.persistAll()
+    return result
   }
 }
