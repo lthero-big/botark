@@ -4,7 +4,13 @@
  * AES-256-GCM wire layout matches Apple `CryptoKit.AES.GCM.SealedBox(combined:)`:
  *   combined = 12-byte nonce || ciphertext || 16-byte authentication tag (standard base64)
  */
-import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, pbkdf2Sync, randomBytes, timingSafeEqual } from 'node:crypto'
+
+export const PBKDF2_DIGEST = 'sha256' as const
+export const PBKDF2_KEY_LENGTH = 32
+export const PBKDF2_DEFAULT_ITERATIONS = 600_000
+export const PBKDF2_MIN_ITERATIONS = 100_000
+export const PBKDF2_MIN_SALT_BYTES = 16
 
 export function generateRandomToken(byteLength = 32): string {
   return randomBytes(byteLength).toString('base64url')
@@ -22,10 +28,27 @@ export function decodeBase64UrlKey(keyBase64Url: string): Buffer {
   return buf
 }
 
-export function deriveKeyFromPassphrase(passphrase: string, salt: Buffer): Buffer {
-  // Lightweight deterministic KDF (HMAC-SHA256 / SHA-256 iterated) or scrypt — use SHA-256(salt || passphrase)
-  // Wait: PBKDF2-SHA256 is built into both Node `crypto.pbkdf2Sync` and Apple CommonCrypto/CryptoKit!
-  return createHash('sha256').update(salt).update(Buffer.from(passphrase, 'utf8')).digest()
+/**
+ * Derive a 256-bit (32-byte) symmetric key from a passphrase using PBKDF2-HMAC-SHA256.
+ *
+ * Legacy single-pass SHA-256(salt || passphrase) output is incompatible and intentionally
+ * rejected here (there were no runtime callers prior to this PBKDF2 upgrade).
+ */
+export function deriveKeyFromPassphrase(
+  passphrase: string,
+  salt: Buffer,
+  iterations: number = PBKDF2_DEFAULT_ITERATIONS
+): Buffer {
+  if (typeof passphrase !== 'string' || passphrase.trim().length === 0) {
+    throw new Error('Passphrase must be a non-empty string')
+  }
+  if (!Buffer.isBuffer(salt) || salt.length < PBKDF2_MIN_SALT_BYTES) {
+    throw new Error(`PBKDF2 salt must be a Buffer of at least ${PBKDF2_MIN_SALT_BYTES} bytes`)
+  }
+  if (!Number.isSafeInteger(iterations) || iterations < PBKDF2_MIN_ITERATIONS) {
+    throw new Error(`PBKDF2 iterations must be an integer >= ${PBKDF2_MIN_ITERATIONS}`)
+  }
+  return pbkdf2Sync(Buffer.from(passphrase, 'utf8'), salt, iterations, PBKDF2_KEY_LENGTH, PBKDF2_DIGEST)
 }
 
 export function sha256Hex(input: string): string {

@@ -147,7 +147,7 @@ export function MobileSyncSettingsPanel() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-[18px] font-semibold tracking-tight text-ink">{desktopCopy("移动端局域网同步", "Mobile sync over the local network")}</h2>
-          <p className="mt-0.5 text-[13px] text-ink-secondary">{desktopCopy("仅在可信网络中配对 iOS 或 Android：实时同步桥使用 HTTP，不提供端到端加密。也可导入离线同步包。", "Pair an iOS or Android device only on a trusted network: the live sync bridge uses HTTP and is not end-to-end encrypted. You can also import an offline sync package.")}</p>
+          <p className="mt-0.5 text-[13px] text-ink-secondary">{desktopCopy("旧版局域网 HTTP/WS 同步桥不提供传输层端到端加密，仅建议在受信任局域网/内网使用，默认不传输桌面直连凭据；独立 Hub 就绪后将退场为高风险显式兼容开关。也可导入离线同步包。", "The legacy LAN HTTP/WS sync bridge does not provide transport-layer end-to-end encryption. Use it only on a trusted LAN or private network; desktop direct credentials are not sent by default, and this bridge will retire to an explicit high-risk compatibility toggle once the standalone Hub is ready. You can also import an offline sync package.")}</p>
         </div>
         {state?.running && (
           <Button
@@ -186,7 +186,7 @@ export function MobileSyncSettingsPanel() {
               <div className="grid size-13 place-items-center rounded-2xl bg-hover text-ink-secondary">
                 <ArkQrPairingSvg className="size-6" />
               </div>
-              <p className="max-w-[176px] text-[12.5px] leading-[18px] text-ink-secondary">{desktopCopy("生成局域网一次性加密配对码", "Generate a one-time LAN pairing code")}</p>
+              <p className="max-w-[176px] text-[12.5px] leading-[18px] text-ink-secondary">{desktopCopy("生成局域网一次性配对码", "Generate a one-time LAN pairing code")}</p>
               <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleStartOrStop()}>{desktopCopy("开启扫码配对", "Start QR code pairing")}</Button>
             </div>
           )}
@@ -207,7 +207,7 @@ export function MobileSyncSettingsPanel() {
                 {state?.running ? desktopCopy("运行中 · :{0}", "Running · Port {0}", [(state.port)]) : desktopCopy("未启动", "Not started")}
               </span>
               <span className="inline-flex items-center gap-1.5 rounded-full bg-hover px-2.5 py-1 text-[11.5px] text-ink-secondary">
-                <ArkShieldVaultSvg className="size-3.5" />{desktopCopy("AES-256-GCM 零云端中转", "Local network sync")}</span>
+                <ArkShieldVaultSvg className="size-3.5" />{desktopCopy("旧版局域网 HTTP/WS 桥（无传输加密）", "Legacy LAN HTTP/WS bridge (unencrypted transport)")}</span>
             </div>
 
             {/* Concise 3-step capsule strip */}
@@ -240,11 +240,11 @@ export function MobileSyncSettingsPanel() {
 
             <div className="flex items-center justify-between gap-3 rounded-xl bg-main px-3.5 py-2.5 ring-1 ring-line/50">
               <div className="min-w-0">
-                <p className="text-[12.5px] font-medium text-ink">{desktopCopy("同步 Hermes 脱机直连凭据", "Include credentials for direct Hermes access")}</p>
-                <p className="truncate text-[11.5px] text-ink-muted">{desktopCopy("电脑休眠时手机仍可直连远程 Hermes Gateway", "Connect directly to a remote Hermes gateway while your computer is asleep.")}</p>
+                <p className="text-[12.5px] font-medium text-ink">{desktopCopy("传输 Hermes 桌面直连凭据（高风险兼容选项）", "Send desktop direct Hermes credentials (high-risk compatibility option)")}</p>
+                <p className="text-[11.5px] leading-[16px] text-ink-muted">{desktopCopy("默认关闭，不传输桌面直连凭据；仅在可信内网中需要电脑休眠时手机直连远程 Hermes Gateway 时手动开启，独立 Hub 就绪后将退场为高风险显式兼容开关。", "Off by default so desktop direct credentials are not sent. Enable manually only on a trusted network if you need direct access to a remote Hermes gateway while your computer is asleep; this option will retire to an explicit high-risk compatibility switch once the standalone Hub is ready.")}</p>
               </div>
               <SwitchPill
-                checked={state?.includeDirectCredentials ?? true}
+                checked={state?.includeDirectCredentials ?? false}
                 onCheckedChange={(checked) => void handleToggleDirectCreds(checked)}
               />
             </div>
