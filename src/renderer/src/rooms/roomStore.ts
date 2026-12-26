@@ -336,6 +336,15 @@ function reconcileRoomMemberList(
     usedNames.add(normalizeMentionName(nextName))
 
     const resetSession = nextAccountId !== member.accountId || nextAgentId !== member.agentId
+    const isDupName = rawName ? (baseNameCounts.get(normalizeMentionName(rawName)) ?? 0) > 1 : false
+    const writeIdentityFields =
+      resolved.hasExplicitIdentity ||
+      hasMultipleHubsInRoom ||
+      isDupName ||
+      member.hubId !== undefined ||
+      member.hubLabel !== undefined ||
+      member.accountAlias !== undefined ||
+      member.routeKey !== undefined
     return {
       original: member,
       next: {
@@ -344,19 +353,25 @@ function reconcileRoomMemberList(
         accountId: nextAccountId,
         agentId: nextAgentId,
         name: nextName,
-        hubId: resolved.hubId,
-        hubLabel: resolved.hubLabel,
-        accountAlias: resolved.accountAlias,
-        routeKey: resolved.routeKey,
+        ...(writeIdentityFields
+          ? {
+              hubId: resolved.hubId,
+              hubLabel: resolved.hubLabel,
+              accountAlias: resolved.accountAlias,
+              routeKey: resolved.routeKey
+            }
+          : {}),
         ...(resolved.hasExplicitIdentity
           ? {
               collaborationMode: resolved.collaborationMode,
               workspaceId: resolved.workspaceId
             }
-          : {
-              collaborationMode: undefined,
-              workspaceId: undefined
-            }),
+          : member.collaborationMode !== undefined || member.workspaceId !== undefined
+            ? {
+                collaborationMode: undefined,
+                workspaceId: undefined
+              }
+            : {}),
         ...(resetSession ? freshRoomSession(member.platform) : {})
       } satisfies RoomMember
     }
