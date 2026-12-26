@@ -3198,4 +3198,8 @@ export const KO: Record<string, string> = {
   "liveRunsOverview.jump": "이동",
   "liveRunsOverview.targetMissing": "이 대화 또는 방은 더 이상 존재하지 않아요.",
   "liveRunsOverview.refresh": "새로고침",
+  "The legacy LAN HTTP/WS sync bridge does not provide transport-layer end-to-end encryption. Use it only on a trusted LAN or private network; desktop direct credentials are not sent by default, and this bridge will retire to an explicit high-risk compatibility toggle once the standalone Hub is ready. You can also import an offline sync package.": "구형 LAN HTTP/WS 동기화 브리지는 전송 계층 종단간 암호화를 제공하지 않아요. 신뢰할 수 있는 LAN 또는 사설 네트워크에서만 사용해 주세요. 데스크톱 직접 연결 자격 증명은 기본적으로 전송되지 않으며, 독립 Hub가 준비되면 이 브리지는 명시적인 고위험 호환성 토글로 전환돼요. 오프라인 동기화 패키지를 가져올 수도 있어요.",
+  "Legacy LAN HTTP/WS bridge (unencrypted transport)": "구형 LAN HTTP/WS 브리지(암호화되지 않은 전송)",
+  "Send desktop direct Hermes credentials (high-risk compatibility option)": "데스크톱 Hermes 직접 연결 자격 증명 전송(고위험 호환성 옵션)",
+  "Off by default so desktop direct credentials are not sent. Enable manually only on a trusted network if you need direct access to a remote Hermes gateway while your computer is asleep; this option will retire to an explicit high-risk compatibility switch once the standalone Hub is ready.": "데스크톱 직접 연결 자격 증명이 전송되지 않도록 기본적으로 꺼져 있어요. 컴퓨터가 잠자기 상태일 때 원격 Hermes 게이트웨이에 직접 접근해야 하는 경우에만 신뢰할 수 있는 네트워크에서 수동으로 켜 주세요. 이 옵션은 독립 Hub가 준비되면 명시적인 고위험 호환성 스위치로 전환돼요.",
 }
