@@ -17,7 +17,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearLunaChatDraftsForTests, LunaChatPane } from '@/components/hub-client/LunaChatPane'
 import { LunaGovernanceInspector } from '@/components/hub-client/LunaGovernanceInspector'
 import { ServerConnectionPanel } from '@/components/hub-client/ServerConnectionPanel'
-import { BotList } from '@/components/sidebar/BotList'
+import {
+  BotList,
+  clearHubConversationPrefsForTests,
+  deleteHubConversationAction,
+  getEffectiveHubConversationTitle,
+  isHubConversationDeleted,
+  renameHubConversationAction
+} from '@/components/sidebar/BotList'
 import { useBotStore } from '@/store/botStore'
 import {
   createEmptyScopedHubData,
@@ -367,6 +374,7 @@ function seedConnectedParallelHub() {
 describe('RHEA-657 unslop-ui, main chat maximization, multiline composer, and sidebar filter', () => {
   beforeEach(() => {
     clearLunaChatDraftsForTests()
+    clearHubConversationPrefsForTests()
     useUnifiedSurfaceStore.setState({
       activeSurface: 'hub-conversation',
       sidebarQuery: '',
@@ -385,25 +393,38 @@ describe('RHEA-657 unslop-ui, main chat maximization, multiline composer, and si
     }
     roots = []
     clearLunaChatDraftsForTests()
+    clearHubConversationPrefsForTests()
   })
 
-  it('removes top delegation cards in LunaChatPane, shows 1-line expandable inline status, and collapses FriendDelegationBar by default', () => {
+  it('centers Bot header capsule with single honest status, shows 1-line expandable autonomous DM summary, and removes manual delegation bar', () => {
     seedConnectedParallelHub()
     const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
 
-    // No top delegation card dump
+    // Centered Bot capsule with single honest status (zero duplicate status badges in header)
+    const capsule = findByTestId(container, 'luna-header-capsule')
+    expect(capsule).toBeDefined()
+    expect(capsule!.getAttribute('data-header-centered')).toBe('true')
+    const headerEl = findByTestId(container, 'luna-chat-header')!
+    const statusBadgesInHeader = findAll(headerEl, (n) => Boolean(n.getAttribute('data-availability-state')))
+    expect(statusBadgesInHeader).toHaveLength(1)
+
+    // No top delegation card dump & no manual delegation trigger/form
     expect(findByTestId(container, 'chat-delegation-traces')).toBeUndefined()
+    expect(findByTestId(container, 'toggle-friend-picker-btn')).toBeUndefined()
+    expect(findByTestId(container, 'friend-network-picker')).toBeUndefined()
+    expect(findByTestId(container, 'controlled-delegation-form')).toBeUndefined()
+    expect(container.textContent).not.toContain('手动协作')
     expect(container.textContent).not.toContain('异步委派')
     expect(container.textContent).not.toContain('调用链深度')
 
-    // Single-line inline status inside timeline
+    // Single-line inline autonomous DM summary inside timeline
     const inlineStatus = findByTestId(container, 'inline-collab-status')
     expect(inlineStatus).toBeDefined()
-    expect(inlineStatus!.textContent).toContain('正在咨询 Muse')
-    expect(inlineStatus!.textContent).toContain('已咨询 Gemini')
+    expect(inlineStatus!.textContent).toContain('正在私信 Muse…')
+    expect(inlineStatus!.textContent).toContain('已私信 Gemini → 已回传摘要')
     expect(findByTestId(container, 'inline-collab-details')).toBeUndefined()
 
-    // Clicking expands details inline
+    // Clicking expands concise details inline without manual follow-up/ticket links
     const toggle = findByTestId(container, 'inline-collab-toggle')!
     act(() => {
       clickNode(toggle)
@@ -411,10 +432,8 @@ describe('RHEA-657 unslop-ui, main chat maximization, multiline composer, and si
     const details = findByTestId(container, 'inline-collab-details')
     expect(details).toBeDefined()
     expect(details!.textContent).toContain('移除顶端大卡片，改消息内一行状态。')
-
-    // FriendDelegationBar collapsed by default (no permanent friend chips)
-    expect(findByTestId(container, 'friend-network-picker')).toBeUndefined()
-    expect(findByTestId(container, 'controlled-delegation-form')).toBeUndefined()
+    expect(details!.textContent).not.toContain('在右侧栏查看完整轨迹')
+    expect(details!.textContent).not.toContain('追问')
 
     // Calm neutral user bubble (not pure black bg-bubble-user)
     const userBubble = findByTestId(container, 'msg-bubble-user')
@@ -516,9 +535,71 @@ describe('RHEA-657 unslop-ui, main chat maximization, multiline composer, and si
         onOpenServerManager: () => {}
       })
     )
-    // Duplicate device list removed; lightweight redirect link remains
+    // Duplicate device list & delegation tracking ticket card removed; lightweight device redirect remains
     expect(findByTestId(govContainer, 'inspector-auth-devices-card')).toBeUndefined()
     expect(findByTestId(govContainer, 'inspector-auth-devices-link')).toBeDefined()
+    expect(findByTestId(govContainer, 'delegations-trace-card')).toBeUndefined()
+
+    // Contacts tab is the single clear entry for relationship & isolation without manual delegation buttons
+    const { container: contactsContainer } = mount(
+      createElement(LunaGovernanceInspector, {
+        activeTab: 'contacts',
+        onTabChange: () => {},
+        onOpenServerManager: () => {}
+      })
+    )
+    expect(findByTestId(contactsContainer, 'collaboration-mode-card')).toBeDefined()
+    expect(contactsContainer.textContent).toContain('好友关系与账号隔离')
+    expect(findByTestId(contactsContainer, 'mode-shared-workspace-btn')).toBeDefined()
+    expect(findByTestId(contactsContainer, 'mode-isolated-account-btn')).toBeDefined()
+    expect(
+      findAll(contactsContainer, (n) => (n.getAttribute('data-testid') ?? '').startsWith('delegate-btn-'))
+    ).toHaveLength(0)
+    expect(contactsContainer.textContent).not.toContain('发起委派')
+  })
+
+  it('persists Hub DM and Group rename & confirmed delete actions across server preview refreshes', async () => {
+    const { scopeKey, convDm, convGroup } = seedConnectedParallelHub()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: false, message: 'Not Found' }), { status: 404 })
+    )
+
+    try {
+      // Empty rename rejected
+      const badRename = await renameHubConversationAction(convDm, '   ')
+      expect(badRename.ok).toBe(false)
+
+      // Valid rename updates store + durable prefs + survives server preview reload
+      const okRename = await renameHubConversationAction(convDm, 'Codex 核心助手')
+      expect(okRename.ok).toBe(true)
+      expect(getEffectiveHubConversationTitle(scopeKey, convDm, 'Codex 主对话助手')).toBe('Codex 核心助手')
+
+      // Simulate server refresh returning stale title -> UI still renders renamed title
+      act(() => {
+        const cur = useHubConnectionStore.getState().scopedData[scopeKey]!
+        useHubConnectionStore.setState({
+          scopedData: {
+            ...useHubConnectionStore.getState().scopedData,
+            [scopeKey]: {
+              ...cur,
+              previews: cur.previews.map((p) =>
+                p.conversationId === convDm ? { ...p, title: 'Codex 主对话助手' } : p
+              )
+            }
+          }
+        })
+      })
+      const { container: listContainer } = mount(createElement(BotList, { kindFilter: 'all' }))
+      expect(listContainer.textContent).toContain('Codex 核心助手')
+
+      // Delete group conversation -> removed from store + marked deleted durably (no bounce-back)
+      const delRes = await deleteHubConversationAction(convGroup)
+      expect(delRes.ok).toBe(true)
+      expect(isHubConversationDeleted(scopeKey, convGroup)).toBe(true)
+      expect(findByTestId(listContainer, `hub-conv-row-${convGroup}`)).toBeUndefined()
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 
   it('filters local bots, local rooms, and Hub conversations cleanly by all / dm / group without dropping active conversation', () => {

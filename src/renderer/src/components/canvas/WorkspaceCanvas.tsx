@@ -1,10 +1,9 @@
 import { useCallback, useMemo, useState, type KeyboardEvent } from 'react'
-import { Check, ChevronDown, ChevronRight, Coffee, Globe, MonitorOff, Plus, Search, Send, Server, Users, Wifi, WifiOff } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Coffee, Globe, MonitorOff, Plus, Search, Send, Server, Wifi, WifiOff } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
-import { ParallelDelegationInspectorSection } from '@/components/hub-client/ParallelDelegationBatchCard'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { AccountAvatar, BotAvatar } from '@/components/ui/Avatar'
 import { ArkPromptSparkSvg, ArkRelayOrbSvg, ArkWorkspaceVaultSvg } from '@/components/ui/ArkGlyphs'
@@ -182,7 +181,6 @@ function MultiSourceSyncOverviewCard() {
   const nodes = hubScope?.nodes ?? []
   const offlineNodeCount = nodes.filter((n) => n.status !== 'online').length
   const recentSynced = (hubScope?.previews ?? []).slice(0, 4)
-  const recentDelegations = (hubScope?.delegations ?? []).slice(0, 4)
 
   const openSyncedConversation = (conversationId: string) => {
     useBotStore.setState({ settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
@@ -222,10 +220,6 @@ function MultiSourceSyncOverviewCard() {
           <Button size="sm" variant="secondary" onClick={() => openHubOpsDrawer('server')}>
             <Server className="size-3.5" aria-hidden />
             {connected ? desktopCopy('服务器与设备', 'Server & devices') : desktopCopy('连接中央服务器', 'Connect server')}
-          </Button>
-          <Button size="sm" variant="secondary" onClick={() => openHubOpsDrawer('directory')}>
-            <Users className="size-3.5" aria-hidden />
-            {desktopCopy('Bot 通讯录', 'Bot directory')}
           </Button>
           <Button size="sm" variant="secondary" onClick={() => setSettingsOpen(true, 'proxy-pool')}>
             <Globe className="size-3.5" aria-hidden />
@@ -299,53 +293,6 @@ function MultiSourceSyncOverviewCard() {
               </button>
             )
           })}
-        </div>
-      )}
-
-      {/* Detailed collaboration traces moved to Workbench alongside right inspector */}
-      {hubScope?.activeConversationId && (
-        <div className="mt-3">
-          <ParallelDelegationInspectorSection conversationId={hubScope.activeConversationId} />
-        </div>
-      )}
-      {recentDelegations.length > 0 && (
-        <div className="mt-3 border-t border-line pt-2.5" data-testid="workspace-delegations-list">
-          <p className="mb-1.5 text-[11.5px] font-medium text-ink-muted">
-            {desktopCopy('近期协作轨迹', 'Recent collaborations')} ({hubScope?.delegations.length ?? 0})
-          </p>
-          <ul className="divide-y divide-line">
-            {recentDelegations.map((del) => (
-              <li key={del.delegationId}>
-                <button
-                  type="button"
-                  onClick={() => openSyncedConversation(del.sourceConversationId)}
-                  className="flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1.5 text-left text-[12px] transition-colors hover:bg-hover"
-                >
-                  <div className="min-w-0 flex-1">
-                    <span className="font-medium text-ink">{del.targetDisplayName}</span>
-                    <span className="ml-1.5 truncate text-ink-muted">{del.instruction}</span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {del.status === 'completed' ? (
-                      <span className="text-[11px] text-ink-muted">已完成</span>
-                    ) : (
-                      <span
-                        className={cn(
-                          'rounded-full px-1.5 py-0.5 text-[10px] font-medium',
-                          del.status === 'revoked'
-                            ? 'bg-status-error/10 text-status-error-ink'
-                            : 'bg-status-attention/15 text-status-attention-ink'
-                        )}
-                      >
-                        {del.status === 'revoked' ? '已撤权' : '进行中'}
-                      </span>
-                    )}
-                    <ChevronRight className="size-3.5 text-ink-faint" aria-hidden />
-                  </div>
-                </button>
-              </li>
-            ))}
-          </ul>
         </div>
       )}
     </section>

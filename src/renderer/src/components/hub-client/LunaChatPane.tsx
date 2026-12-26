@@ -52,6 +52,10 @@ import { shortcutLabel } from '@/lib/shortcuts'
 import type { HubDelegationView } from '@/services/hubClient'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+import {
+  getEffectiveHubConversationTitle,
+  useHubConversationPrefsVersion
+} from '@/components/sidebar/BotList'
 import { BotAvailabilityBadge } from './BotAvailabilityBadge'
 import { FriendDelegationBar } from './FriendDelegationBar'
 import { ParallelDelegationInlineSlot } from './ParallelDelegationBatchCard'
@@ -110,12 +114,12 @@ function summarizeInlineCollaboration(delegations: readonly HubDelegationView[])
   }
 
   const parts: string[] = []
-  if (inProgress.length > 0) parts.push(`正在咨询 ${inProgress.join('、')}`)
-  if (completed.length > 0) parts.push(`已咨询 ${completed.join('、')}`)
-  if (exceptions.length > 0) parts.push(`协作受限 ${exceptions.join('、')}`)
+  if (inProgress.length > 0) parts.push(`正在私信 ${inProgress.join('/')}…`)
+  if (completed.length > 0) parts.push(`已私信 ${completed.join('/')} → 已回传摘要`)
+  if (exceptions.length > 0) parts.push(`私信受限 ${exceptions.join('/')}`)
 
   return {
-    summaryText: parts.join(' · ') || '协作进行中',
+    summaryText: parts.join(' · ') || '自主协作中',
     hasInProgress: inProgress.length > 0,
     hasException: exceptions.length > 0
   }
@@ -142,8 +146,9 @@ export function LunaChatPane({
   const removeOfflineOutboxItem = useHubConnectionStore((s) => s.removeOfflineOutboxItem)
   const reconnectActive = useHubConnectionStore((s) => s.reconnectActive)
   const selectConversation = useHubConnectionStore((s) => s.selectConversation)
-  const createDelegation = useHubConnectionStore((s) => s.createDelegation)
   const dismissOfflineNodeAlert = useHubConnectionStore((s) => s.dismissOfflineNodeAlert)
+  const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
+  const hubConvPrefsVersion = useHubConversationPrefsVersion()
 
   const activeConvId = scoped?.activeConversationId ?? null
   const draftKey =
@@ -155,7 +160,6 @@ export function LunaChatPane({
   const [composerExpanded, setComposerExpanded] = useState(false)
   const [sending, setSending] = useState(false)
   const [selectedMentions, setSelectedMentions] = useState<BotRouteTuple[]>([])
-  const [followUpTargetKey, setFollowUpTargetKey] = useState<string | null>(null)
   const [replyTarget, setReplyTarget] = useState<{ messageId: string; preview: string } | null>(null)
   const [editingMsg, setEditingMsg] = useState<{ messageId: string; version: number } | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -313,7 +317,9 @@ export function LunaChatPane({
     )
   }
 
-  const convTitle = activeConv?.title ?? activePreview?.title ?? activeConvId
+  void hubConvPrefsVersion
+  const rawConvTitle = activeConv?.title ?? activePreview?.title ?? activeConvId
+  const convTitle = getEffectiveHubConversationTitle(hubScopeKey, activeConvId, rawConvTitle)
   const convKind = activeConv?.kind ?? activePreview?.kind ?? 'dm'
   const participantCount = activeConv?.participants.length ?? 0
   const primaryBotParticipant = conversationBots[0]
@@ -340,9 +346,6 @@ export function LunaChatPane({
       : null
   const officialWebUrl = convKind === 'dm' ? getOfficialHttpsUrl(primaryPlatformId) : null
   const renderedMessageIds = new Set(visibleTimeline.map((entry) => entry.msg.messageId))
-  const openInspectorIfClosed = () => {
-    if (!inspectorOpen) onToggleInspector?.()
-  }
 
   const hubContextInspection: BotContextInspection | null = contextInspectorOpen
     ? {
@@ -481,14 +484,14 @@ export function LunaChatPane({
         {collabDetailsOpen && (
           <div
             data-testid="inline-collab-details"
-            className="mt-1.5 space-y-2 rounded-xl border border-line bg-surface p-3 text-[12px]"
+            className="mt-1.5 space-y-1.5 rounded-xl border border-line bg-surface px-3 py-2 text-[12px]"
           >
-            <ul className="divide-y divide-line">
+            <ul className="divide-y divide-line/80">
               {conversationDelegations.map((del) => {
                 const isException = del.status === 'revoked'
                 const isQueued = del.status !== 'completed' && del.status !== 'revoked'
                 return (
-                  <li key={del.delegationId} className="space-y-1 py-2 first:pt-0 last:pb-0">
+                  <li key={del.delegationId} className="space-y-1 py-1.5 first:pt-0 last:pb-0">
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate font-medium text-ink">
                         {del.targetDisplayName}
@@ -505,69 +508,24 @@ export function LunaChatPane({
                         )}
                       >
                         {del.status === 'completed'
-                          ? '已完成'
+                          ? '已回传'
                           : del.status === 'revoked'
                             ? '已撤权'
-                            : '进行中'}
+                            : '私信中'}
                       </span>
                     </div>
-                    <p className="text-[11.5px] text-ink-muted">{del.instruction}</p>
                     {del.replyText && (
-                      <p className="rounded-lg bg-main px-2.5 py-1.5 text-[12px] leading-relaxed text-ink">
+                      <p className="rounded-lg bg-main px-2.5 py-1.5 text-[12px] leading-relaxed text-ink-secondary">
                         {del.replyText}
                       </p>
                     )}
                     {del.revokedReason && (
                       <p className="text-[11px] text-status-error-ink">{del.revokedReason}</p>
                     )}
-                    <div className="flex items-center gap-2 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => setFollowUpTargetKey(del.targetRouteKey)}
-                        className="text-[11px] font-medium text-ink-secondary hover:text-ink"
-                      >
-                        追问
-                      </button>
-                      {del.status !== 'completed' && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void createDelegation({
-                              sourceConversationId: del.sourceConversationId,
-                              targetRoute: del.targetRoute,
-                              instruction: del.instruction
-                            })
-                          }
-                          className="text-[11px] font-medium text-ink-secondary hover:text-ink"
-                        >
-                          重试
-                        </button>
-                      )}
-                      {del.delegationConversationId && scoped.conversationsById[del.delegationConversationId] && (
-                        <button
-                          type="button"
-                          onClick={() => void selectConversation(del.delegationConversationId)}
-                          className="text-[11px] font-medium text-ink-secondary hover:text-ink"
-                        >
-                          独立会话
-                        </button>
-                      )}
-                    </div>
                   </li>
                 )
               })}
             </ul>
-            {viewport === 'desktop' && onToggleInspector && !inspectorOpen && (
-              <div className="border-t border-line pt-2 text-right">
-                <button
-                  type="button"
-                  onClick={onToggleInspector}
-                  className="text-[11.5px] font-medium text-ink-secondary hover:text-ink"
-                >
-                  在右侧栏查看完整轨迹 →
-                </button>
-              </div>
-            )}
           </div>
         )}
       </div>
@@ -580,9 +538,13 @@ export function LunaChatPane({
       className="relative flex h-full min-h-0 flex-col bg-main"
       data-testid="luna-chat-pane"
     >
-      {/* Unified Codex-style Chat Header: quiet normal states, badges only for exceptions */}
-      <header className="flex h-[54px] shrink-0 items-center justify-between gap-2 border-b border-line bg-main px-3 sm:px-4">
-        <div className="flex min-w-0 items-center gap-2">
+      {/* Centered Bot Capsule Header: 3-column symmetric grid, single honest status, zero 390px overflow */}
+      <header
+        data-testid="luna-chat-header"
+        className="grid h-[54px] shrink-0 grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-2 border-b border-line bg-main px-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,auto)_minmax(0,1fr)] sm:px-4"
+      >
+        {/* Left track: mobile back button or balanced spacer */}
+        <div className="flex min-w-0 items-center justify-start">
           {viewport === 'mobile' && onBackMobile && (
             <button
               type="button"
@@ -594,21 +556,24 @@ export function LunaChatPane({
               <ArrowLeft className="size-4" aria-hidden />
             </button>
           )}
+        </div>
 
+        {/* Center track: horizontally centered Bot avatar / name / single orthogonal status capsule */}
+        <div className="flex min-w-0 max-w-full items-center justify-center">
           <button
             type="button"
             data-capsule
+            data-header-centered="true"
             data-testid="luna-header-capsule"
             onClick={() => onToggleInspector?.()}
             aria-expanded={inspectorOpen}
-            className="no-drag group press flex h-10 min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-full border-[0.5px] border-line-strong bg-main pr-3 pl-2 shadow-float hover:bg-surface"
+            className="no-drag group press flex h-10 min-w-0 max-w-[min(100%,360px)] items-center gap-2 overflow-hidden rounded-full border-[0.5px] border-line-strong bg-main pr-3 pl-2 shadow-float hover:bg-surface"
           >
             {convKind === 'dm' ? (
               <BotAvatar
                 emoji=""
                 seed={primaryBotParticipant?.route ? buildBotRouteKey(primaryBotParticipant.route) : activeConvId}
                 platformId={primaryPlatformId}
-                status={primaryAvailability && !primaryAvailability.isAvailable ? 'offline' : 'online'}
                 followPointer
                 size="xs"
                 ringClassName="ring-main"
@@ -621,57 +586,49 @@ export function LunaChatPane({
             <span className="flex min-w-0 flex-col items-start">
               <span className="flex max-w-full min-w-0 items-center gap-1.5">
                 <h2
-                  className="truncate text-[14px] leading-[18px] font-medium text-ink"
+                  className="max-w-full truncate text-[14px] leading-[18px] font-medium text-ink"
                   data-testid="active-conversation-title"
                 >
                   {convTitle}
                 </h2>
-                {primaryAvailability && !primaryAvailability.isHealthyNormal && (
-                  <BotAvailabilityBadge
-                    resolution={primaryAvailability}
-                    variant="compact"
-                    className="hidden shrink-0 sm:inline-flex"
-                  />
-                )}
               </span>
-              <span className="-mt-0.5 flex max-w-full items-center gap-1.5 truncate text-[10.5px] leading-[13px] text-ink-muted">
+              <span className="-mt-0.5 flex max-w-full min-w-0 items-center gap-1.5 truncate text-[10.5px] leading-[13px] text-ink-muted">
                 {convKind === 'group' ? (
-                  <span>{participantCount || 2} 位成员</span>
+                  <span className="truncate">{participantCount || 2} 位成员</span>
                 ) : (
                   primaryAvailability && (
                     <BotAvailabilityBadge
                       resolution={primaryAvailability}
                       variant="compact"
-                      className={cn(!primaryAvailability.isHealthyNormal && 'sm:hidden')}
+                      testId="luna-header-single-status"
+                      className="max-w-full truncate"
                     />
                   )
                 )}
-                <span>·</span>
-                <span
-                  className={cn(
-                    wsStatus !== 'connected' && 'font-medium text-status-attention-ink'
-                  )}
-                >
-                  {wsStatus === 'connected'
-                    ? '实时同步'
-                    : wsStatus === 'reconnecting'
-                      ? '重连中…'
-                      : '同步已暂停'}
-                </span>
+                {wsStatus !== 'connected' && (
+                  <>
+                    <span aria-hidden>·</span>
+                    <span className="shrink-0 font-medium text-status-attention-ink">
+                      {wsStatus === 'reconnecting' ? '重连中…' : '同步已暂停'}
+                    </span>
+                  </>
+                )}
               </span>
             </span>
             <ChevronRight
               aria-hidden
-              className="size-3.5 shrink-0 text-ink-muted transition-transform group-hover:translate-x-0.5"
+              className="hidden size-3.5 shrink-0 text-ink-muted transition-transform group-hover:translate-x-0.5 sm:inline-block"
             />
           </button>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        {/* Right track: compact single action on 390px mobile, full toolbar on desktop */}
+        <div className="flex shrink-0 items-center justify-end gap-1">
           <IconButton
             label="上下文透视"
             active={contextInspectorOpen}
             onClick={toggleContextInspector}
+            className="hidden sm:inline-flex"
           >
             <Eye />
           </IconButton>
@@ -679,6 +636,7 @@ export function LunaChatPane({
             <IconButton
               label="打开官方网页"
               onClick={() => window.open(officialWebUrl, '_blank', 'noopener,noreferrer')}
+              className="hidden sm:inline-flex"
             >
               <Globe />
             </IconButton>
@@ -696,6 +654,7 @@ export function LunaChatPane({
           <IconButton
             label="刷新消息"
             onClick={() => void selectConversation(activeConvId)}
+            className="hidden sm:inline-flex"
           >
             <RefreshCw />
           </IconButton>
@@ -705,6 +664,7 @@ export function LunaChatPane({
               shortcut={shortcutLabel('I')}
               active={inspectorOpen}
               onClick={onToggleInspector}
+              className="hidden sm:inline-flex"
             >
               <ArkDrawerToggleSvg active={inspectorOpen} />
             </IconButton>
@@ -881,7 +841,6 @@ export function LunaChatPane({
                 conversationId={activeConvId}
                 unboundOnly
                 renderedMessageIds={renderedMessageIds}
-                onOpenInspector={openInspectorIfClosed}
               />
             </div>
           </div>
@@ -949,7 +908,6 @@ export function LunaChatPane({
                   <ParallelDelegationInlineSlot
                     conversationId={activeConvId}
                     messageId={msg.messageId}
-                    onOpenInspector={openInspectorIfClosed}
                   />
                   {showInlineCollabAfterThis && renderInlineCollabLine()}
                 </div>
@@ -998,7 +956,6 @@ export function LunaChatPane({
                   <ParallelDelegationInlineSlot
                     conversationId={activeConvId}
                     messageId={msg.messageId}
-                    onOpenInspector={openInspectorIfClosed}
                   />
                   {showInlineCollabAfterThis && renderInlineCollabLine()}
                 </div>
@@ -1103,7 +1060,6 @@ export function LunaChatPane({
                 <ParallelDelegationInlineSlot
                   conversationId={activeConvId}
                   messageId={msg.messageId}
-                  onOpenInspector={openInspectorIfClosed}
                 />
                 {showInlineCollabAfterThis && renderInlineCollabLine()}
               </div>
@@ -1115,12 +1071,11 @@ export function LunaChatPane({
             conversationId={activeConvId}
             unboundOnly
             renderedMessageIds={renderedMessageIds}
-            onOpenInspector={openInspectorIfClosed}
           />
         )}
       </div>
 
-      {/* Composer: auto-growing multiline textarea + expand toggle + IME-safe Enter + collapsed delegation entry */}
+      {/* Composer: auto-growing multiline textarea + expand toggle + IME-safe Enter */}
       <div className="shrink-0 border-t border-line bg-canvas/70 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-4">
         <FriendDelegationBar
           sourceConversationId={activeConvId}
@@ -1130,8 +1085,6 @@ export function LunaChatPane({
               : null
           }
           quotedSnippet={replyTarget?.preview ?? null}
-          preselectedTargetKey={followUpTargetKey}
-          onClearPreselected={() => setFollowUpTargetKey(null)}
         />
 
         <form onSubmit={(e) => void handleSubmit(e)} data-testid="chat-composer-form">
