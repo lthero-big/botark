@@ -1,0 +1,92 @@
+package com.qybaihe.botark.service
+
+import kotlinx.serialization.json.*
+import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal enum class StreamSignal { READY, PONG, EVENT, DISCONNECTED, DEVICE_REVOKED, MEMBERSHIP_REVOKED }
+
+// Lifecycle owner closes this handle on room change, background or account switch.
+// Only a committed snapshot cursor is resumable: replay batches can share a final cursor.
+internal class HubStream(
+    private val profile: HubProfile, private val device: String, private val room: String?,
+    private val notify: (StreamSignal) -> Unit
+) : WebSocketListener(), AutoCloseable {
+    private val ended = AtomicBoolean()
+    private var socket: WebSocket? = null
+
+    fun start(http: OkHttpClient, ticket: String, cursor: String?): HubStream {
+        val url = profile.endpointUrl.toHttpUrl().newBuilder().addPathSegments("api/hub/v1/ws")
+        if (room != null) {
+            url.addQueryParameter("conversationId", room)
+            if (!cursor.isNullOrBlank()) url.addQueryParameter("afterCursor", cursor)
+        }
+        val request = Request.Builder().url(url.build()).header("X-Hub-Ws-Ticket", ticket).build()
+        socket = http.newBuilder().pingInterval(15, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
+            .build().newWebSocket(request, this)
+        return this
+    }
+
+    override fun close() {
+        if (ended.compareAndSet(false, true)) socket?.cancel()
+    }
+
+    private fun end(ws: WebSocket, signal: StreamSignal) {
+        if (ended.compareAndSet(false, true)) {
+            ws.cancel()
+            notify(signal)
+        }
+    }
+
+    override fun onMessage(webSocket: WebSocket, text: String) {
+        if (ended.get()) return
+        val signal = runCatching {
+            require(text.length <= 4 * 1024 * 1024)
+            val frame = Json.parseToJsonElement(text).jsonObject
+            when (frame.field("type")) {
+                "ws.ready" -> {
+                    require(frame.field("hubId") == profile.hubId && frame.field("accountId") == profile.accountId &&
+                        frame.field("deviceId") == device && frame.field("protocolVersion") == PROTOCOL)
+                    webSocket.send("""{"type":"ping"}""")
+                    StreamSignal.READY
+                }
+                "pong" -> StreamSignal.PONG
+                "event" -> {
+                    require(frame.field("hubId") == profile.hubId && frame.field("conversationId") == room)
+                    StreamSignal.EVENT
+                }
+                "session.revoked" -> {
+                    require(frame["terminateStreams"] == JsonPrimitive(true))
+                    when (frame.field("reason")) {
+                        "device_revoked" -> StreamSignal.DEVICE_REVOKED
+                        "membership_revoked" -> StreamSignal.MEMBERSHIP_REVOKED
+                        else -> StreamSignal.DISCONNECTED
+                    }
+                }
+                "error" -> when (frame["code"]?.jsonPrimitive?.content) {
+                    "FORBIDDEN", "MEMBERSHIP_REVOKED" -> StreamSignal.MEMBERSHIP_REVOKED
+                    "DEVICE_REVOKED" -> StreamSignal.DEVICE_REVOKED
+                    else -> StreamSignal.DISCONNECTED
+                }
+                else -> return
+            }
+        }.getOrDefault(StreamSignal.DISCONNECTED)
+        when (signal) {
+            StreamSignal.READY, StreamSignal.EVENT, StreamSignal.PONG -> notify(signal)
+            else -> end(webSocket, signal)
+        }
+    }
+
+    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+        end(webSocket, when (code) {
+            4401 -> if (reason == "token_expired") StreamSignal.DISCONNECTED else StreamSignal.DEVICE_REVOKED
+            4403 -> StreamSignal.MEMBERSHIP_REVOKED
+            else -> StreamSignal.DISCONNECTED
+        })
+    }
+
+    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+        end(webSocket, StreamSignal.DISCONNECTED)
+}

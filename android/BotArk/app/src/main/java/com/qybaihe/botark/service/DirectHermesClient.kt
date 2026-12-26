@@ -71,7 +71,7 @@ class DirectHermesClient {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val activeRunIds = ConcurrentHashMap<String, String>()
 
-    private val client = OkHttpClient.Builder()
+    private val client = secureClient(loopback = true)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS)
         .build()
@@ -79,7 +79,7 @@ class DirectHermesClient {
     companion object {
         fun normalizeBaseUrl(raw: String): String {
             var s = raw.trim()
-            if (!s.contains("://")) s = "http://$s"
+            if (!s.contains("://")) s = if (s.startsWith("127.0.0.1:")) "http://$s" else "https://$s"
             while (s.endsWith("/")) s = s.dropLast(1)
             val lower = s.lowercase()
             s = when {

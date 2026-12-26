@@ -1,5 +1,6 @@
 package com.qybaihe.botark.ui.screens
 
+import com.qybaihe.botark.service.BotRoute
 import com.qybaihe.botark.tr
 import android.content.ContentResolver
 import android.content.Context
@@ -153,7 +154,7 @@ fun ChatScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
-    val bot = state.snapshot.bots.firstOrNull { it.id == botId }
+    val bot = state.snapshot.bots.singleOrNull { it.id == botId }
     if (bot == null) {
         Box(Modifier.fillMaxSize().background(palette.canvas), contentAlignment = Alignment.Center) {
             Text(tr("智能体已移除"), fontSize = 14.sp, color = palette.textSecondary)
@@ -161,7 +162,9 @@ fun ChatScreen(
         return
     }
 
-    val messages = state.snapshot.messages[botId].orEmpty()
+    val route = state.route(bot)
+    val prefs = readingPrefs()
+    val messages = state.snapshot.messages[botId].orEmpty().filter(route::accepts)
     val botApprovals = state.pendingApprovals.filter { it.accountId == bot.activeAccountId }
     val isTyping = state.typingByBotId[bot.id] == true
     val canSend = state.canSend(bot)
@@ -169,13 +172,25 @@ fun ChatScreen(
     val isDesktopBot = !bot.isStandaloneWeb && !bot.id.startsWith("bot_and_") && state.directCredential(bot) == null
     val canExport = isDesktopBot && state.connectionState.isDesktopReachable
     val botStatus = state.status(bot)
-    var draft by remember(botId) { mutableStateOf(TextFieldValue("")) }
-    var pendingAttachments by remember(botId) { mutableStateOf<List<MobileOutboundAttachment>>(emptyList()) }
-    var attachError by remember(botId) { mutableStateOf<String?>(null) }
+    var draft by remember(route) { mutableStateOf(TextFieldValue("")) }
+    var pendingAttachments by remember(route) { mutableStateOf<List<MobileOutboundAttachment>>(emptyList()) }
+    var attachError by remember(route) { mutableStateOf<String?>(null) }
     var previewImage by remember { mutableStateOf<ImageBitmap?>(null) }
     var previewVideoFile by remember { mutableStateOf<File?>(null) }
-    var pendingTemplateFill by remember(botId) { mutableStateOf<PendingTemplateFill?>(null) }
-    val listState = rememberLazyListState()
+    var pendingTemplateFill by remember(route) { mutableStateOf<PendingTemplateFill?>(null) }
+    val anchor = "anchor:" + route.key
+    val saved = remember(route) { prefs.getString(anchor, null) }
+    val start = messages.indexOfFirst { it.id == saved }.takeIf { it >= 0 } ?: messages.lastIndex.coerceAtLeast(0)
+    val listState = rememberLazyListState(start, prefs.getInt("offset:$anchor", 0))
+    val latest by androidx.compose.runtime.rememberUpdatedState(messages)
+    androidx.compose.runtime.DisposableEffect(route) {
+        onDispose {
+            latest.getOrNull(listState.firstVisibleItemIndex)?.let {
+                prefs.edit().putString(anchor, it.id)
+                    .putInt("offset:$anchor", listState.firstVisibleItemScrollOffset).apply()
+            }
+        }
+    }
 
     // IME composition safe: never open or filter the slash popup while a CJK composition is active.
     val slashQuery = remember(draft, canSend) {
@@ -276,7 +291,7 @@ fun ChatScreen(
     }
 
     LaunchedEffect(messages.size, messages.lastOrNull()?.text, messages.lastOrNull()?.media?.size, isTyping) {
-        if (messages.isNotEmpty()) {
+        if (messages.isNotEmpty() && !listState.canScrollForward && saved == null) {
             listState.animateScrollToItem(messages.lastIndex)
         }
     }
@@ -316,7 +331,7 @@ fun ChatScreen(
             Spacer(Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = bot.name,
+                    text = botTitle(state, bot),
                     fontSize = 14.5.sp,
                     fontFamily = ArkSansFamily,
                     fontWeight = FontWeight.SemiBold,
@@ -406,6 +421,8 @@ fun ChatScreen(
                 items(messages, key = { it.id }) { msg ->
                     MessageBubbleRow(
                         message = msg,
+                        provider = bot.platformId,
+                        route = route,
                         onOpenImage = { previewImage = it },
                         onOpenVideo = { part ->
                             scope.launch {
@@ -806,6 +823,8 @@ private fun PendingAttachmentChip(
 
 @Composable
 private fun MessageBubbleRow(
+    route: BotRoute,
+    provider: com.qybaihe.botark.model.PlatformId,
     message: SyncedMessage,
     onOpenImage: (ImageBitmap) -> Unit,
     onOpenVideo: (SyncedMediaPart) -> Unit
@@ -890,7 +909,16 @@ private fun MessageBubbleRow(
                     bottomStart = if (message.isUser) 18.dp else 6.dp,
                     bottomEnd = if (message.isUser) 6.dp else 18.dp
                 )
-                val formatted = remember(message.text) { renderMarkdown(message.text) }
+                val prefs = readingPrefs()
+                val key = "expand:" + route.key + ":" + message.id
+                val limit = prefs.getInt("foldAt", 3000)
+                var manual by remember(key) {
+                    mutableStateOf(if (prefs.contains(key)) prefs.getBoolean(key, true) else null)
+                }
+                val expanded = expandedByDefault(message.text.length, limit, prefs.getBoolean("autoFold", false), manual)
+                val formatted = remember(message.text, expanded, limit) {
+                    renderMarkdown(if (expanded) message.text else message.text.take(limit) + "…")
+                }
                 Text(
                     text = formatted,
                     fontSize = 13.8.sp,
@@ -906,10 +934,24 @@ private fun MessageBubbleRow(
                         )
                         .padding(horizontal = 13.dp, vertical = 10.dp)
                 )
+                if (message.text.length > limit) {
+                    val context = LocalContext.current
+                    Row {
+                        androidx.compose.material3.TextButton(onClick = {
+                            manual = !expanded
+                            prefs.edit().putBoolean(key, !expanded).apply()
+                        }) { Text(if (expanded) "收起" else "展开全文") }
+                        androidx.compose.material3.TextButton(onClick = {
+                            TranscriptShare.copyToClipboard(context, "BotArk", message.text)
+                        }) { Text("复制全文") }
+                    }
+                }
             }
 
-            if (!message.error.isNullOrEmpty()) {
-                Text(text = tr(message.error!!), fontSize = 11.sp, color = palette.rose)
+            if (message.richMessage != null || message.interactiveAction != null) RichFallback(provider)
+            val failure = deliveryFailure(message.isUser, message.delivery, message.error)
+            if (failure != null) {
+                Text(text = tr(failure), fontSize = 11.sp, color = palette.rose)
             } else if (message.isUser && message.delivery == "sending") {
                 Text(tr("发送中"), fontSize = 10.sp, fontFamily = ArkMonoFamily, color = palette.textTertiary)
             }
