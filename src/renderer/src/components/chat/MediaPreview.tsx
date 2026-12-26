@@ -1,11 +1,12 @@
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Copy, Download, FileText, Film, Image as ImageIcon, Maximize2, Music, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { Check, Copy, Download, ExternalLink, FileText, Film, Image as ImageIcon, Maximize2, Music, ShieldAlert, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { isSameMediaPart, mediaPartIdentity, preferredMediaPath } from '@shared/mediaIdentity'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { formatBytes } from '@/lib/format'
 import { t } from '@/lib/i18n'
+import { isAuthorizedMediaSource } from '@/lib/longMessageReading'
 import { useBotStore } from '@/store/botStore'
 import type { ChatMediaPart, ChatMessage } from '@/types'
 import type { NativeDocumentTarget } from './NativeDocumentDialog'
@@ -753,8 +754,10 @@ export function WorkspaceImage({
   const { path, name, mimeType, imageId, kind: mediaKind } = part
   const agentId = scope?.agentId
   const sessionId = scope?.sessionId
+  const isExternalUnauthorized = isHttp(path) && !needsAuthProxyHttpUrl(path) && !isAuthorizedMediaSource(path)
+  const [externalAuthorized, setExternalAuthorized] = useState(false)
   const initialDirectSrc =
-    /^data:image\//i.test(path) || (isHttp(path) && !needsAuthProxyHttpUrl(path))
+    /^data:image\//i.test(path) || (isHttp(path) && !needsAuthProxyHttpUrl(path) && !isExternalUnauthorized)
       ? path
       : null
   const [src, setSrc] = useState<string | null>(initialDirectSrc)
@@ -764,8 +767,10 @@ export function WorkspaceImage({
   const [lightboxOpen, setLightboxOpen] = useState(false)
 
   useEffect(() => {
+    const blocked = isHttp(path) && !needsAuthProxyHttpUrl(path) && !isAuthorizedMediaSource(path)
+    setExternalAuthorized(false)
     const nextDirect =
-      /^data:image\//i.test(path) || (isHttp(path) && !needsAuthProxyHttpUrl(path))
+      /^data:image\//i.test(path) || (isHttp(path) && !needsAuthProxyHttpUrl(path) && !blocked)
         ? path
         : null
     setSrc(nextDirect)
@@ -774,7 +779,13 @@ export function WorkspaceImage({
   }, [path])
 
   useEffect(() => {
-    if (src || failed || !accountId) return
+    if (isExternalUnauthorized && externalAuthorized && !src && !failed) {
+      setSrc(path)
+    }
+  }, [isExternalUnauthorized, externalAuthorized, src, failed, path])
+
+  useEffect(() => {
+    if (src || failed || !accountId || (isExternalUnauthorized && !externalAuthorized)) return
     let cancelled = false
     const media: ChatMediaPart = { path, name, mimeType, imageId, kind: mediaKind }
     void (async () => {
@@ -807,6 +818,51 @@ export function WorkspaceImage({
   }, [accountId, path, name, mimeType, imageId, mediaKind, agentId, sessionId, src, failed, retryNonce])
 
   const filename = part.name || mediaPathBasename(part.path) || 'image.png'
+
+  if (isExternalUnauthorized && !externalAuthorized) {
+    let hostLabel = part.path
+    try {
+      hostLabel = new URL(part.path).hostname
+    } catch {
+      /* fallback */
+    }
+    return (
+      <div
+        data-external-media-gate="blocked"
+        className="flex min-w-[240px] flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px]"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-status-attention/12 text-status-attention-ink">
+            <ShieldAlert className="size-4" aria-hidden />
+          </span>
+          <span className="min-w-0">
+            <span className="block max-w-56 truncate font-medium text-ink">{filename}</span>
+            <span className="block truncate text-caption text-ink-muted" title={part.path}>
+              {desktopCopy('未授权外链媒体未自动加载', 'External media not auto-loaded')} · {hostLabel}
+            </span>
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setExternalAuthorized(true)}
+            className="rounded-full border border-line-strong bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink hover:bg-hover"
+          >
+            {desktopCopy('授权加载', 'Load media')}
+          </button>
+          <a
+            href={part.path}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-0.5 rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-accent-600 hover:bg-active"
+          >
+            <ExternalLink className="size-3" aria-hidden />
+            {desktopCopy('外链', 'Open')}
+          </a>
+        </div>
+      </div>
+    )
+  }
 
   if (src) {
     return (
@@ -905,7 +961,16 @@ function WorkspaceAV({
   const { path, name, mimeType, imageId, kind: mediaKind } = part
   const agentId = scope?.agentId
   const sessionId = scope?.sessionId
-  const directSrc = /^data:(?:audio|video)\//i.test(path) || (isHttp(path) && !needsAuthProxyHttpUrl(path)) ? path : null
+  const isExternalUnauthorized = isHttp(path) && !needsAuthProxyHttpUrl(path) && !isAuthorizedMediaSource(path)
+  const [externalAuthorized, setExternalAuthorized] = useState(false)
+  useEffect(() => {
+    setExternalAuthorized(false)
+  }, [path])
+  const directSrc =
+    /^data:(?:audio|video)\//i.test(path) ||
+    (isHttp(path) && !needsAuthProxyHttpUrl(path) && (!isExternalUnauthorized || externalAuthorized))
+      ? path
+      : null
   const [retryNonce, setRetryNonce] = useState(0)
   const source = useMemo(() => ({
     accountId, part: { path, name, mimeType, imageId, kind: mediaKind }, kind, scope: { agentId, sessionId }, retryNonce
@@ -921,7 +986,7 @@ function WorkspaceAV({
 
   useEffect(() => {
     const { accountId: owner, part: media, kind: mediaType } = source
-    if (!useProxy || !owner) return
+    if (!useProxy || !owner || (isExternalUnauthorized && !externalAuthorized)) return
     let cancelled = false
     let objectUrl: string | null = null
     void (async () => {
@@ -959,6 +1024,40 @@ function WorkspaceAV({
     } else {
       setFailedSource(source)
     }
+  }
+
+  if (isExternalUnauthorized && !externalAuthorized) {
+    let hostLabel = part.path
+    try {
+      hostLabel = new URL(part.path).hostname
+    } catch {
+      /* fallback */
+    }
+    return (
+      <div
+        data-external-media-gate="blocked"
+        className="flex min-w-[240px] flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px]"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-status-attention/12 text-status-attention-ink">
+            <ShieldAlert className="size-4" aria-hidden />
+          </span>
+          <span className="min-w-0">
+            <span className="block max-w-56 truncate font-medium text-ink">{filename}</span>
+            <span className="block truncate text-caption text-ink-muted" title={part.path}>
+              {desktopCopy('未授权外链媒体未自动加载', 'External media not auto-loaded')} · {hostLabel}
+            </span>
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setExternalAuthorized(true)}
+          className="rounded-full border border-line-strong bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink hover:bg-hover"
+        >
+          {desktopCopy('授权加载', 'Load media')}
+        </button>
+      </div>
+    )
   }
 
   if (src) {
@@ -1065,7 +1164,8 @@ function WorkspaceFileCard({
   const [snippet, setSnippet] = useState<{ text: string; truncated: boolean } | null>(null)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [retryNonce, setRetryNonce] = useState(0)
-  const autoPreview = shouldAutoPreviewFile(part)
+  const isExternalUnauthorized = isHttp(part.path) && !needsAuthProxyHttpUrl(part.path) && !isAuthorizedMediaSource(part.path)
+  const autoPreview = shouldAutoPreviewFile(part) && !isExternalUnauthorized
 
   useEffect(() => {
     setSnippet(null)
@@ -1097,6 +1197,8 @@ function WorkspaceFileCard({
   const isArtifactRef = isMuseArtifactRef(part.path)
   const subtitle = isArtifactRef
     ? part.mimeType || desktopCopy("对话产物 · 可预览 / 下载", "Conversation artifact · Preview or download")
+    : isExternalUnauthorized
+      ? desktopCopy("未授权外部附件 · 仅在手动点击后打开", "External attachment · Click to open manually")
     : isHttpUrl
       ? part.mimeType || desktopCopy("可预览 / 下载文件", "Files you can preview or download")
       : part.path

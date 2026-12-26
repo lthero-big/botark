@@ -4,10 +4,15 @@ import type { DsBotSecretRequestView } from '@shared/ipc'
 import { DsBotSecretRequestCard } from '@/components/dsbot/DsBotSecretCard'
 import { planDsBotSecretPlacements } from '@/components/dsbot/dsBotSecretPlacement'
 import { BotAvatar } from '@/components/ui/Avatar'
+import { resolveBotIdentity, resolveAccountAlias, type ResolvedBotIdentity } from '@/lib/botIdentity'
 import { revealTranscriptRow } from '@/lib/transcriptFocus'
 import { cn } from '@/lib/cn'
 import { formatDayLabel } from '@/lib/format'
+import { readingWidthClass } from '@/lib/longMessageReading'
+import { useAccountIdentityStore } from '@/store/accountIdentityStore'
+import { useBotStore } from '@/store/botStore'
 import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
+import { useReadingPrefsStore } from '@/store/readingPrefsStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { MessageBubble } from './MessageBubble'
 import { TypingIndicator } from './TypingIndicator'
@@ -65,7 +70,9 @@ interface TranscriptRowProps {
   prev?: RunMeta
   next?: RunMeta
   dayLabel?: string
+  isStreaming?: boolean
   accountLabel?: string
+  senderIdentity?: ResolvedBotIdentity
   secretCards?: readonly DsBotSecretRequestView[]
   secretByToolCallId?: ReadonlyMap<string, DsBotSecretRequestView>
   onRetry: (messageId: string) => void
@@ -78,7 +85,9 @@ const TranscriptRow = memo(function TranscriptRow({
   prev,
   next,
   dayLabel,
+  isStreaming,
   accountLabel,
+  senderIdentity,
   secretCards,
   secretByToolCallId,
   onRetry
@@ -121,7 +130,9 @@ const TranscriptRow = memo(function TranscriptRow({
               message={message}
               isFirstInRun={isFirstInRun}
               isLastInRun={isLastInRun}
+              isStreaming={isStreaming}
               accountLabel={accountLabel}
+              senderIdentity={senderIdentity}
               secretByToolCallId={secretByToolCallId}
               onRetry={onRetry}
             />
@@ -152,7 +163,16 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
   const scrollFrame = useRef<number | null>(null)
   const stickToBottom = useRef(true)
   const prependAnchor = useRef<{ message: HTMLElement; top: number } | null>(null)
-  const accountNames = useMemo(() => new Map(accounts.map((a) => [a.id, a.displayName])), [accounts])
+  const allBots = useBotStore((s) => s.bots)
+  const allAccounts = useBotStore((s) => s.accounts)
+  const identityEntries = useAccountIdentityStore((s) => s.entries)
+  const globalReadingWidth = useReadingPrefsStore((s) => s.global.readingWidth)
+  const convReadingWidth = useReadingPrefsStore((s) => s.conversationPrefs[bot.id]?.readingWidth)
+  const effectiveReadingWidth = convReadingWidth ?? globalReadingWidth
+  const accountNames = useMemo(
+    () => new Map(accounts.map((a) => [a.id, resolveAccountAlias(a, identityEntries[a.id], a.id)])),
+    [accounts, identityEntries]
+  )
   const showAccount = bot.accountIds.length > 1
   const lastMessage = messages[messages.length - 1]
 
@@ -311,7 +331,14 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
         onScroll={(event) => updateScrollState(event.currentTarget)}
         className="min-h-0 flex-1 overflow-y-auto"
       >
-        <ol ref={transcriptRef} className="mx-auto flex max-w-[860px] flex-col px-8 py-6" aria-label={t('Conversation with {name}', { name: bot.name })}>
+        <ol
+          ref={transcriptRef}
+          className={cn(
+            'mx-auto flex w-full flex-col px-4 py-6 sm:px-8',
+            readingWidthClass(effectiveReadingWidth)
+          )}
+          aria-label={t('Conversation with {name}', { name: bot.name })}
+        >
           {hiddenCount > 0 && (
             <li className="flex justify-center pb-5 [overflow-anchor:none]">
               <button
@@ -330,6 +357,12 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
             const prevMeta = metaFor(visibleMessages[index - 1])
             const nextMeta = metaFor(visibleMessages[index + 1])
             const newDay = !prevMeta || prevMeta.dayStart !== currentMeta.dayStart
+            const isStreamingMessage =
+              typing && index === visibleMessages.length - 1 && message.role === 'bot'
+            const senderIdentity =
+              message.role === 'bot'
+                ? resolveBotIdentity(bot, allBots, allAccounts, identityEntries, message.accountId)
+                : undefined
 
             return (
               <TranscriptRow
@@ -340,7 +373,9 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
                 prev={prevMeta}
                 next={nextMeta}
                 dayLabel={newDay ? formatDayLabel(message.createdAt) : undefined}
+                isStreaming={isStreamingMessage}
                 accountLabel={showAccount ? accountNames.get(message.accountId) : undefined}
+                senderIdentity={senderIdentity}
                 secretCards={secretPlacements.afterMessageId.get(message.id)}
                 secretByToolCallId={secretPlacements.byToolCallId.size > 0 ? secretPlacements.byToolCallId : undefined}
                 onRetry={onRetry}
