@@ -10,9 +10,12 @@
  *   lightweight process (`BOTARK_HUB_START_PROXY=true` or `--with-proxy`) to stay well under 512MB RAM.
  * - Idempotently seeds ONLY synthetic test user/directory/starter rooms on first boot (zero real credentials).
  */
+import { execFileSync } from 'node:child_process'
 import { hkdfSync } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { AutonomousDelegationToolsEngine } from '../../src/main/hubPrototype/autonomousDelegationTools.ts'
 import {
   CloudConnectorGatewayServer,
   CloudConnectorRuntime
@@ -82,6 +85,30 @@ const startProxy =
 const proxyHost = process.env.BOTARK_PROXY_HOST || '127.0.0.1'
 const proxyPort = Number(process.env.BOTARK_PROXY_PORT || 18842)
 const webDistDir = cli.webDistDir || process.env.BOTARK_WEB_DIST || join(labDir, 'web-dist')
+const appRootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+
+function resolveBuildCommit() {
+  const fromEnv = (process.env.BOTARK_BUILD_COMMIT || '').trim()
+  if (fromEnv) return fromEnv
+  const markerPath = join(appRootDir, '.build-commit')
+  if (existsSync(markerPath)) {
+    const marker = readFileSync(markerPath, 'utf8').trim()
+    if (marker) return marker
+  }
+  try {
+    const sha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: appRootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim()
+    if (sha) return sha
+  } catch {
+    /* non-git deploy directory without .build-commit */
+  }
+  return 'unknown'
+}
+
+const buildCommit = resolveBuildCommit()
 
 if (!isLoopbackHost(hubHost)) {
   console.error(`[botark-hub-lab] FATAL: refusing non-loopback hub bind host "${hubHost}"`)
@@ -167,6 +194,11 @@ const connectorRuntime = new CloudConnectorRuntime({
   store,
   vault: connectorVault,
   allowSyntheticRelay
+})
+
+const autonomousDelegation = new AutonomousDelegationToolsEngine({
+  store,
+  vault: connectorVault
 })
 
 // Idempotent synthetic test user & fixture seed (ONLY synthetic data; never overwrites existing state)
@@ -476,6 +508,7 @@ const userAuthGateway = new UserAuthGatewayServer({
   allowSelfRegistration,
   requireReplayHeaders: true,
   deploymentMode: '152_isolated_single_user_test_lab',
+  buildCommit,
   preAuthRateLimit: { maxRequests: 2000, windowMs: 60_000 },
   hubOptions: {
     hubId,
@@ -487,6 +520,7 @@ const userAuthGateway = new UserAuthGatewayServer({
 const gateway = new CloudConnectorGatewayServer({
   store,
   runtime: connectorRuntime,
+  autonomousDelegation,
   upstreamHub: userAuthGateway,
   host: hubHost,
   port: hubPort,
@@ -497,7 +531,7 @@ const gateway = new CloudConnectorGatewayServer({
 
 const hubInfo = await gateway.start()
 console.log(
-  `[botark-hub-lab] Hub core + Trust Zone 2B connector gateway listening on ${hubInfo.baseUrl} (hubId=${hubId}, dataDir=${dataDir}, encrypted=AES-256-GCM+HKDF, loopbackConnectors=${allowLoopbackConnectors}, syntheticRelay=${allowSyntheticRelay})`
+  `[botark-hub-lab] Hub core + Trust Zone 2B connector gateway + autonomous friend tools listening on ${hubInfo.baseUrl} (hubId=${hubId}, buildCommit=${buildCommit}, dataDir=${dataDir}, encrypted=AES-256-GCM+HKDF, loopbackConnectors=${allowLoopbackConnectors}, syntheticRelay=${allowSyntheticRelay})`
 )
 
 let proxy = null
@@ -508,7 +542,8 @@ if (startProxy) {
     upstreamHost: hubHost,
     upstreamPort: hubInfo.port,
     allowedOrigins: explicitAllowedOrigins,
-    webDistDir
+    webDistDir,
+    buildCommit
   })
   const proxyInfo = await proxy.start()
   console.log(

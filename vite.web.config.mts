@@ -1,6 +1,22 @@
+import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
 import { rendererAlias, rendererPlugins, rendererRoot } from './vite.shared.mts'
+
+function resolveWebBuildCommit(): string {
+  const fromEnv = (process.env.BOTARK_BUILD_COMMIT || '').trim()
+  if (fromEnv) return fromEnv
+  try {
+    const sha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim()
+    if (sha) return sha
+  } catch {
+    /* ignore if outside git repo */
+  }
+  return 'dev'
+}
 
 /**
  * Web-First CSP plugin: widens ONLY `connect-src` for browser clients so the
@@ -34,6 +50,9 @@ function webHubConnectCspPlugin(): Plugin {
 export default defineConfig({
   root: rendererRoot,
   resolve: { alias: rendererAlias },
+  define: {
+    __BOTARK_BUILD_COMMIT__: JSON.stringify(resolveWebBuildCommit())
+  },
   plugins: [...rendererPlugins(), webHubConnectCspPlugin()],
   server: {
     host: '127.0.0.1',

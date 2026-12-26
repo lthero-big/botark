@@ -202,9 +202,9 @@ export function SettingsView() {
                   <div className="inline-flex rounded-xl border border-line bg-canvas p-0.5" role="tablist">
                     {(
                       [
-                        { id: 'server', label: '服务器与账号' },
+                        { id: 'server', label: '服务器与设备' },
                         { id: 'directory', label: 'Bot 通讯录' },
-                        { id: 'security', label: '节点与设备安全' }
+                        { id: 'security', label: '节点与安全' }
                       ] as const
                     ).map((sub) => (
                       <button

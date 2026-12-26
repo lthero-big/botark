@@ -20,6 +20,7 @@ import {
 import { clearVaultCredentials } from '@/lib/vaultClient'
 import { clearRoomPersistence, stopRoom, useRooms } from '@/rooms/roomStore'
 import { clearWorkspacePersistence, useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePrefsStore, type Locale, type ThemePref } from '@/store/prefsStore'
 import { useReadingPrefsStore } from '@/store/readingPrefsStore'
 import { errorMessage, PLATFORM_LABELS } from './PlatformAccountsSection'
@@ -248,6 +249,12 @@ export function GeneralSettingsSection({
   const [confirmResetAll, setConfirmResetAll] = useState(false)
 
   const [version, setVersion] = useState('')
+  const activeHubProfile = useHubConnectionStore((s) => s.getActiveProfile())
+  const webBuildCommit =
+    typeof __BOTARK_BUILD_COMMIT__ === 'string' && __BOTARK_BUILD_COMMIT__.trim()
+      ? __BOTARK_BUILD_COMMIT__.trim()
+      : ''
+  const resolvedBuildCommit = activeHubProfile?.buildCommit || webBuildCommit
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const checking = useRef(false)
 
@@ -430,7 +437,10 @@ export function GeneralSettingsSection({
         <div className="flex items-center justify-between px-4 py-3.5">
           <div>
             <p className="text-[14px] font-medium text-ink">{tr('Current version')}</p>
-            <p className="font-mono text-[12px] text-ink-muted">BotArk {version || '0.11.1'}</p>
+            <p className="font-mono text-[12px] text-ink-muted" data-testid="settings-build-commit">
+              BotArk {version || activeHubProfile?.hubVersion || '0.27.0'}
+              {resolvedBuildCommit ? ` (${resolvedBuildCommit})` : ''}
+            </p>
           </div>
           <Button
             size="sm"

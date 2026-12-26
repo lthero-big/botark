@@ -24,6 +24,7 @@ import {
   X
 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
+import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import type { BotRouteTuple } from '@shared/hub/types'
 import {
   buildBotRouteKey,
@@ -40,19 +41,20 @@ import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
-import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { platformDisplayName } from '@/lib/conversationExport'
 import {
   parseHubMessageContent,
   type HubRichActionReceipt
 } from '@/lib/hubMessageParser'
-import { getOfficialHttpsUrl, isKnownPlatformId, resolveExecutionBadge } from '@/lib/platformCapabilities'
+import { getOfficialHttpsUrl, isKnownPlatformId } from '@/lib/platformCapabilities'
 import { shortcutLabel } from '@/lib/shortcuts'
 import type { HubDelegationView } from '@/services/hubClient'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+import { BotAvailabilityBadge } from './BotAvailabilityBadge'
 import { FriendDelegationBar } from './FriendDelegationBar'
+import { ParallelDelegationInlineSlot } from './ParallelDelegationBatchCard'
 
 export interface LunaChatPaneProps {
   readonly viewport?: 'desktop' | 'mobile'
@@ -323,18 +325,24 @@ export function LunaChatPane({
   const primaryDirBot = primaryBotParticipant?.route
     ? scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(primaryBotParticipant.route!))
     : undefined
-  const execBadge =
+  const primaryAvailability =
     convKind === 'dm'
-      ? resolveExecutionBadge({
-          platformId: primaryPlatformId,
-          isElectron,
-          hubLocality: primaryDirBot?.locality,
-          hubOnlineStatus: primaryDirBot?.onlineStatus,
-          nodes: scoped.nodes
-        })
+      ? primaryDirBot
+        ? resolveHubBotAvailability({
+            bot: primaryDirBot,
+            nodes: scoped.nodes
+          })
+        : resolveBotAvailability({
+            providerId: primaryPlatformId,
+            providerAuthState: 'unauthenticated',
+            nodeHealth: 'offline'
+          })
       : null
-  const isExecException = execBadge?.kind === 'node_offline'
   const officialWebUrl = convKind === 'dm' ? getOfficialHttpsUrl(primaryPlatformId) : null
+  const renderedMessageIds = new Set(visibleTimeline.map((entry) => entry.msg.messageId))
+  const openInspectorIfClosed = () => {
+    if (!inspectorOpen) onToggleInspector?.()
+  }
 
   const hubContextInspection: BotContextInspection | null = contextInspectorOpen
     ? {
@@ -600,7 +608,7 @@ export function LunaChatPane({
                 emoji=""
                 seed={primaryBotParticipant?.route ? buildBotRouteKey(primaryBotParticipant.route) : activeConvId}
                 platformId={primaryPlatformId}
-                status={isExecException ? 'offline' : 'online'}
+                status={primaryAvailability && !primaryAvailability.isAvailable ? 'offline' : 'online'}
                 followPointer
                 size="xs"
                 ringClassName="ring-main"
@@ -618,17 +626,25 @@ export function LunaChatPane({
                 >
                   {convTitle}
                 </h2>
-                {isExecException && execBadge && (
-                  <span className="hidden shrink-0 rounded-full bg-status-error/10 px-1.5 py-0.2 text-[10px] font-medium text-status-error-ink sm:inline-flex">
-                    {execBadge.label}
-                  </span>
+                {primaryAvailability && !primaryAvailability.isHealthyNormal && (
+                  <BotAvailabilityBadge
+                    resolution={primaryAvailability}
+                    variant="compact"
+                    className="hidden shrink-0 sm:inline-flex"
+                  />
                 )}
               </span>
               <span className="-mt-0.5 flex max-w-full items-center gap-1.5 truncate text-[10.5px] leading-[13px] text-ink-muted">
                 {convKind === 'group' ? (
                   <span>{participantCount || 2} 位成员</span>
                 ) : (
-                  execBadge && !isExecException && <span>{execBadge.label}</span>
+                  primaryAvailability && (
+                    <BotAvailabilityBadge
+                      resolution={primaryAvailability}
+                      variant="compact"
+                      className={cn(!primaryAvailability.isHealthyNormal && 'sm:hidden')}
+                    />
+                  )
                 )}
                 <span>·</span>
                 <span
@@ -860,6 +876,14 @@ export function LunaChatPane({
             {conversationDelegations.length > 0 && (
               <div className="mt-3 flex justify-center">{renderInlineCollabLine()}</div>
             )}
+            <div className="mx-auto mt-3 max-w-[760px] text-left">
+              <ParallelDelegationInlineSlot
+                conversationId={activeConvId}
+                unboundOnly
+                renderedMessageIds={renderedMessageIds}
+                onOpenInspector={openInspectorIfClosed}
+              />
+            </div>
           </div>
         ) : (
           visibleTimeline.map(({ msg, parsed }) => {
@@ -922,6 +946,11 @@ export function LunaChatPane({
                     onOpenNativeSession={(fb, env) => handleOpenNativeSession(fb, env)}
                     onRevokeOfflineDraft={(draftId) => removeOfflineOutboxItem(draftId)}
                   />
+                  <ParallelDelegationInlineSlot
+                    conversationId={activeConvId}
+                    messageId={msg.messageId}
+                    onOpenInspector={openInspectorIfClosed}
+                  />
                   {showInlineCollabAfterThis && renderInlineCollabLine()}
                 </div>
               )
@@ -965,6 +994,11 @@ export function LunaChatPane({
                     }
                     onOpenCanvas={({ title, markdown }) => setCanvasDoc({ title, markdown })}
                     onOpenNativeSession={(fb) => handleOpenNativeSession(fb)}
+                  />
+                  <ParallelDelegationInlineSlot
+                    conversationId={activeConvId}
+                    messageId={msg.messageId}
+                    onOpenInspector={openInspectorIfClosed}
                   />
                   {showInlineCollabAfterThis && renderInlineCollabLine()}
                 </div>
@@ -1066,10 +1100,23 @@ export function LunaChatPane({
                   )}
                 </div>
 
+                <ParallelDelegationInlineSlot
+                  conversationId={activeConvId}
+                  messageId={msg.messageId}
+                  onOpenInspector={openInspectorIfClosed}
+                />
                 {showInlineCollabAfterThis && renderInlineCollabLine()}
               </div>
             )
           })
+        )}
+        {visibleTimeline.length > 0 && (
+          <ParallelDelegationInlineSlot
+            conversationId={activeConvId}
+            unboundOnly
+            renderedMessageIds={renderedMessageIds}
+            onOpenInspector={openInspectorIfClosed}
+          />
         )}
       </div>
 

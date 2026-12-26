@@ -14,7 +14,6 @@ import {
   Server,
   ShieldCheck,
   ShieldOff,
-  Smartphone,
   Trash2,
   UserCheck,
   Wifi,
@@ -22,12 +21,13 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
-import { detectSameOriginServerUrl } from '@/services/hubClient'
+import { detectSameOriginServerUrl, normalizeServerUrl } from '@/services/hubClient'
 import {
   makeHubScopeKey,
   useHubConnectionStore,
   type HubServerProfile
 } from '@/store/hubConnectionStore'
+import { UnifiedDeviceManager } from './UnifiedDeviceManager'
 
 export interface ServerConnectionPanelProps {
   readonly compact?: boolean
@@ -112,8 +112,6 @@ export function ServerConnectionPanel({
   const probeProfile = useHubConnectionStore((s) => s.probeProfile)
   const pairWithServer = useHubConnectionStore((s) => s.pairWithServer)
   const loginWithPassword = useHubConnectionStore((s) => s.loginWithPassword)
-  const refreshAuthDirectory = useHubConnectionStore((s) => s.refreshAuthDirectory)
-  const revokeManagedDevice = useHubConnectionStore((s) => s.revokeManagedDevice)
   const logoutCurrentUser = useHubConnectionStore((s) => s.logoutCurrentUser)
   const requestSwitchTarget = useHubConnectionStore((s) => s.requestSwitchTarget)
   const confirmPendingSwitch = useHubConnectionStore((s) => s.confirmPendingSwitch)
@@ -140,17 +138,25 @@ export function ServerConnectionPanel({
   const [deviceName, setDeviceName] = useState('BotArk Web 浏览器')
   const [pairingError, setPairingError] = useState<string | null>(null)
   const [pairingBusy, setPairingBusy] = useState(false)
-  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null)
   const autoProbedSameOriginRef = useRef(false)
+  const webBuildCommit =
+    typeof __BOTARK_BUILD_COMMIT__ === 'string' && __BOTARK_BUILD_COMMIT__.trim()
+      ? __BOTARK_BUILD_COMMIT__.trim()
+      : null
 
   // When served by a same-origin Hub proxy (e.g. http://127.0.0.1:18842 or HTTPS),
   // auto-detect and probe it once when no profile exists yet, without blocking manual servers.
   useEffect(() => {
     if (autoProbedSameOriginRef.current || !sameOriginUrl) return
     autoProbedSameOriginRef.current = true
-    const existing = useHubConnectionStore
-      .getState()
-      .profiles.find((p) => p.endpointUrl === sameOriginUrl)
+    const normalizedSameOrigin = normalizeServerUrl(sameOriginUrl)
+    const canonicalSameOrigin = normalizedSameOrigin.ok
+      ? normalizedSameOrigin.endpointUrl
+      : sameOriginUrl
+    const existing = useHubConnectionStore.getState().profiles.find((p) => {
+      const normalized = normalizeServerUrl(p.endpointUrl)
+      return (normalized.ok ? normalized.endpointUrl : p.endpointUrl) === canonicalSameOrigin
+    })
     if (existing) {
       if (existing.accounts.length === 0) {
         setPairingProfileId(existing.id)
@@ -503,7 +509,7 @@ export function ServerConnectionPanel({
 
                   {/* Health & Handshake Metadata */}
                   {profile.hubId && (
-                    <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl bg-sunken px-3 py-2 text-[11.5px] sm:grid-cols-4">
+                    <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl bg-sunken px-3 py-2 text-[11.5px] sm:grid-cols-5">
                       <div>
                         <span className="block text-[10.5px] text-ink-muted">Hub 标识</span>
                         <span className="font-mono font-medium text-ink">{profile.hubId}</span>
@@ -537,6 +543,18 @@ export function ServerConnectionPanel({
                         <span className="inline-flex items-center gap-1 font-medium text-ink">
                           <Clock3 className="size-3 text-ink-muted" aria-hidden />
                           {formatClockOffset(profile.clockOffsetMs)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[10.5px] text-ink-muted">构建版本</span>
+                        <span
+                          data-testid="hub-build-commit"
+                          className="font-mono font-medium text-ink"
+                        >
+                          {profile.hubVersion ?? '0.27.0'}
+                          {(profile.buildCommit || webBuildCommit)
+                            ? ` · ${profile.buildCommit || webBuildCommit}`
+                            : ''}
                         </span>
                       </div>
                     </div>
@@ -843,87 +861,11 @@ export function ServerConnectionPanel({
                             </div>
 
                             {isCurrent && (authMe || authDevices.length > 0) && (
-                              <div
-                                data-testid="auth-devices-section"
-                                className="space-y-2 rounded-lg border border-line bg-main/90 p-2.5 text-[11.5px]"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="inline-flex items-center gap-1 font-semibold text-ink">
-                                    <Smartphone className="size-3.5 text-ink-muted" aria-hidden />
-                                    跨端登录设备（{authDevices.length}）
-                                  </span>
-                                  <button
-                                    type="button"
-                                    data-testid="refresh-auth-devices-btn"
-                                    onClick={() => void refreshAuthDirectory()}
-                                    className="inline-flex items-center gap-1 text-[11px] text-ink-muted hover:text-ink"
-                                  >
-                                    <RefreshCw className="size-3" aria-hidden />
-                                    刷新设备
-                                  </button>
-                                </div>
-                                <ul className="space-y-1.5" data-testid="auth-devices-list">
-                                  {[...authDevices]
-                                    .sort((a, b) => {
-                                      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
-                                      if ((a.status === 'active') !== (b.status === 'active')) {
-                                        return a.status === 'active' ? -1 : 1
-                                      }
-                                      return (b.lastSeenAtMs ?? 0) - (a.lastSeenAtMs ?? 0)
-                                    })
-                                    .slice(0, 6)
-                                    .map((dev) => (
-                                    <li
-                                      key={dev.deviceId}
-                                      className="flex items-center justify-between gap-2 rounded-lg bg-canvas px-2 py-1.5"
-                                    >
-                                      <div className="min-w-0">
-                                        <div className="flex items-center gap-1.5">
-                                          <span className="truncate font-medium text-ink">
-                                            {dev.deviceName}
-                                          </span>
-                                          <span className="text-[11px] text-ink-muted">
-                                            {dev.platform}
-                                          </span>
-                                          {dev.isCurrent && (
-                                            <span className="text-[11px] text-ink-secondary">
-                                              · 本机
-                                            </span>
-                                          )}
-                                          {dev.status === 'active' ? (
-                                            <span className="text-[11px] text-ink-muted">
-                                              · 有效
-                                            </span>
-                                          ) : (
-                                            <span className="rounded-full bg-status-error/10 px-1.5 py-0.5 text-[10px] font-medium text-status-error-ink">
-                                              {dev.status === 'revoked' ? '已吊销' : '已过期'}
-                                            </span>
-                                          )}
-                                        </div>
-                                        <p className="truncate font-mono text-[10px] text-ink-faint">
-                                          {dev.deviceId}
-                                        </p>
-                                      </div>
-                                      {!dev.isCurrent && dev.status === 'active' && (
-                                        <Button
-                                          size="sm"
-                                          variant="secondary"
-                                          disabled={revokingDeviceId === dev.deviceId}
-                                          data-testid={`revoke-remote-device-${dev.deviceId}`}
-                                          className="text-status-error-ink"
-                                          onClick={() => {
-                                            setRevokingDeviceId(dev.deviceId)
-                                            void revokeManagedDevice(dev.deviceId).finally(() =>
-                                              setRevokingDeviceId(null)
-                                            )
-                                          }}
-                                        >
-                                          吊销
-                                        </Button>
-                                      )}
-                                    </li>
-                                  ))}
-                                </ul>
+                              <div data-testid="auth-devices-section" className="pt-1">
+                                <UnifiedDeviceManager
+                                  compact={compact}
+                                  onLogoutCurrent={() => void logoutCurrentUser()}
+                                />
                               </div>
                             )}
                           </div>

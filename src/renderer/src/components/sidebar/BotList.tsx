@@ -2,16 +2,17 @@ import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useMemo, useRef, useState, type DragEvent } from 'react'
 import { ChevronRight, MoreHorizontal, Pencil, Plus, Sparkles, Trash2, Users, UsersRound } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
+import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import { buildBotRouteKey } from '@shared/richMessage'
+import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { ArkProjectStackSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
-import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { formatConversationPreviewText } from '@/lib/hubMessageParser'
 import { useOverlayLock } from '@/lib/overlay'
-import { isKnownPlatformId, resolveExecutionBadge } from '@/lib/platformCapabilities'
+import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { moveBetweenBotRows } from '@/lib/rowNavigation'
 import { getBotStatus, lastMessage } from '@/lib/selectors'
 import { isGroupChatBot } from '@/lib/sidebarSections'
@@ -665,15 +666,18 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                     : isKnownPlatformId(primaryBotParticipant?.platformId)
                       ? primaryBotParticipant.platformId
                       : 'grok'
-                  const execBadge =
+                  const availability =
                     conv.kind === 'dm'
-                      ? resolveExecutionBadge({
-                          platformId,
-                          isElectron,
-                          hubLocality: dirEntry?.locality,
-                          hubOnlineStatus: dirEntry?.onlineStatus,
-                          nodes: hubScope.nodes
-                        })
+                      ? dirEntry
+                        ? resolveHubBotAvailability({
+                            bot: dirEntry,
+                            nodes: hubScope.nodes
+                          })
+                        : resolveBotAvailability({
+                            providerId: platformId,
+                            providerAuthState: 'unauthenticated',
+                            nodeHealth: 'offline'
+                          })
                       : null
                   const selected =
                     activeSurface === 'hub-conversation' &&
@@ -699,13 +703,15 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                             seed={routeKey ?? conv.conversationId}
                             platformId={platformId}
                             status={
-                              execBadge?.kind === 'node_offline'
+                              availability && !availability.isAvailable
                                 ? 'offline'
                                 : dirEntry?.onlineStatus === 'busy'
                                   ? 'busy'
                                   : 'online'
                             }
-                            isWorking={dirEntry?.onlineStatus === 'busy'}
+                            isWorking={
+                              Boolean(availability?.isAvailable) && dirEntry?.onlineStatus === 'busy'
+                            }
                             followPointer
                             size="md"
                             ringClassName="ring-canvas"
@@ -731,16 +737,12 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                             <span className="min-w-0 flex-1 truncate text-[13.5px] leading-5 font-medium text-ink">
                               {conv.title}
                             </span>
-                            {execBadge ? (
-                              execBadge.kind === 'node_offline' ? (
-                                <span className="shrink-0 rounded-full bg-status-error/10 px-1.5 py-0.2 text-[9.5px] leading-3.5 font-medium text-status-error-ink">
-                                  {execBadge.compactLabel}
-                                </span>
-                              ) : (
-                                <span className="shrink-0 text-[10.5px] text-ink-muted">
-                                  {execBadge.compactLabel}
-                                </span>
-                              )
+                            {availability ? (
+                              <BotAvailabilityBadge
+                                resolution={availability}
+                                variant="compact"
+                                className="shrink-0"
+                              />
                             ) : (
                               <span className="shrink-0 text-[10.5px] text-ink-muted">
                                 {conv.kind === 'delegation' ? '协作' : '群聊'}

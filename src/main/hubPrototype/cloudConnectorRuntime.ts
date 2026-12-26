@@ -31,6 +31,13 @@ import {
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
 import { connect as netConnect } from 'node:net'
 import type { Duplex } from 'node:stream'
+import type {
+  AutonomousDelegationToolsEngine,
+  CancelParallelBatchInput,
+  CancelParallelTaskInput,
+  DelegateParallelToolInput,
+  RetryParallelTaskInput
+} from './autonomousDelegationTools.ts'
 import { ADAPTER_CAPABILITIES } from '../../adapters/capabilities.ts'
 import {
   evaluateCommand,
@@ -1858,6 +1865,7 @@ function decodeSegment(raw: string): string {
 export interface CloudConnectorRouteHandlerOptions {
   store: HubStore
   runtime: CloudConnectorRuntime
+  autonomousDelegation?: AutonomousDelegationToolsEngine
   requireReplayHeaders?: boolean
   now?: () => number
 }
@@ -2112,6 +2120,106 @@ export function createCloudConnectorRouteHandler(
       return true
     }
 
+    // 12. Autonomous Friend Discovery & Parallel Collaboration Tool Routes (RHEA-656 + RHEA-660)
+    const autonomous = options.autonomousDelegation
+    if (autonomous) {
+      if (method === 'GET' && pathname === '/api/hub/v1/friends/discover') {
+        const { ctx } = authenticate(req, 'sync:read')
+        const rawCallerProvider = url.searchParams.get('callerProviderId')?.trim() || 'dot'
+        if (!Object.hasOwn(tiers, rawCallerProvider)) {
+          throw new HubError('INVALID_INPUT', `Unsupported callerProviderId: ${rawCallerProvider}`, 400)
+        }
+        const rawFilterProvider = url.searchParams.get('providerId')?.trim() || undefined
+        if (rawFilterProvider && !Object.hasOwn(tiers, rawFilterProvider)) {
+          throw new HubError('INVALID_INPUT', `Unsupported providerId filter: ${rawFilterProvider}`, 400)
+        }
+        const callerBotId = url.searchParams.get('callerBotId')?.trim() || ctx.actorId
+        const callerRoute: BotRouteTuple = {
+          hubId: runtime.vault.hubId,
+          providerId: rawCallerProvider as HubPlatformId,
+          accountId: ctx.accountId ?? ctx.actorId,
+          botId: callerBotId
+        }
+        const rawCapability = url.searchParams.get('capability')?.trim() || undefined
+        const discovered = autonomous.discoverFriends(ctx, callerRoute, {
+          query: url.searchParams.get('query') ?? undefined,
+          providerId: rawFilterProvider as HubPlatformId | undefined,
+          capability: rawCapability as Parameters<AutonomousDelegationToolsEngine['discoverFriends']>[2] extends infer T
+            ? T extends { capability?: infer C }
+              ? C
+              : never
+            : never,
+          onlyOnline: url.searchParams.get('onlyOnline') === 'true',
+          onlyDelegatable: url.searchParams.get('onlyDelegatable') === 'true'
+        })
+        sendJson(res, 200, { ok: true, ...discovered })
+        return true
+      }
+
+      if (method === 'POST' && pathname === '/api/hub/v1/friends/delegate-parallel') {
+        const { ctx } = authenticate(req, 'sync:write')
+        enforceReplay(req, ctx)
+        const body = await readJsonBody(req)
+        const snapshot = await autonomous.delegateParallel(
+          ctx,
+          body as unknown as DelegateParallelToolInput,
+          { verifiedHumanTurnTrigger: true }
+        )
+        sendJson(res, 201, { ok: true, batch: snapshot })
+        return true
+      }
+
+      const batchStatusMatch = /^\/api\/hub\/v1\/friends\/batches\/([^/]+)$/.exec(pathname)
+      if (method === 'GET' && batchStatusMatch) {
+        const { ctx } = authenticate(req, 'sync:read')
+        const batchId = decodeURIComponent(batchStatusMatch[1]!)
+        const snapshot = autonomous.getBatchStatus(ctx, batchId)
+        sendJson(res, 200, { ok: true, batch: snapshot })
+        return true
+      }
+
+      const taskRetryMatch = /^\/api\/hub\/v1\/friends\/batches\/([^/]+)\/tasks\/([^/]+)\/retry$/.exec(pathname)
+      if (method === 'POST' && taskRetryMatch) {
+        const { ctx } = authenticate(req, 'sync:write')
+        enforceReplay(req, ctx)
+        const body = await readJsonBody(req)
+        const snapshot = await autonomous.retryTask(ctx, {
+          ...(body as unknown as Omit<RetryParallelTaskInput, 'batchId' | 'taskId'>),
+          batchId: decodeURIComponent(taskRetryMatch[1]!),
+          taskId: decodeURIComponent(taskRetryMatch[2]!)
+        })
+        sendJson(res, 200, { ok: true, batch: snapshot })
+        return true
+      }
+
+      const taskCancelMatch = /^\/api\/hub\/v1\/friends\/batches\/([^/]+)\/tasks\/([^/]+)\/cancel$/.exec(pathname)
+      if (method === 'POST' && taskCancelMatch) {
+        const { ctx } = authenticate(req, 'sync:write')
+        enforceReplay(req, ctx)
+        const body = await readJsonBody(req)
+        const snapshot = autonomous.cancelTask(ctx, {
+          ...(body as unknown as Omit<CancelParallelTaskInput, 'batchId' | 'taskId'>),
+          batchId: decodeURIComponent(taskCancelMatch[1]!),
+          taskId: decodeURIComponent(taskCancelMatch[2]!)
+        })
+        sendJson(res, 200, { ok: true, batch: snapshot })
+        return true
+      }
+
+      const batchCancelMatch = /^\/api\/hub\/v1\/friends\/batches\/([^/]+)\/cancel$/.exec(pathname)
+      if (method === 'POST' && batchCancelMatch) {
+        const { ctx } = authenticate(req, 'sync:write')
+        enforceReplay(req, ctx)
+        const body = await readJsonBody(req)
+        const snapshot = autonomous.cancelBatch(ctx, {
+          ...(body as unknown as Omit<CancelParallelBatchInput, 'batchId'>),
+          batchId: decodeURIComponent(batchCancelMatch[1]!)
+        })
+        sendJson(res, 200, { ok: true, batch: snapshot })
+        return true
+      }
+    }
+
     return false
   }
 }
@@ -2125,6 +2233,7 @@ export interface UpstreamHubTarget {
 export interface CloudConnectorGatewayServerOptions {
   store: HubStore
   runtime: CloudConnectorRuntime
+  autonomousDelegation?: AutonomousDelegationToolsEngine
   /** Underlying `StandaloneHubServer` or `UserAuthGatewayServer` to wrap without modifying it. */
   upstreamHub: UpstreamHubTarget
   host?: string
@@ -2171,6 +2280,7 @@ export class CloudConnectorGatewayServer {
     this.routeHandler = createCloudConnectorRouteHandler({
       store: options.store,
       runtime: options.runtime,
+      autonomousDelegation: options.autonomousDelegation,
       requireReplayHeaders: options.requireReplayHeaders ?? false,
       now
     })

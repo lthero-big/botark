@@ -536,6 +536,8 @@ export interface UserAuthGatewayServerOptions {
   requireReplayHeaders?: boolean
   /** Explicit deployment label surfaced on `/health` (honest boundary marker). */
   deploymentMode?: string
+  /** Real short git build commit SHA surfaced on `/health` (never fabricated). */
+  buildCommit?: string
   now?: () => number
   /** Heartbeat freshness window (ms) for marking non-WS active devices as `online` vs `offline`. Default 120s. */
   onlineHeartbeatWindowMs?: number
@@ -723,6 +725,7 @@ export class UserAuthGatewayServer {
   private readonly allowSelfRegistration: boolean
   private readonly requireReplayHeaders: boolean
   private readonly deploymentMode: string
+  private readonly buildCommit?: string
   private readonly now: () => number
   private readonly onlineHeartbeatWindowMs: number
   private readonly preAuthLimiter: RateLimiter
@@ -749,6 +752,7 @@ export class UserAuthGatewayServer {
     this.allowSelfRegistration = options.allowSelfRegistration ?? false
     this.requireReplayHeaders = options.requireReplayHeaders ?? true
     this.deploymentMode = options.deploymentMode ?? 'isolated_single_user_test_lab'
+    this.buildCommit = options.buildCommit?.trim() || undefined
     this.now = options.now ?? Date.now
     this.onlineHeartbeatWindowMs = Math.max(
       1_000,
@@ -1043,6 +1047,7 @@ export class UserAuthGatewayServer {
     const baseHealth = this.hubServer.getHealthPayload(clientVersion)
     return {
       ...baseHealth,
+      ...(this.buildCommit ? { buildCommit: this.buildCommit } : {}),
       deploymentMode: this.deploymentMode,
       tlsEnabled: Boolean(this.tls),
       replayProtection: this.requireReplayHeaders,

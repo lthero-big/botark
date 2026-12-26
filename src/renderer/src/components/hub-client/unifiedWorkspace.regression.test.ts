@@ -472,8 +472,8 @@ describe('RHEA-654 Unified Workspace & AC-7 Zero-Regression Verification', () =>
     expect(inspectorContainer.textContent).toContain('架构评审群')
     expect(inspectorContainer.textContent).toContain('当前群成员')
     expect(inspectorContainer.textContent).toContain('同名已消歧')
-    expect(inspectorContainer.textContent).toContain('云端')
-    expect(inspectorContainer.textContent).toContain('节点离线')
+    expect(inspectorContainer.textContent).toContain('云端可用')
+    expect(inspectorContainer.textContent).toMatch(/未连接|等待本地节点/)
     expect(inspectorContainer.textContent).toContain('共享协作空间')
 
     // On-demand drawer opens server/security & directory outside the right panel

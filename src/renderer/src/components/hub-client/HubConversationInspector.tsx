@@ -4,7 +4,6 @@ import {
   ChevronRight,
   Eye,
   Lock,
-  MonitorOff,
   Server,
   ShieldAlert,
   Sparkles,
@@ -12,6 +11,7 @@ import {
   X
 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
+import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { Section } from '@/components/info/Section'
@@ -19,12 +19,14 @@ import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { cn } from '@/lib/cn'
-import { isElectron } from '@/lib/bridge'
-import { isKnownPlatformId, resolveExecutionBadge } from '@/lib/platformCapabilities'
+import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { selectBatchesForConversation, useParallelDelegationStore } from '@/store/parallelDelegationStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+import { BotAvailabilityBadge } from './BotAvailabilityBadge'
+import { ParallelDelegationInspectorSection } from './ParallelDelegationBatchCard'
 
 /**
  * Clean, collapsible right-side context inspector for Hub-synced group chats
@@ -66,6 +68,19 @@ export function HubConversationInspector() {
     if (!activeConvId || !scoped) return []
     return scoped.delegations.filter((d) => d.sourceConversationId === activeConvId)
   }, [activeConvId, scoped])
+
+  const parallelBatchesById = useParallelDelegationStore((s) => s.batchesById)
+  const parallelBatchIdsByConv = useParallelDelegationStore((s) => s.batchIdsByConversation)
+  const parallelBatches = useMemo(
+    () =>
+      activeConvId
+        ? selectBatchesForConversation(
+            { batchesById: parallelBatchesById, batchIdsByConversation: parallelBatchIdsByConv },
+            activeConvId
+          )
+        : [],
+    [activeConvId, parallelBatchesById, parallelBatchIdsByConv]
+  )
 
   if (!profile || !session || !scoped || !activeConvId) {
     return null
@@ -137,16 +152,18 @@ export function HubConversationInspector() {
                   : isKnownPlatformId(member.platformId)
                     ? member.platformId
                     : 'grok'
-                const execBadge = resolveExecutionBadge({
-                  platformId,
-                  isElectron,
-                  hubLocality: dirEntry?.locality,
-                  hubOnlineStatus: dirEntry?.onlineStatus,
-                  nodes: scoped.nodes
-                })
+                const availability = dirEntry
+                  ? resolveHubBotAvailability({
+                      bot: dirEntry,
+                      nodes: scoped.nodes
+                    })
+                  : resolveBotAvailability({
+                      providerId: platformId,
+                      providerAuthState: 'unauthenticated',
+                      nodeHealth: 'offline'
+                    })
                 const isDup = duplicateNames.has(member.displayName)
-                const isOffline = execBadge.kind === 'node_offline'
-                const status = isOffline
+                const status = !availability.isAvailable
                   ? 'offline'
                   : dirEntry?.onlineStatus === 'busy'
                     ? 'busy'
@@ -172,19 +189,11 @@ export function HubConversationInspector() {
                         <span className="truncate text-[13px] font-medium text-ink">
                           {member.displayName}
                         </span>
-                        {isOffline ? (
-                          <span
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-status-error/10 px-1.5 py-0.5 text-[10px] font-medium text-status-error-ink"
-                            title={execBadge.detail}
-                          >
-                            <MonitorOff className="size-2.5" aria-hidden />
-                            {execBadge.compactLabel}
-                          </span>
-                        ) : (
-                          <span className="shrink-0 text-[11px] text-ink-muted" title={execBadge.detail}>
-                            {execBadge.compactLabel}
-                          </span>
-                        )}
+                        <BotAvailabilityBadge
+                          resolution={availability}
+                          variant="compact"
+                          className="shrink-0"
+                        />
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-muted">
                         <span>
@@ -217,12 +226,13 @@ export function HubConversationInspector() {
         {/* Detailed Conversation-scoped Collaboration Traces (moved out of main chat header) */}
         <Section
           title="协作轨迹"
-          count={conversationDelegations.length || undefined}
+          count={conversationDelegations.length + parallelBatches.length || undefined}
           data-testid="inspector-delegations-section"
         >
-          {conversationDelegations.length === 0 ? (
+          <ParallelDelegationInspectorSection conversationId={activeConvId} />
+          {conversationDelegations.length === 0 && parallelBatches.length === 0 ? (
             <p className="text-[12px] text-ink-muted">暂无协作记录</p>
-          ) : (
+          ) : conversationDelegations.length === 0 ? null : (
             <ul className="divide-y divide-line">
               {conversationDelegations.map((del) => {
                 const expanded = expandedDelId === del.delegationId

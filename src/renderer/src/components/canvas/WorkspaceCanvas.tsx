@@ -1,18 +1,20 @@
 import { useCallback, useMemo, useState, type KeyboardEvent } from 'react'
 import { Check, ChevronDown, ChevronRight, Coffee, Globe, MonitorOff, Plus, Search, Send, Server, Users, Wifi, WifiOff } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
+import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import { buildBotRouteKey } from '@shared/richMessage'
+import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
+import { ParallelDelegationInspectorSection } from '@/components/hub-client/ParallelDelegationBatchCard'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { AccountAvatar, BotAvatar } from '@/components/ui/Avatar'
 import { ArkPromptSparkSvg, ArkRelayOrbSvg, ArkWorkspaceVaultSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/SegmentedControl'
-import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { formatConversationPreviewText } from '@/lib/hubMessageParser'
-import { isKnownPlatformId, resolveExecutionBadge } from '@/lib/platformCapabilities'
+import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { submitCanvasBrief, openCanvasSource } from './canvasNavigation'
 import { ArtifactsGallery } from './ArtifactsGallery'
@@ -248,14 +250,19 @@ function MultiSourceSyncOverviewCard() {
             const platformId: PlatformId = isKnownPlatformId(botP?.route?.providerId)
               ? botP.route.providerId
               : 'grok'
-            const execBadge = resolveExecutionBadge({
-              platformId,
-              isElectron,
-              hubLocality: dirBot?.locality,
-              hubOnlineStatus: dirBot?.onlineStatus,
-              nodes
-            })
-            const isOffline = execBadge.kind === 'node_offline'
+            const availability =
+              conv.kind === 'dm'
+                ? dirBot
+                  ? resolveHubBotAvailability({
+                      bot: dirBot,
+                      nodes
+                    })
+                  : resolveBotAvailability({
+                      providerId: platformId,
+                      providerAuthState: 'unauthenticated',
+                      nodeHealth: 'offline'
+                    })
+                : null
             return (
               <button
                 key={conv.conversationId}
@@ -267,21 +274,21 @@ function MultiSourceSyncOverviewCard() {
                   emoji=""
                   seed={routeKey ?? conv.conversationId}
                   platformId={platformId}
-                  status={isOffline ? 'offline' : 'online'}
+                  status={availability && !availability.isAvailable ? 'offline' : 'online'}
                   size="sm"
                   ringClassName="ring-main"
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
                     <span className="truncate text-[12.5px] font-semibold text-ink">{conv.title}</span>
-                    {isOffline ? (
-                      <span className="shrink-0 rounded-full bg-status-error/10 px-1.5 py-0.2 text-[9.5px] font-medium text-status-error-ink">
-                        {execBadge.label}
-                      </span>
+                    {availability ? (
+                      <BotAvailabilityBadge
+                        resolution={availability}
+                        variant="compact"
+                        className="shrink-0"
+                      />
                     ) : (
-                      <span className="shrink-0 text-[10.5px] text-ink-muted">
-                        {conv.kind === 'group' ? '群聊' : execBadge.compactLabel}
-                      </span>
+                      <span className="shrink-0 text-[10.5px] text-ink-muted">群聊</span>
                     )}
                   </div>
                   <p className="mt-0.5 truncate text-[11px] text-ink-muted">
@@ -296,6 +303,11 @@ function MultiSourceSyncOverviewCard() {
       )}
 
       {/* Detailed collaboration traces moved to Workbench alongside right inspector */}
+      {hubScope?.activeConversationId && (
+        <div className="mt-3">
+          <ParallelDelegationInspectorSection conversationId={hubScope.activeConversationId} />
+        </div>
+      )}
       {recentDelegations.length > 0 && (
         <div className="mt-3 border-t border-line pt-2.5" data-testid="workspace-delegations-list">
           <p className="mb-1.5 text-[11.5px] font-medium text-ink-muted">

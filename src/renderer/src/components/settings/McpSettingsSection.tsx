@@ -825,8 +825,8 @@ function McpScopeSettings({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-ink-muted">
-                    <span className="truncate font-mono">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-[12px] text-ink-muted">
+                    <span className="min-w-0 max-w-full break-all font-mono">
                       {srv.command
                         ? `${srv.command} ${formatArgsText(srv.args ?? [])}`.trim()
                         : srv.url}

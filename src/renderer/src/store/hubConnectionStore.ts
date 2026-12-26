@@ -104,6 +104,7 @@ export interface HubServerProfile {
   readonly wsUrl: string
   readonly hubId: string | null
   readonly hubVersion: string | null
+  readonly buildCommit?: string | null
   readonly protocolVersion: string | null
   readonly minClientVersion: string | null
   readonly compatibility: HubHealthCompatibility | null
@@ -925,6 +926,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   wsUrl: result.wsUrl,
                   hubId: result.hubId,
                   hubVersion: result.hubVersion,
+                  buildCommit: result.buildCommit ?? p.buildCommit ?? null,
                   protocolVersion: result.protocolVersion,
                   minClientVersion: result.minClientVersion,
                   compatibility: result.compatibility,

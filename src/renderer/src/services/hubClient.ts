@@ -28,6 +28,7 @@ export interface HubHealthProbeResult {
   readonly wsUrl: string
   readonly hubId: string
   readonly hubVersion: string
+  readonly buildCommit?: string
   readonly protocolVersion: string
   readonly minClientVersion: string
   readonly capabilities: readonly string[]
@@ -521,11 +522,17 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
       : undefined
   const userAuthEnabled = Boolean(authMeta?.['enabled'])
 
+  const buildCommit =
+    typeof raw['buildCommit'] === 'string' && raw['buildCommit'].trim()
+      ? raw['buildCommit'].trim()
+      : undefined
+
   return {
     endpointUrl: normalized.endpointUrl,
     wsUrl,
     hubId: handshake.hubId,
     hubVersion: handshake.hubVersion,
+    ...(buildCommit ? { buildCommit } : {}),
     protocolVersion: handshake.protocolVersion,
     minClientVersion: handshake.minClientVersion,
     capabilities: handshake.capabilities ?? [],

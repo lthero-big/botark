@@ -4,7 +4,6 @@ import {
   KeyRound,
   Lock,
   LogOut,
-  MonitorOff,
   Radio,
   RefreshCw,
   Send,
@@ -15,8 +14,10 @@ import {
   UserCheck,
   Users
 } from 'lucide-react'
+import { resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
 import type { BotIdentityBadge } from '@shared/richMessage'
+import { BotAvailabilityBadge } from './BotAvailabilityBadge'
 import { BotIdentityHeader } from '@/components/rich/BotIdentityHeader'
 import { Button } from '@/components/ui/Button'
 import {
@@ -302,8 +303,10 @@ export function LunaGovernanceInspector({
               {discovery.friends.map((friend) => {
                 const { bot, routeKey } = friend
                 const isDup = friend.isDuplicateName
-                const isLocalOffline =
-                  bot.locality === 'desktop_local_node' && bot.onlineStatus !== 'online'
+                const availability = resolveHubBotAvailability({
+                  bot,
+                  nodes: scoped.nodes
+                })
                 const identity: BotIdentityBadge = {
                   botDisplayName: bot.displayName,
                   accountAlias: bot.accountAlias || bot.route.accountId,
@@ -331,18 +334,7 @@ export function LunaGovernanceInspector({
                     <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-muted">
                       <span>{friend.relationshipLabel}</span>
                       <span aria-hidden>·</span>
-                      {bot.locality === 'desktop_local_node' ? (
-                        isLocalOffline ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-status-error/12 px-2 py-0.5 font-medium text-status-error-ink">
-                            <MonitorOff className="size-3" aria-hidden />
-                            桌面节点离线
-                          </span>
-                        ) : (
-                          <span>桌面节点在线</span>
-                        )
-                      ) : (
-                        <span>云端可用</span>
-                      )}
+                      <BotAvailabilityBadge resolution={availability} variant="compact" />
                       {bot.capabilities.length > 0 && (
                         <>
                           <span aria-hidden>·</span>
