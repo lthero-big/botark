@@ -174,6 +174,7 @@ export interface BotHubState {
   settingsOpen: boolean
   settingsTab:
     | 'overview'
+    | 'server-connection'
     | 'bot-connections'
     | 'general'
     | 'muse-accounts'
@@ -243,6 +244,7 @@ export interface BotHubState {
     open: boolean,
     tab?:
       | 'overview'
+      | 'server-connection'
       | 'bot-connections'
       | 'general'
       | 'muse-accounts'
