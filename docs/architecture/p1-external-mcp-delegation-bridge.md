@@ -24,12 +24,12 @@
 
 ### 1.2 现有实现升级为「独立 Hub + 多 Bot 外部 MCP」的 6 项核心缺口
 
-1. **强耦合桌面 Electron 进程**：`dispatchIpc.ts:3`、`dispatchStore.ts:2`、`dispatchAuditLog.ts:3`、`cloudflaredTunnel.ts:5` 直接导入 `electron`（`app` / `BrowserWindow` / `dialog` / `ipcMain`），关闭桌面客户端即服务中断，无法由独立 Hub 持续提供服务。
+1. **强耦合桌面 Electron 进程**：`dispatchIpc.ts:4`、`dispatchStore.ts:2`、`dispatchAuditLog.ts:3`、`cloudflaredTunnel.ts:5` 直接导入 `electron`（`app` / `BrowserWindow` / `dialog` / `ipcMain`），关闭桌面客户端即服务中断，无法由独立 Hub 持续提供服务。
 2. **4 处 Grok 平台硬编码**：
-   - `src/shared/dispatchMcp.ts:21-24`：`DispatchAgentTarget` 仅有 `{ accountId, agentId }`，缺少 `platformId`；
-   - `src/main/mcp/dispatchIpc.ts:518, 625, 847`：硬编码调用 `listGrokAgentsForAccounts`、`runDelegatedGrokTask`、`listGrokAccountIds`；
-   - `src/main/mcp/dispatchServer.ts:751`：写入 `ActiveRunsRegistry` 时硬编码 `platformId: 'grok'`；
-   - `src/main/mcp/dispatchServer.ts:819` 及 `src/shared/dispatchMcp.ts:18`：错误文案与引导指令均写死 Grok。
+   - `src/shared/dispatchMcp.ts:19-22`：`DispatchAgentTarget` 仅有 `{ accountId, agentId }`，缺少 `platformId`；
+   - `src/main/mcp/dispatchIpc.ts:554, 673, 859, 895`：硬编码调用 `listGrokAgentsForAccounts`、`runDelegatedGrokTask`、`listGrokAccountIds`；
+   - `src/main/mcp/dispatchServer.ts:815`：写入 `ActiveRunsRegistry` 时硬编码 `platformId: 'grok'`；
+   - `src/main/mcp/dispatchServer.ts:865` 及 `src/shared/dispatchMcp.ts:16`：错误文案与引导指令均写死 Grok。
 3. **缺少标准 OAuth 2.1 + RFC 9728 发现**：当前仅支持手动复制静态 Bearer Token（无 `expiresAtMs` 自动过期，无 `/.well-known/oauth-protected-resource` 与 RFC 8707 `resource` 受众校验），难以免密对接现代远程 MCP 官方客户端（ChatGPT / Claude / Gemini OAuth 流程）。
 4. **缺少完整委派生命周期语义**：无独立 `cancel_delegation`（现有 `stop_run` 归属 `manage` 且默认拒绝）、无有限追问 `follow_up_delegation`、无流式中间态 `partial_result`、无私聊回传记录 `dm_return`，且无法诚实区分「远端已取消」与「仅中止本地等待」。
 5. **缺少外部入口级防循环、幂等与限流**：缺少 `correlation_chain` 环路/自调用/深度校验、`idempotency_key` 防重试双发、速率与字符预算限额，以及入参级敏感凭据拦截。

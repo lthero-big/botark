@@ -225,7 +225,7 @@ export interface RunningExternalMcpServer {
   readonly auditLog: ExternalAuditLog
   readonly dmDeliveries: readonly ExternalDmDeliveryRecord[]
   abortCredential(credentialId: string): void
-  abortDevice(deviceId: string): void
+  abortDevice(tenantId: string, deviceId: string): void
   close(): Promise<void>
 }
 
@@ -319,11 +319,14 @@ export async function startExternalMcpDelegationServer(
   const idempotency = deps.idempotency ?? new ExternalIdempotencyStore()
 
   const records = new Map<string, ExternalDelegationRecord>()
+  /** Tree-wide follow-up counter keyed by `rootRequestId` to block chained follow-up cap bypass. */
+  const rootFollowUpCounts = new Map<string, number>()
   const dmDeliveries: ExternalDmDeliveryRecord[] = []
   const inFlight = new Map<
     string,
     {
       controller: AbortController
+      tenantId: string
       credentialId: string
       deviceId: string
       cancelledByCaller: boolean
@@ -333,6 +336,9 @@ export async function startExternalMcpDelegationServer(
   const revokedDevices = new Set<string>()
   const revocationWaiters = new Map<string, Set<() => void>>()
   let closed = false
+
+  const tenantDeviceKey = (tenantId: string, deviceId: string): string => `${tenantId.trim()}\0${deviceId.trim()}`
+  const followUpCountForRoot = (rootRequestId: string): number => rootFollowUpCounts.get(rootRequestId) ?? 0
 
   const emitAudit = (entry: ExternalMcpAuditInput): void => {
     try {
@@ -345,7 +351,7 @@ export async function startExternalMcpDelegationServer(
   const isPrincipalRevoked = (p: ExternalMcpPrincipal): boolean => {
     return (
       revokedCredentials.has(p.credentialId) ||
-      revokedDevices.has(p.deviceId) ||
+      revokedDevices.has(tenantDeviceKey(p.tenantId, p.deviceId)) ||
       !deps.tokenStore.isPrincipalActive(p.tokenId, p.credentialId)
     )
   }
@@ -378,11 +384,14 @@ export async function startExternalMcpDelegationServer(
     notifyRevocationKey(`cred:${credentialId}`)
   }
 
-  const abortDevice = (deviceId: string): void => {
-    revokedDevices.add(deviceId)
-    approvals.cancelForDevice(deviceId)
+  const abortDevice = (tenantId: string, deviceId: string): void => {
+    const normalizedTenant = tenantId.trim()
+    const normalizedDevice = deviceId.trim()
+    const compositeKey = tenantDeviceKey(normalizedTenant, normalizedDevice)
+    revokedDevices.add(compositeKey)
+    approvals.cancelForDevice(normalizedTenant, normalizedDevice)
     for (const [reqId, flight] of inFlight) {
-      if (flight.deviceId !== deviceId) continue
+      if (flight.tenantId !== normalizedTenant || flight.deviceId !== normalizedDevice) continue
       flight.controller.abort()
       const rec = records.get(reqId)
       if (rec && (rec.status === 'running' || rec.status === 'queued' || rec.status === 'pending_approval')) {
@@ -392,7 +401,7 @@ export async function startExternalMcpDelegationServer(
         rec.updatedAtMs = Date.now()
       }
     }
-    notifyRevocationKey(`dev:${deviceId}`)
+    notifyRevocationKey(`dev:${compositeKey}`)
   }
 
   const getOwnedRecord = (
@@ -479,11 +488,12 @@ export async function startExternalMcpDelegationServer(
       attribution_label: `${botDescriptor.name} (${target.platformId})`
     }
 
+    const rootRequestId = parentRecord ? parentRecord.rootRequestId : requestId
     const record: ExternalDelegationRecord = {
       requestId,
-      rootRequestId: parentRecord ? parentRecord.rootRequestId : requestId,
+      rootRequestId,
       ...(parentRecord ? { parentRequestId: parentRecord.requestId } : {}),
-      followUpCount: 0,
+      followUpCount: followUpCountForRoot(rootRequestId),
       maxFollowUps,
       owner: {
         tenantId: principal.tenantId,
@@ -619,15 +629,16 @@ export async function startExternalMcpDelegationServer(
     }
 
     if (parentRecord) {
-      if (parentRecord.followUpCount >= parentRecord.maxFollowUps) {
+      const currentTreeCount = followUpCountForRoot(parentRecord.rootRequestId)
+      if (currentTreeCount >= parentRecord.maxFollowUps) {
         record.status = 'denied'
         record.phase = 'denied'
-        record.error = `Reached the maximum of ${parentRecord.maxFollowUps} follow-up(s) for delegation ${parentRecord.requestId}.`
+        record.error = `Reached the maximum of ${parentRecord.maxFollowUps} follow-up(s) for delegation tree ${parentRecord.rootRequestId}.`
         record.updatedAtMs = Date.now()
         if (idempotencyScopeKey) idempotency.remove(idempotencyScopeKey)
         emitAudit({
           ...auditBase,
-          summary: 'Follow-up limit reached during concurrent approval',
+          summary: 'Follow-up limit reached during concurrent or chained approval',
           decision: 'rate_limited',
           outcome: 'error',
           errorCode: 'follow_up_limit_reached'
@@ -642,8 +653,16 @@ export async function startExternalMcpDelegationServer(
           true
         )
       }
-      parentRecord.followUpCount += 1
+      const nextCount = currentTreeCount + 1
+      rootFollowUpCounts.set(parentRecord.rootRequestId, nextCount)
+      parentRecord.followUpCount = nextCount
       parentRecord.updatedAtMs = Date.now()
+      record.followUpCount = nextCount
+      const rootRec = records.get(parentRecord.rootRequestId)
+      if (rootRec) {
+        rootRec.followUpCount = nextCount
+        rootRec.updatedAtMs = Date.now()
+      }
     }
 
     record.status = 'running'
@@ -653,6 +672,7 @@ export async function startExternalMcpDelegationServer(
     const controller = new AbortController()
     const flight = {
       controller,
+      tenantId: principal.tenantId,
       credentialId: principal.credentialId,
       deviceId: principal.deviceId,
       cancelledByCaller: false
@@ -664,7 +684,7 @@ export async function startExternalMcpDelegationServer(
       wakeRevoked = resolve
     })
     const credKey = `cred:${principal.credentialId}`
-    const devKey = `dev:${principal.deviceId}`
+    const devKey = `dev:${tenantDeviceKey(principal.tenantId, principal.deviceId)}`
     for (const k of [credKey, devKey]) {
       let set = revocationWaiters.get(k)
       if (!set) {
@@ -1036,7 +1056,7 @@ export async function startExternalMcpDelegationServer(
         }
       }
 
-      const rateKey = `${principal.credentialId}:${principal.deviceId}`
+      const rateKey = `${principal.tenantId}:${principal.credentialId}:${principal.deviceId}`
       const rateCheck = rateLimiter.consume(rateKey, ctx.totalChars)
       if (!rateCheck.ok) {
         emitAudit({
@@ -1089,6 +1109,7 @@ export async function startExternalMcpDelegationServer(
         emitAudit({ ...auditBase, requestId, decision: 'out_of_scope', outcome: 'error', errorCode: 'not_found' })
         return jsonToolResult({ request_id: requestId, status: 'not_found', error: 'Delegation not found or outside caller scope.' }, true)
       }
+      const followUpsUsed = followUpCountForRoot(record.rootRequestId)
       emitAudit({ ...auditBase, requestId, targetBotId: record.botId, decision: 'allow', outcome: 'ok' })
       return jsonToolResult({
         request_id: record.requestId,
@@ -1099,9 +1120,9 @@ export async function startExternalMcpDelegationServer(
         delivery: record.delivery,
         has_partial_result: Boolean(record.partialResult),
         ...(record.partialResult ? { partial_result: record.partialResult } : {}),
-        follow_ups_used: record.followUpCount,
+        follow_ups_used: followUpsUsed,
         max_follow_ups: record.maxFollowUps,
-        can_follow_up: record.status === 'completed' && record.approvalGranted && record.followUpCount < record.maxFollowUps,
+        can_follow_up: record.status === 'completed' && record.approvalGranted && followUpsUsed < record.maxFollowUps,
         ...(record.cancellationMode ? { cancellation_mode: record.cancellationMode } : {}),
         ...(record.error ? { error: record.error } : {}),
         updated_at_ms: record.updatedAtMs
@@ -1235,26 +1256,6 @@ export async function startExternalMcpDelegationServer(
           true
         )
       }
-      if (parent.followUpCount >= parent.maxFollowUps) {
-        emitAudit({
-          ...auditBase,
-          requestId: parentRequestId,
-          targetBotId: parent.botId,
-          summary: 'Follow-up limit reached',
-          decision: 'rate_limited',
-          outcome: 'error',
-          errorCode: 'follow_up_limit_reached'
-        })
-        return jsonToolResult(
-          {
-            error: 'follow_up_limit_reached',
-            max_follow_ups: parent.maxFollowUps,
-            message: `Reached the maximum of ${parent.maxFollowUps} follow-up(s) for delegation ${parentRequestId}.`
-          },
-          true
-        )
-      }
-
       const [descriptor] = await deps.router.listBots([parent.target])
       if (!descriptor) {
         return jsonToolResult({ error: 'bot_unavailable', message: 'Target bot is no longer available.' }, true)
@@ -1288,7 +1289,77 @@ export async function startExternalMcpDelegationServer(
         return jsonToolResult({ error: ctx.code, message: ctx.message }, true)
       }
 
-      const rateKey = `${principal.credentialId}:${principal.deviceId}`
+      const waitMs =
+        typeof args['wait_ms'] === 'number' && Number.isFinite(args['wait_ms'])
+          ? Math.max(0, Math.min(MAX_WAIT_MS, Math.floor(args['wait_ms'])))
+          : defaultWaitMs
+
+      // Check idempotency BEFORE follow-up cap and rate-limit quota so safe retries always replay cleanly.
+      const rawIdemKey = typeof args['idempotency_key'] === 'string' ? args['idempotency_key'].trim().slice(0, 128) : ''
+      let idemScopeKey: string | undefined
+      let idemPayloadHash: string | undefined
+      if (rawIdemKey) {
+        idemScopeKey = `${principal.tenantId}:${principal.accountId}:${principal.credentialId}:${parent.botId}:fu:${rawIdemKey}`
+        idemPayloadHash = sha256Hex(JSON.stringify({ parentRequestId, question: ctx.task }))
+        const idemCheck = idempotency.check(idemScopeKey, idemPayloadHash)
+        if (idemCheck.status === 'conflict') {
+          emitAudit({
+            ...auditBase,
+            requestId: parentRequestId,
+            targetBotId: parent.botId,
+            summary: 'Follow-up idempotency key reused with different payload',
+            decision: 'denied',
+            outcome: 'error',
+            errorCode: 'idempotency_conflict'
+          })
+          return jsonToolResult({ error: 'idempotency_conflict', message: 'idempotency_key reused with different follow-up payload.' }, true)
+        }
+        if (idemCheck.status === 'hit') {
+          const existing = getOwnedRecord(idemCheck.requestId, principal, scopeTargets)
+          if (existing) {
+            emitAudit({
+              ...auditBase,
+              requestId: existing.requestId,
+              targetBotId: parent.botId,
+              summary: 'Follow-up idempotent replay returned existing request',
+              decision: 'idempotent_replay',
+              outcome: 'ok'
+            })
+            return jsonToolResult({
+              request_id: existing.requestId,
+              parent_request_id: parentRequestId,
+              status: existing.status,
+              idempotent_replay: true,
+              attribution: existing.attribution,
+              ...(existing.result !== undefined ? { result: existing.result } : {}),
+              untrusted_data_notice: EXTERNAL_MCP_UNTRUSTED_NOTICE
+            })
+          }
+        }
+      }
+
+      const treeFollowUpsUsed = followUpCountForRoot(parent.rootRequestId)
+      if (treeFollowUpsUsed >= parent.maxFollowUps) {
+        emitAudit({
+          ...auditBase,
+          requestId: parentRequestId,
+          targetBotId: parent.botId,
+          summary: 'Follow-up limit reached for delegation tree',
+          decision: 'rate_limited',
+          outcome: 'error',
+          errorCode: 'follow_up_limit_reached'
+        })
+        return jsonToolResult(
+          {
+            error: 'follow_up_limit_reached',
+            max_follow_ups: parent.maxFollowUps,
+            message: `Reached the maximum of ${parent.maxFollowUps} follow-up(s) for delegation tree ${parent.rootRequestId}.`
+          },
+          true
+        )
+      }
+
+      const rateKey = `${principal.tenantId}:${principal.credentialId}:${principal.deviceId}`
       const rateCheck = rateLimiter.consume(rateKey, ctx.totalChars)
       if (!rateCheck.ok) {
         emitAudit({
@@ -1303,37 +1374,6 @@ export async function startExternalMcpDelegationServer(
           { error: rateCheck.code, retry_after_ms: rateCheck.retryAfterMs, message: 'Caller exceeded follow-up rate or budget limit.' },
           true
         )
-      }
-
-      const waitMs =
-        typeof args['wait_ms'] === 'number' && Number.isFinite(args['wait_ms'])
-          ? Math.max(0, Math.min(MAX_WAIT_MS, Math.floor(args['wait_ms'])))
-          : defaultWaitMs
-
-      const rawIdemKey = typeof args['idempotency_key'] === 'string' ? args['idempotency_key'].trim().slice(0, 128) : ''
-      let idemScopeKey: string | undefined
-      let idemPayloadHash: string | undefined
-      if (rawIdemKey) {
-        idemScopeKey = `${principal.tenantId}:${principal.accountId}:${principal.credentialId}:${parent.botId}:fu:${rawIdemKey}`
-        idemPayloadHash = sha256Hex(JSON.stringify({ parentRequestId, question: ctx.task }))
-        const idemCheck = idempotency.check(idemScopeKey, idemPayloadHash)
-        if (idemCheck.status === 'conflict') {
-          return jsonToolResult({ error: 'idempotency_conflict', message: 'idempotency_key reused with different follow-up payload.' }, true)
-        }
-        if (idemCheck.status === 'hit') {
-          const existing = getOwnedRecord(idemCheck.requestId, principal, scopeTargets)
-          if (existing) {
-            return jsonToolResult({
-              request_id: existing.requestId,
-              parent_request_id: parentRequestId,
-              status: existing.status,
-              idempotent_replay: true,
-              attribution: existing.attribution,
-              ...(existing.result !== undefined ? { result: existing.result } : {}),
-              untrusted_data_notice: EXTERNAL_MCP_UNTRUSTED_NOTICE
-            })
-          }
-        }
       }
 
       const followUpSnippets = parent.lastSummaryForFollowUp

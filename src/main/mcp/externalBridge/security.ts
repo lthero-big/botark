@@ -50,7 +50,8 @@ const HIGH_CONFIDENCE_SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----/i,
   /\beyJ[A-Za-z0-9+/=_-]{10,}\.[A-Za-z0-9+/=_-]{10,}(?:\.[A-Za-z0-9+/=_-]{6,})?\b/g,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi,
-  /\b(?:sk|pk|rk|ak|xai|xox[baprs]|ghp|gho|ghu|ghs|ghr|github_pat|glpat|hf|AIza)[-_][A-Za-z0-9_-]{8,}\b/g,
+  /\b(?:sk|pk|rk|ak|xai|xox[baprs]|ghp|gho|ghu|ghs|ghr|github_pat|glpat|hf)[-_][A-Za-z0-9_-]{8,}\b/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
   /\bAKIA[0-9A-Z]{16}\b/g
 ]
 
@@ -315,10 +316,12 @@ export function validateCorrelationChain(
     }
   }
 
-  const currentDepth =
+  const inferredDepth = Math.max(0, visited.size - (normalizedCaller ? 1 : 0))
+  const validIncomingDepth =
     typeof incoming?.depth === 'number' && Number.isInteger(incoming.depth) && incoming.depth >= 0
       ? incoming.depth
-      : Math.max(0, visited.size - (normalizedCaller ? 1 : 0))
+      : 0
+  const currentDepth = Math.max(inferredDepth, validIncomingDepth)
 
   if (currentDepth >= maxDepth) {
     return {
@@ -431,10 +434,14 @@ interface StoredScopedToken {
   revokedAtMs?: number
 }
 
+function tenantScopedKey(tenantId: string, entityId: string): string {
+  return `${tenantId.trim()}\0${entityId.trim()}`
+}
+
 /**
  * In-memory OAuth / Scoped Token registry enforcing Hub rev6 four-dimensional authorization:
- * globalAllowlist ∩ accountAllowlist ∩ deviceAllowlist ∩ tokenAllowlist, plus short TTL,
- * RFC 8707 audience binding, and instant token or lost-device revocation.
+ * globalAllowlist ∩ accountAllowlist(tenant, account) ∩ deviceAllowlist(tenant, device) ∩ tokenAllowlist,
+ * plus short TTL, RFC 8707 audience binding, and instant tenant-isolated token or lost-device revocation.
  */
 export class ExternalScopedTokenStore {
   private readonly tokens = new Map<string, StoredScopedToken>()
@@ -459,12 +466,12 @@ export class ExternalScopedTokenStore {
     this.globalAllowlist = sanitizeExternalTargets(targets)
   }
 
-  setAccountAllowlist(accountId: string, targets: readonly ExternalBotTarget[]): void {
-    this.accountAllowlists.set(accountId, sanitizeExternalTargets(targets))
+  setAccountAllowlist(tenantId: string, accountId: string, targets: readonly ExternalBotTarget[]): void {
+    this.accountAllowlists.set(tenantScopedKey(tenantId, accountId), sanitizeExternalTargets(targets))
   }
 
-  setDeviceAllowlist(deviceId: string, targets: readonly ExternalBotTarget[]): void {
-    this.deviceAllowlists.set(deviceId, sanitizeExternalTargets(targets))
+  setDeviceAllowlist(tenantId: string, deviceId: string, targets: readonly ExternalBotTarget[]): void {
+    this.deviceAllowlists.set(tenantScopedKey(tenantId, deviceId), sanitizeExternalTargets(targets))
   }
 
   issueToken(input: IssueScopedTokenInput): { tokenId: string; credentialId: string; bearerToken: string; expiresAtMs: number } {
@@ -500,23 +507,25 @@ export class ExternalScopedTokenStore {
     return entry.tokenSha256
   }
 
-  revokeDevice(deviceId: string): string[] {
-    this.revokedDevices.add(deviceId)
+  revokeDevice(tenantId: string, deviceId: string): string[] {
+    const normalizedTenant = tenantId.trim()
+    const normalizedDevice = deviceId.trim()
+    this.revokedDevices.add(tenantScopedKey(normalizedTenant, normalizedDevice))
     const revokedCredentials: string[] = []
     const now = this.now()
     for (const entry of this.tokens.values()) {
-      if (entry.deviceId !== deviceId) continue
+      if (entry.tenantId !== normalizedTenant || entry.deviceId !== normalizedDevice) continue
       if (entry.revokedAtMs === undefined) entry.revokedAtMs = now
       revokedCredentials.push(entry.tokenSha256)
     }
     return revokedCredentials
   }
 
-  resolveEffectiveBots(entry: Pick<StoredScopedToken, 'accountId' | 'deviceId' | 'allowedBots'>): ExternalBotTarget[] {
+  resolveEffectiveBots(entry: Pick<StoredScopedToken, 'tenantId' | 'accountId' | 'deviceId' | 'allowedBots'>): ExternalBotTarget[] {
     return intersectExternalTargets(
       this.globalAllowlist,
-      this.accountAllowlists.get(entry.accountId),
-      this.deviceAllowlists.get(entry.deviceId),
+      this.accountAllowlists.get(tenantScopedKey(entry.tenantId, entry.accountId)),
+      this.deviceAllowlists.get(tenantScopedKey(entry.tenantId, entry.deviceId)),
       entry.allowedBots
     )
   }
@@ -529,7 +538,7 @@ export class ExternalScopedTokenStore {
 
     for (const entry of this.tokens.values()) {
       if (!constantTimeHashEqual(suppliedHash, entry.tokenSha256)) continue
-      if (this.revokedDevices.has(entry.deviceId)) {
+      if (this.revokedDevices.has(tenantScopedKey(entry.tenantId, entry.deviceId))) {
         return { status: 'revoked', tokenId: entry.id, tokenLabel: entry.label, reason: 'device_revoked' }
       }
       if (entry.revokedAtMs !== undefined) {
@@ -568,7 +577,7 @@ export class ExternalScopedTokenStore {
     if (!entry) return false
     if (entry.tokenSha256 !== credentialId) return false
     if (entry.revokedAtMs !== undefined) return false
-    if (this.revokedDevices.has(entry.deviceId)) return false
+    if (this.revokedDevices.has(tenantScopedKey(entry.tenantId, entry.deviceId))) return false
     if (this.now() >= entry.expiresAtMs) return false
     return true
   }
@@ -773,9 +782,13 @@ export class ExternalApprovalCoordinator {
     }
   }
 
-  cancelForDevice(deviceId: string): void {
+  cancelForDevice(tenantId: string, deviceId: string): void {
+    const normalizedTenant = tenantId.trim()
+    const normalizedDevice = deviceId.trim()
     for (const [id, entry] of [...this.pending.entries()]) {
-      if (entry.view.deviceId === deviceId) this.settle(id, 'revoked')
+      if (entry.view.tenantId === normalizedTenant && entry.view.deviceId === normalizedDevice) {
+        this.settle(id, 'revoked')
+      }
     }
   }
 

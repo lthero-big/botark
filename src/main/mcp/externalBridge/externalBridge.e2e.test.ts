@@ -301,12 +301,13 @@ describe('External Multi-Bot MCP Delegation Bridge (E2E over Streamable HTTP)', 
     expect(finalResult['untrusted_data_notice']).toBeTruthy()
     expect(server.dmDeliveries).toHaveLength(1)
 
-    // 4. Bounded follow-up #1 succeeds (needs approval), follow-up #2 hits maxFollowUps=1 limit.
+    // 4. Bounded follow-up #1 succeeds (needs approval); both direct follow-up #2 and chained follow-up on fu1 hit maxFollowUps=1 limit.
     const fu1Promise = client.callTool({
       name: 'follow_up_delegation',
       arguments: {
         parent_request_id: requestId,
         question: 'Summarize the revocation difference in 2 bullets.',
+        idempotency_key: 'fu-idem-1',
         wait_ms: 500
       }
     })
@@ -317,6 +318,14 @@ describe('External Multi-Bot MCP Delegation Bridge (E2E over Streamable HTTP)', 
     expect(fu1['parent_request_id']).toBe(requestId)
     expect(String(fu1['result'])).toContain('[follow-up]')
 
+    // Verify status on fu1 reflects tree-wide count (follow_ups_used=1, can_follow_up=false).
+    const fu1Status = parseJson(
+      await client.callTool({ name: 'get_delegation_status', arguments: { request_id: fu1['request_id'] } })
+    )
+    expect(fu1Status['follow_ups_used']).toBe(1)
+    expect(fu1Status['can_follow_up']).toBe(false)
+
+    // Direct 2nd follow-up on root request is blocked.
     const fu2Res = await client.callTool({
       name: 'follow_up_delegation',
       arguments: {
@@ -326,6 +335,17 @@ describe('External Multi-Bot MCP Delegation Bridge (E2E over Streamable HTTP)', 
     })
     expect(fu2Res.isError).toBe(true)
     expect(parseJson(fu2Res)).toMatchObject({ error: 'follow_up_limit_reached', max_follow_ups: 1 })
+
+    // Chained follow-up using parent_request_id=fu1.request_id is ALSO blocked (no infinite chain bypass).
+    const chainedFuRes = await client.callTool({
+      name: 'follow_up_delegation',
+      arguments: {
+        parent_request_id: fu1['request_id'],
+        question: 'Attempt chained follow-up bypass on fu1'
+      }
+    })
+    expect(chainedFuRes.isError).toBe(true)
+    expect(parseJson(chainedFuRes)).toMatchObject({ error: 'follow_up_limit_reached', max_follow_ups: 1 })
   })
 
   it('honestly distinguishes remote cancellation (Gemini API) vs local-wait-only cancellation (Gemini Web), surfaces Meta Muse provider approval, and wraps legacy Grok dispatch', async () => {
@@ -528,7 +548,7 @@ describe('External Multi-Bot MCP Delegation Bridge (E2E over Streamable HTTP)', 
       arguments: { bot_id: 'grok:acc-grok-1:grok-research', task: 'Will be narrowed out' }
     })
     const narrowApr = await waitFor(() => server!.approvals.list()[0])
-    tokenStore.setDeviceAllowlist('dev-b1', [{ platformId: 'gemini', accountId: 'acc-gem-1', agentId: 'gemini-api' }])
+    tokenStore.setDeviceAllowlist('tenant-a', 'dev-b1', [{ platformId: 'gemini', accountId: 'acc-gem-1', agentId: 'gemini-api' }])
     server.approvals.decide(narrowApr.id, 'allow_once')
     const narrowRes = await narrowPromise
     expect(narrowRes.isError).toBe(true)
@@ -581,8 +601,8 @@ describe('External Multi-Bot MCP Delegation Bridge (E2E over Streamable HTTP)', 
     server.approvals.decide(aprMid.id, 'allow_once')
     await waitFor(() => suite.calls.find((c) => c.task === 'Revoke device mid-run'))
 
-    tokenStore.revokeDevice('dev-b1')
-    server.abortDevice('dev-b1')
+    tokenStore.revokeDevice('tenant-a', 'dev-b1')
+    server.abortDevice('tenant-a', 'dev-b1')
 
     const revokedHttpRes = await inFlightResPromise
     expect(revokedHttpRes.status).toBe(401)
@@ -642,6 +662,26 @@ describe('External Multi-Bot MCP Delegation Bridge (E2E over Streamable HTTP)', 
     expect(loopCall.isError).toBe(true)
     expect(parseJson(loopCall)).toMatchObject({ error: 'delegation_loop_detected' })
 
+    // 2b. Forged depth: 0 cannot bypass maxLoopDepth when visited_bot_ids already reached maxLoopDepth=2.
+    const forgedDepthCall = await client.callTool({
+      name: 'delegate_to_bot',
+      arguments: {
+        bot_id: 'gemini:acc-gem-1:gemini-api',
+        task: 'Attempt to bypass depth limit by forging depth=0',
+        correlation_chain: {
+          root_correlation_id: 'corr_forged_1',
+          visited_bot_ids: [
+            'dot:acc-dot-1:dot-primary',
+            'grok:acc-grok-1:grok-research',
+            'meta-muse:acc-muse-1:muse-studio'
+          ],
+          depth: 0
+        }
+      }
+    })
+    expect(forgedDepthCall.isError).toBe(true)
+    expect(parseJson(forgedDepthCall)).toMatchObject({ error: 'max_depth_exceeded' })
+
     // 3. Unauthorized private context snippet blocked (explicitly_authorized=false).
     const unauthCtx = await client.callTool({
       name: 'delegate_to_bot',
@@ -661,7 +701,7 @@ describe('External Multi-Bot MCP Delegation Bridge (E2E over Streamable HTTP)', 
     expect(unauthCtx.isError).toBe(true)
     expect(parseJson(unauthCtx)).toMatchObject({ error: 'unauthorized_context_rejected' })
 
-    // 4. Secret / API key / cookie leak in task payload blocked and redacted in audit log.
+    // 4. Secret / API key (including real-format Google AIzaSy...) leak in task payload blocked and redacted in audit log.
     const fakeSecret = 'sk-proj-SYNTHETICSECRET1234567890ABCD'
     const secretCall = await client.callTool({
       name: 'delegate_to_bot',
@@ -672,7 +712,21 @@ describe('External Multi-Bot MCP Delegation Bridge (E2E over Streamable HTTP)', 
     })
     expect(secretCall.isError).toBe(true)
     expect(parseJson(secretCall)).toMatchObject({ error: 'secret_payload_rejected' })
-    expect(JSON.stringify(server.auditLog.list(50))).not.toContain(fakeSecret)
+
+    const fakeGoogleKey = 'AIzaSySyntheticGeminiKey1234567890ABCD'
+    const googleSecretCall = await client.callTool({
+      name: 'delegate_to_bot',
+      arguments: {
+        bot_id: 'gemini:acc-gem-1:gemini-api',
+        task: `Use key ${fakeGoogleKey} to fetch data`
+      }
+    })
+    expect(googleSecretCall.isError).toBe(true)
+    expect(parseJson(googleSecretCall)).toMatchObject({ error: 'secret_payload_rejected' })
+
+    const serializedAudit = JSON.stringify(server.auditLog.list(50))
+    expect(serializedAudit).not.toContain(fakeSecret)
+    expect(serializedAudit).not.toContain(fakeGoogleKey)
 
     // 5. Idempotency: identical key + payload returns same request_id without re-invoking adapter; different payload conflicts.
     const first = parseJson(
@@ -806,5 +860,132 @@ describe('External Multi-Bot MCP Delegation Bridge (E2E over Streamable HTTP)', 
     })
     expect(fu.isError).toBe(true)
     expect(parseJson(fu)).toMatchObject({ error: 'parent_not_completed' })
+  })
+
+  it('isolates dual tenants sharing identical accountId and deviceId for allowlists, device revocation, and follow-up idempotency before rate limit', async () => {
+    const suite = createSyntheticMultiBotSuite()
+    suite.setBehavior('gemini:acc-gem-1:gemini-api', { delayMs: 120 })
+
+    const tokenStore = new ExternalScopedTokenStore({
+      resourceAudience: PUBLIC_RESOURCE,
+      globalAllowlist: CORE_TARGETS
+    })
+    const tenantATok = tokenStore.issueToken({
+      tenantId: 'tenant-a',
+      accountId: 'shared-account',
+      deviceId: 'shared-device',
+      label: 'Tenant A Device',
+      clientName: 'chatgpt-dot-web',
+      scopes: ['bots:discover', 'bots:delegate', 'delegations:read', 'delegations:follow_up'],
+      allowedBots: CORE_TARGETS,
+      resourceAudience: PUBLIC_RESOURCE
+    })
+    const tenantBTok = tokenStore.issueToken({
+      tenantId: 'tenant-b',
+      accountId: 'shared-account',
+      deviceId: 'shared-device',
+      label: 'Tenant B Device',
+      clientName: 'chatgpt-dot-web',
+      scopes: ['bots:discover', 'bots:delegate', 'delegations:read', 'delegations:follow_up'],
+      allowedBots: CORE_TARGETS,
+      resourceAudience: PUBLIC_RESOURCE
+    })
+
+    server = await startExternalMcpDelegationServer({
+      tokenStore,
+      router: suite.router,
+      publicResourceUrl: PUBLIC_RESOURCE,
+      authorizationServers: [AUTH_SERVER],
+      policies: { 'bots:delegate': 'allow', 'delegations:follow_up': 'allow' },
+      rateLimiter: new ExternalSlidingWindowRateLimiter({ windowMs: 60_000, maxRequests: 2, maxCharsPerWindow: 20_000 }),
+      maxFollowUps: 2
+    })
+
+    const clientA = await connectMcpClient(server.mcpUrl, tenantATok.bearerToken, 'tenant-a-client')
+    const clientB = await connectMcpClient(server.mcpUrl, tenantBTok.bearerToken, 'tenant-b-client')
+
+    // 1. Narrowing tenant-a's account/device allowlist must NOT narrow tenant-b's identical accountId/deviceId.
+    tokenStore.setAccountAllowlist('tenant-a', 'shared-account', [
+      { platformId: 'gemini', accountId: 'acc-gem-1', agentId: 'gemini-api' }
+    ])
+    tokenStore.setDeviceAllowlist('tenant-a', 'shared-device', [
+      { platformId: 'gemini', accountId: 'acc-gem-1', agentId: 'gemini-api' }
+    ])
+
+    const botsA = (parseJson(await clientA.callTool({ name: 'discover_bots', arguments: {} }))['bots'] as Array<Record<string, unknown>>).map(
+      (b) => b['bot_id']
+    )
+    const botsB = (parseJson(await clientB.callTool({ name: 'discover_bots', arguments: {} }))['bots'] as Array<Record<string, unknown>>).map(
+      (b) => b['bot_id']
+    )
+    expect(botsA).toEqual(['gemini:acc-gem-1:gemini-api'])
+    expect(botsB).toHaveLength(5)
+    expect(botsB).toContain('grok:acc-grok-1:grok-research')
+
+    // 2. Start concurrent in-flight delegations on both tenants, then revoke tenant-a's shared-device.
+    const inFlightA = fetch(server.mcpUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tenantATok.bearerToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: {
+          name: 'delegate_to_bot',
+          arguments: { bot_id: 'gemini:acc-gem-1:gemini-api', task: 'Tenant A in-flight', wait_ms: 1_000 }
+        }
+      })
+    })
+    const inFlightB = clientB.callTool({
+      name: 'delegate_to_bot',
+      arguments: { bot_id: 'gemini:acc-gem-1:gemini-api', task: 'Tenant B in-flight', wait_ms: 1_000 }
+    })
+
+    await waitFor(() => suite.calls.find((c) => c.task === 'Tenant A in-flight'))
+    await waitFor(() => suite.calls.find((c) => c.task === 'Tenant B in-flight'))
+
+    tokenStore.revokeDevice('tenant-a', 'shared-device')
+    server.abortDevice('tenant-a', 'shared-device')
+
+    const resA = await inFlightA
+    expect(resA.status).toBe(401)
+    expect(await resA.json()).toEqual({ error: 'token_revoked' })
+
+    // Tenant B's in-flight delegation succeeds unaffected.
+    const resB = parseJson(await inFlightB)
+    expect(resB['status']).toBe('completed')
+
+    // 3. Follow-up idempotency replay runs BEFORE rate limiter (does not burn quota when maxRequests=2 is reached).
+    const fuFirst = parseJson(
+      await clientB.callTool({
+        name: 'follow_up_delegation',
+        arguments: {
+          parent_request_id: resB['request_id'],
+          question: 'Idempotent follow-up check',
+          idempotency_key: 'tenant-b-fu-1',
+          wait_ms: 1_000
+        }
+      })
+    )
+    expect(fuFirst['status']).toBe('completed')
+
+    // Quota for Tenant B is now 2/2 (delegate + fuFirst). Replaying same idempotency_key must succeed without rate_limited!
+    const fuReplay = parseJson(
+      await clientB.callTool({
+        name: 'follow_up_delegation',
+        arguments: {
+          parent_request_id: resB['request_id'],
+          question: 'Idempotent follow-up check',
+          idempotency_key: 'tenant-b-fu-1',
+          wait_ms: 1_000
+        }
+      })
+    )
+    expect(fuReplay['request_id']).toBe(fuFirst['request_id'])
+    expect(fuReplay['idempotent_replay']).toBe(true)
   })
 })
