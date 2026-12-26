@@ -102,7 +102,6 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "envelope.rejected",
     "replay.blocked",
     "rate_limited",
-    "acl.allowed",
     "acl.denied",
     "secret.blocked",
     "tool.authorized",
@@ -137,10 +136,6 @@ const ALLOWED_AUDIT_REASONS: &[&str] = &[
     "ACCOUNT_ISOLATED",
     "EXECUTION_NODE_OFFLINE",
     "AMBIGUOUS_NAME_ROUTING",
-    "APPROVAL_REQUIRED",
-    "APPROVAL_GRANTED",
-    "APPROVAL_REJECTED",
-    "LOCAL_NODE_ONLY",
 ];
 
 #[derive(Debug, Clone)]
@@ -251,6 +246,13 @@ fn normalize_audit_reason(raw: Option<&str>) -> String {
         if ALLOWED_AUDIT_REASONS.contains(&r) {
             return r.to_string();
         }
+        return match r {
+            "LOCAL_NODE_ONLY" | "APPROVAL_REQUIRED" | "APPROVAL_REJECTED" => {
+                "FORBIDDEN".to_string()
+            }
+            "APPROVAL_GRANTED" => "OK".to_string(),
+            _ => "OK".to_string(),
+        };
     }
     "OK".to_string()
 }

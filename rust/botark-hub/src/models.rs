@@ -849,6 +849,7 @@ pub struct HubAccountCollaborationPolicy {
     #[serde(default)]
     pub denied: Vec<String>,
     pub updated_at_ms: i64,
+    #[serde(default)]
     pub updated_by: String,
 }
 

@@ -147,16 +147,19 @@ pub fn derive_tz2b_vault_key_base64url(master_key_base64url: &str, hub_id: &str)
     Ok(BASE64_URL.encode(okm.as_slice()))
 }
 
-/// Encrypts plaintext into the exact TS-compatible `botark-hub-enc-v1` JSON envelope.
+/// Encrypts plaintext into the exact TS-compatible `botark-hub-enc-v1` JSON envelope
+/// using a caller-provided 12-byte IV (for deterministic vector verification).
 /// Payload layout: `base64([12B IV][ciphertext][16B GCM auth tag])`.
-pub fn encrypt_at_rest(plaintext: &str, key_base64url: &str) -> HubResult<String> {
+pub fn encrypt_at_rest_with_iv(
+    plaintext: &str,
+    key_base64url: &str,
+    iv: &[u8; 12],
+) -> HubResult<String> {
     let key = decode_master_key(key_base64url)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_slice())
         .map_err(|_| HubError::internal("Failed to initialize AES-256-GCM cipher"))?;
 
-    let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut iv);
-    let nonce = Nonce::from_slice(&iv);
+    let nonce = Nonce::from_slice(iv);
 
     // aes-gcm appends the 16-byte GCM tag directly after the ciphertext, matching Node's `[iv, ciphertext, tag]`.
     let ct_and_tag = cipher
@@ -164,7 +167,7 @@ pub fn encrypt_at_rest(plaintext: &str, key_base64url: &str) -> HubResult<String
         .map_err(|_| HubError::internal("AES-256-GCM encryption failed"))?;
 
     let mut combined = Vec::with_capacity(12 + ct_and_tag.len());
-    combined.extend_from_slice(&iv);
+    combined.extend_from_slice(iv);
     combined.extend_from_slice(&ct_and_tag);
 
     let envelope = EncryptedEnvelopeV1 {
@@ -174,6 +177,14 @@ pub fn encrypt_at_rest(plaintext: &str, key_base64url: &str) -> HubResult<String
     };
     serde_json::to_string_pretty(&envelope)
         .map_err(|e| HubError::internal(format!("Envelope serialization failed: {e}")))
+}
+
+/// Encrypts plaintext into the exact TS-compatible `botark-hub-enc-v1` JSON envelope.
+/// Payload layout: `base64([12B IV][ciphertext][16B GCM auth tag])`.
+pub fn encrypt_at_rest(plaintext: &str, key_base64url: &str) -> HubResult<String> {
+    let mut iv = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut iv);
+    encrypt_at_rest_with_iv(plaintext, key_base64url, &iv)
 }
 
 /// Decrypts a `botark-hub-enc-v1` JSON envelope produced by either TS or Rust.

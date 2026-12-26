@@ -43,8 +43,8 @@ struct Cli {
     port: Option<u16>,
 
     /// Optional secondary same-origin bind port (e.g. 18852) serving the identical Axum router
-    #[arg(long)]
-    proxy_port: Option<u16>,
+    #[arg(long, alias = "proxy-port")]
+    web_port: Option<u16>,
 
     /// Data directory for encrypted state persistence
     #[arg(long)]
@@ -73,8 +73,8 @@ enum Commands {
         host: Option<String>,
         #[arg(long)]
         port: Option<u16>,
-        #[arg(long)]
-        proxy_port: Option<u16>,
+        #[arg(long, alias = "proxy-port")]
+        web_port: Option<u16>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
         #[arg(long)]
@@ -239,7 +239,7 @@ async fn main() {
             env_file,
             host,
             port,
-            proxy_port,
+            web_port,
             data_dir,
             web_dist,
             storage_backend,
@@ -249,7 +249,7 @@ async fn main() {
                 env_file,
                 host,
                 port,
-                proxy_port,
+                web_port,
                 data_dir,
                 web_dist,
                 storage_backend,
@@ -262,7 +262,7 @@ async fn main() {
                 cli.env_file,
                 cli.host,
                 cli.port,
-                cli.proxy_port,
+                cli.web_port,
                 cli.data_dir,
                 cli.web_dist,
                 cli.storage_backend,
@@ -297,9 +297,9 @@ async fn run_serve(
             .and_then(|s| s.parse().ok())
             .unwrap_or(18851)
     });
-    let proxy_port = proxy_port_arg.or_else(|| {
-        env_or(&file_env, "BOTARK_PROXY_PORT").and_then(|s| s.parse().ok())
-    });
+    let proxy_port = proxy_port_arg
+        .or_else(|| env_or(&file_env, "BOTARK_WEB_PORT").and_then(|s| s.parse().ok()))
+        .or_else(|| env_or(&file_env, "BOTARK_PROXY_PORT").and_then(|s| s.parse().ok()));
 
     if let Err(e) = assert_safe_bind_policy(&host, allow_non_loopback) {
         eprintln!("[botark-hub] FATAL: {}", e.message);
