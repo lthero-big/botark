@@ -264,6 +264,9 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
                 <>
                   <span className="font-medium text-status-attention-ink sm:hidden">{identity.disambiguationBadge} · </span>
                   {singleStatusLabel}
+                  {identity.collaborationMode === 'shared_workspace'
+                    ? desktopCopy(' · 共享协作空间', ' · Shared workspace')
+                    : desktopCopy(' · 隔离账号', ' · Isolated account')}
                 </>
               ) : (
                 singleStatusLabel
