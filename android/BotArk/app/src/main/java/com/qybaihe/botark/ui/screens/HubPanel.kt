@@ -257,9 +257,25 @@ internal fun HubPanel() {
                     }
                 }
                 room?.let { target ->
+                    val limit = vault.prefs.getInt("foldAt", 3000)
+                    val autoFold = vault.prefs.getBoolean("autoFold", false)
                     state.history[target]?.get("messages")?.jsonArray?.takeLast(50)?.forEach {
                         val message = it.jsonObject
-                        Text(message.field("authorId") + " · " + message.field("text"))
+                        val body = message.field("text")
+                        val id = message["messageId"]?.jsonPrimitive?.content
+                        val full = expandedByDefault(body.length, limit, autoFold,
+                            id?.let { state.expanded[target]?.get(it) })
+                        val canFold = id != null && body.length > limit
+                        Text(message.field("authorId") + " · " +
+                            if (full || !canFold) body else body.take(limit) + "…")
+                        if (id != null && canFold) {
+                            TextButton(enabled = !busy, onClick = {
+                                run(current, probeOnly = true) {
+                                    current.setExpanded(target, id, !full)
+                                    if (full) "已折叠" else "已展开"
+                                }
+                            }) { Text(if (full) "折叠" else "展开全文") }
+                        }
                         if ("richMessage" in message || "interactiveAction" in message) RichFallback(null)
                     }
                     state.queue.filter { it.room == target }.forEach { Text("待发 · " + it.text) }
