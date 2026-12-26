@@ -21,9 +21,10 @@ import {
 import { GrokBotMark } from '@/components/ui/GrokBotMark'
 import { IconButton } from '@/components/ui/IconButton'
 import { t, useT } from '@/lib/i18n'
-import { runtimePlatform } from '@/lib/bridge'
+import { isElectron, runtimePlatform } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { shortcutLabel } from '@/lib/shortcuts'
+import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePrefsStore } from '@/store/prefsStore'
@@ -234,6 +235,9 @@ export function Sidebar({ onAddBot }: SidebarProps) {
   const selectedPlatformId = useBotStore(
     (s) => s.bots.find((b) => b.id === s.selectedBotId)?.platformId
   )
+  const peerState = usePeerSyncState()
+  const showLegacyPeers =
+    isElectron && ((peerState?.peers?.length ?? 0) > 0 || (peerState?.rooms?.length ?? 0) > 0)
   const unseenGuide = !onboardingOpen && !hasSeenOnboarding()
 
   const defaultSettingsTab = defaultSettingsTabForPlatform(selectedPlatformId)
@@ -257,7 +261,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
           <WorkspaceNavButton compact />
           <LiveRunsNavButton compact />
           <BotList />
-          <PeerList compact />
+          {showLegacyPeers && <PeerList compact />}
           <RoomDndNotice />
         </div>
         <div className="no-drag flex shrink-0 flex-col items-center gap-1.5 pb-3 pt-1">
@@ -371,7 +375,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
         <WorkspaceNavButton />
         <LiveRunsNavButton />
         <BotList />
-        <PeerList />
+        {showLegacyPeers && <PeerList />}
         <RoomDndNotice />
       </div>
 
@@ -397,13 +401,15 @@ export function Sidebar({ onAddBot }: SidebarProps) {
         >
           {isDark ? <Sun className="size-4" /> : <Moon className="size-4" />}
         </IconButton>
-        <IconButton
-          round
-          label={tr("Peer sync")}
-          onClick={() => setSettingsOpen(true, 'peer-sync')}
-        >
-          <span className="text-[11px] font-semibold">P</span>
-        </IconButton>
+        {showLegacyPeers && (
+          <IconButton
+            round
+            label={tr("Peer sync")}
+            onClick={() => setSettingsOpen(true, 'peer-sync')}
+          >
+            <span className="text-[11px] font-semibold">P</span>
+          </IconButton>
+        )}
         <span className="relative shrink-0">
           <IconButton
             round

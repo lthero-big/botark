@@ -20,6 +20,7 @@ import {
   WebDesktopNodeRequirementStep
 } from '@/components/add-bot/CloudConnectorPanel'
 import { SettingsView } from '@/components/settings/SettingsView'
+import { HubClientError, registerHubCloudConnector } from '@/services/hubClient'
 import { useBotStore } from '@/store/botStore'
 import {
   createEmptyScopedHubData,
@@ -100,7 +101,83 @@ describe('RHEA-654 Unified Workspace & AC-7 Zero-Regression Verification', () =>
     const settingsSource = readFileSync(resolve(__dirname, '../settings/SettingsView.tsx'), 'utf8')
     expect(settingsSource).toContain('服务器与同步')
     expect(settingsSource).not.toContain("{ id: 'mobile-sync',")
+    expect(settingsSource).not.toContain("{ id: 'peer-sync',")
     expect(settingsSource).not.toMatch(/tailscale/i)
+
+    const peerPanelSource = readFileSync(resolve(__dirname, '../peers/PeerSyncSettingsPanel.tsx'), 'utf8')
+    expect(peerPanelSource).not.toMatch(/tailscale/i)
+  })
+
+  it('sends replay protection and Idempotency-Key headers in registerHubCloudConnector (RHEA-653 contract)', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          connectorId: 'conn_gemini_1',
+          providerId: 'gemini',
+          locality: 'hub_cloud_connector',
+          state: 'ready'
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    )
+
+    try {
+      const result = await registerHubCloudConnector(
+        {
+          endpointUrl: 'http://127.0.0.1:18842',
+          accessToken: 'test-access-token',
+          clockOffsetMs: 250
+        },
+        {
+          providerId: 'gemini',
+          displayName: 'Gemini Cloud',
+          locality: 'hub_cloud_connector',
+          binding: 'server_key',
+          config: { apiKey: 'synthetic-key-not-real', model: 'gemini-2.5-pro' }
+        }
+      )
+
+      expect(result.connectorId).toBe('conn_gemini_1')
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+      const [url, init] = fetchSpy.mock.calls[0]!
+      expect(url).toBe('http://127.0.0.1:18842/api/hub/v1/connectors')
+      expect(init?.method).toBe('POST')
+      const headers = init?.headers as Record<string, string>
+      expect(headers['Authorization']).toBe('Bearer test-access-token')
+      expect(headers['Content-Type']).toBe('application/json')
+      expect(headers['Idempotency-Key']).toMatch(/^conn_/)
+      expect(Number(headers['X-Hub-Timestamp'])).toBeGreaterThan(0)
+      expect(headers['X-Hub-Nonce']).toBeTruthy()
+      expect(headers['X-Client-Version']).toBeTruthy()
+
+      const parsedBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+      expect(parsedBody['idempotencyKey']).toBe(headers['Idempotency-Key'])
+
+      // Verify friendly 404/501 fallback remains intact
+      fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 }))
+      await expect(
+        registerHubCloudConnector(
+          {
+            endpointUrl: 'http://127.0.0.1:18842',
+            accessToken: 'test-access-token',
+            clockOffsetMs: 0
+          },
+          {
+            providerId: 'qwen',
+            displayName: 'Qwen Cloud',
+            locality: 'hub_cloud_connector',
+            binding: 'server_key',
+            config: { apiKey: 'synthetic-key' }
+          }
+        )
+      ).rejects.toMatchObject({
+        name: HubClientError.name,
+        status: 404,
+        code: 'CLOUD_CONNECTOR_NOT_ENABLED'
+      })
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 
   it('classifies all 14 platforms with honest T1/T2/T3/T4 execution-location badges', () => {
@@ -407,11 +484,12 @@ describe('RHEA-654 Unified Workspace & AC-7 Zero-Regression Verification', () =>
     expect(drawerContainer.textContent).toContain('Bot 通讯录与委派')
     expect(drawerContainer.textContent).toContain('可发现 Bot 好友网络')
 
-    // SettingsView hosts unified Server & Sync without legacy Mobile Sync nav button
+    // SettingsView hosts unified Server & Sync without legacy Mobile Sync or Peer Sync nav items
     useBotStore.setState({ settingsOpen: true, settingsTab: 'server-connection' })
     const settingsContainer = mount(createElement(SettingsView))
     expect(settingsContainer.textContent).toContain('服务器与同步')
     expect(settingsContainer.textContent).toContain('统一中央服务器同步（唯一跨端同步机制）')
     expect(settingsContainer.textContent).not.toContain('Mobile Sync')
+    expect(settingsContainer.textContent).not.toContain('Peer Sync')
   })
 })

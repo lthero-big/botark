@@ -106,7 +106,14 @@ export function LunaGovernanceInspector({
   }
 
   const handleSubmitDelegation = async (bot: HubBotDirectoryItem) => {
-    if (!delegationPrompt.trim() || !activeConversationId) return
+    if (!delegationPrompt.trim()) {
+      setDelegationGuardError('请输入明确的跨 Bot 协作指令。')
+      return
+    }
+    if (!activeConversationId) {
+      setDelegationGuardError('请先创建或打开一个服务器会话后再发起委派。')
+      return
+    }
     setDelegationGuardError(null)
     const safety = evaluateDelegationSafety({
       currentAccountId: session.accountId,
@@ -359,12 +366,16 @@ export function LunaGovernanceInspector({
                       <Button
                         size="sm"
                         variant="secondary"
-                        disabled={!friend.canDelegate || !activeConversationId}
+                        disabled={!friend.canDelegate}
                         data-testid={`delegate-btn-${bot.route.accountId}-${bot.route.botId}`}
                         onClick={() => {
                           setDelegatingKey(isDelegating ? null : routeKey)
                           setDelegationPrompt('')
-                          setDelegationGuardError(null)
+                          setDelegationGuardError(
+                            !activeConversationId
+                              ? '请先创建或打开一个服务器会话后再发起委派。'
+                              : null
+                          )
                         }}
                       >
                         <Sparkles className="size-3" aria-hidden />

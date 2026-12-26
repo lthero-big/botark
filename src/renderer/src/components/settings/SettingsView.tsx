@@ -57,6 +57,7 @@ export function SettingsView() {
   const [navigationRevision, setNavigationRevision] = useState(0)
   const [credentialRevision, setCredentialRevision] = useState(0)
   const [legacyMobileSyncOpen, setLegacyMobileSyncOpen] = useState(false)
+  const [legacyPeerSyncOpen, setLegacyPeerSyncOpen] = useState(false)
   const [hubSubTab, setHubSubTab] = useState<'server' | 'directory' | 'security'>('server')
   const cleaning = useRef(false)
   const activity = { busy, setBusy, setHint, setError }
@@ -109,7 +110,6 @@ export function SettingsView() {
     { id: 'mcp-hub', label: tr('MCP & Workspace'), icon: Server },
     { id: 'dispatch-mcp', label: tr('Dot MCP Connector'), icon: Cable },
     { id: 'credential-vault', label: tr('Password Vault'), icon: KeyRound },
-    { id: 'peer-sync', label: tr('Peer Sync'), icon: Users },
     { id: 'schedules', label: tr('Schedules'), icon: CalendarClock },
     { id: 'proxy-pool', label: tr('Proxy pool'), icon: Server, count: proxyPool.pool.length },
     { id: 'general', label: tr('General & Security'), icon: Settings }
@@ -310,7 +310,29 @@ export function SettingsView() {
                 {legacyMobileSyncOpen && <MobileSyncSettingsPanel />}
               </div>
             )}
-            {settingsTab === 'peer-sync' && <PeerSyncSettingsPanel />}
+            {settingsTab === 'peer-sync' && (
+              <div className="space-y-4">
+                <div className="rounded-2xl border border-line bg-surface p-4">
+                  <h2 className="text-[14px] font-semibold text-ink">跨设备同步已统一收敛至中央服务器</h2>
+                  <p className="mt-1 text-[12.5px] leading-relaxed text-ink-secondary">
+                    日常跨端同步与多设备协作统一通过「服务器与同步」完成（任意网络可达的 HTTPS / 私网 Hub 地址 + 账号登录 + 设备管理），无需配置专用组网或旧版局域网对等中继。原有已配对桌面数据完整保留。
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <Button size="sm" variant="primary" onClick={() => openTab('server-connection')}>
+                      前往「服务器与同步」
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setLegacyPeerSyncOpen((v) => !v)}
+                    >
+                      {legacyPeerSyncOpen ? '收起历史兼容面板' : '展开历史局域网对等同步兼容工具'}
+                    </Button>
+                  </div>
+                </div>
+                {legacyPeerSyncOpen && <PeerSyncSettingsPanel />}
+              </div>
+            )}
             {settingsTab === 'schedules' && <SchedulesSettingsSection />}
             <ProxyPoolSection
               active={settingsTab === 'proxy-pool'}

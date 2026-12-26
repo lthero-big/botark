@@ -1117,6 +1117,7 @@ export interface HubCloudConnectorCreateInput {
   readonly displayName: string
   readonly locality: 'hub_cloud_connector' | 'hub_private_gateway'
   readonly binding: 'server_key' | 'private_token'
+  readonly idempotencyKey?: string
   readonly config: {
     readonly apiKey?: string
     readonly token?: string
@@ -1149,17 +1150,21 @@ export async function registerHubCloudConnector(
     throw new HubClientError(400, 'INVALID_SERVER_URL', normalized.error)
   }
   const base = normalized.endpointUrl
+  const idempotencyKey = input.idempotencyKey ?? createIdempotencyKey('conn')
   const res = await fetch(`${base}/api/hub/v1/connectors`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${auth.accessToken}`
+      Authorization: `Bearer ${auth.accessToken}`,
+      'Idempotency-Key': idempotencyKey,
+      ...buildReplayHeaders(auth.clockOffsetMs)
     },
     body: JSON.stringify({
       providerId: input.providerId,
       displayName: input.displayName,
       locality: input.locality,
       binding: input.binding,
+      idempotencyKey,
       config: input.config
     })
   })
