@@ -57,6 +57,14 @@ import { WORKSPACE_PORTAL_CHANNEL } from '@shared/workspacePortal'
 import { contextBridge, ipcRenderer } from 'electron'
 import type { BotHubBridge } from '@shared/bridge'
 import {
+  DESKTOP_EXECUTION_NODE_CHANNELS,
+  DESKTOP_NETWORK_POLICY_CHANNELS,
+  DESKTOP_SERVER_PROFILE_CHANNELS,
+  type DesktopExecutionNodeStatusView,
+  type DesktopServerApiSurface,
+  type DesktopServerProfilesChangedEvent
+} from '@shared/desktopServerBridge'
+import {
   ANTIGRAVITY_CHANNELS,
   CUE_CHANNELS,
   DOT_CHANNELS,
@@ -661,11 +669,51 @@ const bridge: BotHubBridge = {
   },
   transcriptExport: {
     save: (request) => ipcRenderer.invoke(TRANSCRIPT_EXPORT_CHANNEL, request)
+  },
+  serverProfiles: {
+    list: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.list),
+    getActive: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.getActive),
+    upsert: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.upsert, input),
+    remove: (hubId) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.remove, hubId),
+    setActive: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.setActive, input),
+    testConnection: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.testConnection, input),
+    saveSession: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.saveSession, input),
+    getSessionStatus: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.getSessionStatus, ref),
+    clearSession: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.clearSession, ref),
+    getLegacyLanMigration: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.getLegacyLanMigration),
+    dismissLegacyLanMigration: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.dismissLegacyLanMigration),
+    disableLegacyLanSync: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.disableLegacyLanSync),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, payload: DesktopServerProfilesChangedEvent) => listener(payload)
+      ipcRenderer.on(DESKTOP_SERVER_PROFILE_CHANNELS.changed, handler)
+      return () => ipcRenderer.removeListener(DESKTOP_SERVER_PROFILE_CHANNELS.changed, handler)
+    }
+  },
+  executionNode: {
+    getStatus: () => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.getStatus),
+    configure: (input) => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.configure, input),
+    heartbeatNow: () => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.heartbeatNow),
+    setOffline: (reason) => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.setOffline, reason),
+    onStatusChanged: (listener) => {
+      const handler = (_event: unknown, payload: DesktopExecutionNodeStatusView) => listener(payload)
+      ipcRenderer.on(DESKTOP_EXECUTION_NODE_CHANNELS.statusChanged, handler)
+      return () => ipcRenderer.removeListener(DESKTOP_EXECUTION_NODE_CHANNELS.statusChanged, handler)
+    }
+  },
+  desktopNetwork: {
+    getPolicySnapshot: () => ipcRenderer.invoke(DESKTOP_NETWORK_POLICY_CHANNELS.getPolicySnapshot)
   }
+}
+
+const desktopServerApi: DesktopServerApiSurface = {
+  serverProfiles: bridge.serverProfiles!,
+  executionNode: bridge.executionNode!,
+  desktopNetwork: bridge.desktopNetwork!
 }
 
 try {
   contextBridge.exposeInMainWorld('electron', bridge)
+  contextBridge.exposeInMainWorld('api', desktopServerApi)
 } catch (error) {
   console.error('[preload] failed to expose bridge', error)
 }

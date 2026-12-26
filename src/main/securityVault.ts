@@ -59,6 +59,8 @@ const AUDITED_STORES: ReadonlyArray<{ id: string; label: string; fileName: strin
   { id: 'dsbot-accounts', label: 'DS Bot 凭据与密钥保险箱', fileName: 'dsbot-accounts.json' },
   { id: 'mcp-registry', label: 'MCP 服务密钥库', fileName: 'mcp-registry.json' },
   { id: 'mobile-sync', label: 'iOS 配对设备令牌哈希库', fileName: 'mobile-sync-devices.json' },
+  { id: 'desktop-server-profiles', label: '桌面端独立服务器配置库', fileName: 'desktop-server-profiles.json' },
+  { id: 'desktop-server-credentials', label: '桌面端服务器会话密文库（按 hubId::accountId 隔离）', fileName: 'desktop-server-credentials.json' },
   { id: 'secrets-vault', label: '记忆快照与私密数据保险箱', fileName: VAULT_FILE },
   { id: 'credential-vault', label: '统一密码库（本地加密条目）', fileName: 'botark-credential-vault.json' },
   { id: 'credential-bitwarden', label: 'Bitwarden / Vaultwarden 连接配置', fileName: 'botark-credential-bitwarden.json' },
