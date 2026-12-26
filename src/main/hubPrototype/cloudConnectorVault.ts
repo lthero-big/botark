@@ -37,7 +37,7 @@ import {
   type Status
 } from '../../shared/hub/cloudConnectorContract.ts'
 import type { HubPlatformId } from '../../shared/hub/types.ts'
-import { GEMINI_BASE_URL, GEMINI_MODEL } from '../../shared/gemini.ts'
+import { GEMINI_BASE_URL, GEMINI_MODEL, type GeminiModel } from '../../shared/gemini.ts'
 import { QWEN_MODEL, type QwenRegion } from '../../shared/qwen.ts'
 import { DOUBAO_MODEL } from '../../shared/doubao.ts'
 import { decryptAtRest, encryptAtRest } from './security.ts'
@@ -60,6 +60,13 @@ export type CloudConnectorErrorCode =
   | 'REVOKED'
   | 'UNSAFE_ENDPOINT'
   | 'UPSTREAM_ERROR'
+  | 'UPSTREAM_HTTP_401'
+  | 'UPSTREAM_HTTP_403'
+  | 'UPSTREAM_HTTP_404'
+  | 'UPSTREAM_HTTP_429'
+  | 'UPSTREAM_HTTP_5XX'
+  | 'UPSTREAM_TIMEOUT'
+  | 'UPSTREAM_UNAVAILABLE'
   | 'DELEGATION_DENIED'
   | 'CANCELLED'
   | 'SECRET_LEAK_BLOCKED'
@@ -436,6 +443,9 @@ export interface CloudConnectorNonSecretConfig {
   temperature?: number
   enableSearchGrounding?: boolean
   showThinking?: boolean
+  thinkingLevel?: 'low' | 'medium' | 'high'
+  /** Cached real models fetched from upstream (e.g. Gemini `v1beta/models` or Qwen `/models`). */
+  models?: GeminiModel[]
   /** Strict-loopback test endpoint override (only populated when vault allows loopback endpoints). */
   loopbackEndpointOverride?: string
 }
@@ -470,6 +480,7 @@ interface StoredConnectorRecord {
   approved: boolean
   revoked: boolean
   revokedAtMs?: number
+  idempotencyKey?: string
   keyVersion: number
   revocationVersion: number
   keyFingerprint: string
@@ -505,6 +516,7 @@ export interface CloudConnectorPublicView {
   approved: boolean
   revoked: boolean
   revokedAtMs?: number
+  idempotencyKey?: string
   keyVersion: number
   keyFingerprint: string
   hasCredential: boolean
@@ -534,8 +546,31 @@ export interface EnrollConnectorConfigInput {
   temperature?: number
   enableSearchGrounding?: boolean
   showThinking?: boolean
+  thinkingLevel?: 'low' | 'medium' | 'high'
+  models?: GeminiModel[]
   /** Test-only strict-loopback override for T1 providers whose production URL is pinned. */
   loopbackEndpointOverride?: string
+}
+
+export interface UpdateConnectorConfigInput {
+  displayName?: string
+  alias?: string
+  secret?: EnrollConnectorSecretInput
+  config?: EnrollConnectorConfigInput
+  apiKey?: string
+  token?: string
+  gatewayUrl?: string
+  baseUrl?: string
+  region?: string
+  model?: string
+  transportMode?: string
+  agentId?: string
+  systemInstruction?: string
+  temperature?: number | null
+  enableSearchGrounding?: boolean
+  showThinking?: boolean
+  thinkingLevel?: 'low' | 'medium' | 'high' | null
+  models?: GeminiModel[]
 }
 
 export interface EnrollConnectorInput {
@@ -565,6 +600,8 @@ export interface EnrollConnectorInput {
   temperature?: number
   enableSearchGrounding?: boolean
   showThinking?: boolean
+  thinkingLevel?: 'low' | 'medium' | 'high'
+  models?: GeminiModel[]
   /** Test-only strict-loopback override for T1 providers whose production URL is pinned. */
   loopbackEndpointOverride?: string
 }
@@ -577,7 +614,7 @@ export interface VaultActorContext {
 }
 
 export interface VaultAuditCallbackEvent {
-  action: 'connector.enrolled' | 'connector.tested' | 'connector.revoked' | 'connector.denied'
+  action: 'connector.enrolled' | 'connector.updated' | 'connector.tested' | 'connector.revoked' | 'connector.denied'
   outcome: 'allow' | 'deny'
   tenantId: string
   actorId?: string
@@ -934,6 +971,25 @@ function validateSecretMaterial(rawSecret: string | undefined, label: string): s
   return trimmed
 }
 
+export function sanitizeGeminiModels(raw: unknown): GeminiModel[] {
+  if (!Array.isArray(raw)) {
+    throw new CloudConnectorError('INVALID_INPUT', 'models must be an array', 400)
+  }
+  const seen = new Map<string, GeminiModel>()
+  for (const item of raw.slice(0, 500)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const id = typeof rec['id'] === 'string' ? rec['id'].trim().replace(/^models\//, '') : ''
+    if (!id || !/^[\w.-]+$/.test(id) || id === '.' || id === '..') continue
+    const rawLabel = typeof rec['label'] === 'string' ? rec['label'].trim() : ''
+    const label = (rawLabel || id).slice(0, 160)
+    const thinking =
+      typeof rec['thinking'] === 'boolean' ? rec['thinking'] : /^gemini-(2\.5|3[.-])/.test(id)
+    seen.set(id, { id, label, thinking })
+  }
+  return [...seen.values()]
+}
+
 function buildRecordAad(record: Pick<
   StoredConnectorRecord,
   'tenantId' | 'hubId' | 'providerId' | 'accountId' | 'botId' | 'connectorId' | 'keyVersion'
@@ -1224,6 +1280,22 @@ export class CloudConnectorVault {
       )
     }
 
+    const idemKey = input.idempotencyKey?.trim() || undefined
+    if (idemKey) {
+      for (const existing of this.records.values()) {
+        if (
+          !existing.revoked &&
+          existing.tenantId === actor.tenantId &&
+          existing.ownerId === actor.ownerId &&
+          existing.accountId === accountId &&
+          existing.providerId === catalog.providerId &&
+          existing.idempotencyKey === idemKey
+        ) {
+          return this.toPublicView(existing)
+        }
+      }
+    }
+
     const connectorId = input.connectorId?.trim()
       ? assertValidId(input.connectorId, 'connectorId')
       : `conn_${catalog.providerId.replace(/[^a-z0-9]/gi, '_')}_${randomBytes(6).toString('hex')}`
@@ -1267,6 +1339,8 @@ export class CloudConnectorVault {
     const resolvedTemperature = input.config?.temperature ?? input.temperature
     const resolvedEnableSearchGrounding = input.config?.enableSearchGrounding ?? input.enableSearchGrounding
     const resolvedShowThinking = input.config?.showThinking ?? input.showThinking
+    const resolvedThinkingLevel = input.config?.thinkingLevel ?? input.thinkingLevel
+    const resolvedModels = input.config?.models ?? input.models
     const resolvedLoopbackOverride =
       input.config?.loopbackEndpointOverride ?? input.loopbackEndpointOverride
     if (resolvedLoopbackOverride?.trim() && !this.allowLoopbackEndpoints) {
@@ -1318,6 +1392,24 @@ export class CloudConnectorVault {
         config.model = model
         config.enableSearchGrounding = resolvedEnableSearchGrounding === true
         config.showThinking = resolvedShowThinking === true
+        if (resolvedThinkingLevel !== undefined) {
+          if (
+            resolvedThinkingLevel !== 'low' &&
+            resolvedThinkingLevel !== 'medium' &&
+            resolvedThinkingLevel !== 'high'
+          ) {
+            throw new CloudConnectorError(
+              'INVALID_INPUT',
+              'thinkingLevel must be "low", "medium", or "high"',
+              400
+            )
+          }
+          config.thinkingLevel = resolvedThinkingLevel
+        }
+        if (resolvedModels !== undefined) {
+          const sanitized = sanitizeGeminiModels(resolvedModels)
+          if (sanitized.length > 0) config.models = sanitized
+        }
       } else if (catalog.providerId === 'qwen') {
         const region = (resolvedRegion?.trim() || 'cn') as QwenRegion
         if (region !== 'cn' && region !== 'intl') {
@@ -1336,6 +1428,10 @@ export class CloudConnectorVault {
           throw new CloudConnectorError('INVALID_INPUT', 'Invalid Qwen model', 400)
         }
         config.model = model
+        if (resolvedModels !== undefined) {
+          const sanitized = sanitizeGeminiModels(resolvedModels)
+          if (sanitized.length > 0) config.models = sanitized
+        }
         if (resolvedLoopbackOverride?.trim()) {
           if (!this.allowLoopbackEndpoints) {
             throw new CloudConnectorError('UNSAFE_ENDPOINT', 'Loopback endpoint override is disabled', 400)
@@ -1362,6 +1458,10 @@ export class CloudConnectorVault {
           throw new CloudConnectorError('INVALID_INPUT', 'Invalid Doubao model', 400)
         }
         config.model = model
+        if (resolvedModels !== undefined) {
+          const sanitized = sanitizeGeminiModels(resolvedModels)
+          if (sanitized.length > 0) config.models = sanitized
+        }
         if (resolvedLoopbackOverride?.trim()) {
           if (!this.allowLoopbackEndpoints) {
             throw new CloudConnectorError('UNSAFE_ENDPOINT', 'Loopback endpoint override is disabled', 400)
@@ -1440,6 +1540,7 @@ export class CloudConnectorVault {
       binding,
       approved: true,
       revoked: false,
+      ...(idemKey ? { idempotencyKey: idemKey } : {}),
       keyVersion: 1,
       revocationVersion: 0,
       keyFingerprint: fingerprintSecret(secretForFingerprint),
@@ -1623,6 +1724,296 @@ export class CloudConnectorVault {
       deviceId: actor.deviceId,
       resourceId: connectorId,
       reasonCode: outcome.ok ? 'OK' : (record.lastTestErrorCode ?? 'UPSTREAM_ERROR')
+    })
+
+    return this.toPublicView(record)
+  }
+
+  validateDraftSecret(rawSecret: string | undefined, label: string): string {
+    return validateSecretMaterial(rawSecret, label)
+  }
+
+  validateEndpointUrl(rawUrl: string, label: string): string {
+    return validateConnectorEndpointUrl(rawUrl, {
+      allowLoopback: this.allowLoopbackEndpoints,
+      label
+    })
+  }
+
+  saveConnectorModelsCache(
+    actor: VaultActorContext,
+    connectorId: string,
+    models: readonly GeminiModel[]
+  ): CloudConnectorPublicView {
+    const record = this.requireAuthorizedRecord(actor, connectorId, { allowRevoked: false })
+    const sanitized = sanitizeGeminiModels(models)
+    if (sanitized.length > 0) {
+      record.config = { ...record.config, models: sanitized }
+      record.updatedAtMs = this.now()
+      this.persist()
+    }
+    return this.toPublicView(record)
+  }
+
+  updateConnectorConfig(
+    actor: VaultActorContext,
+    connectorId: string,
+    input: UpdateConnectorConfigInput
+  ): CloudConnectorPublicView {
+    const record = this.requireAuthorizedRecord(actor, connectorId, { allowRevoked: false })
+    const rawConfig =
+      input.config && typeof input.config === 'object' && !Array.isArray(input.config)
+        ? (input.config as Record<string, unknown>)
+        : undefined
+    if (
+      rawConfig &&
+      (rawConfig['apiKey'] !== undefined || rawConfig['token'] !== undefined)
+    ) {
+      throw new CloudConnectorError(
+        'INVALID_INPUT',
+        'Sensitive credentials (apiKey/token) must be placed in `secret`, never inside `config`',
+        400
+      )
+    }
+
+    const rawSecret =
+      input.secret && typeof input.secret === 'object' && !Array.isArray(input.secret)
+        ? input.secret
+        : undefined
+    const resolvedApiKey = rawSecret?.apiKey ?? input.apiKey
+    const resolvedToken = rawSecret?.token ?? input.token
+    const resolvedBaseUrl = input.config?.baseUrl ?? input.baseUrl
+    const resolvedGatewayUrl =
+      input.config?.gatewayUrl ?? input.config?.endpointUrl ?? input.gatewayUrl
+    const resolvedRegion = input.config?.region ?? input.region
+    const resolvedModel = input.config?.model ?? input.model
+    const resolvedTransportMode = input.config?.transportMode ?? input.transportMode
+    const resolvedAgentId = input.config?.agentId ?? input.agentId
+    const resolvedSystemInstruction =
+      input.config?.systemInstruction !== undefined
+        ? input.config.systemInstruction
+        : input.systemInstruction
+    const resolvedTemperature =
+      input.config?.temperature !== undefined ? input.config.temperature : input.temperature
+    const resolvedEnableSearchGrounding =
+      input.config?.enableSearchGrounding !== undefined
+        ? input.config.enableSearchGrounding
+        : input.enableSearchGrounding
+    const resolvedShowThinking =
+      input.config?.showThinking !== undefined ? input.config.showThinking : input.showThinking
+    const resolvedThinkingLevel =
+      input.config?.thinkingLevel !== undefined
+        ? input.config.thinkingLevel
+        : input.thinkingLevel
+    const resolvedModels = input.config?.models !== undefined ? input.config.models : input.models
+    const resolvedAlias = input.alias ?? input.displayName
+
+    const nextConfig: CloudConnectorNonSecretConfig = { ...record.config }
+    let rotatedSecret: CloudConnectorSecretPayload | null = null
+    let rotatedFingerprint: string | null = null
+
+    if (record.tier === 'T1') {
+      const hasNewKey = typeof resolvedApiKey === 'string' && resolvedApiKey.trim().length > 0
+      if (hasNewKey) {
+        const validatedKey = validateSecretMaterial(resolvedApiKey, `${record.providerId} apiKey`)
+        rotatedSecret = { apiKey: validatedKey }
+        rotatedFingerprint = fingerprintSecret(validatedKey)
+      }
+
+      if (resolvedTemperature !== undefined) {
+        if (resolvedTemperature === null) {
+          delete nextConfig.temperature
+        } else if (
+          !Number.isFinite(resolvedTemperature) ||
+          resolvedTemperature < 0 ||
+          resolvedTemperature > 2
+        ) {
+          throw new CloudConnectorError('INVALID_INPUT', 'temperature must be between 0 and 2', 400)
+        } else {
+          nextConfig.temperature = resolvedTemperature
+        }
+      }
+
+      if (resolvedSystemInstruction !== undefined) {
+        if (typeof resolvedSystemInstruction !== 'string') {
+          throw new CloudConnectorError('INVALID_INPUT', 'systemInstruction must be a string', 400)
+        }
+        const trimmed = resolvedSystemInstruction.trim()
+        if (trimmed) {
+          nextConfig.systemInstruction = trimmed.slice(0, 8192)
+        } else {
+          delete nextConfig.systemInstruction
+        }
+      }
+
+      if (record.providerId === 'gemini') {
+        if (resolvedBaseUrl !== undefined) {
+          const normalizedBaseUrl = validateConnectorEndpointUrl(
+            resolvedBaseUrl.trim() || GEMINI_BASE_URL,
+            {
+              allowLoopback: this.allowLoopbackEndpoints,
+              label: 'Gemini baseUrl'
+            }
+          ).replace(/\/v1beta$/, '')
+          const currentBaseUrl = (record.config.baseUrl || GEMINI_BASE_URL).replace(/\/v1beta$/, '')
+          if (normalizedBaseUrl !== currentBaseUrl && !hasNewKey) {
+            throw new CloudConnectorError(
+              'INVALID_INPUT',
+              'Changing Gemini baseUrl requires providing a new secret.apiKey for the new endpoint',
+              400
+            )
+          }
+          nextConfig.baseUrl = normalizedBaseUrl
+        }
+        if (resolvedModel !== undefined) {
+          const model = resolvedModel.trim()
+          if (!/^[\w.-]+$/.test(model) || model === '.' || model === '..') {
+            throw new CloudConnectorError('INVALID_INPUT', 'Invalid Gemini model', 400)
+          }
+          nextConfig.model = model
+        }
+        if (resolvedEnableSearchGrounding !== undefined) {
+          nextConfig.enableSearchGrounding = resolvedEnableSearchGrounding === true
+        }
+        if (resolvedShowThinking !== undefined) {
+          nextConfig.showThinking = resolvedShowThinking === true
+        }
+        if (resolvedThinkingLevel !== undefined) {
+          if (resolvedThinkingLevel === null) {
+            delete nextConfig.thinkingLevel
+          } else if (
+            resolvedThinkingLevel !== 'low' &&
+            resolvedThinkingLevel !== 'medium' &&
+            resolvedThinkingLevel !== 'high'
+          ) {
+            throw new CloudConnectorError(
+              'INVALID_INPUT',
+              'thinkingLevel must be "low", "medium", or "high"',
+              400
+            )
+          } else {
+            nextConfig.thinkingLevel = resolvedThinkingLevel
+          }
+        }
+        if (resolvedModels !== undefined) {
+          const sanitized = sanitizeGeminiModels(resolvedModels)
+          if (sanitized.length > 0) {
+            nextConfig.models = sanitized
+          }
+        }
+      } else if (record.providerId === 'qwen') {
+        if (resolvedBaseUrl !== undefined && resolvedBaseUrl.trim()) {
+          throw new CloudConnectorError(
+            'UNSAFE_ENDPOINT',
+            'Qwen pins official DashScope endpoints and does not accept arbitrary baseUrl',
+            400
+          )
+        }
+        if (resolvedRegion !== undefined) {
+          const region = resolvedRegion.trim() as QwenRegion
+          if (region !== 'cn' && region !== 'intl') {
+            throw new CloudConnectorError('INVALID_INPUT', 'Qwen region must be cn or intl', 400)
+          }
+          nextConfig.region = region
+        }
+        if (resolvedModel !== undefined) {
+          const model = resolvedModel.trim()
+          if (!/^[\w.-]+$/.test(model) || model === '.' || model === '..') {
+            throw new CloudConnectorError('INVALID_INPUT', 'Invalid Qwen model', 400)
+          }
+          nextConfig.model = model
+        }
+        if (resolvedModels !== undefined) {
+          const sanitized = sanitizeGeminiModels(resolvedModels)
+          if (sanitized.length > 0) nextConfig.models = sanitized
+        }
+      } else if (record.providerId === 'doubao') {
+        if (resolvedBaseUrl !== undefined && resolvedBaseUrl.trim()) {
+          throw new CloudConnectorError(
+            'UNSAFE_ENDPOINT',
+            'Doubao pins the official Volcengine Ark endpoint and does not accept arbitrary baseUrl',
+            400
+          )
+        }
+        if (resolvedModel !== undefined) {
+          const model = resolvedModel.trim()
+          if (!/^[\w.-]+$/.test(model) || model === '.' || model === '..') {
+            throw new CloudConnectorError('INVALID_INPUT', 'Invalid Doubao model', 400)
+          }
+          nextConfig.model = model
+        }
+      }
+    } else {
+      const rawNewToken = resolvedToken ?? resolvedApiKey
+      const hasNewToken = typeof rawNewToken === 'string' && rawNewToken.trim().length > 0
+      if (hasNewToken) {
+        const validatedToken = validateSecretMaterial(rawNewToken, `${record.providerId} gateway token`)
+        rotatedSecret = { token: validatedToken }
+        rotatedFingerprint = fingerprintSecret(validatedToken)
+      }
+      if (resolvedGatewayUrl !== undefined) {
+        const nextUrl = validateConnectorEndpointUrl(String(resolvedGatewayUrl), {
+          allowLoopback: this.allowLoopbackEndpoints,
+          label: `${record.providerId} gatewayUrl`
+        })
+        if (nextUrl !== record.config.gatewayUrl && !hasNewToken) {
+          throw new CloudConnectorError(
+            'INVALID_INPUT',
+            `Changing ${record.providerId} gatewayUrl requires providing a new secret.token`,
+            400
+          )
+        }
+        nextConfig.gatewayUrl = nextUrl
+      }
+      if (record.providerId === 'ds-bot' && resolvedTransportMode !== undefined) {
+        const mode = resolvedTransportMode.trim().toLowerCase()
+        if (mode !== 'channel' && mode !== 'mcp') {
+          throw new CloudConnectorError(
+            'INVALID_INPUT',
+            'DS-Bot private gateway transportMode must be "channel" or "mcp"',
+            400
+          )
+        }
+        nextConfig.transportMode = mode
+      }
+      if (record.providerId === 'ds-bot' && resolvedAgentId !== undefined) {
+        const trimmed = resolvedAgentId.trim()
+        if (trimmed) nextConfig.agentId = trimmed.slice(0, 128)
+        else delete nextConfig.agentId
+      }
+      if (resolvedModel !== undefined) {
+        const trimmed = resolvedModel.trim()
+        if (trimmed) nextConfig.model = trimmed.slice(0, 128)
+        else delete nextConfig.model
+      }
+    }
+
+    if (resolvedAlias !== undefined) {
+      const trimmed = resolvedAlias.trim()
+      if (!trimmed) {
+        throw new CloudConnectorError('INVALID_INPUT', 'displayName/alias must not be empty', 400)
+      }
+      record.alias = trimmed.slice(0, 80)
+    }
+
+    record.config = nextConfig
+    if (rotatedSecret && rotatedFingerprint) {
+      record.keyVersion += 1
+      record.keyFingerprint = rotatedFingerprint
+      const aad = buildRecordAad(record)
+      record.sealedSecret = sealRecordSecret(rotatedSecret, this.masterKey, aad, record.keyVersion)
+    }
+    record.updatedAtMs = this.now()
+    this.persist()
+
+    this.emitAudit({
+      action: 'connector.updated',
+      outcome: 'allow',
+      tenantId: actor.tenantId,
+      actorId: actor.ownerId,
+      deviceId: actor.deviceId,
+      resourceId: connectorId,
+      reasonCode: 'OK'
     })
 
     return this.toPublicView(record)

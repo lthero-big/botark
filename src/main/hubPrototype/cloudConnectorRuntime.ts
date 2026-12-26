@@ -38,6 +38,22 @@ import type {
   DelegateParallelToolInput,
   RetryParallelTaskInput
 } from './autonomousDelegationTools.ts'
+import {
+  executeAutonomousFriendDmTurn,
+  type AutonomousFriendDmTurnResult
+} from './autonomousFriendDm.ts'
+import {
+  HubContextGovernanceEngine,
+  type CompiledHubTurnPackage,
+  type CorrectRoomMemoryInput
+} from './hubContextGovernance.ts'
+import {
+  CODEX_APP_SERVER_DOCS_URL,
+  CODEX_PLATFORM_INFERENCE_GUARD,
+  CODEX_WINDOWS_WSL_REFRESH_ISSUE_URL,
+  HONEST_SIMULATION_NOTICE,
+  OFFICIAL_SESSION_ADAPTER_CONTRACTS
+} from './officialSessionAdapterContract.ts'
 import { ADAPTER_CAPABILITIES } from '../../adapters/capabilities.ts'
 import {
   evaluateCommand,
@@ -65,16 +81,17 @@ import type {
   DelegationTraceHop,
   HubPlatformId
 } from '../../shared/hub/types.ts'
-import { GEMINI_BASE_URL, GEMINI_MODEL } from '../../shared/gemini.ts'
-import { QWEN_MODEL } from '../../shared/qwen.ts'
-import { DOUBAO_MODEL } from '../../shared/doubao.ts'
+import { GEMINI_BASE_URL, GEMINI_MODEL, type GeminiModel, type GeminiUsage } from '../../shared/gemini.ts'
+import { QWEN_MODEL, QWEN_MODELS, type QwenRegion } from '../../shared/qwen.ts'
+import { DOUBAO_MODEL, DOUBAO_MODELS } from '../../shared/doubao.ts'
 import {
   buildGeminiUserContent,
   geminiFetchModels,
-  geminiStreamGenerate
+  geminiStreamGenerate,
+  type GeminiContent
 } from '../gemini/geminiHttpCore.ts'
-import { qwenStreamChat, qwenVerifyConnection } from '../qwen/qwenHttpCore.ts'
-import { doubaoStreamChat, doubaoVerifyConnection } from '../doubao/doubaoHttpCore.ts'
+import { qwenStreamChat, qwenVerifyConnection, type QwenChatTurn } from '../qwen/qwenHttpCore.ts'
+import { doubaoStreamChat, doubaoVerifyConnection, type DoubaoChatTurn } from '../doubao/doubaoHttpCore.ts'
 import { SseParser } from '../sseParser.ts'
 import {
   HubError,
@@ -85,6 +102,7 @@ import {
   type HubBotRouteReceipt,
   type HubDelegationRecord,
   type HubExecutionNodeStatus,
+  type OfflineQueueReplayItem,
   type RequestContext
 } from './contract.ts'
 import type { HubStore } from './eventStore.ts'
@@ -111,6 +129,7 @@ import {
   type CloudConnectorSecretPayload,
   type DnsLookupFn,
   type EnrollConnectorInput,
+  type UpdateConnectorConfigInput,
   type VaultActorContext
 } from './cloudConnectorVault.ts'
 
@@ -127,6 +146,30 @@ export interface CloudConnectorTestResult {
   latencyMs: number
   errorCode?: string
   modelCount?: number
+  models?: GeminiModel[]
+}
+
+export interface FetchGeminiModelsInput {
+  providerId?: 'gemini' | 'qwen' | 'doubao'
+  connectorId?: string
+  secret?: { apiKey?: string }
+  config?: { baseUrl?: string; region?: string; model?: string; loopbackEndpointOverride?: string }
+  apiKey?: string
+  baseUrl?: string
+  region?: string
+  model?: string
+}
+
+export type ProviderModelListMode = 'dynamic' | 'manual_or_preset' | 'manual_required'
+
+export interface FetchGeminiModelsResult {
+  providerId: 'gemini' | 'qwen' | 'doubao'
+  connectorId?: string
+  baseUrl: string
+  modelListMode: ProviderModelListMode
+  models: GeminiModel[]
+  notice?: string
+  fetchedAtMs: number
 }
 
 export interface DesktopNodeAvailabilityResult {
@@ -173,6 +216,23 @@ export interface ExecuteConnectorRunResult {
   messageId?: string
   finalText: string
   state: 'completed' | 'cancelled'
+  model?: string
+  thought?: string
+  usage?: GeminiUsage
+  contextMetrics?: {
+    modeUsed: CompiledHubTurnPackage['report']['modeUsed']
+    cursorSeqAfter: number
+    estimatedTokens: number
+    duplicateBytes: number
+    preservedConstraintCount: number
+    roomMemoryVersion: number
+  }
+  autonomousFriendCollaboration?: {
+    batchId: string
+    triggerMode: AutonomousFriendDmTurnResult['triggerMode']
+    compactSummaryLine?: string
+    friendDmExchanges: AutonomousFriendDmTurnResult['friendDmExchanges']
+  }
 }
 
 export interface ControlledDelegationInput {
@@ -224,6 +284,7 @@ interface ActiveConnectorRun {
 export interface CloudConnectorRuntimeOptions {
   store: HubStore
   vault: CloudConnectorVault
+  autonomousDelegation?: AutonomousDelegationToolsEngine
   fetchImpl?: RuntimeFetchFn
   /** Optional DNS lookup override for testing DNS-rebinding protection. */
   dnsLookup?: DnsLookupFn
@@ -244,6 +305,58 @@ function sanitizeUpstreamErrorCode(error: unknown): string {
   if (/abort|cancel/i.test(msg)) return 'CANCELLED'
   if (/timeout|超时/i.test(msg)) return 'UPSTREAM_TIMEOUT'
   return 'UPSTREAM_UNAVAILABLE'
+}
+
+function mapGeminiUpstreamError(error: unknown): CloudConnectorError {
+  if (error instanceof CloudConnectorError) return error
+  const code = sanitizeUpstreamErrorCode(error)
+  if (code === 'UPSTREAM_HTTP_401') {
+    return new CloudConnectorError(
+      'UPSTREAM_HTTP_401',
+      'Gemini API Key 无效或已失效（HTTP 401）',
+      401
+    )
+  }
+  if (code === 'UPSTREAM_HTTP_403') {
+    return new CloudConnectorError(
+      'UPSTREAM_HTTP_403',
+      'Gemini API 权限不足、未启用服务或地区受限（HTTP 403）',
+      403
+    )
+  }
+  if (code === 'UPSTREAM_HTTP_429') {
+    return new CloudConnectorError(
+      'UPSTREAM_HTTP_429',
+      'Gemini API 触发限流或配额不足（HTTP 429），请稍后重试',
+      429
+    )
+  }
+  if (code === 'UPSTREAM_HTTP_404') {
+    return new CloudConnectorError(
+      'UPSTREAM_HTTP_404',
+      'Gemini 接口路径或所选模型不存在（HTTP 404），请检查 Base URL 与模型 ID',
+      502
+    )
+  }
+  if (code === 'UPSTREAM_TIMEOUT') {
+    return new CloudConnectorError(
+      'UPSTREAM_TIMEOUT',
+      'Gemini 上游响应超时，请检查网络连通性或 Base URL 后重试',
+      504
+    )
+  }
+  if (code === 'UPSTREAM_HTTP_5XX') {
+    return new CloudConnectorError(
+      'UPSTREAM_HTTP_5XX',
+      'Gemini 上游服务暂时异常（HTTP 5xx），请稍后重试',
+      502
+    )
+  }
+  return new CloudConnectorError(
+    'UPSTREAM_UNAVAILABLE',
+    '无法连接 Gemini 上游服务，请检查 Base URL 与网络连通性',
+    502
+  )
 }
 
 function assertTextContainsNoSecrets(text: string, sensitiveValues: readonly string[]): void {
@@ -298,6 +411,8 @@ async function readBoundedText(response: Response, maxBytes: number, signal?: Ab
 export class CloudConnectorRuntime {
   readonly store: HubStore
   readonly vault: CloudConnectorVault
+  readonly contextGovernance: HubContextGovernanceEngine
+  private autonomousDelegation?: AutonomousDelegationToolsEngine
   private readonly fetchImpl: RuntimeFetchFn
   private readonly dnsLookup?: DnsLookupFn
   private readonly allowSyntheticRelay: boolean
@@ -307,16 +422,26 @@ export class CloudConnectorRuntime {
 
   private readonly activeRuns = new Map<string, ActiveConnectorRun>()
   private readonly chunksByKey = new Map<string, ConnectorRunChunk>()
+  private readonly botReplyMessageIds = new Set<string>()
 
   constructor(options: CloudConnectorRuntimeOptions) {
     this.store = options.store
     this.vault = options.vault
+    this.autonomousDelegation = options.autonomousDelegation
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init))
     this.dnsLookup = options.dnsLookup
     this.allowSyntheticRelay = options.allowSyntheticRelay === true
     this.desktopNodeTtlMs = Math.max(5_000, options.desktopNodeTtlMs ?? DEFAULT_DESKTOP_NODE_TTL_MS)
     this.now = options.now ?? (() => Date.now())
     this.onRunEvent = options.onRunEvent
+    this.contextGovernance = new HubContextGovernanceEngine({
+      store: this.store,
+      now: this.now
+    })
+  }
+
+  attachAutonomousDelegation(engine: AutonomousDelegationToolsEngine): void {
+    this.autonomousDelegation = engine
   }
 
   private async verifyOutboundTargetUrl(url: string, label: string): Promise<void> {
@@ -337,11 +462,15 @@ export class CloudConnectorRuntime {
   }
 
   /**
-   * Enrolls a T1/T3 cloud connector into Trust Zone 2B and registers its stable
-   * 4-tuple `(hubId, providerId, accountId, botId)` into `HubStore` so bots in
-   * the same `shared_workspace` become discoverable friends automatically.
+   * Enrolls a T1/T3 cloud connector into Trust Zone 2B, registers its stable
+   * 4-tuple `(hubId, providerId, accountId, botId)` into `HubStore`, and
+   * idempotently ensures a DM conversation exists so Web/Mobile sidebars show
+   * the newly created Bot immediately and persist across reloads.
    */
-  enrollConnector(ctx: RequestContext, input: EnrollConnectorInput): CloudConnectorPublicView {
+  enrollConnectorWithConversation(
+    ctx: RequestContext,
+    input: EnrollConnectorInput
+  ): { connector: CloudConnectorPublicView; conversationId?: string } {
     const actor = this.toActor(ctx)
     const view = this.vault.enrollConnector(actor, input)
     const catalog = getCatalogEntry(view.providerId)
@@ -355,7 +484,46 @@ export class CloudConnectorRuntime {
       enabled: true,
       capabilities: defaultCapabilitiesForProvider(view.providerId)
     })
-    return view
+
+    let conversationId: string | undefined
+    try {
+      const botRoute: BotRouteTuple = {
+        hubId: view.hubId,
+        providerId: view.providerId,
+        accountId: view.accountId,
+        botId: view.botId
+      }
+      const dm = this.store.createConversation(ctx, {
+        kind: 'dm',
+        title: view.alias,
+        participants: [
+          {
+            participantId: actor.ownerId,
+            kind: 'human',
+            role: 'owner',
+            displayName: actor.ownerId
+          },
+          {
+            participantId: `${view.hubId}::${view.providerId}::${view.accountId}::${view.botId}`,
+            kind: 'bot',
+            role: 'bot',
+            displayName: view.alias,
+            platformId: view.providerId,
+            accountId: view.accountId,
+            route: botRoute
+          }
+        ],
+        idempotencyKey: `connector_dm_${view.connectorId}`
+      })
+      conversationId = dm.data.conversationId
+    } catch {
+      /* best-effort DM creation when caller lacks conversation write scope */
+    }
+    return { connector: view, ...(conversationId ? { conversationId } : {}) }
+  }
+
+  enrollConnector(ctx: RequestContext, input: EnrollConnectorInput): CloudConnectorPublicView {
+    return this.enrollConnectorWithConversation(ctx, input).connector
   }
 
   listConnectors(ctx: RequestContext, includeRevoked = false): CloudConnectorPublicView[] {
@@ -364,6 +532,242 @@ export class CloudConnectorRuntime {
 
   getConnector(ctx: RequestContext, connectorId: string): CloudConnectorPublicView {
     return this.vault.getConnectorView(this.toActor(ctx), connectorId)
+  }
+
+  updateConnectorConfig(
+    ctx: RequestContext,
+    connectorId: string,
+    input: UpdateConnectorConfigInput
+  ): CloudConnectorPublicView {
+    const actor = this.toActor(ctx)
+    const view = this.vault.updateConnectorConfig(actor, connectorId, input)
+    const catalog = getCatalogEntry(view.providerId)
+    try {
+      this.store.registerBot(ctx, {
+        providerId: view.providerId,
+        botId: view.botId,
+        displayName: view.alias,
+        locality: view.locality === 'desktop_local_node' ? 'desktop_local_node' : 'cloud_bot',
+        onlineStatus: view.revoked ? 'offline' : 'online',
+        acceptsDelegation: catalog ? catalog.isolatedDelegation !== 'none' : false,
+        enabled: !view.revoked,
+        capabilities: defaultCapabilitiesForProvider(view.providerId)
+      })
+    } catch {
+      /* best-effort directory alias sync */
+    }
+    return view
+  }
+
+  async fetchGeminiModels(
+    ctx: RequestContext,
+    input: FetchGeminiModelsInput
+  ): Promise<FetchGeminiModelsResult> {
+    const actor = this.toActor(ctx)
+    const rawConfig =
+      input.config && typeof input.config === 'object' && !Array.isArray(input.config)
+        ? (input.config as Record<string, unknown>)
+        : undefined
+    if (rawConfig && (rawConfig['apiKey'] !== undefined || rawConfig['token'] !== undefined)) {
+      throw new CloudConnectorError(
+        'INVALID_INPUT',
+        'Sensitive credentials (apiKey/token) must be placed in `secret`, never inside `config`',
+        400
+      )
+    }
+
+    const connectorId = input.connectorId?.trim() || undefined
+    const rawSecret =
+      input.secret && typeof input.secret === 'object' && !Array.isArray(input.secret)
+        ? input.secret
+        : undefined
+    const rawDraftKey = (rawSecret?.apiKey ?? input.apiKey ?? '').trim()
+    const rawBaseUrl = (input.config?.baseUrl ?? input.baseUrl ?? '').trim()
+
+    let opened: ReturnType<CloudConnectorVault['openSecretForExecution']> | null = null
+    if (connectorId) {
+      opened = this.vault.openSecretForExecution(actor.tenantId, connectorId, {
+        expectedOwnerId: actor.ownerId,
+        expectedAccountId: actor.accountId
+      })
+    }
+
+    const providerId = (opened?.record.providerId ?? input.providerId ?? 'gemini') as
+      | 'gemini'
+      | 'qwen'
+      | 'doubao'
+      | string
+    if (providerId !== 'gemini' && providerId !== 'qwen' && providerId !== 'doubao') {
+      throw new CloudConnectorError(
+        'INVALID_INPUT',
+        `Model discovery is supported for T1 API Key providers (gemini, qwen, doubao); got ${providerId}`,
+        400
+      )
+    }
+
+    const apiKey = rawDraftKey
+      ? this.vault.validateDraftSecret(rawDraftKey, `${providerId} apiKey`)
+      : opened?.secret.apiKey
+
+    if (!apiKey) {
+      throw new CloudConnectorError(
+        'INVALID_INPUT',
+        `请提供 ${providerId} API Key 或指定已保存的连接器 ID`,
+        400
+      )
+    }
+
+    const signal = AbortSignal.timeout(DEFAULT_UPSTREAM_TIMEOUT_MS)
+
+    if (providerId === 'gemini') {
+      const storedBaseUrl = (opened?.config.baseUrl || GEMINI_BASE_URL).replace(/\/v1beta$/, '')
+      const baseUrl = this.vault
+        .validateEndpointUrl(rawBaseUrl || storedBaseUrl, 'Gemini baseUrl')
+        .replace(/\/v1beta$/, '')
+
+      if (opened && !rawDraftKey && baseUrl !== storedBaseUrl) {
+        throw new CloudConnectorError(
+          'INVALID_INPUT',
+          '更改 Gemini Base URL 时请重新输入对应的 API Key',
+          400
+        )
+      }
+
+      await this.verifyOutboundTargetUrl(baseUrl, 'Gemini baseUrl')
+
+      try {
+        const models = await geminiFetchModels(
+          { baseUrl, apiKey },
+          { signal, fetchImpl: this.fetchImpl }
+        )
+        if (opened && !rawDraftKey) {
+          this.vault.saveConnectorModelsCache(actor, opened.record.connectorId, models)
+        }
+        return {
+          providerId: 'gemini',
+          ...(opened ? { connectorId: opened.record.connectorId } : {}),
+          baseUrl,
+          modelListMode: 'dynamic',
+          models,
+          fetchedAtMs: this.now()
+        }
+      } catch (error) {
+        throw mapGeminiUpstreamError(error)
+      }
+    }
+
+    if (providerId === 'qwen') {
+      const region = ((input.config?.region ?? input.region ?? opened?.config.region ?? 'cn').trim() ||
+        'cn') as QwenRegion
+      if (region !== 'cn' && region !== 'intl') {
+        throw new CloudConnectorError('INVALID_INPUT', 'Qwen region must be cn or intl', 400)
+      }
+      const modelsBase =
+        region === 'intl'
+          ? 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1'
+          : 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+      const modelsUrl = `${modelsBase}/models`
+      const chatUrl = `${modelsBase}/chat/completions`
+      await this.verifyOutboundTargetUrl(modelsUrl, 'Qwen endpoint')
+
+      try {
+        const res = await this.fetchImpl(modelsUrl, {
+          method: 'GET',
+          redirect: 'error',
+          signal,
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            Accept: 'application/json'
+          }
+        })
+        if (res.ok) {
+          const payload = (await res.json()) as { data?: Array<{ id?: string }> }
+          const dynamicModels: GeminiModel[] = (payload.data ?? [])
+            .map((item) => (typeof item?.id === 'string' ? item.id.trim() : ''))
+            .filter((id) => Boolean(id) && /^[\w.-]+$/.test(id))
+            .map((id) => ({ id, label: id, thinking: /qwq|thinking|qwen3/i.test(id) }))
+          if (dynamicModels.length > 0) {
+            if (opened && !rawDraftKey) {
+              this.vault.saveConnectorModelsCache(actor, opened.record.connectorId, dynamicModels)
+            }
+            return {
+              providerId: 'qwen',
+              ...(opened ? { connectorId: opened.record.connectorId } : {}),
+              baseUrl: modelsBase,
+              modelListMode: 'dynamic',
+              models: dynamicModels,
+              fetchedAtMs: this.now()
+            }
+          }
+        } else if (res.status === 401 || res.status === 403 || res.status === 429) {
+          await res.body?.cancel().catch(() => undefined)
+          throw new Error(`Qwen HTTP ${res.status}`)
+        } else {
+          await res.body?.cancel().catch(() => undefined)
+        }
+
+        // Fallback when DashScope region does not expose /models: verify key via chat probe & return presets
+        const probeModel = (input.config?.model ?? input.model ?? opened?.config.model ?? QWEN_MODEL).trim()
+        await this.verifyOutboundTargetUrl(chatUrl, 'Qwen chat endpoint')
+        const verified = await qwenVerifyConnection(
+          { region, apiKey, loopbackEndpointOverride: opened?.config.loopbackEndpointOverride },
+          probeModel,
+          { signal, fetchImpl: this.fetchImpl }
+        )
+        const presetModels: GeminiModel[] = verified.map((m) => ({
+          id: m.id,
+          label: m.label,
+          thinking: false
+        }))
+        if (opened && !rawDraftKey) {
+          this.vault.saveConnectorModelsCache(actor, opened.record.connectorId, presetModels)
+        }
+        return {
+          providerId: 'qwen',
+          ...(opened ? { connectorId: opened.record.connectorId } : {}),
+          baseUrl: modelsBase,
+          modelListMode: 'manual_or_preset',
+          models: presetModels.length > 0 ? presetModels : QWEN_MODELS.map((m) => ({ ...m, thinking: false })),
+          notice: '当前 DashScope 接口未返回动态模型目录，已校验 API Key 并加载官方预设列表，也支持手动输入其他模型 ID。',
+          fetchedAtMs: this.now()
+        }
+      } catch (error) {
+        throw mapGeminiUpstreamError(error)
+      }
+    }
+
+    // Doubao (Volcengine Ark): does not provide dynamic unactivated model listing; verify key + return presets with manual hint
+    const arkEndpoint =
+      opened?.config.loopbackEndpointOverride ||
+      'https://ark.cn-beijing.volces.com/api/v3/chat/completions'
+    const probeModel = (input.config?.model ?? input.model ?? opened?.config.model ?? DOUBAO_MODEL).trim()
+    await this.verifyOutboundTargetUrl(arkEndpoint, 'Doubao endpoint')
+    try {
+      await doubaoVerifyConnection(
+        { apiKey, loopbackEndpointOverride: opened?.config.loopbackEndpointOverride },
+        probeModel,
+        { signal, fetchImpl: this.fetchImpl }
+      )
+      const presetModels: GeminiModel[] = DOUBAO_MODELS.map((m) => ({
+        id: m.id,
+        label: m.label,
+        thinking: true
+      }))
+      if (opened && !rawDraftKey) {
+        this.vault.saveConnectorModelsCache(actor, opened.record.connectorId, presetModels)
+      }
+      return {
+        providerId: 'doubao',
+        ...(opened ? { connectorId: opened.record.connectorId } : {}),
+        baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+        modelListMode: 'manual_required',
+        models: presetModels,
+        notice: '火山方舟豆包不支持动态拉取账号模型列表；API Key 连通测试已通过，请选择已在方舟控制台开通的预设模型或手动填写模型/接入点 ID。',
+        fetchedAtMs: this.now()
+      }
+    } catch (error) {
+      throw mapGeminiUpstreamError(error)
+    }
   }
 
   revokeConnector(ctx: RequestContext, connectorId: string): CloudConnectorPublicView {
@@ -408,6 +812,7 @@ export class CloudConnectorRuntime {
 
     try {
       let modelCount: number | undefined
+      let fetchedModels: GeminiModel[] | undefined
       if (opened.record.providerId === 'gemini') {
         const baseUrl = opened.config.baseUrl || GEMINI_BASE_URL
         await this.verifyOutboundTargetUrl(baseUrl, 'Gemini baseUrl')
@@ -419,6 +824,8 @@ export class CloudConnectorRuntime {
           { signal, fetchImpl: this.fetchImpl }
         )
         modelCount = models.length
+        fetchedModels = models
+        this.vault.saveConnectorModelsCache(actor, connectorId, models)
       } else if (opened.record.providerId === 'qwen') {
         const endpointUrl =
           opened.config.loopbackEndpointOverride ||
@@ -465,7 +872,8 @@ export class CloudConnectorRuntime {
         ok: true,
         connector: updated,
         latencyMs: Math.max(0, this.now() - startedAt),
-        ...(modelCount !== undefined ? { modelCount } : {})
+        ...(modelCount !== undefined ? { modelCount } : {}),
+        ...(fetchedModels ? { models: fetchedModels } : {})
       }
     } catch (error) {
       if (error instanceof CloudConnectorError && error.code === 'UNSAFE_ENDPOINT') {
@@ -624,7 +1032,7 @@ export class CloudConnectorRuntime {
     }
 
     // Verify caller is an active member of conversationId BEFORE unsealing secrets or making upstream calls
-    this.store.getConversationSnapshot(ctx, conversationId)
+    const conversationSnapshot = this.store.getConversationSnapshot(ctx, conversationId)
 
     // T4 and unapproved T2 platforms MUST route to an online authorized desktop node (never cloud)
     if (!catalog.canEnrollInHub) {
@@ -849,6 +1257,7 @@ export class CloudConnectorRuntime {
           })
           postedMessageId = created.data.messageId
           messageVersion = created.data.version
+          this.botReplyMessageIds.add(postedMessageId)
         } else {
           const edited = this.store.editMessage(ctx, {
             conversationId: input.conversationId,
@@ -868,53 +1277,149 @@ export class CloudConnectorRuntime {
       }
     }
 
-    try {
-      const finalText = await this.invokeUpstreamStreaming({
+    // Compile incremental per-Bot context + traceable RoomMemory (eliminating raw slice(-24) & quote accumulation)
+    const botRouteKey = `${opened.registration.hubId}::${opened.registration.providerId}::${opened.registration.accountId}::${opened.registration.botId}`
+    let compiledTurn: CompiledHubTurnPackage | undefined
+    let geminiHistory: GeminiContent[] = []
+    let openAiHistory: Array<{ role: 'user' | 'assistant'; content: string }> = []
+    let effectivePrompt = prompt
+    let effectiveSystemInstruction = opened.config.systemInstruction
+
+    if (!input.isolatedRun) {
+      compiledTurn = this.contextGovernance.compileTurnForBot(ctx, {
+        conversationId,
+        botRouteKey,
+        botDisplayName: opened.record.alias,
         providerId: opened.record.providerId,
-        config: opened.config,
+        currentPrompt: prompt,
+        extraBotReplyMessageIds: this.botReplyMessageIds
+      })
+      geminiHistory = compiledTurn.geminiHistory
+      openAiHistory = compiledTurn.openAiHistory
+      // Merge RoomMemory constraints/decisions prefix into systemInstruction only when present
+      if (
+        compiledTurn.roomMemory.entries.some((e) => e.kind === 'constraint' || e.kind === 'decision') ||
+        compiledTurn.roomMemory.humanNotes
+      ) {
+        effectiveSystemInstruction = [
+          opened.config.systemInstruction?.trim(),
+          compiledTurn.systemPrefix
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      }
+    }
+
+    // Relationship-driven autonomous parallel friend DM collaboration in normal 1:1 DM turns
+    let friendDmResult: AutonomousFriendDmTurnResult | undefined
+    if (
+      !input.isolatedRun &&
+      conversationSnapshot.conversation.kind === 'dm' &&
+      this.autonomousDelegation
+    ) {
+      const callerRoute: BotRouteTuple = {
+        hubId: opened.registration.hubId,
+        providerId: opened.registration.providerId,
+        accountId: opened.registration.accountId,
+        botId: opened.registration.botId
+      }
+      const candidate = await executeAutonomousFriendDmTurn(this.autonomousDelegation, ctx, {
+        sourceConversationId: conversationId,
+        sourceMessageId: input.messageId,
+        callerRoute,
+        callerDisplayName: opened.record.alias,
+        userPrompt: prompt,
+        postRawBatchSummaryMessage: false,
+        verifiedHumanTurnTrigger: true
+      })
+      if (candidate.triggered && candidate.synthesisPromptBlock) {
+        friendDmResult = candidate
+        effectivePrompt = `${prompt}\n\n${candidate.synthesisPromptBlock}`
+      }
+    }
+
+    try {
+      const outcome = await this.invokeUpstreamStreaming({
+        providerId: opened.record.providerId,
+        config: {
+          ...opened.config,
+          ...(effectiveSystemInstruction ? { systemInstruction: effectiveSystemInstruction } : {})
+        },
         secret: opened.secret,
         requestId,
-        prompt,
+        prompt: effectivePrompt,
+        history: geminiHistory,
+        openAiHistory,
         isolatedRun: input.isolatedRun === true,
         signal: combinedSignal,
         onDelta: (delta, fullText) => pushDeltaToConversation(delta, fullText)
       })
+      const finalText = outcome.text
+      const safeThought =
+        outcome.thought && !opened.sensitiveValues.some((s) => s && outcome.thought!.includes(s))
+          ? outcome.thought
+          : undefined
 
       assertTextContainsNoSecrets(finalText, opened.sensitiveValues)
       accumulatedText = finalText
 
+      const autonomousCollabSummary =
+        friendDmResult?.triggered && friendDmResult.batch
+          ? {
+              batchId: friendDmResult.batch.batchId,
+              triggerMode: friendDmResult.triggerMode,
+              ...(friendDmResult.compactSummaryLine
+                ? { compactSummaryLine: friendDmResult.compactSummaryLine }
+                : {}),
+              friendDmExchanges: friendDmResult.friendDmExchanges
+            }
+          : undefined
+
       if (input.conversationId) {
+        const completionMeta: Record<string, unknown> = {
+          sourceConnectorId: connectorId,
+          providerId: opened.record.providerId,
+          botId: opened.record.botId,
+          ...(opened.config.model ? { model: opened.config.model } : {}),
+          ...(safeThought ? { thought: safeThought } : {}),
+          ...(outcome.usage ? { usage: outcome.usage } : {}),
+          ...(autonomousCollabSummary ? { autonomousFriendCollaboration: autonomousCollabSummary } : {}),
+          requestId,
+          streaming: false,
+          completed: true
+        }
         if (!postedMessageId) {
           const created = this.store.postMessage(ctx, {
             conversationId: input.conversationId,
             text: finalText,
-            metadata: {
-              sourceConnectorId: connectorId,
-              providerId: opened.record.providerId,
-              botId: opened.record.botId,
-              requestId,
-              streaming: false,
-              completed: true
-            }
+            metadata: completionMeta
           })
           postedMessageId = created.data.messageId
           messageVersion = created.data.version
+          this.botReplyMessageIds.add(postedMessageId)
         } else {
           const edited = this.store.editMessage(ctx, {
             conversationId: input.conversationId,
             messageId: postedMessageId,
             text: finalText,
             expectedVersion: messageVersion,
-            metadata: {
-              sourceConnectorId: connectorId,
-              providerId: opened.record.providerId,
-              botId: opened.record.botId,
-              requestId,
-              streaming: false,
-              completed: true
-            }
+            metadata: completionMeta
           })
           messageVersion = edited.data.version
+        }
+      }
+
+      // Commit per-Bot incremental cursor ONLY after verified upstream delivery succeeded!
+      let contextMetrics: ExecuteConnectorRunResult['contextMetrics']
+      if (compiledTurn) {
+        const committedCursor = this.contextGovernance.commitBotTurnSuccess(ctx, compiledTurn)
+        contextMetrics = {
+          modeUsed: compiledTurn.report.modeUsed,
+          cursorSeqAfter: committedCursor.lastProcessedSeq,
+          estimatedTokens: compiledTurn.report.estimatedTokens,
+          duplicateBytes: compiledTurn.report.duplicateBytes,
+          preservedConstraintCount: compiledTurn.report.preservedConstraintIds.length,
+          roomMemoryVersion: compiledTurn.roomMemory.version
         }
       }
 
@@ -926,7 +1431,12 @@ export class CloudConnectorRuntime {
         events,
         ...(postedMessageId ? { messageId: postedMessageId } : {}),
         finalText,
-        state: 'completed'
+        state: 'completed',
+        ...(opened.config.model ? { model: opened.config.model } : {}),
+        ...(safeThought ? { thought: safeThought } : {}),
+        ...(outcome.usage ? { usage: outcome.usage } : {}),
+        ...(contextMetrics ? { contextMetrics } : {}),
+        ...(autonomousCollabSummary ? { autonomousFriendCollaboration: autonomousCollabSummary } : {})
       }
     } catch (error) {
       const wasCancelled = runState.cancelled || combinedSignal.aborted
@@ -942,13 +1452,31 @@ export class CloudConnectorRuntime {
           state: 'cancelled'
         }
       }
+      const errCode =
+        error instanceof CloudConnectorError
+          ? error.code
+          : sanitizeUpstreamErrorCode(error)
+      if (compiledTurn) {
+        this.contextGovernance.recordBotTurnFailure(
+          ctx,
+          compiledTurn,
+          errCode,
+          error instanceof Error ? error.message : String(error)
+        )
+      }
       emitRunEvent({ requestId, sequence: ++sequence, kind: 'failed' })
       if (error instanceof CloudConnectorError || error instanceof HubError) throw error
       throw new CloudConnectorError(
         'UPSTREAM_ERROR',
-        `Cloud connector execution failed (${sanitizeUpstreamErrorCode(error)})`,
+        `Cloud connector execution failed (${errCode})`,
         502,
-        { errorCode: sanitizeUpstreamErrorCode(error), connectorId }
+        {
+          errorCode: errCode,
+          connectorId,
+          ...(compiledTurn
+            ? { recovery: this.contextGovernance.getRecoveryState(ctx, conversationId, botRouteKey) }
+            : {})
+        }
       )
     } finally {
       this.activeRuns.delete(requestId)
@@ -1369,7 +1897,7 @@ export class CloudConnectorRuntime {
         ...(isCrossAccount ? { expectedTargetAccountId: input.targetRoute.accountId } : {})
       })
 
-      outputText = await this.invokeUpstreamStreaming({
+      const delegationOutcome = await this.invokeUpstreamStreaming({
         providerId: opened.record.providerId,
         config: opened.config,
         secret: opened.secret,
@@ -1378,6 +1906,7 @@ export class CloudConnectorRuntime {
         isolatedRun: true,
         signal: AbortSignal.timeout(effectiveBudget.timeoutMs)
       })
+      outputText = delegationOutcome.text
       assertTextContainsNoSecrets(outputText, opened.sensitiveValues)
       attributionName = opened.record.alias
       resolvedConnectorId = connector.connectorId
@@ -1476,23 +2005,37 @@ export class CloudConnectorRuntime {
     secret: CloudConnectorSecretPayload
     requestId: string
     prompt: string
+    history?: GeminiContent[]
+    openAiHistory?: Array<{ role: 'user' | 'assistant'; content: string }>
     isolatedRun: boolean
     signal: AbortSignal
     onDelta?: (delta: string, fullText: string) => void
-  }): Promise<string> {
+  }): Promise<{ text: string; thought?: string; usage?: GeminiUsage }> {
     if (params.providerId === 'gemini') {
       const baseUrl = params.config.baseUrl || GEMINI_BASE_URL
       await this.verifyOutboundTargetUrl(baseUrl, 'Gemini baseUrl')
+      const selectedModel = params.config.model || GEMINI_MODEL
+      const cachedModel = params.config.models?.find((m) => m.id === selectedModel)
+      const modelSupportsThinking = cachedModel
+        ? cachedModel.thinking
+        : /^gemini-(2\.5|3[.-]|4[.-])/.test(selectedModel)
+      const userTurn = buildGeminiUserContent(params.prompt)
+      const contents: GeminiContent[] =
+        !params.isolatedRun && params.history && params.history.length > 0
+          ? [...params.history, userTurn]
+          : [userTurn]
       const outcome = await geminiStreamGenerate({
         endpoint: {
           baseUrl,
           apiKey: params.secret.apiKey!
         },
-        model: params.config.model || GEMINI_MODEL,
-        contents: [buildGeminiUserContent(params.prompt)],
+        model: selectedModel,
+        contents,
         systemInstruction: params.config.systemInstruction,
         temperature: params.config.temperature,
         showThinking: params.config.showThinking,
+        thinkingLevel: params.config.thinkingLevel,
+        modelSupportsThinking,
         enableSearchGrounding: params.config.enableSearchGrounding,
         isolatedRun: params.isolatedRun,
         requestId: params.requestId,
@@ -1500,7 +2043,11 @@ export class CloudConnectorRuntime {
         fetchImpl: this.fetchImpl,
         onProgress: ({ delta, text }) => params.onDelta?.(delta, text)
       })
-      return outcome.text
+      return {
+        text: outcome.text,
+        ...(outcome.thought ? { thought: outcome.thought } : {}),
+        ...(outcome.usage ? { usage: outcome.usage } : {})
+      }
     }
 
     if (params.providerId === 'qwen') {
@@ -1510,10 +2057,11 @@ export class CloudConnectorRuntime {
           ? 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions'
           : 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions')
       await this.verifyOutboundTargetUrl(endpointUrl, 'Qwen endpoint')
-      const messages = [
+      const messages: QwenChatTurn[] = [
         ...(!params.isolatedRun && params.config.systemInstruction
           ? [{ role: 'system' as const, content: params.config.systemInstruction }]
           : []),
+        ...(!params.isolatedRun && params.openAiHistory ? params.openAiHistory : []),
         { role: 'user' as const, content: params.prompt }
       ]
       const outcome = await qwenStreamChat({
@@ -1530,7 +2078,7 @@ export class CloudConnectorRuntime {
         fetchImpl: this.fetchImpl,
         onProgress: ({ delta, text }) => params.onDelta?.(delta, text)
       })
-      return outcome.text
+      return { text: outcome.text }
     }
 
     if (params.providerId === 'doubao') {
@@ -1538,10 +2086,11 @@ export class CloudConnectorRuntime {
         params.config.loopbackEndpointOverride ||
         'https://ark.cn-beijing.volces.com/api/v3/chat/completions'
       await this.verifyOutboundTargetUrl(endpointUrl, 'Doubao endpoint')
-      const messages = [
+      const messages: DoubaoChatTurn[] = [
         ...(!params.isolatedRun && params.config.systemInstruction
           ? [{ role: 'system' as const, content: params.config.systemInstruction }]
           : []),
+        ...(!params.isolatedRun && params.openAiHistory ? params.openAiHistory : []),
         { role: 'user' as const, content: params.prompt }
       ]
       const outcome = await doubaoStreamChat({
@@ -1557,17 +2106,33 @@ export class CloudConnectorRuntime {
         fetchImpl: this.fetchImpl,
         onProgress: ({ delta, text }) => params.onDelta?.(delta, text)
       })
-      return outcome.text
+      return { text: outcome.text }
     }
 
     if (params.providerId === 'hermes') {
       await this.verifyOutboundTargetUrl(params.config.gatewayUrl || '', 'Hermes gatewayUrl')
-      return this.streamHermesGateway(params.config, params.secret, params.prompt, params.signal, params.onDelta)
+      return {
+        text: await this.streamHermesGateway(
+          params.config,
+          params.secret,
+          params.prompt,
+          params.signal,
+          params.onDelta
+        )
+      }
     }
 
     if (params.providerId === 'ds-bot') {
       await this.verifyOutboundTargetUrl(params.config.gatewayUrl || '', 'DS-Bot gatewayUrl')
-      return this.streamDsBotGateway(params.config, params.secret, params.prompt, params.signal, params.onDelta)
+      return {
+        text: await this.streamDsBotGateway(
+          params.config,
+          params.secret,
+          params.prompt,
+          params.signal,
+          params.onDelta
+        )
+      }
     }
 
     throw new CloudConnectorError('LOCAL_NODE_ONLY', `Unsupported cloud provider: ${params.providerId}`, 403)
@@ -1886,6 +2451,9 @@ export function createCloudConnectorRouteHandler(
   options: CloudConnectorRouteHandlerOptions
 ): ComposableHubRouteHandler {
   const { store, runtime } = options
+  if (options.autonomousDelegation) {
+    runtime.attachAutonomousDelegation(options.autonomousDelegation)
+  }
   const requireReplay = options.requireReplayHeaders ?? false
 
   const authenticate = (req: IncomingMessage, scope: DeviceScope): { device: DeviceGrantView; ctx: RequestContext } => {
@@ -1952,13 +2520,72 @@ export function createCloudConnectorRouteHandler(
       return true
     }
 
-    // 3. POST /api/hub/v1/connectors
+    // 3. POST /api/hub/v1/connectors (idempotent enrollment + automatic DM conversation creation)
     if (method === 'POST' && pathname === '/api/hub/v1/connectors') {
       const { ctx } = authenticate(req, 'sync:write')
       enforceReplay(req, ctx)
       const body = await readJsonBody(req)
-      const connector = runtime.enrollConnector(ctx, body as unknown as EnrollConnectorInput)
-      sendJson(res, 201, { ok: true, connector })
+      const headerIdem =
+        typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()
+          ? req.headers['idempotency-key'].trim()
+          : undefined
+      const enrollInput = body as unknown as EnrollConnectorInput
+      const { connector, conversationId } = runtime.enrollConnectorWithConversation(ctx, {
+        ...enrollInput,
+        ...(headerIdem && !enrollInput.idempotencyKey ? { idempotencyKey: headerIdem } : {})
+      })
+      sendJson(res, 201, {
+        ok: true,
+        connector,
+        ...(conversationId ? { conversationId } : {})
+      })
+      return true
+    }
+
+    // 3b. POST /api/hub/v1/connectors/:provider/models (live model discovery for gemini / qwen / doubao)
+    const providerModelsMatch = /^\/api\/hub\/v1\/connectors\/(gemini|qwen|doubao)\/models$/.exec(
+      pathname
+    )
+    if (method === 'POST' && providerModelsMatch) {
+      const { ctx } = authenticate(req, 'sync:write')
+      enforceReplay(req, ctx)
+      const body = await readJsonBody(req)
+      const result = await runtime.fetchGeminiModels(ctx, {
+        ...(body as unknown as FetchGeminiModelsInput),
+        providerId: providerModelsMatch[1] as 'gemini' | 'qwen' | 'doubao'
+      })
+      sendJson(res, 200, { ok: true, ...result })
+      return true
+    }
+
+    // 3c. POST /api/hub/v1/connectors/:id/models (live model discovery bound to saved connector)
+    const modelsMatch = /^\/api\/hub\/v1\/connectors\/([^/]+)\/models$/.exec(pathname)
+    if (method === 'POST' && modelsMatch) {
+      const { ctx } = authenticate(req, 'sync:write')
+      enforceReplay(req, ctx)
+      const connectorId = decodeSegment(modelsMatch[1]!)
+      const body = await readJsonBody(req)
+      const result = await runtime.fetchGeminiModels(ctx, {
+        ...(body as unknown as FetchGeminiModelsInput),
+        connectorId
+      })
+      sendJson(res, 200, { ok: true, ...result })
+      return true
+    }
+
+    // 3d. PATCH /api/hub/v1/connectors/:id/config (update non-secret config while preserving sealed key)
+    const configMatch = /^\/api\/hub\/v1\/connectors\/([^/]+)\/config$/.exec(pathname)
+    if (method === 'PATCH' && configMatch) {
+      const { ctx } = authenticate(req, 'sync:write')
+      enforceReplay(req, ctx)
+      const connectorId = decodeSegment(configMatch[1]!)
+      const body = await readJsonBody(req)
+      const connector = runtime.updateConnectorConfig(
+        ctx,
+        connectorId,
+        body as unknown as UpdateConnectorConfigInput
+      )
+      sendJson(res, 200, { ok: true, connector })
       return true
     }
 
@@ -2218,6 +2845,165 @@ export function createCloudConnectorRouteHandler(
         sendJson(res, 200, { ok: true, batch: snapshot })
         return true
       }
+
+      // 12b. Single-entry Friend Relationship & Isolation Policy + Autonomous Friend-DM Route (RHEA-668)
+      if (method === 'GET' && pathname === '/api/hub/v1/friends/relationships') {
+        const { ctx } = authenticate(req, 'sync:read')
+        const rawCallerProvider = url.searchParams.get('callerProviderId')?.trim() || 'gemini'
+        if (!Object.hasOwn(tiers, rawCallerProvider)) {
+          throw new HubError('INVALID_INPUT', `Unsupported callerProviderId: ${rawCallerProvider}`, 400)
+        }
+        const callerBotId = url.searchParams.get('callerBotId')?.trim() || ctx.actorId
+        const callerRoute: BotRouteTuple = {
+          hubId: runtime.vault.hubId,
+          providerId: rawCallerProvider as HubPlatformId,
+          accountId: ctx.accountId ?? ctx.actorId,
+          botId: callerBotId
+        }
+        const relationships = autonomous.listFriendRelationships(ctx, callerRoute)
+        sendJson(res, 200, { ok: true, callerRoute, relationships })
+        return true
+      }
+
+      if (method === 'PATCH' && pathname === '/api/hub/v1/friends/relationships') {
+        const { ctx } = authenticate(req, 'sync:write')
+        enforceReplay(req, ctx)
+        const body = await readJsonBody(req)
+        const callerRoute = body['callerRoute'] as BotRouteTuple | undefined
+        const targetRoute = body['targetRoute'] as BotRouteTuple | undefined
+        if (!callerRoute || !targetRoute || typeof body['isolated'] !== 'boolean') {
+          throw new CloudConnectorError(
+            'INVALID_INPUT',
+            'callerRoute, targetRoute, and boolean isolated are required',
+            400
+          )
+        }
+        const updated = autonomous.setFriendPairIsolation(ctx, {
+          callerRoute,
+          targetRoute,
+          isolated: body['isolated']
+        })
+        sendJson(res, 200, { ok: true, ...updated })
+        return true
+      }
+
+      if (method === 'POST' && pathname === '/api/hub/v1/friends/autonomous-dm') {
+        const { ctx } = authenticate(req, 'sync:write')
+        enforceReplay(req, ctx)
+        const body = await readJsonBody(req)
+        const callerRoute = body['callerRoute'] as BotRouteTuple | undefined
+        const sourceConversationId = String(body['sourceConversationId'] ?? '').trim()
+        const userPrompt = String(body['userPrompt'] ?? body['prompt'] ?? '')
+        if (!callerRoute || !sourceConversationId || !userPrompt.trim()) {
+          throw new CloudConnectorError(
+            'INVALID_INPUT',
+            'callerRoute, sourceConversationId, and userPrompt are required',
+            400
+          )
+        }
+        const result = await executeAutonomousFriendDmTurn(autonomous, ctx, {
+          sourceConversationId,
+          sourceMessageId: typeof body['sourceMessageId'] === 'string' ? body['sourceMessageId'] : undefined,
+          callerRoute,
+          callerDisplayName: typeof body['callerDisplayName'] === 'string' ? body['callerDisplayName'] : undefined,
+          userPrompt,
+          explicitTargetRoutes: Array.isArray(body['explicitTargetRoutes'])
+            ? (body['explicitTargetRoutes'] as BotRouteTuple[])
+            : undefined,
+          trace: Array.isArray(body['trace']) ? (body['trace'] as DelegationTraceHop[]) : undefined,
+          defaultTimeoutMs: typeof body['defaultTimeoutMs'] === 'number' ? body['defaultTimeoutMs'] : undefined,
+          maxRetries: typeof body['maxRetries'] === 'number' ? body['maxRetries'] : undefined,
+          postRawBatchSummaryMessage: body['postRawBatchSummaryMessage'] !== false,
+          verifiedHumanTurnTrigger: true
+        })
+        sendJson(res, result.triggered ? 201 : 200, { ok: true, ...result })
+        return true
+      }
+    }
+
+    // 13. Incremental Context Preview, Traceable RoomMemory & Offline Replay Routes (RHEA-668 Item #3)
+    const contextPreviewMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/context-preview$/.exec(pathname)
+    if (method === 'GET' && contextPreviewMatch) {
+      const { ctx } = authenticate(req, 'sync:read')
+      const conversationId = decodeSegment(contextPreviewMatch[1]!)
+      const botKey = url.searchParams.get('botKey')?.trim() || ''
+      const providerId = (url.searchParams.get('providerId')?.trim() || 'gemini') as HubPlatformId
+      if (!botKey || !Object.hasOwn(tiers, providerId)) {
+        throw new CloudConnectorError('INVALID_INPUT', 'Valid botKey and providerId query params are required', 400)
+      }
+      const botDisplayName = url.searchParams.get('botDisplayName')?.trim() || botKey
+      const compiled = runtime.contextGovernance.compileTurnForBot(ctx, {
+        conversationId,
+        botRouteKey: botKey,
+        botDisplayName,
+        providerId
+      })
+      sendJson(res, 200, {
+        ok: true,
+        conversationId,
+        botRouteKey: botKey,
+        providerId,
+        report: compiled.report,
+        roomMemory: compiled.roomMemory,
+        ...(compiled.pendingRecovery ? { pendingRecovery: compiled.pendingRecovery } : {})
+      })
+      return true
+    }
+
+    const memoryMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/memory$/.exec(pathname)
+    if (method === 'GET' && memoryMatch) {
+      const { ctx } = authenticate(req, 'sync:read')
+      const conversationId = decodeSegment(memoryMatch[1]!)
+      const memory = runtime.contextGovernance.syncRoomMemory(ctx, conversationId)
+      sendJson(res, 200, { ok: true, memory })
+      return true
+    }
+    if (method === 'PATCH' && memoryMatch) {
+      const { ctx } = authenticate(req, 'sync:write')
+      enforceReplay(req, ctx)
+      const conversationId = decodeSegment(memoryMatch[1]!)
+      const body = await readJsonBody(req)
+      const memory = runtime.contextGovernance.correctRoomMemory(
+        ctx,
+        conversationId,
+        body as unknown as CorrectRoomMemoryInput
+      )
+      sendJson(res, 200, { ok: true, memory })
+      return true
+    }
+
+    const offlineReplayMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/offline-replay$/.exec(pathname)
+    if (method === 'POST' && offlineReplayMatch) {
+      const { ctx } = authenticate(req, 'sync:write')
+      enforceReplay(req, ctx)
+      const conversationId = decodeSegment(offlineReplayMatch[1]!)
+      const body = await readJsonBody(req)
+      const items = Array.isArray(body['items']) ? (body['items'] as OfflineQueueReplayItem[]) : null
+      if (!items) {
+        throw new CloudConnectorError('INVALID_INPUT', 'items array is required for offline replay', 400)
+      }
+      const result = store.replayOfflineQueue(ctx, conversationId, items)
+      sendJson(res, 200, { ok: true, ...result })
+      return true
+    }
+
+    // 14. Official Session Bidirectional Adapter Contract Metadata (Honest Pending-Auth Boundary)
+    if (method === 'GET' && pathname === '/api/hub/v1/adapters/bidirectional-contracts') {
+      authenticate(req, 'sync:read')
+      sendJson(res, 200, {
+        ok: true,
+        simulatedOnly: true,
+        realLoginStatus: 'pending_user_authorization',
+        honestNotice: HONEST_SIMULATION_NOTICE,
+        codexAppServerReference: {
+          docsUrl: CODEX_APP_SERVER_DOCS_URL,
+          windowsWslIssueUrl: CODEX_WINDOWS_WSL_REFRESH_ISSUE_URL,
+          platformInferenceGuard: CODEX_PLATFORM_INFERENCE_GUARD,
+          realAuthorizedBlankMacThreadVerified: false
+        },
+        contracts: OFFICIAL_SESSION_ADAPTER_CONTRACTS
+      })
+      return true
     }
 
     return false

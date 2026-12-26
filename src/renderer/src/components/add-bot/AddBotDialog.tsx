@@ -30,7 +30,7 @@ import { NEW_ROOM_ID } from '@/rooms/roomExport'
 import { useMorphHeight } from '@/hooks/useMorphHeight'
 import { usePlatformLogin } from '@/hooks/usePlatformLogin'
 import { avatarFromFile } from '@/lib/avatarImage'
-import { getBridge } from '@/lib/bridge'
+import { getBridge, isPureWebBrowser } from '@/lib/bridge'
 import { importHarkCredentialsForAccount } from '@/lib/harkCredentialImport'
 import { cn } from '@/lib/cn'
 import { useBotStore } from '@/store/botStore'
@@ -88,8 +88,16 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
   const [dsBotConnectOpen, setDsBotConnectOpen] = useState(false)
   const [orcaConnectOpen, setOrcaConnectOpen] = useState(false)
   const [orcaReady, setOrcaReady] = useState<{ handle: string; displayName: string } | null>(null)
-  const [webCloudPlatform, setWebCloudPlatform] = useState<CloudDirectPlatformId | null>(null)
-  const [webDesktopNodePlatform, setWebDesktopNodePlatform] = useState<PlatformId | null>(null)
+  const [webCloudPlatform, setWebCloudPlatform] = useState<CloudDirectPlatformId | null>(() =>
+    isPureWebBrowser() && initialPlatform && isCloudDirectPlatform(initialPlatform)
+      ? initialPlatform
+      : null
+  )
+  const [webDesktopNodePlatform, setWebDesktopNodePlatform] = useState<PlatformId | null>(() =>
+    isPureWebBrowser() && initialPlatform && !isCloudDirectPlatform(initialPlatform)
+      ? initialPlatform
+      : null
+  )
   const activeGeminiAccount = useRef<string | null>(null)
   activeGeminiAccount.current = geminiOpen ? login.accountId : null
   const activeQwenAccount = useRef<string | null>(null)
@@ -121,7 +129,7 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
         setWebCloudPlatform(platformId)
         return
       }
-      if (source === 'user') {
+      if (source === 'user' || isPureWebBrowser()) {
         setWebDesktopNodePlatform(platformId)
         return
       }

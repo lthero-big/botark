@@ -4,6 +4,7 @@ import type { PlatformId } from '@adapters/types'
 import type { AccountCollaborationMode } from '@shared/hub/types'
 import { DsBotAccountsSettingsPanel } from '@/components/dsbot/DsBotAccountsSettingsPanel'
 import { GeminiAccountsSettingsPanel } from '@/components/gemini/GeminiAccountsSettingsPanel'
+import { WebCloudConnectorStep, WebDesktopNodeRequirementStep } from '@/components/add-bot/CloudConnectorPanel'
 import { QwenAccountsSettingsPanel } from '@/components/qwen/QwenAccountsSettingsPanel'
 import { DoubaoAccountsSettingsPanel } from '@/components/doubao/DoubaoAccountsSettingsPanel'
 import { HermesAccountsSettingsPanel } from '@/components/hermes/HermesAccountsSettingsPanel'
@@ -15,6 +16,7 @@ import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/compo
 import { Select } from '@/components/ui/Select'
 import { StatusBadge } from '@/components/ui/Status'
 import { resolveAccountAlias, resolveAccountHubDisplay, resolveBotIdentity } from '@/lib/botIdentity'
+import { isPureWebBrowser } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { desktopCopy } from '@/lib/desktopCopy'
 import { useT } from '@/lib/i18n'
@@ -596,12 +598,15 @@ export function BotConnectionsSection({
                 {activePlatform ? PLATFORM_LABELS[activePlatform.id] : tr('Bot Connections')}
               </h2>
             </div>
-            <Button size="sm" variant="primary" onClick={() => setAddBotOpen(true)}>
-              <Plus className="size-3.5" />
-              {tr('New bot')}
-            </Button>
+            {!isPureWebBrowser() && (
+              <Button size="sm" variant="primary" onClick={() => setAddBotOpen(true)}>
+                <Plus className="size-3.5" />
+                {tr('New bot')}
+              </Button>
+            )}
           </div>
 
+          {!isPureWebBrowser() && (
           <div className="flex flex-wrap gap-1.5">
             {platformEntries.map((platform) => {
               const selected = tab === platform.tab
@@ -635,6 +640,7 @@ export function BotConnectionsSection({
               )
             })}
           </div>
+          )}
         </>
       ))}
 
@@ -648,12 +654,42 @@ export function BotConnectionsSection({
         dot={dot}
       />
       {tab === 'gemini-accounts' && <GeminiAccountsSettingsPanel />}
-      {tab === 'qwen-accounts' && <QwenAccountsSettingsPanel />}
-      {tab === 'doubao-accounts' && <DoubaoAccountsSettingsPanel />}
-      {tab === 'hermes-accounts' && <HermesAccountsSettingsPanel />}
-      {tab === 'ds-bot-accounts' && <DsBotAccountsSettingsPanel />}
-      {tab === 'orca-accounts' && <OrcaAccountsSettingsPanel />}
-      {tab === 'today-accounts' && <TodayAccountsSettingsPanel />}
+      {tab === 'qwen-accounts' &&
+        (isPureWebBrowser() ? (
+          <WebCloudConnectorStep platformId="qwen" onSuccess={() => setSettingsOpen(false)} />
+        ) : (
+          <QwenAccountsSettingsPanel />
+        ))}
+      {tab === 'doubao-accounts' &&
+        (isPureWebBrowser() ? (
+          <WebCloudConnectorStep platformId="doubao" onSuccess={() => setSettingsOpen(false)} />
+        ) : (
+          <DoubaoAccountsSettingsPanel />
+        ))}
+      {tab === 'hermes-accounts' &&
+        (isPureWebBrowser() ? (
+          <WebCloudConnectorStep platformId="hermes" onSuccess={() => setSettingsOpen(false)} />
+        ) : (
+          <HermesAccountsSettingsPanel />
+        ))}
+      {tab === 'ds-bot-accounts' &&
+        (isPureWebBrowser() ? (
+          <WebCloudConnectorStep platformId="ds-bot" onSuccess={() => setSettingsOpen(false)} />
+        ) : (
+          <DsBotAccountsSettingsPanel />
+        ))}
+      {tab === 'orca-accounts' &&
+        (isPureWebBrowser() ? (
+          <WebDesktopNodeRequirementStep platformId="orca" />
+        ) : (
+          <OrcaAccountsSettingsPanel />
+        ))}
+      {tab === 'today-accounts' &&
+        (isPureWebBrowser() ? (
+          <WebDesktopNodeRequirementStep platformId="today" />
+        ) : (
+          <TodayAccountsSettingsPanel />
+        ))}
     </div>
   )
 }

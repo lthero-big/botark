@@ -152,6 +152,29 @@ export interface ServerToolExecutionOptions {
   readonly sourceConversationId?: string
   readonly sourceMessageId?: string
   readonly callerDisplayName?: string
+  /** When true, records both outbound minimal request and attributed friend reply into the isolated friend-DM conversation. */
+  readonly recordRealFriendDm?: boolean
+}
+
+export interface FriendDmTaskRecord {
+  readonly friendDmConversationId: string
+  readonly outboundMessageId?: string
+  readonly inboundMessageId?: string
+}
+
+export interface FriendRelationshipView {
+  readonly callerRouteKey: string
+  readonly targetRoute: BotRouteTuple
+  readonly targetRouteKey: string
+  readonly displayName: string
+  readonly accountAlias: string
+  readonly providerId: HubPlatformId
+  readonly relationship: 'same_account' | 'shared_workspace_friend' | 'explicit_contact_grant'
+  readonly isolated: boolean
+  readonly collaborationMode: 'shared_workspace' | 'isolated_account'
+  readonly onlineStatus: DiscoveredFriendDescriptor['onlineStatus']
+  readonly locality: DiscoveredFriendDescriptor['locality']
+  readonly acceptsDelegation: boolean
 }
 
 export interface ParallelTargetExecutionContext {
@@ -194,6 +217,7 @@ interface InternalTaskState {
   budget?: Partial<DelegationBudget>
   incomingTrace: readonly DelegationTraceHop[]
   verifiedHumanTurnTrigger: boolean
+  recordRealFriendDm: boolean
 }
 
 interface InternalBatchState {
@@ -285,6 +309,9 @@ export class AutonomousDelegationToolsEngine {
   private readonly batches = new Map<string, InternalBatchState>()
   private readonly activeInFlightByAccount = new Map<string, number>()
   private readonly scopedLeases = new Map<string, DelegationScopedLease>()
+  /** Per-relationship isolation overrides keyed by `${tenantId}::${callerRouteKey}::${targetRouteKey}` (or undirected pair). */
+  private readonly isolatedFriendPairs = new Set<string>()
+  private readonly friendDmRecordsByTask = new Map<string, FriendDmTaskRecord>()
 
   constructor(options: AutonomousDelegationToolsEngineOptions) {
     this.store = options.store
@@ -372,6 +399,125 @@ export class AutonomousDelegationToolsEngine {
   }
 
   /* ------------------------------------------------------------------------ */
+  /* Single-Entry Friend Relationship & Isolation Controls (RHEA-668 Item #2) */
+  /* ------------------------------------------------------------------------ */
+
+  private friendPairKey(tenantId: string, aKey: string, bKey: string): string {
+    const [first, second] = aKey <= bKey ? [aKey, bKey] : [bKey, aKey]
+    return `${tenantId}::${first}::${second}`
+  }
+
+  /**
+   * Toggles per-relationship isolation between two bots without forcing the entire account
+   * out of `shared_workspace`. Isolated pairs are hidden from discovery and fail-closed `403`.
+   */
+  setFriendPairIsolation(
+    ctx: RequestContext,
+    input: { callerRoute: BotRouteTuple; targetRoute: BotRouteTuple; isolated: boolean }
+  ): { callerRouteKey: string; targetRouteKey: string; isolated: boolean } {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = resolveAccountId(ctx)
+    if (input.callerRoute.accountId !== accountId && input.targetRoute.accountId !== accountId) {
+      throw new CloudConnectorError(
+        'FORBIDDEN',
+        'Caller may only modify friend isolation policies involving their own account',
+        403
+      )
+    }
+    const callerRouteKey = formatBotRouteKey(input.callerRoute)
+    const targetRouteKey = formatBotRouteKey(input.targetRoute)
+    const key = this.friendPairKey(tenantId, callerRouteKey, targetRouteKey)
+    if (input.isolated) {
+      this.isolatedFriendPairs.add(key)
+    } else {
+      this.isolatedFriendPairs.delete(key)
+    }
+    return { callerRouteKey, targetRouteKey, isolated: input.isolated }
+  }
+
+  isFriendPairIsolated(
+    ctx: RequestContext,
+    callerRoute: BotRouteTuple,
+    targetRoute: BotRouteTuple
+  ): boolean {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    return this.isolatedFriendPairs.has(
+      this.friendPairKey(tenantId, formatBotRouteKey(callerRoute), formatBotRouteKey(targetRoute))
+    )
+  }
+
+  /**
+   * Lists authorized visible friend relationships for `callerRoute`, including per-pair
+   * isolation flags so the single relationship/isolation settings entry can inspect & toggle them.
+   * Strictly NEVER enumerates `isolated_account` bots from other accounts.
+   */
+  listFriendRelationships(
+    ctx: RequestContext,
+    callerRoute: BotRouteTuple
+  ): FriendRelationshipView[] {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = resolveAccountId(ctx)
+    if (callerRoute.accountId !== accountId) {
+      throw new CloudConnectorError('FORBIDDEN', 'callerRoute.accountId does not match authenticated account', 403)
+    }
+    const callerKey = formatBotRouteKey(callerRoute)
+    const callerPolicy = this.store.getAccountCollaborationStatusInternal(tenantId, accountId)
+    const visibleBots = this.store.listVisibleBots(ctx)
+    const grants = this.store.listWorkspaceContactGrants(ctx)
+    const grantedTargetKeys = new Set(
+      grants
+        .filter((g) => g.actions.includes('DELEGATE') || g.actions.includes('DIRECTORY'))
+        .map((g) => formatBotRouteKey(g.target))
+    )
+
+    const out: FriendRelationshipView[] = []
+    for (const bot of visibleBots) {
+      if (!bot.enabled) continue
+      const routeKey = formatBotRouteKey(bot.route)
+      if (routeKey === callerKey) continue
+      const isSameAccount = bot.route.accountId === accountId
+      if (!isSameAccount) {
+        if (callerPolicy.mode !== 'shared_workspace') continue
+        const targetPolicy = this.store.getAccountCollaborationStatusInternal(tenantId, bot.route.accountId)
+        if (
+          targetPolicy.mode !== 'shared_workspace' ||
+          !callerPolicy.workspaceId ||
+          targetPolicy.workspaceId !== callerPolicy.workspaceId
+        ) {
+          continue
+        }
+      }
+      const isolated = this.isolatedFriendPairs.has(this.friendPairKey(tenantId, callerKey, routeKey))
+      const relationship = isSameAccount
+        ? 'same_account'
+        : grantedTargetKeys.has(routeKey)
+          ? 'explicit_contact_grant'
+          : 'shared_workspace_friend'
+      out.push({
+        callerRouteKey: callerKey,
+        targetRoute: { ...bot.route },
+        targetRouteKey: routeKey,
+        displayName: bot.displayName,
+        accountAlias: bot.accountAlias,
+        providerId: bot.route.providerId,
+        relationship,
+        isolated,
+        collaborationMode: bot.collaborationMode,
+        onlineStatus: bot.onlineStatus,
+        locality: bot.locality,
+        acceptsDelegation: bot.acceptsDelegation
+      })
+    }
+    out.sort((a, b) => a.displayName.localeCompare(b.displayName) || a.targetRouteKey.localeCompare(b.targetRouteKey))
+    return out
+  }
+
+  getFriendDmRecordForTask(batchId: string, taskId: string): FriendDmTaskRecord | undefined {
+    const rec = this.friendDmRecordsByTask.get(`${batchId}::${taskId}`)
+    return rec ? { ...rec } : undefined
+  }
+
+  /* ------------------------------------------------------------------------ */
   /* Tool 1: botark.friends.discover                                          */
   /* ------------------------------------------------------------------------ */
 
@@ -403,6 +549,10 @@ export class AutonomousDelegationToolsEngine {
       if (!bot.enabled) continue
       const routeKey = formatBotRouteKey(bot.route)
       if (routeKey === callerKey) continue
+      // Respect per-relationship isolation toggle (hidden from autonomous friend discovery)
+      if (this.isolatedFriendPairs.has(this.friendPairKey(tenantId, callerKey, routeKey))) {
+        continue
+      }
 
       const isSameAccount = bot.route.accountId === accountId
       if (!isSameAccount) {
@@ -584,6 +734,7 @@ export class AutonomousDelegationToolsEngine {
     }
 
     const verifiedHumanTurnTrigger = serverOpts.verifiedHumanTurnTrigger === true
+    const recordRealFriendDm = serverOpts.recordRealFriendDm === true
     const incomingTrace = input.trace ? [...input.trace] : []
 
     const tasks: InternalTaskState[] = input.targets.map((targetInput, index) => {
@@ -644,7 +795,8 @@ export class AutonomousDelegationToolsEngine {
         authorizedArtifactIds: input.authorizedArtifactIds,
         budget: input.budget,
         incomingTrace,
-        verifiedHumanTurnTrigger
+        verifiedHumanTurnTrigger,
+        recordRealFriendDm
       }
     })
 
@@ -1037,6 +1189,15 @@ export class AutonomousDelegationToolsEngine {
       return
     }
 
+    if (this.isolatedFriendPairs.has(this.friendPairKey(batch.tenantId, callerRouteKey, targetRouteKey))) {
+      markTerminal('failed', {
+        statusCode: 403,
+        errorCode: 'FRIEND_RELATIONSHIP_ISOLATED',
+        errorMessage: `Friend relationship between '${callerRouteKey}' and '${targetRouteKey}' is isolated`
+      })
+      return
+    }
+
     // 2. Build Hub-authoritative directory & evaluate `delegationGuard.ts`
     const visibleBots = this.store.listVisibleBots(ctx)
     const workspaceGrants = this.store.listWorkspaceContactGrants(ctx)
@@ -1352,6 +1513,27 @@ export class AutonomousDelegationToolsEngine {
         nextTrace: verdict.nextTrace,
         nextChainHopCount: verdict.nextChainHopCount
       })
+
+      if (taskState.recordRealFriendDm && updatedDelegation.delegationConversationId) {
+        const dmSnap = this.store.getConversationSnapshot(ctx, updatedDelegation.delegationConversationId)
+        const outboundMsg = dmSnap.messages[dmSnap.messages.length - 1]
+        const replyPosted = this.store.postMessage(ctx, {
+          conversationId: updatedDelegation.delegationConversationId,
+          text: `[${taskState.snapshot.targetDisplayName} · ${taskState.snapshot.targetAccountAlias}] ${outputText}`,
+          metadata: {
+            kind: 'friend_dm_reply',
+            batchId: batch.batchId,
+            taskId: taskState.snapshot.taskId,
+            delegationId: updatedDelegation.delegationId,
+            targetRouteKey
+          }
+        })
+        this.friendDmRecordsByTask.set(`${batch.batchId}::${taskState.snapshot.taskId}`, {
+          friendDmConversationId: updatedDelegation.delegationConversationId,
+          ...(outboundMsg ? { outboundMessageId: outboundMsg.messageId } : {}),
+          inboundMessageId: replyPosted.data.messageId
+        })
+      }
 
       const label = `${taskState.snapshot.targetDisplayName} (${targetRoute.providerId} · ${taskState.snapshot.targetAccountAlias})`
       markTerminal('completed', {

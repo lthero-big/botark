@@ -649,6 +649,8 @@ export interface CreateConversationInput {
 
 export interface PostMessageInput {
   conversationId: string
+  /** Optional client-generated stable message ID for strict message-ID idempotent deduplication. */
+  messageId?: string
   text: string
   threadId?: string
   parentMessageId?: string
@@ -659,6 +661,67 @@ export interface PostMessageInput {
   metadata?: Record<string, unknown>
   externalRef?: ExternalTaskLink
   idempotencyKey?: string
+}
+
+export interface OfflineQueueCreateItem {
+  kind: 'create'
+  mutationId: string
+  messageId?: string
+  idempotencyKey: string
+  text: string
+  threadId?: string
+  parentMessageId?: string
+  replyToMessageId?: string
+  visibility?: MessageVisibility
+}
+
+export interface OfflineQueueEditItem {
+  kind: 'edit'
+  mutationId: string
+  idempotencyKey: string
+  messageId: string
+  baseVersion: number
+  nextText: string
+}
+
+export interface OfflineQueueRetractItem {
+  kind: 'retract'
+  mutationId: string
+  idempotencyKey: string
+  messageId: string
+  baseVersion: number
+  reason?: string
+}
+
+export type OfflineQueueReplayItem =
+  | OfflineQueueCreateItem
+  | OfflineQueueEditItem
+  | OfflineQueueRetractItem
+
+export interface OfflineQueueReplayItemOutcome {
+  mutationId: string
+  kind: OfflineQueueReplayItem['kind']
+  status:
+    | 'applied'
+    | 'deduplicated'
+    | 'conflict_version_mismatch'
+    | 'rejected_tombstoned'
+    | 'idempotency_conflict'
+    | 'error'
+  messageId?: string
+  seq?: number
+  version?: number
+  currentVersion?: number
+  serverText?: string
+  errorCode?: string
+  errorMessage?: string
+}
+
+export interface OfflineQueueReplayResult {
+  conversationId: string
+  resumeCursor: string
+  latestSeq: number
+  outcomes: OfflineQueueReplayItemOutcome[]
 }
 
 export interface EditMessageInput {

@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import type { GeminiConfig } from '@shared/gemini'
+import { WebCloudConnectorStep } from '@/components/add-bot/CloudConnectorPanel'
 import { Button } from '@/components/ui/Button'
 import { StatusBadge } from '@/components/ui/Status'
-import { getBridge } from '@/lib/bridge'
+import { getBridge, isPureWebBrowser } from '@/lib/bridge'
 import { useT } from '@/lib/i18n'
 import { useBotStore } from '@/store/botStore'
 import type { BotAccount } from '@/types'
@@ -48,6 +49,16 @@ function AccountSettings({ account }: { account: BotAccount }) {
 export function GeminiAccountsSettingsPanel() {
   const t = useT()
   const accounts = useBotStore((s) => s.accounts)
+  if (isPureWebBrowser()) {
+    return (
+      <div className="space-y-3" data-testid="web-gemini-settings-panel">
+        <WebCloudConnectorStep
+          platformId="gemini"
+          onSuccess={() => useBotStore.getState().setSettingsOpen(false)}
+        />
+      </div>
+    )
+  }
   return <div className="space-y-3">
     <Button onClick={() => {
       useBotStore.getState().setSettingsOpen(false)

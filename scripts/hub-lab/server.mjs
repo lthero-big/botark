@@ -190,15 +190,16 @@ const connectorVault = new CloudConnectorVault({
     })
 })
 
-const connectorRuntime = new CloudConnectorRuntime({
-  store,
-  vault: connectorVault,
-  allowSyntheticRelay
-})
-
 const autonomousDelegation = new AutonomousDelegationToolsEngine({
   store,
   vault: connectorVault
+})
+
+const connectorRuntime = new CloudConnectorRuntime({
+  store,
+  vault: connectorVault,
+  autonomousDelegation,
+  allowSyntheticRelay
 })
 
 // Idempotent synthetic test user & fixture seed (ONLY synthetic data; never overwrites existing state)
