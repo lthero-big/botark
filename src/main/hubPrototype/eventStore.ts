@@ -87,6 +87,10 @@ import {
   isValidIdempotencyKey
 } from './id.ts'
 import { assertNoSecrets } from './secretGuard.ts'
+import type {
+  DelegationResponse,
+  DelegationTraceHop
+} from '../../shared/hub/types.ts'
 import {
   computeKeyFingerprint,
   createFileHubStores,
@@ -101,6 +105,9 @@ import {
   verifySyncEnvelopeSignature,
   type EventLogSnapshot,
   type HubStorageBundle,
+  type PersistedDelegationApproval,
+  type PersistedDelegationGuardState,
+  type PersistedDelegationIdempotencyEntry,
   type SecurityAuditAction,
   type SecurityAuditEntry,
   type SecurityAuditReason,
@@ -111,6 +118,8 @@ const DEFAULT_TENANT_ID = 'default'
 const DEFAULT_HUB_ID = 'hub-local-default'
 const DEFAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000
 const DEFAULT_MAX_IDEMPOTENCY_ENTRIES = 4096
+const DEFAULT_HTTP_REPLAY_SKEW_MS = 60 * 1000
+const DEFAULT_APPROVAL_TTL_MS = 10 * 60 * 1000
 const DEFAULT_ACCESS_TTL_MS = 15 * 60 * 1000
 const DEFAULT_REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_PAIRING_TTL_MS = 5 * 60 * 1000
@@ -407,7 +416,17 @@ function canActorSeeVisibility(actorId: string, visibility: MessageVisibility): 
   return visibility.allowedParticipantIds.includes(actorId)
 }
 
-function toDeviceView(record: DeviceGrantRecord): DeviceGrantView {
+type StoredDeviceGrantRecord = DeviceGrantRecord & {
+  archivedAtMs?: number
+  archivedBy?: string
+}
+
+export interface ManagedDeviceGrantView extends DeviceGrantView {
+  archivedAtMs?: number
+  archivedBy?: string
+}
+
+function toDeviceView(record: StoredDeviceGrantRecord): ManagedDeviceGrantView {
   return {
     deviceId: record.deviceId,
     tenantId: record.tenantId,
@@ -423,7 +442,9 @@ function toDeviceView(record: DeviceGrantRecord): DeviceGrantView {
     scopes: [...record.scopes],
     createdAtMs: record.createdAtMs,
     lastSeenAtMs: record.lastSeenAtMs,
-    ...(record.revokedAtMs !== undefined ? { revokedAtMs: record.revokedAtMs } : {})
+    ...(record.revokedAtMs !== undefined ? { revokedAtMs: record.revokedAtMs } : {}),
+    ...(record.archivedAtMs !== undefined ? { archivedAtMs: record.archivedAtMs } : {}),
+    ...(record.archivedBy ? { archivedBy: record.archivedBy } : {})
   }
 }
 
@@ -485,6 +506,7 @@ export class HubStore {
     this.secState = this.loadSecurityState()
     this.envelopeReplayGuard = new ReplayGuard({
       now: this.now,
+      maxClockSkewMs: DEFAULT_HTTP_REPLAY_SKEW_MS,
       initialEntries: this.secState.seenNonces
     })
   }
@@ -530,7 +552,15 @@ export class HubStore {
       bots: Array.isArray(raw.bots) ? raw.bots : [],
       executionNodes: Array.isArray(raw.executionNodes) ? raw.executionNodes : [],
       delegations: Array.isArray(raw.delegations) ? raw.delegations : [],
-      workspaceGrants: Array.isArray(raw.workspaceGrants) ? raw.workspaceGrants : []
+      workspaceGrants: Array.isArray(raw.workspaceGrants) ? raw.workspaceGrants : [],
+      delegationGuardState:
+        raw.delegationGuardState && typeof raw.delegationGuardState === 'object'
+          ? {
+              traceByCorrelation: raw.delegationGuardState.traceByCorrelation ?? {},
+              hopsByCorrelation: raw.delegationGuardState.hopsByCorrelation ?? {},
+              idempotencyRecords: raw.delegationGuardState.idempotencyRecords ?? {}
+            }
+          : { traceByCorrelation: {}, hopsByCorrelation: {}, idempotencyRecords: {} }
     }
   }
 
@@ -552,7 +582,8 @@ export class HubStore {
       resourceGrants: Array.isArray(raw.resourceGrants) ? raw.resourceGrants : [],
       idempotency: Array.isArray(raw.idempotency) ? raw.idempotency : [],
       seenNonces: Array.isArray(raw.seenNonces) ? raw.seenNonces : [],
-      auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : []
+      auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : [],
+      delegationApprovals: Array.isArray(raw.delegationApprovals) ? raw.delegationApprovals : []
     }
   }
 
@@ -702,6 +733,13 @@ export class HubStore {
     if (filter?.tenantId) entries = entries.filter((e) => e.tenantId === filter.tenantId)
     if (filter?.actorId) entries = entries.filter((e) => e.actorId === filter.actorId)
     return entries.map(clone)
+  }
+
+  getAuditEntryCount(filter?: { tenantId?: string; actorId?: string }): number {
+    let entries = this.secState.auditLog
+    if (filter?.tenantId) entries = entries.filter((e) => e.tenantId === filter.tenantId)
+    if (filter?.actorId) entries = entries.filter((e) => e.actorId === filter.actorId)
+    return entries.length
   }
 
   private enforceSecretGuard(
@@ -1680,11 +1718,191 @@ export class HubStore {
     return toDeviceView(record)
   }
 
-  listDevices(ownerId: string, tenantId?: string): DeviceGrantView[] {
+  listDevices(ownerId: string, tenantId?: string): ManagedDeviceGrantView[] {
     const t = normalizeTenant(tenantId)
-    return this.secState.devices
+    return (this.secState.devices as StoredDeviceGrantRecord[])
       .filter((d) => d.ownerId === ownerId && d.tenantId === t)
       .map(toDeviceView)
+  }
+
+  hasActiveStreamForDevice(deviceId: string, tenantId?: string): boolean {
+    const t = tenantId ? normalizeTenant(tenantId) : undefined
+    for (const stream of this.activeStreams.values()) {
+      if (stream._closed) continue
+      if (stream.deviceId !== deviceId) continue
+      if (t && stream.tenantId !== t) continue
+      return true
+    }
+    return false
+  }
+
+  getActiveStreamDeviceIds(tenantId?: string): Set<string> {
+    const t = tenantId ? normalizeTenant(tenantId) : undefined
+    const active = new Set<string>()
+    for (const stream of this.activeStreams.values()) {
+      if (stream._closed) continue
+      if (t && stream.tenantId !== t) continue
+      active.add(stream.deviceId)
+    }
+    return active
+  }
+
+  /**
+   * Pure read-only lookup used by `UserAuthGatewayServer` during WS upgrades to track live
+   * per-device WS connections without consuming one-time tickets or mutating device state.
+   */
+  peekDeviceIdFromWsHeaders(headers: {
+    authorization?: string
+    wsTicket?: string
+    wsProtocol?: string
+  }): string | null {
+    const nowMs = this.now()
+    if (typeof headers.authorization === 'string' && headers.authorization.startsWith('Bearer ')) {
+      const token = headers.authorization.slice(7).trim()
+      if (token) {
+        const incomingHash = sha256Hex(token)
+        for (const record of this.secState.devices) {
+          if (
+            record.revokedAtMs === undefined &&
+            nowMs < record.accessExpiresAtMs &&
+            safeEqualHex(record.accessTokenHash, incomingHash)
+          ) {
+            return record.deviceId
+          }
+        }
+      }
+    }
+
+    let rawTicket = typeof headers.wsTicket === 'string' ? headers.wsTicket.trim() : ''
+    if (!rawTicket && typeof headers.wsProtocol === 'string') {
+      const protos = headers.wsProtocol.split(',').map((p) => p.trim())
+      const ticketProto = protos.find((p) => p.startsWith('botark-ticket.'))
+      if (ticketProto) {
+        rawTicket = ticketProto.slice('botark-ticket.'.length).trim()
+      }
+    }
+    if (rawTicket) {
+      const ticketHash = sha256Hex(rawTicket)
+      for (const ticket of this.secState.wsTickets ?? []) {
+        if (
+          ticket.consumedAtMs === undefined &&
+          nowMs < ticket.expiresAtMs &&
+          safeEqualHex(ticket.tokenHash, ticketHash)
+        ) {
+          const rec = this.secState.devices.find(
+            (d) => d.deviceId === ticket.deviceId && d.tenantId === ticket.tenantId
+          )
+          if (rec && rec.revokedAtMs === undefined && nowMs < rec.accessExpiresAtMs) {
+            return rec.deviceId
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  /**
+   * Archives a single ALREADY-REVOKED device so it is hidden from default device lists while
+   * preserving immutable security audit entries (`auditLog` is NEVER deleted or truncated).
+   */
+  archiveRevokedDevice(
+    ownerId: string,
+    deviceId: string,
+    actorDeviceId = 'hub-admin',
+    tenantId?: string
+  ): ManagedDeviceGrantView {
+    const record = (this.secState.devices as StoredDeviceGrantRecord[]).find(
+      (d) => d.deviceId === deviceId
+    )
+    if (!record) {
+      throw new HubError('NOT_FOUND', `Device not found: ${deviceId}`, 404)
+    }
+    const expectedTenant = tenantId ? normalizeTenant(tenantId) : record.tenantId
+    if (record.ownerId !== ownerId || record.tenantId !== expectedTenant) {
+      this.recordAudit({
+        action: 'acl.denied',
+        outcome: 'deny',
+        tenantId: expectedTenant,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: deviceId,
+        reasonCode: 'FORBIDDEN'
+      })
+      throw new HubError('FORBIDDEN', 'Only the device owner may archive this device', 403)
+    }
+    if (record.deviceId === actorDeviceId || record.revokedAtMs === undefined) {
+      this.recordAudit({
+        action: 'acl.denied',
+        outcome: 'deny',
+        tenantId: record.tenantId,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: deviceId,
+        reasonCode: 'FORBIDDEN'
+      })
+      throw new HubError(
+        'CONFLICT',
+        'Only revoked remote devices can be archived; active or current devices cannot be archived',
+        409
+      )
+    }
+    if (record.archivedAtMs === undefined) {
+      record.archivedAtMs = this.now()
+      record.archivedBy = ownerId
+      this.recordAudit({
+        action: 'device.revoked',
+        outcome: 'allow',
+        tenantId: record.tenantId,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: deviceId,
+        reasonCode: 'DEVICE_REVOKED'
+      })
+    }
+    return toDeviceView(record)
+  }
+
+  /**
+   * Archives all unarchived ALREADY-REVOKED devices belonging to `(ownerId, tenantId)`.
+   * Never archives active/current/offline devices and NEVER deletes any `auditLog` entry.
+   */
+  archiveAllRevokedDevices(
+    ownerId: string,
+    actorDeviceId = 'hub-admin',
+    tenantId?: string
+  ): { archivedCount: number; archivedDeviceIds: string[]; auditEntryCount: number } {
+    const t = normalizeTenant(tenantId)
+    const nowMs = this.now()
+    const archivedDeviceIds: string[] = []
+    for (const record of this.secState.devices as StoredDeviceGrantRecord[]) {
+      if (record.ownerId !== ownerId || record.tenantId !== t) continue
+      if (record.deviceId === actorDeviceId) continue
+      if (record.revokedAtMs === undefined) continue
+      if (record.archivedAtMs !== undefined) continue
+      record.archivedAtMs = nowMs
+      record.archivedBy = ownerId
+      archivedDeviceIds.push(record.deviceId)
+    }
+    if (archivedDeviceIds.length > 0) {
+      this.recordAudit({
+        action: 'device.revoked',
+        outcome: 'allow',
+        tenantId: t,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: archivedDeviceIds[0],
+        reasonCode: 'DEVICE_REVOKED'
+      })
+    }
+    return {
+      archivedCount: archivedDeviceIds.length,
+      archivedDeviceIds,
+      auditEntryCount: this.getAuditEntryCount({ tenantId: t })
+    }
   }
 
   /**
@@ -3512,6 +3730,264 @@ export class HubStore {
     return found ? clone(found) : null
   }
 
+  /**
+   * Internal server-only policy lookup for fail-closed cross-account ACL evaluation
+   * (never exposed directly over HTTP). Defaults to `isolated_account` when unset.
+   */
+  getAccountCollaborationStatusInternal(
+    tenantIdRaw: string | undefined,
+    accountId: string
+  ): {
+    mode: 'shared_workspace' | 'isolated_account'
+    workspaceId?: string
+    denied: readonly WorkspaceContactAction[]
+  } {
+    const tenantId = normalizeTenant(tenantIdRaw)
+    const found = this.findAccountPolicy(tenantId, accountId)
+    if (!found) {
+      return { mode: 'isolated_account', denied: [] }
+    }
+    return {
+      mode: found.collaborationMode,
+      ...(found.workspaceId ? { workspaceId: found.workspaceId } : {}),
+      denied: [...found.denied]
+    }
+  }
+
+  /**
+   * Persisted HTTP replay protection backed by `SecurityStateStore`:
+   * - Unified 60s clock skew window (`envelopeReplayGuard` persisted in `seenNonces`)
+   * - Persisted nonce deduplication surviving Hub restarts
+   * - Optional 64-wide `X-Hub-Client-Seq` sliding bitmap bound to the authenticated device
+   */
+  verifyHttpReplayProtection(
+    ctx: RequestContext,
+    params: { scopeKey: string; timestampMs: number; nonce: string; clientSeq?: number }
+  ): void {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    try {
+      this.envelopeReplayGuard.verifyAndConsume(params.scopeKey, params.timestampMs, params.nonce)
+      if (params.clientSeq !== undefined) {
+        const device = this.secState.devices.find(
+          (d) => d.tenantId === tenantId && d.deviceId === ctx.deviceId
+        )
+        if (!device) {
+          throw new HubError('UNAUTHORIZED', 'Device not registered for replay window tracking', 401)
+        }
+        device.replayWindow = verifyAndAdvanceReplayWindow(device.replayWindow, params.clientSeq)
+      }
+      this.persistSecurityState()
+    } catch (error) {
+      if (error instanceof HubError && error.code === 'REPLAY_DETECTED') {
+        this.recordAudit({
+          action: 'replay.blocked',
+          outcome: 'deny',
+          tenantId,
+          actorId: ctx.actorId,
+          deviceId: ctx.deviceId,
+          resourceKind: 'envelope',
+          reasonCode: 'REPLAY_DETECTED'
+        })
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Loads persisted anti-loop trace, correlation hop counters, and delegation
+   * idempotency records from `EventLogStore` so restart preserves all guardrails.
+   */
+  getPersistedDelegationGuardState(): {
+    traceByCorrelation: Map<string, DelegationTraceHop[]>
+    hopsByCorrelation: Map<string, number>
+    idempotencyRecords: Map<string, { requestId: string; payloadFingerprint: string; response: DelegationResponse }>
+    cachedResults: Map<string, Record<string, unknown>>
+  } {
+    const state: PersistedDelegationGuardState = (this.logState.delegationGuardState ??= {
+      traceByCorrelation: {},
+      hopsByCorrelation: {},
+      idempotencyRecords: {}
+    })
+    const traceByCorrelation = new Map<string, DelegationTraceHop[]>()
+    for (const [k, v] of Object.entries(state.traceByCorrelation)) {
+      traceByCorrelation.set(k, clone(v))
+    }
+    const hopsByCorrelation = new Map<string, number>()
+    for (const [k, v] of Object.entries(state.hopsByCorrelation)) {
+      hopsByCorrelation.set(k, v)
+    }
+    const idempotencyRecords = new Map<
+      string,
+      { requestId: string; payloadFingerprint: string; response: DelegationResponse }
+    >()
+    const cachedResults = new Map<string, Record<string, unknown>>()
+    for (const [k, entry] of Object.entries(state.idempotencyRecords)) {
+      idempotencyRecords.set(k, {
+        requestId: entry.requestId,
+        payloadFingerprint: entry.payloadFingerprint,
+        response: clone(entry.response)
+      })
+      if (entry.cachedResult) {
+        cachedResults.set(k, clone(entry.cachedResult))
+      }
+    }
+    return { traceByCorrelation, hopsByCorrelation, idempotencyRecords, cachedResults }
+  }
+
+  recordPersistedDelegationGuardState(params: {
+    correlationId: string
+    nextTrace: readonly DelegationTraceHop[]
+    nextChainHopCount: number
+    scopedIdempotencyKey?: string
+    idempotencyRecord?: PersistedDelegationIdempotencyEntry
+  }): void {
+    const state: PersistedDelegationGuardState = (this.logState.delegationGuardState ??= {
+      traceByCorrelation: {},
+      hopsByCorrelation: {},
+      idempotencyRecords: {}
+    })
+    state.traceByCorrelation[params.correlationId] = clone([...params.nextTrace])
+    state.hopsByCorrelation[params.correlationId] = params.nextChainHopCount
+    if (params.scopedIdempotencyKey && params.idempotencyRecord) {
+      state.idempotencyRecords[params.scopedIdempotencyKey] = clone(params.idempotencyRecord)
+    }
+    this.persistEventLog()
+  }
+
+  createDelegationApprovalTicket(
+    ctx: RequestContext,
+    input: {
+      sourceConversationId: string
+      targetRouteKey: string
+      callerRouteKey?: string
+      instructionHash: string
+      reasons: readonly string[]
+      ttlMs?: number
+    }
+  ): PersistedDelegationApproval {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const nowMs = this.now()
+    const approvalId = `appr_${generateUuidV7(nowMs)}`
+    const ticket: PersistedDelegationApproval = {
+      approvalId,
+      tenantId,
+      accountId,
+      requestedByActorId: ctx.actorId,
+      sourceConversationId: input.sourceConversationId,
+      targetRouteKey: input.targetRouteKey,
+      ...(input.callerRouteKey ? { callerRouteKey: input.callerRouteKey } : {}),
+      instructionHash: input.instructionHash,
+      reasons: [...input.reasons],
+      status: 'pending',
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + Math.max(30_000, Math.min(30 * 60 * 1000, input.ttlMs ?? DEFAULT_APPROVAL_TTL_MS))
+    }
+    const approvals = (this.secState.delegationApprovals ??= [])
+    approvals.push(ticket)
+    this.recordAudit({
+      action: 'delegation.denied',
+      outcome: 'deny',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'delegation',
+      resourceId: approvalId,
+      reasonCode: 'APPROVAL_REQUIRED'
+    })
+    this.persistSecurityState()
+    return clone(ticket)
+  }
+
+  decideDelegationApprovalTicket(
+    ctx: RequestContext,
+    approvalId: string,
+    decision: 'approved' | 'rejected'
+  ): PersistedDelegationApproval {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const approvals = (this.secState.delegationApprovals ??= [])
+    const ticket = approvals.find((t) => t.tenantId === tenantId && t.approvalId === approvalId)
+    if (!ticket) {
+      throw new HubError('NOT_FOUND', 'Approval ticket not found', 404)
+    }
+    if (ticket.accountId !== accountId) {
+      throw new HubError('FORBIDDEN', 'Cannot decide an approval ticket belonging to another account', 403)
+    }
+    const nowMs = this.now()
+    if (ticket.expiresAtMs <= nowMs) {
+      throw new HubError('FORBIDDEN', 'Approval ticket has expired', 403)
+    }
+    if (ticket.status !== 'pending') {
+      throw new HubError('CONFLICT', `Approval ticket is already ${ticket.status}`, 409)
+    }
+    ticket.status = decision
+    ticket.decidedAtMs = nowMs
+    ticket.decidedByActorId = ctx.actorId
+    this.recordAudit({
+      action: decision === 'approved' ? 'acl.allowed' : 'acl.denied',
+      outcome: decision === 'approved' ? 'allow' : 'deny',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'delegation',
+      resourceId: approvalId,
+      reasonCode: decision === 'approved' ? 'APPROVAL_GRANTED' : 'APPROVAL_REJECTED'
+    })
+    this.persistSecurityState()
+    return clone(ticket)
+  }
+
+  consumeApprovedDelegationTicket(
+    ctx: RequestContext,
+    input: {
+      approvalId: string
+      sourceConversationId: string
+      targetRouteKey: string
+      callerRouteKey?: string
+      instructionHash: string
+    }
+  ): PersistedDelegationApproval {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const approvals = (this.secState.delegationApprovals ??= [])
+    const ticket = approvals.find((t) => t.tenantId === tenantId && t.approvalId === input.approvalId)
+    if (!ticket) {
+      throw new HubError('FORBIDDEN', 'Approval ticket not found or invalid', 403)
+    }
+    if (ticket.accountId !== accountId) {
+      throw new HubError('FORBIDDEN', 'Approval ticket does not belong to authenticated account', 403)
+    }
+    const nowMs = this.now()
+    if (ticket.expiresAtMs <= nowMs) {
+      throw new HubError('FORBIDDEN', 'Approval ticket has expired', 403)
+    }
+    if (ticket.status !== 'approved') {
+      throw new HubError(
+        'FORBIDDEN',
+        `Approval ticket cannot be used (status=${ticket.status})`,
+        403
+      )
+    }
+    if (
+      ticket.sourceConversationId !== input.sourceConversationId ||
+      ticket.targetRouteKey !== input.targetRouteKey ||
+      (ticket.callerRouteKey ?? '') !== (input.callerRouteKey ?? '') ||
+      ticket.instructionHash !== input.instructionHash
+    ) {
+      throw new HubError(
+        'FORBIDDEN',
+        'Approval ticket binding mismatch (conversation, target, caller, or instruction changed)',
+        403
+      )
+    }
+    ticket.status = 'consumed'
+    ticket.consumedAtMs = nowMs
+    this.persistSecurityState()
+    return clone(ticket)
+  }
+
   setAccountCollaborationPolicy(
     ctx: RequestContext,
     input: SetAccountCollaborationInput
@@ -4365,6 +4841,33 @@ export class HubStore {
               this.canAccountsCollaborate(tenantId, callerAccountId, d.callerAccountId)))
       )
       .map(clone)
+  }
+
+  updateDelegationResult(
+    ctx: RequestContext,
+    delegationId: string,
+    update: { replyText?: string; status?: HubDelegationRecord['status'] }
+  ): HubDelegationRecord | null {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const delegations = (this.logState.delegations ??= [])
+    const target = delegations.find(
+      (d) =>
+        d.tenantId === tenantId &&
+        d.delegationId === delegationId &&
+        d.callerAccountId === callerAccountId
+    )
+    if (!target) return null
+    if (typeof update.replyText === 'string' && update.replyText.trim()) {
+      target.replyText = update.replyText
+    }
+    if (update.status) {
+      target.status = update.status
+    }
+    target.updatedAtMs = this.now()
+    this.persistAll()
+    return clone(target)
   }
 
   // ---------------------------------------------------------------------------

@@ -1,6 +1,8 @@
 import { desktopCopy } from '@/lib/desktopCopy'
-import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { ShieldAlert } from 'lucide-react'
 import { adapterRegistry } from '@adapters/registry'
+import type { PlatformId } from '@adapters/types'
 import { ChatArea } from '@/components/chat/ChatArea'
 import { AppShell } from '@/components/layout/AppShell'
 import { hasSeenOnboarding } from '@/components/onboarding/onboardingState'
@@ -14,8 +16,12 @@ import { UpdateBanner } from '@/components/update/UpdateBanner'
 import { ToastHost } from '@/components/ui/ToastHost'
 import { openSettingsFromMenu, useGlobalShortcuts } from '@/lib/shortcuts'
 import { getBridge, isElectron } from '@/lib/bridge'
-import { LunaHubWorkspace } from '@/components/hub-client/LunaHubWorkspace'
+import { isKnownPlatformId } from '@/lib/platformCapabilities'
+import { HubConversationInspector } from '@/components/hub-client/HubConversationInspector'
+import { HubNewConversationDialog, HubOpsDrawer } from '@/components/hub-client/HubOpsDrawer'
+import { LunaChatPane } from '@/components/hub-client/LunaChatPane'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { startMcpAutoStart } from '@/services/mcpAutoStart'
 import { useRooms } from '@/rooms/roomStore'
 import { applySlackConnection } from '@/rooms/slackRooms'
@@ -32,6 +38,7 @@ import { useBotStore } from '@/store/botStore'
 import { useOutboxStore } from '@/store/outboxStore'
 import { startPrefsSync, usePrefsStore } from '@/store/prefsStore'
 import { usePromptStore } from '@/store/promptStore'
+import type { Bot, BotAccount } from '@/types'
 
 const PromptLibraryDialog = lazy(() => import('@/components/chat/PromptLibraryDialog').then(({ PromptLibraryDialog }) => ({ default: PromptLibraryDialog })))
 const SettingsView = lazy(() => import('@/components/settings/SettingsView').then(({ SettingsView }) => ({ default: SettingsView })))
@@ -75,6 +82,9 @@ export default function App() {
   const libraryOpen = usePromptStore((s) => s.libraryOpen)
   const paletteOpen = useBotStore((s) => s.paletteOpen)
   const selectedBotId = useBotStore((s) => s.selectedBotId)
+  const bots = useBotStore((s) => s.bots)
+  const infoPanelOpen = useBotStore((s) => s.infoPanelOpen)
+  const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
   const selectedPeerId = usePeerSelection((s) => s.selectedPeerId)
   const selectedPeerRoomId = usePeerSelection((s) => s.selectedRoomId)
   const creatingPeerRoom = usePeerSelection((s) => s.creatingRoom)
@@ -82,24 +92,159 @@ export default function App() {
   const activeRoom = useRooms((s) => s.rooms.find((r) => r.id === selectedBotId))
   const roomSelected = selectedBotId === 'room-create' || Boolean(activeRoom)
   const peerRoomSelected = Boolean(selectedPeerRoomId && !selectedPeerId && !creatingPeerRoom)
-  // Details slide open next to a selected bot, collaboration room, or peer group room (and not while in Settings or Canvas).
-  const infoOpen = useBotStore(
-    (s) =>
-      !s.settingsOpen &&
-      !s.canvasOpen &&
-      !s.liveRunsOpen &&
-      s.infoPanelOpen &&
-      (s.bots.some((b) => b.id === s.selectedBotId) || Boolean(activeRoom) || peerRoomSelected)
-  )
   const setAddBotOpen = useBotStore((s) => s.setAddBotOpen)
-  const [surfaceMode, setSurfaceMode] = useState<'luna-hub' | 'local-workbench'>(() => {
-    if (typeof window !== 'undefined') {
-      const modeParam = new URLSearchParams(window.location.search).get('mode')
-      if (modeParam === 'local') return 'local-workbench'
-      if (modeParam === 'hub') return 'luna-hub'
+
+  // Unified Central Hub sync state (synchronization layer inside the single BotArk AppShell)
+  const activeSurface = useUnifiedSurfaceStore((s) => s.activeSurface)
+  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
+  const openHubOpsDrawer = useUnifiedSurfaceStore((s) => s.openHubOpsDrawer)
+  const hubProfiles = useHubConnectionStore((s) => s.profiles)
+  const activeHubProfileId = useHubConnectionStore((s) => s.activeProfileId)
+  const activeHubAccountId = useHubConnectionStore((s) => s.activeAccountId)
+  const hubScopedData = useHubConnectionStore((s) => s.scopedData)
+  const wsStatus = useHubConnectionStore((s) => s.wsStatus)
+  const wsLastRevokeReason = useHubConnectionStore((s) => s.wsLastRevokeReason)
+  const hubNotice = useHubConnectionStore((s) => s.notice)
+  const syncActiveHub = useHubConnectionStore((s) => s.syncActiveHub)
+  const connectActiveWs = useHubConnectionStore((s) => s.connectActiveWs)
+  const clearHubNotice = useHubConnectionStore((s) => s.clearNotice)
+
+  const activeHubProfile = useMemo(
+    () => hubProfiles.find((p) => p.id === activeHubProfileId) ?? null,
+    [hubProfiles, activeHubProfileId]
+  )
+  const activeHubSession = useMemo(
+    () => activeHubProfile?.accounts.find((a) => a.accountId === activeHubAccountId) ?? null,
+    [activeHubProfile, activeHubAccountId]
+  )
+  const activeHubScope = useMemo(() => {
+    if (!activeHubProfile?.hubId || !activeHubSession) return null
+    return hubScopedData[`${activeHubProfile.hubId}::${activeHubSession.accountId}`] ?? null
+  }, [activeHubProfile, activeHubSession, hubScopedData])
+
+  const activeHubConvId = activeHubScope?.activeConversationId ?? null
+  const activeHubConv = activeHubConvId ? activeHubScope?.conversationsById[activeHubConvId] : undefined
+  const activeHubPreview = activeHubScope?.previews.find((p) => p.conversationId === activeHubConvId)
+  const activeHubConvKind = activeHubConv?.kind ?? activeHubPreview?.kind
+
+  // When a Hub DM Bot is open, resolve a real Bot descriptor so the collapsible right
+  // InfoPanel displays that platform's genuine per-bot management & guidelines!
+  const hubDmBotOverride = useMemo<{ bot: Bot; account: BotAccount } | null>(() => {
+    if (activeSurface !== 'hub-conversation' || activeHubConvKind !== 'dm' || !activeHubScope || !activeHubConvId) {
+      return null
     }
-    return isElectron ? 'local-workbench' : 'luna-hub'
-  })
+    const botParticipant = activeHubConv?.participants.find((p) => p.kind === 'bot')
+    const providerId: PlatformId = isKnownPlatformId(botParticipant?.route?.providerId)
+      ? botParticipant.route.providerId
+      : isKnownPlatformId(botParticipant?.platformId)
+        ? botParticipant.platformId
+        : 'grok'
+    const dirBot = activeHubScope.bots.find(
+      (b) =>
+        (botParticipant?.route &&
+          b.route.providerId === botParticipant.route.providerId &&
+          b.route.accountId === botParticipant.route.accountId &&
+          b.route.botId === botParticipant.route.botId) ||
+        b.displayName === (botParticipant?.displayName ?? activeHubPreview?.title)
+    )
+    const botId = botParticipant?.route?.botId ?? dirBot?.route.botId ?? `hub-dm-${activeHubConvId}`
+    const accountId =
+      botParticipant?.route?.accountId ??
+      dirBot?.route.accountId ??
+      activeHubSession?.accountId ??
+      `hub-acc-${activeHubConvId}`
+
+    const existingLocal = bots.find(
+      (b) => b.id === botId || (b.platformId === providerId && b.activeAccountId === accountId)
+    )
+    if (existingLocal) {
+      const acc = useBotStore.getState().accounts[existingLocal.activeAccountId]
+      if (acc) return { bot: existingLocal, account: acc }
+    }
+
+    const account: BotAccount = {
+      id: accountId,
+      platformId: providerId,
+      displayName: botParticipant?.accountAlias ?? dirBot?.accountAlias ?? accountId,
+      handle: botParticipant?.accountAlias ?? accountId,
+      status:
+        dirBot?.onlineStatus === 'offline'
+          ? 'offline'
+          : dirBot?.onlineStatus === 'busy'
+            ? 'busy'
+            : 'online'
+    }
+    const bot: Bot = {
+      id: botId,
+      name: botParticipant?.displayName ?? activeHubConv?.title ?? activeHubPreview?.title ?? providerId,
+      emoji: '',
+      description: '',
+      platformId: providerId,
+      groupId: 'g-work',
+      accountIds: [accountId],
+      activeAccountId: accountId,
+      memory: [],
+      notes: '',
+      createdAt: activeHubConv?.createdAtMs ?? Date.now(),
+      unread: activeHubPreview?.unreadCount ?? 0
+    }
+    return { bot, account }
+  }, [activeSurface, activeHubConvKind, activeHubScope, activeHubConvId, activeHubConv, activeHubPreview, activeHubSession, bots])
+
+  const hubConversationSelected =
+    activeSurface === 'hub-conversation' && Boolean(activeHubScope && activeHubConvId)
+  const localBotSelected =
+    activeSurface === 'bot' && bots.some((b) => b.id === selectedBotId)
+
+  // If no local bot is selected yet and Hub synced conversations exist in Web mode,
+  // keep the unified Workspace Overview accessible while letting users click any conversation.
+  const showWorkspaceDefault =
+    !settingsOpen &&
+    !liveRunsOpen &&
+    !canvasOpen &&
+    !creatingPeerRoom &&
+    !selectedPeerRoomId &&
+    !selectedPeerId &&
+    !roomSelected &&
+    !hubConversationSelected &&
+    !localBotSelected
+
+  // Collapsible context-sensitive right panel (Codex-style toggle via top button or Cmd/Ctrl+I)
+  const infoOpen =
+    !settingsOpen &&
+    !canvasOpen &&
+    !liveRunsOpen &&
+    !showWorkspaceDefault &&
+    infoPanelOpen &&
+    (localBotSelected || Boolean(activeRoom) || peerRoomSelected || hubConversationSelected)
+
+  // Auto-sync + live WS when reopening browser or desktop with a paired Hub session
+  useEffect(() => {
+    if (!activeHubProfile?.hubId || !activeHubSession) return
+    if (
+      activeHubProfile.connectionState === 'offline' ||
+      activeHubProfile.connectionState === 'revoked'
+    ) {
+      return
+    }
+    void syncActiveHub().then(() => {
+      const convId = useHubConnectionStore.getState().getActiveScopedData()?.activeConversationId ?? undefined
+      return connectActiveWs(convId)
+    })
+  }, [activeHubProfile?.id, activeHubSession?.accountId, syncActiveHub, connectActiveWs])
+
+  // If the Hub session is disconnected/revoked while viewing a Hub conversation, cleanly return to bot/workspace surface
+  useEffect(() => {
+    if (activeSurface === 'hub-conversation' && (!activeHubScope || !activeHubConvId)) {
+      setActiveSurface('bot')
+    }
+  }, [activeSurface, activeHubScope, activeHubConvId, setActiveSurface])
+
+  useEffect(() => {
+    if (!hubNotice) return
+    const timer = setTimeout(() => clearHubNotice(), 5000)
+    return () => clearTimeout(timer)
+  }, [hubNotice, clearHubNotice])
 
   useEffect(() => {
     const stop = startAdapterBridge()
@@ -159,7 +304,6 @@ export default function App() {
             planType?: string
           }>
           const validIds = new Set(storedList.map((x) => x.accountId).filter(Boolean))
-          // Remove any stale Dot bots/accounts whose account is no longer in dot-accounts.json
           if (validIds.size > 0) {
             useBotStore.setState((s) => {
               const nextAccounts = { ...s.accounts }
@@ -272,13 +416,13 @@ export default function App() {
       getBridge()?.credentialVault?.onOpenWebSession?.(({ botId, url }) => {
         const state = useBotStore.getState()
         if (!state.bots.some((bot) => bot.id === botId)) return
+        setActiveSurface('bot')
         state.selectBot(botId)
         useBotStore.getState().openWebSessionAt(url)
       }),
-    []
+    [setActiveSurface]
   )
   useEffect(() => {
-    // Only resume an explicitly connected bridge after a renderer reload.
     if (sessionStorage.getItem('botark.slack.connected') !== '1') return
     const bridge = window.electron?.slack
     if (!bridge) return
@@ -302,6 +446,7 @@ export default function App() {
       __bothub: {
         store: useBotStore,
         hub: useHubConnectionStore,
+        surface: useUnifiedSurfaceStore,
         rooms: useRooms,
         outbox: useOutboxStore,
         prefs: usePrefsStore,
@@ -310,43 +455,42 @@ export default function App() {
     })
   }, [])
 
-  if (surfaceMode === 'luna-hub') {
-    return (
-      <div className="relative isolate flex h-full flex-col">
-        <UpdateBanner />
-        <ToastHost />
-        {settingsOpen ? (
-          <ErrorBoundary surface={desktopCopy('管理控制台', 'Management Console')} resetKey="luna-settings">
-            <Suspense fallback={null}>
-              <SettingsView />
-            </Suspense>
-          </ErrorBoundary>
-        ) : (
-          <ErrorBoundary surface={desktopCopy('BotArk 共享客户端', 'BotArk Shared Client')} resetKey="luna-hub">
-            <LunaHubWorkspace
-              showLocalWorkbenchEntry
-              onSwitchToLocalWorkbench={() => setSurfaceMode('local-workbench')}
-            />
-          </ErrorBoundary>
-        )}
-      </div>
-    )
-  }
+  const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 767px)')
+    const onChange = (e: MediaQueryListEvent) => setIsNarrowViewport(e.matches)
+    setIsNarrowViewport(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
 
   return (
     <>
-      <div className="relative isolate flex h-full flex-col">
-        {!isElectron && !settingsOpen && (
-          <div className="flex shrink-0 items-center justify-between border-b border-line bg-surface px-3 py-1.5 text-[12px]">
-            <span className="font-medium text-ink-secondary">
-              当前处于经典本地工作台（AC-7 兼容视图）
+      <div className="relative isolate flex h-full flex-col" data-testid="botark-unified-app">
+        {wsStatus === 'revoked' && (
+          <div
+            role="alert"
+            data-testid="session-revoked-banner"
+            className="flex shrink-0 items-center justify-between gap-3 border-b border-status-error/30 bg-status-error/10 px-4 py-2 text-[12px]"
+          >
+            <span className="inline-flex min-w-0 items-center gap-2 font-medium text-status-error-ink">
+              <ShieldAlert className="size-4 shrink-0" aria-hidden />
+              <span className="truncate">
+                当前设备同步授权已被撤销（{wsLastRevokeReason ?? 'device_revoked'}），已自动擦除短期令牌与受限缓存。
+              </span>
             </span>
             <button
               type="button"
-              onClick={() => setSurfaceMode('luna-hub')}
-              className="press rounded-full bg-ink px-3 py-1 text-[11.5px] font-medium text-main hover:opacity-90"
+              onClick={() => openHubOpsDrawer('server')}
+              className="press shrink-0 rounded-full bg-ink px-3 py-1 text-[11.5px] font-medium text-main hover:opacity-90"
             >
-              返回连接服务器（Luna 主界面）
+              重新授权服务器
             </button>
           </div>
         )}
@@ -354,42 +498,121 @@ export default function App() {
         <ToastHost />
         <div className="min-h-0 flex-1">
           <AppShell
-          asideOpen={infoOpen}
-          sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
-          main={
-            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : liveRunsOpen ? desktopCopy("实时运行", "Live runs") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : liveRunsOpen ? 'live-runs' : canvasOpen ? 'canvas' : selectedPeerRoomId ? `peer-room:${selectedPeerRoomId}` : selectedPeerId ?? selectedBotId}>
-              <Suspense fallback={null}>
-                {settingsOpen ? <SettingsView /> : liveRunsOpen ? (
-                  <ErrorBoundary surface={desktopCopy("实时运行", "Live runs")} resetKey="live-runs">
-                    <LiveRunsOverviewPanel />
-                  </ErrorBoundary>
-                ) : canvasOpen ? (
-                  <ErrorBoundary surface={desktopCopy("工作台", "Workspace")} resetKey="canvas">
-                    <WorkspaceCanvas />
-                  </ErrorBoundary>
-                ) : creatingPeerRoom ? <PeerRoomView /> : selectedPeerRoomId ? <PeerRoomView key={selectedPeerRoomId} roomId={selectedPeerRoomId} /> : selectedPeerId ? <PeerDmView key={selectedPeerId} peerId={selectedPeerId} /> : roomSelected && selectedBotId ? <RoomView key={selectedBotId} id={selectedBotId} /> : <ChatArea />}
-              </Suspense>
-            </ErrorBoundary>
-          }
-          aside={
-            <ErrorBoundary
-              surface={desktopCopy("右侧面板", "Right-side panel")}
-              resetKey={selectedPeerRoomId ? `peer-room:${selectedPeerRoomId}` : selectedBotId}
-            >
-              <Suspense fallback={null}>
-                {activeRoom ? (
-                  <RoomInspectorPanel room={activeRoom} />
-                ) : selectedPeerRoomId && !creatingPeerRoom ? (
-                  <PeerRoomInspectorPanel key={selectedPeerRoomId} roomId={selectedPeerRoomId} />
-                ) : (
-                  <OnDemandMount open={infoOpen}><InfoPanel /></OnDemandMount>
-                )}
-              </Suspense>
-            </ErrorBoundary>
-          }
-        />
+            asideOpen={infoOpen}
+            sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
+            main={
+              <ErrorBoundary
+                surface={
+                  settingsOpen
+                    ? desktopCopy('管理控制台', 'Management Console')
+                    : liveRunsOpen
+                      ? desktopCopy('实时运行', 'Live runs')
+                      : canvasOpen || showWorkspaceDefault
+                        ? desktopCopy('工作台', 'Workspace')
+                        : desktopCopy('对话区', 'Conversation')
+                }
+                resetKey={
+                  settingsOpen
+                    ? 'settings'
+                    : liveRunsOpen
+                      ? 'live-runs'
+                      : canvasOpen || showWorkspaceDefault
+                        ? 'canvas'
+                        : hubConversationSelected
+                          ? `hub-conv:${activeHubConvId}`
+                          : selectedPeerRoomId
+                            ? `peer-room:${selectedPeerRoomId}`
+                            : selectedPeerId ?? selectedBotId
+                }
+              >
+                <Suspense fallback={null}>
+                  {settingsOpen ? (
+                    <SettingsView />
+                  ) : liveRunsOpen ? (
+                    <ErrorBoundary surface={desktopCopy('实时运行', 'Live runs')} resetKey="live-runs">
+                      <LiveRunsOverviewPanel />
+                    </ErrorBoundary>
+                  ) : canvasOpen || showWorkspaceDefault ? (
+                    <ErrorBoundary surface={desktopCopy('工作台', 'Workspace')} resetKey="canvas">
+                      <WorkspaceCanvas />
+                    </ErrorBoundary>
+                  ) : hubConversationSelected ? (
+                    <ErrorBoundary
+                      surface={desktopCopy('同步会话', 'Synced Conversation')}
+                      resetKey={`hub-conv:${activeHubConvId}`}
+                    >
+                      <LunaChatPane
+                        viewport={isNarrowViewport ? 'mobile' : 'desktop'}
+                        inspectorOpen={infoOpen}
+                        onToggleInspector={toggleInfoPanel}
+                        onBackMobile={() => useBotStore.setState({ sidebarCollapsed: false })}
+                      />
+                    </ErrorBoundary>
+                  ) : creatingPeerRoom ? (
+                    <PeerRoomView />
+                  ) : selectedPeerRoomId ? (
+                    <PeerRoomView key={selectedPeerRoomId} roomId={selectedPeerRoomId} />
+                  ) : selectedPeerId ? (
+                    <PeerDmView key={selectedPeerId} peerId={selectedPeerId} />
+                  ) : roomSelected && selectedBotId ? (
+                    <RoomView key={selectedBotId} id={selectedBotId} />
+                  ) : (
+                    <ChatArea />
+                  )}
+                </Suspense>
+              </ErrorBoundary>
+            }
+            aside={
+              <ErrorBoundary
+                surface={desktopCopy('右侧面板', 'Right-side panel')}
+                resetKey={
+                  hubConversationSelected
+                    ? `hub-aside:${activeHubConvId}`
+                    : selectedPeerRoomId
+                      ? `peer-room:${selectedPeerRoomId}`
+                      : selectedBotId
+                }
+              >
+                <Suspense fallback={null}>
+                  {activeRoom && activeSurface === 'bot' ? (
+                    <RoomInspectorPanel room={activeRoom} />
+                  ) : selectedPeerRoomId && !creatingPeerRoom && activeSurface === 'bot' ? (
+                    <PeerRoomInspectorPanel key={selectedPeerRoomId} roomId={selectedPeerRoomId} />
+                  ) : hubConversationSelected && hubDmBotOverride ? (
+                    <OnDemandMount open={infoOpen}>
+                      <InfoPanel
+                        overrideBot={hubDmBotOverride.bot}
+                        overrideAccount={hubDmBotOverride.account}
+                      />
+                    </OnDemandMount>
+                  ) : hubConversationSelected ? (
+                    <HubConversationInspector />
+                  ) : (
+                    <OnDemandMount open={infoOpen}>
+                      <InfoPanel />
+                    </OnDemandMount>
+                  )}
+                </Suspense>
+              </ErrorBoundary>
+            }
+          />
         </div>
       </div>
+
+      {/* Live Accessible Hub Sync Toast */}
+      {hubNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="hub-live-toast"
+          className="pointer-events-none fixed top-14 right-3 z-[60] max-w-[min(460px,92vw)] rounded-2xl bg-ink px-4 py-2 text-[12px] font-medium text-main shadow-toast"
+        >
+          {hubNotice.text}
+        </div>
+      )}
+
+      <HubOpsDrawer />
+      <HubNewConversationDialog />
       <OnDemandMount open={addBotOpen}>
         <AddBotDialog />
       </OnDemandMount>

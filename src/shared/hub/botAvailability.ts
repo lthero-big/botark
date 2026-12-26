@@ -1,0 +1,432 @@
+/**
+ * Authoritative Orthogonal Bot Availability State Machine (RHEA-658).
+ *
+ * Separates three strictly orthogonal dimensions so a Bot can NEVER display contradictory
+ * states such as "online" + "local desktop node offline" simultaneously:
+ *   1. Platform Tier & Effective Execution Locality (`hub_cloud_connector` / `hub_private_gateway` vs `desktop_local_node`)
+ *   2. Real Provider Auth / Connector State (`unauthenticated | authenticated | expired | revoked | error`)
+ *   3. Desktop Execution Node Health & Heartbeat Freshness (evaluated ONLY for `desktop_local_node`)
+ *
+ * Zero Node or DOM dependencies — compiles under `tsconfig.node.json`, `tsconfig.web.json`,
+ * Vitest, and native Node 22 `--experimental-strip-types`.
+ */
+import { tiers as CLOUD_CONNECTOR_TIERS } from './cloudConnectorContract.ts'
+import type {
+  BotExecutionLocality,
+  HubBotDirectoryItem,
+  HubExecutionNodeStatus
+} from './types.ts'
+
+export type BotPlatformTier = 'T1' | 'T2' | 'T3' | 'T4'
+
+export type ProviderAuthState =
+  | 'unauthenticated'
+  | 'authenticated'
+  | 'expired'
+  | 'revoked'
+  | 'error'
+
+export type ExecutionNodeHealth = 'online' | 'offline' | 'degraded' | 'unknown'
+
+export type EffectiveExecutionLocality =
+  | 'hub_cloud_connector'
+  | 'hub_private_gateway'
+  | 'desktop_local_node'
+
+export type BotAvailabilityState =
+  | 'unconnected'
+  | 'cloud_ready'
+  | 'local_online'
+  | 'waiting_local_node'
+  | 'degraded_error'
+  | 'revoked'
+
+export type BotRecoveryAction =
+  | 'none'
+  | 'configure'
+  | 'reauthorize'
+  | 'start_desktop_node'
+  | 'retry'
+
+export interface BotAvailabilityInput {
+  readonly providerId: string
+  /** Optional explicit tier override; derived canonically from `cloudConnectorContract.tiers` when omitted. */
+  readonly tier?: BotPlatformTier
+  /** Requested/declared locality (`cloud_bot` is treated as `hub_cloud_connector` ONLY when tier permits). */
+  readonly locality?: EffectiveExecutionLocality | BotExecutionLocality
+  /** Real provider account / cloud connector auth state (never fabricated). */
+  readonly providerAuthState: ProviderAuthState
+  /** T2 platforms (e.g. Grok / Dot / Codex) default to `false` until official OAuth is verified. */
+  readonly officialOAuthVerified?: boolean
+  /** Execution node health status (only relevant when `effectiveLocality === 'desktop_local_node'`). */
+  readonly nodeHealth?: ExecutionNodeHealth
+  readonly nodeId?: string
+  readonly nodeDisplayName?: string
+  readonly nodeOfflineReason?: string
+  /** Timestamp of the execution node's latest heartbeat (epoch ms). */
+  readonly lastHeartbeatAtMs?: number | null
+  /** Maximum heartbeat age before a desktop execution node is treated as stale/offline (default 90s). */
+  readonly heartbeatTimeoutMs?: number
+  /** Current clock epoch ms (defaults to `Date.now()`). */
+  readonly nowMs?: number
+  readonly errorCode?: string
+  readonly errorMessage?: string
+}
+
+export interface BotAvailabilityResolution {
+  readonly state: BotAvailabilityState
+  readonly providerId: string
+  readonly tier: BotPlatformTier
+  readonly effectiveLocality: EffectiveExecutionLocality
+  readonly providerAuthState: ProviderAuthState
+  readonly nodeHealth: ExecutionNodeHealth
+  /** `null` for cloud-only execution where local desktop heartbeat is orthogonal. */
+  readonly heartbeatFresh: boolean | null
+  /** `true` when cloud execution does not depend on any local desktop node being online. */
+  readonly localNodeIndependent: boolean
+  /** `true` ONLY when the bot can actually execute requests right now (`cloud_ready` | `local_online`). */
+  readonly isAvailable: boolean
+  /** `true` for quiet healthy normal states (`cloud_ready` | `local_online`) — no colored badge noise. */
+  readonly isHealthyNormal: boolean
+  readonly label: string
+  readonly compactLabel: string
+  readonly detail: string
+  readonly errorCode?: string
+  readonly recoveryAction: BotRecoveryAction
+  readonly recoveryLabel?: string
+  readonly recoveryHint?: string
+  readonly officialWebUrl?: string
+  readonly nodeId?: string
+  readonly nodeDisplayName?: string
+  readonly lastHeartbeatAtMs?: number | null
+}
+
+export const DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS = 90_000
+const MAX_FUTURE_HEARTBEAT_SKEW_MS = 60_000
+
+const OFFICIAL_WEB_URLS: Readonly<Record<string, string>> = {
+  grok: 'https://x.ai/bot',
+  'meta-muse': 'https://muse.ai/',
+  dot: 'https://chatgpt.com/dots',
+  codex: 'https://chatgpt.com/codex',
+  gemini: 'https://aistudio.google.com/apikey',
+  'gemini-web': 'https://gemini.google.com/app',
+  antigravity: 'https://antigravity.google.com/',
+  qwen: 'https://dashscope.console.aliyun.com/',
+  doubao: 'https://ark.volcengine.com/',
+  hark: 'https://app.hark.com/',
+  cue: 'https://cue.im/',
+  today: 'https://today.ai/',
+  orca: 'https://orca.dev/docs/bots'
+}
+
+export function getOfficialWebFallbackUrl(providerId: string): string | undefined {
+  const key = providerId.trim().toLowerCase()
+  return OFFICIAL_WEB_URLS[key]
+}
+
+export function resolvePlatformTier(providerId: string, override?: BotPlatformTier): BotPlatformTier {
+  if (override) return override
+  const normalized = providerId.trim().toLowerCase()
+  if (normalized === 'codex') return 'T2'
+  if (Object.hasOwn(CLOUD_CONNECTOR_TIERS, normalized)) {
+    return CLOUD_CONNECTOR_TIERS[normalized as keyof typeof CLOUD_CONNECTOR_TIERS]
+  }
+  return 'T4'
+}
+
+/**
+ * Resolves the HONEST effective execution locality.
+ * - T4 platforms ALWAYS execute on `desktop_local_node` (never falsely upgraded to cloud).
+ * - T2 platforms without verified official OAuth (e.g. Grok, Dot/Codex) ALWAYS execute on
+ *   `desktop_local_node` even if stale metadata marked them `cloud_bot`.
+ * - T1 defaults to `hub_cloud_connector` unless explicitly bound to `desktop_local_node`.
+ * - T3 defaults to `hub_private_gateway` unless explicitly bound to `desktop_local_node`.
+ */
+export function resolveEffectiveLocality(input: {
+  readonly providerId: string
+  readonly tier: BotPlatformTier
+  readonly locality?: EffectiveExecutionLocality | BotExecutionLocality
+  readonly officialOAuthVerified?: boolean
+}): EffectiveExecutionLocality {
+  const { tier, locality, officialOAuthVerified } = input
+  if (locality === 'desktop_local_node') {
+    return 'desktop_local_node'
+  }
+  if (tier === 'T4') {
+    return 'desktop_local_node'
+  }
+  if (tier === 'T2') {
+    if (officialOAuthVerified === true && (locality === 'hub_cloud_connector' || locality === 'cloud_bot')) {
+      return 'hub_cloud_connector'
+    }
+    return 'desktop_local_node'
+  }
+  if (tier === 'T3') {
+    return locality === 'hub_cloud_connector' ? 'hub_cloud_connector' : 'hub_private_gateway'
+  }
+  return 'hub_cloud_connector'
+}
+
+export function resolveBotAvailability(input: BotAvailabilityInput): BotAvailabilityResolution {
+  const providerId = input.providerId.trim().toLowerCase()
+  const tier = resolvePlatformTier(providerId, input.tier)
+  const effectiveLocality = resolveEffectiveLocality({
+    providerId,
+    tier,
+    locality: input.locality,
+    officialOAuthVerified: input.officialOAuthVerified
+  })
+  const isCloudExecution = effectiveLocality !== 'desktop_local_node'
+  const nodeHealth: ExecutionNodeHealth = input.nodeHealth ?? 'unknown'
+  const nowMs = Number.isFinite(input.nowMs) ? Number(input.nowMs) : Date.now()
+  const heartbeatTimeoutMs = Math.max(
+    1_000,
+    Math.floor(input.heartbeatTimeoutMs ?? DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS)
+  )
+  const officialWebUrl = getOfficialWebFallbackUrl(providerId)
+
+  const heartbeatFresh: boolean | null = isCloudExecution
+    ? null
+    : typeof input.lastHeartbeatAtMs === 'number' && Number.isFinite(input.lastHeartbeatAtMs)
+      ? nowMs - input.lastHeartbeatAtMs <= heartbeatTimeoutMs &&
+        input.lastHeartbeatAtMs - nowMs <= MAX_FUTURE_HEARTBEAT_SKEW_MS
+      : nodeHealth === 'online'
+
+  const base = {
+    providerId,
+    tier,
+    effectiveLocality,
+    providerAuthState: input.providerAuthState,
+    nodeHealth,
+    heartbeatFresh,
+    localNodeIndependent: isCloudExecution,
+    ...(officialWebUrl ? { officialWebUrl } : {}),
+    ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+    ...(input.nodeDisplayName ? { nodeDisplayName: input.nodeDisplayName } : {}),
+    ...(input.lastHeartbeatAtMs !== undefined ? { lastHeartbeatAtMs: input.lastHeartbeatAtMs } : {})
+  }
+
+  // Axis 1: Revoked credential / connector
+  if (input.providerAuthState === 'revoked') {
+    const errorCode = input.errorCode || 'PROVIDER_AUTH_REVOKED'
+    return {
+      ...base,
+      state: 'revoked',
+      isAvailable: false,
+      isHealthyNormal: false,
+      label: '已撤销',
+      compactLabel: '已撤销',
+      detail:
+        input.errorMessage ||
+        '该平台连接器或账号授权已被撤销，需要重新完成授权后才能继续使用。',
+      errorCode,
+      recoveryAction: 'reauthorize',
+      recoveryLabel: '重新授权',
+      recoveryHint: isCloudExecution
+        ? '在连接器面板重新录入有效 API Key / 网关令牌并测试连通。'
+        : '在桌面端重新登录该平台账号并确认本地执行节点在线。'
+    }
+  }
+
+  // Axis 2: Provider authentication / connector error or expiry
+  if (input.providerAuthState === 'error' || input.providerAuthState === 'expired') {
+    const isExpired = input.providerAuthState === 'expired'
+    const errorCode =
+      input.errorCode || (isExpired ? 'PROVIDER_AUTH_EXPIRED' : 'PROVIDER_CONNECTION_ERROR')
+    return {
+      ...base,
+      state: 'degraded_error',
+      isAvailable: false,
+      isHealthyNormal: false,
+      label: isExpired ? '授权已过期' : '连接异常',
+      compactLabel: isExpired ? '授权过期' : '连接异常',
+      detail:
+        input.errorMessage ||
+        (isExpired
+          ? '平台登录态或云端凭据已过期，请刷新或重新授权。'
+          : '平台连接器测试或调用失败，请检查凭据、网关地址与网络连通性。'),
+      errorCode,
+      recoveryAction: isExpired ? 'reauthorize' : 'retry',
+      recoveryLabel: isExpired ? '重新授权' : '诊断并重试',
+      recoveryHint: isCloudExecution
+        ? '检查 API Key / 网关地址并点击「测试连通」，或撤销后重新录入。'
+        : '在桌面执行节点重新登录原生会话，或临时打开官方网页继续对话。'
+    }
+  }
+
+  // Axis 3: Unauthenticated — NEVER reports online or conflates with local node offline!
+  if (input.providerAuthState === 'unauthenticated') {
+    return {
+      ...base,
+      state: 'unconnected',
+      isAvailable: false,
+      isHealthyNormal: false,
+      label: '未连接',
+      compactLabel: '未连接',
+      detail: isCloudExecution
+        ? '尚未在中央服务器配置有效云端连接器，录入并验证凭据后即可使用。'
+        : '尚未在已授权桌面执行节点登录真实账号（不上传本地 Cookie/私钥）。',
+      recoveryAction: 'configure',
+      recoveryLabel: isCloudExecution ? '配置连接器' : '去桌面端登录',
+      recoveryHint: isCloudExecution
+        ? '录入该平台的 API Key 或私网网关令牌并执行连通测试。'
+        : '打开桌面端 BotArk 完成真实账号登录后即可接入，也可先打开官方原生网页。'
+    }
+  }
+
+  // Axis 4: Authenticated — branch strictly on effective execution locality
+  if (isCloudExecution) {
+    // Orthogonal guarantee: T1/T3 cloud connectors stay `cloud_ready` EVEN IF local desktop node is offline!
+    const isGateway = effectiveLocality === 'hub_private_gateway'
+    return {
+      ...base,
+      state: 'cloud_ready',
+      isAvailable: true,
+      isHealthyNormal: true,
+      label: '云端可用',
+      compactLabel: isGateway ? '云端网关' : '云端可用',
+      detail: isGateway
+        ? '已通过中央服务器私网网关授权就绪，桌面离线时仍可独立对话。'
+        : '已通过中央服务器云端连接器授权就绪，不受本地桌面节点离线影响。',
+      recoveryAction: 'none'
+    }
+  }
+
+  // Desktop local node execution (`desktop_local_node`): require online node AND fresh heartbeat
+  if (nodeHealth === 'degraded') {
+    return {
+      ...base,
+      state: 'degraded_error',
+      isAvailable: false,
+      isHealthyNormal: false,
+      label: '节点异常',
+      compactLabel: '节点异常',
+      detail:
+        input.errorMessage ||
+        input.nodeOfflineReason ||
+        '对应桌面执行节点处于异常降级状态，请检查桌面客户端日志后重试。',
+      errorCode: input.errorCode || 'EXECUTION_NODE_DEGRADED',
+      recoveryAction: 'start_desktop_node',
+      recoveryLabel: '检查桌面节点',
+      recoveryHint: '重启桌面端 BotArk 或检查本机执行节点状态，也可打开官方网页回退。'
+    }
+  }
+
+  if (nodeHealth === 'online' && heartbeatFresh === true) {
+    return {
+      ...base,
+      state: 'local_online',
+      isAvailable: true,
+      isHealthyNormal: true,
+      label: '本机在线',
+      compactLabel: '本机在线',
+      detail: input.nodeDisplayName
+        ? `已授权并连接桌面执行节点「${input.nodeDisplayName}」，心跳正常。`
+        : '已授权并连接桌面执行节点，心跳正常。',
+      recoveryAction: 'none'
+    }
+  }
+
+  const isHeartbeatTimeout = nodeHealth === 'online' && heartbeatFresh === false
+  const nodeLabel = input.nodeDisplayName ? `「${input.nodeDisplayName}」` : ''
+  return {
+    ...base,
+    state: 'waiting_local_node',
+    isAvailable: false,
+    isHealthyNormal: false,
+    label: '等待本地节点',
+    compactLabel: '等待本地节点',
+    detail: isHeartbeatTimeout
+      ? `桌面执行节点${nodeLabel}心跳已超时，暂无法路由原生会话。`
+      : input.nodeOfflineReason ||
+        `该平台依赖已授权桌面执行节点${nodeLabel}，当前节点离线，请启动桌面端 BotArk 恢复。`,
+    errorCode:
+      input.errorCode || (isHeartbeatTimeout ? 'NODE_HEARTBEAT_TIMEOUT' : 'EXECUTION_NODE_OFFLINE'),
+    recoveryAction: 'start_desktop_node',
+    recoveryLabel: '启动桌面节点',
+    recoveryHint:
+      '打开并保持桌面端 BotArk 在线以恢复原生执行，或点击打开官方网页进行临时回退。'
+  }
+}
+
+export interface HubBotConnectorHint {
+  readonly providerId?: string
+  readonly botId?: string
+  readonly state?: string
+  readonly hasCredential?: boolean
+  readonly revoked?: boolean
+  readonly lastTestStatus?: 'untested' | 'ok' | 'failed'
+  readonly lastTestErrorCode?: string
+}
+
+/**
+ * Convenience adapter mapping a Hub Directory bot entry + execution nodes + optional
+ * cloud connector record into a single authoritative `BotAvailabilityResolution`.
+ */
+export function resolveHubBotAvailability(input: {
+  readonly bot: HubBotDirectoryItem
+  readonly nodes?: readonly HubExecutionNodeStatus[]
+  readonly connector?: HubBotConnectorHint | null
+  readonly officialOAuthVerified?: boolean
+  readonly nowMs?: number
+  readonly heartbeatTimeoutMs?: number
+}): BotAvailabilityResolution {
+  const { bot, nodes = [], connector, officialOAuthVerified, nowMs, heartbeatTimeoutMs } = input
+  const tier = resolvePlatformTier(bot.providerId)
+  const matchedNode =
+    (bot.executionNodeId ? nodes.find((n) => n.nodeId === bot.executionNodeId) : undefined) ??
+    nodes.find((n) => n.exposedBotKeys.includes(bot.routeKey))
+
+  let providerAuthState: ProviderAuthState
+  let errorCode: string | undefined
+  let errorMessage: string | undefined
+
+  if (connector) {
+    if (connector.revoked) {
+      providerAuthState = 'revoked'
+      errorCode = 'CONNECTOR_REVOKED'
+    } else if (connector.lastTestStatus === 'failed' || connector.state === 'error') {
+      providerAuthState = 'error'
+      errorCode = connector.lastTestErrorCode || 'CONNECTOR_TEST_FAILED'
+    } else if (connector.hasCredential || connector.state === 'ready') {
+      providerAuthState = 'authenticated'
+    } else {
+      providerAuthState = 'unauthenticated'
+    }
+  } else if (bot.enabled === false) {
+    providerAuthState = 'revoked'
+    errorCode = 'BOT_DISABLED'
+  } else if (bot.onlineStatus === 'error') {
+    providerAuthState = 'error'
+    errorCode = 'BOT_PROVIDER_ERROR'
+  } else if (tier === 'T2' && !officialOAuthVerified && bot.locality === 'cloud_bot') {
+    // Stale/misconfigured T2 cloud_bot without official OAuth MUST NOT claim authenticated online
+    providerAuthState = 'unauthenticated'
+  } else if (
+    bot.locality === 'desktop_local_node' &&
+    bot.onlineStatus === 'offline' &&
+    !matchedNode
+  ) {
+    providerAuthState = 'unauthenticated'
+  } else {
+    providerAuthState = 'authenticated'
+  }
+
+  return resolveBotAvailability({
+    providerId: bot.providerId,
+    tier,
+    locality: bot.locality,
+    providerAuthState,
+    officialOAuthVerified,
+    nodeHealth: matchedNode ? matchedNode.status : 'offline',
+    nodeId: matchedNode?.nodeId ?? bot.executionNodeId,
+    nodeDisplayName: matchedNode?.displayName,
+    nodeOfflineReason: matchedNode?.offlineReason,
+    lastHeartbeatAtMs: matchedNode?.lastHeartbeatAtMs ?? null,
+    heartbeatTimeoutMs,
+    nowMs,
+    errorCode,
+    errorMessage
+  })
+}

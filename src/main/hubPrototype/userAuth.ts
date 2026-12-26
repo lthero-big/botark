@@ -40,7 +40,12 @@ import {
   type DeviceScope,
   type HubHandshakeInfo
 } from './contract.ts'
-import type { HubStore, IssuedDeviceCredentials, RegisterDeviceInput } from './eventStore.ts'
+import type {
+  HubStore,
+  IssuedDeviceCredentials,
+  ManagedDeviceGrantView,
+  RegisterDeviceInput
+} from './eventStore.ts'
 import {
   CORS_ALLOWED_HEADERS,
   CORS_ALLOWED_METHODS,
@@ -102,8 +107,34 @@ export const USER_AUTH_ENDPOINTS = [
   '/api/hub/v1/auth/me',
   '/api/hub/v1/auth/devices',
   '/api/hub/v1/auth/devices/:deviceId/revoke',
+  '/api/hub/v1/auth/devices/:deviceId/archive',
+  '/api/hub/v1/auth/devices/archive-revoked',
   '/api/hub/v1/auth/logout'
 ] as const
+
+const DEFAULT_ONLINE_HEARTBEAT_WINDOW_MS = 2 * 60 * 1000
+const DEFAULT_DEVICES_PAGE_LIMIT = 50
+const MAX_DEVICES_PAGE_LIMIT = 200
+
+export type ManagedDeviceStatus = 'current' | 'online' | 'offline' | 'revoked'
+
+export interface ManagedDeviceListItem extends ManagedDeviceGrantView {
+  isCurrent: boolean
+  status: ManagedDeviceStatus
+  tokenStatus: 'active' | 'access_expired' | 'revoked'
+  hasActiveWs: boolean
+  online: boolean
+  archived: boolean
+}
+
+export interface ManagedDeviceStatusCounts {
+  all: number
+  current: number
+  online: number
+  offline: number
+  revoked: number
+  archived: number
+}
 
 export type HubUserRole = 'user' | 'admin'
 
@@ -505,7 +536,11 @@ export interface UserAuthGatewayServerOptions {
   requireReplayHeaders?: boolean
   /** Explicit deployment label surfaced on `/health` (honest boundary marker). */
   deploymentMode?: string
+  /** Real short git build commit SHA surfaced on `/health` (never fabricated). */
+  buildCommit?: string
   now?: () => number
+  /** Heartbeat freshness window (ms) for marking non-WS active devices as `online` vs `offline`. Default 120s. */
+  onlineHeartbeatWindowMs?: number
   preAuthRateLimit?: { maxRequests: number; windowMs: number }
   loginFailureLimit?: { maxAttempts: number; windowMs: number }
 }
@@ -690,10 +725,13 @@ export class UserAuthGatewayServer {
   private readonly allowSelfRegistration: boolean
   private readonly requireReplayHeaders: boolean
   private readonly deploymentMode: string
+  private readonly buildCommit?: string
   private readonly now: () => number
+  private readonly onlineHeartbeatWindowMs: number
   private readonly preAuthLimiter: RateLimiter
   private readonly loginFailureTracker: LoginFailureTracker
   private readonly openUpgradeSockets = new Set<Duplex>()
+  private readonly activeWsCountByDevice = new Map<string, number>()
   private server: HttpServer | HttpsServer | null = null
   private listeningPort: number | null = null
   private internalPort: number | null = null
@@ -714,7 +752,12 @@ export class UserAuthGatewayServer {
     this.allowSelfRegistration = options.allowSelfRegistration ?? false
     this.requireReplayHeaders = options.requireReplayHeaders ?? true
     this.deploymentMode = options.deploymentMode ?? 'isolated_single_user_test_lab'
+    this.buildCommit = options.buildCommit?.trim() || undefined
     this.now = options.now ?? Date.now
+    this.onlineHeartbeatWindowMs = Math.max(
+      1_000,
+      Math.floor(options.onlineHeartbeatWindowMs ?? DEFAULT_ONLINE_HEARTBEAT_WINDOW_MS)
+    )
     this.preAuthLimiter = new RateLimiter({
       maxRequests: options.preAuthRateLimit?.maxRequests ?? 240,
       windowMs: options.preAuthRateLimit?.windowMs ?? 60_000,
@@ -826,6 +869,7 @@ export class UserAuthGatewayServer {
       sock.destroy()
     }
     this.openUpgradeSockets.clear()
+    this.activeWsCountByDevice.clear()
 
     const server = this.server
     this.server = null
@@ -899,6 +943,79 @@ export class UserAuthGatewayServer {
     return this.store.authenticateDeviceToken(token, requiredScope)
   }
 
+  private isDeviceWsConnected(deviceId: string, tenantId: string): boolean {
+    return (
+      (this.activeWsCountByDevice.get(deviceId) ?? 0) > 0 ||
+      this.store.hasActiveStreamForDevice(deviceId, tenantId)
+    )
+  }
+
+  private classifyOwnerDevices(
+    current: DeviceGrantView,
+    nowMs: number,
+    includeArchived: boolean
+  ): {
+    allClassified: ManagedDeviceListItem[]
+    visiblePool: ManagedDeviceListItem[]
+    counts: ManagedDeviceStatusCounts
+  } {
+    const raw = this.store.listDevices(current.ownerId, current.tenantId)
+    const allClassified: ManagedDeviceListItem[] = raw.map((d) => {
+      const isCurrent = d.deviceId === current.deviceId
+      const archived = d.archivedAtMs !== undefined
+      const isRevoked = d.revokedAtMs !== undefined
+      const tokenStatus: ManagedDeviceListItem['tokenStatus'] = isRevoked
+        ? 'revoked'
+        : nowMs >= d.accessExpiresAtMs
+          ? 'access_expired'
+          : 'active'
+      const hasActiveWs = !isRevoked && this.isDeviceWsConnected(d.deviceId, d.tenantId)
+      const heartbeatFresh =
+        !isRevoked &&
+        tokenStatus === 'active' &&
+        nowMs - d.lastSeenAtMs <= this.onlineHeartbeatWindowMs
+
+      let status: ManagedDeviceStatus
+      if (isRevoked) {
+        status = 'revoked'
+      } else if (isCurrent) {
+        status = 'current'
+      } else if (hasActiveWs || heartbeatFresh) {
+        status = 'online'
+      } else {
+        status = 'offline'
+      }
+
+      return {
+        ...d,
+        isCurrent,
+        status,
+        tokenStatus,
+        hasActiveWs,
+        online: status === 'current' || status === 'online',
+        archived
+      }
+    })
+
+    const archivedCount = allClassified.filter((d) => d.archived).length
+    const visiblePool = includeArchived
+      ? allClassified
+      : allClassified.filter((d) => !d.archived)
+
+    const counts: ManagedDeviceStatusCounts = {
+      all: visiblePool.length,
+      current: 0,
+      online: 0,
+      offline: 0,
+      revoked: 0,
+      archived: archivedCount
+    }
+    for (const dev of visiblePool) {
+      counts[dev.status] += 1
+    }
+    return { allClassified, visiblePool, counts }
+  }
+
   private buildSessionResponse(
     user: HubUserView | null,
     issued: IssuedDeviceCredentials
@@ -930,6 +1047,7 @@ export class UserAuthGatewayServer {
     const baseHealth = this.hubServer.getHealthPayload(clientVersion)
     return {
       ...baseHealth,
+      ...(this.buildCommit ? { buildCommit: this.buildCommit } : {}),
       deploymentMode: this.deploymentMode,
       tlsEnabled: Boolean(this.tls),
       replayProtection: this.requireReplayHeaders,
@@ -991,7 +1109,7 @@ export class UserAuthGatewayServer {
       }
 
       if (pathname.startsWith('/api/hub/v1/auth/')) {
-        await this.routeAuth(method, pathname, req, res)
+        await this.routeAuth(method, pathname, url, req, res)
         return
       }
 
@@ -1004,6 +1122,7 @@ export class UserAuthGatewayServer {
   private async routeAuth(
     method: string,
     pathname: string,
+    url: URL,
     req: IncomingMessage,
     res: ServerResponse
   ): Promise<void> {
@@ -1131,20 +1250,115 @@ export class UserAuthGatewayServer {
     if (method === 'GET' && pathname === '/api/hub/v1/auth/devices') {
       const current = this.authenticate(req, 'sync:read')
       const nowMs = this.now()
-      const devices = this.store.listDevices(current.ownerId, current.tenantId).map((d) => ({
-        ...d,
-        isCurrent: d.deviceId === current.deviceId,
-        status:
-          d.revokedAtMs !== undefined
-            ? 'revoked'
-            : nowMs >= d.accessExpiresAtMs
-              ? 'access_expired'
-              : 'active'
-      }))
+      const statusParam = (url.searchParams.get('status') ?? 'all').trim().toLowerCase()
+      const allowedStatusFilters = new Set(['all', 'current', 'online', 'offline', 'revoked'])
+      if (!allowedStatusFilters.has(statusParam)) {
+        throw new HubError(
+          'INVALID_INPUT',
+          `Invalid status filter "${statusParam}" (expected all|current|online|offline|revoked)`,
+          400
+        )
+      }
+      const queryText = (url.searchParams.get('q') ?? '').trim().toLowerCase()
+      const includeArchivedRaw = (url.searchParams.get('includeArchived') ?? 'false')
+        .trim()
+        .toLowerCase()
+      const includeArchived = includeArchivedRaw === 'true' || includeArchivedRaw === '1'
+
+      const rawLimit = url.searchParams.get('limit')
+      const rawOffset = url.searchParams.get('offset')
+      const parsedLimit = rawLimit !== null && rawLimit !== '' ? Number(rawLimit) : DEFAULT_DEVICES_PAGE_LIMIT
+      const parsedOffset = rawOffset !== null && rawOffset !== '' ? Number(rawOffset) : 0
+      if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+        throw new HubError('INVALID_INPUT', 'limit must be a positive integer', 400)
+      }
+      if (!Number.isFinite(parsedOffset) || parsedOffset < 0) {
+        throw new HubError('INVALID_INPUT', 'offset must be a non-negative integer', 400)
+      }
+      const limit = Math.min(MAX_DEVICES_PAGE_LIMIT, Math.floor(parsedLimit))
+      const offset = Math.floor(parsedOffset)
+
+      const { visiblePool, counts } = this.classifyOwnerDevices(current, nowMs, includeArchived)
+
+      const statusRank: Record<ManagedDeviceStatus, number> = {
+        current: 0,
+        online: 1,
+        offline: 2,
+        revoked: 3
+      }
+
+      const filtered = visiblePool
+        .filter((d) => {
+          if (statusParam !== 'all' && d.status !== statusParam) return false
+          if (queryText) {
+            const hay = `${d.deviceId} ${d.deviceName} ${d.platform}`.toLowerCase()
+            if (!hay.includes(queryText)) return false
+          }
+          return true
+        })
+        .sort((a, b) => {
+          if (statusRank[a.status] !== statusRank[b.status]) {
+            return statusRank[a.status] - statusRank[b.status]
+          }
+          if (a.hasActiveWs !== b.hasActiveWs) return a.hasActiveWs ? -1 : 1
+          if (a.archived !== b.archived) return a.archived ? 1 : -1
+          return (b.lastSeenAtMs ?? 0) - (a.lastSeenAtMs ?? 0)
+        })
+
+      const page = filtered.slice(offset, offset + limit)
       sendJson(res, 200, {
         ok: true,
         currentDeviceId: current.deviceId,
-        devices
+        totalCount: filtered.length,
+        filteredCount: filtered.length,
+        unfilteredTotalCount: visiblePool.length,
+        counts,
+        limit,
+        offset,
+        hasMore: offset + page.length < filtered.length,
+        includeArchived,
+        auditEntryCount: this.store.getAuditEntryCount({ tenantId: current.tenantId }),
+        devices: page
+      })
+      return
+    }
+
+    if (method === 'POST' && pathname === '/api/hub/v1/auth/devices/archive-revoked') {
+      const current = this.authenticate(req, 'device:manage')
+      this.enforceReplayProtection(req, `auth-dev:${current.deviceId}`)
+      const result = this.store.archiveAllRevokedDevices(
+        current.ownerId,
+        current.deviceId,
+        current.tenantId
+      )
+      const { counts } = this.classifyOwnerDevices(current, this.now(), false)
+      sendJson(res, 200, {
+        ok: true,
+        archivedCount: result.archivedCount,
+        archivedDeviceIds: result.archivedDeviceIds,
+        auditEntryCount: result.auditEntryCount,
+        counts
+      })
+      return
+    }
+
+    const archiveSingleMatch = /^\/api\/hub\/v1\/auth\/devices\/([^/]+)\/archive$/.exec(pathname)
+    if (method === 'POST' && archiveSingleMatch) {
+      const current = this.authenticate(req, 'device:manage')
+      this.enforceReplayProtection(req, `auth-dev:${current.deviceId}`)
+      const targetDeviceId = decodeSegment(archiveSingleMatch[1]!)
+      const archived = this.store.archiveRevokedDevice(
+        current.ownerId,
+        targetDeviceId,
+        current.deviceId,
+        current.tenantId
+      )
+      const { counts } = this.classifyOwnerDevices(current, this.now(), false)
+      sendJson(res, 200, {
+        ok: true,
+        device: archived,
+        auditEntryCount: this.store.getAuditEntryCount({ tenantId: current.tenantId }),
+        counts
       })
       return
     }
@@ -1154,7 +1368,28 @@ export class UserAuthGatewayServer {
     if ((method === 'POST' && revokePostMatch) || (method === 'DELETE' && revokeDeleteMatch)) {
       const current = this.authenticate(req, 'device:manage')
       this.enforceReplayProtection(req, `auth-dev:${current.deviceId}`)
+      const body = method === 'POST' ? await readJsonBody(req) : {}
       const targetDeviceId = decodeSegment((revokePostMatch ?? revokeDeleteMatch)![1]!)
+      const forbidSelf = body['forbidSelf'] !== false
+      if (forbidSelf && targetDeviceId === current.deviceId) {
+        this.store.recordAudit({
+          action: 'acl.denied',
+          outcome: 'deny',
+          tenantId: current.tenantId,
+          actorId: current.ownerId,
+          deviceId: current.deviceId,
+          resourceKind: 'device',
+          resourceId: targetDeviceId,
+          reasonCode: 'FORBIDDEN'
+        })
+        sendJson(res, 400, {
+          ok: false,
+          code: 'CANNOT_REVOKE_CURRENT_DEVICE',
+          message:
+            '不能通过远程设备管理接口撤销当前会话设备，请改用退出登录（POST /api/hub/v1/auth/logout）流程。'
+        })
+        return
+      }
       const revoked = this.store.revokeDevice(
         current.ownerId,
         targetDeviceId,
@@ -1256,13 +1491,46 @@ export class UserAuthGatewayServer {
       }
 
       const targetPath = `/api/hub/v1/ws${url.search}`
+      const peekedDeviceId = this.store.peekDeviceIdFromWsHeaders({
+        authorization:
+          typeof req.headers['authorization'] === 'string'
+            ? req.headers['authorization']
+            : undefined,
+        wsTicket:
+          typeof req.headers['x-hub-ws-ticket'] === 'string'
+            ? req.headers['x-hub-ws-ticket']
+            : undefined,
+        wsProtocol:
+          typeof req.headers['sec-websocket-protocol'] === 'string'
+            ? req.headers['sec-websocket-protocol']
+            : undefined
+      })
       const upstream = netConnect(this.internalPort, '127.0.0.1')
       this.openUpgradeSockets.add(upstream)
       this.openUpgradeSockets.add(clientSocket)
 
+      let wsCountAcquired = false
+      const releaseWsCount = () => {
+        if (!wsCountAcquired || !peekedDeviceId) return
+        wsCountAcquired = false
+        const cur = this.activeWsCountByDevice.get(peekedDeviceId) ?? 0
+        if (cur <= 1) {
+          this.activeWsCountByDevice.delete(peekedDeviceId)
+        } else {
+          this.activeWsCountByDevice.set(peekedDeviceId, cur - 1)
+        }
+      }
+
       let upstreamConnected = false
       upstream.once('connect', () => {
         upstreamConnected = true
+        if (peekedDeviceId) {
+          wsCountAcquired = true
+          this.activeWsCountByDevice.set(
+            peekedDeviceId,
+            (this.activeWsCountByDevice.get(peekedDeviceId) ?? 0) + 1
+          )
+        }
         const headerLines: string[] = [`GET ${targetPath} HTTP/1.1`]
         const raw = req.rawHeaders
         let sawHost = false
@@ -1288,6 +1556,7 @@ export class UserAuthGatewayServer {
       })
 
       upstream.on('error', () => {
+        releaseWsCount()
         this.openUpgradeSockets.delete(upstream)
         if (!upstreamConnected && !clientSocket.destroyed) {
           writeHttpUpgradeRejection(clientSocket, 502, 'Bad Gateway', {
@@ -1300,14 +1569,17 @@ export class UserAuthGatewayServer {
         if (!clientSocket.destroyed) clientSocket.destroy()
       })
       clientSocket.on('error', () => {
+        releaseWsCount()
         this.openUpgradeSockets.delete(clientSocket)
         if (!upstream.destroyed) upstream.destroy()
       })
       upstream.on('close', () => {
+        releaseWsCount()
         this.openUpgradeSockets.delete(upstream)
         if (!clientSocket.destroyed) clientSocket.destroy()
       })
       clientSocket.on('close', () => {
+        releaseWsCount()
         this.openUpgradeSockets.delete(clientSocket)
         if (!upstream.destroyed) upstream.destroy()
       })

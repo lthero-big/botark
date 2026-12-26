@@ -351,9 +351,12 @@ export function evaluateApprovalReasons(input: {
  */
 export class PairRateLimiter {
   private readonly timestamps = new Map<string, number[]>()
+  private readonly now: () => number
   private lastSeenNow = 0
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(now: () => number = Date.now) {
+    this.now = now
+  }
 
   checkAndConsume(callerBotId: string, targetBotId: string, maxCalls: number, windowMs: number): boolean {
     const rawNow = this.now()

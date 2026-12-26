@@ -10,8 +10,17 @@
  *   lightweight process (`BOTARK_HUB_START_PROXY=true` or `--with-proxy`) to stay well under 512MB RAM.
  * - Idempotently seeds ONLY synthetic test user/directory/starter rooms on first boot (zero real credentials).
  */
+import { execFileSync } from 'node:child_process'
+import { hkdfSync } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { AutonomousDelegationToolsEngine } from '../../src/main/hubPrototype/autonomousDelegationTools.ts'
+import {
+  CloudConnectorGatewayServer,
+  CloudConnectorRuntime
+} from '../../src/main/hubPrototype/cloudConnectorRuntime.ts'
+import { CloudConnectorVault } from '../../src/main/hubPrototype/cloudConnectorVault.ts'
 import { HubStore } from '../../src/main/hubPrototype/eventStore.ts'
 import { isLoopbackHost } from '../../src/main/hubPrototype/security.ts'
 import { UserAuthGatewayServer, UserAuthStore } from '../../src/main/hubPrototype/userAuth.ts'
@@ -76,6 +85,30 @@ const startProxy =
 const proxyHost = process.env.BOTARK_PROXY_HOST || '127.0.0.1'
 const proxyPort = Number(process.env.BOTARK_PROXY_PORT || 18842)
 const webDistDir = cli.webDistDir || process.env.BOTARK_WEB_DIST || join(labDir, 'web-dist')
+const appRootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+
+function resolveBuildCommit() {
+  const fromEnv = (process.env.BOTARK_BUILD_COMMIT || '').trim()
+  if (fromEnv) return fromEnv
+  const markerPath = join(appRootDir, '.build-commit')
+  if (existsSync(markerPath)) {
+    const marker = readFileSync(markerPath, 'utf8').trim()
+    if (marker) return marker
+  }
+  try {
+    const sha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: appRootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim()
+    if (sha) return sha
+  } catch {
+    /* non-git deploy directory without .build-commit */
+  }
+  return 'unknown'
+}
+
+const buildCommit = resolveBuildCommit()
 
 if (!isLoopbackHost(hubHost)) {
   console.error(`[botark-hub-lab] FATAL: refusing non-loopback hub bind host "${hubHost}"`)
@@ -113,6 +146,61 @@ const userStore = new UserAuthStore({
   encryptionKeyBase64Url: masterKey
 })
 
+// Trust Zone 2B: physically isolated `connectors-vault.json` (atomic 0600 AES-256-GCM)
+// Key domain separation via HKDF-SHA256 so the connector vault never shares the HubStore master key directly.
+const vaultMasterKey = Buffer.from(
+  hkdfSync(
+    'sha256',
+    Buffer.from(masterKey, 'base64url'),
+    Buffer.from(hubId, 'utf8'),
+    Buffer.from('botark-tz2b-vault-v1', 'utf8'),
+    32
+  )
+).toString('base64url')
+
+// Fail-closed lab toggles: MUST be explicitly opted in via environment variables.
+const allowLoopbackConnectors = process.env.BOTARK_HUB_ALLOW_LOOPBACK_CONNECTORS === 'true'
+if (allowLoopbackConnectors) {
+  console.warn(
+    '[botark-hub-lab] WARNING: BOTARK_HUB_ALLOW_LOOPBACK_CONNECTORS=true enabled (isolated loopback stub testing only; never enable in production)'
+  )
+}
+const allowSyntheticRelay = process.env.BOTARK_HUB_ALLOW_SYNTHETIC_RELAY === 'true'
+if (allowSyntheticRelay) {
+  console.warn(
+    '[botark-hub-lab] WARNING: BOTARK_HUB_ALLOW_SYNTHETIC_RELAY=true enabled (isolated 152 lab synthetic T1/T3 friend relay only; T2/T4 still require online desktop node)'
+  )
+}
+
+const connectorVault = new CloudConnectorVault({
+  hubId,
+  dirPath: dataDir,
+  encryptionKeyBase64Url: vaultMasterKey,
+  allowLoopbackEndpoints: allowLoopbackConnectors,
+  onAudit: (ev) =>
+    store.recordAudit({
+      action: ev.outcome === 'allow' ? 'acl.allowed' : 'acl.denied',
+      outcome: ev.outcome,
+      tenantId: ev.tenantId,
+      actorId: ev.actorId,
+      deviceId: ev.deviceId,
+      resourceKind: 'tool',
+      resourceId: ev.resourceId,
+      reasonCode: ev.reasonCode
+    })
+})
+
+const connectorRuntime = new CloudConnectorRuntime({
+  store,
+  vault: connectorVault,
+  allowSyntheticRelay
+})
+
+const autonomousDelegation = new AutonomousDelegationToolsEngine({
+  store,
+  vault: connectorVault
+})
+
 // Idempotent synthetic test user & fixture seed (ONLY synthetic data; never overwrites existing state)
 const seedUsername = (process.env.BOTARK_SEED_USERNAME || '').trim()
 const seedPassword = process.env.BOTARK_SEED_PASSWORD || ''
@@ -146,7 +234,7 @@ if (seedUsername && seedPassword) {
       actorId: user.userId,
       deviceId: 'hub-lab-seeder'
     }
-    const cloudGrok = {
+    const localGrok = {
       hubId,
       providerId: 'grok',
       accountId: user.accountId,
@@ -165,12 +253,15 @@ if (seedUsername && seedPassword) {
       botId: 'synth-local-desktop'
     }
 
+    // Honest T2 fixture (RHEA-658): Grok lacks verified official OAuth in 152 lab, so it MUST
+    // NOT be marked `cloud_bot + online`; it honestly requires an online desktop execution node.
     store.registerBot(seedCtx, {
-      providerId: cloudGrok.providerId,
-      botId: cloudGrok.botId,
-      displayName: 'Grok (Synthetic Cloud)',
-      locality: 'cloud_bot',
-      onlineStatus: 'online',
+      providerId: localGrok.providerId,
+      botId: localGrok.botId,
+      displayName: 'Grok (Desktop Node · Pending Auth)',
+      locality: 'desktop_local_node',
+      executionNodeId: 'node_synth_desktop',
+      onlineStatus: 'offline',
       capabilities: ['search', 'analysis'],
       acceptsDelegation: true
     })
@@ -199,6 +290,7 @@ if (seedUsername && seedPassword) {
       platform: 'windows',
       status: 'offline',
       exposedBotKeys: [
+        `${hubId}::${localGrok.providerId}::${localGrok.accountId}::${localGrok.botId}`,
         `${hubId}::${localDesktopBot.providerId}::${localDesktopBot.accountId}::${localDesktopBot.botId}`
       ],
       offlineReason: 'Synthetic lab fixture: desktop execution node offline'
@@ -207,17 +299,17 @@ if (seedUsername && seedPassword) {
     store.createConversation(seedCtx, {
       conversationId: 'conv_lab_welcome_dm',
       kind: 'dm',
-      title: 'Grok (Synthetic Cloud)',
+      title: 'Grok (Desktop Node · Pending Auth)',
       participants: [
         { participantId: user.userId, kind: 'human', role: 'owner', displayName: user.displayName },
         {
           participantId: `${hubId}::grok::${user.accountId}::synth-grok`,
           kind: 'bot',
           role: 'bot',
-          displayName: 'Grok (Synthetic Cloud)',
+          displayName: 'Grok (Desktop Node · Pending Auth)',
           platformId: 'grok',
           accountId: user.accountId,
-          route: cloudGrok
+          route: localGrok
         }
       ],
       idempotencyKey: 'seed-lab-welcome-dm'
@@ -238,10 +330,10 @@ if (seedUsername && seedPassword) {
           participantId: `${hubId}::grok::${user.accountId}::synth-grok`,
           kind: 'bot',
           role: 'bot',
-          displayName: 'Grok (Synthetic Cloud)',
+          displayName: 'Grok (Desktop Node · Pending Auth)',
           platformId: 'grok',
           accountId: user.accountId,
-          route: cloudGrok
+          route: localGrok
         },
         {
           participantId: `${hubId}::gemini::${user.accountId}::synth-gemini`,
@@ -271,9 +363,134 @@ if (seedUsername && seedPassword) {
     })
     console.log('[botark-hub-lab] seeded initial synthetic bot directory & starter conversations')
   }
+
+  // Idempotent synthetic Bot Friend Network fixtures (NEVER overwrites or clears existing conversations):
+  // Ensures `lab_tester` sits in a shared_workspace with discoverable friend bots (including a
+  // duplicate-name 4-tuple disambiguation sample, a T4 offline desktop node sample, and a strictly
+  // isolated_account control bot that MUST remain invisible and non-delegatable).
+  const labCtx = {
+    tenantId: user.tenantId,
+    accountId: user.accountId,
+    actorId: user.userId,
+    deviceId: 'hub-lab-seeder'
+  }
+  const partnerAccountId = 'acct_lab_partner'
+  const partnerCtx = {
+    tenantId: user.tenantId,
+    accountId: partnerAccountId,
+    actorId: 'usr_lab_partner',
+    deviceId: 'hub-lab-seeder'
+  }
+  const isolatedAccountId = 'acct_lab_isolated'
+  const isolatedCtx = {
+    tenantId: user.tenantId,
+    accountId: isolatedAccountId,
+    actorId: 'usr_lab_isolated',
+    deviceId: 'hub-lab-seeder'
+  }
+  const sharedWorkspaceId = 'ws_lab_boardroom'
+
+  const existingLabPolicy = store.getAccountCollaborationPolicy(labCtx, user.accountId)
+  const effectiveWorkspaceId =
+    existingLabPolicy?.collaborationMode === 'shared_workspace' && existingLabPolicy.workspaceId
+      ? existingLabPolicy.workspaceId
+      : sharedWorkspaceId
+  if (!existingLabPolicy) {
+    store.setAccountCollaborationPolicy(labCtx, {
+      providerId: 'gemini',
+      accountId: user.accountId,
+      accountAlias: 'Lab 主账号',
+      collaborationMode: 'shared_workspace',
+      workspaceId: effectiveWorkspaceId
+    })
+  }
+  const existingPartnerPolicy = store.getAccountCollaborationPolicy(partnerCtx, partnerAccountId)
+  if (!existingPartnerPolicy || existingPartnerPolicy.workspaceId !== effectiveWorkspaceId) {
+    store.setAccountCollaborationPolicy(partnerCtx, {
+      providerId: 'gemini',
+      accountId: partnerAccountId,
+      accountAlias: '协作伙伴账号',
+      collaborationMode: 'shared_workspace',
+      workspaceId: effectiveWorkspaceId
+    })
+  }
+  const existingIsolatedPolicy = store.getAccountCollaborationPolicy(isolatedCtx, isolatedAccountId)
+  if (!existingIsolatedPolicy) {
+    store.setAccountCollaborationPolicy(isolatedCtx, {
+      providerId: 'gemini',
+      accountId: isolatedAccountId,
+      accountAlias: '隔离对照账号',
+      collaborationMode: 'isolated_account'
+    })
+  }
+
+  const partnerBots = store.listVisibleBots(partnerCtx)
+  const hasPartnerGeminiDup = partnerBots.some(
+    (b) => b.route.accountId === partnerAccountId && b.route.botId === 'synth-gemini-partner'
+  )
+  if (!hasPartnerGeminiDup) {
+    // Deliberate duplicate displayName (`Gemini (Synthetic Cloud)`) under a second account for 4-tuple disambiguation
+    store.registerBot(partnerCtx, {
+      providerId: 'gemini',
+      botId: 'synth-gemini-partner',
+      displayName: 'Gemini (Synthetic Cloud)',
+      locality: 'cloud_bot',
+      onlineStatus: 'online',
+      capabilities: ['analysis', 'reasoning'],
+      acceptsDelegation: true
+    })
+  }
+  const hasPartnerQwen = partnerBots.some(
+    (b) => b.route.accountId === partnerAccountId && b.route.botId === 'synth-qwen-partner'
+  )
+  if (!hasPartnerQwen) {
+    store.registerBot(partnerCtx, {
+      providerId: 'qwen',
+      botId: 'synth-qwen-partner',
+      displayName: 'Qwen Advisor (Partner Cloud)',
+      locality: 'cloud_bot',
+      onlineStatus: 'online',
+      capabilities: ['coding', 'analysis'],
+      acceptsDelegation: true
+    })
+  }
+  const hasPartnerMuseOffline = partnerBots.some(
+    (b) => b.route.accountId === partnerAccountId && b.route.botId === 'synth-muse-offline'
+  )
+  if (!hasPartnerMuseOffline) {
+    store.registerBot(partnerCtx, {
+      providerId: 'meta-muse',
+      botId: 'synth-muse-offline',
+      displayName: 'Muse Desktop (Synthetic Offline)',
+      locality: 'desktop_local_node',
+      executionNodeId: 'node_synth_desktop',
+      onlineStatus: 'offline',
+      capabilities: ['design', 'execution'],
+      acceptsDelegation: true
+    })
+  }
+
+  const isolatedBots = store.listVisibleBots(isolatedCtx)
+  const hasIsolatedControlBot = isolatedBots.some(
+    (b) => b.route.accountId === isolatedAccountId && b.route.botId === 'synth-isolated-bot'
+  )
+  if (!hasIsolatedControlBot) {
+    store.registerBot(isolatedCtx, {
+      providerId: 'gemini',
+      botId: 'synth-isolated-bot',
+      displayName: 'Isolated Control Bot (Hidden)',
+      locality: 'cloud_bot',
+      onlineStatus: 'online',
+      capabilities: ['analysis'],
+      acceptsDelegation: true
+    })
+  }
 }
 
 const explicitAllowedOrigins = [
+  `http://${proxyHost}:${proxyPort}`,
+  `http://localhost:${proxyPort}`,
+  `http://${hubHost}:${hubPort}`,
   'https://netcup-de.tail416d55.ts.net:8443',
   ...(process.env.BOTARK_ALLOWED_ORIGINS || '')
     .split(',')
@@ -281,16 +498,18 @@ const explicitAllowedOrigins = [
     .filter((s) => Boolean(s) && s !== '*' && s !== 'null')
 ]
 
-const gateway = new UserAuthGatewayServer({
+const userAuthGateway = new UserAuthGatewayServer({
   store,
   userStore,
   bootstrapToken,
-  host: hubHost,
-  port: hubPort,
+  host: '127.0.0.1',
+  port: 0,
   allowedOrigins: explicitAllowedOrigins,
   allowSelfRegistration,
   requireReplayHeaders: true,
   deploymentMode: '152_isolated_single_user_test_lab',
+  buildCommit,
+  preAuthRateLimit: { maxRequests: 2000, windowMs: 60_000 },
   hubOptions: {
     hubId,
     allowedOrigins: explicitAllowedOrigins,
@@ -298,9 +517,21 @@ const gateway = new UserAuthGatewayServer({
   }
 })
 
+const gateway = new CloudConnectorGatewayServer({
+  store,
+  runtime: connectorRuntime,
+  autonomousDelegation,
+  upstreamHub: userAuthGateway,
+  host: hubHost,
+  port: hubPort,
+  allowedOrigins: explicitAllowedOrigins,
+  requireReplayHeaders: true,
+  preAuthRateLimit: { maxRequests: 2000, windowMs: 60_000 }
+})
+
 const hubInfo = await gateway.start()
 console.log(
-  `[botark-hub-lab] Hub core listening on ${hubInfo.baseUrl} (hubId=${hubId}, dataDir=${dataDir}, encrypted=AES-256-GCM)`
+  `[botark-hub-lab] Hub core + Trust Zone 2B connector gateway + autonomous friend tools listening on ${hubInfo.baseUrl} (hubId=${hubId}, buildCommit=${buildCommit}, dataDir=${dataDir}, encrypted=AES-256-GCM+HKDF, loopbackConnectors=${allowLoopbackConnectors}, syntheticRelay=${allowSyntheticRelay})`
 )
 
 let proxy = null
@@ -311,7 +542,8 @@ if (startProxy) {
     upstreamHost: hubHost,
     upstreamPort: hubInfo.port,
     allowedOrigins: explicitAllowedOrigins,
-    webDistDir
+    webDistDir,
+    buildCommit
   })
   const proxyInfo = await proxy.start()
   console.log(

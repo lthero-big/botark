@@ -686,4 +686,342 @@ describe('BotArk UserAuthStore & UserAuthGatewayServer (RHEA-650)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('manages 24 simulated devices (1 current + 5 online + 12 offline + 6 revoked) with pagination/search/filter, instant WS+token revoke, forbidSelf guard, and audit-preserving archive', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botark-24dev-e2e-'))
+    const masterKey = generateMasterKeyBase64Url()
+    let clockMs = Date.now()
+    const now = () => clockMs
+
+    try {
+      const hubStore = new HubStore({
+        hubId: 'hub-24dev-e2e',
+        dirPath: dir,
+        encryptionKeyBase64Url: masterKey,
+        accessTtlMs: 15 * 60 * 1000,
+        now
+      })
+      const userStore = new UserAuthStore({
+        dirPath: dir,
+        encryptionKeyBase64Url: masterKey,
+        now
+      })
+      const user = userStore.createUser({
+        userId: 'usr_24dev_tester',
+        username: 'tester_24dev',
+        password: 'Synthetic24DevPass#2026!',
+        displayName: '24 Device Tester',
+        accountId: 'acct_24dev'
+      })
+
+      const gateway = new UserAuthGatewayServer({
+        store: hubStore,
+        userStore,
+        bootstrapToken: 'boot-24dev-e2e',
+        onlineHeartbeatWindowMs: 120_000,
+        preAuthRateLimit: { maxRequests: 1000, windowMs: 60_000 },
+        now
+      })
+      const { baseUrl } = await gateway.start()
+
+      const makeClockHeaders = (token?: string): Record<string, string> => ({
+        'Content-Type': 'application/json',
+        'X-Hub-Timestamp': String(clockMs),
+        'X-Hub-Nonce': `dev24_${clockMs}_${++nonceCounter}`,
+        ...(token ? { Authorization: `Bearer ${token}` } : {})
+      })
+
+      const activeWsClients: Array<Awaited<ReturnType<typeof connectRfc6455WebSocket>>> = []
+
+      try {
+        // 1. Create 12 offline devices first at t = clockMs, then advance clock past heartbeat window (5 min)
+        const offlinePlatforms = ['windows', 'ios', 'mac', 'linux'] as const
+        for (let i = 1; i <= 12; i++) {
+          const res = await httpJson(`${baseUrl}/api/hub/v1/auth/login`, {
+            method: 'POST',
+            headers: makeClockHeaders(),
+            body: {
+              username: 'tester_24dev',
+              password: 'Synthetic24DevPass#2026!',
+              deviceName: `Offline-Node-${String(i).padStart(2, '0')}`,
+              platform: offlinePlatforms[i % offlinePlatforms.length]
+            }
+          })
+          expect(res.status).toBe(200)
+        }
+
+        // Advance clock by 5 minutes (> 120s onlineHeartbeatWindowMs, < 15m accessTtlMs) so those 12 are cleanly `offline`
+        clockMs += 5 * 60 * 1000
+
+        // 2. Create 1 current device
+        const currentLogin = await httpJson(`${baseUrl}/api/hub/v1/auth/login`, {
+          method: 'POST',
+          headers: makeClockHeaders(),
+          body: {
+            username: 'tester_24dev',
+            password: 'Synthetic24DevPass#2026!',
+            deviceName: 'Current-Web-Console',
+            platform: 'web'
+          }
+        })
+        expect(currentLogin.status).toBe(200)
+        const currentToken = String(currentLogin.body['accessToken'])
+        const currentDeviceId = String(
+          (currentLogin.body['device'] as Record<string, unknown>)['deviceId']
+        )
+
+        // Create a conversation so online WS devices can also subscribe to real streams
+        const convRes = await httpJson(`${baseUrl}/api/hub/v1/conversations`, {
+          method: 'POST',
+          headers: makeClockHeaders(currentToken),
+          body: {
+            conversationId: 'conv_24dev_sync',
+            kind: 'dm',
+            title: '24 Device Sync Room',
+            participants: [
+              {
+                participantId: user.userId,
+                kind: 'human',
+                role: 'owner',
+                displayName: user.displayName
+              },
+              {
+                participantId: 'bot_24dev_gemini',
+                kind: 'bot',
+                role: 'bot',
+                displayName: 'Gemini Cloud',
+                platformId: 'gemini'
+              }
+            ],
+            idempotencyKey: 'conv-24dev-sync'
+          }
+        })
+        expect(convRes.status).toBe(201)
+
+        // 3. Create 5 online devices (keep a real WS open on Online-01 to verify live WS cutoff on revoke!)
+        const onlineSessions: Array<{
+          deviceId: string
+          accessToken: string
+          refreshToken: string
+        }> = []
+        const onlinePlatforms = ['android', 'mac', 'ios', 'linux', 'web'] as const
+        for (let i = 1; i <= 5; i++) {
+          const res = await httpJson(`${baseUrl}/api/hub/v1/auth/login`, {
+            method: 'POST',
+            headers: makeClockHeaders(),
+            body: {
+              username: 'tester_24dev',
+              password: 'Synthetic24DevPass#2026!',
+              deviceName: `Online-Client-${String(i).padStart(2, '0')}`,
+              platform: onlinePlatforms[i - 1]
+            }
+          })
+          expect(res.status).toBe(200)
+          const devId = String((res.body['device'] as Record<string, unknown>)['deviceId'])
+          const tok = String(res.body['accessToken'])
+          const ref = String(res.body['refreshToken'])
+          onlineSessions.push({ deviceId: devId, accessToken: tok, refreshToken: ref })
+        }
+
+        // Open real RFC 6455 WS connection for Online-Client-01
+        const targetOnline = onlineSessions[0]!
+        const ticketRes = await httpJson(`${baseUrl}/api/hub/v1/ws/tickets`, {
+          method: 'POST',
+          headers: makeClockHeaders(targetOnline.accessToken),
+          body: {}
+        })
+        expect(ticketRes.status).toBe(201)
+        const targetWs = await connectRfc6455WebSocket(
+          `${gateway.wsUrl}?conversationId=conv_24dev_sync`,
+          { protocols: ['botark-hub-v1', `botark-ticket.${String(ticketRes.body['ticket'])}`] }
+        )
+        activeWsClients.push(targetWs)
+        await targetWs.waitForMessage((m) => m['type'] === 'ws.ready')
+        await targetWs.waitForMessage((m) => m['type'] === 'subscribed')
+
+        // 4. Create 6 revoked devices
+        for (let i = 1; i <= 6; i++) {
+          const res = await httpJson(`${baseUrl}/api/hub/v1/auth/login`, {
+            method: 'POST',
+            headers: makeClockHeaders(),
+            body: {
+              username: 'tester_24dev',
+              password: 'Synthetic24DevPass#2026!',
+              deviceName: `Revoked-Legacy-${String(i).padStart(2, '0')}`,
+              platform: 'web'
+            }
+          })
+          expect(res.status).toBe(200)
+          const devId = String((res.body['device'] as Record<string, unknown>)['deviceId'])
+          const rev = await httpJson(`${baseUrl}/api/hub/v1/auth/devices/${devId}/revoke`, {
+            method: 'POST',
+            headers: makeClockHeaders(currentToken),
+            body: { forbidSelf: true }
+          })
+          expect(rev.status).toBe(200)
+        }
+
+        // 5. Verify GET /api/hub/v1/auth/devices returns all 24 devices & accurate counts
+        const listAll = await httpJson(`${baseUrl}/api/hub/v1/auth/devices`, {
+          headers: { Authorization: `Bearer ${currentToken}` }
+        })
+        expect(listAll.status).toBe(200)
+        expect(listAll.body['totalCount']).toBe(24)
+        expect(listAll.body['counts']).toEqual({
+          all: 24,
+          current: 1,
+          online: 5,
+          offline: 12,
+          revoked: 6,
+          archived: 0
+        })
+        expect((listAll.body['devices'] as unknown[]).length).toBe(24)
+
+        // Verify pagination across all 24 items (10 + 10 + 4 = 24, zero overlap)
+        const page1 = await httpJson(`${baseUrl}/api/hub/v1/auth/devices?limit=10&offset=0`, {
+          headers: { Authorization: `Bearer ${currentToken}` }
+        })
+        const page2 = await httpJson(`${baseUrl}/api/hub/v1/auth/devices?limit=10&offset=10`, {
+          headers: { Authorization: `Bearer ${currentToken}` }
+        })
+        const page3 = await httpJson(`${baseUrl}/api/hub/v1/auth/devices?limit=10&offset=20`, {
+          headers: { Authorization: `Bearer ${currentToken}` }
+        })
+        expect(page1.body['hasMore']).toBe(true)
+        expect(page2.body['hasMore']).toBe(true)
+        expect(page3.body['hasMore']).toBe(false)
+        const combinedIds = new Set([
+          ...(page1.body['devices'] as Array<Record<string, unknown>>).map((d) => String(d['deviceId'])),
+          ...(page2.body['devices'] as Array<Record<string, unknown>>).map((d) => String(d['deviceId'])),
+          ...(page3.body['devices'] as Array<Record<string, unknown>>).map((d) => String(d['deviceId']))
+        ])
+        expect(combinedIds.size).toBe(24)
+
+        // Verify status filter & search query
+        const onlyOnline = await httpJson(`${baseUrl}/api/hub/v1/auth/devices?status=online`, {
+          headers: { Authorization: `Bearer ${currentToken}` }
+        })
+        expect(onlyOnline.body['totalCount']).toBe(5)
+        expect(
+          (onlyOnline.body['devices'] as Array<Record<string, unknown>>).some(
+            (d) => d['deviceId'] === targetOnline.deviceId && d['hasActiveWs'] === true
+          )
+        ).toBe(true)
+
+        const searchOffline = await httpJson(
+          `${baseUrl}/api/hub/v1/auth/devices?status=offline&q=Offline-Node-07`,
+          { headers: { Authorization: `Bearer ${currentToken}` } }
+        )
+        expect(searchOffline.body['totalCount']).toBe(1)
+        expect(
+          ((searchOffline.body['devices'] as Array<Record<string, unknown>>)[0]?.['deviceName'])
+        ).toBe('Offline-Node-07')
+
+        // 6. Attempting to remotely revoke CURRENT device is safely rejected (400 CANNOT_REVOKE_CURRENT_DEVICE)
+        const selfKick = await httpJson(
+          `${baseUrl}/api/hub/v1/auth/devices/${currentDeviceId}/revoke`,
+          {
+            method: 'POST',
+            headers: makeClockHeaders(currentToken),
+            body: { forbidSelf: true }
+          }
+        )
+        expect(selfKick.status).toBe(400)
+        expect(selfKick.body['code']).toBe('CANNOT_REVOKE_CURRENT_DEVICE')
+
+        // Current session still works!
+        const meStillOk = await httpJson(`${baseUrl}/api/hub/v1/auth/me`, {
+          headers: { Authorization: `Bearer ${currentToken}` }
+        })
+        expect(meStillOk.status).toBe(200)
+
+        // 7. Remotely revoke Online-Client-01 -> WS immediately disconnects (4401) + Access & Refresh both 401!
+        const revokeRemote = await httpJson(
+          `${baseUrl}/api/hub/v1/auth/devices/${targetOnline.deviceId}/revoke`,
+          {
+            method: 'POST',
+            headers: makeClockHeaders(currentToken),
+            body: { forbidSelf: true }
+          }
+        )
+        expect(revokeRemote.status).toBe(200)
+
+        const revokedFrame = await targetWs.waitForMessage((m) => m['type'] === 'session.revoked')
+        expect(revokedFrame['reason']).toBe('device_revoked')
+        const closedInfo = await targetWs.closedPromise
+        expect(closedInfo.code).toBe(4401)
+
+        const revokedAccessRes = await httpJson(`${baseUrl}/api/hub/v1/auth/me`, {
+          headers: { Authorization: `Bearer ${targetOnline.accessToken}` }
+        })
+        expect(revokedAccessRes.status).toBe(401)
+
+        const revokedRefreshRes = await httpJson(`${baseUrl}/api/hub/v1/auth/refresh`, {
+          method: 'POST',
+          headers: makeClockHeaders(),
+          body: { refreshToken: targetOnline.refreshToken, deviceId: targetOnline.deviceId }
+        })
+        expect(revokedRefreshRes.status).toBe(401)
+
+        // 8. Attempting to archive an active/current device is refused (409 CONFLICT)
+        const archiveCurrent = await httpJson(
+          `${baseUrl}/api/hub/v1/auth/devices/${currentDeviceId}/archive`,
+          {
+            method: 'POST',
+            headers: makeClockHeaders(currentToken),
+            body: {}
+          }
+        )
+        expect(archiveCurrent.status).toBe(409)
+
+        // 9. Archive all revoked devices (6 original + 1 newly revoked = 7) -> audit entries ZERO reduction!
+        const auditCountBeforeArchive = hubStore.listAuditEntries().length
+        const archiveAllRes = await httpJson(
+          `${baseUrl}/api/hub/v1/auth/devices/archive-revoked`,
+          {
+            method: 'POST',
+            headers: makeClockHeaders(currentToken),
+            body: {}
+          }
+        )
+        expect(archiveAllRes.status).toBe(200)
+        expect(archiveAllRes.body['archivedCount']).toBe(7)
+        const auditCountAfterArchive = hubStore.listAuditEntries().length
+        expect(auditCountAfterArchive).toBeGreaterThanOrEqual(auditCountBeforeArchive)
+
+        // Default list hides archived revoked items (24 - 7 = 17 visible)
+        const afterArchiveDefault = await httpJson(`${baseUrl}/api/hub/v1/auth/devices`, {
+          headers: { Authorization: `Bearer ${currentToken}` }
+        })
+        expect(afterArchiveDefault.body['totalCount']).toBe(17)
+        expect(afterArchiveDefault.body['counts']).toEqual({
+          all: 17,
+          current: 1,
+          online: 4,
+          offline: 12,
+          revoked: 0,
+          archived: 7
+        })
+
+        // `includeArchived=true` restores full traceability of all 24 records
+        const afterArchiveIncluded = await httpJson(
+          `${baseUrl}/api/hub/v1/auth/devices?includeArchived=true`,
+          { headers: { Authorization: `Bearer ${currentToken}` } }
+        )
+        expect(afterArchiveIncluded.body['totalCount']).toBe(24)
+        expect(
+          (afterArchiveIncluded.body['devices'] as Array<Record<string, unknown>>).filter(
+            (d) => d['archived'] === true
+          ).length
+        ).toBe(7)
+      } finally {
+        for (const ws of activeWsClients) {
+          ws.close()
+        }
+        await gateway.stop()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

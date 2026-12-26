@@ -12,8 +12,8 @@
  * 8. SHA-256 fingerprints & audit IDs (zero 32-bit FNV in security paths)
  */
 
-import { estimateTokens, isVisibleToBot, utf8ByteLength } from './contextCompiler'
-import { sha256Hex } from './crypto'
+import { estimateTokens, isVisibleToBot, utf8ByteLength } from './contextCompiler.ts'
+import { sha256Hex } from './crypto.ts'
 import type {
   Artifact,
   BotDirectoryEntry,
@@ -28,7 +28,7 @@ import type {
   DelegationSensitivityLevel,
   DelegationTraceHop,
   HubPrincipalKind
-} from './types'
+} from './types.ts'
 
 export const DEFAULT_DELEGATION_BUDGET: DelegationBudget = {
   maxDepth: 3,

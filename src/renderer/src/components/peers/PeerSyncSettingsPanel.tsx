@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
+import { desktopCopy } from '@/lib/desktopCopy'
 import { useT } from '@/lib/i18n'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { PeerInviteCard } from './PeerInviteCard'
@@ -44,7 +45,10 @@ export function PeerSyncSettingsPanel() {
       <div>
         <h2 className="text-[18px] font-semibold text-ink">{tr('Peer Sync')}</h2>
         <p className="mt-1 max-w-xl text-[13px] text-ink-secondary">
-          {tr('Pair another BotArk desktop on your LAN or Tailscale network. Human messages stay on that direct socket. Platform logins never leave this machine.')}
+          {desktopCopy(
+            '在局域网或受控私网内配对另一台 BotArk 桌面（历史兼容工具）。人类消息仅走直连，平台登录不会离开本机；日常跨端同步请使用「服务器与同步」。',
+            'Pair another BotArk desktop on your LAN or private network (legacy compatibility tool). Human messages stay on that direct socket and platform logins never leave this machine. Use Server & Sync for standard cross-device sync.'
+          )}
         </p>
       </div>
       {state?.disabledReason && (
@@ -62,7 +66,12 @@ export function PeerSyncSettingsPanel() {
       </div>
       {state?.running && (
         <p className="text-[12px] text-ink-secondary">
-          {state.hosts.length > 0 ? state.hosts.join(', ') : tr('No private LAN or Tailscale address is available. PeerSync will not listen on all interfaces.')}
+          {state.hosts.length > 0
+            ? state.hosts.join(', ')
+            : desktopCopy(
+                '没有可用的专用局域网或受控私网地址。PeerSync 不会在所有网卡上监听。',
+                'No private LAN or private-network address is available. PeerSync will not listen on all interfaces.'
+              )}
           {state.port ? `:${state.port}` : ''}
         </p>
       )}
@@ -93,7 +102,10 @@ export function PeerSyncSettingsPanel() {
           <span className="rounded-full bg-hover px-2 py-0.5 text-[11px] text-ink-secondary">{relayStatusLabel(tr, state?.relay.status ?? 'off')}</span>
         </div>
         <p className="text-[12px] text-ink-secondary">
-          {tr('Use a self-hosted relay only when direct LAN or Tailscale dialing cannot reach the other desktop. The relay forwards ciphertext and never stores messages.')}
+          {desktopCopy(
+            '仅在局域网或受控私网直连无法到达对方桌面时使用自建中继。中继只转发密文，且不会保存消息。',
+            'Use a self-hosted relay only when direct LAN or private-network dialing cannot reach the other desktop. The relay forwards ciphertext and never stores messages.'
+          )}
         </p>
         <label className="flex items-center gap-2 text-[13px] text-ink">
           <input

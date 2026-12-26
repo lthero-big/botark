@@ -33,7 +33,7 @@ import {
   type Participant,
   type TraceableSummaryEntry,
   type VisibilityAcl
-} from './types'
+} from './types.ts'
 
 export const DEFAULT_CONTEXT_BUDGET: ContextBudget = {
   maxTokens: 3_000,

@@ -181,10 +181,7 @@ export function LunaHubWorkspace({
             <span className="grid size-8 place-items-center rounded-xl bg-sunken">
               <GrokBotMark seed="botark-luna" shape="blob" color="black" sizePx={22} />
             </span>
-            <div>
-              <h1 className="text-[15px] font-semibold tracking-tight text-ink">BotArk</h1>
-              <p className="text-[11.5px] text-ink-muted">连接服务器 · 统一多 Bot 共享客户端</p>
-            </div>
+            <h1 className="text-[15px] font-semibold tracking-tight text-ink">BotArk</h1>
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -233,12 +230,7 @@ export function LunaHubWorkspace({
               </div>
             )}
 
-            <div className="space-y-1.5">
-              <h2 className="text-[22px] font-semibold tracking-tight text-ink">连接服务器</h2>
-              <p className="text-[13px] leading-relaxed text-ink-secondary">
-                输入你的 BotArk 独立服务器地址（同源访问将自动预填当前地址），使用 BotArk 账号密码登录或一次性配对码授权，即可在浏览器、桌面端与移动端统一使用私聊、群聊、长文阅读、富交互卡片与多账号隔离协同。
-              </p>
-            </div>
+            <h2 className="text-[20px] font-semibold tracking-tight text-ink">连接服务器</h2>
 
             <ServerConnectionPanel />
           </div>
@@ -338,10 +330,7 @@ export function LunaHubWorkspace({
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
         {filteredPreviews.length === 0 ? (
           <div className="px-4 py-10 text-center">
-            <p className="text-[13px] font-medium text-ink">暂无匹配的会话</p>
-            <p className="mt-1 text-[12px] text-ink-muted">
-              点击右上角「+」新建私聊或群聊，或调整筛选条件。
-            </p>
+            <p className="text-[13px] text-ink-muted">暂无匹配的会话</p>
           </div>
         ) : (
           <ul className="space-y-1" role="list">
@@ -457,12 +446,12 @@ export function LunaHubWorkspace({
             className={cn(
               'press inline-flex min-h-[30px] max-w-[180px] items-center gap-1.5 rounded-full px-2.5 py-0.5 font-medium sm:max-w-[260px]',
               activeProfile.connectionState === 'connected'
-                ? 'bg-status-online/12 text-status-online-ink'
+                ? 'border border-line bg-main text-ink hover:bg-hover'
                 : 'bg-status-attention/15 text-status-attention-ink'
             )}
           >
             {activeProfile.connectionState === 'connected' ? (
-              <Wifi className="size-3.5 shrink-0" aria-hidden />
+              <Wifi className="size-3.5 shrink-0 text-ink-muted" aria-hidden />
             ) : (
               <WifiOff className="size-3.5 shrink-0" aria-hidden />
             )}
@@ -647,12 +636,7 @@ export function LunaHubWorkspace({
         >
           <div className="flex max-h-[90vh] w-full max-w-[760px] flex-col overflow-hidden rounded-3xl border border-line bg-canvas shadow-dialog">
             <div className="flex shrink-0 items-center justify-between border-b border-line bg-main px-5 py-3.5">
-              <div>
-                <h2 className="text-[15px] font-semibold text-ink">连接服务器</h2>
-                <p className="text-[11.5px] text-ink-muted">
-                  管理多服务器配置、一次性配对码、双账号切换与设备撤权
-                </p>
-              </div>
+              <h2 className="text-[15px] font-semibold text-ink">连接服务器</h2>
               <button
                 type="button"
                 aria-label="关闭连接服务器弹窗"
@@ -729,7 +713,7 @@ export function LunaHubWorkspace({
 
             <div className="space-y-1.5">
               <span className="text-[12px] font-medium text-ink-secondary">
-                按四元组选择参与 Bot（避免同名冲突）：
+                选择参与 Bot
               </span>
               <div className="max-h-[180px] space-y-1.5 overflow-y-auto rounded-xl border border-line bg-canvas p-2">
                 {activeScope.bots.map((bot) => {

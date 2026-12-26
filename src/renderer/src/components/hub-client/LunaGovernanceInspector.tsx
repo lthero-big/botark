@@ -1,11 +1,9 @@
 import { useMemo, useState } from 'react'
 import {
-  CheckCircle2,
   Cpu,
   KeyRound,
   Lock,
   LogOut,
-  MonitorOff,
   Radio,
   RefreshCw,
   Send,
@@ -16,10 +14,16 @@ import {
   UserCheck,
   Users
 } from 'lucide-react'
+import { resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
-import { buildBotRouteKey, type BotIdentityBadge } from '@shared/richMessage'
+import type { BotIdentityBadge } from '@shared/richMessage'
+import { BotAvailabilityBadge } from './BotAvailabilityBadge'
 import { BotIdentityHeader } from '@/components/rich/BotIdentityHeader'
 import { Button } from '@/components/ui/Button'
+import {
+  evaluateDelegationSafety,
+  resolveDiscoverableFriends
+} from '@/lib/botFriendNetwork'
 import { cn } from '@/lib/cn'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 
@@ -28,6 +32,7 @@ export interface LunaGovernanceInspectorProps {
   readonly onTabChange: (tab: 'contacts' | 'security') => void
   readonly onOpenServerManager: () => void
   readonly viewport?: 'desktop' | 'mobile'
+  readonly hideHeaderTabs?: boolean
 }
 
 function providerLabelOf(providerId: string): string {
@@ -51,7 +56,8 @@ export function LunaGovernanceInspector({
   activeTab,
   onTabChange,
   onOpenServerManager,
-  viewport = 'desktop'
+  viewport = 'desktop',
+  hideHeaderTabs = false
 }: LunaGovernanceInspectorProps) {
   const profile = useHubConnectionStore((s) => s.getActiveProfile())
   const session = useHubConnectionStore((s) => s.getActiveSession())
@@ -64,8 +70,6 @@ export function LunaGovernanceInspector({
   const testBotDispatch = useHubConnectionStore((s) => s.testBotDispatch)
   const refreshActiveToken = useHubConnectionStore((s) => s.refreshActiveToken)
   const revokeCurrentDevice = useHubConnectionStore((s) => s.revokeCurrentDevice)
-  const refreshAuthDirectory = useHubConnectionStore((s) => s.refreshAuthDirectory)
-  const revokeManagedDevice = useHubConnectionStore((s) => s.revokeManagedDevice)
   const logoutCurrentUser = useHubConnectionStore((s) => s.logoutCurrentUser)
   const syncActiveHub = useHubConnectionStore((s) => s.syncActiveHub)
 
@@ -73,20 +77,23 @@ export function LunaGovernanceInspector({
   const [delegatingKey, setDelegatingKey] = useState<string | null>(null)
   const [delegationPrompt, setDelegationPrompt] = useState('')
   const [delegationBusy, setDelegationBusy] = useState(false)
+  const [delegationGuardError, setDelegationGuardError] = useState<string | null>(null)
 
-  const duplicateNames = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const bot of scoped?.bots ?? []) {
-      counts.set(bot.displayName, (counts.get(bot.displayName) ?? 0) + 1)
-    }
-    return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([name]) => name))
-  }, [scoped?.bots])
+  const discovery = useMemo(() => {
+    if (!session || !scoped) return null
+    return resolveDiscoverableFriends({
+      currentAccountId: session.accountId,
+      policy: scoped.policy,
+      bots: scoped.bots,
+      workspaceContacts: scoped.workspaceContacts
+    })
+  }, [session, scoped])
 
-  if (!profile || !session || !scoped) {
+  if (!profile || !session || !scoped || !discovery) {
     return null
   }
 
-  const currentMode = scoped.policy?.workspaceMode ?? 'isolated_account'
+  const currentMode = discovery.workspaceMode
   const activeConversationId = scoped.activeConversationId ?? scoped.previews[0]?.conversationId ?? ''
 
   const handleToggleMode = async (nextMode: 'shared_workspace' | 'isolated_account') => {
@@ -97,17 +104,41 @@ export function LunaGovernanceInspector({
   }
 
   const handleSubmitDelegation = async (bot: HubBotDirectoryItem) => {
-    if (!delegationPrompt.trim() || !activeConversationId) return
+    if (!delegationPrompt.trim()) {
+      setDelegationGuardError('请输入明确的跨 Bot 协作指令。')
+      return
+    }
+    if (!activeConversationId) {
+      setDelegationGuardError('请先创建或打开一个服务器会话后再发起委派。')
+      return
+    }
+    setDelegationGuardError(null)
+    const safety = evaluateDelegationSafety({
+      currentAccountId: session.accountId,
+      policy: scoped.policy,
+      sourceConversationId: activeConversationId,
+      targetRoute: bot.route,
+      instruction: delegationPrompt.trim(),
+      existingDelegations: scoped.delegations
+    })
+    if (!safety.allowed) {
+      setDelegationGuardError(safety.message)
+      return
+    }
     setDelegationBusy(true)
     const res = await createDelegation({
       sourceConversationId: activeConversationId,
       targetRoute: bot.route,
-      instruction: delegationPrompt.trim()
+      instruction: delegationPrompt.trim(),
+      idempotencyKey: safety.idempotencyKey
     })
     setDelegationBusy(false)
     if (res.ok) {
       setDelegationPrompt('')
       setDelegatingKey(null)
+      setDelegationGuardError(null)
+    } else {
+      setDelegationGuardError(res.error)
     }
   }
 
@@ -117,7 +148,8 @@ export function LunaGovernanceInspector({
       className="flex h-full min-h-0 flex-col bg-canvas"
       data-testid="luna-governance-inspector"
     >
-      {/* Top tab switcher */}
+      {/* Top tab switcher (hidden when parent drawer/settings already provides tabs) */}
+      {!hideHeaderTabs && (
       <div className="flex shrink-0 gap-1 border-b border-line bg-main p-2" role="tablist">
         <button
           type="button"
@@ -155,6 +187,7 @@ export function LunaGovernanceInspector({
           节点与安全
         </button>
       </div>
+      )}
 
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
         {activeTab === 'contacts' ? (
@@ -169,17 +202,17 @@ export function LunaGovernanceInspector({
                 <span
                   data-testid="current-collaboration-mode"
                   className={cn(
-                    'rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                    'text-[11px] font-medium',
                     currentMode === 'shared_workspace'
-                      ? 'bg-status-online/12 text-status-online-ink'
-                      : 'bg-status-attention/15 text-status-attention-ink'
+                      ? 'text-ink-muted'
+                      : 'rounded-full bg-status-attention/15 px-2 py-0.5 text-status-attention-ink'
                   )}
                 >
                   {currentMode === 'shared_workspace' ? '共享协作空间' : '隔离账号'}
                 </span>
               </div>
               <p className="mt-1 text-[11.5px] leading-relaxed text-ink-muted">
-                当前账号 <strong>{session.accountId}</strong>。切换为隔离账号将即时撤权跨账号群聊/委派并断开跨账号实时流，私聊历史与凭据始终隔离。
+                切为隔离账号将立即撤权跨账号群聊与委派并断开实时流；私聊与凭据始终隔离。
               </p>
 
               <div className="mt-2.5 grid grid-cols-2 gap-1.5">
@@ -189,9 +222,9 @@ export function LunaGovernanceInspector({
                   data-testid="mode-shared-workspace-btn"
                   onClick={() => void handleToggleMode('shared_workspace')}
                   className={cn(
-                    'press flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border text-[12px] font-medium',
+                    'press flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border text-[12px] font-medium',
                     currentMode === 'shared_workspace'
-                      ? 'border-status-online/40 bg-status-online/12 text-status-online-ink'
+                      ? 'border-ink bg-ink text-main'
                       : 'border-line bg-canvas text-ink-secondary hover:bg-hover hover:text-ink'
                   )}
                 >
@@ -204,9 +237,9 @@ export function LunaGovernanceInspector({
                   data-testid="mode-isolated-account-btn"
                   onClick={() => void handleToggleMode('isolated_account')}
                   className={cn(
-                    'press flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border text-[12px] font-medium',
+                    'press flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border text-[12px] font-medium',
                     currentMode === 'isolated_account'
-                      ? 'border-status-attention/40 bg-status-attention/15 text-status-attention-ink'
+                      ? 'border-status-attention/50 bg-status-attention/15 text-status-attention-ink'
                       : 'border-line bg-canvas text-ink-secondary hover:bg-hover hover:text-ink'
                   )}
                 >
@@ -229,34 +262,51 @@ export function LunaGovernanceInspector({
                     撤权联系人 {scoped.lastCollaborationImpact.revokedGrantIds.length} ·
                     断流 {scoped.lastCollaborationImpact.closedStreamCount}
                   </p>
-                  <p className="mt-0.5 text-status-online-ink">
-                    私聊历史未迁移 · 账号凭据完全隔离
+                  <p className="mt-0.5 text-ink-muted">
+                    私聊历史未迁移 · 凭据隔离
                   </p>
                 </div>
               )}
             </section>
 
-            {/* 4-Tuple Bot Directory */}
+            {/* Real Discoverable Bot Friend Network */}
             <section className="space-y-2" data-testid="bot-directory-list">
-              <div className="flex items-center justify-between px-0.5">
-                <h3 className="text-[12.5px] font-semibold text-ink">
-                  四元组 Bot 通讯录（{scoped.bots.length}）
-                </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[12.5px] font-semibold text-ink">
+                    可发现 Bot 好友网络（{discovery.friends.length}）
+                  </h3>
+                  <span
+                    data-testid="workspace-contacts-grant-badge"
+                    className={cn(
+                      'text-[11px]',
+                      currentMode === 'shared_workspace'
+                        ? 'text-ink-muted'
+                        : 'rounded-full bg-status-attention/15 px-2 py-0.5 font-medium text-status-attention-ink'
+                    )}
+                  >
+                    {currentMode === 'shared_workspace'
+                      ? `${discovery.activeGrantCount} 条跨号授权`
+                      : '隔离账号 · 跨号不可见'}
+                  </span>
+                </div>
                 <button
                   type="button"
                   onClick={() => void syncActiveHub()}
                   className="inline-flex items-center gap-1 text-[11px] text-ink-muted hover:text-ink"
                 >
                   <RefreshCw className={cn('size-3', syncing && 'animate-spin')} aria-hidden />
-                  同步目录
+                  同步
                 </button>
               </div>
 
-              {scoped.bots.map((bot) => {
-                const routeKey = buildBotRouteKey(bot.route)
-                const isDup = duplicateNames.has(bot.displayName)
-                const isLocalOffline =
-                  bot.locality === 'desktop_local_node' && bot.onlineStatus !== 'online'
+              {discovery.friends.map((friend) => {
+                const { bot, routeKey } = friend
+                const isDup = friend.isDuplicateName
+                const availability = resolveHubBotAvailability({
+                  bot,
+                  nodes: scoped.nodes
+                })
                 const identity: BotIdentityBadge = {
                   botDisplayName: bot.displayName,
                   accountAlias: bot.accountAlias || bot.route.accountId,
@@ -281,47 +331,32 @@ export function LunaGovernanceInspector({
                       viewport={viewport}
                     />
 
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-                      {bot.locality === 'desktop_local_node' ? (
-                        <span
-                          className={cn(
-                            'inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium',
-                            isLocalOffline
-                              ? 'bg-status-error/12 text-status-error-ink'
-                              : 'bg-status-online/12 text-status-online-ink'
-                          )}
-                        >
-                          <MonitorOff className="size-3" aria-hidden />
-                          {isLocalOffline ? 'Desktop 节点离线' : '桌面节点在线'}
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-status-online/10 px-2 py-0.5 font-medium text-status-online-ink">
-                          <CheckCircle2 className="size-3" aria-hidden />
-                          云端直连可用
-                        </span>
+                    <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-muted">
+                      <span>{friend.relationshipLabel}</span>
+                      <span aria-hidden>·</span>
+                      <BotAvailabilityBadge resolution={availability} variant="compact" />
+                      {bot.capabilities.length > 0 && (
+                        <>
+                          <span aria-hidden>·</span>
+                          <span>{bot.capabilities.join(' / ')}</span>
+                        </>
                       )}
-                      {bot.capabilities.map((cap) => (
-                        <span
-                          key={cap}
-                          className="rounded-full bg-sunken px-2 py-0.5 text-[10.5px] text-ink-muted"
-                        >
-                          {cap}
-                        </span>
-                      ))}
                     </div>
 
-                    <p className="mt-1.5 truncate font-mono text-[10.5px] text-ink-faint" title={routeKey}>
-                      {routeKey}
-                    </p>
-
-                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5" title={routeKey}>
                       <Button
                         size="sm"
                         variant="secondary"
+                        disabled={!friend.canDelegate}
                         data-testid={`delegate-btn-${bot.route.accountId}-${bot.route.botId}`}
                         onClick={() => {
                           setDelegatingKey(isDelegating ? null : routeKey)
                           setDelegationPrompt('')
+                          setDelegationGuardError(
+                            !activeConversationId
+                              ? '请先打开一个服务器会话后再发起协作。'
+                              : null
+                          )
                         }}
                       >
                         <Sparkles className="size-3" aria-hidden />
@@ -329,19 +364,19 @@ export function LunaGovernanceInspector({
                       </Button>
                       <Button
                         size="sm"
-                        variant="secondary"
+                        variant="ghost"
                         data-testid={`dispatch-test-btn-${bot.route.accountId}-${bot.route.botId}`}
                         disabled={!activeConversationId}
                         onClick={() =>
                           void testBotDispatch(
                             activeConversationId,
                             bot.route,
-                            `定向四元组路由校验：${bot.displayName} (${bot.accountAlias})`
+                            `定向路由校验：${bot.displayName} (${bot.accountAlias})`
                           )
                         }
                       >
                         <Radio className="size-3" aria-hidden />
-                        路由派发
+                        连通测试
                       </Button>
                     </div>
 
@@ -350,10 +385,18 @@ export function LunaGovernanceInspector({
                         <textarea
                           rows={2}
                           value={delegationPrompt}
-                          onChange={(e) => setDelegationPrompt(e.target.value)}
-                          placeholder={`向「${bot.displayName} · ${bot.accountAlias}」下达独立委派指令…`}
+                          onChange={(e) => {
+                            setDelegationPrompt(e.target.value)
+                            setDelegationGuardError(null)
+                          }}
+                          placeholder={`向「${bot.displayName} · ${bot.accountAlias}」下达最小上下文委派指令…`}
                           className="w-full resize-none rounded-lg border border-line bg-main p-2 text-[12px] text-ink placeholder:text-ink-faint focus:border-accent-500"
                         />
+                        {delegationGuardError && (
+                          <p role="alert" className="text-[11px] font-medium text-status-error-ink">
+                            {delegationGuardError}
+                          </p>
+                        )}
                         <div className="flex justify-end gap-1.5">
                           <Button
                             size="sm"
@@ -382,14 +425,11 @@ export function LunaGovernanceInspector({
           <>
             {/* Execution Nodes Status */}
             <section className="rounded-2xl border border-line bg-main p-3 shadow-soft" data-testid="execution-nodes-card">
-              <div className="flex items-center justify-between">
-                <h3 className="text-[12.5px] font-semibold text-ink">
-                  执行节点健康（{scoped.nodes.length}）
-                </h3>
-                <span className="text-[11px] text-ink-muted">云端与本地分离</span>
-              </div>
+              <h3 className="text-[12.5px] font-semibold text-ink">
+                执行节点（{scoped.nodes.length}）
+              </h3>
               {scoped.nodes.length === 0 ? (
-                <p className="mt-2 text-[12px] text-ink-muted">当前服务器未绑定本地执行节点。</p>
+                <p className="mt-2 text-[12px] text-ink-muted">未绑定本地执行节点</p>
               ) : (
                 <div className="mt-2 space-y-2">
                   {scoped.nodes.map((node) => (
@@ -401,16 +441,13 @@ export function LunaGovernanceInspector({
                         <span className="font-semibold text-ink">
                           {node.displayName} ({node.platform})
                         </span>
-                        <span
-                          className={cn(
-                            'rounded-full px-2 py-0.5 text-[10.5px] font-medium',
-                            node.status === 'online'
-                              ? 'bg-status-online/12 text-status-online-ink'
-                              : 'bg-status-error/12 text-status-error-ink'
-                          )}
-                        >
-                          {node.status === 'online' ? '在线' : '离线'}
-                        </span>
+                        {node.status === 'online' ? (
+                          <span className="text-[11px] text-ink-muted">在线</span>
+                        ) : (
+                          <span className="rounded-full bg-status-error/12 px-2 py-0.5 text-[10.5px] font-medium text-status-error-ink">
+                            离线
+                          </span>
+                        )}
                       </div>
                       {node.offlineReason && (
                         <p className="mt-1 text-[11.5px] leading-relaxed text-ink-secondary">
@@ -437,10 +474,10 @@ export function LunaGovernanceInspector({
                   className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-line bg-canvas/80 px-2.5 py-2 text-[11.5px]"
                 >
                   <div className="min-w-0">
-                    <p className="inline-flex items-center gap-1 font-semibold text-ink">
-                      <UserCheck className="size-3.5 text-status-online-ink" aria-hidden />
-                      {(scoped.authMe?.user ?? session.user)!.displayName}
-                    </p>
+                      <p className="inline-flex items-center gap-1 font-semibold text-ink">
+                        <UserCheck className="size-3.5 text-ink-muted" aria-hidden />
+                        {(scoped.authMe?.user ?? session.user)!.displayName}
+                      </p>
                     <p className="truncate font-mono text-[10.5px] text-ink-muted">
                       @{(scoped.authMe?.user ?? session.user)!.username} · {(scoped.authMe?.user ?? session.user)!.role}
                     </p>
@@ -503,67 +540,23 @@ export function LunaGovernanceInspector({
               </div>
             </section>
 
-            {/* Cross-Device Sessions from /api/hub/v1/auth/devices */}
+            {/* Cross-Device Sessions live solely in ServerConnectionPanel (avoid duplicate list) */}
             {(scoped.authDevices?.length ?? 0) > 0 && (
               <section
-                className="rounded-2xl border border-line bg-main p-3 shadow-soft"
-                data-testid="inspector-auth-devices-card"
+                className="flex items-center justify-between gap-2 rounded-2xl border border-line bg-main px-3 py-2.5 shadow-soft"
+                data-testid="inspector-auth-devices-link"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
-                    <Smartphone className="size-3.5 text-ink-muted" aria-hidden />
-                    跨端登录设备（{scoped.authDevices!.length}）
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={() => void refreshAuthDirectory()}
-                    className="inline-flex items-center gap-1 text-[11px] text-ink-muted hover:text-ink"
-                  >
-                    <RefreshCw className="size-3" aria-hidden />
-                    刷新
-                  </button>
-                </div>
-                <div className="mt-2 space-y-1.5">
-                  {[...scoped.authDevices!]
-                    .sort((a, b) => {
-                      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
-                      if ((a.status === 'active') !== (b.status === 'active')) {
-                        return a.status === 'active' ? -1 : 1
-                      }
-                      return (b.lastSeenAtMs ?? 0) - (a.lastSeenAtMs ?? 0)
-                    })
-                    .slice(0, 6)
-                    .map((dev) => (
-                    <div
-                      key={dev.deviceId}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-line bg-canvas/70 px-2.5 py-2 text-[11.5px]"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate font-medium text-ink">{dev.deviceName}</span>
-                          {dev.isCurrent && (
-                            <span className="rounded-full bg-accent-50 px-1.5 py-0.5 text-[10px] font-medium text-accent-700">
-                              本机
-                            </span>
-                          )}
-                        </div>
-                        <p className="truncate font-mono text-[10px] text-ink-muted">
-                          {dev.platform} · {dev.status}
-                        </p>
-                      </div>
-                      {!dev.isCurrent && dev.status === 'active' && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          className="text-status-error-ink"
-                          onClick={() => void revokeManagedDevice(dev.deviceId)}
-                        >
-                          吊销
-                        </Button>
-                      )}
-                    </div>
-                  ))}
-                </div>
+                <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-ink">
+                  <Smartphone className="size-3.5 text-ink-muted" aria-hidden />
+                  跨端设备（{scoped.authDevices!.length}）
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenServerManager}
+                  className="text-[11.5px] font-medium text-ink-secondary hover:text-ink"
+                >
+                  前往服务器与设备管理 →
+                </button>
               </section>
             )}
 
@@ -573,9 +566,7 @@ export function LunaGovernanceInspector({
                 跨 Bot 委派追踪（{scoped.delegations.length}）
               </h3>
               {scoped.delegations.length === 0 ? (
-                <p className="mt-1.5 text-[11.5px] text-ink-muted">
-                  暂无委派记录。可在「Bot 通讯录」中选择任意四元组 Bot 发起隔离委派。
-                </p>
+                <p className="mt-1.5 text-[11.5px] text-ink-muted">暂无协作记录</p>
               ) : (
                 <div className="mt-2 space-y-2">
                   {scoped.delegations.map((del) => (
@@ -587,24 +578,27 @@ export function LunaGovernanceInspector({
                         <span className="truncate font-semibold text-ink">
                           {del.targetDisplayName} · {del.targetAccountAlias}
                         </span>
-                        <span
-                          className={cn(
-                            'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium',
-                            del.status === 'completed'
-                              ? 'bg-status-online/12 text-status-online-ink'
-                              : del.status === 'revoked'
+                        {del.status === 'completed' ? (
+                          <span className="shrink-0 text-[11px] text-ink-muted">已完成</span>
+                        ) : (
+                          <span
+                            className={cn(
+                              'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium',
+                              del.status === 'revoked'
                                 ? 'bg-status-error/12 text-status-error-ink'
                                 : 'bg-status-attention/15 text-status-attention-ink'
-                          )}
-                        >
-                          {del.status === 'completed'
-                            ? '已完成'
-                            : del.status === 'revoked'
-                              ? '已撤权'
-                              : '离线排队'}
-                        </span>
+                            )}
+                          >
+                            {del.status === 'revoked' ? '已撤权' : '离线排队'}
+                          </span>
+                        )}
                       </div>
                       <p className="mt-1 text-ink-secondary">{del.instruction}</p>
+                      {del.replyText && (
+                        <p className="mt-1 rounded-lg bg-main px-2 py-1.5 text-[11px] leading-relaxed text-ink">
+                          原始回复：{del.replyText}
+                        </p>
+                      )}
                       {del.revokedReason && (
                         <p className="mt-1 inline-flex items-center gap-1 text-[11px] text-status-error-ink">
                           <ShieldAlert className="size-3" aria-hidden />

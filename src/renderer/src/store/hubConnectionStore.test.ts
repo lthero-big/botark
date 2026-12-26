@@ -4,7 +4,12 @@ import {
   parseHubMessageContent
 } from '@/lib/hubMessageParser'
 import { normalizeServerUrl } from '@/services/hubClient'
-import { makeHubScopeKey, useHubConnectionStore } from './hubConnectionStore'
+import {
+  deduplicateServerProfiles,
+  makeHubScopeKey,
+  useHubConnectionStore,
+  type HubServerProfile
+} from './hubConnectionStore'
 
 interface PreviewHandle {
   hubA: {
@@ -84,6 +89,92 @@ describe('hubClient URL validation & hubMessageParser', () => {
 
     const extracted = extractExternalAttachments('hello ![img](https://a.test/x.png)')
     expect(extracted.attachments).toHaveLength(1)
+  })
+
+  it('deduplicates duplicate same-origin server profiles by normalized endpointUrl and hubId (RHEA-658)', () => {
+    const mkProfile = (overrides: Partial<HubServerProfile>): HubServerProfile => ({
+      id: 'srv_1',
+      displayName: '当前同源服务器 (hub-152-lab)',
+      endpointUrl: 'http://127.0.0.1:18842',
+      wsUrl: 'ws://127.0.0.1:18842/api/hub/v1/ws',
+      hubId: 'hub-152-lab',
+      hubVersion: '0.27.0',
+      protocolVersion: 'hub-protocol/1.0',
+      minClientVersion: '0.27.0',
+      compatibility: null,
+      latencyMs: 5,
+      serverTimeMs: Date.now(),
+      clockOffsetMs: 0,
+      tlsEnabled: false,
+      userAuthEnabled: true,
+      connectionState: 'connected',
+      lastError: null,
+      lastProbedAtMs: Date.now(),
+      accounts: [],
+      ...overrides
+    })
+
+    const dupA = mkProfile({ id: 'srv_same_1', endpointUrl: 'http://127.0.0.1:18842/' })
+    const dupB = mkProfile({
+      id: 'srv_same_2',
+      endpointUrl: 'http://127.0.0.1:18842',
+      accounts: [
+        {
+          accountId: 'acct_lab_main',
+          tenantId: 'default',
+          ownerId: 'usr_lab_tester',
+          deviceId: 'dev_1',
+          deviceName: 'Web',
+          deviceKeyFingerprint: 'fp_1',
+          sessionId: 'sess_1',
+          accessToken: 'tok_1',
+          refreshToken: 'ref_1',
+          accessExpiresAtMs: Date.now() + 600_000,
+          refreshExpiresAtMs: Date.now() + 86_400_000,
+          scopes: ['sync:read'],
+          pairedAtMs: Date.now()
+        }
+      ]
+    })
+    const dupLocalhostSameHub = mkProfile({
+      id: 'srv_same_3',
+      endpointUrl: 'http://localhost:18842',
+      hubId: 'hub-152-lab'
+    })
+    const otherHub = mkProfile({
+      id: 'srv_other',
+      displayName: 'Secondary Hub',
+      endpointUrl: 'http://127.0.0.1:19999',
+      hubId: 'hub-other-2'
+    })
+
+    const merged = deduplicateServerProfiles(
+      [dupA, dupB, dupLocalhostSameHub, otherHub],
+      'srv_same_1',
+      'http://127.0.0.1:18842'
+    )
+    expect(merged.profiles).toHaveLength(2)
+    const canonicalSameOrigin = merged.profiles.find((p) => p.hubId === 'hub-152-lab')!
+    expect(canonicalSameOrigin.endpointUrl).toBe('http://127.0.0.1:18842')
+    expect(canonicalSameOrigin.accounts).toHaveLength(1)
+    expect(canonicalSameOrigin.accounts[0]?.accountId).toBe('acct_lab_main')
+    expect(merged.activeProfileId).toBe(canonicalSameOrigin.id)
+
+    // Store addOrUpdateProfile with trailing slash / duplicate URL never creates a second entry
+    resetStore()
+    const first = useHubConnectionStore.getState().addOrUpdateProfile({
+      displayName: '当前同源服务器',
+      endpointUrl: 'http://127.0.0.1:18842'
+    })
+    const second = useHubConnectionStore.getState().addOrUpdateProfile({
+      displayName: '当前同源服务器 (hub-152-lab)',
+      endpointUrl: 'http://127.0.0.1:18842/'
+    })
+    expect(first.ok && second.ok).toBe(true)
+    if (first.ok && second.ok) {
+      expect(second.profileId).toBe(first.profileId)
+    }
+    expect(useHubConnectionStore.getState().profiles).toHaveLength(1)
   })
 })
 

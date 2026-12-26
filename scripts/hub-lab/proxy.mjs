@@ -323,6 +323,10 @@ export function createHubLabProxyServer(options = {}) {
   const upstreamHost = options.upstreamHost ?? process.env.BOTARK_HUB_HOST ?? '127.0.0.1'
   const upstreamPort = Number(options.upstreamPort ?? process.env.BOTARK_HUB_PORT ?? 18841)
   const webDistDir = options.webDistDir ?? process.env.BOTARK_WEB_DIST ?? ''
+  const buildCommit =
+    typeof options.buildCommit === 'string' && options.buildCommit.trim()
+      ? options.buildCommit.trim()
+      : (process.env.BOTARK_BUILD_COMMIT || '').trim() || undefined
   const allowedOrigins = buildAllowedOrigins(
     host,
     port,
@@ -379,12 +383,14 @@ export function createHubLabProxyServer(options = {}) {
           const upstream = await fetchUpstreamHealth(upstreamHost, upstreamPort)
           sendJson(res, upstream.status, {
             ...upstream.body,
+            ...(buildCommit && !upstream.body.buildCommit ? { buildCommit } : {}),
             proxy: {
               ok: true,
               listen: `${host}:${port}`,
               upstream: `${upstreamHost}:${upstreamPort}`,
               webDistMounted: Boolean(mounted),
-              mode: mounted ? 'web_dist_mounted' : 'diagnostic_status_page'
+              mode: mounted ? 'web_dist_mounted' : 'diagnostic_status_page',
+              ...(buildCommit ? { buildCommit } : {})
             }
           })
         } catch {
