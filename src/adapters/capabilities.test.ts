@@ -4,7 +4,9 @@ import { refusesRoomFrame, supportsCollabRooms } from '../renderer/src/rooms/mod
 import {
   ADAPTER_CAPABILITIES,
   getAdapterCapabilities,
+  getAutonomousToolCallingMode,
   listAdapterCapabilities,
+  supportsAutonomousToolCalling,
   supportsDelegationTarget,
   supportsStatefulCursor
 } from './capabilities'
@@ -140,5 +142,37 @@ describe('AdapterCapabilities registry', () => {
     // Local-abort-only cancellation (no remote cancel RPC)
     expect(getAdapterCapabilities('gemini-web').cancellationMode).toBe('local-abort-only')
     expect(getAdapterCapabilities('today').cancellationMode).toBe('local-abort-only')
+  })
+
+  it('honestly classifies autonomous tool-calling modes across all 14 platforms (RHEA-656)', () => {
+    const mcpNative = PLATFORMS.map((p) => p.id)
+      .filter((id) => getAutonomousToolCallingMode(id) === 'mcp_native')
+      .sort()
+    expect(mcpNative).toEqual(['dot', 'grok', 'hermes'])
+
+    const nativeFnCalling = PLATFORMS.map((p) => p.id)
+      .filter((id) => getAutonomousToolCallingMode(id) === 'native_function_calling')
+      .sort()
+    expect(nativeFnCalling).toEqual(['doubao', 'gemini', 'qwen'])
+
+    const unsupported = PLATFORMS.map((p) => p.id)
+      .filter((id) => getAutonomousToolCallingMode(id) === 'unsupported')
+      .sort()
+    expect(unsupported).toEqual([
+      'antigravity',
+      'cue',
+      'ds-bot',
+      'gemini-web',
+      'hark',
+      'meta-muse',
+      'orca',
+      'today'
+    ])
+
+    for (const platform of PLATFORMS) {
+      const caps = getAdapterCapabilities(platform.id)
+      expect(caps.autonomousToolCallingReason.trim().length).toBeGreaterThan(20)
+      expect(supportsAutonomousToolCalling(platform.id)).toBe(caps.autonomousToolCalling !== 'unsupported')
+    }
   })
 })
