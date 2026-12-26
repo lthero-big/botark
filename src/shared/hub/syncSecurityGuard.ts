@@ -575,8 +575,11 @@ export type TokenRefreshVerdict =
       idempotentGraceReplay: boolean
       updatedPreviousRecord: RefreshTokenRecord
       nextRefreshRecord?: RefreshTokenRecord
+      /** Authoritative next refresh token ID (returned on both fresh rotation and grace replay). */
+      refreshTokenId: string
       sessionTokenId: string
-      sessionExpiresAtMs?: number
+      /** Expiry timestamp of `sessionTokenId` (cached on `RefreshTokenRecord` for verbatim grace replay). */
+      sessionExpiresAtMs: number
     }
   | {
       ok: false
@@ -618,13 +621,17 @@ export function evaluateRefreshTokenRotation(
       sameDeviceAndKey &&
       record.graceUntilMs !== undefined &&
       req.nowMs <= record.graceUntilMs &&
-      record.cachedRotatedSessionTokenId
+      record.replacedByRefreshTokenId &&
+      record.cachedRotatedSessionTokenId &&
+      record.cachedRotatedSessionExpiresAtMs !== undefined
     ) {
       return {
         ok: true,
         idempotentGraceReplay: true,
         updatedPreviousRecord: record,
-        sessionTokenId: record.cachedRotatedSessionTokenId
+        refreshTokenId: record.replacedByRefreshTokenId,
+        sessionTokenId: record.cachedRotatedSessionTokenId,
+        sessionExpiresAtMs: record.cachedRotatedSessionExpiresAtMs
       }
     }
     return { ok: false, denyCode: 'refresh_token_reused', triggerFullDeviceRevocation: true }
@@ -636,13 +643,15 @@ export function evaluateRefreshTokenRotation(
 
   const graceWindowMs = Math.min(30_000, Math.max(5_000, req.graceWindowMs ?? DEFAULT_REFRESH_GRACE_WINDOW_MS))
   const ttlMs = Math.min(DEFAULT_MAX_CREDENTIAL_TTL_MS, Math.max(60_000, req.newSessionTtlMs ?? DEFAULT_MAX_CREDENTIAL_TTL_MS))
+  const sessionExpiresAtMs = req.nowMs + ttlMs
 
   const updatedPreviousRecord: RefreshTokenRecord = {
     ...record,
     rotatedAtMs: req.nowMs,
     graceUntilMs: req.nowMs + graceWindowMs,
     replacedByRefreshTokenId: req.newRefreshTokenId,
-    cachedRotatedSessionTokenId: req.newSessionTokenId
+    cachedRotatedSessionTokenId: req.newSessionTokenId,
+    cachedRotatedSessionExpiresAtMs: sessionExpiresAtMs
   }
 
   const nextRefreshRecord: RefreshTokenRecord = {
@@ -661,8 +670,9 @@ export function evaluateRefreshTokenRotation(
     idempotentGraceReplay: false,
     updatedPreviousRecord,
     nextRefreshRecord,
+    refreshTokenId: req.newRefreshTokenId,
     sessionTokenId: req.newSessionTokenId,
-    sessionExpiresAtMs: req.nowMs + ttlMs
+    sessionExpiresAtMs
   }
 }
 

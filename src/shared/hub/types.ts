@@ -1325,6 +1325,8 @@ export interface RefreshTokenRecord {
   graceUntilMs?: number
   replacedByRefreshTokenId?: string
   cachedRotatedSessionTokenId?: string
+  /** Cached expiry of the already-rotated short-lived session returned verbatim during grace replay. */
+  cachedRotatedSessionExpiresAtMs?: number
   revokedAtMs?: number
 }
 
@@ -1515,4 +1517,182 @@ export interface SecurityStateStore {
   recordNonceIfFresh(deviceId: string, nonce: string, expiresAtMs: number): Promise<boolean>
   getReplayWindow(deviceId: string): Promise<ReplaySequenceWindow>
   saveReplayWindow(deviceId: string, window: ReplaySequenceWindow): Promise<void>
+}
+
+/* -------------------------------------------------------------------------- */
+/* Cross-Platform Multi-Hub Configuration & (hubId, accountId) Isolation      */
+/* Language-agnostic JSON-serializable wire contracts (reusable by Rust Hub)  */
+/* -------------------------------------------------------------------------- */
+
+export type HubClientPlatform = 'windows' | 'macos' | 'linux' | 'android' | 'ios' | 'web'
+
+export type HubProfileKind = 'standalone_hub' | 'legacy_lan'
+
+export type HubConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'degraded'
+  | 'offline'
+  | 'revoked'
+  | 'incompatible'
+
+export type HubPairingImportSource = 'manual' | 'qr_scan' | 'trusted_bundle'
+
+export interface WebBrowserSecurityNotice {
+  readonly tlsManagedByBrowser: true
+  readonly corsRequiredOnHub: true
+  readonly hardwareKeystoreAvailable: false
+  readonly warnings: readonly string[]
+}
+
+/**
+ * Authoritative Hub handshake metadata returned on `/v1/handshake` or WS open.
+ * Pure JSON object so future Rust Hub and all TS/Kotlin/Swift/Web clients share one contract.
+ */
+export interface HubHandshakeInfo {
+  readonly hubId: string
+  readonly hubVersion: string
+  readonly protocolVersion: string
+  readonly supportedProtocolVersions: readonly string[]
+  readonly minClientVersion: string
+  readonly recommendedClientVersion?: string
+  readonly readOnlyDegradedSupported: boolean
+}
+
+/**
+ * Unified cross-platform Hub profile contract shared by PC (Windows/macOS/Linux),
+ * Android, iOS, and Web clients. Never hardcodes a default host or single desktop.
+ */
+export interface HubProfile {
+  readonly hubId: string
+  readonly displayName: string
+  readonly kind: HubProfileKind
+  readonly endpointUrl: string
+  readonly domain: string
+  readonly allowIsolatedLoopback?: boolean
+  /** Legacy LAN bridge is disabled by default and requires explicit user high-risk opt-in. */
+  readonly legacyLanOptInConfirmed?: boolean
+  readonly pairingSource?: HubPairingImportSource
+  readonly trustedCertPinSha256?: string
+  readonly protocolVersion?: string
+  readonly minClientVersion?: string
+  readonly latencyMs?: number
+  readonly connectionState: HubConnectionState
+  readonly lastConnectedAtMs?: number
+  readonly lastErrorCode?: string
+  readonly lastErrorMessage?: string
+  readonly activeAccountId?: string
+  /** Independent per-Hub device identity; never reused across different Hubs. */
+  readonly deviceId?: string
+  readonly createdAtMs: number
+  readonly updatedAtMs: number
+}
+
+/** Strict `(hubId, accountId)` isolation namespace key for local cache, outbox, cursors, and credentials. */
+export type HubAccountNamespaceKey = `${string}::${string}`
+
+export function makeHubAccountNamespace(hubId: string, accountId: string): HubAccountNamespaceKey {
+  const normalizedHubId = hubId.trim()
+  const normalizedAccountId = accountId.trim()
+  if (!normalizedHubId || !normalizedAccountId) {
+    throw new Error('Both hubId and accountId are required to construct an isolated HubAccountNamespaceKey.')
+  }
+  if (normalizedHubId.includes('::') || normalizedAccountId.includes('::')) {
+    throw new Error('hubId and accountId must not contain the namespace delimiter "::".')
+  }
+  return `${normalizedHubId}::${normalizedAccountId}`
+}
+
+export interface HubProfileSwitchWarning {
+  readonly previousHubId: string
+  readonly previousAccountId: string
+  readonly pendingOutboxCount: number
+  readonly unsyncedConversationCount: number
+  readonly dirtyCursorCount: number
+  readonly hasUnsyncedData: boolean
+  readonly migrationBlockedPolicy: 'strict_no_auto_migration'
+  readonly warningMessage: string
+}
+
+export interface HubConnectionTestResult {
+  readonly ok: boolean
+  readonly hubId?: string
+  readonly domain?: string
+  readonly protocolVersion?: string
+  readonly minClientVersion?: string
+  readonly latencyMs?: number
+  readonly enforcedMinTlsVersion?: 'TLSv1.3' | 'loopback_cleartext' | 'legacy_lan_high_risk'
+  readonly browserSecurityNotice?: WebBrowserSecurityNotice
+  readonly errorCode?: string
+  readonly errorMessage?: string
+}
+
+/* -------------------------------------------------------------------------- */
+/* Mobile Auto-Update Manifest & Hub Compatibility Handshake Contracts        */
+/* Reuses GitHub Releases (.github/workflows/release.yml + updateCheck.ts)    */
+/* -------------------------------------------------------------------------- */
+
+export const EXPECTED_ANDROID_APPLICATION_ID = 'com.qybaihe.botark' as const
+
+export type MobileReleaseChannel = 'stable' | 'beta'
+export type MobileUpdatePlatform = 'android' | 'ios'
+
+export interface AndroidApkArtifactManifest {
+  readonly assetName: string
+  readonly downloadUrl: string
+  /** Lowercase 64-char hex SHA-256 of the signed release APK bytes. */
+  readonly sha256: string
+  readonly sizeBytes: number
+  readonly applicationId: string
+  readonly versionCode: number
+  /** Stable upload/release signing certificate SHA-256 fingerprint (64 hex chars or colon-separated). */
+  readonly signingCertSha256: string
+  /** X.509 subject DN of the signing certificate (MUST NOT contain `CN=Android Debug`). */
+  readonly signingCertSubject: string
+  readonly debuggable?: boolean
+}
+
+export interface IosDistributionManifest {
+  readonly distributionChannel: 'app_store' | 'testflight'
+  readonly installUrl: string
+  readonly bundleId: string
+  /** iOS never performs silent self-updates; always redirects to allowed Apple distribution channels. */
+  readonly supportsSilentSelfUpdate: false
+}
+
+/**
+ * Language-agnostic `mobile-release.json` manifest attached alongside desktop/APK
+ * artifacts on GitHub Releases.
+ */
+export interface MobileReleaseManifest {
+  readonly schemaVersion: 1
+  readonly version: string
+  readonly channel: MobileReleaseChannel
+  readonly draft: boolean
+  readonly prerelease: boolean
+  readonly publishedAt: string
+  readonly releaseNotes: string
+  readonly hubProtocolVersion: string
+  readonly minClientVersion?: string
+  readonly android?: AndroidApkArtifactManifest
+  readonly ios?: IosDistributionManifest
+}
+
+export type HubCompatibilityMode = 'full' | 'read_only_degraded' | 'upgrade_required_blocked'
+
+export interface HubCompatibilityVerdict {
+  readonly compatible: boolean
+  readonly mode: HubCompatibilityMode
+  readonly currentClientVersion: string
+  readonly requiredMinClientVersion: string
+  readonly hubProtocolVersion: string
+  readonly upgradeRequired: boolean
+  readonly reasonCode: 'ok' | 'client_version_below_hub_minimum' | 'protocol_version_unsupported'
+  readonly userMessage: string
+  /** Hard invariant: incompatibility/degradation MUST NEVER purge local user cache or offline outbox. */
+  readonly preserveLocalData: true
+  readonly preserveOfflineOutbox: true
+  readonly preservedOutboxCount: number
+  readonly preservedCacheEntries: number
 }

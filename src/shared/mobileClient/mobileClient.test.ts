@@ -10,6 +10,7 @@ import {
 } from './capabilityMatrix'
 import {
   DEFAULT_MAX_ACCESS_TOKEN_TTL_MS,
+  DEFAULT_REFRESH_GRACE_WINDOW_MS,
   MobileHubSessionGuard,
   MobileOfflineOutbox,
   ReplayWindowGuard,
@@ -21,11 +22,13 @@ import {
 const BASE_TIME = 1_750_000_000_000
 
 const DEFAULT_RESOURCE_SCOPES: HubSessionScopes = {
+  tenantId: 'tenant_lthero',
   allowedConversationIds: ['conv_dot_1', 'room_board_1'],
   allowedAccountIds: ['acct_1'],
   allowedDeviceIds: ['dev_ios_1', 'dev_and_1'],
-  allowedToolNames: ['web_search'],
-  allowedArtifactIds: ['art_1']
+  allowedAgentTools: ['bot_grok_work:web_search'],
+  allowedArtifactIds: ['art_1'],
+  allowedActions: ['read', 'write', 'sync', 'execute']
 }
 
 describe('mobileClient capabilityMatrix (2D Action Scope × Resource ACL)', () => {
@@ -318,8 +321,9 @@ describe('mobileClient sessionGuard security controls (RHEA-615 & RHEA-622 align
     if (!iosSilentPersist.ok) expect(iosSilentPersist.code).toBe('unverified_persist_forbidden')
   })
 
-  it('enforces 15-minute TTL cap, RHEA-615 error codes, 2D authorization, single-flight refresh mutex, and short grace window without false self-destruct', async () => {
+  it('enforces 15-minute TTL cap, RHEA-615 SSOT error codes & 15s grace window, 2D authorization, and single-flight refresh mutex without false self-destruct', async () => {
     expect(DEFAULT_MAX_ACCESS_TOKEN_TTL_MS).toBe(15 * 60 * 1_000)
+    expect(DEFAULT_REFRESH_GRACE_WINDOW_MS).toBe(15_000)
 
     const guard = new MobileHubSessionGuard()
     const hubUrl = 'https://hub.botark.internal/v1/messages'
@@ -329,7 +333,7 @@ describe('mobileClient sessionGuard security controls (RHEA-615 & RHEA-622 align
     expect(unreg.ok).toBe(false)
     if (!unreg.ok) expect(unreg.code).toBe('device_not_registered')
 
-    // 2. TTL > 15 minutes (e.g. 16 minutes) is rejected (`invalid_token_ttl`).
+    // 2. TTL > 15 minutes (e.g. 16 minutes) is rejected (`credential_ttl_exceeded`).
     const tooLongTtl = guard.registerTrustedDevice(
       {
         sessionTokenId: 'st_too_long',
@@ -347,7 +351,7 @@ describe('mobileClient sessionGuard security controls (RHEA-615 & RHEA-622 align
       BASE_TIME
     )
     expect(tooLongTtl.ok).toBe(false)
-    if (!tooLongTtl.ok) expect(tooLongTtl.code).toBe('invalid_token_ttl')
+    if (!tooLongTtl.ok) expect(tooLongTtl.code).toBe('credential_ttl_exceeded')
 
     // 3. Valid 15-minute registration with `publicKeyFingerprint` succeeds.
     const actionScopes: MobileCapabilityScope[] = ['chat:read', 'chat:write']
@@ -376,7 +380,7 @@ describe('mobileClient sessionGuard security controls (RHEA-615 & RHEA-622 align
     )
     expect(reg.ok).toBe(true)
 
-    // 3b. Cross-account access denied (`cross_account_access_denied`) & device key mismatch (`device_credential_mismatch`).
+    // 3b. Cross-account access denied (`cross_tenant_or_account_denied`) & device key mismatch (`device_credential_mismatch`).
     const wrongAccount = guard.authorizeRequest({
       endpointUrl: hubUrl,
       presentedAccessToken: 'at_short_1',
@@ -384,7 +388,7 @@ describe('mobileClient sessionGuard security controls (RHEA-615 & RHEA-622 align
       nowMs: BASE_TIME + 5_000
     })
     expect(wrongAccount.ok).toBe(false)
-    if (!wrongAccount.ok) expect(wrongAccount.code).toBe('cross_account_access_denied')
+    if (!wrongAccount.ok) expect(wrongAccount.code).toBe('cross_tenant_or_account_denied')
 
     const wrongKey = guard.authorizeRequest({
       endpointUrl: hubUrl,
@@ -446,23 +450,25 @@ describe('mobileClient sessionGuard security controls (RHEA-615 & RHEA-622 align
     expect(fetchCount).toBe(1)
     expect(concurrentResults.every((r) => r.ok && r.sessionTokenId === 'st_2')).toBe(true)
 
-    // 6. Weak-network retry of rt_1 WITHIN 12s grace window with SAME publicKeyFingerprint succeeds idempotently (NO self-destruct!).
+    // 6. Weak-network retry of rt_1 WITHIN 15s SSOT grace window with SAME publicKeyFingerprint succeeds idempotently (NO self-destruct!).
     const graceRetry = guard.rotateAccessToken({
       presentedRefreshTokenId: 'rt_1',
       presentedPublicKeyFingerprint: 'fp_ios_001',
       nextSessionTokenId: 'st_ignored',
       nextAccessToken: 'at_ignored',
       nextRefreshTokenId: 'rt_ignored',
-      issuedAtMs: expiredAt + 5_000,
-      expiresAtMs: expiredAt + 5_000 + 15 * 60 * 1_000,
-      nowMs: expiredAt + 5_000
+      issuedAtMs: expiredAt + 14_000,
+      expiresAtMs: expiredAt + 14_000 + 15 * 60 * 1_000,
+      nowMs: expiredAt + 14_000
     })
     expect(graceRetry.ok).toBe(true)
     if (graceRetry.ok) {
       expect(graceRetry.idempotentGraceRetry).toBe(true)
       expect(graceRetry.sessionTokenId).toBe('st_2')
+      expect(graceRetry.refreshTokenId).toBe('rt_2')
+      expect(graceRetry.sessionExpiresAtMs).toBe(expiredAt + 15 * 60 * 1_000)
     }
-    expect(guard.getStatus(expiredAt + 6_000)).toBe('active')
+    expect(guard.getStatus(expiredAt + 14_500)).toBe('active')
 
     // 7. Reusing rt_1 with a DIFFERENT publicKeyFingerprint (attacker replay even inside grace window) revokes immediately!
     const attackerReplay = guard.rotateAccessToken({
@@ -523,7 +529,7 @@ describe('mobileClient sessionGuard security controls (RHEA-615 & RHEA-622 align
     expect(seq11).toEqual({ ok: true, deduplicated: false })
     replayGuard.recordOutcome('dev_ios_1', 'idem_msg_0011', { messageId: 'srv_11' })
 
-    // Replaying seq=11 (even with a fresh nonce) is blocked as `replay_seq_regression`.
+    // Replaying seq=11 (even with a fresh nonce) is blocked as `replay_seq_duplicate`.
     const replaySeq11 = replayGuard.verifyAndRecord({
       deviceId: 'dev_ios_1',
       idempotencyKey: 'idem_msg_0011',
@@ -534,7 +540,7 @@ describe('mobileClient sessionGuard security controls (RHEA-615 & RHEA-622 align
       nowMs: BASE_TIME + 700
     })
     expect(replaySeq11.ok).toBe(false)
-    if (!replaySeq11.ok) expect(replaySeq11.code).toBe('replay_seq_regression')
+    if (!replaySeq11.ok) expect(replaySeq11.code).toBe('replay_seq_duplicate')
 
     // Replaying exact same nonce is blocked as `replay_nonce_reused`.
     const sameNonce = replayGuard.verifyAndRecord({
@@ -564,6 +570,30 @@ describe('mobileClient sessionGuard security controls (RHEA-615 & RHEA-622 align
       deduplicated: true,
       cachedResult: { messageId: 'srv_11' }
     })
+
+    // Advancing seq to 80 and sending seq=10 (> 64 behind) is blocked as `replay_seq_out_of_window`.
+    const seq80 = replayGuard.verifyAndRecord({
+      deviceId: 'dev_ios_1',
+      idempotencyKey: 'idem_msg_0080',
+      nonce: 'nonce_aaaa0080',
+      timestampMs: BASE_TIME + 950,
+      clientSeq: 80,
+      payloadFingerprint: 'fp_80',
+      nowMs: BASE_TIME + 950
+    })
+    expect(seq80).toEqual({ ok: true, deduplicated: false })
+
+    const outOfWindowSeq = replayGuard.verifyAndRecord({
+      deviceId: 'dev_ios_1',
+      idempotencyKey: 'idem_msg_0010',
+      nonce: 'nonce_aaaa0010',
+      timestampMs: BASE_TIME + 960,
+      clientSeq: 10,
+      payloadFingerprint: 'fp_10',
+      nowMs: BASE_TIME + 960
+    })
+    expect(outOfWindowSeq.ok).toBe(false)
+    if (!outOfWindowSeq.ok) expect(outOfWindowSeq.code).toBe('replay_seq_out_of_window')
 
     // Per-device bucketing: dev_and_2 starting at clientSeq=1 is NOT blocked by dev_ios_1's seq=13!
     const otherDeviceSeq1 = replayGuard.verifyAndRecord({

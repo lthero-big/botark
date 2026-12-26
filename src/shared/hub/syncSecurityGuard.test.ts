@@ -389,8 +389,13 @@ describe('syncSecurityGuard — 2D real-time auth, sliding-window concurrency, p
     expect(rot1.ok).toBe(true)
     if (!rot1.ok) return
     expect(rot1.idempotentGraceReplay).toBe(false)
+    expect(rot1.refreshTokenId).toBe('ref_002')
+    expect(rot1.sessionExpiresAtMs).toBe(NOW + DEFAULT_MAX_CREDENTIAL_TTL_MS)
+    expect(rot1.updatedPreviousRecord.cachedRotatedSessionExpiresAtMs).toBe(rot1.sessionExpiresAtMs)
 
     // Weak-network packet drop retry 5s later from SAME device with matching PoP -> idempotent grace return!
+    // Must expose top-level `refreshTokenId` and `sessionExpiresAtMs` identical to `rot1` so the next
+    // 15-minute refresh cycle does not self-destruct with `refresh_token_reused`.
     const graceRetry = evaluateRefreshTokenRotation(
       {
         refreshTokenId: 'ref_001',
@@ -406,7 +411,29 @@ describe('syncSecurityGuard — 2D real-time auth, sliding-window concurrency, p
     expect(graceRetry.ok).toBe(true)
     if (graceRetry.ok) {
       expect(graceRetry.idempotentGraceReplay).toBe(true)
-      expect(graceRetry.sessionTokenId).toBe('tok_short_002')
+      expect(graceRetry.refreshTokenId).toBe(rot1.refreshTokenId)
+      expect(graceRetry.sessionTokenId).toBe(rot1.sessionTokenId)
+      expect(graceRetry.sessionExpiresAtMs).toBe(rot1.sessionExpiresAtMs)
+
+      // Next cycle 15 minutes later using the top-level `graceRetry.refreshTokenId` succeeds cleanly!
+      const nextCycle = evaluateRefreshTokenRotation(
+        {
+          refreshTokenId: graceRetry.refreshTokenId,
+          deviceId: 'dev_iphone_1',
+          publicKeyFingerprint: 'fp_ios_001',
+          nowMs: graceRetry.sessionExpiresAtMs,
+          newRefreshTokenId: 'ref_003',
+          newSessionTokenId: 'tok_short_003'
+        },
+        device,
+        rot1.nextRefreshRecord
+      )
+      expect(nextCycle.ok).toBe(true)
+      if (nextCycle.ok) {
+        expect(nextCycle.idempotentGraceReplay).toBe(false)
+        expect(nextCycle.refreshTokenId).toBe('ref_003')
+        expect(nextCycle.sessionTokenId).toBe('tok_short_003')
+      }
     }
 
     // Replay AFTER 15s grace window -> refresh_token_reused + triggerFullDeviceRevocation!

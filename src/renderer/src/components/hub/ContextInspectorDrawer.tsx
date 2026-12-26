@@ -62,6 +62,8 @@ const ITEM_KIND_TONE: Record<ContextItemKind, string> = {
 
 const EXCLUDED_REASON_LABEL: Record<ContextExcludedReason, string> = {
   visibility_acl_denied: '权限不可见',
+  summary_acl_denied: '摘要权限不可见',
+  summary_before_participant_join: '入群前摘要隔离',
   before_cursor_already_seen: '游标已消费',
   retracted_message: '消息已撤回',
   thread_out_of_scope: '线程/分支隔离',
@@ -69,12 +71,16 @@ const EXCLUDED_REASON_LABEL: Record<ContextExcludedReason, string> = {
   system_or_internal_excluded: '系统/内部消息',
   before_participant_join: '入群前历史隔离',
   cross_room_memory_blocked: '跨房间记忆隔离',
+  memory_already_delivered: '记忆已投递去重',
+  memory_expired: '记忆已过期',
   sensitive_redacted: '敏感内容拦截',
   attachment_on_demand: '附件按需未加载'
 }
 
 const EXCLUDED_REASON_TONE: Record<ContextExcludedReason, string> = {
   visibility_acl_denied: 'bg-status-error/10 text-status-error-ink',
+  summary_acl_denied: 'bg-status-error/10 text-status-error-ink',
+  summary_before_participant_join: 'bg-sunken text-ink-secondary',
   before_cursor_already_seen: 'bg-sunken text-ink-secondary',
   retracted_message: 'bg-sunken text-ink-secondary',
   thread_out_of_scope: 'bg-sunken text-ink-secondary',
@@ -82,6 +88,8 @@ const EXCLUDED_REASON_TONE: Record<ContextExcludedReason, string> = {
   system_or_internal_excluded: 'bg-sunken text-ink-secondary',
   before_participant_join: 'bg-sunken text-ink-secondary',
   cross_room_memory_blocked: 'bg-status-error/10 text-status-error-ink',
+  memory_already_delivered: 'bg-sunken text-ink-secondary',
+  memory_expired: 'bg-sunken text-ink-secondary',
   sensitive_redacted: 'bg-status-error/10 text-status-error-ink',
   attachment_on_demand: 'bg-accent-50 text-accent-700'
 }

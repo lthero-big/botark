@@ -1,7 +1,7 @@
 # ADR-002: 独立可自部署 Hub、同步安全威胁模型、BotArk/Multica 权责边界与跨 Bot 私聊委派协议（v1.1 返修定稿）
 
-- **状态**: Proposed（已吸收 `RHEA-612` 第 1 轮对抗评审与 `RHEA-621` 移动端联审修订，待 `Lthero` 最终拍板）
-- **关联任务**: `RHEA-615`（父任务 `RHEA-612`，覆盖 Project Overview rev 5 & rev 6，对齐 PR #1/#2/#5/#7/#8）
+- **状态**: Accepted（Stage 2 集成收敛定稿 — 已按 `Lthero` 在 `RHEA-621` 决策卡片拍板结果与找茬官第 2 轮条件完成 4-PR 单一 SSOT 收口）
+- **关联任务**: `RHEA-615` / `RHEA-629`（父任务 `RHEA-612` / `RHEA-621`，覆盖 Project Overview rev 5 & rev 6，已收敛对齐 PR #5/#6/#7/#8/#11）
 - **冻结源码基线**: `lthero-big/botark` @ `41c02d01faca80a3448e1b9ae9e6bb2bf5992234`
 - **对应共享契约与独立安全/护栏单测**:
   - `src/shared/hub/crypto.ts`（FIPS 180-4 SHA-256 / HMAC-SHA256）
@@ -179,21 +179,24 @@ Stage 2 合并与联调统一以 `src/shared/hub/types.ts` + `src/adapters/capab
 | `thread_out_of_scope` | `branch_isolated` |
 | 按需 `Artifact` 延迟加载 | `attachment_on_demand` |
 
-### 6.4 同步安全错误码映射（`HubSyncSecurityDenyCode` ↔ PR #8 `SessionAuthErrorCode` / `ReplayErrorCode`）
+### 6.4 同步安全错误码映射（已收敛单一 SSOT：`src/shared/hub/types.ts`）
 
-| PR #6 SSOT (`HubSyncSecurityDenyCode`) | 对外 `PublicSyncErrorCode` | PR #8 (`mobileClient/sessionGuard.ts`) |
+> Stage 2 集成收敛（`RHEA-629`）已消除 PR #6 / PR #8 / PR #11 间的残余同步差：`src/shared/mobileClient/` 直接 import `src/shared/hub/` 权威类型与常量（`DEFAULT_REFRESH_GRACE_WINDOW_MS = 15_000`、`credential_ttl_exceeded`、`cross_tenant_or_account_denied`、`replay_seq_duplicate` / `replay_seq_out_of_window`）；`src/main/hubPrototype/contract.ts` 与 `src/renderer/src/components/hub/types.ts` 均直接引用 `src/shared/hub/types.ts`（并移除 `BotCapabilityTag` 冗余 `'mcp_native'`）。
+
+| SSOT (`HubSyncSecurityDenyCode`) | 对外 `PublicSyncErrorCode` | `src/shared/mobileClient/sessionGuard.ts`（直接 import） |
 |---|---|---|
-| `device_not_registered` | `authentication_failed` (401) | `unregistered_device` |
-| `device_credential_mismatch` / `device_key_fingerprint_mismatch` | `authentication_failed` (401) | `credential_binding_mismatch` |
+| `device_not_registered` | `authentication_failed` (401) | `device_not_registered` |
+| `device_credential_mismatch` / `device_key_fingerprint_mismatch` | `authentication_failed` (401) | `device_credential_mismatch` |
 | `device_revoked` | `device_revoked` (401) | `device_revoked` |
-| `credential_expired` | `credential_expired` (401) | `token_expired` |
-| `credential_ttl_exceeded` | `authentication_failed` (401) | `invalid_token_ttl` |
+| `credential_expired` | `credential_expired` (401) | `credential_expired` |
+| `credential_ttl_exceeded` | `authentication_failed` (401) | `credential_ttl_exceeded` |
+| `cross_tenant_or_account_denied` | `forbidden` (403) | `cross_tenant_or_account_denied` |
 | `refresh_token_reused` | `refresh_token_reused` (401) | `refresh_token_reused` |
-| `replay_timestamp_skew` | `replay_rejected` (403) | `timestamp_out_of_window` |
-| `replay_nonce_reused` / `replay_seq_duplicate` | `replay_rejected` (403) | `replay_detected` |
-| `replay_seq_out_of_window` | `replay_rejected` (403) | `client_seq_out_of_order` |
-| `room_unauthorized` / `room_membership_revoked` / `action_unauthorized` / `tool_unauthorized` / `attachment_unauthorized` | `forbidden` (403) | `insufficient_scope` |
-| `tls_required_for_non_loopback` / `tls_version_unsupported` | `tls_required` (403) | `plaintext_fallback_forbidden` |
+| `replay_timestamp_skew` | `replay_rejected` (403) | `replay_timestamp_skew` |
+| `replay_nonce_reused` / `replay_seq_duplicate` | `replay_rejected` (403) | `replay_nonce_reused` / `replay_seq_duplicate` |
+| `replay_seq_out_of_window` | `replay_rejected` (403) | `replay_seq_out_of_window` |
+| `room_unauthorized` / `room_membership_revoked` / `action_unauthorized` / `tool_unauthorized` / `attachment_unauthorized` | `forbidden` (403) | `room_unauthorized` / `account_unauthorized` / `device_unauthorized` / `tool_unauthorized` / `attachment_unauthorized` |
+| `tls_required_for_non_loopback` / `tls_version_unsupported` | `tls_required` (403) | `tls_required_for_non_loopback` / `tls_version_too_low` |
 
 ---
 
@@ -224,3 +227,19 @@ Stage 2 合并与联调统一以 `src/shared/hub/types.ts` + `src/adapters/capab
 2. **弱网并发同步失稳**：真实手机蜂窝网络 + 并发操作（发消息 + 拉游标 + 切后台 20 分钟恢复）下，短期凭证刷新或防重放导致的误断连/误拒率 `> 1%`。
 3. **公网零信任阻断移动端独立可用**：若选用外部零信任网关导致原生 iOS/Android 无法稳定静默重连与后台拉取，立即切回标准反代 TLS 1.3 + Hub 自有设备密钥签名鉴权。
 4. **安全门禁未 100% 通过 PR #5 集成放行条件**：双租户同名资源、退房即时断流、重启后防重放与吊销持久化、附件继承父消息受众任一项未通过真实隔离集成测试，**严禁进入公网部署阶段**。
+
+---
+
+## 10. Lthero 已拍板的 Stage 2 架构约束与长期演进边界（`RHEA-621` / `RHEA-629`）
+
+以下约束经项目负责人 `Lthero` 在 `RHEA-621` 决策卡片中正式拍板，作为 Stage 2 及后续全端实现的硬性基线：
+
+1. **推进路径（替代方案 A）**：现网安全止血 Hotfix（`RHEA-628`）+ 4-PR 单一 SSOT 集成收敛（`RHEA-629`）+ 恢复 `RHEA-616` 375/390px 真实小屏原型 + 单端先行端到端验证。
+2. **后台推送边界（选项 C · 首版诚实边界）**：首版仅提供**前台 WSS 实时同步 + 桌面/审批兜底**，不运维公共 APNs/FCM Push Relay，不在客户端虚构不可部署的后台推送。
+3. **单端优先平台（Android 先行）**：`RHEA-623` 恢复后以 **Android（Kotlin/Compose）先行**打通独立 Hub 收发/跨端同步/断线重连/设备吊销，跑通后再移植 iOS（SwiftUI）。
+4. **旧版局域网明文桥退场策略**：独立 Hub 就绪后**默认关闭旧版明文 HTTP/WS 局域网桥**，仅保留为显式高风险兼容 Profile（`HubProfile.kind === 'legacy_lan'`，须用户显式确认 `legacyLanOptInConfirmed: true` 才允许启用）。
+5. **网络与零信任部署基线**：独立 Hub 优先部署于**内网 / 私有 Overlay（Tailscale / WireGuard）+ 标准反代终结 TLS 1.3 + Hub 自有设备私钥签名认证**；Cloudflare Tunnel/Access 仅作为可选部署模板，未经安全门禁验收严禁公网暴露。
+6. **移动端设备防丢失与写操作保护**：强制落地**生物识别/系统锁屏应用锁 + 离线加密缓存 TTL 自动失效 + 高风险写操作（调度运行/远程吊销/敏感审批）二次确认**。
+7. **全端统一多 Hub 自由切换与 `(hubId, accountId)` 严格隔离**：PC（Windows/macOS/Linux）、Android、iOS、Web 共享统一 `HubProfile` 契约，不硬编码默认主机或单台桌面；本地缓存、离线发件箱、游标、设备身份与凭据严格按 `(hubId, accountId)` 物理隔离；切换 Hub 前盘点并返回旧 Hub 未同步/待发送队列摘要警告，**严禁自动迁移旧 Hub 私聊、凭据、设备身份或发件队列到新 Hub**；Web 端显式标注浏览器安全限制（TLS 由浏览器托管、Hub 须配置 CORS、无硬件 Keystore）。
+8. **移动端自动更新与 Hub 最低兼容版本检测**：复用现有 GitHub Releases 链路（`.github/workflows/release.yml` 与 `src/main/updateCheck.ts` Semver 2.0 语义，拒绝 `draft`/`prerelease` 误推稳定版），以 `MobileReleaseManifest`（`mobile-release.json`）+ Hub 握手 `minClientVersion` 驱动：Android 须强检 `applicationId === "com.qybaihe.botark"`、`sha256` 及稳定发布签名证书 SHA-256 指纹（拒绝 `CN=Android Debug` 与签名漂移）后才交系统确认安装；iOS 仅引导 TestFlight/App Store，绝不假称静默自更新；Hub 版本不兼容时明确升级提示或安全只读降级，**绝不丢失本地用户数据与离线队列**。
+9. **长期正式版独立 Hub 服务端技术栈（Rust · `RHEA-630` 暂停于 `backlog`）**：正式版独立 Hub 长期服务端方向确定为 **Rust**（未经用户试用当前 TS 里程碑并明确确认，不启动 Rust 迁移）。因此，所有协议类型、事件信封、`HubProfile`、握手兼容、防重放与安全测试向量均保持**语言无关、纯 JSON 可序列化**，确保未来 Rust Hub 可直接复用同一套契约与黑盒负向测试；本阶段 TS 侧仅服务于冻结协议语义与支撑可试用 RC 里程碑，不投入重型 TS 生产级存储/集群基础设施；客户端（桌面/Web/Android/iOS）保持各自原生技术栈不重写。

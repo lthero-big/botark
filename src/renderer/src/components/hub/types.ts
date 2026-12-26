@@ -1,26 +1,23 @@
 import type { ConnectionStatus, PlatformId } from '@adapters/types'
+import type {
+  BotCapabilityTag,
+  ContextExclusionReasonCode,
+  DelegationMode,
+  DelegationStatus
+} from '@shared/hub/types'
 
 /**
  * Pure frontend view-model types for the BotArk Hub UI components.
  *
- * Intentionally decoupled from `botStore`, `roomStore`, and backend transport
- * modules so components can render and test standalone in Stage 1, while
- * keeping enum names and values 1:1 aligned with `src/shared/hub/types.ts`
- * (PR #6 / RHEA-615) so Stage 2 binding requires zero lossy translation.
+ * Canonical enums (`BotCapabilityTag`, `DelegationStatus`, `DelegationMode`,
+ * `ContextExclusionReasonCode`) are imported directly from `src/shared/hub/types.ts`
+ * (single SSOT — no duplicate definitions; `mcp_native` is expressed exclusively
+ * via `supportsMcpNative`).
  */
 
-export type HubPresenceStatus = ConnectionStatus
+export type { BotCapabilityTag, ContextExclusionReasonCode, DelegationMode, DelegationStatus }
 
-/** Aligned 1:1 with `BotCapabilityTag` in `src/shared/hub/types.ts`. */
-export type BotCapabilityTag =
-  | 'search'
-  | 'design'
-  | 'coding'
-  | 'analysis'
-  | 'execution'
-  | 'reasoning'
-  | 'multimodal'
-  | 'mcp_native'
+export type HubPresenceStatus = ConnectionStatus
 
 /** Controls how other authorized bots may discover and delegate to this bot. */
 export type BotCallableScope = 'none' | 'ask' | 'allowlist' | 'authorized'
@@ -41,22 +38,9 @@ export type ContextItemKind =
   | 'artifact_ref'
 
 /**
- * Authoritative exclusion reason codes aligned 1:1 with
- * `ContextExclusionReasonCode` in `src/shared/hub/types.ts`.
- */
-export type ContextExclusionReasonCode =
-  | 'visibility_acl_denied'
-  | 'before_cursor_already_seen'
-  | 'retracted_message'
-  | 'thread_out_of_scope'
-  | 'budget_evicted_to_summary'
-  | 'system_or_internal_excluded'
-  | 'before_participant_join'
-  | 'cross_room_memory_blocked'
-
-/**
- * Full UI exclusion reason union: includes all 8 canonical backend codes plus
- * 2 presentation-layer security/lazy-loading reasons without renaming any backend code.
+ * Full UI exclusion reason union: includes all canonical backend codes from
+ * `src/shared/hub/types.ts` plus 2 presentation-layer security/lazy-loading
+ * reasons without renaming any backend code.
  */
 export type ContextExcludedReason =
   | ContextExclusionReasonCode
@@ -167,23 +151,6 @@ export interface BotDirectoryEntry {
   /** Live reachability of the paired desktop node when `targetLocality === 'desktop_local'`. */
   desktopNodeStatus?: DesktopNodeStatus
 }
-
-/**
- * Authoritative 9-state delegation lifecycle aligned 1:1 with
- * `DelegationStatus` in `src/shared/hub/types.ts`.
- */
-export type DelegationStatus =
-  | 'queued'
-  | 'pending_approval'
-  | 'running'
-  | 'partial'
-  | 'completed'
-  | 'failed'
-  | 'timed_out'
-  | 'blocked'
-  | 'cancelled'
-
-export type DelegationMode = 'sync' | 'async' | 'parallel_compare'
 
 export interface DelegationApprovalContext {
   reason: string

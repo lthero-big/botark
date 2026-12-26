@@ -8,6 +8,14 @@
  * safely across desktop, web, and contract tests.
  */
 
+import type {
+  HubAuthResourceType,
+  HubSessionScopes,
+  HubSyncSecurityDenyCode
+} from '../hub/types'
+
+export type { HubAuthResourceType, HubSessionScopes }
+
 export type MobileCapabilityTier = 'P0' | 'P1' | 'P2'
 
 export type MobileCapabilityDomain =
@@ -41,25 +49,12 @@ export type MobileCapabilityScope =
   | 'export:read'
   | 'settings:admin'
 
-/**
- * Resource-level ACL scopes mirroring RHEA-615 (PR #6) `HubSessionScopes`
- * (Dimension 2 of 2D authorization). Every sensitive operation must satisfy
- * BOTH `MobileCapabilityScope` (action) AND `HubSessionScopes` (resource).
- */
-export interface HubSessionScopes {
-  readonly allowedConversationIds: readonly string[]
-  readonly allowedAccountIds: readonly string[]
-  readonly allowedDeviceIds: readonly string[]
-  readonly allowedToolNames: readonly string[]
-  readonly allowedArtifactIds: readonly string[]
-}
-
-export type HubAuthResourceType = 'room' | 'account' | 'device' | 'tool' | 'attachment'
-
 export interface MobileResourceTarget {
   readonly resourceType: HubAuthResourceType
   /** For `room`, maps directly to unified `conversationId` (RHEA-615). */
   readonly resourceId: string
+  /** Optional agent identifier for joint `agentId:toolName` authorization when `resourceType === 'tool'`. */
+  readonly agentId?: string
 }
 
 export type MobileCapabilityPresentation =
@@ -345,12 +340,14 @@ function hasAllScopes(
   return true
 }
 
-export type ResourceAclDenyCode =
+export type ResourceAclDenyCode = Extract<
+  HubSyncSecurityDenyCode,
   | 'room_unauthorized'
   | 'account_unauthorized'
   | 'device_unauthorized'
   | 'tool_unauthorized'
   | 'attachment_unauthorized'
+>
 
 /**
  * Checks Dimension 2 (Resource ACL) against RHEA-615 `HubSessionScopes`.
@@ -389,15 +386,17 @@ export function evaluateResourceAcl(
         }
       }
       return { ok: true }
-    case 'tool':
-      if (!scopes || !id || !scopes.allowedToolNames.includes(id)) {
+    case 'tool': {
+      const jointBinding = target.agentId?.trim() ? `${target.agentId.trim()}:${id}` : id
+      if (!scopes || !id || !scopes.allowedAgentTools.includes(jointBinding)) {
         return {
           ok: false,
           code: 'tool_unauthorized',
-          message: `Session resource ACL does not authorize tool "${id}".`
+          message: `Session resource ACL does not authorize agent+tool "${jointBinding}".`
         }
       }
       return { ok: true }
+    }
     case 'attachment':
       if (!scopes || !id || !scopes.allowedArtifactIds.includes(id)) {
         return {

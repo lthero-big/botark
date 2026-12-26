@@ -48,8 +48,9 @@ const CAPABILITY_OPTIONS: readonly { id: BotCapabilityTag; label: string }[] = [
   { id: 'analysis', label: '分析' },
   { id: 'execution', label: '执行' },
   { id: 'reasoning', label: '推理' },
+  { id: 'writing', label: '写作' },
   { id: 'multimodal', label: '多模态' },
-  { id: 'mcp_native', label: '原生 MCP' }
+  { id: 'planning', label: '规划' }
 ]
 
 const CAPABILITY_LABEL: Record<BotCapabilityTag, string> = {
@@ -59,8 +60,9 @@ const CAPABILITY_LABEL: Record<BotCapabilityTag, string> = {
   analysis: '分析',
   execution: '执行',
   reasoning: '推理',
+  writing: '写作',
   multimodal: '多模态',
-  mcp_native: '原生 MCP'
+  planning: '规划'
 }
 
 const SCOPE_OPTIONS: readonly { value: BotCallableScope; label: string; hint: string }[] = [

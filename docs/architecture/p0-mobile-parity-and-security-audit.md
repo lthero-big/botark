@@ -153,13 +153,13 @@
 | 维度 | PR #6（RHEA-615 SSOT）权威定义 | PR #8（`src/shared/mobileClient/`）对齐实现 | 说明 |
 |---|---|---|---|
 | **短期凭证标识与绑定** | `ShortLivedSessionCredential`: `sessionTokenId`, `principalId`, `accountId`, `deviceId`, `publicKeyFingerprint`, `issuedAtMs`, `expiresAtMs`, `rotatedFromTokenId`, `scopes: HubSessionScopes` | `TrustedDeviceRegistration`（`sessionGuard.ts`）使用完全一致的 `sessionTokenId`、`principalId`、`accountId`、`deviceId`、`publicKeyFingerprint`、`resourceScopes: HubSessionScopes` | 废弃早期 `publicKeyThumbprint`，全仓统一为 `publicKeyFingerprint` |
-| **短期凭证 TTL 上限** | `DEFAULT_MAX_CREDENTIAL_TTL_MS = 15 * 60 * 1_000`（15 分钟） | `DEFAULT_MAX_ACCESS_TOKEN_TTL_MS = 15 * 60 * 1_000`（`900_000ms`） | 超过 15 分钟的令牌在注册和轮换入口均直接拒绝（`invalid_token_ttl`） |
-| **授权二维模型** | `HubSessionScopes`（`allowedConversationIds` / `allowedAccountIds` / `allowedDeviceIds` / `allowedToolNames` / `allowedArtifactIds`）+ `HubAuthAction` | **二维联合校验**：动作 Scope（`MobileCapabilityScope`）× 资源 ACL（`HubSessionScopes`），缺任一维均 fail-closed 拒绝 | 杜绝仅有动作权限却越权访问他人房间/账号/附件，也杜绝客户端 `?caps=` 伪造权限 |
+| **短期凭证 TTL 上限** | `DEFAULT_MAX_CREDENTIAL_TTL_MS = 15 * 60 * 1_000`（15 分钟） | 直接 import `DEFAULT_MAX_CREDENTIAL_TTL_MS`（`900_000ms`） | 超过 15 分钟的令牌在注册和轮换入口均直接拒绝（`credential_ttl_exceeded`） |
+| **授权二维模型** | `HubSessionScopes`（`tenantId` / `allowedConversationIds` / `allowedAccountIds` / `allowedDeviceIds` / `allowedAgentTools` / `allowedArtifactIds` / `allowedActions`）+ `HubAuthAction` | 直接 import `HubSessionScopes`，执行**二维联合校验**：动作 Scope（`MobileCapabilityScope`）× 资源 ACL（`HubSessionScopes`），缺任一维均 fail-closed 拒绝 | 杜绝仅有动作权限却越权访问他人房间/账号/工具/附件，也杜绝客户端 `?caps=` 伪造权限 |
 | **会话与游标映射** | `room` 统一映射为 `conversationId`；移动端采用 `SyncCursorRequest` / `LightweightConversationPreview` / `ConversationReadWatermark` | `MobileOutboundIntent.conversationId` 与 `HubSessionScopes.allowedConversationIds` 统一收口 | 替代 60 条硬截断全量快照 |
 | **TLS 传输错误码** | `tls_required_for_non_loopback` | `validateHubEndpoint` 默认 `minTlsVersion = 'TLSv1.3'`，非 loopback 明文返回 `tls_required_for_non_loopback`，低版本返回 `tls_version_too_low`，绕过标记返回 `insecure_tls_forbidden`，Query 令牌返回 `token_in_query_forbidden` | 原生端同步强制 OkHttp `TlsVersion.TLS_1_3` 与 iOS `tlsMinimumSupportedProtocolVersion = .TLSv13` |
-| **会话与绑定错误码** | `device_not_registered`、`device_revoked`、`credential_revoked`、`credential_expired`、`credential_missing_or_invalid`、`device_credential_mismatch`、`cross_account_access_denied` | `SessionAuthErrorCode` 逐字对齐上述全部 7 个权威错误码 | 另补充客户端侧 `invalid_token_ttl`、`refresh_token_reused` 与安全存储错误码 |
-| **资源 ACL 错误码** | `room_unauthorized`、`account_unauthorized`、`device_unauthorized`、`tool_unauthorized`、`attachment_unauthorized` | `ResourceAclDenyCode` 逐字对齐并透传至 `MobileCapabilityReasonCode` 与 `SessionAuthErrorCode` | `evaluateResourceAcl` 统一执行 |
-| **防重放错误码与窗口** | `replay_timestamp_skew`（`±60s`）、`replay_nonce_reused`、`replay_seq_regression` | `ReplayErrorCode` 逐字对齐；序列号采用**按 `deviceId` 分桶的 64 位滑动位图窗口**（容忍弱网 HTTP/2+WSS 并发乱序，拒绝窗口内重复序号与落后窗口的旧序号） | 兼顾防重放与移动端真实弱网可用性 |
+| **会话与绑定错误码** | `device_not_registered`、`device_revoked`、`credential_revoked`、`credential_expired`、`credential_ttl_exceeded`、`credential_missing_or_invalid`、`device_credential_mismatch`、`cross_tenant_or_account_denied`、`refresh_token_reused` | `SessionAuthErrorCode` 直接通过 `Extract<HubSyncSecurityDenyCode, ...>` 引用全部权威错误码（Refresh 宽限窗直接 import `DEFAULT_REFRESH_GRACE_WINDOW_MS = 15_000`） | 消除手工副本与同步差，客户端/服务端宽限期与错误码严格一致 |
+| **资源 ACL 错误码** | `room_unauthorized`、`account_unauthorized`、`device_unauthorized`、`tool_unauthorized`、`attachment_unauthorized` | `ResourceAclDenyCode` 直接从 `HubSyncSecurityDenyCode` 派生并透传至 `MobileCapabilityReasonCode` 与 `SessionAuthErrorCode` | `evaluateResourceAcl` 统一执行 |
+| **防重放错误码与窗口** | `replay_timestamp_skew`（`±60s`）、`replay_nonce_reused`、`replay_seq_duplicate`、`replay_seq_out_of_window` | `ReplayErrorCode` 直接从 `HubSyncSecurityDenyCode` 派生；序列号采用**按 `deviceId` 分桶的 64 位滑动位图窗口**（精确区分窗内重复 `replay_seq_duplicate` 与落后窗口 `replay_seq_out_of_window`） | 兼顾防重放与移动端真实弱网可用性 |
 
 对照项目 Overview（rev6）要求，移动端接入独立 Hub 前必须全部满足以下契约（对应最小逻辑原型已实现于 `src/shared/mobileClient/sessionGuard.ts` 与 `src/shared/mobileClient/capabilityMatrix.ts`）：
 
@@ -192,13 +192,13 @@ flowchart LR
 2. **受信设备身份、短期凭证绑定与弱网安全轮换（对齐 RHEA-615 `ShortLivedSessionCredential`）**：
    - `ShortLivedSessionCredential` 强制绑定 `sessionTokenId` + `principalId` + `accountId` + `deviceId` + `publicKeyFingerprint`；短期 Access Token 上限统一收口为 **15 分钟（`900_000ms`）**，缺失任一绑定字段或超长 TTL 直接拒绝。
    - 移动端本地安全存储强制 **fail-closed**：Android Keystore / iOS Keychain 初始化失败时**严禁回退到普通明文 SharedPreferences/文件**，且 iOS `KeychainStore` 必须改为 `throws`（先确认新 Refresh Token 落盘成功再消费旧 Token）。
-   - Refresh 轮换引入**客户端单飞互斥锁（Single-Flight Refresh Mutex）** + **服务端同设备公钥指纹短宽限窗（10–15s，默认 12s）**：弱网丢包或并发 401 重试在宽限窗内携带相同 `publicKeyFingerprint` 时幂等返回新凭证，不误触发自毁；超出宽限窗或设备公钥指纹不匹配则立即判定 `refresh_token_reused` 并触发全设备吊销。
+   - Refresh 轮换引入**客户端单飞互斥锁（Single-Flight Refresh Mutex）** + **服务端同设备公钥指纹短宽限窗（统一 SSOT `DEFAULT_REFRESH_GRACE_WINDOW_MS = 15_000ms`）**：弱网丢包或并发 401 重试在宽限窗内携带相同 `publicKeyFingerprint` 时幂等返回含顶层 `refreshTokenId` 与 `sessionExpiresAtMs` 的新凭证，不误触发自毁；超出宽限窗或设备公钥指纹不匹配则立即判定 `refresh_token_reused` 并触发全设备吊销。
    - 服务端吊销设备（HTTP `401`/`403` + `device_revoked` 或 WS `4001`）后，客户端必须立即进入 `revoked` 终态，停止自动重连并立即中断 `MobileOfflineOutbox` 刷新循环且调用 `purgeAll()`。
 3. **统一会话模型与移动端增量游标（对齐 RHEA-615 PR #6）**：
    - 桌面 `room` 与私聊在 Hub 侧统一映射为 `conversationId`（消除群聊与私聊割裂链路）。
    - 移动端会话列表、消息拉取与未读同步对接 Hub 契约 `SyncCursorRequest`、`LightweightConversationPreview` 与 `ConversationReadWatermark`，彻底替代 60 条硬截断全量快照。
 4. **请求幂等与按设备滑动窗口防重放（对齐 RHEA-615 PR #6）**：
-   - 所有写操作携带 `Idempotency-Key` + **按 `deviceId` 分桶的防重放校验**：一次性 `nonce`（`replay_nonce_reused`）+ **±60s 时间窗**（`replay_timestamp_skew`）+ **64 位滑动位图 `clientSeq`**（`replay_seq_regression`）。
+   - 所有写操作携带 `Idempotency-Key` + **按 `deviceId` 分桶的防重放校验**：一次性 `nonce`（`replay_nonce_reused`）+ **±60s 时间窗**（`replay_timestamp_skew`）+ **64 位滑动位图 `clientSeq`**（窗内重复返回 `replay_seq_duplicate`，窗外过期返回 `replay_seq_out_of_window`）。
    - 滑动位图窗口容忍移动弱网 HTTP/2 + WSS 并发乱序（如 `seq=12` 先于 `seq=11` 到达不误杀），同时拦截同序号重放与落后窗口的旧序号；同 `Idempotency-Key` + 同载荷指纹重试时生成新 `nonce` 与新 `clientSeq` 安全合并，同 Key 不同载荷返回 `409 Conflict`。
 5. **二维授权模型与能力协商边界（对齐 RHEA-615 & RHEA-622）**：
    - 授权采用「动作 Scope（`MobileCapabilityScope`）× 资源 ACL（`HubSessionScopes`）」二维联合校验，任一维度不满足即拒绝。
@@ -237,22 +237,19 @@ flowchart LR
 
 ---
 
-## 5. 需人类确认的高风险决策点
+## 5. Lthero 已拍板的高风险架构与安全决策记录（`RHEA-621` / `RHEA-629`）
 
-在进入原生客户端大规模改造或 Hub 联调部署前，以下决策点**必须由项目负责人（Lthero）明确拍板**：
+以下 5 项高风险决策已由项目负责人 `Lthero` 在 `RHEA-621` 决策卡片中正式拍板，作为 Stage 2 实现与验收的硬性约束：
 
-1. **旧版局域网明文桥接（`MobileSyncServer` HTTP/WS）的处置策略**：
-   - 选项 A（推荐）：在新 Hub 上线前仅允许局域网内显式本地环回/可信内网使用，并修正桌面 UI 误导性“AES-256-GCM”文案；接入 Hub 后默认关闭明文 HTTP 桥接。
-   - 选项 B：在旧桥接上引入自签名/本地 CA TLS 证书固定（Pinning），保留零服务器纯局域网模式作为长期备选。
-2. **Hermes 脱机直连凭据（`includeDirectCredentials`）默认开关与独立 Hotfix**：
-   - 当前默认 `true`（`mobileSyncServer.ts:349`）。建议立即作为独立轻量 Hotfix 改为默认 `false`（严格遵循“密钥不默认同步”），并一并修复 `mobileSyncCrypto.ts:25-29` 假 PBKDF2 与 `MobileSyncSettingsPanel.tsx:206` 中文误导文案。
-3. **Standalone WebView 在“独立 Hub”终局中的定位**：
-   - 保留作为无官方 API 平台的临时兜底通道（Android 引入 `androidx.webkit` `ProfileStore` 隔离并在 WebView < 119 显式提示共享容器），还是在 Hub 适配完成后逐步收口为仅走合规连接器/明确标注平台限制？
-4. **自部署 Hub 与官方签名 App 的后台推送（APNs / FCM）证书归属选型**：
-   - **核心矛盾**：Apple APNs 推送密钥（`.p8`）与 Google FCM 服务账号严格绑定官方签名的 App Bundle ID / 包名，自部署 Hub 的用户无法持有官方推送私钥，也不能把私钥内置到开源仓库。
-   - **候选方案（需人类拍板）**：
-     - **选项 A（官方无状态零知识 Push Relay）**：官方托管极简无状态中继，仅转发不含明文的唤醒信号（`conversationId` 哈希 + 事件类型），手机唤醒后再直连用户自部署 Hub 拉取加密内容；
-     - **选项 B（用户自签编译）**：高级自托管用户使用自有 Apple Developer / Firebase 凭据重新签名并编译客户端；
-     - **选项 C（首版前台 WSS 兜底）**：P0/P1 首版不引入任何第三方推送通道，依靠前台 WSS + 断线重连拉取，待 Hub 安全验收通过后再按需开启选项 A。
-5. **移动端管理能力的写入授权与离线设备锁边界**：
-   - 定时调度启停/立即运行、远程吊销其他设备、审批高风险工具等操作，以及离线/飞行模式本地缓存解锁，是否默认强制生物识别/系统解锁二次确认（Face ID / 指纹）？
+1. **旧版局域网明文桥接（`MobileSyncServer` HTTP/WS）**：
+   - **已拍板**：独立 Hub 就绪后**默认关闭旧版明文 HTTP/WS 局域网桥**，仅保留为一种可选高风险兼容 Profile（`HubProfile.kind === 'legacy_lan'`，默认禁用、必须显式勾选确认），不再作为唯一或默认入口。
+2. **Hermes 脱机直连凭据（`includeDirectCredentials`）与现网止血 Hotfix**：
+   - **已拍板（替代方案 A）**：不等待 Hub 落地，由独立 Hotfix（`RHEA-628`）立即将 `includeDirectCredentials` 默认改为 `false`、升级真 `PBKDF2` 并修正桌面误导性安全文案。
+3. **单端先行与后台推送（APNs / FCM）诚实边界**：
+   - **已拍板**：**Android（Kotlin/Compose）先行**验证独立 Hub 端到端闭环，跑通后再移植 iOS（SwiftUI）；推送采用**选项 C（首版前台 WSS 实时 + 桌面/审批兜底）**，不运维公共 Push Relay，不向用户虚构后台推送。
+4. **独立 Hub 网络边界与移动端防丢失/二次确认**：
+   - **已拍板**：独立 Hub 优先**内网 / Overlay（Tailscale/WireGuard）+ 反代 TLS 1.3 + 设备私钥认证**，安全门禁通过前严禁公网暴露；移动端强制启用**生物识别/系统锁屏应用锁 + 离线加密缓存 TTL + 高风险写操作（调度运行/远程吊销/敏感审批）二次确认**。
+5. **全端多 Hub 自由切换与移动端自动安全更新**：
+   - **已拍板**：
+     - 全端（PC Windows/macOS/Linux、Android、iOS、Web）共享统一 `HubProfile` 契约与 `(hubId, accountId)` 物理隔离命名空间（见 `src/shared/mobileClient/hubProfileManager.ts`）；切换 Hub 先盘点未同步队列警告且**严禁跨 Hub 自动迁移私聊、凭据、设备身份或发件队列**；Web 端显式标注浏览器安全限制（TLS/CORS/无硬件 Keystore）。
+     - 移动端复用现有 GitHub Releases 链路新增 `mobile-release.json`（`MobileReleaseManifest`）与 Hub 握手 `minClientVersion` 兼容检测（见 `src/shared/mobileClient/updateManager.ts`）：Android 强制校验 `applicationId: "com.qybaihe.botark"`、`sha256` 与稳定发布签名证书 SHA-256 指纹（拒绝 `CN=Android Debug` 与签名变更）后交系统确认安装；iOS 引导 TestFlight / App Store（绝不假称静默自更新）；Hub 不兼容时明确提示升级或安全只读降级且**绝不丢失本地用户数据与离线队列**。

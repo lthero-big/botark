@@ -46,7 +46,7 @@ const SAMPLE_ENTRIES: readonly BotDirectoryEntry[] = [
     status: 'online',
     groupId: 'grp-eng',
     groupName: '研发评审',
-    capabilities: ['coding', 'search', 'execution', 'mcp_native'],
+    capabilities: ['coding', 'search', 'execution'],
     enabled: true,
     acceptsDelegation: true,
     callableScope: 'ask',
@@ -104,10 +104,15 @@ describe('BotDirectoryPanel', () => {
     expect(findByTestId(container, 'directory-disambiguate-bot-dot-main')).toBeUndefined()
   })
 
-  it('filters by group, aligned 8-tag capabilities, and search query, and resets empty filter results', () => {
+  it('filters by group, canonical SSOT capabilities (no redundant mcp_native tag), and search query, and resets empty filter results', () => {
     act(() => {
       root.render(createElement(BotDirectoryPanel, { entries: SAMPLE_ENTRIES }))
     })
+
+    // Confirm redundant `mcp_native` chip is removed (expressed via `supportsMcpNative` badge instead)
+    expect(findByTestId(container, 'directory-cap-mcp_native')).toBeUndefined()
+    expect(findByTestId(container, 'directory-card-bot-grok-work')?.textContent).toContain('原生 MCP')
+    expect(findByTestId(container, 'directory-card-bot-dot-main')?.textContent).toContain('Hub 显式桥接')
 
     // Filter by aligned PR #6 capability tag "reasoning"
     act(() => {
@@ -116,7 +121,7 @@ describe('BotDirectoryPanel', () => {
     expect(findByTestId(container, 'directory-count')?.textContent).toBe('1 / 3')
     expect(findByTestId(container, 'directory-card-bot-dot-main')).toBeDefined()
 
-    // Clear capability, then filter by group + mcp_native
+    // Clear capability, then filter by group + execution
     act(() => {
       clickNode(findByTestId(container, 'directory-cap-all'))
       clickNode(findByTestId(container, 'directory-group-grp-eng'))
@@ -124,7 +129,7 @@ describe('BotDirectoryPanel', () => {
     expect(findByTestId(container, 'directory-count')?.textContent).toBe('2 / 3')
 
     act(() => {
-      clickNode(findByTestId(container, 'directory-cap-mcp_native'))
+      clickNode(findByTestId(container, 'directory-cap-execution'))
     })
     expect(findByTestId(container, 'directory-count')?.textContent).toBe('1 / 3')
     expect(findByTestId(container, 'directory-card-bot-grok-work')).toBeDefined()

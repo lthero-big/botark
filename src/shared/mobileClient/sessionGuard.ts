@@ -8,11 +8,12 @@
  * - `ShortLivedSessionCredential`: bound to `(principalId, accountId, deviceId, publicKeyFingerprint)`,
  *   short-lived TTL capped at 15 minutes (`900_000ms`), paired with 2D authorization
  *   (`MobileCapabilityScope` action scope × `HubSessionScopes` resource ACL).
- * - Error codes aligned directly with RHEA-615 `HubSyncSecurityDenyCode`
+ * - Error codes directly imported from RHEA-615 SSOT `HubSyncSecurityDenyCode`
  *   (`tls_required_for_non_loopback`, `device_not_registered`, `device_revoked`,
- *   `credential_expired`, `credential_missing_or_invalid`, `device_credential_mismatch`,
- *   `cross_account_access_denied`, `replay_nonce_reused`, `replay_timestamp_skew`,
- *   `replay_seq_regression`, and resource `*_unauthorized`).
+ *   `credential_expired`, `credential_ttl_exceeded`, `credential_missing_or_invalid`,
+ *   `device_credential_mismatch`, `cross_tenant_or_account_denied`, `replay_nonce_reused`,
+ *   `replay_timestamp_skew`, `replay_seq_duplicate`, `replay_seq_out_of_window`,
+ *   and resource `*_unauthorized`).
  * - TLS 1.3 default enforcement on non-loopback endpoints (even when `minTlsVersion` is omitted).
  *   Native client stacks MUST mirror this at transport init:
  *   - Android OkHttp: `ConnectionSpec.Builder(ConnectionSpec.RESTRICTED_TLS).tlsVersions(TlsVersion.TLS_1_3).build()`
@@ -26,6 +27,13 @@
  * and tsconfig.web cleanly.
  */
 
+import {
+  DEFAULT_MAX_CLOCK_SKEW_MS,
+  DEFAULT_MAX_CREDENTIAL_TTL_MS,
+  DEFAULT_REFRESH_GRACE_WINDOW_MS,
+  DEFAULT_REPLAY_WINDOW_SIZE
+} from '../hub/syncSecurityGuard'
+import type { HubSyncSecurityDenyCode } from '../hub/types'
 import {
   evaluateResourceAcl,
   type HubSessionScopes,
@@ -284,17 +292,20 @@ export interface LocalCleanupDirective {
 }
 
 export type SessionAuthErrorCode =
-  | 'device_not_registered'
-  | 'device_revoked'
-  | 'credential_revoked'
-  | 'credential_expired'
-  | 'credential_missing_or_invalid'
-  | 'device_credential_mismatch'
-  | 'cross_account_access_denied'
+  | Extract<
+      HubSyncSecurityDenyCode,
+      | 'device_not_registered'
+      | 'device_revoked'
+      | 'credential_revoked'
+      | 'credential_expired'
+      | 'credential_ttl_exceeded'
+      | 'credential_missing_or_invalid'
+      | 'device_credential_mismatch'
+      | 'cross_tenant_or_account_denied'
+      | 'refresh_token_reused'
+    >
   | 'insufficient_scope'
-  | 'invalid_token_ttl'
   | 'refresh_token_mismatch'
-  | 'refresh_token_reused'
   | 'plaintext_fallback_forbidden'
   | 'hardware_vault_unavailable'
   | 'unencrypted_cache_forbidden'
@@ -306,6 +317,8 @@ export type SessionAuthResult =
   | {
       readonly ok: true
       readonly sessionTokenId: string
+      readonly refreshTokenId?: string
+      readonly sessionExpiresAtMs?: number
       readonly principalId: string
       readonly accountId: string
       readonly deviceId: string
@@ -319,21 +332,21 @@ export type SessionAuthResult =
     }
 
 export interface SessionGuardOptions {
-  /** Maximum allowed lifetime for short-lived access tokens. Aligned to RHEA-615: 15 minutes (`900_000ms`). */
+  /** Maximum allowed lifetime for short-lived access tokens. Aligned to RHEA-615 SSOT: 15 minutes (`900_000ms`). */
   readonly maxAccessTokenTtlMs?: number
   /** Clock skew leeway when checking expiry. Defaults to 5 seconds. */
   readonly clockSkewToleranceMs?: number
   /**
-   * Short idempotency grace window (10–15s, default 12s) for weak-network retries of
+   * Short idempotency grace window (default from RHEA-615 SSOT: 15s) for weak-network retries of
    * the immediately preceding refresh token under the same verified `publicKeyFingerprint`.
    */
   readonly refreshGraceWindowMs?: number
 }
 
-/** RHEA-615 SSOT cap: 15 minutes (`900_000ms`). */
-export const DEFAULT_MAX_ACCESS_TOKEN_TTL_MS = 15 * 60 * 1_000
+/** RHEA-615 SSOT constants re-exported directly (zero manual duplication). */
+export const DEFAULT_MAX_ACCESS_TOKEN_TTL_MS = DEFAULT_MAX_CREDENTIAL_TTL_MS
 export const DEFAULT_CLOCK_SKEW_TOLERANCE_MS = 5 * 1_000
-export const DEFAULT_REFRESH_GRACE_WINDOW_MS = 12 * 1_000
+export { DEFAULT_REFRESH_GRACE_WINDOW_MS }
 
 interface GraceRotationRecord {
   readonly retiredRefreshTokenId: string
@@ -435,7 +448,7 @@ export class MobileHubSessionGuard {
     if (!Number.isFinite(ttl) || ttl <= 0 || ttl > this.maxAccessTokenTtlMs) {
       return {
         ok: false,
-        code: 'invalid_token_ttl',
+        code: 'credential_ttl_exceeded',
         message: `Access token TTL must be short-lived (1ms to ${this.maxAccessTokenTtlMs}ms, max 15 minutes).`
       }
     }
@@ -553,6 +566,8 @@ export class MobileHubSessionGuard {
         return {
           ok: true,
           sessionTokenId: grace.replacementSessionTokenId,
+          refreshTokenId: grace.replacementRefreshTokenId,
+          sessionExpiresAtMs: grace.replacementExpiresAtMs,
           principalId: this.principalId!,
           accountId: this.accountId!,
           deviceId: this.deviceId!,
@@ -597,7 +612,7 @@ export class MobileHubSessionGuard {
     ) {
       return {
         ok: false,
-        code: 'invalid_token_ttl',
+        code: 'credential_ttl_exceeded',
         message: `Rotated token must be short-lived (max ${this.maxAccessTokenTtlMs}ms) and use a fresh refreshTokenId.`
       }
     }
@@ -622,6 +637,8 @@ export class MobileHubSessionGuard {
     return {
       ok: true,
       sessionTokenId: this.sessionTokenId,
+      refreshTokenId: this.activeRefreshTokenId,
+      sessionExpiresAtMs: this.expiresAtMs,
       principalId: this.principalId!,
       accountId: this.accountId!,
       deviceId: this.deviceId!
@@ -718,7 +735,7 @@ export class MobileHubSessionGuard {
     if (params.expectedAccountId !== undefined && params.expectedAccountId !== this.accountId) {
       return {
         ok: false,
-        code: 'cross_account_access_denied',
+        code: 'cross_tenant_or_account_denied',
         message: 'Cross-account access denied: credential accountId does not match target account.'
       }
     }
@@ -782,10 +799,14 @@ export interface ReplayCheckRequest {
 }
 
 export type ReplayErrorCode =
+  | Extract<
+      HubSyncSecurityDenyCode,
+      | 'replay_timestamp_skew'
+      | 'replay_nonce_reused'
+      | 'replay_seq_duplicate'
+      | 'replay_seq_out_of_window'
+    >
   | 'invalid_replay_headers'
-  | 'replay_timestamp_skew'
-  | 'replay_nonce_reused'
-  | 'replay_seq_regression'
   | 'idempotency_conflict'
 
 export type ReplayCheckResult<TResult = unknown> =
@@ -805,11 +826,10 @@ interface DeviceSeqWindowState {
   bitmap: bigint
 }
 
-/** Matches RHEA-615 60-second anti-replay window. */
-export const DEFAULT_REPLAY_WINDOW_MS = 60 * 1_000
+/** Matches RHEA-615 SSOT 60-second anti-replay window and 64-wide sliding sequence bitmap. */
+export const DEFAULT_REPLAY_WINDOW_MS = DEFAULT_MAX_CLOCK_SKEW_MS
 export const DEFAULT_IDEMPOTENCY_TTL_MS = 10 * 60 * 1_000
-/** Tolerates up to 64 concurrent in-flight out-of-order frames per device over HTTP/2 + WSS. */
-export const DEFAULT_SEQ_WINDOW_SIZE = 64
+export const DEFAULT_SEQ_WINDOW_SIZE = DEFAULT_REPLAY_WINDOW_SIZE
 
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._:-]{8,128}$/
 const SAFE_DEVICE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
@@ -846,7 +866,10 @@ export class ReplayWindowGuard<TResult = unknown> {
     }
   }
 
-  private checkSeqWindow(deviceId: string, clientSeq: number): { ok: true; commit: () => void } | { ok: false } {
+  private checkSeqWindow(
+    deviceId: string,
+    clientSeq: number
+  ): { ok: true; commit: () => void } | { ok: false; code: 'replay_seq_duplicate' | 'replay_seq_out_of_window' } {
     const state = this.seqWindowByDevice.get(deviceId)
     if (!state) {
       return {
@@ -874,12 +897,12 @@ export class ReplayWindowGuard<TResult = unknown> {
 
     const offset = state.highestSeq - clientSeq
     if (offset >= this.seqWindowSize) {
-      return { ok: false }
+      return { ok: false, code: 'replay_seq_out_of_window' }
     }
 
     const bit = 1n << BigInt(offset)
     if ((state.bitmap & bit) !== 0n) {
-      return { ok: false }
+      return { ok: false, code: 'replay_seq_duplicate' }
     }
 
     return {
@@ -932,8 +955,11 @@ export class ReplayWindowGuard<TResult = unknown> {
     if (!seqCheck.ok) {
       return {
         ok: false,
-        code: 'replay_seq_regression',
-        message: `Sequence number ${req.clientSeq} for device "${req.deviceId}" was already seen or fell behind the ${this.seqWindowSize}-frame sliding window.`
+        code: seqCheck.code,
+        message:
+          seqCheck.code === 'replay_seq_out_of_window'
+            ? `Sequence number ${req.clientSeq} for device "${req.deviceId}" fell behind the ${this.seqWindowSize}-frame sliding window.`
+            : `Sequence number ${req.clientSeq} for device "${req.deviceId}" was already seen.`
       }
     }
 

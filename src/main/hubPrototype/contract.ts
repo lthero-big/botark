@@ -1,23 +1,41 @@
 /**
- * Temporary minimal Hub & Event Protocol contract for the standalone RHEA-614 prototype.
+ * Standalone Hub Prototype Contract — converged onto `src/shared/hub/types.ts` (Single SSOT).
  *
- * PARALLEL WORK BOUNDARY:
- * - RHEA-615 (PR #6) owns the formal shared protocol package (`src/shared/hub/types.ts`).
- * - RHEA-622 (PR #5) owns the independent security harness (`tests/hub-security/`).
- * - Incorporates the adversarial review revisions:
- *   1. Three minimal storage abstractions (`EventLogStore`, `ErasableContentStore`, `SecurityStateStore`)
- *      with zero SQL/DB lock-in.
- *   2. 64-wide sliding-window bitmap + time-window nonce dedup (compatible with mobile HTTP/2 concurrency).
- *   3. Pre-auth rate limiting, uniform anti-enumeration 401s, TLS 1.3 + device key fingerprint binding,
- *      strictly allowlisted structured audit fields (no raw/truncated free-text summary), and
- *      visibility-gated conflict responses.
+ * Canonical domain/auth primitives (`ConversationKind`, `ParticipantRole`, `HubAuthAction`,
+ * `HubAuthResourceType`, `HubSyncSecurityDenyCode`, `PublicSyncErrorCode`, `HubHandshakeInfo`,
+ * `HubProfile`) are imported directly from `../../shared/hub/types.ts` via type-only imports
+ * so this module compiles under `tsconfig.node.json`, `vitest`, AND native Node 22 strip-types
+ * (`node --test scripts/test-hub-prototype.ts`), and remains language-agnostic for future Rust Hub.
  */
+import type {
+  ConversationKind,
+  ErasableContentStore as CanonicalErasableContentStore,
+  EventLogStore as CanonicalEventLogStore,
+  HubAuthAction,
+  HubAuthResourceType,
+  HubHandshakeInfo,
+  HubProfile,
+  HubSyncSecurityDenyCode,
+  ParticipantRole,
+  PublicSyncErrorCode,
+  SecurityStateStore as CanonicalSecurityStateStore
+} from '../../shared/hub/types.ts'
 
-export type ConversationKind = 'dm' | 'group' | 'delegation'
+export type {
+  CanonicalErasableContentStore,
+  CanonicalEventLogStore,
+  CanonicalSecurityStateStore,
+  ConversationKind,
+  HubAuthAction,
+  HubAuthResourceType,
+  HubHandshakeInfo,
+  HubProfile,
+  HubSyncSecurityDenyCode,
+  ParticipantRole,
+  PublicSyncErrorCode
+}
 
 export type ParticipantKind = 'human' | 'bot'
-
-export type ParticipantRole = 'owner' | 'admin' | 'member' | 'bot' | 'observer'
 
 export interface HubParticipant {
   participantId: string
@@ -220,8 +238,6 @@ export type DeviceScope =
   | 'tool:invoke'
   | 'attachment:read'
 
-export type HubAuthAction = 'read' | 'write' | 'execute' | 'sync'
-
 export interface ReplayWindowState {
   highestSeq: number
   /** Hex-encoded 64-bit bitmap (bit 0 = highestSeq, bit k = highestSeq - k). */
@@ -294,7 +310,7 @@ export interface SignedSyncEnvelope {
   nonce: string
   clientSeq: number
   sentAtMs: number
-  resourceType: 'room' | 'account' | 'device' | 'tool' | 'attachment'
+  resourceType: HubAuthResourceType
   resourceId: string
   action: HubAuthAction
   payloadHash: string
