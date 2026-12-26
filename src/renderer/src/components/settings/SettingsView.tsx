@@ -4,6 +4,7 @@ import { Activity, ArrowLeft, Cable, CalendarClock, KeyRound, LayoutDashboard, S
 import type { PlatformId } from '@adapters/types'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { MobileSyncSettingsPanel } from '@/components/mobile-sync/MobileSyncSettingsPanel'
+import { ServerConnectionPanel } from '@/components/hub-client/ServerConnectionPanel'
 import { PeerSyncSettingsPanel } from '@/components/peers/PeerSyncSettingsPanel'
 import { ArkMobileLinkSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
@@ -95,6 +96,7 @@ export function SettingsView() {
   }
 
   const nav: SettingsNavItem[] = [
+    { id: 'server-connection', label: '连接服务器', icon: Server },
     { id: 'overview', label: tr('Overview'), icon: LayoutDashboard, count: bots.length },
     { id: 'bot-connections', label: tr('Bot Connections'), icon: Users, count: allAccounts.length },
     { id: 'mcp-hub', label: tr('MCP & Workspace'), icon: Server },
@@ -188,6 +190,9 @@ export function SettingsView() {
               </div>
             )}
 
+            {settingsTab === 'server-connection' && (
+              <ServerConnectionPanel onConnected={() => setSettingsOpen(false)} />
+            )}
             <OverviewSection
               active={settingsTab === 'overview'}
               accountsByPlatform={accountsByPlatform}

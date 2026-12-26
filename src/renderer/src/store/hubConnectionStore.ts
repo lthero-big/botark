@@ -1,0 +1,1724 @@
+import { create } from 'zustand'
+import type {
+  AccountCollaborationMode,
+  BotRouteTuple,
+  ConversationKind,
+  HubAccountCollaborationPolicy,
+  HubBotDirectoryItem,
+  HubExecutionNodeStatus,
+  WorkspaceContactGrant
+} from '@shared/hub/types'
+import {
+  buildBotRouteKey,
+  type InteractiveActionRequest,
+  type RichMessageEnvelope
+} from '@shared/richMessage'
+import {
+  ackHubCursor,
+  completeHubPairing,
+  connectHubWebSocket,
+  createHubConversation,
+  createHubDelegation,
+  createIdempotencyKey,
+  deleteHubMessage,
+  dispatchToHubBots,
+  editHubMessage,
+  fetchAccountPolicy,
+  fetchConversationPreviews,
+  fetchConversationSnapshot,
+  fetchDirectoryBots,
+  fetchExecutionNodes,
+  fetchHubDelegations,
+  fetchWorkspaceContacts,
+  HubClientError,
+  issueHubWsTicket,
+  normalizeServerUrl,
+  postHubMessage,
+  probeHubHealth,
+  refreshHubSession,
+  revokeHubDevice,
+  updateWorkspaceMembership,
+  type HubAuthParams,
+  type HubBotRouteReceipt,
+  type HubCollaborationImpact,
+  type HubConversationPreview,
+  type HubConversationView,
+  type HubDelegationView,
+  type HubHealthCompatibility,
+  type HubMessageView,
+  type HubProjectedEvent,
+  type LiveHubWsHandle
+} from '@/services/hubClient'
+import {
+  buildRichReceiptSummary,
+  formatRichReceiptMessage,
+  type HubRichActionReceipt
+} from '@/lib/hubMessageParser'
+
+const STORAGE_KEY = 'botark.hub.client.v1'
+const ACCESS_REFRESH_LEAD_MS = 60_000
+
+export type ServerConnectionState =
+  | 'idle'
+  | 'probing'
+  | 'connected'
+  | 'offline'
+  | 'revoked'
+  | 'error'
+
+export interface PairedAccountSession {
+  readonly accountId: string
+  readonly tenantId: string
+  readonly ownerId: string
+  readonly deviceId: string
+  readonly deviceName: string
+  readonly deviceKeyFingerprint: string
+  readonly sessionId: string
+  readonly accessToken: string
+  readonly refreshToken: string
+  readonly accessExpiresAtMs: number
+  readonly refreshExpiresAtMs: number
+  readonly scopes: readonly string[]
+  readonly pairedAtMs: number
+}
+
+export interface HubServerProfile {
+  readonly id: string
+  readonly displayName: string
+  readonly endpointUrl: string
+  readonly wsUrl: string
+  readonly hubId: string | null
+  readonly hubVersion: string | null
+  readonly protocolVersion: string | null
+  readonly minClientVersion: string | null
+  readonly compatibility: HubHealthCompatibility | null
+  readonly latencyMs: number | null
+  readonly serverTimeMs: number | null
+  readonly clockOffsetMs: number
+  readonly tlsEnabled: boolean
+  readonly connectionState: ServerConnectionState
+  readonly lastError: string | null
+  readonly lastProbedAtMs: number | null
+  readonly accounts: readonly PairedAccountSession[]
+}
+
+export interface OfflineOutboxItem {
+  readonly idempotencyKey: string
+  readonly conversationId: string
+  readonly kind: 'message' | 'rich_action'
+  readonly text: string
+  readonly replyToMessageId?: string
+  readonly mentions?: readonly BotRouteTuple[]
+  readonly richEnvelopeId?: string
+  readonly richActionSummary?: string
+  readonly createdAtMs: number
+  readonly reason: string
+}
+
+export interface OfflineNodeAlert {
+  readonly conversationId: string
+  readonly route: BotRouteTuple
+  readonly nodeName: string
+  readonly code: 'EXECUTION_NODE_OFFLINE'
+  readonly message: string
+  readonly pendingText: string
+  readonly occurredAtMs: number
+}
+
+export interface ScopedHubData {
+  readonly hubId: string
+  readonly accountId: string
+  readonly previews: readonly HubConversationPreview[]
+  readonly conversationsById: Record<string, HubConversationView>
+  readonly messagesByConversationId: Record<string, readonly HubMessageView[]>
+  readonly cursorsByConversationId: Record<string, string>
+  readonly bots: readonly HubBotDirectoryItem[]
+  readonly nodes: readonly HubExecutionNodeStatus[]
+  readonly policy: HubAccountCollaborationPolicy | null
+  readonly workspaceContacts: readonly WorkspaceContactGrant[]
+  readonly delegations: readonly HubDelegationView[]
+  readonly offlineOutbox: readonly OfflineOutboxItem[]
+  readonly activeConversationId: string | null
+  readonly lastCollaborationImpact: HubCollaborationImpact | null
+  readonly offlineNodeAlert: OfflineNodeAlert | null
+  readonly lastSyncedAtMs: number | null
+}
+
+export interface PendingSwitchRequest {
+  readonly targetProfileId: string
+  readonly targetAccountId: string | null
+  readonly fromLabel: string
+  readonly toLabel: string
+  readonly unsyncedCount: number
+}
+
+export interface HubNotice {
+  readonly id: number
+  readonly kind: 'info' | 'success' | 'warning' | 'error'
+  readonly text: string
+}
+
+export function makeHubScopeKey(hubId: string, accountId: string): string {
+  return `${hubId}::${accountId}`
+}
+
+export function createEmptyScopedHubData(hubId: string, accountId: string): ScopedHubData {
+  return {
+    hubId,
+    accountId,
+    previews: [],
+    conversationsById: {},
+    messagesByConversationId: {},
+    cursorsByConversationId: {},
+    bots: [],
+    nodes: [],
+    policy: null,
+    workspaceContacts: [],
+    delegations: [],
+    offlineOutbox: [],
+    activeConversationId: null,
+    lastCollaborationImpact: null,
+    offlineNodeAlert: null,
+    lastSyncedAtMs: null
+  }
+}
+
+interface PersistedHubStateV1 {
+  version: 1
+  profiles: readonly HubServerProfile[]
+  activeProfileId: string | null
+  activeAccountId: string | null
+  scopedData: Record<string, ScopedHubData>
+}
+
+function loadPersistedState(): Partial<PersistedHubStateV1> {
+  if (typeof window === 'undefined' || !window.localStorage) return {}
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Partial<PersistedHubStateV1>
+    if (parsed.version !== 1 || !Array.isArray(parsed.profiles)) return {}
+    return parsed
+  } catch {
+    return {}
+  }
+}
+
+function persistState(state: Pick<HubConnectionStoreState, 'profiles' | 'activeProfileId' | 'activeAccountId' | 'scopedData'>): void {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  try {
+    const payload: PersistedHubStateV1 = {
+      version: 1,
+      profiles: state.profiles,
+      activeProfileId: state.activeProfileId,
+      activeAccountId: state.activeAccountId,
+      scopedData: state.scopedData
+    }
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload))
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
+// Runtime WebSocket & refresh-mutex handles (kept outside serializable Zustand state)
+let activeWs: LiveHubWsHandle | null = null
+let activeWsScope: string | null = null
+let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null
+let wsReconnectAttempt = 0
+let wsManualClosed = false
+const refreshLocks = new Map<string, Promise<PairedAccountSession>>()
+let noticeSeq = 1
+
+function teardownActiveWs(manual = true): void {
+  wsManualClosed = manual
+  if (wsReconnectTimer !== null) {
+    clearTimeout(wsReconnectTimer)
+    wsReconnectTimer = null
+  }
+  wsReconnectAttempt = 0
+  activeWsScope = null
+  if (activeWs) {
+    const handle = activeWs
+    activeWs = null
+    handle.close(1000, 'client_switch_or_disconnect')
+  }
+}
+
+export interface HubConnectionStoreState {
+  readonly profiles: readonly HubServerProfile[]
+  readonly activeProfileId: string | null
+  readonly activeAccountId: string | null
+  readonly scopedData: Record<string, ScopedHubData>
+  readonly wsStatus: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'revoked'
+  readonly wsLastRevokeReason: string | null
+  readonly syncing: boolean
+  readonly pendingSwitch: PendingSwitchRequest | null
+  readonly notice: HubNotice | null
+
+  // Helpers
+  readonly getActiveScopeKey: () => string | null
+  readonly getActiveScopedData: () => ScopedHubData | null
+  readonly getActiveProfile: () => HubServerProfile | null
+  readonly getActiveSession: () => PairedAccountSession | null
+
+  // Server profile & connection lifecycle
+  readonly addOrUpdateProfile: (input: {
+    readonly id?: string
+    readonly displayName: string
+    readonly endpointUrl: string
+  }) => { ok: true; profileId: string } | { ok: false; error: string }
+  readonly removeProfile: (profileId: string) => void
+  readonly probeProfile: (profileId: string) => Promise<{ ok: true } | { ok: false; error: string }>
+  readonly pairWithServer: (
+    profileId: string,
+    input: { readonly pairingToken: string; readonly deviceName: string }
+  ) => Promise<{ ok: true; accountId: string; deviceId: string } | { ok: false; error: string }>
+  readonly requestSwitchTarget: (profileId: string, accountId?: string | null) => boolean
+  readonly confirmPendingSwitch: () => Promise<void>
+  readonly cancelPendingSwitch: () => void
+  readonly disconnectActive: () => void
+  readonly reconnectActive: () => Promise<boolean>
+  readonly refreshActiveToken: () => Promise<boolean>
+  readonly revokeCurrentDevice: () => Promise<boolean>
+  readonly handleSessionRevoked: (hubId: string, accountId: string, reason: string) => void
+
+  // Real data sync & messaging
+  readonly syncActiveHub: () => Promise<void>
+  readonly connectActiveWs: (conversationId?: string) => Promise<void>
+  readonly selectConversation: (conversationId: string) => Promise<void>
+  readonly createConversation: (input: {
+    readonly kind: ConversationKind
+    readonly title: string
+    readonly botRoutes: readonly BotRouteTuple[]
+  }) => Promise<{ ok: true; conversationId: string } | { ok: false; error: string }>
+  readonly sendMessage: (input: {
+    readonly conversationId: string
+    readonly text: string
+    readonly replyToMessageId?: string
+    readonly mentions?: readonly BotRouteTuple[]
+  }) => Promise<{ ok: true; queued?: boolean } | { ok: false; error: string; code?: string }>
+  readonly enqueueOfflineMessage: (input: {
+    readonly conversationId: string
+    readonly text: string
+    readonly replyToMessageId?: string
+    readonly mentions?: readonly BotRouteTuple[]
+    readonly reason: string
+  }) => void
+  readonly editOfflineOutboxItem: (idempotencyKey: string, nextText: string) => void
+  readonly removeOfflineOutboxItem: (idempotencyKey: string) => void
+  readonly flushOfflineOutbox: () => Promise<{ delivered: number; failed: number }>
+  readonly editMessage: (
+    conversationId: string,
+    messageId: string,
+    nextText: string,
+    expectedVersion: number
+  ) => Promise<boolean>
+  readonly deleteMessage: (conversationId: string, messageId: string) => Promise<boolean>
+  readonly dispatchRichCardAction: (
+    envelope: RichMessageEnvelope,
+    request: InteractiveActionRequest
+  ) => Promise<{ ok: true; queued?: boolean } | { ok: false; error: string }>
+  readonly switchCollaborationMode: (
+    mode: AccountCollaborationMode,
+    workspaceId?: string
+  ) => Promise<{ ok: true; impact: HubCollaborationImpact } | { ok: false; error: string }>
+  readonly createDelegation: (input: {
+    readonly sourceConversationId: string
+    readonly targetRoute: BotRouteTuple
+    readonly instruction: string
+  }) => Promise<{ ok: true; delegation: HubDelegationView } | { ok: false; error: string }>
+  readonly testBotDispatch: (
+    conversationId: string,
+    targetRoute: BotRouteTuple,
+    text: string
+  ) => Promise<{ ok: true; receipts: readonly HubBotRouteReceipt[] } | { ok: false; error: string; code?: string }>
+  readonly dismissOfflineNodeAlert: () => void
+  readonly clearNotice: () => void
+}
+
+const persisted = loadPersistedState()
+
+export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) => {
+  const pushNotice = (kind: HubNotice['kind'], text: string) => {
+    set({ notice: { id: ++noticeSeq, kind, text } })
+  }
+
+  const updateAndPersist = (
+    updater: (state: HubConnectionStoreState) => Partial<HubConnectionStoreState>
+  ) => {
+    set((prev) => {
+      const patch = updater(prev)
+      const next = { ...prev, ...patch }
+      persistState(next)
+      return patch
+    })
+  }
+
+  const updateScopeData = (
+    hubId: string,
+    accountId: string,
+    updater: (prev: ScopedHubData) => ScopedHubData
+  ) => {
+    const key = makeHubScopeKey(hubId, accountId)
+    updateAndPersist((state) => {
+      const existing = state.scopedData[key] ?? createEmptyScopedHubData(hubId, accountId)
+      return {
+        scopedData: {
+          ...state.scopedData,
+          [key]: updater(existing)
+        }
+      }
+    })
+  }
+
+  const ensureValidAuth = async (
+    profileId: string,
+    accountId: string,
+    forceRefresh = false
+  ): Promise<{ profile: HubServerProfile; session: PairedAccountSession; auth: HubAuthParams }> => {
+    const profile = get().profiles.find((p) => p.id === profileId)
+    if (!profile) {
+      throw new HubClientError(400, 'NOT_FOUND', '服务器配置不存在')
+    }
+    const session = profile.accounts.find((a) => a.accountId === accountId)
+    if (!session) {
+      throw new HubClientError(401, 'UNAUTHORIZED', '当前账号未完成设备配对')
+    }
+    const serverNow = Date.now() + profile.clockOffsetMs
+    const needsRefresh =
+      forceRefresh || session.accessExpiresAtMs - serverNow <= ACCESS_REFRESH_LEAD_MS
+
+    let currentSession = session
+    if (needsRefresh) {
+      const lockKey = `${profile.id}::${accountId}`
+      let pending = refreshLocks.get(lockKey)
+      if (!pending) {
+        pending = (async () => {
+          const refreshed = await refreshHubSession(profile.endpointUrl, profile.clockOffsetMs, {
+            refreshToken: session.refreshToken,
+            deviceId: session.deviceId,
+            publicKeyFingerprint: session.deviceKeyFingerprint
+          })
+          const nextSession: PairedAccountSession = {
+            ...session,
+            deviceId: refreshed.device.deviceId,
+            sessionId: refreshed.device.sessionId,
+            deviceKeyFingerprint: refreshed.device.deviceKeyFingerprint,
+            accessToken: refreshed.accessToken,
+            refreshToken: refreshed.refreshToken,
+            accessExpiresAtMs:
+              typeof refreshed.accessExpiresAtMs === 'number'
+                ? refreshed.accessExpiresAtMs
+                : refreshed.device.accessExpiresAtMs,
+            refreshExpiresAtMs:
+              typeof refreshed.refreshExpiresAtMs === 'number'
+                ? refreshed.refreshExpiresAtMs
+                : refreshed.device.refreshExpiresAtMs,
+            scopes: refreshed.device.scopes
+          }
+          updateAndPersist((st) => ({
+            profiles: st.profiles.map((p) =>
+              p.id !== profile.id
+                ? p
+                : {
+                    ...p,
+                    accounts: p.accounts.map((a) =>
+                      a.accountId === accountId ? nextSession : a
+                    )
+                  }
+            )
+          }))
+          return nextSession
+        })()
+        refreshLocks.set(lockKey, pending)
+        pending.finally(() => {
+          refreshLocks.delete(lockKey)
+        })
+      }
+      try {
+        currentSession = await pending
+      } catch (err) {
+        if (err instanceof HubClientError && (err.status === 401 || err.code === 'DEVICE_REVOKED')) {
+          if (profile.hubId) {
+            get().handleSessionRevoked(profile.hubId, accountId, err.code.toLowerCase())
+          }
+        }
+        throw err
+      }
+    }
+
+    return {
+      profile,
+      session: currentSession,
+      auth: {
+        endpointUrl: profile.endpointUrl,
+        accessToken: currentSession.accessToken,
+        clockOffsetMs: profile.clockOffsetMs
+      }
+    }
+  }
+
+  const runAuthed = async <T>(
+    fn: (auth: HubAuthParams, profile: HubServerProfile, session: PairedAccountSession) => Promise<T>
+  ): Promise<T> => {
+    const profileId = get().activeProfileId
+    const accountId = get().activeAccountId
+    if (!profileId || !accountId) {
+      throw new HubClientError(401, 'UNAUTHORIZED', '尚未连接服务器或选择已配对账号')
+    }
+    const { profile, session, auth } = await ensureValidAuth(profileId, accountId, false)
+    try {
+      return await fn(auth, profile, session)
+    } catch (err) {
+      if (err instanceof HubClientError && err.status === 401) {
+        // Retry once after refreshing short-lived token
+        const refreshed = await ensureValidAuth(profileId, accountId, true)
+        return fn(refreshed.auth, refreshed.profile, refreshed.session)
+      }
+      if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
+        updateAndPersist((st) => ({
+          profiles: st.profiles.map((p) =>
+            p.id === profileId
+              ? { ...p, connectionState: 'offline', lastError: err.friendlyMessage }
+              : p
+          )
+        }))
+      }
+      throw err
+    }
+  }
+
+  const applyLiveWsEvent = (
+    hubId: string,
+    accountId: string,
+    frame: {
+      readonly conversationId: string
+      readonly opaqueCursor: string
+      readonly event: HubProjectedEvent
+    }
+  ) => {
+    const ev = frame.event
+    updateScopeData(hubId, accountId, (prev) => {
+      const nextCursors = {
+        ...prev.cursorsByConversationId,
+        [frame.conversationId]: frame.opaqueCursor
+      }
+      const existingMsgs = prev.messagesByConversationId[frame.conversationId] ?? []
+      let nextMsgs = existingMsgs
+
+      if (ev.type === 'message.created') {
+        const messageId = String(ev.payload['messageId'] ?? ev.eventId)
+        const text = String(ev.payload['text'] ?? '')
+        const authorKind = ev.payload['authorKind'] === 'bot' ? 'bot' : 'human'
+        if (!existingMsgs.some((m) => m.messageId === messageId)) {
+          nextMsgs = [
+            ...existingMsgs,
+            {
+              tenantId: '',
+              messageId,
+              conversationId: frame.conversationId,
+              seq: ev.visibleSeq,
+              replyToMessageId:
+                typeof ev.payload['replyToMessageId'] === 'string'
+                  ? ev.payload['replyToMessageId']
+                  : undefined,
+              authorId: ev.actorId,
+              authorKind,
+              authorDeviceId: String(ev.payload['authorDeviceId'] ?? ''),
+              text,
+              version: Number(ev.payload['version'] ?? 1),
+              status: 'active',
+              createdAtMs: ev.occurredAtMs,
+              updatedAtMs: ev.occurredAtMs
+            }
+          ]
+        }
+      } else if (ev.type === 'message.edited') {
+        const messageId = String(ev.payload['messageId'] ?? '')
+        const text = String(ev.payload['text'] ?? '')
+        const version = Number(ev.payload['version'] ?? 2)
+        nextMsgs = existingMsgs.map((m) =>
+          m.messageId === messageId
+            ? { ...m, text, version, updatedAtMs: ev.occurredAtMs }
+            : m
+        )
+      } else if (ev.type === 'message.deleted') {
+        const messageId = String(ev.payload['messageId'] ?? '')
+        nextMsgs = existingMsgs.map((m) =>
+          m.messageId === messageId
+            ? { ...m, text: '', status: 'deleted', deletedAtMs: ev.occurredAtMs }
+            : m
+        )
+      }
+
+      const nextPreviews = prev.previews.map((p) => {
+        if (p.conversationId !== frame.conversationId) return p
+        if (ev.type === 'message.created') {
+          return {
+            ...p,
+            lastVisibleSeq: Math.max(p.lastVisibleSeq, ev.visibleSeq),
+            lastMessagePreview: String(ev.payload['text'] ?? '').slice(0, 120),
+            lastMessageAuthor: ev.actorId,
+            lastActivityAtMs: ev.occurredAtMs
+          }
+        }
+        return p
+      })
+
+      return {
+        ...prev,
+        previews: nextPreviews,
+        cursorsByConversationId: nextCursors,
+        messagesByConversationId: {
+          ...prev.messagesByConversationId,
+          [frame.conversationId]: nextMsgs
+        }
+      }
+    })
+  }
+
+  return {
+    profiles: persisted.profiles ?? [],
+    activeProfileId: persisted.activeProfileId ?? null,
+    activeAccountId: persisted.activeAccountId ?? null,
+    scopedData: persisted.scopedData ?? {},
+    wsStatus: 'disconnected',
+    wsLastRevokeReason: null,
+    syncing: false,
+    pendingSwitch: null,
+    notice: null,
+
+    getActiveProfile: () => {
+      const { profiles, activeProfileId } = get()
+      return profiles.find((p) => p.id === activeProfileId) ?? null
+    },
+
+    getActiveSession: () => {
+      const profile = get().getActiveProfile()
+      const { activeAccountId } = get()
+      if (!profile || !activeAccountId) return null
+      return profile.accounts.find((a) => a.accountId === activeAccountId) ?? null
+    },
+
+    getActiveScopeKey: () => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      if (!profile?.hubId || !accountId) return null
+      return makeHubScopeKey(profile.hubId, accountId)
+    },
+
+    getActiveScopedData: () => {
+      const key = get().getActiveScopeKey()
+      if (!key) return null
+      return get().scopedData[key] ?? null
+    },
+
+    addOrUpdateProfile: ({ id, displayName, endpointUrl }) => {
+      const normalized = normalizeServerUrl(endpointUrl)
+      if (!normalized.ok) {
+        return { ok: false, error: normalized.error }
+      }
+      const cleanName = displayName.trim() || normalized.endpointUrl
+      const existing = id
+        ? get().profiles.find((p) => p.id === id)
+        : get().profiles.find((p) => p.endpointUrl === normalized.endpointUrl)
+
+      if (existing) {
+        updateAndPersist((st) => ({
+          profiles: st.profiles.map((p) =>
+            p.id === existing.id
+              ? {
+                  ...p,
+                  displayName: cleanName,
+                  endpointUrl: normalized.endpointUrl,
+                  wsUrl: normalized.wsUrl
+                }
+              : p
+          )
+        }))
+        return { ok: true, profileId: existing.id }
+      }
+
+      const profileId = `srv_${createIdempotencyKey('p').slice(-10)}`
+      const nextProfile: HubServerProfile = {
+        id: profileId,
+        displayName: cleanName,
+        endpointUrl: normalized.endpointUrl,
+        wsUrl: normalized.wsUrl,
+        hubId: null,
+        hubVersion: null,
+        protocolVersion: null,
+        minClientVersion: null,
+        compatibility: null,
+        latencyMs: null,
+        serverTimeMs: null,
+        clockOffsetMs: 0,
+        tlsEnabled: normalized.endpointUrl.startsWith('https://'),
+        connectionState: 'idle',
+        lastError: null,
+        lastProbedAtMs: null,
+        accounts: []
+      }
+      updateAndPersist((st) => ({
+        profiles: [...st.profiles, nextProfile]
+      }))
+      return { ok: true, profileId }
+    },
+
+    removeProfile: (profileId) => {
+      const target = get().profiles.find((p) => p.id === profileId)
+      if (!target) return
+      if (get().activeProfileId === profileId) {
+        teardownActiveWs(true)
+      }
+      updateAndPersist((st) => {
+        const nextProfiles = st.profiles.filter((p) => p.id !== profileId)
+        const nextScoped: Record<string, ScopedHubData> = {}
+        for (const [k, v] of Object.entries(st.scopedData)) {
+          if (target.hubId && k.startsWith(`${target.hubId}::`)) continue
+          nextScoped[k] = v
+        }
+        const wasActive = st.activeProfileId === profileId
+        const fallbackProfile = wasActive ? nextProfiles.find((p) => p.accounts.length > 0) ?? null : null
+        return {
+          profiles: nextProfiles,
+          scopedData: nextScoped,
+          activeProfileId: wasActive ? (fallbackProfile?.id ?? null) : st.activeProfileId,
+          activeAccountId: wasActive
+            ? (fallbackProfile?.accounts[0]?.accountId ?? null)
+            : st.activeAccountId,
+          ...(wasActive ? { wsStatus: 'disconnected' as const } : {})
+        }
+      })
+      pushNotice('info', `已删除服务器「${target.displayName}」及其本机隔离缓存与凭据。`)
+    },
+
+    probeProfile: async (profileId) => {
+      const profile = get().profiles.find((p) => p.id === profileId)
+      if (!profile) return { ok: false, error: '服务器配置不存在' }
+
+      updateAndPersist((st) => ({
+        profiles: st.profiles.map((p) =>
+          p.id === profileId ? { ...p, connectionState: 'probing', lastError: null } : p
+        )
+      }))
+
+      try {
+        const result = await probeHubHealth(profile.endpointUrl)
+        updateAndPersist((st) => ({
+          profiles: st.profiles.map((p) =>
+            p.id === profileId
+              ? {
+                  ...p,
+                  endpointUrl: result.endpointUrl,
+                  wsUrl: result.wsUrl,
+                  hubId: result.hubId,
+                  hubVersion: result.hubVersion,
+                  protocolVersion: result.protocolVersion,
+                  minClientVersion: result.minClientVersion,
+                  compatibility: result.compatibility,
+                  latencyMs: result.latencyMs,
+                  serverTimeMs: result.serverTimeMs,
+                  clockOffsetMs: result.clockOffsetMs,
+                  tlsEnabled: result.tlsEnabled,
+                  connectionState: p.accounts.length > 0 ? 'connected' : 'idle',
+                  lastError: null,
+                  lastProbedAtMs: Date.now()
+                }
+              : p
+          )
+        }))
+        return { ok: true }
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError ? err.friendlyMessage : '服务器探测失败，请检查地址与网络状态。'
+        updateAndPersist((st) => ({
+          profiles: st.profiles.map((p) =>
+            p.id === profileId
+              ? {
+                  ...p,
+                  connectionState: 'offline',
+                  lastError: msg,
+                  lastProbedAtMs: Date.now()
+                }
+              : p
+          )
+        }))
+        return { ok: false, error: msg }
+      }
+    },
+
+    pairWithServer: async (profileId, { pairingToken, deviceName }) => {
+      const probe = await get().probeProfile(profileId)
+      if (!probe.ok) {
+        return { ok: false, error: probe.error }
+      }
+      const profile = get().profiles.find((p) => p.id === profileId)
+      if (!profile || !profile.hubId) {
+        return { ok: false, error: '无法读取服务器 Hub 标识，请重试连接探测。' }
+      }
+
+      try {
+        const issued = await completeHubPairing(profile.endpointUrl, profile.clockOffsetMs, {
+          pairingToken,
+          deviceName,
+          platform: 'web'
+        })
+        const session: PairedAccountSession = {
+          accountId: issued.device.accountId,
+          tenantId: issued.device.tenantId,
+          ownerId: issued.device.ownerId,
+          deviceId: issued.device.deviceId,
+          deviceName: issued.device.deviceName,
+          deviceKeyFingerprint: issued.device.deviceKeyFingerprint,
+          sessionId: issued.device.sessionId,
+          accessToken: issued.accessToken,
+          refreshToken: issued.refreshToken,
+          accessExpiresAtMs:
+            typeof issued.accessExpiresAtMs === 'number'
+              ? issued.accessExpiresAtMs
+              : issued.device.accessExpiresAtMs,
+          refreshExpiresAtMs:
+            typeof issued.refreshExpiresAtMs === 'number'
+              ? issued.refreshExpiresAtMs
+              : issued.device.refreshExpiresAtMs,
+          scopes: issued.device.scopes,
+          pairedAtMs: Date.now()
+        }
+
+        teardownActiveWs(true)
+
+        const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+        updateAndPersist((st) => ({
+          profiles: st.profiles.map((p) =>
+            p.id !== profileId
+              ? p
+              : {
+                  ...p,
+                  connectionState: 'connected',
+                  lastError: null,
+                  accounts: [
+                    ...p.accounts.filter((a) => a.accountId !== session.accountId),
+                    session
+                  ]
+                }
+          ),
+          activeProfileId: profileId,
+          activeAccountId: session.accountId,
+          wsLastRevokeReason: null,
+          scopedData: {
+            ...st.scopedData,
+            [scopeKey]: st.scopedData[scopeKey] ?? createEmptyScopedHubData(profile.hubId!, session.accountId)
+          }
+        }))
+
+        await get().syncActiveHub()
+        const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
+        await get().connectActiveWs(activeConvId)
+        pushNotice('success', `已连接服务器「${profile.displayName}」（账号 ${session.accountId} · 设备 ${session.deviceId.slice(0, 12)}…）`)
+        return { ok: true, accountId: session.accountId, deviceId: session.deviceId }
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError ? err.friendlyMessage : '设备配对失败，请确认一次性配对码有效。'
+        pushNotice('error', msg)
+        return { ok: false, error: msg }
+      }
+    },
+
+    requestSwitchTarget: (targetProfileId, targetAccountId) => {
+      const targetProfile = get().profiles.find((p) => p.id === targetProfileId)
+      if (!targetProfile) return false
+      const resolvedAccountId =
+        targetAccountId ?? targetProfile.accounts[0]?.accountId ?? null
+
+      if (
+        get().activeProfileId === targetProfileId &&
+        get().activeAccountId === resolvedAccountId
+      ) {
+        return true
+      }
+
+      const currentScoped = get().getActiveScopedData()
+      const unsyncedCount = currentScoped?.offlineOutbox.length ?? 0
+      if (unsyncedCount > 0) {
+        const currentProfile = get().getActiveProfile()
+        set({
+          pendingSwitch: {
+            targetProfileId,
+            targetAccountId: resolvedAccountId,
+            fromLabel: `${currentProfile?.displayName ?? '当前服务器'} (${get().activeAccountId ?? '-'})`,
+            toLabel: `${targetProfile.displayName} (${resolvedAccountId ?? '未配对'})`,
+            unsyncedCount
+          }
+        })
+        return false
+      }
+
+      teardownActiveWs(true)
+      updateAndPersist(() => ({
+        activeProfileId: targetProfileId,
+        activeAccountId: resolvedAccountId,
+        wsStatus: 'disconnected',
+        wsLastRevokeReason: null,
+        pendingSwitch: null
+      }))
+      if (resolvedAccountId) {
+        void get().syncActiveHub().then(() => {
+          const convId = get().getActiveScopedData()?.activeConversationId ?? undefined
+          return get().connectActiveWs(convId)
+        })
+      }
+      pushNotice('info', `已切换至「${targetProfile.displayName}」${resolvedAccountId ? `（账号 ${resolvedAccountId}）` : ''}，本地缓存与游标已按服务器隔离。`)
+      return true
+    },
+
+    confirmPendingSwitch: async () => {
+      const pending = get().pendingSwitch
+      if (!pending) return
+      teardownActiveWs(true)
+      updateAndPersist(() => ({
+        activeProfileId: pending.targetProfileId,
+        activeAccountId: pending.targetAccountId,
+        wsStatus: 'disconnected',
+        wsLastRevokeReason: null,
+        pendingSwitch: null
+      }))
+      if (pending.targetAccountId) {
+        await get().syncActiveHub()
+        const convId = get().getActiveScopedData()?.activeConversationId ?? undefined
+        await get().connectActiveWs(convId)
+      }
+      pushNotice(
+        'info',
+        `已切换至 ${pending.toLabel}（原服务器 ${pending.unsyncedCount} 条未发消息已安全保留在原隔离队列，零自动迁移）。`
+      )
+    },
+
+    cancelPendingSwitch: () => set({ pendingSwitch: null }),
+
+    disconnectActive: () => {
+      const profileId = get().activeProfileId
+      teardownActiveWs(true)
+      updateAndPersist((st) => ({
+        wsStatus: 'disconnected',
+        profiles: st.profiles.map((p) =>
+          p.id === profileId ? { ...p, connectionState: 'offline', lastError: '用户主动断开连接' } : p
+        )
+      }))
+      pushNotice('info', '已断开当前服务器实时连接，离线期间发送的消息将进入本机隔离待发队列。')
+    },
+
+    reconnectActive: async () => {
+      const profileId = get().activeProfileId
+      const accountId = get().activeAccountId
+      if (!profileId || !accountId) return false
+      const probe = await get().probeProfile(profileId)
+      if (!probe.ok) {
+        pushNotice('error', probe.error)
+        return false
+      }
+      try {
+        await get().syncActiveHub()
+        const flushResult = await get().flushOfflineOutbox()
+        const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
+        await get().connectActiveWs(activeConvId)
+        if (flushResult.delivered > 0) {
+          pushNotice('success', `服务器已重连，已自动补发 ${flushResult.delivered} 条离线待发消息。`)
+        } else {
+          pushNotice('success', '服务器重连成功，实时同步已恢复。')
+        }
+        return true
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '重连失败'
+        pushNotice('error', msg)
+        return false
+      }
+    },
+
+    refreshActiveToken: async () => {
+      const profileId = get().activeProfileId
+      const accountId = get().activeAccountId
+      if (!profileId || !accountId) return false
+      try {
+        await ensureValidAuth(profileId, accountId, true)
+        pushNotice('success', '短期会话令牌已通过 /api/hub/v1/sessions/refresh 完成轮换。')
+        return true
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '刷新短期令牌失败'
+        pushNotice('error', msg)
+        return false
+      }
+    },
+
+    revokeCurrentDevice: async () => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return false
+      try {
+        await runAuthed((auth) => revokeHubDevice(auth, session.deviceId))
+        // Note: Server also pushes `session.revoked` (4401) over active WS; ensure local cleanup immediately
+        get().handleSessionRevoked(profile.hubId, session.accountId, 'device_revoked')
+        return true
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '撤权设备失败'
+        pushNotice('error', msg)
+        return false
+      }
+    },
+
+    handleSessionRevoked: (hubId, accountId, reason) => {
+      const key = makeHubScopeKey(hubId, accountId)
+      if (activeWsScope === key || get().getActiveScopeKey() === key) {
+        teardownActiveWs(true)
+      }
+      updateAndPersist((st) => {
+        const nextScoped = { ...st.scopedData }
+        delete nextScoped[key]
+        return {
+          wsStatus: 'revoked',
+          wsLastRevokeReason: reason,
+          scopedData: nextScoped,
+          profiles: st.profiles.map((p) =>
+            p.hubId !== hubId
+              ? p
+              : {
+                  ...p,
+                  connectionState: 'revoked',
+                  lastError: `设备授权已被撤销（${reason}），本机凭据与敏感缓存已清退。`,
+                  accounts: p.accounts.filter((a) => a.accountId !== accountId)
+                }
+          ),
+          activeAccountId:
+            st.profiles.find((p) => p.id === st.activeProfileId)?.hubId === hubId &&
+            st.activeAccountId === accountId
+              ? null
+              : st.activeAccountId
+        }
+      })
+      pushNotice('warning', `设备授权已撤销（${reason}）：实时流已断流，本地令牌与敏感消息缓存已安全清退。`)
+    },
+
+    syncActiveHub: async () => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return
+      const hubId = profile.hubId
+      const accountId = session.accountId
+
+      set({ syncing: true })
+      try {
+        const [previews, bots, nodes, policy, workspaceContacts, delegations] = await runAuthed(
+          async (auth) =>
+            Promise.all([
+              fetchConversationPreviews(auth),
+              fetchDirectoryBots(auth),
+              fetchExecutionNodes(auth),
+              fetchAccountPolicy(auth),
+              fetchWorkspaceContacts(auth),
+              fetchHubDelegations(auth)
+            ])
+        )
+
+        const currentScoped = get().scopedData[makeHubScopeKey(hubId, accountId)]
+        const existingConvId = currentScoped?.activeConversationId
+        const nextActiveConvId =
+          existingConvId && previews.some((p) => p.conversationId === existingConvId)
+            ? existingConvId
+            : (previews[0]?.conversationId ?? null)
+
+        updateScopeData(hubId, accountId, (prev) => ({
+          ...prev,
+          previews,
+          bots,
+          nodes,
+          policy,
+          workspaceContacts,
+          delegations,
+          activeConversationId: nextActiveConvId,
+          lastSyncedAtMs: Date.now()
+        }))
+
+        if (nextActiveConvId) {
+          const snapshot = await runAuthed((auth) =>
+            fetchConversationSnapshot(auth, nextActiveConvId)
+          )
+          updateScopeData(hubId, accountId, (prev) => ({
+            ...prev,
+            conversationsById: {
+              ...prev.conversationsById,
+              [nextActiveConvId]: snapshot.conversation
+            },
+            messagesByConversationId: {
+              ...prev.messagesByConversationId,
+              [nextActiveConvId]: snapshot.messages
+            },
+            cursorsByConversationId: {
+              ...prev.cursorsByConversationId,
+              [nextActiveConvId]: snapshot.resumeCursor
+            }
+          }))
+        }
+
+        updateAndPersist((st) => ({
+          profiles: st.profiles.map((p) =>
+            p.id === profile.id ? { ...p, connectionState: 'connected', lastError: null } : p
+          )
+        }))
+      } catch (err) {
+        if (err instanceof HubClientError && err.status !== 401) {
+          pushNotice('error', err.friendlyMessage)
+        }
+      } finally {
+        set({ syncing: false })
+      }
+    },
+
+    connectActiveWs: async (conversationId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+
+      teardownActiveWs(false)
+      set({ wsStatus: 'connecting' })
+
+      try {
+        const ticketRes = await runAuthed((auth) => issueHubWsTicket(auth))
+        const scoped = get().scopedData[scopeKey]
+        const targetConvId = conversationId ?? scoped?.activeConversationId ?? undefined
+        const afterCursor = targetConvId ? scoped?.cursorsByConversationId[targetConvId] : undefined
+
+        activeWsScope = scopeKey
+        activeWs = connectHubWebSocket({
+          wsUrl: profile.wsUrl,
+          ticket: ticketRes.ticket,
+          conversationId: targetConvId,
+          afterCursor,
+          onReady: () => {
+            wsReconnectAttempt = 0
+            set({ wsStatus: 'connected' })
+          },
+          onSubscribed: (frame) => {
+            const convId = String(frame['conversationId'] ?? '')
+            const cursor = String(frame['opaqueCursor'] ?? '')
+            if (convId && cursor) {
+              updateScopeData(hubId, accountId, (prev) => ({
+                ...prev,
+                cursorsByConversationId: { ...prev.cursorsByConversationId, [convId]: cursor }
+              }))
+            }
+          },
+          onEvent: (frame) => {
+            applyLiveWsEvent(hubId, accountId, frame)
+          },
+          onRevoked: ({ reason }) => {
+            get().handleSessionRevoked(hubId, accountId, reason)
+          },
+          onClose: ({ code }) => {
+            if (wsManualClosed || code === 4401 || code === 4403 || activeWsScope !== scopeKey) {
+              return
+            }
+            set({ wsStatus: 'reconnecting' })
+            const delayMs = Math.min(15_000, 1000 * Math.pow(2, wsReconnectAttempt))
+            wsReconnectAttempt += 1
+            wsReconnectTimer = setTimeout(() => {
+              if (!wsManualClosed && get().getActiveScopeKey() === scopeKey) {
+                void get().connectActiveWs(get().getActiveScopedData()?.activeConversationId ?? undefined)
+              }
+            }, delayMs)
+          }
+        })
+      } catch (err) {
+        set({ wsStatus: 'disconnected' })
+        if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
+          updateAndPersist((st) => ({
+            profiles: st.profiles.map((p) =>
+              p.id === profile.id ? { ...p, connectionState: 'offline', lastError: err.friendlyMessage } : p
+            )
+          }))
+        }
+      }
+    },
+
+    selectConversation: async (conversationId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return
+      const hubId = profile.hubId
+      const accountId = session.accountId
+
+      updateScopeData(hubId, accountId, (prev) => ({
+        ...prev,
+        activeConversationId: conversationId,
+        offlineNodeAlert:
+          prev.offlineNodeAlert?.conversationId === conversationId ? prev.offlineNodeAlert : null
+      }))
+
+      try {
+        const snapshot = await runAuthed((auth) =>
+          fetchConversationSnapshot(auth, conversationId)
+        )
+        updateScopeData(hubId, accountId, (prev) => ({
+          ...prev,
+          conversationsById: {
+            ...prev.conversationsById,
+            [conversationId]: snapshot.conversation
+          },
+          messagesByConversationId: {
+            ...prev.messagesByConversationId,
+            [conversationId]: snapshot.messages
+          },
+          cursorsByConversationId: {
+            ...prev.cursorsByConversationId,
+            [conversationId]: snapshot.resumeCursor
+          },
+          previews: prev.previews.map((p) =>
+            p.conversationId === conversationId ? { ...p, unreadCount: 0 } : p
+          )
+        }))
+        if (snapshot.conversation.latestSeq > 0) {
+          void runAuthed((auth) =>
+            ackHubCursor(auth, conversationId, snapshot.conversation.latestSeq, snapshot.conversation.latestSeq)
+          ).catch(() => undefined)
+        }
+        if (activeWs) {
+          activeWs.subscribe(conversationId, snapshot.resumeCursor)
+        }
+      } catch (err) {
+        if (err instanceof HubClientError) {
+          pushNotice('error', err.friendlyMessage)
+        }
+      }
+    },
+
+    createConversation: async ({ kind, title, botRoutes }) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      const scoped = get().getActiveScopedData()
+      if (!profile?.hubId || !session || !scoped) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      const cleanTitle = title.trim()
+      if (!cleanTitle) {
+        return { ok: false, error: '请输入会话名称' }
+      }
+      try {
+        const botParticipants = botRoutes.map((route) => {
+          const found = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))
+          return {
+            participantId: `${route.providerId}_${route.accountId}_${route.botId}`,
+            kind: 'bot' as const,
+            role: 'bot',
+            displayName: found?.displayName ?? route.botId,
+            platformId: route.providerId,
+            accountId: route.accountId,
+            accountAlias: found?.accountAlias ?? route.accountId,
+            route
+          }
+        })
+
+        const created = await runAuthed((auth) =>
+          createHubConversation(auth, {
+            kind,
+            title: cleanTitle,
+            participants: [
+              {
+                participantId: session.ownerId,
+                kind: 'human',
+                role: 'owner',
+                displayName: session.accountId
+              },
+              ...botParticipants
+            ]
+          })
+        )
+        await get().syncActiveHub()
+        await get().selectConversation(created.data.conversationId)
+        pushNotice('success', `已创建${kind === 'group' ? '群聊' : '私聊'}「${cleanTitle}」`)
+        return { ok: true, conversationId: created.data.conversationId }
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '创建会话失败'
+        pushNotice('error', msg)
+        return { ok: false, error: msg }
+      }
+    },
+
+    sendMessage: async ({ conversationId, text, replyToMessageId, mentions }) => {
+      const cleanText = text.trim()
+      if (!cleanText) return { ok: false, error: '消息内容不能为空' }
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      const scoped = get().getActiveScopedData()
+      if (!profile?.hubId || !session || !scoped) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+
+      // If server is marked offline, enqueue into this (hubId, accountId)'s isolated offline outbox
+      if (profile.connectionState === 'offline') {
+        get().enqueueOfflineMessage({
+          conversationId,
+          text: cleanText,
+          replyToMessageId,
+          mentions,
+          reason: '服务器当前离线，重连后将使用幂等键自动补发'
+        })
+        return { ok: true, queued: true }
+      }
+
+      // Check if conversation or explicit mentions target an offline desktop local execution node
+      const conv = scoped.conversationsById[conversationId]
+      const targetRoutes: BotRouteTuple[] =
+        mentions && mentions.length > 0
+          ? [...mentions]
+          : conv?.kind === 'dm'
+            ? conv.participants
+                .filter((p) => p.kind === 'bot' && p.route)
+                .map((p) => p.route!)
+            : []
+
+      const offlineLocalRoutes = targetRoutes.filter((route) => {
+        const dirBot = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))
+        if (!dirBot || dirBot.locality !== 'desktop_local_node') return false
+        const node = scoped.nodes.find((n) => n.nodeId === dirBot.executionNodeId)
+        return !node || node.status !== 'online'
+      })
+
+      if (offlineLocalRoutes.length > 0 && offlineLocalRoutes.length === targetRoutes.length) {
+        // Call real Hub `/dispatch` endpoint so we surface authentic server `503 EXECUTION_NODE_OFFLINE`!
+        try {
+          await runAuthed((auth) =>
+            dispatchToHubBots(auth, conversationId, {
+              targetRoutes: offlineLocalRoutes,
+              text: cleanText,
+              failOnAllOffline: true
+            })
+          )
+        } catch (err) {
+          if (err instanceof HubClientError && err.code === 'EXECUTION_NODE_OFFLINE') {
+            const firstRoute = offlineLocalRoutes[0]!
+            const dirBot = scoped.bots.find(
+              (b) => buildBotRouteKey(b.route) === buildBotRouteKey(firstRoute)
+            )
+            const node = scoped.nodes.find((n) => n.nodeId === dirBot?.executionNodeId)
+            updateScopeData(hubId, accountId, (prev) => ({
+              ...prev,
+              offlineNodeAlert: {
+                conversationId,
+                route: firstRoute,
+                nodeName: node?.displayName ?? 'Desktop',
+                code: 'EXECUTION_NODE_OFFLINE',
+                message: err.friendlyMessage,
+                pendingText: cleanText,
+                occurredAtMs: Date.now()
+              }
+            }))
+            pushNotice('warning', `503 EXECUTION_NODE_OFFLINE：${err.friendlyMessage}`)
+            return { ok: false, error: err.friendlyMessage, code: 'EXECUTION_NODE_OFFLINE' }
+          }
+          if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
+            get().enqueueOfflineMessage({
+              conversationId,
+              text: cleanText,
+              replyToMessageId,
+              mentions,
+              reason: '网络中断，已加入本机隔离离线队列'
+            })
+            return { ok: true, queued: true }
+          }
+        }
+      }
+
+      const idem = createIdempotencyKey('msg')
+      try {
+        const posted = await runAuthed((auth) =>
+          postHubMessage(auth, conversationId, {
+            text: cleanText,
+            replyToMessageId,
+            mentions,
+            idempotencyKey: idem
+          })
+        )
+        updateScopeData(hubId, accountId, (prev) => {
+          const list = prev.messagesByConversationId[conversationId] ?? []
+          const exists = list.some((m) => m.messageId === posted.data.messageId)
+          return {
+            ...prev,
+            offlineNodeAlert: null,
+            messagesByConversationId: {
+              ...prev.messagesByConversationId,
+              [conversationId]: exists ? list : [...list, posted.data]
+            },
+            previews: prev.previews.map((p) =>
+              p.conversationId === conversationId
+                ? {
+                    ...p,
+                    lastVisibleSeq: Math.max(p.lastVisibleSeq, posted.data.seq),
+                    lastMessagePreview: posted.data.text.slice(0, 120),
+                    lastMessageAuthor: posted.data.authorId,
+                    lastActivityAtMs: posted.data.createdAtMs
+                  }
+                : p
+            )
+          }
+        })
+        return { ok: true }
+      } catch (err) {
+        if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
+          get().enqueueOfflineMessage({
+            conversationId,
+            text: cleanText,
+            replyToMessageId,
+            mentions,
+            reason: '网络请求失败，已自动暂存至本机隔离离线待发队列'
+          })
+          return { ok: true, queued: true }
+        }
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '发送消息失败'
+        pushNotice('error', msg)
+        return {
+          ok: false,
+          error: msg,
+          code: err instanceof HubClientError ? err.code : undefined
+        }
+      }
+    },
+
+    enqueueOfflineMessage: ({ conversationId, text, replyToMessageId, mentions, reason }) => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      if (!profile?.hubId || !accountId) return
+      const item: OfflineOutboxItem = {
+        idempotencyKey: createIdempotencyKey('offline'),
+        conversationId,
+        kind: 'message',
+        text,
+        replyToMessageId,
+        mentions,
+        createdAtMs: Date.now(),
+        reason
+      }
+      updateScopeData(profile.hubId, accountId, (prev) => ({
+        ...prev,
+        offlineOutbox: [...prev.offlineOutbox, item],
+        offlineNodeAlert: null
+      }))
+      pushNotice('warning', `消息已存入 (${profile.hubId}, ${accountId}) 隔离离线待发队列，重连后自动补发。`)
+    },
+
+    editOfflineOutboxItem: (idempotencyKey, nextText) => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      if (!profile?.hubId || !accountId) return
+      updateScopeData(profile.hubId, accountId, (prev) => ({
+        ...prev,
+        offlineOutbox: prev.offlineOutbox.map((item) =>
+          item.idempotencyKey === idempotencyKey ? { ...item, text: nextText } : item
+        )
+      }))
+      pushNotice('info', '已更新离线待发队列草稿。')
+    },
+
+    removeOfflineOutboxItem: (idempotencyKey) => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      if (!profile?.hubId || !accountId) return
+      updateScopeData(profile.hubId, accountId, (prev) => ({
+        ...prev,
+        offlineOutbox: prev.offlineOutbox.filter((item) => item.idempotencyKey !== idempotencyKey)
+      }))
+      pushNotice('info', '已从离线待发队列撤销该条草稿。')
+    },
+
+    flushOfflineOutbox: async () => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      const scoped = get().getActiveScopedData()
+      if (!profile?.hubId || !accountId || !scoped || scoped.offlineOutbox.length === 0) {
+        return { delivered: 0, failed: 0 }
+      }
+      const hubId = profile.hubId
+      let delivered = 0
+      let failed = 0
+      const remaining: OfflineOutboxItem[] = []
+
+      for (const item of scoped.offlineOutbox) {
+        try {
+          const posted = await runAuthed((auth) =>
+            postHubMessage(auth, item.conversationId, {
+              text: item.text,
+              replyToMessageId: item.replyToMessageId,
+              mentions: item.mentions,
+              idempotencyKey: item.idempotencyKey
+            })
+          )
+          delivered += 1
+          updateScopeData(hubId, accountId, (prev) => {
+            const list = prev.messagesByConversationId[item.conversationId] ?? []
+            const exists = list.some((m) => m.messageId === posted.data.messageId)
+            return {
+              ...prev,
+              messagesByConversationId: {
+                ...prev.messagesByConversationId,
+                [item.conversationId]: exists ? list : [...list, posted.data]
+              }
+            }
+          })
+        } catch {
+          failed += 1
+          remaining.push(item)
+        }
+      }
+
+      updateScopeData(hubId, accountId, (prev) => ({
+        ...prev,
+        offlineOutbox: remaining
+      }))
+      return { delivered, failed }
+    },
+
+    editMessage: async (conversationId, messageId, nextText, expectedVersion) => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      if (!profile?.hubId || !accountId) return false
+      try {
+        const res = await runAuthed((auth) =>
+          editHubMessage(auth, conversationId, messageId, { text: nextText, expectedVersion })
+        )
+        updateScopeData(profile.hubId, accountId, (prev) => ({
+          ...prev,
+          messagesByConversationId: {
+            ...prev.messagesByConversationId,
+            [conversationId]: (prev.messagesByConversationId[conversationId] ?? []).map((m) =>
+              m.messageId === messageId ? res.data : m
+            )
+          }
+        }))
+        pushNotice('success', `消息已更新至 v${res.data.version}`)
+        return true
+      } catch (err) {
+        pushNotice('error', err instanceof HubClientError ? err.friendlyMessage : '编辑消息失败')
+        return false
+      }
+    },
+
+    deleteMessage: async (conversationId, messageId) => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      if (!profile?.hubId || !accountId) return false
+      try {
+        const res = await runAuthed((auth) => deleteHubMessage(auth, conversationId, messageId))
+        updateScopeData(profile.hubId, accountId, (prev) => ({
+          ...prev,
+          messagesByConversationId: {
+            ...prev.messagesByConversationId,
+            [conversationId]: (prev.messagesByConversationId[conversationId] ?? []).map((m) =>
+              m.messageId === messageId ? res.data : m
+            )
+          }
+        }))
+        pushNotice('info', '消息已撤回并执行服务端物理擦除。')
+        return true
+      } catch (err) {
+        pushNotice('error', err instanceof HubClientError ? err.friendlyMessage : '撤回消息失败')
+        return false
+      }
+    },
+
+    dispatchRichCardAction: async (envelope, request) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      if (envelope.platformId === 'claude') {
+        const msg = 'Claude 未开放原生写回通道，已拒绝降级为纯文本伪造，请通过原生网页链接继续操作。'
+        pushNotice('warning', msg)
+        return { ok: false, error: msg }
+      }
+
+      const summary = buildRichReceiptSummary(request)
+      const receipt: HubRichActionReceipt = {
+        kind: 'botark-rich-receipt',
+        envelopeId: envelope.envelopeId,
+        actionId: request.actionId,
+        idempotencyKey: request.idempotencyKey,
+        routeKey: buildBotRouteKey(envelope),
+        summary,
+        respondedAtMs: Date.now(),
+        actorDeviceId: session.deviceId
+      }
+      const receiptText = formatRichReceiptMessage(receipt)
+
+      if (profile.connectionState === 'offline') {
+        const item: OfflineOutboxItem = {
+          idempotencyKey: request.idempotencyKey,
+          conversationId: envelope.conversationId,
+          kind: 'rich_action',
+          text: receiptText,
+          richEnvelopeId: envelope.envelopeId,
+          richActionSummary: summary,
+          createdAtMs: Date.now(),
+          reason: '服务器离线，交互回传已暂存为离线待发草稿（可撤销）'
+        }
+        updateScopeData(profile.hubId, session.accountId, (prev) => ({
+          ...prev,
+          offlineOutbox: [
+            ...prev.offlineOutbox.filter((x) => x.richEnvelopeId !== envelope.envelopeId),
+            item
+          ]
+        }))
+        pushNotice('warning', `富交互动作已暂存离线队列：${summary}`)
+        return { ok: true, queued: true }
+      }
+
+      try {
+        const posted = await runAuthed((auth) =>
+          postHubMessage(auth, envelope.conversationId, {
+            text: receiptText,
+            idempotencyKey: request.idempotencyKey
+          })
+        )
+        updateScopeData(profile.hubId, session.accountId, (prev) => {
+          const list = prev.messagesByConversationId[envelope.conversationId] ?? []
+          const exists = list.some((m) => m.messageId === posted.data.messageId)
+          return {
+            ...prev,
+            messagesByConversationId: {
+              ...prev.messagesByConversationId,
+              [envelope.conversationId]: exists ? list : [...list, posted.data]
+            }
+          }
+        })
+        pushNotice('success', `已回传富交互卡片动作：${summary}`)
+        return { ok: true }
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '回传交互卡片动作失败'
+        pushNotice('error', msg)
+        return { ok: false, error: msg }
+      }
+    },
+
+    switchCollaborationMode: async (mode, workspaceId) => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      if (!profile?.hubId || !accountId) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      const hubId = profile.hubId
+      try {
+        const res = await runAuthed((auth) =>
+          updateWorkspaceMembership(auth, {
+            workspaceMode: mode,
+            workspaceId: mode === 'shared_workspace' ? (workspaceId ?? 'ws-boardroom-alpha') : null
+          })
+        )
+        updateScopeData(hubId, accountId, (prev) => ({
+          ...prev,
+          policy: res.policy,
+          lastCollaborationImpact: res.impact
+        }))
+        await get().syncActiveHub()
+        pushNotice(
+          mode === 'isolated_account' ? 'warning' : 'success',
+          mode === 'isolated_account'
+            ? `已切换为「隔离账号」：撤权跨账号群聊 ${res.impact.revokedGroupConversationIds.length}、委派 ${res.impact.revokedDelegationIds.length}、联系人授权 ${res.impact.revokedGrantIds.length}，原私聊零迁移。`
+            : `已切换为「共享协作空间」（${res.policy.workspaceId ?? 'ws-boardroom-alpha'}），同空间授权账号 Bot 已按四元组可见。`
+        )
+        return { ok: true, impact: res.impact }
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '切换账号协作模式失败'
+        pushNotice('error', msg)
+        return { ok: false, error: msg }
+      }
+    },
+
+    createDelegation: async ({ sourceConversationId, targetRoute, instruction }) => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      if (!profile?.hubId || !accountId) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      try {
+        const res = await runAuthed((auth) =>
+          createHubDelegation(auth, {
+            sourceConversationId,
+            targetRoute,
+            instruction
+          })
+        )
+        await get().syncActiveHub()
+        pushNotice(
+          res.delegation.status === 'queued' ? 'warning' : 'success',
+          res.delegation.status === 'queued'
+            ? `委派已排队（目标节点离线）：${res.delegation.targetDisplayName} · ${res.delegation.targetAccountAlias}`
+            : `已通过四元组向「${res.delegation.targetDisplayName} (${res.delegation.targetAccountAlias})」完成委派`
+        )
+        return { ok: true, delegation: res.delegation }
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '发起跨 Bot 委派失败'
+        pushNotice('error', msg)
+        return { ok: false, error: msg }
+      }
+    },
+
+    testBotDispatch: async (conversationId, targetRoute, text) => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      const scoped = get().getActiveScopedData()
+      if (!profile?.hubId || !accountId || !scoped) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      try {
+        const res = await runAuthed((auth) =>
+          dispatchToHubBots(auth, conversationId, {
+            targetRoutes: [targetRoute],
+            text,
+            failOnAllOffline: true
+          })
+        )
+        pushNotice('success', `路由校验通过：已直连 ${res.receipts[0]?.displayName ?? targetRoute.botId}（${res.receipts[0]?.deliveryStatus ?? 'routed_cloud'}）`)
+        return { ok: true, receipts: res.receipts }
+      } catch (err) {
+        if (err instanceof HubClientError && err.code === 'EXECUTION_NODE_OFFLINE') {
+          const dirBot = scoped.bots.find(
+            (b) => buildBotRouteKey(b.route) === buildBotRouteKey(targetRoute)
+          )
+          const node = scoped.nodes.find((n) => n.nodeId === dirBot?.executionNodeId)
+          updateScopeData(profile.hubId, accountId, (prev) => ({
+            ...prev,
+            offlineNodeAlert: {
+              conversationId,
+              route: targetRoute,
+              nodeName: node?.displayName ?? 'Desktop',
+              code: 'EXECUTION_NODE_OFFLINE',
+              message: err.friendlyMessage,
+              pendingText: text,
+              occurredAtMs: Date.now()
+            }
+          }))
+          pushNotice('warning', `503 EXECUTION_NODE_OFFLINE：${err.friendlyMessage}`)
+          return { ok: false, error: err.friendlyMessage, code: 'EXECUTION_NODE_OFFLINE' }
+        }
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '派发测试失败'
+        pushNotice('error', msg)
+        return { ok: false, error: msg, code: err instanceof HubClientError ? err.code : undefined }
+      }
+    },
+
+    dismissOfflineNodeAlert: () => {
+      const profile = get().getActiveProfile()
+      const accountId = get().activeAccountId
+      if (!profile?.hubId || !accountId) return
+      updateScopeData(profile.hubId, accountId, (prev) => ({
+        ...prev,
+        offlineNodeAlert: null
+      }))
+    },
+
+    clearNotice: () => set({ notice: null })
+  }
+})
