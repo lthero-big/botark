@@ -1,4 +1,4 @@
-import { testDoc, findAll } from '@/components/chat/_stage4aTestDom'
+import { testDoc, clickNode, findAll } from '@/components/chat/_stage4aTestDom'
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -333,14 +333,28 @@ describe('RHEA-654 #14 Discoverable Bot Friend Network & Controlled Delegation',
         currentBotRouteKey: SAMPLE_BOTS[0]!.routeKey
       })
     )
-    expect(sharedContainer.textContent).toContain('呼叫协作好友')
-    expect(sharedContainer.textContent).toContain('@Architect')
+    // Default collapsed quiet trigger (RHEA-657 unslop-ui design)
+    expect(sharedContainer.textContent).toContain('手动协作')
+    const toggleBtn = findAll(
+      sharedContainer,
+      (n) => n.getAttribute('data-testid') === 'toggle-friend-picker-btn'
+    )[0]
+    expect(toggleBtn).toBeDefined()
+
+    // Expand friend picker -> cross-account friend visible with disambiguation alias
+    act(() => {
+      clickNode(toggleBtn!)
+    })
+    expect(
+      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === 'friend-network-picker')
+    ).toHaveLength(1)
+    expect(sharedContainer.textContent).toContain('Architect')
     expect(sharedContainer.textContent).toContain('合作号')
     expect(
-      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === `quick-friend-chip-${ACC_B}-bot-grok-1`)
+      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === `picker-friend-${ACC_B}-bot-grok-1`)
     ).toHaveLength(1)
 
-    // Switch policy to isolated_account -> cross-account friend chip disappears immediately!
+    // Switch policy to isolated_account -> cross-account friend disappears immediately!
     act(() => {
       useHubConnectionStore.setState({
         scopedData: {
@@ -353,8 +367,12 @@ describe('RHEA-654 #14 Discoverable Bot Friend Network & Controlled Delegation',
       })
     })
     expect(
-      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === `quick-friend-chip-${ACC_B}-bot-grok-1`)
+      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === `picker-friend-${ACC_B}-bot-grok-1`)
     ).toHaveLength(0)
-    expect(sharedContainer.textContent).toContain('隔离账号模式')
+    expect(
+      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === 'friend-bar-isolated-pill')
+    ).toHaveLength(1)
+    expect(sharedContainer.textContent).toContain('隔离账号')
+    expect(sharedContainer.textContent).toContain('当前为隔离账号，跨账号 Bot 不可见。')
   })
 })

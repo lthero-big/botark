@@ -447,7 +447,7 @@ describe('WorkspaceCanvas Decision Inbox integration', () => {
     ])
 
     // No other NeedsYou items exist, yet decision cards render above the empty-state conditional.
-    expect(needsYouSection.textContent).not.toContain("You're all caught up")
+    expect(needsYouSection.textContent).not.toContain('Nothing needs attention')
     // Legacy approval NeedsYouCard would render each title a second time.
     expect(countOccurrences(needsYouSection.textContent, 'Allow command: git push')).toBe(1)
     expect(countOccurrences(needsYouSection.textContent, 'Share with github.com?')).toBe(1)
@@ -516,7 +516,7 @@ describe('WorkspaceCanvas Decision Inbox integration', () => {
       'hermes:acct-bot_hermes:req_h1',
       'muse-sentinel:acct-bot_muse:appr_m1'
     ])
-    expect(needsYouSection.textContent).not.toContain("You're all caught up")
+    expect(needsYouSection.textContent).not.toContain('Nothing needs attention')
     expect(countOccurrences(needsYouSection.textContent, 'Allow command: git push')).toBe(1)
     expect(countOccurrences(needsYouSection.textContent, 'Share with github.com?')).toBe(1)
     expect(countOccurrences(needsYouSection.textContent, 'Grok tool confirmation')).toBe(1)
@@ -529,7 +529,7 @@ describe('WorkspaceCanvas Decision Inbox integration', () => {
     await mountCanvas()
 
     const grokOnlySection = findSection(host, 'Needs you')
-    expect(grokOnlySection.textContent).not.toContain("You're all caught up")
+    expect(grokOnlySection.textContent).not.toContain('Nothing needs attention')
     expect(countOccurrences(grokOnlySection.textContent, 'Grok tool confirmation')).toBe(1)
     expect(countOccurrences(grokOnlySection.textContent, 'Cue action confirmation')).toBe(1)
   })
@@ -543,7 +543,7 @@ describe('WorkspaceCanvas Decision Inbox integration', () => {
     await mountCanvas()
 
     const needsYouSection = findSection(host, 'Needs you')
-    expect(needsYouSection.textContent).toContain("You're all caught up")
+    expect(needsYouSection.textContent).toContain('Nothing needs attention')
     expect(allNodes(needsYouSection).some((node) => node.attributes?.['data-decision-id'])).toBe(false)
   })
 
