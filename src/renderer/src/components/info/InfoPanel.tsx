@@ -88,6 +88,8 @@ import { ProxySection } from '@/components/muse/ProxySection'
 import { QuotaSection } from '@/components/muse/QuotaSection'
 import { SchedulesSection } from '@/components/muse/SchedulesSection'
 import { SessionsSection } from '@/components/muse/SessionsSection'
+import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
+import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { IconButton } from '@/components/ui/IconButton'
@@ -95,7 +97,7 @@ import { InlineEdit } from '@/components/ui/InlineEdit'
 import { useGlide } from '@/hooks/useGlide'
 import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
-import { getOfficialHttpsUrl, resolveExecutionBadge } from '@/lib/platformCapabilities'
+import { getOfficialHttpsUrl } from '@/lib/platformCapabilities'
 import { getBotAccounts } from '@/lib/selectors'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
@@ -113,37 +115,57 @@ import {
 } from './platformInspector'
 import { t } from '@/lib/i18n'
 
-const STATUS_LABEL: Record<string, string> = {
-  online: 'Online',
-  busy: 'Busy',
-  attention: 'Needs attention',
-  offline: 'Offline',
-  error: 'Error'
-}
-const STATUS_DOT: Record<string, string> = {
-  online: 'bg-status-online',
-  busy: 'bg-status-attention',
-  attention: 'bg-status-attention',
-  offline: 'bg-ink-muted',
-  error: 'bg-status-error'
+function resolveInspectorBotAvailability(
+  bot: Bot,
+  account: BotAccount | undefined,
+  hubScope: ReturnType<ReturnType<typeof useHubConnectionStore.getState>['getActiveScopedData']>
+) {
+  const hubNodes = hubScope?.nodes ?? []
+  const matchedHubBot = hubScope?.bots.find(
+    (entry) =>
+      entry.routeKey === bot.id ||
+      (entry.providerId === bot.platformId && entry.route.accountId === bot.activeAccountId)
+  )
+  if (matchedHubBot) {
+    return resolveHubBotAvailability({
+      bot: matchedHubBot,
+      nodes: hubNodes
+    })
+  }
+  const providerAuthState =
+    account?.status === 'online' || account?.status === 'busy'
+      ? 'authenticated'
+      : account?.status === 'error'
+        ? 'error'
+        : 'unauthenticated'
+  const onlineNode = hubNodes.find((n) => n.status === 'online')
+  const anyNode = onlineNode ?? hubNodes[0]
+  return resolveBotAvailability({
+    providerId: bot.platformId,
+    providerAuthState,
+    nodeHealth: isElectron ? 'online' : anyNode ? anyNode.status : 'offline',
+    nodeId: anyNode?.nodeId,
+    nodeDisplayName: anyNode?.displayName,
+    nodeOfflineReason: anyNode?.offlineReason,
+    lastHeartbeatAtMs: isElectron ? Date.now() : anyNode?.lastHeartbeatAtMs ?? null
+  })
 }
 
-/** Compact header row: avatar (click: appearance editor), name (click: rename), status, platform & execution locality badge. */
+/** Compact header row: avatar (click: appearance editor), name (click: rename), orthogonal status & platform. */
 function BotHero({ bot, account }: { bot: Bot; account?: BotAccount }) {
   const renameBot = useBotStore((s) => s.renameBot)
   const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
   const typing = useBotStore((s) => s.typing[bot.id] === true)
-  const hubNodes = useHubConnectionStore((s) => s.getActiveScopedData()?.nodes)
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
   const [editing, setEditing] = useState(false)
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
   const inspector = getPlatformInspector(bot.platformId)
-  const status = account?.status ?? 'offline'
-  const execBadge = resolveExecutionBadge({
-    platformId: bot.platformId,
-    isElectron,
-    accountStatus: status,
-    nodes: hubNodes
-  })
+  const availability = resolveInspectorBotAvailability(bot, account, hubScope)
+  const avatarStatus = availability.isAvailable
+    ? account?.status === 'busy'
+      ? 'busy'
+      : 'online'
+    : 'offline'
 
   return (
     <div className="flex items-center gap-3 px-4 pb-3" data-testid="info-panel-bot-hero">
@@ -162,8 +184,8 @@ function BotHero({ bot, account }: { bot: Bot; account?: BotAccount }) {
             avatarShape={bot.avatarShape}
             avatarColor={bot.avatarColor}
             platformId={bot.platformId}
-            status={status}
-            isWorking={typing}
+            status={avatarStatus}
+            isWorking={availability.isAvailable && typing}
             followPointer
             size="md"
             ringClassName="ring-main"
@@ -183,21 +205,14 @@ function BotHero({ bot, account }: { bot: Bot; account?: BotAccount }) {
         ) : (
           <p className="truncate text-[15px] leading-5 font-semibold tracking-tight text-ink">{bot.name}</p>
         )}
-        <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px] text-ink-secondary">
-          <span aria-hidden className={cn('size-1.5 shrink-0 rounded-full', STATUS_DOT[status] ?? 'bg-ink-muted')} />
-          <span className="shrink-0">{t(STATUS_LABEL[status] ?? status)}</span>
+        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px] text-ink-secondary">
+          <BotAvailabilityBadge
+            resolution={availability}
+            variant="inline"
+            testId="info-panel-exec-badge"
+          />
           <span className="truncate text-ink-muted">· {inspector.displayName}</span>
-          <span
-            data-testid="info-panel-exec-badge"
-            title={execBadge.detail}
-            className={cn(
-              'inline-flex shrink-0 items-center rounded-full px-1.5 py-0.2 text-[10px] leading-4 font-medium',
-              execBadge.toneClass
-            )}
-          >
-            {execBadge.label}
-          </span>
-        </p>
+        </div>
       </div>
       <div className="flex shrink-0 items-center gap-0.5">
         <IconButton
@@ -364,18 +379,13 @@ function OpenInfoPanel({
   const updateNotes = useBotStore((s) => s.updateNotes)
   const openHubOpsDrawer = useUnifiedSurfaceStore((s) => s.openHubOpsDrawer)
   const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
-  const hubNodes = useHubConnectionStore((s) => s.getActiveScopedData()?.nodes)
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
   const coordinationRoomId = useRooms((s) => s.rooms.find((r) => r.coordinatorId === bot.id)?.id)
   const inspector = getPlatformInspector(bot.platformId)
   const activeTab = resolveInspectorTab(bot.platformId, requestedTab)
   const activeTabLabel = inspector.tabs.find((item) => item.id === activeTab)?.label ?? 'Overview'
   const officialUrl = getOfficialHttpsUrl(bot.platformId)
-  const execBadge = resolveExecutionBadge({
-    platformId: bot.platformId,
-    isElectron,
-    accountStatus: activeAccount?.status,
-    nodes: hubNodes
-  })
+  const availability = resolveInspectorBotAvailability(bot, activeAccount, hubScope)
 
   return (
     <>
@@ -523,12 +533,10 @@ function OpenInfoPanel({
               <Section title={desktopCopy('执行位置与同步', 'Execution & Sync')}>
                 <div className="space-y-2 text-[12px]">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-ink-muted">{desktopCopy('执行位置', 'Locality')}</span>
-                    <span className={cn('rounded-full px-2 py-0.5 text-[10.5px] font-medium', execBadge.toneClass)}>
-                      {execBadge.label}
-                    </span>
+                    <span className="text-ink-muted">{desktopCopy('执行状态', 'Availability')}</span>
+                    <BotAvailabilityBadge resolution={availability} variant="inline" />
                   </div>
-                  <p className="text-[11.5px] leading-relaxed text-ink-secondary">{execBadge.detail}</p>
+                  <p className="text-[11.5px] leading-relaxed text-ink-secondary">{availability.detail}</p>
                   {hubProfile?.hubId && (
                     <p className="truncate font-mono text-[10.5px] text-ink-muted">
                       Hub: {hubProfile.displayName} ({hubProfile.hubId})
