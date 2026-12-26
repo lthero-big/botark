@@ -240,6 +240,8 @@ export interface ChatMessage {
   widgets?: ChatOptionWidget[]
   /** Read-only shopping/maps/html/slides or interactive Grok form widgets. */
   richWidgets?: ChatRichWidget[]
+  /** Unified cross-provider versioned rich interactive envelopes (RHEA-631 / Stage 4C). */
+  richEnvelopes?: import('@shared/richMessage').RichMessageEnvelope[]
   /** Live / completed tool calls for this assistant turn. */
   tools?: ChatToolCall[]
   /** Inbound image/file parts (not the same as user AttachmentMeta). */

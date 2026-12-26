@@ -1,4 +1,4 @@
-import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useCallback, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
@@ -12,7 +12,6 @@ import {
   ExternalLink,
   FileText,
   Globe,
-  KeyRound,
   ListTree,
   Loader2,
   Maximize2,
@@ -21,6 +20,13 @@ import {
   Wrench
 } from 'lucide-react'
 import type { DsBotSecretRequestView } from '@shared/ipc'
+import {
+  isSafeActionUrl,
+  mapLegacyWidgetToEnvelope,
+  type EnvelopeScopeContext,
+  type LegacyWidgetInput,
+  type RichMessagePlatformId
+} from '@shared/richMessage'
 import { DsBotSecretRequestCard } from '@/components/dsbot/DsBotSecretCard'
 import { resolveBotIdentity, type ResolvedBotIdentity } from '@/lib/botIdentity'
 import { cn } from '@/lib/cn'
@@ -33,16 +39,15 @@ import {
   resolveLongMessageDisplayState
 } from '@/lib/longMessageReading'
 import { platformIcon } from '@/lib/platformIcons'
-import { useAccountIdentityStore } from '@/store/accountIdentityStore'
+import { toBotIdentityBadge } from '@/services/desktopRichActionBridge'
+import { DEFAULT_LOCAL_HUB_ID, useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import { SEND_STILL_PENDING_TEXT } from '@/store/delivery'
 import { readingMessageKey, useReadingPrefsStore } from '@/store/readingPrefsStore'
 import type { Bot, ChatMessage, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
 import { getBridge } from '@/lib/bridge'
 import { ArkExportDocSvg, ArkHandoffCurveSvg, ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
-import { ConnectorIcon } from '@/components/ui/ConnectorIcon'
-import { SwitchPill } from '@/components/ui/Controls'
-import { Select } from '@/components/ui/Select'
+import { DesktopRichCardHost } from './DesktopRichCardHost'
 import { MarkdownText } from './MarkdownText'
 import { getMessageMedia, MediaPreview, UserAttachmentItem, WorkspaceImage } from './MediaPreview'
 import type { NativeDocumentTarget } from './NativeDocumentDialog'
@@ -174,17 +179,43 @@ function ToolChips({ tools }: { tools: ChatToolCall[] }) {
   )
 }
 
+function buildEnvelopeScopeContext(params: {
+  botMeta?: Bot
+  resolvedIdentity?: ResolvedBotIdentity
+  botId: string
+  accountId: string
+  messageId: string
+  createdAt?: number
+}): EnvelopeScopeContext {
+  const platformId = (params.resolvedIdentity?.platformId ??
+    params.botMeta?.platformId ??
+    'meta-muse') as RichMessagePlatformId
+  return {
+    hubId: params.resolvedIdentity?.hubId ?? DEFAULT_LOCAL_HUB_ID,
+    accountId: params.accountId,
+    botId: params.botId,
+    platformId,
+    conversationId: params.botId,
+    sessionId: params.botMeta?.activeSessionId,
+    messageId: params.messageId,
+    botIdentity: toBotIdentityBadge(params.botMeta, params.resolvedIdentity),
+    nowMs: params.createdAt
+  }
+}
+
 function RichWidgets({
   widgets,
   botId,
   accountId,
   messageId,
+  scopeCtx,
   onOpenDoc
 }: {
   widgets: ChatRichWidget[]
   botId: string
   accountId: string
   messageId: string
+  scopeCtx: EnvelopeScopeContext
   onOpenDoc: (target: NativeDocumentTarget) => void
 }) {
   useDesktopLocale()
@@ -192,7 +223,7 @@ function RichWidgets({
   if (!widgets.length) return null
   return (
     <ul className="mb-1.5 flex max-w-[85%] flex-col gap-2" aria-label={t('Widgets')}>
-      {widgets.map((w) => {
+      {widgets.map((w, idx) => {
         if (w.kind === 'shopping_results' || w.kind === 'shopping_results_v2') {
           return (
             <li key={w.widgetId} className="rounded-xl border border-line bg-surface p-2.5 shadow-soft">
@@ -200,7 +231,7 @@ function RichWidgets({
               <ul className="flex flex-col gap-1.5">
                 {w.products.slice(0, 8).map((p, i) => (
                   <li key={`${p.name}-${i}`} className="flex gap-2 text-[12px]">
-                    {p.imageUrl ? (
+                    {p.imageUrl && isSafeActionUrl(p.imageUrl, scopeCtx.platformId) ? (
                       <img src={p.imageUrl} alt="" className="size-10 rounded-md object-cover" />
                     ) : null}
                     <span className="min-w-0">
@@ -209,14 +240,20 @@ function RichWidgets({
                         {[p.price, p.retailer].filter(Boolean).join(' · ')}
                       </span>
                       {p.url ? (
-                        <a
-                          href={p.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-accent-600 underline-offset-2 hover:underline"
-                        >
-                          {t('Open link')}
-                        </a>
+                        isSafeActionUrl(p.url, scopeCtx.platformId) ? (
+                          <a
+                            href={p.url}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            className="text-accent-600 underline-offset-2 hover:underline"
+                          >
+                            {t('Open link')}
+                          </a>
+                        ) : (
+                          <span data-blocked-unsafe-url className="text-[11px] text-ink-muted">
+                            {desktopCopy('已拦截不安全链接', 'Blocked unsafe link')}
+                          </span>
+                        )
                       ) : null}
                     </span>
                   </li>
@@ -288,7 +325,7 @@ function RichWidgets({
               <ul className="flex flex-col gap-1.5 text-[12px]">
                 {w.listings.slice(0, 12).map((l) => (
                   <li key={l.id} className="flex gap-2">
-                    {l.imageUrl ? (
+                    {l.imageUrl && isSafeActionUrl(l.imageUrl, scopeCtx.platformId) ? (
                       <img src={l.imageUrl} alt="" className="size-10 rounded-md object-cover" />
                     ) : null}
                     <span className="min-w-0">
@@ -299,14 +336,20 @@ function RichWidgets({
                           .join(' · ')}
                       </span>
                       {l.url ? (
-                        <a
-                          href={l.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-accent-600 underline-offset-2 hover:underline"
-                        >
-                          {t('Open link')}
-                        </a>
+                        isSafeActionUrl(l.url, scopeCtx.platformId) ? (
+                          <a
+                            href={l.url}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            className="text-accent-600 underline-offset-2 hover:underline"
+                          >
+                            {t('Open link')}
+                          </a>
+                        ) : (
+                          <span data-blocked-unsafe-url className="text-[11px] text-ink-muted">
+                            {desktopCopy('已拦截不安全链接', 'Blocked unsafe link')}
+                          </span>
+                        )
                       ) : null}
                     </span>
                   </li>
@@ -381,119 +424,52 @@ function RichWidgets({
           )
         }
         if (w.kind === 'image_options') {
+          const envelope = mapLegacyWidgetToEnvelope(w as unknown as LegacyWidgetInput, scopeCtx)
           return (
-            <li key={w.widgetId} className="rounded-xl border border-line bg-surface p-2.5 shadow-soft">
-              <p className="mb-1.5 text-[12px] font-medium text-ink-secondary">
-                {t('Image options')}
-                {w.multiSelect ? ` · ${t('Multi-select')}` : ''}
-              </p>
-              <ul className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                {w.images.slice(0, 12).map((img, i) => {
-                  const picked =
-                    (w.selectedPath && w.selectedPath === img.path) ||
-                    (w.selectedIndices && w.selectedIndices.includes(i))
-                  return (
-                    <li
-                      key={`${img.path}-${i}`}
-                      className={
-                        picked
-                          ? 'overflow-hidden rounded-lg border-2 border-accent-600 bg-accent-50'
-                          : 'overflow-hidden rounded-lg border border-line bg-surface-muted'
-                      }
-                      title={img.path}
-                    >
-                      <WorkspaceImage
-                        part={{
-                          kind: 'image',
-                          path: img.path,
-                          name: img.path.split('/').pop() || img.path,
-                          imageId: img.imageId
-                        }}
-                        accountId={accountId}
-                      />
-                    </li>
-                  )
-                })}
-              </ul>
+            <li key={w.widgetId} className="flex flex-col gap-2">
+              <div className="rounded-xl border border-line bg-surface p-2.5 shadow-soft">
+                <p className="mb-1.5 text-[12px] font-medium text-ink-secondary">
+                  {t('Image options')}
+                  {w.multiSelect ? ` · ${t('Multi-select')}` : ''}
+                </p>
+                <ul className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                  {w.images.slice(0, 12).map((img, i) => {
+                    const picked =
+                      (w.selectedPath && w.selectedPath === img.path) ||
+                      (w.selectedIndices && w.selectedIndices.includes(i))
+                    return (
+                      <li
+                        key={`${img.path}-${i}`}
+                        className={
+                          picked
+                            ? 'overflow-hidden rounded-lg border-2 border-accent-600 bg-accent-50'
+                            : 'overflow-hidden rounded-lg border border-line bg-surface-muted'
+                        }
+                        title={img.path}
+                      >
+                        <WorkspaceImage
+                          part={{
+                            kind: 'image',
+                            path: img.path,
+                            name: img.path.split('/').pop() || img.path,
+                            imageId: img.imageId
+                          }}
+                          accountId={accountId}
+                        />
+                      </li>
+                    )
+                  })}
+                </ul>
+              </div>
+              <DesktopRichCardHost envelope={envelope} onOpenDoc={onOpenDoc} />
             </li>
           )
         }
         if (w.kind === 'text_with_button') {
+          const envelope = mapLegacyWidgetToEnvelope(w as unknown as LegacyWidgetInput, scopeCtx)
           return (
-            <li key={w.widgetId} className="rounded-xl border border-line bg-surface p-3 shadow-soft">
-              {w.text ? (
-                <div className="mb-2 text-[13px] leading-5 text-ink">
-                  <MarkdownText text={w.text} />
-                </div>
-              ) : null}
-              {w.buttons.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {w.buttons.map((b, i) => {
-                    const harkProvider = b.command?.startsWith('hark:connect:')
-                      ? b.command.slice('hark:connect:'.length).trim()
-                      : undefined
-                    if (b.url) {
-                      return (
-                        <a
-                          key={`${b.label}-${i}`}
-                          href={b.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded-full bg-accent-600 px-3 py-1 text-[12px] font-medium text-white hover:bg-accent-700"
-                        >
-                          <ConnectorIcon id={harkProvider} name={b.label} className="size-4 border-0 bg-transparent shadow-none" />
-                          {b.label}
-                        </a>
-                      )
-                    }
-                    return (
-                      <button
-                        key={`${b.label}-${i}`}
-                        type="button"
-                        onClick={async () => {
-                          if (harkProvider && getBridge()?.hark?.rpc) {
-                            try {
-                              const res = await getBridge()!.hark!.rpc({
-                                accountId,
-                                op: 'call',
-                                method: 'POST',
-                                path: '/connectors/link-sessions',
-                                body: {
-                                  provider: harkProvider,
-                                  returnUrl: 'https://app.hark.com/settings/connected-accounts',
-                                  origin: 'chat'
-                                }
-                              })
-                              if (res.ok && res.data && typeof res.data === 'object') {
-                                const d = res.data as Record<string, unknown>
-                                const startUrl = String(d['startUrl'] ?? d['url'] ?? d['authUrl'] ?? '')
-                                if (startUrl.startsWith('http')) {
-                                  await getBridge()?.muse?.openHttps?.(startUrl)
-                                  return
-                                }
-                              }
-                              console.warn('[hark] link-sessions returned no start URL', res)
-                            } catch (err) {
-                              console.warn('[hark] link-sessions failed', err)
-                            }
-                          }
-                          // A connect button never posts "Connect <provider>" into the chat; without a
-                          // start link, open Hark's connected-accounts page instead.
-                          if (harkProvider) {
-                            await getBridge()?.muse?.openHttps?.('https://app.hark.com/settings/connected-accounts')
-                            return
-                          }
-                          void sendMessage(botId, b.actionText || b.label)
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3 py-1 text-[12px] font-medium text-ink hover:bg-hover"
-                      >
-                        <ConnectorIcon id={harkProvider ?? b.label} name={b.label} className="size-4 border-0 bg-transparent shadow-none" />
-                        {b.label}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
+            <li key={w.widgetId}>
+              <DesktopRichCardHost envelope={envelope} onOpenDoc={onOpenDoc} />
             </li>
           )
         }
@@ -509,14 +485,20 @@ function RichWidgets({
                       {it.subtitle && <span className="block truncate text-ink-muted">{it.subtitle}</span>}
                     </span>
                     {it.url ? (
-                      <a
-                        href={it.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="shrink-0 rounded-full border border-line px-2.5 py-0.5 text-[11px] text-accent-600 hover:bg-hover"
-                      >
-                        {t('Open link')}
-                      </a>
+                      isSafeActionUrl(it.url, scopeCtx.platformId) ? (
+                        <a
+                          href={it.url}
+                          target="_blank"
+                          rel="noreferrer noopener"
+                          className="shrink-0 rounded-full border border-line px-2.5 py-0.5 text-[11px] text-accent-600 hover:bg-hover"
+                        >
+                          {t('Open link')}
+                        </a>
+                      ) : (
+                        <span data-blocked-unsafe-url className="shrink-0 text-[11px] text-ink-muted">
+                          {desktopCopy('已拦截不安全链接', 'Blocked unsafe link')}
+                        </span>
+                      )
                     ) : it.sendText ? (
                       <button
                         type="button"
@@ -582,15 +564,20 @@ function RichWidgets({
                         {[h.rating && `★ ${h.rating}`, h.price, h.location].filter(Boolean).join(' · ')}
                       </span>
                     </span>
-                    {h.url && (
-                      <a
-                        href={h.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-accent-600 hover:underline"
-                      >{desktopCopy("查看 ", "View ")}<ExternalLink className="size-3" />
-                      </a>
-                    )}
+                    {h.url &&
+                      (isSafeActionUrl(h.url, scopeCtx.platformId) ? (
+                        <a
+                          href={h.url}
+                          target="_blank"
+                          rel="noreferrer noopener"
+                          className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-accent-600 hover:underline"
+                        >{desktopCopy("查看 ", "View ")}<ExternalLink className="size-3" />
+                        </a>
+                      ) : (
+                        <span data-blocked-unsafe-url className="shrink-0 text-[11px] text-ink-muted">
+                          {desktopCopy('已拦截不安全链接', 'Blocked unsafe link')}
+                        </span>
+                      ))}
                   </li>
                 ))}
               </ul>
@@ -618,13 +605,11 @@ function RichWidgets({
           )
         }
         if (w.kind === 'grok_form') {
+          const envelope = mapLegacyWidgetToEnvelope(w as unknown as LegacyWidgetInput, scopeCtx)
           return (
-            <GrokFormCard
-              key={w.widgetId}
-              widget={w}
-              botId={botId}
-              accountId={accountId}
-            />
+            <li key={w.widgetId}>
+              <DesktopRichCardHost envelope={envelope} onOpenDoc={onOpenDoc} />
+            </li>
           )
         }
         if (w.kind === 'session_card') {
@@ -638,7 +623,20 @@ function RichWidgets({
             />
           )
         }
-        return null
+        // Unknown / unsupported provider widget -> safe degradation card + one-click native link
+        const unknownInput = w as unknown as LegacyWidgetInput
+        const fallbackEnvelope = mapLegacyWidgetToEnvelope(
+          {
+            ...unknownInput,
+            widgetId: unknownInput.widgetId ?? `${messageId}_unk_${idx}`
+          },
+          scopeCtx
+        )
+        return (
+          <li key={fallbackEnvelope.envelopeId}>
+            <DesktopRichCardHost envelope={fallbackEnvelope} onOpenDoc={onOpenDoc} />
+          </li>
+        )
       })}
     </ul>
   )
@@ -779,249 +777,22 @@ function InlineMarkdownWidgetCard({
   )
 }
 
-function GrokFormCard({
+function OptionChips({
   widget,
-  botId,
-  accountId
+  scopeCtx,
+  onOpenDoc
 }: {
-  widget: Extract<ChatRichWidget, { kind: 'grok_form' }>
-  botId: string
-  accountId: string
+  widget: ChatOptionWidget
+  scopeCtx: EnvelopeScopeContext
+  onOpenDoc: (target: NativeDocumentTarget) => void
 }) {
-  useDesktopLocale()
-  const botMeta = useBotStore((s) => s.bots.find((b) => b.id === botId))
-  const [values, setValues] = useState<Record<string, string>>(() => {
-    const init: Record<string, string> = {}
-    for (const f of widget.fields) {
-      init[f.id] = f.options?.[0]?.id ?? ''
-    }
-    return init
-  })
-  const [saveToVault, setSaveToVault] = useState(widget.formKind === 'secret-request')
-  const [submitting, setSubmitting] = useState(false)
-  const [submitted, setSubmitted] = useState(Boolean(widget.submitted))
-  const [errMsg, setErrMsg] = useState<string | null>(null)
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (submitting || submitted) return
-    const grok = getBridge()?.grok
-    if (!grok?.rpc) {
-      setErrMsg(desktopCopy("Grok IPC 不可用", "Grok connection is unavailable"))
-      return
-    }
-    const agentId = botMeta?.selectedAgentId ?? ''
-    const sessionId = botMeta?.activeSessionId ?? ''
-
-    for (const f of widget.fields) {
-      if (f.required && !values[f.id]?.trim()) {
-        setErrMsg(desktopCopy("请填写必填项：{0}", "Complete the required field: {0}", [(f.label)]))
-        return
-      }
-    }
-
-    setSubmitting(true)
-    setErrMsg(null)
-    try {
-      let res: { ok: boolean; message?: string }
-      if (widget.formKind === 'messaging-card') {
-        res = await grok.rpc({
-          accountId,
-          op: 'answerMessagingCard',
-          cardId: widget.entryId,
-          version: widget.cardVersion ?? 1,
-          answer: 'SUBMIT',
-          values
-        })
-      } else if (widget.formKind === 'secret-request') {
-        const firstField = widget.fields[0]
-        const secretValue = (firstField ? values[firstField.id] : '') ?? ''
-        res = await grok.rpc({
-          accountId,
-          op: 'submitSecret',
-          agentId,
-          entryId: widget.entryId,
-          value: secretValue,
-          sessionId
-        })
-      } else {
-        res = await grok.rpc({
-          accountId,
-          op: 'submitUserForm',
-          agentId,
-          entryId: widget.entryId,
-          values,
-          saveToVault,
-          sessionId
-        })
-      }
-      if (!res.ok) {
-        setErrMsg(res.message || desktopCopy("提交失败", "Failed to submit"))
-        return
-      }
-      setSubmitted(true)
-    } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : desktopCopy("提交出错", "Couldn’t submit the form"))
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
-  const hasSecretField = widget.formKind === 'secret-request' || widget.fields.some((f) => f.secret)
-
-  return (
-    <li className="rounded-2xl border border-line bg-surface p-3.5 shadow-soft">
-      <div className="mb-2.5 flex items-start gap-2">
-        <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-accent-50 text-accent-600">
-          <KeyRound className="size-3.5" aria-hidden />
-        </span>
-        <div className="min-w-0 flex-1">
-          <p className="text-[13px] font-semibold text-ink">
-            {widget.title || (widget.formKind === 'secret-request' ? desktopCopy("提供密钥凭据", "Provide credentials") : desktopCopy("填写表单信息", "Complete the form"))}
-          </p>
-          {widget.subtitle && (
-            <p className="mt-0.5 text-[11.5px] text-ink-muted">{widget.subtitle}</p>
-          )}
-        </div>
-        {submitted && (
-          <span className="inline-flex items-center gap-1 rounded-full bg-status-online/10 px-2 py-0.5 text-[11px] font-medium text-status-online">
-            <Check className="size-3" />{desktopCopy(" 已提交", " Submitted")}</span>
-        )}
-      </div>
-
-      <form onSubmit={handleSubmit} className="flex flex-col gap-2.5">
-        {widget.fields.map((field) => (
-          <label key={field.id} className="flex flex-col gap-1 text-[12px]">
-            <span className="font-medium text-ink-secondary">
-              {field.label}
-              {field.required && <span className="ml-0.5 text-status-error">*</span>}
-            </span>
-            {field.options && field.options.length > 0 ? (
-              <Select
-                size="sm"
-                disabled={submitted || submitting}
-                value={values[field.id] ?? field.options[0]?.id ?? ''}
-                onValueChange={(next) => setValues((prev) => ({ ...prev, [field.id]: next }))}
-                options={field.options.map((opt) => ({ value: opt.id, label: opt.label }))}
-              />
-            ) : field.type === 'textarea' ? (
-              <textarea
-                rows={3}
-                disabled={submitted || submitting}
-                value={values[field.id] ?? ''}
-                placeholder={field.placeholder}
-                onChange={(e) => setValues((prev) => ({ ...prev, [field.id]: e.target.value }))}
-                className="rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-[12.5px] text-ink outline-none focus:border-accent-600 disabled:opacity-60"
-              />
-            ) : (
-              <input
-                type={field.secret ? 'password' : 'text'}
-                autoComplete="off"
-                disabled={submitted || submitting}
-                value={values[field.id] ?? ''}
-                placeholder={field.placeholder}
-                onChange={(e) => setValues((prev) => ({ ...prev, [field.id]: e.target.value }))}
-                className="rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-[12.5px] text-ink outline-none focus:border-accent-600 disabled:opacity-60"
-              />
-            )}
-          </label>
-        ))}
-
-        {hasSecretField && widget.formKind === 'user-form' && !submitted && (
-          <div className="flex items-center justify-between gap-2 rounded-xl bg-sunken/45 px-2.5 py-1.5 text-[11.5px] text-ink-secondary">
-            <span>{desktopCopy("存入安全凭据库（Secret Vault）", "Save to the secure vault")}</span>
-            <SwitchPill checked={saveToVault} onCheckedChange={setSaveToVault} />
-          </div>
-        )}
-
-        {errMsg && <p className="text-[11.5px] text-status-error">{desktopNotice(errMsg)}</p>}
-
-        {!submitted && (
-          <div className="mt-0.5 flex justify-end">
-            <button
-              type="submit"
-              disabled={submitting}
-              className="inline-flex items-center gap-1.5 rounded-full bg-accent-600 px-3.5 py-1.5 text-[12px] font-medium text-white shadow-hairline hover:bg-accent-700 disabled:opacity-50"
-            >
-              {submitting && <Loader2 className="size-3.5 animate-spin" />}
-              {submitting ? desktopCopy("提交中…", "Submitting…") : desktopCopy("提交", "Submit")}
-            </button>
-          </div>
-        )}
-      </form>
-    </li>
+  const envelope = useMemo(
+    () => mapLegacyWidgetToEnvelope(widget as unknown as LegacyWidgetInput, scopeCtx),
+    [widget, scopeCtx]
   )
-}
-
-function OptionChips({ message, widget }: { message: ChatMessage; widget: ChatOptionWidget }) {
-  useDesktopLocale()
-  const selectChatOption = useBotStore((s) => s.selectChatOption)
-  const [customOpen, setCustomOpen] = useState(false)
-  const [customText, setCustomText] = useState('')
-  const selected = widget.selectedText
-  const filled = widget.buttonStyle === 'center_aligned_filled'
-  const disabled = Boolean(selected)
-
-  const pick = (text: string, index: number) => {
-    if (disabled) return
-    void selectChatOption(message.botId, message.id, widget.widgetId, text, index)
-  }
-
   return (
-    <div className="mt-2 flex max-w-[78%] flex-col gap-2" data-muse-option-widget={widget.widgetId}>
-      <div className="flex flex-wrap gap-1.5">
-        {widget.options.map((opt, index) => {
-          const isSel = selected === opt
-          return (
-            <button
-              key={opt}
-              type="button"
-              disabled={disabled && !isSel}
-              onClick={() => pick(opt, index)}
-              className={cn(
-                'rounded-full px-3 py-1.5 text-[13px] transition-colors',
-                filled
-                  ? 'bg-accent-600 text-white hover:bg-accent-600/90'
-                  : 'border border-dashed border-line-strong bg-surface text-ink hover:bg-hover',
-                isSel && 'ring-2 ring-accent-600',
-                disabled && !isSel && 'opacity-50'
-              )}
-            >
-              {isSel ? `✓ ${opt}` : opt}
-            </button>
-          )
-        })}
-        {widget.customInputPlaceholder && !selected && (
-          <button
-            type="button"
-            onClick={() => setCustomOpen((v) => !v)}
-            className="rounded-full border border-dashed border-line-strong bg-surface px-3 py-1.5 text-[13px] text-ink-secondary hover:bg-hover"
-          >{desktopCopy("自定义…", "Custom…")}</button>
-        )}
-      </div>
-      {customOpen && !selected && (
-        <form
-          className="flex gap-1.5"
-          onSubmit={(e) => {
-            e.preventDefault()
-            const text = customText.trim()
-            if (!text) return
-            pick(text, -1)
-          }}
-        >
-          <input
-            value={customText}
-            onChange={(e) => setCustomText(e.target.value)}
-            placeholder={widget.customInputPlaceholder || desktopCopy("输入名字", "Enter Name")}
-            className="min-w-0 flex-1 rounded-full border border-line bg-surface px-3 py-1.5 text-[13px] outline-none focus:border-accent"
-            autoFocus
-          />
-          <button
-            type="submit"
-            className="rounded-full bg-accent-600 px-3 py-1.5 text-[13px] text-white"
-          >{desktopCopy("发送", "Send")}</button>
-        </form>
-      )}
+    <div className="mt-2 w-full max-w-[680px]" data-muse-option-widget={widget.widgetId}>
+      <DesktopRichCardHost envelope={envelope} onOpenDoc={onOpenDoc} />
     </div>
   )
 }
@@ -1051,6 +822,7 @@ export const MessageBubble = memo(function MessageBubble({
   const tools = secretRequests.length > 0 ? allTools.filter((tool) => tool.name !== 'request_secret') : allTools
   const media = useMemo(() => getMessageMedia(message), [message])
   const rich = (!mine && message.richWidgets) || []
+  const richEnvelopes = (!mine && message.richEnvelopes) || []
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
   const setReplyTarget = useBotStore((s) => s.setReplyTarget)
   const openWebSessionAt = useBotStore((s) => s.openWebSessionAt)
@@ -1067,6 +839,19 @@ export const MessageBubble = memo(function MessageBubble({
     if (!botMeta) return undefined
     return resolveBotIdentity(botMeta, allBots, allAccounts, identityEntries, message.accountId)
   }, [senderIdentity, botMeta, allBots, allAccounts, identityEntries, message.accountId])
+
+  const richScopeCtx = useMemo(
+    () =>
+      buildEnvelopeScopeContext({
+        botMeta,
+        resolvedIdentity,
+        botId: message.botId,
+        accountId: message.accountId,
+        messageId: message.id,
+        createdAt: message.createdAt
+      }),
+    [botMeta, resolvedIdentity, message.botId, message.accountId, message.id, message.createdAt]
+  )
 
   const globalReadingPrefs = useReadingPrefsStore((s) => s.global)
   const conversationReadingPref = useReadingPrefsStore((s) => s.conversationPrefs[message.botId])
@@ -1632,14 +1417,32 @@ export const MessageBubble = memo(function MessageBubble({
             botId={message.botId}
             accountId={message.accountId}
             messageId={message.id}
+            scopeCtx={richScopeCtx}
             onOpenDoc={openDocument}
           />
         </div>
       )}
 
-      {/* 6. Interactive option chips */}
+      {/* 5b. Unified cross-provider versioned RichMessageEnvelope cards (Stage 4C) */}
+      {!mine && richEnvelopes.length > 0 && (
+        <div
+          data-rich-envelopes-group={message.id}
+          className={cn('flex w-full max-w-[680px] flex-col gap-2', (message.text || media.length > 0 || rich.length > 0) && 'mt-2')}
+        >
+          {richEnvelopes.map((env) => (
+            <DesktopRichCardHost key={env.envelopeId} envelope={env} onOpenDoc={openDocument} />
+          ))}
+        </div>
+      )}
+
+      {/* 6. Interactive option chips (routed via RichMessageCard + RichActionRouter) */}
       {optionWidgets.map((w) => (
-        <OptionChips key={w.widgetId || w.options.join('|')} message={message} widget={w} />
+        <OptionChips
+          key={w.widgetId || w.options.join('|')}
+          widget={w}
+          scopeCtx={richScopeCtx}
+          onOpenDoc={openDocument}
+        />
       ))}
 
       {(isLastInRun || message.delivery === 'failed' || message.delivery === 'no-reply' || Boolean(message.scheduleId) || !mine) && (

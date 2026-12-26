@@ -1,27 +1,20 @@
-import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ChevronDown } from 'lucide-react'
+import { useDesktopLocale } from '@/lib/desktopCopy'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { adapterRegistry } from '@adapters/registry'
 import type { MuseApproval, MuseApprovalOption } from '@adapters/types'
 import {
-  extractApprovalMetadata,
-  isUploadApproval,
-  resolveApprovalOptions
+  isUploadApproval
 } from '@shared/museApprovals'
-import { ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
-import { Button } from '@/components/ui/Button'
-import { cn } from '@/lib/cn'
+import {
+  mapApprovalToEnvelope,
+  type RichMessagePlatformId
+} from '@shared/richMessage'
+import { resolveBotIdentity } from '@/lib/botIdentity'
 import { t } from '@/lib/i18n'
+import { toBotIdentityBadge } from '@/services/desktopRichActionBridge'
+import { DEFAULT_LOCAL_HUB_ID, useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
-
-/** Registrable domain for the "always" note: agent.qq.com → qq.com. Heuristic, display only. */
-function baseDomain(host: string): string {
-  const parts = host.split('.').filter(Boolean)
-  if (parts.length <= 2) return host
-  const sld = parts[parts.length - 2]!
-  const twoPart = ['com', 'net', 'org', 'gov', 'edu', 'co', 'ac'].includes(sld) && parts[parts.length - 1]!.length === 2
-  return parts.slice(twoPart ? -3 : -2).join('.')
-}
+import { DesktopRichCardHost } from './DesktopRichCardHost'
 
 export function formatApprovalOptionLabel(
   approval: MuseApproval,
@@ -74,130 +67,55 @@ export function formatApprovalTitle(approval: MuseApproval): string {
   return approval.title
 }
 
-/** One Sentinel card, in the conversation — mirrors the official Muse permission prompt. Never auto-decides. */
-function Card({
-  approval,
-  busy,
-  onDecide
-}: {
-  approval: MuseApproval
-  busy: boolean
-  onDecide: (option: MuseApprovalOption) => void
-}) {
-  const [open, setOpen] = useState(false)
-  const host = approval.host
-  const meta = extractApprovalMetadata(approval)
-  const options = resolveApprovalOptions(approval)
-  const description = approval.detail ?? approval.reason
-  const title = formatApprovalTitle(approval)
-  const facts: Array<[string, string]> = []
-  if (meta.filename) facts.push([t('File'), meta.filename])
-  if (host) facts.push([t('Destination'), `${meta.scheme ?? 'https'}://${host}${meta.path ?? ''}`])
-  if (meta.method) facts.push([t('Method'), meta.method])
-  if (meta.serviceName) facts.push([t('Service'), meta.serviceName])
-  if (approval.reason && approval.reason !== description) facts.push([t('Reason'), approval.reason])
-  const preview = meta.preview
-  const showDomainScopeNote =
-    Boolean(host) &&
-    options.some((o) => o.kind === 'allow_always' && (!o.scope || o.scope === 'destination_domain'))
+/** Pending platform permission requests for the bot's active account, rendered via unified RichMessageCard + RichActionRouter. */
+export type ApprovalCapablePlatformId =
+  | 'meta-muse'
+  | 'grok'
+  | 'hermes'
+  | 'cue'
+  | 'ds-bot'
+  | 'antigravity'
 
-  return (
-    <div
-      role="alertdialog"
-      aria-label={title}
-      className="mx-auto mb-2 w-full max-w-[720px] animate-step-in rounded-2xl border border-line-strong bg-surface p-3.5 shadow-card"
-    >
-      <div className="flex items-start gap-2.5">
-        <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full bg-status-attention/12 text-status-attention-ink">
-          <ArkShieldVaultSvg className="size-4" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <p className="text-[14px] leading-5 font-medium text-ink">{title}</p>
-          {description && <p className="mt-0.5 text-[13px] leading-[19px] text-ink-secondary">{description}</p>}
-          {(facts.length > 0 || preview != null) && (
-            <button
-              type="button"
-              onClick={() => setOpen((v) => !v)}
-              aria-expanded={open}
-              className="mt-1 inline-flex items-center gap-0.5 text-[12px] text-ink-muted hover:text-ink"
-            >
-              {open ? t('Hide details') : t('Show details')}
-              <ChevronDown className={cn('size-3.5 transition-transform', open && 'rotate-180')} aria-hidden />
-            </button>
-          )}
-          {open && (
-            <div className="mt-1.5 animate-veil-in rounded-lg bg-sunken px-3 py-2 text-[12px]">
-              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
-                {facts.map(([k, v]) => (
-                  <div key={k} className="contents">
-                    <dt className="text-ink-muted">{k}</dt>
-                    <dd className="min-w-0 break-all text-ink">{v}</dd>
-                  </div>
-                ))}
-              </dl>
-              {preview != null && (
-                <pre className="mt-1.5 max-h-40 overflow-auto font-mono text-[11.5px] whitespace-pre-wrap text-ink-secondary">
-                  {typeof preview === 'string' ? preview : JSON.stringify(preview, null, 2)}
-                </pre>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-      <div className="mt-3 flex flex-wrap items-center justify-end gap-1.5">
-        {showDomainScopeNote && host && (
-          <p className="mr-auto text-[11.5px] text-ink-muted">
-            {t('“Always allow” covers {domain} and its subdomains', { domain: baseDomain(host) })}
-          </p>
-        )}
-        {options.map((opt, idx) => (
-          <Button
-            key={`${opt.kind}:${opt.scope ?? idx}`}
-            size="sm"
-            variant={
-              idx === 0 && (opt.kind === 'allow_once' || opt.kind === 'allow_session' || opt.kind === 'allow_always')
-                ? 'primary'
-                : 'secondary'
-            }
-            disabled={busy}
-            onClick={() => onDecide(opt)}
-          >
-            {formatApprovalOptionLabel(approval, opt, meta.serviceName)}
-          </Button>
-        ))}
-      </div>
-    </div>
-  )
-}
-
-/** Pending Muse or Grok Bot permission requests for the bot's active account, shown above the composer. */
 interface ChatApprovalsProps {
+  botId?: string
   accountId: string
-  platformId?: 'meta-muse' | 'grok'
+  platformId?: ApprovalCapablePlatformId
   agentId?: string
 }
 
-export const ChatApprovals = memo(function ChatApprovals({ accountId, platformId = 'meta-muse', agentId }: ChatApprovalsProps) {
-  return <AccountApprovals key={JSON.stringify([accountId, platformId])} accountId={accountId} platformId={platformId} agentId={agentId} />
+export const ChatApprovals = memo(function ChatApprovals({
+  botId,
+  accountId,
+  platformId = 'meta-muse',
+  agentId
+}: ChatApprovalsProps) {
+  return (
+    <AccountApprovals
+      key={JSON.stringify([botId, accountId, platformId])}
+      botId={botId}
+      accountId={accountId}
+      platformId={platformId}
+      agentId={agentId}
+    />
+  )
 })
 
-function AccountApprovals({ accountId, platformId, agentId }: ChatApprovalsProps & { platformId: NonNullable<ChatApprovalsProps['platformId']> }) {
+function AccountApprovals({
+  botId,
+  accountId,
+  platformId,
+  agentId
+}: ChatApprovalsProps & { platformId: NonNullable<ChatApprovalsProps['platformId']> }) {
   useDesktopLocale()
   const active = useBotStore((s) => {
     const account = s.accounts[accountId]
     return account?.platformId === platformId && account.status !== 'offline'
   })
+  const allBots = useBotStore((s) => s.bots)
+  const allAccounts = useBotStore((s) => s.accounts)
+  const identityEntries = useAccountIdentityStore((s) => s.entries)
   const [pending, setPending] = useState<MuseApproval[]>([])
-  const [busyId, setBusyId] = useState<string>()
-  const [error, setError] = useState<string>()
   const currentPending = useRef<MuseApproval[]>([])
-  const deciding = useRef(false)
-  const mounted = useRef(false)
-
-  useLayoutEffect(() => {
-    mounted.current = true
-    return () => { mounted.current = false }
-  }, [])
 
   useEffect(() => {
     const adapter = adapterRegistry.get(platformId)
@@ -263,33 +181,44 @@ function AccountApprovals({ accountId, platformId, agentId }: ChatApprovalsProps
         })
       : pending
 
-  if (!active || !visiblePending.length) return null
-  const decide = async (id: string, option: MuseApprovalOption) => {
-    const adapter = adapterRegistry.get(platformId)
-    const account = useBotStore.getState().accounts[accountId]
-    if (!mounted.current || deciding.current || !adapter?.decideApproval || account?.platformId !== platformId ||
-        account.status === 'offline' || !currentPending.current.some((approval) => approval.id === id)) return
-    deciding.current = true
-    setBusyId(id)
-    setError(undefined)
-    try {
-      await adapter.decideApproval(accountId, id, option.kind, {
-        scope: option.scope,
-        opensUrl: option.opensUrl
+  const resolvedBot = useMemo(
+    () =>
+      (botId ? allBots.find((b) => b.id === botId) : undefined) ??
+      allBots.find((b) => b.platformId === platformId && b.activeAccountId === accountId),
+    [allBots, botId, platformId, accountId]
+  )
+  const resolvedIdentity = useMemo(
+    () =>
+      resolvedBot
+        ? resolveBotIdentity(resolvedBot, allBots, allAccounts, identityEntries, accountId)
+        : undefined,
+    [resolvedBot, allBots, allAccounts, identityEntries, accountId]
+  )
+  const envelopes = useMemo(() => {
+    if (!visiblePending.length) return []
+    const effectiveBotId = resolvedBot?.id ?? botId ?? `${platformId}:${accountId}`
+    const hubId = resolvedIdentity?.hubId ?? DEFAULT_LOCAL_HUB_ID
+    const botIdentity = toBotIdentityBadge(resolvedBot, resolvedIdentity)
+    return visiblePending.map((approval) =>
+      mapApprovalToEnvelope(approval, {
+        hubId,
+        accountId,
+        botId: effectiveBotId,
+        platformId: platformId as RichMessagePlatformId,
+        conversationId: effectiveBotId,
+        sessionId: resolvedBot?.activeSessionId,
+        messageId: `approval_${approval.id}`,
+        botIdentity
       })
-    } catch (err) {
-      if (mounted.current) setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      deciding.current = false
-      if (mounted.current) setBusyId(undefined)
-    }
-  }
+    )
+  }, [visiblePending, resolvedBot, botId, platformId, accountId, resolvedIdentity])
+
+  if (!active || !envelopes.length) return null
   return (
-    <div className="px-4" data-chat-approvals>
-      {visiblePending.map((a) => (
-        <Card key={a.id} approval={a} busy={busyId !== undefined} onDecide={(opt) => void decide(a.id, opt)} />
+    <div className="mx-auto mb-2 flex w-full max-w-[720px] flex-col gap-2 px-4" data-chat-approvals>
+      {envelopes.map((envelope) => (
+        <DesktopRichCardHost key={envelope.envelopeId} envelope={envelope} />
       ))}
-      {error && <p className="mx-auto mb-2 max-w-[720px] text-[12px] text-status-error">{desktopNotice(error)}</p>}
     </div>
   )
 }

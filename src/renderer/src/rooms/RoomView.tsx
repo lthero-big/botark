@@ -62,11 +62,14 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { cn } from '@/lib/cn'
 import { useLocale, useT } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/shortcuts'
+import { DEFAULT_LOCAL_HUB_ID, useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import { selectIsWatched, useWatchStore } from '@/store/watchStore'
 import { toggleRoomWatch } from '@/services/turnWatch'
 import {
+  activeRoomMembers,
   isHumanRoomMessage,
+  memberRouteKey,
   mentionStartPattern,
   normalizeMentionName,
   roomRecipient,
@@ -79,6 +82,7 @@ import {
   type RoomMessage,
   type RoomReference
 } from './model'
+import { formatRevocationReasonMessage, resolveMemberIdentity, validateRoomRosterCollaboration } from './roomRouting'
 import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { BranchSourceBadge, RoomBranchBanner, SendConclusionDialog } from './RoomBranchControls'
 import { canBranchRoom } from './roomBranch'
@@ -150,6 +154,7 @@ function CreateRoom() {
   useDesktopLocale()
   const bots = useBotStore((s) => s.bots)
   const accounts = useBotStore((s) => s.accounts)
+  const identityEntries = useAccountIdentityStore((s) => s.entries)
   const selectBot = useBotStore((s) => s.selectBot)
   const connectAccount = useBotStore((s) => s.connectAccount)
   const setAddBotOpen = useBotStore((s) => s.setAddBotOpen)
@@ -186,7 +191,17 @@ function CreateRoom() {
     setIds((prev) => {
       if (prev.includes(botId)) return prev.filter((id) => id !== botId)
       if (prev.length >= 6) return prev
-      return [...prev, botId]
+      const nextIds = [...prev, botId]
+      const candidateMembers = nextIds
+        .map((id) => bots.find((b) => b.id === id))
+        .filter((b): b is NonNullable<typeof b> => Boolean(b))
+        .map((b) => ({ botId: b.id, accountId: b.activeAccountId, platform: b.platformId }))
+      const check = validateRoomRosterCollaboration(candidateMembers, identityEntries)
+      if (!check.allowed) {
+        setError(check.message ?? formatRevocationReasonMessage(check.reason))
+        return prev
+      }
+      return nextIds
     })
   }
 
@@ -272,6 +287,11 @@ function CreateRoom() {
                   const checked = orderIndex >= 0
                   const maxReached = !roomEligible || (!checked && ids.length >= 6)
                   const platform = getPlatform(b.platformId)
+                  const memberIdentity = resolveMemberIdentity(
+                    { botId: b.id, accountId: b.activeAccountId, platform: b.platformId },
+                    accounts,
+                    identityEntries
+                  )
                   const connectAndSelect = async () => {
                     if (!roomEligible || !b.activeAccountId || acc?.pending) return
                     await connectAccount(b.activeAccountId)
@@ -286,6 +306,7 @@ function CreateRoom() {
                   return (
                     <div
                       key={b.id}
+                      data-route-key={memberIdentity.routeKey}
                       role={isOnline ? 'checkbox' : undefined}
                       aria-checked={isOnline ? checked : undefined}
                       tabIndex={isOnline && !maxReached ? 0 : -1}
@@ -332,10 +353,29 @@ function CreateRoom() {
                           <PlatformGlyph platform={platform} size="sm" className="size-3" />
                           <span className="truncate">
                             {platform.name}
-                            {acc?.handle && acc.handle !== b.name ? ` · ${acc.handle}` : ''}
+                            {memberIdentity.accountAlias && memberIdentity.accountAlias !== b.name
+                              ? ` · ${memberIdentity.accountAlias}`
+                              : ''}
+                            {memberIdentity.isNonLocalHub ? ` · ${memberIdentity.hubLabel}` : ''}
                             {!roomEligible ? ` · ${desktopCopy('暂不支持群聊', '1-1 only')}` : ''}
                           </span>
                         </span>
+                        {memberIdentity.hasExplicitIdentity && (
+                          <span className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-ink-muted">
+                            <span
+                              className={cn(
+                                'rounded-full px-1.5 py-0.2',
+                                memberIdentity.collaborationMode === 'shared_workspace'
+                                  ? 'bg-accent-50 text-accent-700'
+                                  : 'bg-sunken text-ink-secondary'
+                              )}
+                            >
+                              {memberIdentity.collaborationMode === 'shared_workspace'
+                                ? desktopCopy('共享协作空间', 'Shared workspace')
+                                : desktopCopy('隔离账号', 'Isolated account')}
+                            </span>
+                          </span>
+                        )}
                       </div>
 
                       {isOnline ? (
@@ -531,6 +571,11 @@ export const RoomMessageRow = memo(function RoomMessageRow({
   const member = members.find((m) => message.authorBotId ? m.botId === message.authorBotId : m.name === message.author)
   const authorBotId = message.authorBotId ?? member?.botId
   const bot = useBotStore((s) => authorBotId ? s.bots.find((b) => b.id === authorBotId) : undefined)
+  const memberPlatform = member ? getPlatform(member.platform) : undefined
+  const showIdentityMeta = Boolean(
+    member &&
+      (member.accountAlias || (member.hubId && member.hubId !== DEFAULT_LOCAL_HUB_ID) || member.accessRevoked)
+  )
   const [copied, setCopied] = useState(false)
   const [document, setDocument] = useState<NativeDocumentTarget | null>(null)
 
@@ -681,7 +726,10 @@ export const RoomMessageRow = memo(function RoomMessageRow({
   }
 
   return (
-    <article className="group mx-auto flex w-full max-w-[780px] items-start gap-3 animate-veil-in">
+    <article
+      data-route-key={member ? memberRouteKey(member) : undefined}
+      className="group mx-auto flex w-full max-w-[780px] items-start gap-3 animate-veil-in"
+    >
       <div className="pt-0.5">
         <BotAvatar
           emoji={bot?.emoji ?? '🤖'}
@@ -694,8 +742,28 @@ export const RoomMessageRow = memo(function RoomMessageRow({
         />
       </div>
       <div className="min-w-0 flex-1">
-        <div className="mb-1 flex items-center gap-2 text-[12.5px]">
+        <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[12.5px]">
           <span className="font-semibold tracking-tight text-ink">{message.author}</span>
+          {showIdentityMeta && member && (
+            <span
+              data-room-member-identity-badge
+              className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2 py-0.2 text-[10.5px] font-medium text-ink-secondary"
+            >
+              {memberPlatform && <PlatformGlyph platform={memberPlatform} size="sm" className="size-3" />}
+              <span>{member.accountAlias ?? member.accountId}</span>
+              {member.hubId && member.hubId !== DEFAULT_LOCAL_HUB_ID && (
+                <>
+                  <span aria-hidden className="text-ink-faint">·</span>
+                  <span className="font-mono text-[10px] text-ink-muted">{member.hubLabel ?? member.hubId}</span>
+                </>
+              )}
+              {member.accessRevoked && (
+                <span className="ml-0.5 rounded-full bg-status-attention/15 px-1.5 text-[10px] text-status-attention-ink">
+                  {desktopCopy('隔离已撤权', 'Revoked')}
+                </span>
+              )}
+            </span>
+          )}
           {Boolean(handoffs?.length) && (
             <span className="inline-flex items-center gap-1 text-[11.5px] text-ink-muted">
               <ArkHandoffCurveSvg className="size-3 text-accent-600" />
@@ -972,21 +1040,28 @@ export function RoomView({ id }: { id: string }) {
     setConclusionOpen(true)
   }, [])
 
+  const eligibleRoomMembers = useMemo(() => activeRoomMembers(room?.members ?? []), [room?.members])
+  const revokedRoomMembers = useMemo(
+    () => (room?.members ?? []).filter((m) => m.accessRevoked),
+    [room?.members]
+  )
   const mentionMatch = trailingMention.exec(text)
   const rawQuery = mentionMatch?.[1] ?? ''
   const query = normalizeMentionName(rawQuery)
   const closeAfterExact =
     Boolean(mentionMatch) &&
     /\s$/.test(rawQuery) &&
-    room?.members.some((m) => normalizeMentionName(m.name) === query) &&
-    !room.members.some((m) => {
+    eligibleRoomMembers.some((m) => normalizeMentionName(m.name) === query) &&
+    !eligibleRoomMembers.some((m) => {
       const name = normalizeMentionName(m.name)
       return name.startsWith(`${query} `) || name.startsWith(`${query}·`)
     })
   const mentionCandidates =
     room && mentionMatch && !closeAfterExact
-      ? room.members.filter((m) =>
-          normalizeMentionName(m.name).includes(query)
+      ? eligibleRoomMembers.filter(
+          (m) =>
+            normalizeMentionName(m.name).includes(query) ||
+            (m.accountAlias ? normalizeMentionName(m.accountAlias).includes(query) : false)
         )
       : []
 
@@ -1167,6 +1242,21 @@ export function RoomView({ id }: { id: string }) {
       )}
       <TranscriptSearchBar conversationId={id} messages={visibleMessages} focusMessage={focusRoomMessage} />
       <RoomGoalStrip room={room} />
+      {revokedRoomMembers.length > 0 && (
+        <div
+          role="status"
+          data-room-revoked-banner
+          className="mx-auto mt-2 flex max-w-[780px] flex-wrap items-center justify-between gap-2 rounded-xl border border-status-attention/35 bg-status-attention/8 px-3.5 py-2 text-[12px] text-status-attention-ink"
+        >
+          <span>
+            {desktopCopy(
+              '账号隔离撤权生效：{0} 已切换为隔离模式（isolated_account），不再暴露目录、不接收跨账号 @ 路由或委派，私聊历史与凭据保持严格独立。',
+              'Isolation revocation active: {0} switched to isolated_account — removed from cross-account directory, @mentions, and delegation; private DM history and credentials remain isolated.',
+              [revokedRoomMembers.map((m) => `${m.name} (${m.accountAlias ?? m.accountId})`).join('、')]
+            )}
+          </span>
+        </div>
+      )}
       {error && (
         <div className="mx-auto mt-2 flex max-w-[780px] flex-wrap items-center gap-2 px-4">
           <p role="alert" className="text-[12.5px] text-status-error">
@@ -1184,10 +1274,11 @@ export function RoomView({ id }: { id: string }) {
             </button>
           ) : null}
           {!room.coordinatorId && room.mode === 'manual' &&
-            room.members.map((m) => (
+            eligibleRoomMembers.map((m) => (
               <button
                 key={m.botId}
                 type="button"
+                data-route-key={memberRouteKey(m)}
                 onClick={() => insertMention(m.name)}
                 className="press rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11.5px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
               >
@@ -1300,6 +1391,7 @@ export function RoomView({ id }: { id: string }) {
             >
               {mentionCandidates.map((m, idx) => {
                 const bot = bots.find((b) => b.id === m.botId)
+                const platform = getPlatform(m.platform)
                 const active = idx === mentionCursor
                 return (
                   <button
@@ -1307,6 +1399,7 @@ export function RoomView({ id }: { id: string }) {
                     type="button"
                     role="option"
                     aria-selected={active}
+                    data-route-key={memberRouteKey(m)}
                     onMouseEnter={() => setMentionCursor(idx)}
                     onClick={() => insertMention(m.name)}
                     className={cn(
@@ -1323,8 +1416,16 @@ export function RoomView({ id }: { id: string }) {
                       platformId={m.platform}
                       size="xs"
                     />
-                    <span className="min-w-0 flex-1 truncate font-medium text-ink">
-                      {m.name}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-medium text-ink">{m.name}</span>
+                      <span className="flex items-center gap-1 truncate text-[10.5px] text-ink-muted">
+                        <PlatformGlyph platform={platform} size="sm" className="size-2.5" />
+                        <span>{platform.name}</span>
+                        {m.accountAlias && <span>· {m.accountAlias}</span>}
+                        {m.hubId && m.hubId !== DEFAULT_LOCAL_HUB_ID && (
+                          <span className="font-mono">· {m.hubLabel ?? m.hubId}</span>
+                        )}
+                      </span>
                     </span>
                   </button>
                 )
