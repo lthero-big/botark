@@ -273,7 +273,7 @@ describe('RHEA-654 #14 Discoverable Bot Friend Network & Controlled Delegation',
     expect(trace.targets[0]!.traceConversationId).toBe('conv-delg-1')
   })
 
-  it('renders FriendDelegationBar inside a DM with discoverable shared_workspace friends and blocks cross-account in isolated_account', () => {
+  it('removes manual delegation bar in shared_workspace and shows only a quiet isolation pill in isolated_account', () => {
     const scopeKey = makeHubScopeKey(HUB_ID, ACC_A)
     const scopedShared = {
       ...createEmptyScopedHubData(HUB_ID, ACC_A),
@@ -333,28 +333,19 @@ describe('RHEA-654 #14 Discoverable Bot Friend Network & Controlled Delegation',
         currentBotRouteKey: SAMPLE_BOTS[0]!.routeKey
       })
     )
-    // Default collapsed quiet trigger (RHEA-657 unslop-ui design)
-    expect(sharedContainer.textContent).toContain('手动协作')
-    const toggleBtn = findAll(
-      sharedContainer,
-      (n) => n.getAttribute('data-testid') === 'toggle-friend-picker-btn'
-    )[0]
-    expect(toggleBtn).toBeDefined()
-
-    // Expand friend picker -> cross-account friend visible with disambiguation alias
-    act(() => {
-      clickNode(toggleBtn!)
-    })
+    // Shared workspace: relationship-driven autonomous DMs — ZERO manual delegation trigger or form
+    expect(sharedContainer.textContent).not.toContain('手动协作')
+    expect(
+      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === 'toggle-friend-picker-btn')
+    ).toHaveLength(0)
     expect(
       findAll(sharedContainer, (n) => n.getAttribute('data-testid') === 'friend-network-picker')
-    ).toHaveLength(1)
-    expect(sharedContainer.textContent).toContain('Architect')
-    expect(sharedContainer.textContent).toContain('合作号')
+    ).toHaveLength(0)
     expect(
-      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === `picker-friend-${ACC_B}-bot-grok-1`)
-    ).toHaveLength(1)
+      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === 'controlled-delegation-form')
+    ).toHaveLength(0)
 
-    // Switch policy to isolated_account -> cross-account friend disappears immediately!
+    // Switch policy to isolated_account -> shows ONLY the quiet isolation pill linking to unified entry
     act(() => {
       useHubConnectionStore.setState({
         scopedData: {
@@ -366,13 +357,18 @@ describe('RHEA-654 #14 Discoverable Bot Friend Network & Controlled Delegation',
         }
       })
     })
-    expect(
-      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === `picker-friend-${ACC_B}-bot-grok-1`)
-    ).toHaveLength(0)
-    expect(
-      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === 'friend-bar-isolated-pill')
-    ).toHaveLength(1)
+    const isolatedPill = findAll(
+      sharedContainer,
+      (n) => n.getAttribute('data-testid') === 'friend-bar-isolated-pill'
+    )
+    expect(isolatedPill).toHaveLength(1)
     expect(sharedContainer.textContent).toContain('隔离账号')
-    expect(sharedContainer.textContent).toContain('当前为隔离账号，跨账号 Bot 不可见。')
+    expect(sharedContainer.textContent).toContain('跨号好友不可见')
+    expect(
+      findAll(sharedContainer, (n) => n.getAttribute('data-testid') === 'toggle-friend-picker-btn')
+    ).toHaveLength(0)
+    act(() => {
+      clickNode(isolatedPill[0]!)
+    })
   })
 })

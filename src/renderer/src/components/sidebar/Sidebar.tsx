@@ -107,8 +107,8 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
         <button
           type="button"
           data-testid="sidebar-directory-compact"
-          title="Bot 通讯录与跨 Bot 委派"
-          aria-label="Bot 通讯录与跨 Bot 委派"
+          title="好友关系与隔离"
+          aria-label="好友关系与隔离"
           onClick={() => openHubOpsDrawer('directory')}
           className="press grid size-9 place-items-center rounded-full text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
         >
@@ -170,8 +170,8 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
         <button
           type="button"
           data-testid="sidebar-open-directory-btn"
-          title="Bot 通讯录"
-          aria-label="Bot 通讯录"
+          title="好友关系与隔离"
+          aria-label="好友关系与隔离"
           onClick={() => openHubOpsDrawer('directory')}
           className="press-icon grid size-9 shrink-0 place-items-center rounded-xl border border-line bg-main/80 text-ink-secondary hover:bg-hover hover:text-ink"
         >

@@ -310,6 +310,7 @@ export const BotListItem = memo(function BotListItem({
           />
         )}
         onClick={handleSelect}
+        onRenameShortcut={() => setRenaming(true)}
         titleAttr={isCollapsedRail || showDisambiguation ? identity.accessibleLabel : undefined}
         rowRef={rowRef}
         rootRef={rootRef}
