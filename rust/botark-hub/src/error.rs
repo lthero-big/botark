@@ -1,0 +1,126 @@
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{json, Value};
+use std::fmt;
+
+#[derive(Debug, Clone)]
+pub struct HubError {
+    pub code: String,
+    pub message: String,
+    pub status: StatusCode,
+    pub details: Option<Value>,
+}
+
+impl HubError {
+    pub fn new(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        status: StatusCode,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            status,
+            details: None,
+        }
+    }
+
+    pub fn with_details(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        status: StatusCode,
+        details: Value,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            status,
+            details: Some(details),
+        }
+    }
+
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new("UNAUTHORIZED", message, StatusCode::UNAUTHORIZED)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new("FORBIDDEN", message, StatusCode::FORBIDDEN)
+    }
+
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::new("INVALID_INPUT", message, StatusCode::BAD_REQUEST)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new("NOT_FOUND", message, StatusCode::NOT_FOUND)
+    }
+
+    pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(code, message, StatusCode::CONFLICT)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new("INTERNAL_ERROR", message, StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
+    /// Formats the wire JSON payload, enforcing uniform opaque 401 UNAUTHORIZED
+    /// on authentication failures (matching TS `httpServer.ts` / `userAuth.ts`)
+    /// while preserving explicit `URL_TOKEN_FORBIDDEN` and `REPLAY_DETECTED` codes.
+    pub fn to_wire_json(&self) -> (StatusCode, Value) {
+        if self.status == StatusCode::UNAUTHORIZED
+            && self.code != "URL_TOKEN_FORBIDDEN"
+            && self.code != "REPLAY_DETECTED"
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                json!({
+                    "ok": false,
+                    "code": "UNAUTHORIZED",
+                    "message": "Authentication failed"
+                }),
+            );
+        }
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("ok".to_string(), Value::Bool(false));
+        obj.insert("code".to_string(), Value::String(self.code.clone()));
+        obj.insert("message".to_string(), Value::String(self.message.clone()));
+        if let Some(ref d) = self.details {
+            obj.insert("details".to_string(), d.clone());
+        }
+        (self.status, Value::Object(obj))
+    }
+}
+
+impl fmt::Display for HubError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} {}] {}", self.status.as_u16(), self.code, self.message)
+    }
+}
+
+impl std::error::Error for HubError {}
+
+impl IntoResponse for HubError {
+    fn into_response(self) -> Response {
+        let (status, body) = self.to_wire_json();
+        let payload = serde_json::to_string(&body).unwrap_or_else(|_| {
+            r#"{"ok":false,"code":"INTERNAL_ERROR","message":"Serialization error"}"#.to_string()
+        });
+        let mut resp = (status, payload).into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        );
+        resp
+    }
+}
+
+pub type HubResult<T> = Result<T, HubError>;

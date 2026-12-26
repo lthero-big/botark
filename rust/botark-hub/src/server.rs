@@ -1,0 +1,2626 @@
+//! Tokio + Axum HTTP & RFC 6455 WebSocket Server implementing 100% of the BotArk Hub API,
+//! same-origin `--web-dist` static SPA mounting with security headers, CORS allowlisting,
+//! pre-auth rate limiting, URL query token ban, and instant WS revocation disconnect.
+
+use crate::availability::resolve_hub_bot_availability;
+use crate::connectors::{
+    get_catalog_entry, invoke_connector_upstream, list_connector_catalog, probe_connector_upstream,
+    sanitize_upstream_error, CloudConnectorTestResult, ConnectorRunChunk, EnrollConnectorInput,
+};
+use crate::crypto::{now_ms, random_hex, safe_equal_str};
+use crate::delegation::{ControlledDelegationInput, DelegateParallelInput, DelegationEngine};
+use crate::error::{HubError, HubResult};
+use crate::hub_state::{HubEngine, WsOutgoingSignal};
+use crate::models::{BotRouteTuple, DeviceGrantView, MessageVisibility, RequestContext};
+use crate::security::{
+    assert_no_auth_payload_secrets, assert_no_url_query_token, resolve_allowed_cors_origin,
+    CORS_ALLOWED_HEADERS, CORS_ALLOWED_METHODS,
+};
+use axum::body::Body;
+use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Component, Path as StdPath, PathBuf};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub hub: Arc<HubEngine>,
+    pub delegation: Arc<DelegationEngine>,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let api = Router::new()
+        // Health & Handshake
+        .route("/health", get(handle_health))
+        .route("/api/hub/v1/health", get(handle_health))
+        .route("/api/hub/v1/handshake", get(handle_health))
+        // User Auth & Device Governance
+        .route("/api/hub/v1/auth/register", post(handle_auth_register))
+        .route("/api/hub/v1/auth/login", post(handle_auth_login))
+        .route("/api/hub/v1/auth/refresh", post(handle_auth_refresh))
+        .route("/api/hub/v1/auth/me", get(handle_auth_me))
+        .route("/api/hub/v1/auth/devices", get(handle_auth_devices))
+        .route(
+            "/api/hub/v1/auth/devices/archive-revoked",
+            post(handle_auth_archive_revoked),
+        )
+        .route(
+            "/api/hub/v1/auth/devices/{device_id}/archive",
+            post(handle_auth_archive_device),
+        )
+        .route(
+            "/api/hub/v1/auth/devices/{device_id}/revoke",
+            post(handle_auth_revoke_device),
+        )
+        .route(
+            "/api/hub/v1/auth/devices/{device_id}",
+            delete(handle_auth_delete_device),
+        )
+        .route("/api/hub/v1/auth/logout", post(handle_auth_logout))
+        // Pairing, Sessions & WS Tickets
+        .route("/api/hub/v1/ws/tickets", post(handle_ws_ticket))
+        .route("/api/hub/v1/pairing/challenges", post(handle_pairing_issue))
+        .route("/api/hub/v1/pairing/complete", post(handle_pairing_complete))
+        .route("/api/hub/v1/sessions/refresh", post(handle_session_refresh))
+        .route(
+            "/api/hub/v1/devices/{device_id}/revoke",
+            post(handle_device_revoke),
+        )
+        // WebSocket (canonical + compat path)
+        .route("/api/hub/v1/ws", get(handle_ws_upgrade))
+        .route("/ws/hub/v1", get(handle_ws_upgrade))
+        // Conversations, Participants, Messages, Search, Pin, Attachments & Sync
+        .route(
+            "/api/hub/v1/conversations/previews",
+            get(handle_conv_previews),
+        )
+        .route("/api/hub/v1/conversations", post(handle_create_conversation))
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/pin",
+            post(handle_pin_conversation),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/participants",
+            post(handle_add_participant),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/participants/{participant_id}",
+            delete(handle_remove_participant),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/dispatch",
+            post(handle_dispatch_bots),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/messages",
+            post(handle_post_message),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/messages/search",
+            get(handle_search_messages),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/messages/{message_id}",
+            patch(handle_edit_message).delete(handle_delete_message),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/attachments/{attachment_id}",
+            get(handle_fetch_attachment),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/{kind}/{resource_id}/authorize",
+            post(handle_authorize_resource),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/events",
+            get(handle_pull_conv_events),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/snapshot",
+            get(handle_conv_snapshot),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/cursor",
+            post(handle_ack_cursor),
+        )
+        .route("/api/hub/v1/events", get(handle_pull_global_events))
+        .route("/api/hub/v1/messages/search", get(handle_global_search_messages))
+        .route("/api/hub/v1/audit", get(handle_list_audit))
+        // Multi-Account Policy, Workspace Contacts, Bot Directory & Execution Nodes
+        .route(
+            "/api/hub/v1/accounts/policy",
+            get(handle_get_account_policy).post(handle_set_account_policy),
+        )
+        .route(
+            "/api/hub/v1/accounts/{account_id}/collaboration",
+            patch(handle_patch_account_collab).post(handle_patch_account_collab),
+        )
+        .route(
+            "/api/hub/v1/workspace/membership",
+            post(handle_workspace_membership),
+        )
+        .route(
+            "/api/hub/v1/workspace/contacts",
+            get(handle_workspace_contacts),
+        )
+        .route(
+            "/api/hub/v1/directory/bots",
+            get(handle_list_bots).post(handle_register_bot),
+        )
+        .route(
+            "/api/hub/v1/directory/bots/availability",
+            get(handle_bots_availability),
+        )
+        .route(
+            "/api/hub/v1/nodes/status",
+            get(handle_list_nodes).post(handle_report_node),
+        )
+        .route(
+            "/api/hub/v1/execution-nodes/check",
+            get(handle_check_execution_node),
+        )
+        // Trust Zone 2B Cloud Connectors & Runs
+        .route(
+            "/api/hub/v1/connectors/catalog",
+            get(handle_connectors_catalog),
+        )
+        .route(
+            "/api/hub/v1/connectors",
+            get(handle_list_connectors).post(handle_enroll_connector),
+        )
+        .route(
+            "/api/hub/v1/connectors/{connector_id}",
+            get(handle_get_connector).delete(handle_revoke_connector),
+        )
+        .route(
+            "/api/hub/v1/connectors/{connector_id}/test",
+            post(handle_test_connector),
+        )
+        .route("/api/hub/v1/connector-runs", post(handle_connector_run))
+        .route(
+            "/api/hub/v1/connector-runs/{request_id}/chunks/{chunk_id}",
+            get(handle_get_run_chunk),
+        )
+        // Delegations, Approvals & Autonomous Parallel Friend Tools
+        .route(
+            "/api/hub/v1/delegations",
+            get(handle_list_delegations).post(handle_create_delegation),
+        )
+        .route(
+            "/api/hub/v1/approvals/{approval_id}/decide",
+            post(handle_decide_approval),
+        )
+        .route("/api/hub/v1/friends/discover", get(handle_friends_discover))
+        .route(
+            "/api/hub/v1/friends/delegate-parallel",
+            post(handle_friends_delegate_parallel),
+        )
+        .route(
+            "/api/hub/v1/friends/batches/{batch_id}",
+            get(handle_friends_batch_status),
+        )
+        .route(
+            "/api/hub/v1/friends/batches/{batch_id}/cancel",
+            post(handle_friends_cancel_batch),
+        )
+        .route(
+            "/api/hub/v1/friends/batches/{batch_id}/tasks/{task_id}/retry",
+            post(handle_friends_retry_task),
+        )
+        .route(
+            "/api/hub/v1/friends/batches/{batch_id}/tasks/{task_id}/cancel",
+            post(handle_friends_cancel_task),
+        )
+        // Fallback: same-origin static `--web-dist` SPA or diagnostic status page / 404 JSON
+        .fallback(handle_fallback)
+        .with_state(state.clone());
+
+    api.layer(middleware::from_fn_with_state(state, security_and_cors_middleware))
+}
+
+// ---------------------------------------------------------------------------
+// Global Security, CORS, Pre-Auth Rate Limit & URL Token Ban Middleware
+// ---------------------------------------------------------------------------
+
+async fn security_and_cors_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let raw_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let allowed_origin =
+        resolve_allowed_cors_origin(raw_origin.as_deref(), &state.hub.config.allowed_origins);
+
+    // 1. Pre-auth rate limiting BEFORE any auth/parsing
+    let client_ip = extract_client_ip(req.headers(), req.extensions().get::<ConnectInfo<SocketAddr>>());
+    if let Err(err) = state.hub.enforce_pre_auth_rate_limit(&client_ip) {
+        return attach_cors_headers(err.into_response(), allowed_origin.as_deref());
+    }
+
+    // 2. RFC 6750 URL query token prohibition on EVERY route
+    if let Err(err) = assert_no_url_query_token(req.uri().query()) {
+        return attach_cors_headers(err.into_response(), allowed_origin.as_deref());
+    }
+
+    // 3. Reject untrusted Origin on WebSocket upgrades and CORS preflight
+    if req.method() == Method::OPTIONS {
+        let Some(ref origin) = allowed_origin else {
+            return HubError::forbidden("Origin not allowed by Hub CORS policy").into_response();
+        };
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        let h = resp.headers_mut();
+        if let Ok(ov) = HeaderValue::from_str(origin) {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, ov);
+        }
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static(CORS_ALLOWED_METHODS),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(CORS_ALLOWED_HEADERS),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
+
+    let path = req.uri().path().to_string();
+    if (path == "/api/hub/v1/ws" || path == "/ws/hub/v1")
+        && raw_origin.is_some()
+        && allowed_origin.is_none()
+    {
+        return HubError::forbidden("WebSocket Origin not allowed by Hub CORS policy")
+            .into_response();
+    }
+
+    let resp = next.run(req).await;
+    attach_cors_headers(resp, allowed_origin.as_deref())
+}
+
+fn attach_cors_headers(mut resp: Response, allowed_origin: Option<&str>) -> Response {
+    if let Some(origin) = allowed_origin {
+        if let Ok(ov) = HeaderValue::from_str(origin) {
+            resp.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, ov);
+            resp.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+    resp
+}
+
+fn extract_client_ip(
+    headers: &HeaderMap,
+    connect_info: Option<&ConnectInfo<SocketAddr>>,
+) -> String {
+    let remote = connect_info
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    if remote == "127.0.0.1" || remote == "::1" {
+        if let Some(fwd) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return fwd.to_string();
+        }
+    }
+    remote
+}
+
+fn json_ok(status: StatusCode, body: Value) -> Response {
+    let payload = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+    let mut resp = (status, payload).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+fn parse_bearer_token(headers: &HeaderMap) -> HubResult<String> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
+    let tok = raw
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| HubError::unauthorized("Authentication failed"))?
+        .trim();
+    if tok.is_empty() {
+        return Err(HubError::unauthorized("Authentication failed"));
+    }
+    Ok(tok.to_string())
+}
+
+fn auth_device(
+    hub: &HubEngine,
+    headers: &HeaderMap,
+    scope: &str,
+) -> HubResult<(DeviceGrantView, RequestContext)> {
+    let tok = parse_bearer_token(headers)?;
+    hub.authenticate_device_token(&tok, Some(scope))
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn idempotency_key_from(headers: &HeaderMap, body: &Value) -> Option<String> {
+    header_str(headers, "idempotency-key")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            body.get("idempotencyKey")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .or_else(|| {
+            body.get("requestId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+}
+
+fn parse_json_object(raw: Option<Json<Value>>) -> HubResult<Value> {
+    match raw {
+        None => Ok(json!({})),
+        Some(Json(v)) if v.is_object() => Ok(v),
+        Some(_) => Err(HubError::invalid_input("JSON body must be an object")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Health & Auth Handlers
+// ---------------------------------------------------------------------------
+
+async fn handle_health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let client_ver = q
+        .get("clientVersion")
+        .map(String::as_str)
+        .or_else(|| header_str(&headers, "x-client-version"));
+    json_ok(StatusCode::OK, state.hub.health_payload(client_ver))
+}
+
+async fn handle_auth_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    if !state.hub.config.allow_self_registration {
+        let bearer = parse_bearer_token(&headers)?;
+        if !safe_equal_str(&bearer, &state.hub.config.bootstrap_token) {
+            return Err(HubError::unauthorized("Authentication failed"));
+        }
+    }
+    state.hub.verify_auth_replay(
+        "auth:register",
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let obj = parse_json_object(body)?;
+    assert_no_auth_payload_secrets(&obj, false)?;
+    let role = if obj.get("role").and_then(|v| v.as_str()) == Some("admin")
+        && !state.hub.config.allow_self_registration
+    {
+        Some("admin")
+    } else {
+        Some("user")
+    };
+    let user = state.hub.create_user(
+        obj.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("displayName").and_then(|v| v.as_str()),
+        obj.get("tenantId").and_then(|v| v.as_str()),
+        obj.get("accountId").and_then(|v| v.as_str()),
+        obj.get("userId").and_then(|v| v.as_str()),
+        role,
+    )?;
+    Ok(json_ok(StatusCode::CREATED, json!({ "ok": true, "user": user })))
+}
+
+async fn handle_auth_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    state.hub.verify_auth_replay(
+        "auth:login",
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let obj = parse_json_object(body)?;
+    assert_no_auth_payload_secrets(&obj, false)?;
+    let client_ip = extract_client_ip(&headers, None);
+    let scopes = obj
+        .get("requestedScopes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        });
+    let (user, issued) = state.hub.authenticate_password_and_login(
+        &client_ip,
+        obj.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("tenantId").and_then(|v| v.as_str()),
+        obj.get("deviceName").and_then(|v| v.as_str()),
+        obj.get("platform").and_then(|v| v.as_str()),
+        obj.get("peerId").and_then(|v| v.as_str()),
+        scopes,
+    )?;
+    let hs = state.hub.handshake_info();
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "user": user,
+            "device": issued.device,
+            "accessToken": issued.access_token,
+            "refreshToken": issued.refresh_token,
+            "signingKeyBase64Url": issued.signing_key_base64_url,
+            "credential": issued.credential,
+            "hubId": hs.hub_id,
+            "protocolVersion": hs.protocol_version,
+            "minClientVersion": hs.min_client_version,
+            "serverTimeMs": hs.server_time_ms,
+            "wsPath": hs.ws_path,
+            "handshake": hs
+        }),
+    ))
+}
+
+async fn handle_auth_refresh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    state.hub.verify_auth_replay(
+        "auth:refresh",
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let obj = parse_json_object(body)?;
+    assert_no_auth_payload_secrets(&obj, true)?;
+    let (user, refreshed) = state.hub.refresh_device_session(
+        obj.get("refreshToken").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("deviceId").and_then(|v| v.as_str()),
+        obj.get("publicKeyFingerprint").and_then(|v| v.as_str()),
+    )?;
+    let hs = state.hub.handshake_info();
+    let mut resp = json!({
+        "ok": true,
+        "device": refreshed.device,
+        "accessToken": refreshed.access_token,
+        "refreshToken": refreshed.refresh_token,
+        "signingKeyBase64Url": refreshed.signing_key_base64_url,
+        "credential": refreshed.credential,
+        "hubId": hs.hub_id,
+        "protocolVersion": hs.protocol_version,
+        "minClientVersion": hs.min_client_version,
+        "serverTimeMs": hs.server_time_ms,
+        "wsPath": hs.ws_path,
+        "handshake": hs
+    });
+    if let Some(u) = user {
+        resp["user"] = json!(u);
+    }
+    Ok(json_ok(StatusCode::OK, resp))
+}
+
+async fn handle_auth_me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (device, _) = auth_device(&state.hub, &headers, "sync:read")?;
+    let user = state.hub.get_user_by_id(&device.owner_id, &device.tenant_id);
+    if user.as_ref().is_some_and(|u| u.disabled) {
+        return Err(HubError::unauthorized("Authentication failed"));
+    }
+    let hs = state.hub.handshake_info();
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "user": user,
+            "currentDevice": device,
+            "hubId": hs.hub_id,
+            "protocolVersion": hs.protocol_version,
+            "minClientVersion": hs.min_client_version,
+            "serverTimeMs": hs.server_time_ms,
+            "wsPath": hs.ws_path
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DevicesQuery {
+    status: Option<String>,
+    q: Option<String>,
+    include_archived: Option<String>,
+    limit: Option<String>,
+    offset: Option<String>,
+}
+
+async fn handle_auth_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DevicesQuery>,
+) -> HubResult<Response> {
+    let (current, _) = auth_device(&state.hub, &headers, "sync:read")?;
+    let status = q.status.as_deref().unwrap_or("all");
+    let include_archived = matches!(
+        q.include_archived
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("true") | Some("1")
+    );
+    let limit: usize = match q.limit.as_deref().filter(|s| !s.is_empty()) {
+        None => 50,
+        Some(raw) => {
+            let n: i64 = raw
+                .parse()
+                .map_err(|_| HubError::invalid_input("limit must be a positive integer"))?;
+            if n < 1 {
+                return Err(HubError::invalid_input("limit must be a positive integer"));
+            }
+            (n as usize).min(200)
+        }
+    };
+    let offset: usize = match q.offset.as_deref().filter(|s| !s.is_empty()) {
+        None => 0,
+        Some(raw) => {
+            let n: i64 = raw
+                .parse()
+                .map_err(|_| HubError::invalid_input("offset must be a non-negative integer"))?;
+            if n < 0 {
+                return Err(HubError::invalid_input(
+                    "offset must be a non-negative integer",
+                ));
+            }
+            n as usize
+        }
+    };
+    let resp = state.hub.list_managed_devices(
+        &current,
+        status,
+        q.q.as_deref(),
+        include_archived,
+        limit,
+        offset,
+    )?;
+    Ok(json_ok(StatusCode::OK, resp))
+}
+
+async fn handle_auth_archive_revoked(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (current, _) = auth_device(&state.hub, &headers, "device:manage")?;
+    state.hub.verify_auth_replay(
+        &format!("auth-dev:{}", current.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let resp = state.hub.archive_all_revoked_devices(&current)?;
+    Ok(json_ok(StatusCode::OK, resp))
+}
+
+async fn handle_auth_archive_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> HubResult<Response> {
+    let (current, _) = auth_device(&state.hub, &headers, "device:manage")?;
+    state.hub.verify_auth_replay(
+        &format!("auth-dev:{}", current.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let resp = state.hub.archive_revoked_device(&current, &device_id)?;
+    Ok(json_ok(StatusCode::OK, resp))
+}
+
+async fn handle_auth_revoke_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (current, _) = auth_device(&state.hub, &headers, "device:manage")?;
+    state.hub.verify_auth_replay(
+        &format!("auth-dev:{}", current.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let forbid_self = obj
+        .get("forbidSelf")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let revoked = state.hub.revoke_device(
+        &current.owner_id,
+        &device_id,
+        &current.device_id,
+        &current.tenant_id,
+        forbid_self,
+    )?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "device": revoked })))
+}
+
+async fn handle_auth_delete_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> HubResult<Response> {
+    let (current, _) = auth_device(&state.hub, &headers, "device:manage")?;
+    state.hub.verify_auth_replay(
+        &format!("auth-dev:{}", current.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let revoked = state.hub.revoke_device(
+        &current.owner_id,
+        &device_id,
+        &current.device_id,
+        &current.tenant_id,
+        true,
+    )?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "device": revoked })))
+}
+
+async fn handle_auth_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (current, _) = auth_device(&state.hub, &headers, "sync:read")?;
+    state.hub.verify_auth_replay(
+        &format!("auth-dev:{}", current.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let revoked = state.hub.revoke_device(
+        &current.owner_id,
+        &current.device_id,
+        &current.device_id,
+        &current.tenant_id,
+        false,
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "loggedOut": true, "device": revoked }),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Pairing, Sessions & WS Tickets
+// ---------------------------------------------------------------------------
+
+async fn handle_ws_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let ttl = obj.get("ttlMs").and_then(|v| v.as_i64());
+    let ticket = state.hub.issue_ws_ticket(&ctx, ttl)?;
+    let mut val = serde_json::to_value(&ticket).unwrap();
+    val["ok"] = json!(true);
+    Ok(json_ok(StatusCode::CREATED, val))
+}
+
+async fn handle_pairing_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let bearer = parse_bearer_token(&headers)?;
+    if !safe_equal_str(&bearer, &state.hub.config.bootstrap_token) {
+        return Err(HubError::unauthorized("Authentication failed"));
+    }
+    state.hub.verify_auth_replay(
+        "pairing:issue",
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let allowed = obj
+        .get("allowedScopes")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+    let ch = state.hub.issue_pairing_challenge(
+        obj.get("tenantId").and_then(|v| v.as_str()),
+        obj.get("accountId").and_then(|v| v.as_str()),
+        obj.get("ownerId").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("boundPeerId").and_then(|v| v.as_str()),
+        allowed,
+        obj.get("ttlMs").and_then(|v| v.as_i64()),
+    )?;
+    Ok(json_ok(
+        StatusCode::CREATED,
+        json!({ "ok": true, "challenge": ch }),
+    ))
+}
+
+async fn handle_pairing_complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    state.hub.verify_auth_replay(
+        "pairing:complete",
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let scopes = obj
+        .get("requestedScopes")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+    let issued = state.hub.complete_pairing(
+        obj.get("pairingToken")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        obj.get("deviceName").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("platform").and_then(|v| v.as_str()),
+        obj.get("peerId").and_then(|v| v.as_str()),
+        scopes,
+    )?;
+    let mut val = serde_json::to_value(&issued).unwrap();
+    val["ok"] = json!(true);
+    Ok(json_ok(StatusCode::CREATED, val))
+}
+
+async fn handle_session_refresh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    state.hub.verify_auth_replay(
+        "session:refresh",
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let (_, refreshed) = state.hub.refresh_device_session(
+        obj.get("refreshToken").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("deviceId").and_then(|v| v.as_str()),
+        obj.get("publicKeyFingerprint").and_then(|v| v.as_str()),
+    )?;
+    let mut val = serde_json::to_value(&refreshed).unwrap();
+    val["ok"] = json!(true);
+    Ok(json_ok(StatusCode::OK, val))
+}
+
+async fn handle_device_revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> HubResult<Response> {
+    let (current, ctx) = auth_device(&state.hub, &headers, "device:manage")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let revoked = state.hub.revoke_device(
+        &current.owner_id,
+        &device_id,
+        &current.device_id,
+        &current.tenant_id,
+        false,
+    )?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "device": revoked })))
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6455 WebSocket Handler (`/api/hub/v1/ws` & `/ws/hub/v1`)
+// ---------------------------------------------------------------------------
+
+async fn handle_ws_upgrade(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> HubResult<Response> {
+    let (device, ctx, selected_protocol) = authenticate_ws_headers(&state.hub, &headers)?;
+    let initial_conv = q
+        .get("conversationId")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let initial_cursor = q
+        .get("afterCursor")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let upgrade = if let Some(proto) = selected_protocol {
+        ws.protocols([proto])
+    } else {
+        ws
+    };
+
+    Ok(upgrade.on_upgrade(move |socket| {
+        run_ws_connection(state, socket, device, ctx, initial_conv, initial_cursor)
+    }))
+}
+
+fn authenticate_ws_headers(
+    hub: &HubEngine,
+    headers: &HeaderMap,
+) -> HubResult<(DeviceGrantView, RequestContext, Option<String>)> {
+    if let Ok(tok) = parse_bearer_token(headers) {
+        let (dev, ctx) = hub.authenticate_device_token(&tok, Some("sync:read"))?;
+        return Ok((dev, ctx, None));
+    }
+    if let Some(ticket) = header_str(headers, "x-hub-ws-ticket")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (dev, ctx) = hub.consume_ws_ticket(ticket, "sync:read")?;
+        return Ok((dev, ctx, None));
+    }
+    if let Some(proto_hdr) = header_str(headers, "sec-websocket-protocol") {
+        let protos: Vec<&str> = proto_hdr
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(ticket_proto) = protos.iter().find(|p| p.starts_with("botark-ticket.")) {
+            let raw_ticket = ticket_proto.trim_start_matches("botark-ticket.").trim();
+            let (dev, ctx) = hub.consume_ws_ticket(raw_ticket, "sync:read")?;
+            let selected = if protos.contains(&"botark-hub-v1") {
+                Some("botark-hub-v1".to_string())
+            } else {
+                None
+            };
+            return Ok((dev, ctx, selected));
+        }
+    }
+    Err(HubError::unauthorized("Authentication failed"))
+}
+
+async fn run_ws_connection(
+    state: AppState,
+    socket: WebSocket,
+    device: DeviceGrantView,
+    ctx: RequestContext,
+    initial_conv: Option<String>,
+    initial_cursor: Option<String>,
+) {
+    let (mut ws_sink, mut ws_stream) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<WsOutgoingSignal>();
+    let ws_id = state.hub.register_ws_session(&device, tx.clone());
+
+    let hs = state.hub.handshake_info();
+    let ready_frame = json!({
+        "type": "ws.ready",
+        "hubId": hs.hub_id,
+        "protocolVersion": hs.protocol_version,
+        "minClientVersion": hs.min_client_version,
+        "capabilities": hs.capabilities,
+        "deviceId": device.device_id,
+        "accountId": device.account_id,
+        "serverTimeMs": hs.server_time_ms
+    })
+    .to_string();
+    let _ = tx.send(WsOutgoingSignal::Text(ready_frame));
+
+    if let Some(conv_id) = initial_conv {
+        send_ws_subscribe(&state.hub, &ws_id, &ctx, &conv_id, initial_cursor.as_deref(), &tx);
+    }
+
+    let send_task = tokio::spawn(async move {
+        while let Some(sig) = rx.recv().await {
+            match sig {
+                WsOutgoingSignal::Text(txt) => {
+                    if ws_sink.send(WsMessage::Text(txt.into())).await.is_err() {
+                        break;
+                    }
+                }
+                WsOutgoingSignal::RevokeAndClose {
+                    code,
+                    reason,
+                    frame_json,
+                } => {
+                    let _ = ws_sink.send(WsMessage::Text(frame_json.into())).await;
+                    let _ = ws_sink
+                        .send(WsMessage::Close(Some(CloseFrame {
+                            code,
+                            reason: reason.into(),
+                        })))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = ws_stream.next().await {
+        match msg {
+            WsMessage::Text(raw) => {
+                let parsed: Value = match serde_json::from_str(&raw) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = tx.send(WsOutgoingSignal::Text(
+                            json!({
+                                "type": "error",
+                                "code": "INVALID_INPUT",
+                                "message": "Malformed WebSocket JSON frame"
+                            })
+                            .to_string(),
+                        ));
+                        continue;
+                    }
+                };
+                let msg_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match msg_type {
+                    "ping" => {
+                        let _ = tx.send(WsOutgoingSignal::Text(
+                            json!({
+                                "type": "pong",
+                                "hubId": state.hub.config.hub_id,
+                                "serverTimeMs": now_ms()
+                            })
+                            .to_string(),
+                        ));
+                    }
+                    "subscribe" => {
+                        let conv_id = parsed
+                            .get("conversationId")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if conv_id.is_empty() {
+                            let _ = tx.send(WsOutgoingSignal::Text(
+                                json!({
+                                    "type": "error",
+                                    "code": "INVALID_INPUT",
+                                    "message": "conversationId is required"
+                                })
+                                .to_string(),
+                            ));
+                            continue;
+                        }
+                        let after_cur = parsed
+                            .get("afterCursor")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        send_ws_subscribe(&state.hub, &ws_id, &ctx, conv_id, after_cur, &tx);
+                    }
+                    "message.send" => {
+                        if !device.scopes.iter().any(|s| s == "sync:write") {
+                            let _ = tx.send(WsOutgoingSignal::Text(
+                                json!({
+                                    "type": "error",
+                                    "code": "FORBIDDEN",
+                                    "message": "Insufficient device scope"
+                                })
+                                .to_string(),
+                            ));
+                            continue;
+                        }
+                        let conv_id = parsed
+                            .get("conversationId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let text = parsed.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        let idem = parsed
+                            .get("idempotencyKey")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let reply_to = parsed
+                            .get("replyToMessageId")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        let mentions: Option<Vec<BotRouteTuple>> = parsed
+                            .get("mentions")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        match state.hub.post_message(
+                            &ctx,
+                            conv_id,
+                            text,
+                            None,
+                            None,
+                            reply_to,
+                            None,
+                            mentions,
+                            None,
+                            idem,
+                        ) {
+                            Ok((m, dup, receipts)) => {
+                                let mut ack = json!({
+                                    "type": "ack",
+                                    "idempotencyKey": idem,
+                                    "conversationId": conv_id,
+                                    "messageId": m.message_id,
+                                    "seq": m.seq,
+                                    "deduplicated": dup
+                                });
+                                if let Some(r) = receipts {
+                                    ack["routingReceipts"] = json!(r);
+                                }
+                                let _ = tx.send(WsOutgoingSignal::Text(ack.to_string()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(WsOutgoingSignal::Text(
+                                    json!({
+                                        "type": "error",
+                                        "code": e.code,
+                                        "message": e.message
+                                    })
+                                    .to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    other => {
+                        let _ = tx.send(WsOutgoingSignal::Text(
+                            json!({
+                                "type": "error",
+                                "code": "INVALID_INPUT",
+                                "message": format!("Unsupported WS message type: {}", other)
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    state.hub.unregister_ws_session(&ws_id);
+    send_task.abort();
+}
+
+fn send_ws_subscribe(
+    hub: &HubEngine,
+    ws_id: &str,
+    ctx: &RequestContext,
+    conv_id: &str,
+    after_cursor: Option<&str>,
+    tx: &mpsc::UnboundedSender<WsOutgoingSignal>,
+) {
+    match hub.subscribe_ws_conversation(ws_id, ctx, conv_id, after_cursor) {
+        Ok(pulled) => {
+            for ev in &pulled.events {
+                let kind = if ev.event_type == "message.edited" || ev.event_type == "message.deleted" {
+                    "patch"
+                } else {
+                    "event"
+                };
+                let frame = json!({
+                    "type": "event",
+                    "kind": kind,
+                    "hubId": hub.config.hub_id,
+                    "conversationId": conv_id,
+                    "opaqueCursor": pulled.opaque_cursor,
+                    "event": ev
+                })
+                .to_string();
+                let _ = tx.send(WsOutgoingSignal::Text(frame));
+            }
+            let sub_ack = json!({
+                "type": "subscribed",
+                "hubId": hub.config.hub_id,
+                "conversationId": conv_id,
+                "opaqueCursor": pulled.opaque_cursor,
+                "requiresSnapshot": pulled.requires_snapshot,
+                "replayedCount": pulled.events.len()
+            })
+            .to_string();
+            let _ = tx.send(WsOutgoingSignal::Text(sub_ack));
+        }
+        Err(e) => {
+            let err_frame = json!({
+                "type": "error",
+                "code": e.code,
+                "message": e.message
+            })
+            .to_string();
+            if e.status == StatusCode::FORBIDDEN || e.status == StatusCode::UNAUTHORIZED {
+                let _ = tx.send(WsOutgoingSignal::RevokeAndClose {
+                    code: if e.status == StatusCode::FORBIDDEN {
+                        4403
+                    } else {
+                        4401
+                    },
+                    reason: e.code.to_ascii_lowercase(),
+                    frame_json: err_frame,
+                });
+            } else {
+                let _ = tx.send(WsOutgoingSignal::Text(err_frame));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversations, Messages, Search, Attachments & Sync Handlers
+// ---------------------------------------------------------------------------
+
+async fn handle_conv_previews(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let previews = state.hub.list_conversation_previews(&ctx)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "previews": previews })))
+}
+
+async fn handle_create_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let idem = idempotency_key_from(&headers, &obj);
+    let participants = obj
+        .get("participants")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let (conv, dup) = state.hub.create_conversation(
+        &ctx,
+        obj.get("conversationId").and_then(|v| v.as_str()),
+        obj.get("kind").and_then(|v| v.as_str()).unwrap_or("group"),
+        obj.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+        participants,
+        obj.get("parentConversationId")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        obj.get("parentMessageId")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        idem.as_deref(),
+    )?;
+    Ok(json_ok(
+        if dup { StatusCode::OK } else { StatusCode::CREATED },
+        json!({ "ok": true, "data": conv, "deduplicated": dup }),
+    ))
+}
+
+async fn handle_pin_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let pinned = obj.get("pinned").and_then(|v| v.as_bool()).unwrap_or(true);
+    let conv = state
+        .hub
+        .set_conversation_pinned(&ctx, &conversation_id, pinned)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "conversation": conv })))
+}
+
+async fn handle_add_participant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let p = state.hub.add_participant(&ctx, &conversation_id, obj)?;
+    Ok(json_ok(
+        StatusCode::CREATED,
+        json!({ "ok": true, "data": p, "deduplicated": false }),
+    ))
+}
+
+async fn handle_remove_participant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((conversation_id, participant_id)): Path<(String, String)>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let p = state
+        .hub
+        .remove_participant(&ctx, &conversation_id, &participant_id)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "data": p, "deduplicated": false }),
+    ))
+}
+
+async fn handle_dispatch_bots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let routes: Vec<BotRouteTuple> = obj
+        .get("targetRoutes")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let fail_all = obj
+        .get("failOnAllOffline")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let resp = state
+        .hub
+        .dispatch_to_bots(&ctx, &conversation_id, routes, fail_all)?;
+    Ok(json_ok(StatusCode::OK, resp))
+}
+
+async fn handle_post_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let idem = idempotency_key_from(&headers, &obj);
+    let visibility: Option<MessageVisibility> = obj
+        .get("visibility")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let mentions: Option<Vec<BotRouteTuple>> = obj
+        .get("mentions")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let (msg, dup, receipts) = state.hub.post_message(
+        &ctx,
+        &conversation_id,
+        obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("threadId").and_then(|v| v.as_str()).map(String::from),
+        obj.get("parentMessageId")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        obj.get("replyToMessageId")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        visibility,
+        mentions,
+        obj.get("metadata"),
+        idem.as_deref(),
+    )?;
+    let mut resp = json!({ "ok": true, "data": msg, "deduplicated": dup });
+    if let Some(r) = receipts {
+        resp["routingReceipts"] = json!(r);
+    }
+    Ok(json_ok(
+        if dup { StatusCode::OK } else { StatusCode::CREATED },
+        resp,
+    ))
+}
+
+async fn handle_edit_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((conversation_id, message_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let idem = idempotency_key_from(&headers, &obj);
+    let expected_ver = obj
+        .get("expectedVersion")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let (msg, dup) = state.hub.edit_message(
+        &ctx,
+        &conversation_id,
+        &message_id,
+        obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+        expected_ver,
+        idem.as_deref(),
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "data": msg, "deduplicated": dup }),
+    ))
+}
+
+async fn handle_delete_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((conversation_id, message_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let idem = idempotency_key_from(&headers, &obj);
+    let (msg, dup) = state.hub.delete_message(
+        &ctx,
+        &conversation_id,
+        &message_id,
+        obj.get("reason").and_then(|v| v.as_str()),
+        idem.as_deref(),
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "data": msg, "deduplicated": dup }),
+    ))
+}
+
+async fn handle_search_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let query = q.get("q").map(String::as_str).unwrap_or("");
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    let msgs = state
+        .hub
+        .search_messages(&ctx, Some(&conversation_id), query, limit)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "messages": msgs })))
+}
+
+async fn handle_global_search_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let query = q.get("q").map(String::as_str).unwrap_or("");
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    let msgs = state.hub.search_messages(&ctx, None, query, limit)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "messages": msgs })))
+}
+
+async fn handle_fetch_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((conversation_id, attachment_id)): Path<(String, String)>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "attachment:read")?;
+    let att = state
+        .hub
+        .fetch_attachment(&ctx, &conversation_id, &attachment_id)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "attachment": att })))
+}
+
+async fn handle_authorize_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((conversation_id, kind, resource_id)): Path<(String, String, String)>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let scope = if kind == "tools" {
+        "tool:invoke"
+    } else if kind == "attachments" {
+        "attachment:read"
+    } else {
+        return Err(HubError::not_found("Unknown resource kind"));
+    };
+    let (_, ctx) = auth_device(&state.hub, &headers, scope)?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let grant = state.hub.authorize_resource_access(
+        &ctx,
+        &conversation_id,
+        if kind == "tools" { "tool" } else { "attachment" },
+        &resource_id,
+        obj.get("agentId").and_then(|v| v.as_str()),
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "authorized": true, "grant": grant }),
+    ))
+}
+
+async fn handle_pull_conv_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let after = q.get("afterCursor").map(String::as_str);
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok());
+    let res = state
+        .hub
+        .pull_conversation_events(&ctx, &conversation_id, after, limit)?;
+    let mut val = serde_json::to_value(&res).unwrap();
+    val["ok"] = json!(true);
+    Ok(json_ok(StatusCode::OK, val))
+}
+
+async fn handle_conv_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let snap = state
+        .hub
+        .get_conversation_snapshot(&ctx, &conversation_id)?;
+    let mut val = serde_json::to_value(&snap).unwrap();
+    val["ok"] = json!(true);
+    Ok(json_ok(StatusCode::OK, val))
+}
+
+async fn handle_ack_cursor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let acked = obj
+        .get("lastAckedSeq")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let read = obj.get("lastReadSeq").and_then(|v| v.as_u64());
+    let cur = state.hub.ack_cursor(&ctx, &conversation_id, acked, read)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "cursor": cur })))
+}
+
+async fn handle_pull_global_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let after = q.get("afterCursor").map(String::as_str);
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok());
+    let res = state.hub.pull_global_events(&ctx, after, limit)?;
+    let mut val = serde_json::to_value(&res).unwrap();
+    val["ok"] = json!(true);
+    Ok(json_ok(StatusCode::OK, val))
+}
+
+async fn handle_list_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let entries = state.hub.list_audit_entries(Some(&ctx.tenant_id));
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "entries": entries })))
+}
+
+// ---------------------------------------------------------------------------
+// Accounts Policy, Workspace, Directory & Execution Nodes
+// ---------------------------------------------------------------------------
+
+async fn handle_get_account_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let policy = state.hub.get_account_collaboration_policy(&ctx, None)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "policy": policy })))
+}
+
+async fn handle_set_account_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    apply_account_policy(&state, &headers, None, body).await
+}
+
+async fn handle_patch_account_collab(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(account_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    apply_account_policy(&state, &headers, Some(account_id), body).await
+}
+
+async fn handle_workspace_membership(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    apply_account_policy(&state, &headers, None, body).await
+}
+
+async fn apply_account_policy(
+    state: &AppState,
+    headers: &HeaderMap,
+    path_account_id: Option<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(headers, "x-hub-timestamp"),
+        header_str(headers, "x-hub-nonce"),
+        header_str(headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let mode = obj
+        .get("workspaceMode")
+        .or_else(|| obj.get("collaborationMode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("isolated_account");
+    let target_acc = path_account_id.as_deref().or_else(|| {
+        obj.get("accountId").and_then(|v| v.as_str())
+    });
+    let denied = obj.get("denied").and_then(|v| v.as_array()).map(|a| {
+        a.iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect()
+    });
+    let (policy, impact, dup) = state.hub.set_account_collaboration_policy(
+        &ctx,
+        target_acc,
+        obj.get("accountAlias").and_then(|v| v.as_str()),
+        obj.get("providerId").and_then(|v| v.as_str()),
+        mode,
+        obj.get("workspaceId").and_then(|v| v.as_str()),
+        denied,
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "accountId": policy.account_id,
+            "workspaceMode": policy.workspace_mode,
+            "workspaceId": policy.workspace_id,
+            "revision": policy.revision,
+            "denied": policy.denied,
+            "policy": policy,
+            "impact": impact,
+            "deduplicated": dup
+        }),
+    ))
+}
+
+async fn handle_workspace_contacts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let grants = state.hub.list_workspace_contact_grants(&ctx);
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "grants": grants })))
+}
+
+async fn handle_list_bots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let bots = state.hub.list_visible_bots(
+        &ctx,
+        q.get("providerId").map(String::as_str),
+        q.get("displayName").map(String::as_str),
+    );
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "bots": bots })))
+}
+
+async fn handle_bots_availability(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let bots = state.hub.list_visible_bots(&ctx, None, None);
+    let nodes = state.hub.list_execution_nodes(&ctx);
+    let conns = state.hub.list_connectors(&ctx, true);
+    let now = now_ms();
+    let statuses: Vec<Value> = bots
+        .iter()
+        .map(|b| {
+            let matched_conn = conns.iter().find(|c| {
+                c.provider_id == b.provider_id
+                    && c.account_id == b.route.account_id
+                    && c.bot_id == b.route.bot_id
+            });
+            let av = resolve_hub_bot_availability(b, &nodes, matched_conn, now);
+            json!({
+                "routeKey": b.route_key,
+                "bot": b,
+                "availability": av
+            })
+        })
+        .collect();
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "bots": statuses })))
+}
+
+async fn handle_register_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let caps = obj.get("capabilities").and_then(|v| v.as_array()).map(|a| {
+        a.iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect()
+    });
+    let bot = state.hub.register_bot(
+        &ctx,
+        obj.get("providerId").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("botId").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("displayName")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        obj.get("locality").and_then(|v| v.as_str()),
+        obj.get("executionNodeId").and_then(|v| v.as_str()),
+        obj.get("onlineStatus").and_then(|v| v.as_str()),
+        caps,
+        obj.get("acceptsDelegation").and_then(|v| v.as_bool()),
+        obj.get("enabled").and_then(|v| v.as_bool()),
+    )?;
+    Ok(json_ok(StatusCode::CREATED, json!({ "ok": true, "bot": bot })))
+}
+
+async fn handle_list_nodes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let nodes = state.hub.list_execution_nodes(&ctx);
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "nodes": nodes })))
+}
+
+async fn handle_report_node(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let keys = obj
+        .get("exposedBotKeys")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let node = state.hub.report_execution_node_status(
+        &ctx,
+        obj.get("nodeId").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("displayName")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        obj.get("platform").and_then(|v| v.as_str()).unwrap_or("mac"),
+        obj.get("status").and_then(|v| v.as_str()).unwrap_or("offline"),
+        keys,
+        obj.get("offlineReason")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    )?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "node": node })))
+}
+
+async fn handle_check_execution_node(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let provider_id = q
+        .get("providerId")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    let bot_key = q.get("botKey").map(String::as_str);
+    let check = state
+        .hub
+        .check_desktop_execution_node(&ctx, provider_id, bot_key)?;
+    let online = check.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(json_ok(
+        if online {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        check,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Connectors & Connector Runs
+// ---------------------------------------------------------------------------
+
+async fn handle_connectors_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let _ = auth_device(&state.hub, &headers, "sync:read")?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "hubId": state.hub.config.hub_id,
+            "platforms": list_connector_catalog()
+        }),
+    ))
+}
+
+async fn handle_list_connectors(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let include_revoked = q.get("includeRevoked").map(String::as_str) == Some("true");
+    let connectors = state.hub.list_connectors(&ctx, include_revoked);
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "connectors": connectors }),
+    ))
+}
+
+async fn handle_enroll_connector(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let input: EnrollConnectorInput = serde_json::from_value(obj)
+        .map_err(|e| HubError::invalid_input(format!("Invalid connector payload: {}", e)))?;
+    let connector = state.hub.enroll_connector(&ctx, &input)?;
+    Ok(json_ok(
+        StatusCode::CREATED,
+        json!({ "ok": true, "connector": connector }),
+    ))
+}
+
+async fn handle_get_connector(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(connector_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let connector = state.hub.get_connector(&ctx, &connector_id)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "connector": connector }),
+    ))
+}
+
+async fn handle_revoke_connector(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(connector_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "device:manage")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let connector = state.hub.revoke_connector(&ctx, &connector_id)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "revoked": true, "connector": connector }),
+    ))
+}
+
+async fn handle_test_connector(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(connector_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+
+    let (view, cfg, secret, _) = {
+        let inner = state.hub.inner.read().unwrap();
+        inner.vault.open_secret_for_execution(
+            &ctx.tenant_id,
+            &connector_id,
+            Some(&ctx.actor_id),
+            Some(&ctx.account_id),
+            false,
+            None,
+        )?
+    };
+    let start = now_ms();
+    let probe = probe_connector_upstream(
+        &view.provider_id,
+        &cfg,
+        &secret,
+        state.hub.config.allow_loopback_connectors,
+    )
+    .await;
+    let latency = (now_ms() - start).max(0);
+
+    let result = match probe {
+        Ok(model_count) => {
+            let updated = {
+                let mut inner = state.hub.inner.write().unwrap();
+                let u = inner.vault.record_test_result(&ctx, &connector_id, true, None)?;
+                let _ = state.hub.storage.save_connectors_vault(&inner.vault.to_snapshot());
+                u
+            };
+            CloudConnectorTestResult {
+                ok: true,
+                connector: updated,
+                latency_ms: latency,
+                error_code: None,
+                model_count,
+            }
+        }
+        Err(err_msg) => {
+            let code = sanitize_upstream_error(&err_msg);
+            let updated = {
+                let mut inner = state.hub.inner.write().unwrap();
+                let u = inner
+                    .vault
+                    .record_test_result(&ctx, &connector_id, false, Some(code.clone()))?;
+                let _ = state.hub.storage.save_connectors_vault(&inner.vault.to_snapshot());
+                u
+            };
+            CloudConnectorTestResult {
+                ok: false,
+                connector: updated,
+                latency_ms: latency,
+                error_code: Some(code),
+                model_count: None,
+            }
+        }
+    };
+
+    Ok(json_ok(StatusCode::OK, serde_json::to_value(&result).unwrap()))
+}
+
+async fn handle_connector_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let action = obj
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("execute");
+    if action == "cancel" {
+        let req_id = obj.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
+        return Ok(json_ok(
+            StatusCode::ACCEPTED,
+            json!({ "ok": true, "accepted": true, "requestId": req_id, "alreadyFinished": true }),
+        ));
+    }
+    if action != "execute" {
+        return Err(HubError::invalid_input(format!(
+            "Unsupported run action: {}",
+            action
+        )));
+    }
+
+    let conversation_id = obj
+        .get("conversationId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let prompt = obj
+        .get("prompt")
+        .or_else(|| obj.get("text"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if conversation_id.is_empty() || prompt.is_empty() {
+        return Err(HubError::invalid_input(
+            "conversationId and prompt are required",
+        ));
+    }
+    let _ = state
+        .hub
+        .get_conversation_snapshot(&ctx, conversation_id)?;
+
+    let provider_id = obj
+        .get("providerId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let catalog = get_catalog_entry(provider_id)
+        .ok_or_else(|| HubError::invalid_input(format!("Unknown providerId: {}", provider_id)))?;
+    if !catalog.can_enroll_in_hub {
+        return Err(HubError::new(
+            "EXECUTION_NODE_OFFLINE",
+            format!("Platform {} requires an online desktop execution node", provider_id),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ));
+    }
+
+    let account_id = obj
+        .get("accountId")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&ctx.account_id);
+    let bot_id = obj.get("botId").and_then(|v| v.as_str()).unwrap_or("");
+    let conn_id_opt = obj.get("connectorId").and_then(|v| v.as_str());
+
+    let (view, cfg, secret, sensitive) = {
+        let inner = state.hub.inner.read().unwrap();
+        let cid = if let Some(id) = conn_id_opt {
+            id.to_string()
+        } else {
+            let route = BotRouteTuple {
+                hub_id: state.hub.config.hub_id.clone(),
+                provider_id: provider_id.to_string(),
+                account_id: account_id.to_string(),
+                bot_id: bot_id.to_string(),
+            };
+            inner
+                .vault
+                .find_active_by_route(&ctx.tenant_id, &route)
+                .ok_or_else(|| HubError::not_found("No active Hub cloud connector enrolled"))?
+                .connector_id
+        };
+        let is_cross = account_id != ctx.account_id;
+        inner.vault.open_secret_for_execution(
+            &ctx.tenant_id,
+            &cid,
+            Some(&ctx.actor_id),
+            Some(&ctx.account_id),
+            is_cross,
+            if is_cross { Some(account_id) } else { None },
+        )?
+    };
+
+    let request_id = obj
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| format!("run_{}", random_hex(8)));
+    let final_text = invoke_connector_upstream(
+        &view.provider_id,
+        &cfg,
+        &secret,
+        prompt,
+        state.hub.config.allow_loopback_connectors,
+        30_000,
+    )
+    .await?;
+    if sensitive.iter().any(|s| !s.is_empty() && final_text.contains(s)) {
+        return Err(HubError::new(
+            "SECRET_LEAK_BLOCKED",
+            "Blocked outbound content containing protected connector secret material",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ));
+    }
+
+    let chunk_id = format!("chk_1_{}", random_hex(3));
+    {
+        let mut inner = state.hub.inner.write().unwrap();
+        inner.run_chunks.insert(
+            format!("{}:{}", request_id, chunk_id),
+            ConnectorRunChunk {
+                request_id: request_id.clone(),
+                chunk_id: chunk_id.clone(),
+                sequence: 1,
+                text: final_text.clone(),
+                owner_id: ctx.actor_id.clone(),
+                tenant_id: ctx.tenant_id.clone(),
+                conversation_id: conversation_id.to_string(),
+            },
+        );
+    }
+
+    let (msg, _, _) = state.hub.post_message(
+        &ctx,
+        conversation_id,
+        &final_text,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&json!({
+            "sourceConnectorId": view.connector_id,
+            "providerId": view.provider_id,
+            "botId": view.bot_id,
+            "requestId": request_id,
+            "completed": true
+        })),
+        None,
+    )?;
+
+    Ok(json_ok(
+        StatusCode::ACCEPTED,
+        json!({
+            "ok": true,
+            "requestId": request_id,
+            "connectorId": view.connector_id,
+            "status": {
+                "hubId": view.hub_id,
+                "providerId": view.provider_id,
+                "accountId": view.account_id,
+                "botId": view.bot_id,
+                "connectorId": view.connector_id,
+                "locality": view.locality,
+                "state": "ready"
+            },
+            "events": [
+                { "requestId": request_id, "sequence": 1, "kind": "delta", "chunkId": chunk_id },
+                { "requestId": request_id, "sequence": 2, "kind": "completed" }
+            ],
+            "messageId": msg.message_id,
+            "finalText": final_text,
+            "state": "completed"
+        }),
+    ))
+}
+
+async fn handle_get_run_chunk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((request_id, chunk_id)): Path<(String, String)>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let chunk = {
+        let inner = state.hub.inner.read().unwrap();
+        inner
+            .run_chunks
+            .get(&format!("{}:{}", request_id, chunk_id))
+            .filter(|c| c.tenant_id == ctx.tenant_id)
+            .cloned()
+            .ok_or_else(|| HubError::not_found("Run chunk not found"))?
+    };
+    let _ = state
+        .hub
+        .get_conversation_snapshot(&ctx, &chunk.conversation_id)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "chunk": chunk })))
+}
+
+// ---------------------------------------------------------------------------
+// Delegations, Approvals & Autonomous Friend Routes
+// ---------------------------------------------------------------------------
+
+async fn handle_list_delegations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let delegations = state.hub.list_delegations(&ctx);
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "delegations": delegations }),
+    ))
+}
+
+async fn handle_create_delegation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let idem = idempotency_key_from(&headers, &obj);
+    let mut input: ControlledDelegationInput = serde_json::from_value(obj)
+        .map_err(|e| HubError::invalid_input(format!("Invalid delegation payload: {}", e)))?;
+    if input.idempotency_key.is_none() {
+        input.idempotency_key = idem;
+    }
+    let result = state
+        .delegation
+        .execute_controlled_delegation(&state.hub, &ctx, input)
+        .await?;
+    let dup = result
+        .get("deduplicated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(json_ok(
+        if dup { StatusCode::OK } else { StatusCode::CREATED },
+        result,
+    ))
+}
+
+async fn handle_decide_approval(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(approval_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let decision = obj.get("decision").and_then(|v| v.as_str()).unwrap_or("");
+    let approval = state
+        .hub
+        .decide_delegation_approval_ticket(&ctx, &approval_id, decision)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "approval": approval }),
+    ))
+}
+
+async fn handle_friends_discover(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let caller_provider = q
+        .get("callerProviderId")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dot");
+    if get_catalog_entry(caller_provider).is_none() {
+        return Err(HubError::invalid_input(format!(
+            "Unsupported callerProviderId: {}",
+            caller_provider
+        )));
+    }
+    let filter_provider = q
+        .get("providerId")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if let Some(fp) = filter_provider {
+        if get_catalog_entry(fp).is_none() {
+            return Err(HubError::invalid_input(format!(
+                "Unsupported providerId filter: {}",
+                fp
+            )));
+        }
+    }
+    let caller_bot_id = q
+        .get("callerBotId")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ctx.actor_id.clone());
+    let caller_route = BotRouteTuple {
+        hub_id: state.hub.config.hub_id.clone(),
+        provider_id: caller_provider.to_string(),
+        account_id: ctx.account_id.clone(),
+        bot_id: caller_bot_id,
+    };
+    let resp = state.delegation.discover_friends(
+        &state.hub,
+        &ctx,
+        &caller_route,
+        q.get("query").map(String::as_str),
+        filter_provider,
+        q.get("capability").map(String::as_str),
+        q.get("onlyOnline").map(String::as_str) == Some("true"),
+        q.get("onlyDelegatable").map(String::as_str) == Some("true"),
+    )?;
+    Ok(json_ok(StatusCode::OK, resp))
+}
+
+async fn handle_friends_delegate_parallel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let input: DelegateParallelInput = serde_json::from_value(obj)
+        .map_err(|e| HubError::invalid_input(format!("Invalid parallel delegation input: {}", e)))?;
+    let batch = state
+        .delegation
+        .delegate_parallel(&state.hub, &ctx, input)
+        .await?;
+    Ok(json_ok(
+        StatusCode::CREATED,
+        json!({ "ok": true, "batch": batch }),
+    ))
+}
+
+async fn handle_friends_batch_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(batch_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let batch = state.delegation.get_batch_status(&ctx, &batch_id)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "batch": batch })))
+}
+
+async fn handle_friends_retry_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((batch_id, task_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let batch = state
+        .delegation
+        .retry_task(
+            &state.hub,
+            &ctx,
+            &batch_id,
+            &task_id,
+            obj.get("retryIdempotencyKey").and_then(|v| v.as_str()),
+            obj.get("approvalId")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            obj.get("timeoutMs").and_then(|v| v.as_u64()),
+        )
+        .await?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "batch": batch })))
+}
+
+async fn handle_friends_cancel_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((batch_id, task_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let batch = state.delegation.cancel_task(
+        &ctx,
+        &batch_id,
+        &task_id,
+        obj.get("reason").and_then(|v| v.as_str()),
+    )?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "batch": batch })))
+}
+
+async fn handle_friends_cancel_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(batch_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let batch = state.delegation.cancel_batch(
+        &ctx,
+        &batch_id,
+        obj.get("reason").and_then(|v| v.as_str()),
+    )?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "batch": batch })))
+}
+
+// ---------------------------------------------------------------------------
+// Same-Origin Static `--web-dist` SPA Fallback & Security Headers
+// ---------------------------------------------------------------------------
+
+async fn handle_fallback(
+    State(state): State<AppState>,
+    method: Method,
+    uri: axum::http::Uri,
+) -> Response {
+    let pathname = uri.path();
+    if pathname.starts_with("/api/") {
+        return json_ok(
+            StatusCode::NOT_FOUND,
+            json!({
+                "ok": false,
+                "code": "NOT_FOUND",
+                "message": format!("Unknown route: {} {}", method, pathname)
+            }),
+        );
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return json_ok(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({
+                "ok": false,
+                "code": "METHOD_NOT_ALLOWED",
+                "message": "Method not allowed"
+            }),
+        );
+    }
+
+    if let Some(ref dist_dir) = state.hub.config.web_dist_dir {
+        if dist_dir.join("index.html").is_file() {
+            if let Some(file_path) = resolve_safe_static_file(dist_dir, pathname) {
+                if let Ok(bytes) = std::fs::read(&file_path) {
+                    let mime = mime_guess::from_path(&file_path)
+                        .first_or_octet_stream()
+                        .to_string();
+                    let is_html = file_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("html"));
+                    let mut resp = if method == Method::HEAD {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Body::empty())
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Body::from(bytes))
+                            .unwrap()
+                    };
+                    let h = resp.headers_mut();
+                    if let Ok(ct) = HeaderValue::from_str(&mime) {
+                        h.insert(header::CONTENT_TYPE, ct);
+                    }
+                    h.insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static(if is_html {
+                            "no-store"
+                        } else {
+                            "public, max-age=300"
+                        }),
+                    );
+                    h.insert(
+                        HeaderName::from_static("x-content-type-options"),
+                        HeaderValue::from_static("nosniff"),
+                    );
+                    h.insert(
+                        HeaderName::from_static("x-frame-options"),
+                        HeaderValue::from_static("DENY"),
+                    );
+                    h.insert(
+                        HeaderName::from_static("referrer-policy"),
+                        HeaderValue::from_static("no-referrer"),
+                    );
+                    return resp;
+                }
+            }
+            return json_ok(
+                StatusCode::NOT_FOUND,
+                json!({ "ok": false, "code": "NOT_FOUND", "message": "Static asset not found" }),
+            );
+        }
+    }
+
+    if pathname == "/" || pathname == "/index.html" {
+        let html = format!(
+            "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"/><title>BotArk Rust Hub</title></head><body><h1>BotArk Rust Hub ({})</h1><p>Status: online (web-dist not mounted). Check <code>/health</code>.</p></body></html>",
+            state.hub.config.hub_id
+        );
+        let mut resp = (StatusCode::OK, html).into_response();
+        let h = resp.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.insert(
+            HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        );
+        h.insert(
+            HeaderName::from_static("x-frame-options"),
+            HeaderValue::from_static("DENY"),
+        );
+        h.insert(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("no-referrer"),
+        );
+        return resp;
+    }
+
+    json_ok(
+        StatusCode::NOT_FOUND,
+        json!({ "ok": false, "code": "NOT_FOUND", "message": "Route not found" }),
+    )
+}
+
+fn resolve_safe_static_file(root: &StdPath, url_pathname: &str) -> Option<PathBuf> {
+    let decoded = percent_encoding::percent_decode_str(url_pathname)
+        .decode_utf8()
+        .ok()?;
+    if decoded.contains('\0') {
+        return None;
+    }
+    let normalized = if decoded == "/" {
+        "/index.html"
+    } else {
+        decoded.as_ref()
+    };
+    let mut candidate = root.to_path_buf();
+    for seg in normalized.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." || seg.starts_with('.') {
+            return None;
+        }
+        candidate.push(seg);
+    }
+    if candidate.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    // SPA fallback for extensionless routes
+    if StdPath::new(normalized).extension().is_none() {
+        let fallback = root.join("index.html");
+        if fallback.is_file() {
+            return Some(fallback);
+        }
+    }
+    None
+}

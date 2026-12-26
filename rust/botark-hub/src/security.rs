@@ -1,0 +1,820 @@
+//! Security primitives strictly aligned with TS `security.ts`, `secretGuard.ts`,
+//! `httpServer.ts`, and `cloudConnectorVault.ts`:
+//! - Strict loopback bind guard (`127.0.0.1`, `::1`, `localhost`)
+//! - RFC 6750 URL query token prohibition
+//! - 64-wide sliding window replay bitmap (`verify_and_advance_replay_window`)
+//! - Durable 60s clock-skew + nonce anti-replay guard (`ReplayGuard`)
+//! - Sliding-window rate limiter & login failure tracker
+//! - Local-first secret isolation guard (`assert_no_secrets`, `redact_secrets_in_text`)
+//! - Strict CORS origin allowlist (never `*` or `null`)
+//! - SSRF IP & endpoint URL classifier
+
+use crate::error::{HubError, HubResult};
+use crate::models::{PersistedNonceEntry, ReplayWindowState};
+use http::StatusCode;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
+use url::Url;
+
+pub const REPLAY_WINDOW_WIDTH: u64 = 64;
+pub const DEFAULT_HTTP_REPLAY_SKEW_MS: i64 = 60_000;
+pub const CORS_ALLOWED_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
+pub const CORS_ALLOWED_HEADERS: &str =
+    "Content-Type, Authorization, X-Hub-Timestamp, X-Hub-Nonce, Idempotency-Key, X-Client-Version, X-Hub-Ws-Ticket, X-Hub-Client-Seq";
+
+const FORBIDDEN_URL_TOKEN_PARAMS: &[&str] = &[
+    "token",
+    "access_token",
+    "auth",
+    "bearer",
+    "secret",
+    "api_key",
+    "ticket",
+    "ws_ticket",
+];
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim().to_ascii_lowercase();
+    matches!(clean.as_str(), "127.0.0.1" | "::1" | "[::1]" | "localhost")
+}
+
+pub fn assert_safe_bind_policy(host: &str, allow_non_loopback: bool) -> HubResult<()> {
+    if is_loopback_host(host) || allow_non_loopback {
+        return Ok(());
+    }
+    Err(HubError::with_details(
+        "TLS_REQUIRED",
+        format!(
+            "Refusing to bind non-loopback host \"{}\" without explicit TLS / --allow-non-loopback policy",
+            host
+        ),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "host": host }),
+    ))
+}
+
+pub fn assert_no_url_query_token(query: Option<&str>) -> HubResult<()> {
+    let Some(q) = query else {
+        return Ok(());
+    };
+    for (key, _) in url::form_urlencoded::parse(q.as_bytes()) {
+        let lower = key.to_ascii_lowercase();
+        if FORBIDDEN_URL_TOKEN_PARAMS.contains(&lower.as_str()) {
+            return Err(HubError::new(
+                "URL_TOKEN_FORBIDDEN",
+                format!(
+                    "Credentials in URL query parameter \"?{}=\" are forbidden; use Authorization header",
+                    key
+                ),
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_allowed_cors_origin(
+    raw_origin: Option<&str>,
+    explicit_allowed: &[String],
+) -> Option<String> {
+    let trimmed = raw_origin?.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "*" {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let origin_str = parsed.origin().ascii_serialization();
+    if origin_str != trimmed {
+        return None;
+    }
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+
+    for candidate in explicit_allowed {
+        let clean = candidate.trim().trim_end_matches('/');
+        if clean.is_empty() || clean == "*" || clean == "null" {
+            continue;
+        }
+        if let Ok(norm) = Url::parse(clean) {
+            if norm.origin().ascii_serialization() == clean
+                && norm.origin().ascii_serialization() == origin_str
+            {
+                return Some(origin_str);
+            }
+        }
+    }
+
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1" {
+        return Some(origin_str);
+    }
+
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 64-Wide Sliding Window Replay Bitmap (RFC 6479)
+// ---------------------------------------------------------------------------
+
+pub fn create_initial_replay_window() -> ReplayWindowState {
+    ReplayWindowState {
+        highest_seq: 0,
+        window_bitmap_hex: "0".to_string(),
+    }
+}
+
+pub fn verify_and_advance_replay_window(
+    state: &ReplayWindowState,
+    incoming_seq: u64,
+) -> HubResult<ReplayWindowState> {
+    if incoming_seq < 1 {
+        return Err(HubError::new(
+            "REPLAY_DETECTED",
+            "clientSeq must be a positive safe integer",
+            StatusCode::UNAUTHORIZED,
+        ));
+    }
+
+    let mut highest = state.highest_seq;
+    let hex_str = state.window_bitmap_hex.trim();
+    let mut bitmap: u64 = if hex_str.is_empty() {
+        0
+    } else {
+        u64::from_str_radix(hex_str, 16).unwrap_or(0)
+    };
+
+    if incoming_seq > highest {
+        let shift = incoming_seq - highest;
+        bitmap = if shift >= REPLAY_WINDOW_WIDTH {
+            1u64
+        } else {
+            (bitmap << shift) | 1u64
+        };
+        highest = incoming_seq;
+        return Ok(ReplayWindowState {
+            highest_seq: highest,
+            window_bitmap_hex: format!("{:x}", bitmap),
+        });
+    }
+
+    let diff = highest - incoming_seq;
+    if diff >= REPLAY_WINDOW_WIDTH {
+        return Err(HubError::new(
+            "REPLAY_DETECTED",
+            "clientSeq is outside 64-wide replay window",
+            StatusCode::UNAUTHORIZED,
+        ));
+    }
+    let bit = 1u64 << diff;
+    if (bitmap & bit) != 0 {
+        return Err(HubError::new(
+            "REPLAY_DETECTED",
+            "Duplicate clientSeq rejected by replay bitmap",
+            StatusCode::UNAUTHORIZED,
+        ));
+    }
+    bitmap |= bit;
+    Ok(ReplayWindowState {
+        highest_seq: highest,
+        window_bitmap_hex: format!("{:x}", bitmap),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Durable Anti-Replay Nonce Guard (60s window default)
+// ---------------------------------------------------------------------------
+
+fn nonce_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._:-]{8,128}$").expect("valid nonce regex"))
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplayGuard {
+    pub max_clock_skew_ms: i64,
+    pub max_entries: usize,
+    seen: HashMap<String, i64>,
+    order: VecDeque<String>,
+}
+
+impl ReplayGuard {
+    pub fn new(max_clock_skew_ms: i64, max_entries: usize, initial: &[PersistedNonceEntry]) -> Self {
+        let mut seen = HashMap::with_capacity(initial.len());
+        let mut order = VecDeque::with_capacity(initial.len());
+        for entry in initial {
+            if !seen.contains_key(&entry.key) {
+                order.push_back(entry.key.clone());
+            }
+            seen.insert(entry.key.clone(), entry.expires_at_ms);
+        }
+        Self {
+            max_clock_skew_ms,
+            max_entries: max_entries.max(64),
+            seen,
+            order,
+        }
+    }
+
+    fn prune(&mut self, now_ms: i64) {
+        self.seen.retain(|_, exp| *exp > now_ms);
+        while self.order.len() > self.seen.len() * 2 {
+            if let Some(front) = self.order.pop_front() {
+                if self.seen.contains_key(&front) {
+                    self.order.push_back(front);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        while self.seen.len() > self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn verify_and_consume(
+        &mut self,
+        scope_key: &str,
+        timestamp_ms: i64,
+        nonce: &str,
+        now_ms: i64,
+    ) -> HubResult<()> {
+        if !nonce_regex().is_match(nonce) {
+            return Err(HubError::new(
+                "REPLAY_DETECTED",
+                "Invalid or missing anti-replay nonce",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        if (now_ms - timestamp_ms).abs() > self.max_clock_skew_ms {
+            return Err(HubError::new(
+                "REPLAY_DETECTED",
+                "Request timestamp is outside allowed replay window",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        self.prune(now_ms);
+        let composite = format!("{}::{}", scope_key, nonce);
+        if self.seen.contains_key(&composite) {
+            return Err(HubError::new(
+                "REPLAY_DETECTED",
+                "Duplicate request nonce rejected (replay detected)",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        let exp = now_ms + self.max_clock_skew_ms * 2;
+        self.seen.insert(composite.clone(), exp);
+        self.order.push_back(composite);
+        Ok(())
+    }
+
+    pub fn export_entries(&mut self, now_ms: i64) -> Vec<PersistedNonceEntry> {
+        self.prune(now_ms);
+        self.seen
+            .iter()
+            .map(|(k, v)| PersistedNonceEntry {
+                key: k.clone(),
+                expires_at_ms: *v,
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sliding-Window Rate Limiter & Login Failure Tracker
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RateLimiter {
+    max_requests: usize,
+    window_ms: i64,
+    buckets: HashMap<String, Vec<i64>>,
+}
+
+impl RateLimiter {
+    pub fn new(max_requests: usize, window_ms: i64) -> Self {
+        Self {
+            max_requests: max_requests.max(1),
+            window_ms: window_ms.max(1),
+            buckets: HashMap::new(),
+        }
+    }
+
+    pub fn consume(&mut self, key: &str, now_ms: i64) -> HubResult<()> {
+        let cutoff = now_ms - self.window_ms;
+        let entry = self.buckets.entry(key.to_string()).or_default();
+        entry.retain(|&ts| ts > cutoff);
+        if entry.len() >= self.max_requests {
+            let retry_after_ms = (entry[0] + self.window_ms - now_ms).max(1);
+            return Err(HubError::with_details(
+                "RATE_LIMITED",
+                "Too many requests; rate limit exceeded",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({
+                    "retryAfterMs": retry_after_ms,
+                    "limit": self.max_requests,
+                    "windowMs": self.window_ms
+                }),
+            ));
+        }
+        entry.push(now_ms);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginFailureTracker {
+    max_attempts: usize,
+    window_ms: i64,
+    failures: HashMap<String, Vec<i64>>,
+}
+
+impl LoginFailureTracker {
+    pub fn new(max_attempts: usize, window_ms: i64) -> Self {
+        Self {
+            max_attempts: max_attempts.max(1),
+            window_ms: window_ms.max(1),
+            failures: HashMap::new(),
+        }
+    }
+
+    pub fn assert_not_blocked(&mut self, key: &str, now_ms: i64) -> HubResult<()> {
+        let cutoff = now_ms - self.window_ms;
+        if let Some(list) = self.failures.get_mut(key) {
+            list.retain(|&ts| ts > cutoff);
+            if list.len() >= self.max_attempts {
+                let retry_after_ms = (list[0] + self.window_ms - now_ms).max(1);
+                return Err(HubError::with_details(
+                    "RATE_LIMITED",
+                    "Too many failed login attempts; try again later",
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({
+                        "retryAfterMs": retry_after_ms,
+                        "limit": self.max_attempts,
+                        "windowMs": self.window_ms
+                    }),
+                ));
+            }
+            if list.is_empty() {
+                self.failures.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_failure(&mut self, key: &str, now_ms: i64) {
+        let cutoff = now_ms - self.window_ms;
+        let list = self.failures.entry(key.to_string()).or_default();
+        list.retain(|&ts| ts > cutoff);
+        list.push(now_ms);
+    }
+
+    pub fn clear(&mut self, key: &str) {
+        self.failures.remove(key);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Secret Isolation Guard (matches `secretGuard.ts` + `delegationGuard.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SecretFinding {
+    pub rule: String,
+    pub location: String,
+}
+
+struct SecretPattern {
+    rule: &'static str,
+    regex: Regex,
+}
+
+fn forbidden_key_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:internal\.|cookie|set-cookie|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|vault[_-]?blob|session[_-]?cookie|sapisid|psid)",
+        )
+        .expect("valid forbidden key regex")
+    })
+}
+
+fn secret_text_patterns() -> &'static [SecretPattern] {
+    static PATS: OnceLock<Vec<SecretPattern>> = OnceLock::new();
+    PATS.get_or_init(|| {
+        vec![
+            SecretPattern {
+                rule: "pem-private-key",
+                regex: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
+            },
+            SecretPattern {
+                rule: "openai-style-key",
+                regex: Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").unwrap(),
+            },
+            SecretPattern {
+                rule: "github-token",
+                regex: Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap(),
+            },
+            SecretPattern {
+                rule: "slack-token",
+                regex: Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{12,}\b").unwrap(),
+            },
+            SecretPattern {
+                rule: "bearer-header",
+                regex: Regex::new(r"(?i)\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/-]{12,}")
+                    .unwrap(),
+            },
+            SecretPattern {
+                rule: "google-auth-cookie",
+                regex: Regex::new(r"\b(?:SAPISID|__Secure-1PSID|__Secure-3PSID|SIDCC)=[^\s;]{8,}")
+                    .unwrap(),
+            },
+            SecretPattern {
+                rule: "vault-internal-ref",
+                regex: Regex::new(r"\binternal\.[a-zA-Z0-9._:-]{3,}\b").unwrap(),
+            },
+        ]
+    })
+}
+
+fn delegation_redact_patterns() -> &'static [Regex] {
+    static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
+    PATS.get_or_init(|| {
+        vec![
+            Regex::new(r"\beyJ[A-Za-z0-9+/=_-]{6,}(?:\.[A-Za-z0-9_-]+){0,2}\b").unwrap(),
+            Regex::new(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}").unwrap(),
+            Regex::new(
+                r"\b(?:sk|pk|rk|ak|xai|xox[baprs]|ghp|gho|ghu|ghs|ghr|github_pat|glpat|hf|AIza)[-_][A-Za-z0-9_-]{8,}\b",
+            )
+            .unwrap(),
+            Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+            Regex::new(
+                r#"(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cookie|__Secure-1PSID|OSID)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&}\]]+)"#,
+            )
+            .unwrap(),
+            Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
+        ]
+    })
+}
+
+pub fn scan_text_for_secrets(text: &str, location: &str) -> Vec<SecretFinding> {
+    let mut findings = Vec::new();
+    for pat in secret_text_patterns() {
+        if pat.regex.is_match(text) {
+            findings.push(SecretFinding {
+                rule: pat.rule.to_string(),
+                location: location.to_string(),
+            });
+        }
+    }
+    findings
+}
+
+pub fn scan_value_for_secrets(value: &Value, path: &str, depth: usize) -> Vec<SecretFinding> {
+    if depth > 6 {
+        return Vec::new();
+    }
+    match value {
+        Value::String(s) => scan_text_for_secrets(s, path),
+        Value::Array(arr) => {
+            let mut out = Vec::new();
+            for (i, item) in arr.iter().enumerate() {
+                out.extend(scan_value_for_secrets(item, &format!("{}[{}]", path, i), depth + 1));
+            }
+            out
+        }
+        Value::Object(map) => {
+            let mut out = Vec::new();
+            for (k, v) in map {
+                let next_path = format!("{}.{}", path, k);
+                if forbidden_key_re().is_match(k) {
+                    out.push(SecretFinding {
+                        rule: "forbidden-secret-key".to_string(),
+                        location: next_path,
+                    });
+                    continue;
+                }
+                out.extend(scan_value_for_secrets(v, &next_path, depth + 1));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn assert_no_secrets(text: &str, metadata: Option<&Value>) -> HubResult<()> {
+    let mut findings = scan_text_for_secrets(text, "text");
+    if let Some(m) = metadata {
+        findings.extend(scan_value_for_secrets(m, "metadata", 0));
+    }
+    if !findings.is_empty() {
+        let summary: Vec<String> = findings
+            .iter()
+            .map(|f| format!("{}@{}", f.rule, f.location))
+            .collect();
+        return Err(HubError::with_details(
+            "SECRET_REJECTED",
+            format!(
+                "Blocked secret material from entering Hub sync log ({})",
+                summary.join(", ")
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "findings": findings }),
+        ));
+    }
+    Ok(())
+}
+
+pub fn assert_no_auth_payload_secrets(body: &Value, allow_refresh_token_key: bool) -> HubResult<()> {
+    let Some(obj) = body.as_object() else {
+        return Ok(());
+    };
+    let mut findings = Vec::new();
+    for (k, v) in obj {
+        if allow_refresh_token_key && k == "refreshToken" {
+            if let Some(s) = v.as_str() {
+                findings.extend(scan_text_for_secrets(s, "body.refreshToken"));
+            }
+            continue;
+        }
+        let next_path = format!("body.{}", k);
+        if forbidden_key_re().is_match(k) {
+            findings.push(SecretFinding {
+                rule: "forbidden-secret-key".to_string(),
+                location: next_path,
+            });
+            continue;
+        }
+        findings.extend(scan_value_for_secrets(v, &next_path, 1));
+    }
+    if !findings.is_empty() {
+        let summary: Vec<String> = findings
+            .iter()
+            .map(|f| format!("{}@{}", f.rule, f.location))
+            .collect();
+        return Err(HubError::with_details(
+            "SECRET_REJECTED",
+            format!(
+                "Blocked secret material from entering Hub auth endpoint ({})",
+                summary.join(", ")
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "findings": findings }),
+        ));
+    }
+    Ok(())
+}
+
+pub fn redact_secrets_in_text(raw: &str) -> (String, usize) {
+    let mut text = raw.to_string();
+    let mut count = 0usize;
+    for re in delegation_redact_patterns() {
+        let matches: usize = re
+            .find_iter(&text)
+            .filter(|m| !m.as_str().contains("[REDACTED]"))
+            .count();
+        if matches > 0 {
+            count += matches;
+            text = re.replace_all(&text, "[REDACTED]").into_owned();
+        }
+    }
+    (text, count)
+}
+
+// ---------------------------------------------------------------------------
+// SSRF & Endpoint URL Validation (matches `cloudConnectorVault.ts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpClass {
+    Public,
+    Loopback,
+    Blocked,
+}
+
+fn classify_ipv4(ip: Ipv4Addr) -> IpClass {
+    let [a, b, c, _d] = ip.octets();
+    if a == 127 {
+        return IpClass::Loopback;
+    }
+    if a == 0
+        || a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 224
+    {
+        return IpClass::Blocked;
+    }
+    IpClass::Public
+}
+
+fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
+    let segs = ip.segments();
+    if segs == [0; 8] {
+        return IpClass::Blocked;
+    }
+    if ip.is_loopback() {
+        return IpClass::Loopback;
+    }
+    // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::0:0/96), NAT64 well-known (64:ff9b::/96)
+    let is_v4_mapped = segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff;
+    let is_v4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0];
+    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+    if is_v4_mapped || is_v4_compat || is_nat64 {
+        let embedded = Ipv4Addr::new(
+            ((segs[6] >> 8) & 0xff) as u8,
+            (segs[6] & 0xff) as u8,
+            ((segs[7] >> 8) & 0xff) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return classify_ipv4(embedded);
+    }
+    if (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+        || segs[0] == 0x2002
+        || (segs[0] == 0x0100 && segs[1..4] == [0, 0, 0])
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xff00) == 0xff00
+    {
+        return IpClass::Blocked;
+    }
+    IpClass::Public
+}
+
+pub fn classify_ip_address(raw: &str) -> IpClass {
+    let clean = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split('%')
+        .next()
+        .unwrap_or("");
+    match clean.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => classify_ipv4(v4),
+        Ok(IpAddr::V6(v6)) => classify_ipv6(v6),
+        Err(_) => IpClass::Blocked,
+    }
+}
+
+fn is_blocked_special_hostname(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    let lower = lower.trim_end_matches('.');
+    lower.is_empty()
+        || matches!(
+            lower,
+            "metadata"
+                | "metadata.goog"
+                | "metadata.google.internal"
+                | "instance-data"
+                | "instance-data.ec2.internal"
+        )
+        || lower.ends_with(".internal")
+        || lower.ends_with(".local")
+        || lower.ends_with(".localhost")
+}
+
+pub fn validate_connector_endpoint_url(
+    raw_url: &str,
+    allow_loopback: bool,
+    label: &str,
+) -> HubResult<String> {
+    let parsed = Url::parse(raw_url.trim()).map_err(|_| {
+        HubError::new(
+            "UNSAFE_ENDPOINT",
+            format!("{} must be a valid URL", label),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(HubError::new(
+            "UNSAFE_ENDPOINT",
+            format!(
+                "{} must not contain credentials, query parameters, or fragments",
+                label
+            ),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err(HubError::new(
+            "UNSAFE_ENDPOINT",
+            format!("{} must use HTTPS", label),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    let host_raw = parsed.host_str().unwrap_or("").trim().to_ascii_lowercase();
+    let host = host_raw.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    if host.is_empty() {
+        return Err(HubError::new(
+            "UNSAFE_ENDPOINT",
+            format!("{} must have a valid hostname", label),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+
+    if host == "localhost" {
+        if !allow_loopback {
+            return Err(HubError::new(
+                "UNSAFE_ENDPOINT",
+                format!(
+                    "{} must not target loopback host (loopback endpoints are disabled)",
+                    label
+                ),
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+        return Ok(parsed.as_str().trim_end_matches('/').to_string());
+    }
+
+    if is_blocked_special_hostname(host) {
+        return Err(HubError::new(
+            "UNSAFE_ENDPOINT",
+            format!(
+                "{} must not target cloud metadata or internal hostnames",
+                label
+            ),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+
+    if host.parse::<IpAddr>().is_ok() {
+        match classify_ip_address(host) {
+            IpClass::Blocked => {
+                return Err(HubError::new(
+                    "UNSAFE_ENDPOINT",
+                    format!(
+                        "{} must not target private, link-local, CGNAT, ULA, or metadata IP addresses",
+                        label
+                    ),
+                    StatusCode::BAD_REQUEST,
+                ));
+            }
+            IpClass::Loopback => {
+                if !allow_loopback || (host != "127.0.0.1" && host != "::1") {
+                    return Err(HubError::new(
+                        "UNSAFE_ENDPOINT",
+                        format!("{} must not target loopback IP addresses", label),
+                        StatusCode::BAD_REQUEST,
+                    ));
+                }
+                return Ok(parsed.as_str().trim_end_matches('/').to_string());
+            }
+            IpClass::Public => {}
+        }
+    }
+
+    if parsed.scheme() != "https" {
+        return Err(HubError::new(
+            "UNSAFE_ENDPOINT",
+            format!(
+                "{} requires HTTPS (plaintext HTTP is prohibited for non-loopback endpoints)",
+                label
+            ),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+pub fn is_valid_entity_id(value: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._:-]{1,128}$").unwrap());
+    re.is_match(value)
+}
+
+pub fn is_valid_idempotency_key(value: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._:/-]{1,160}$").unwrap());
+    re.is_match(value)
+}
+
+pub fn is_valid_username(value: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{2,31}$").unwrap());
+    re.is_match(value)
+}
+
+pub fn is_valid_connector_id(value: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{1,128}$").unwrap());
+    re.is_match(value)
+}
