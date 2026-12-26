@@ -89,6 +89,34 @@ enum class MainTab(val label: String, val icon: ImageVector) {
 }
 
 class MainActivity : ComponentActivity() {
+    private var unlocked = false
+    private var locked by mutableStateOf(false)
+    private var auth: android.os.CancellationSignal? = null
+
+    override fun onStop() {
+        if (unlocked && android.os.Build.VERSION.SDK_INT >= 30 &&
+            com.qybaihe.botark.service.SecureVault(application).prefs.getBoolean("lock", false)) {
+            auth?.cancel()
+            locked = true
+        }
+        super.onStop()
+    }
+
+    private fun authenticate() {
+        if (android.os.Build.VERSION.SDK_INT < 30) return
+        val signal = android.os.CancellationSignal()
+        auth?.cancel()
+        auth = signal
+        val flags = android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        android.hardware.biometrics.BiometricPrompt.Builder(this)
+            .setTitle("解锁 BotArk").setAllowedAuthenticators(flags).build()
+            .authenticate(signal, mainExecutor, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult) {
+                    if (auth === signal && !signal.isCanceled) locked = false
+                }
+            })
+    }
     private val viewModel: BotArkViewModel by viewModels()
     private lateinit var notificationPoster: LocalNotificationPoster
 
@@ -106,6 +134,29 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        try {
+            com.qybaihe.botark.service.SecureVault(application).prepare()
+            unlocked = true
+            locked = android.os.Build.VERSION.SDK_INT >= 30 &&
+                com.qybaihe.botark.service.SecureVault(application).prefs.getBoolean("lock", false)
+        } catch (_: Exception) {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("安全存储无法解锁")
+                .setMessage("请先解锁设备后重试。若密钥已损坏，可重置本机加密数据并重新配对。重置会删除本机凭据、缓存和未发送消息。")
+                .setPositiveButton("重试") { _, _ -> recreate() }
+                .setNegativeButton("退出") { _, _ -> finish() }
+                .setNeutralButton("重置…") { _, _ ->
+                    android.app.AlertDialog.Builder(this)
+                        .setMessage("确认永久删除本机加密数据？")
+                        .setPositiveButton("删除并重新配对") { _, _ ->
+                            com.qybaihe.botark.ui.screens.HubDirectory.reset()
+                            com.qybaihe.botark.service.SecureVault.reset(application)
+                            intent = android.content.Intent()
+                            recreate()
+                        }.setNegativeButton("取消") { _, _ -> finish() }.setCancelable(false).show()
+                }.setCancelable(false).show()
+            return
+        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.auto(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
@@ -114,11 +165,15 @@ class MainActivity : ComponentActivity() {
         notificationPoster.ensureChannels()
         notifPermissionGranted.value = notificationPoster.hasPermission()
         lifecycle.addObserver(foregroundObserver)
-        handleIncomingIntent(intent)
+        if (!locked) handleIncomingIntent(intent)
 
         setContent {
             BotArkTheme {
-                BotArkRoot(
+                if (locked) {
+                    androidx.compose.material3.Button(onClick = { authenticate() }) {
+                        androidx.compose.material3.Text("解锁 BotArk")
+                    }
+                } else BotArkRoot(
                     viewModel = viewModel,
                     navEvent = navEventState.value,
                     notificationPermissionGranted = notifPermissionGranted.value,
@@ -130,6 +185,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (!unlocked || locked) return
         setIntent(intent)
         handleIncomingIntent(intent)
     }
@@ -239,6 +295,20 @@ private fun BotArkRoot(
         onResult = onNotificationPermissionResult
     )
 
+    var confirm by remember { mutableStateOf<(() -> Unit)?>(null) }
+    confirm?.let { action ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirm = null },
+            title = { androidx.compose.material3.Text("确认提交当前审批决定？") },
+            text = { androidx.compose.material3.Text("提交后可能立即执行操作，请核对来源与权限。") },
+            confirmButton = { androidx.compose.material3.TextButton(onClick = { confirm = null; action() }) {
+                androidx.compose.material3.Text("确认提交")
+            } },
+            dismissButton = { androidx.compose.material3.TextButton(onClick = { confirm = null }) {
+                androidx.compose.material3.Text("取消")
+            } }
+        )
+    }
     var currentTab by remember { mutableStateOf(MainTab.CHATS) }
     var activeBotId by remember { mutableStateOf<String?>(null) }
     var activeRoomId by remember { mutableStateOf<String?>(null) }
@@ -305,7 +375,7 @@ private fun BotArkRoot(
                     onSend = { bot, text, attachments -> viewModel.sendMessage(bot, text, attachments) },
                     onStop = { bot -> viewModel.stopGeneration(bot) },
                     onNewSession = { bot -> viewModel.startNewSession(bot) },
-                    onDecideApproval = { item, dec -> viewModel.decideApproval(item, dec) },
+                    onDecideApproval = { item, dec -> confirm = { viewModel.decideApproval(item, dec) } },
                     onExportTranscript = { id, format, onResult ->
                         viewModel.exportBotTranscript(id, format, onResult)
                     }
@@ -357,8 +427,8 @@ private fun BotArkRoot(
                 )
                 MainTab.APPROVALS -> ApprovalsScreen(
                     state = state,
-                    onDecide = { item, dec -> viewModel.decideApproval(item, dec) },
-                    onDecideDecision = { decision, option -> viewModel.decideDecision(decision, option) },
+                    onDecide = { item, dec -> confirm = { viewModel.decideApproval(item, dec) } },
+                    onDecideDecision = { decision, option -> confirm = { viewModel.decideDecision(decision, option) } },
                     onSubmitSecret = { decision, option, value, scope -> viewModel.decideDecision(decision, option, value, scope) }
                 )
                 MainTab.SYNC -> SyncSettingsScreen(

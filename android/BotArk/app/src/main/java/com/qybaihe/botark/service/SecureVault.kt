@@ -22,25 +22,37 @@ class SecureVault(private val context: Context) {
         encodeDefaults = true
     }
 
-    private val prefs: SharedPreferences by lazy {
-        runCatching {
-            val masterKey = MasterKey.Builder(context)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            EncryptedSharedPreferences.create(
-                context,
-                "botark_secure_vault",
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
-        }.getOrElse {
-            context.getSharedPreferences("botark_vault_fallback", Context.MODE_PRIVATE)
+    internal val prefs: SharedPreferences
+        get() = synchronized(Companion) {
+            opened ?: openEncrypted().also { opened = it }
         }
+
+    private fun openEncrypted(): SharedPreferences {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        return EncryptedSharedPreferences.create(
+            context, VAULT, masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
     }
 
-    private val cacheFile: File
-        get() = File(context.filesDir, "workspace-cache.json")
+    fun prepare() {
+        val old = File(context.filesDir, "workspace-cache.json")
+        val tmp = File(context.filesDir, "workspace-cache.json.tmp")
+        migrate(old, tmp) {
+            val fallback = "botark_vault_fallback"
+            check(context.deleteSharedPreferences(fallback) ||
+                !File(context.applicationInfo.dataDir, "shared_prefs/$fallback.xml").exists())
+            // Validate every entry before constructing the view model (including AEAD tag failures).
+            prefs.all
+            if (old.exists() && !prefs.contains(CACHE)) {
+                val snapshot = runCatching { json.decodeFromString<WorkspaceSnapshot>(old.readText()) }
+                snapshot.getOrNull()?.let { saveSnapshotCache(it) }
+            }
+        }
+    }
 
     fun savePairedDesktop(info: PairedDesktopInfo) {
         prefs.edit().putString(KEY_PAIRED_DESKTOP, json.encodeToString(info)).apply()
@@ -69,25 +81,46 @@ class SecureVault(private val context: Context) {
     }
 
     fun saveSnapshotCache(snapshot: WorkspaceSnapshot) {
-        runCatching {
-            val tmp = File(context.filesDir, "workspace-cache.json.tmp")
-            tmp.writeText(json.encodeToString(snapshot.withoutLocalRelayMessages()))
-            tmp.renameTo(cacheFile)
-        }
+        check(prefs.edit().putString(CACHE, json.encodeToString(snapshot.withoutLocalRelayMessages()))
+            .putLong("cachedAt", System.currentTimeMillis()).commit())
     }
 
     fun loadSnapshotCache(): WorkspaceSnapshot {
-        if (!cacheFile.exists()) return WorkspaceSnapshot.EMPTY
-        return runCatching {
-            json.decodeFromString<WorkspaceSnapshot>(cacheFile.readText())
-        }.getOrDefault(WorkspaceSnapshot.EMPTY)
+        val raw = prefs.getString(CACHE, null) ?: return WorkspaceSnapshot.EMPTY
+        val snapshot = json.decodeFromString<WorkspaceSnapshot>(raw)
+        if (System.currentTimeMillis() - prefs.getLong("cachedAt", 0) in 0 until CACHE_TTL) return snapshot
+        // Retain bot definitions and identities, expire offline transcripts and pending actions.
+        val expired = snapshot.copy(messages = emptyMap(), rooms = emptyList(),
+            approvals = emptyMap(), decisions = null, activeRuns = null)
+        saveSnapshotCache(expired)
+        return expired
     }
 
     fun clearSnapshotCache() {
-        runCatching { cacheFile.delete() }
+        check(prefs.edit().remove(CACHE).remove("cachedAt").commit())
     }
 
     companion object {
+        private var opened: SharedPreferences? = null
+        @Synchronized fun reset(context: Context) {
+            opened = null
+            context.deleteSharedPreferences(VAULT)
+        }
+        private const val VAULT = "botark_secure_vault"
+        private const val CACHE = "snapshot_v2"
+        private const val CACHE_TTL = 24 * 60 * 60 * 1000L
+        internal fun migrate(old: File, tmp: File, openEncrypted: () -> Unit) {
+            try {
+                openEncrypted()
+            } finally {
+                cleanLegacy(old, tmp)
+            }
+        }
+
+        internal fun cleanLegacy(vararg files: File) {
+            val failures = files.filter { it.exists() && !it.delete() }
+            check(failures.isEmpty())
+        }
         private const val KEY_PAIRED_DESKTOP = "paired_desktop_v1"
         private const val KEY_DIRECT_HERMES = "direct_hermes_v1"
     }

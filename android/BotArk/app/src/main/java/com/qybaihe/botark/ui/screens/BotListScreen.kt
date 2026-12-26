@@ -609,7 +609,7 @@ private fun PinnedBentoCard(
             Spacer(Modifier.weight(1f))
 
             Text(
-                text = bot.name,
+                text = botTitle(state, bot),
                 fontSize = 13.5.sp,
                 fontFamily = ArkSansFamily,
                 fontWeight = FontWeight.SemiBold,
@@ -701,7 +701,7 @@ private fun EditorialBotRow(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        text = bot.name,
+                        text = botTitle(state, bot),
                         fontSize = 14.sp,
                         fontFamily = ArkSansFamily,
                         fontWeight = FontWeight.SemiBold,
