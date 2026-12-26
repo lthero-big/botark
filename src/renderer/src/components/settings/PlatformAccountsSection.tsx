@@ -4,13 +4,14 @@ import { Globe, KeyRound, LogOut, Plus, RefreshCw, Shuffle, Trash2 } from 'lucid
 import type { ConnectionStatus, PlatformId } from '@adapters/types'
 import { createId } from '@shared/id'
 import { keepMuseBatchProxyAssignments, MuseBatchImport } from '@/components/add-bot/MuseBatchImport'
+import { WebDesktopNodeRequirementStep } from '@/components/add-bot/CloudConnectorPanel'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { SwitchPill } from '@/components/ui/Controls'
 import { Dialog } from '@/components/ui/Dialog'
 import { Select } from '@/components/ui/Select'
 import { StatusBadge } from '@/components/ui/Status'
-import { getBridge } from '@/lib/bridge'
+import { getBridge, isPureWebBrowser } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { importHarkCredentialsForAccount } from '@/lib/harkCredentialImport'
 import { useT, t } from '@/lib/i18n'
@@ -1597,10 +1598,29 @@ interface PlatformAccountsSectionProps {
   dot: Pick<ReturnType<typeof useDotStoredMeta>, 'dotMetaMap' | 'refresh'>
 }
 
+const WEB_LOCAL_CONNECTOR_TAB_PLATFORM: Partial<Record<SettingsTab, PlatformId>> = {
+  'muse-accounts': 'meta-muse',
+  'dot-accounts': 'dot',
+  'grok-accounts': 'grok',
+  'hark-accounts': 'hark',
+  'antigravity-accounts': 'antigravity',
+  'gemini-web-accounts': 'gemini-web',
+  'cue-accounts': 'cue'
+}
+
 export function PlatformAccountsSection({
   tab, accountsByPlatform, botsByAccountId, activity, credentialRevision, proxyPool, dot
 }: PlatformAccountsSectionProps) {
   const importProps = { botsByAccountId, activity, credentialRevision }
+  const webLocalPlatform = isPureWebBrowser() ? WEB_LOCAL_CONNECTOR_TAB_PLATFORM[tab] : undefined
+
+  if (webLocalPlatform) {
+    return (
+      <div className="space-y-4 animate-veil-in" data-testid={`web-settings-local-connector-${webLocalPlatform}`}>
+        <WebDesktopNodeRequirementStep platformId={webLocalPlatform} />
+      </div>
+    )
+  }
 
   // Keep import drafts across tab switches while only rendering the active account panel.
   return (

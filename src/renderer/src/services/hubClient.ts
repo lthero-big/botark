@@ -1,3 +1,4 @@
+import type { GeminiModel, GeminiUsage } from '@shared/gemini'
 import type {
   AccountCollaborationMode,
   BotRouteTuple,
@@ -722,24 +723,48 @@ export function diagnoseConnectorError(
   fallbackMessage?: string
 ): ConnectorErrorDiagnosis {
   const normalized = (code || 'UNKNOWN_ERROR').trim().toUpperCase()
+  if (normalized.includes('429') || normalized.includes('RATE_LIMIT')) {
+    return {
+      code: normalized,
+      summary: '上游触发频率限制或额度配额耗尽（HTTP 429）。',
+      recoverySteps: [
+        '稍候几秒后点击「刷新模型列表」或「测试连通」重试',
+        '前往官方控制台检查 API Key 的配额与计费状态，或切换至 Flash/Lite 等低配额模型'
+      ]
+    }
+  }
   if (normalized.includes('401') || normalized.includes('UNAUTHORIZED') || normalized.includes('AUTH')) {
     return {
       code: normalized,
-      summary: '凭据鉴权未通过，上游拒绝了当前 API Key 或网关令牌。',
+      summary: '凭据鉴权未通过，上游拒绝了当前 API Key 或网关令牌（HTTP 401）。',
       recoverySteps: [
         '核对 API Key / 网关 Token 是否完整且未过期',
-        '撤销当前连接器后重新录入并点击「测试连通」'
+        '填写新 Key 并点击「测试并拉取模型列表」，或撤销连接器后重新录入'
       ]
     }
   }
   if (normalized.includes('403') || normalized.includes('FORBIDDEN') || normalized.includes('QUOTA')) {
     return {
       code: normalized,
-      summary: '账号权限或配额不足，上游拒绝访问目标模型或接口。',
+      summary: '账号权限、地区策略或配额不足，上游拒绝访问目标模型或接口（HTTP 403）。',
       recoverySteps: [
-        '前往官方控制台检查该 Key 的模型权限与余额配额',
-        '必要时切换可用默认模型并重新测试'
+        '前往官方控制台检查该 Key 的模型权限、计费与地区可用性',
+        '必要时切换可用默认模型或配置合规代理节点后重新测试'
       ]
+    }
+  }
+  if (normalized.includes('REVOKED')) {
+    return {
+      code: normalized,
+      summary: '该连接器已被撤销，服务端已物理擦除其密钥。',
+      recoverySteps: ['点击「重新授权」录入新凭据并完成模型拉取验证']
+    }
+  }
+  if (normalized.includes('EXPIRED')) {
+    return {
+      code: normalized,
+      summary: '该连接器或平台登录态已过期，需要重新授权。',
+      recoverySteps: ['点击「重新授权」刷新凭据后重新拉取状态']
     }
   }
   if (normalized.includes('TIMEOUT') || normalized.includes('502') || normalized.includes('504') || normalized.includes('NETWORK')) {
@@ -1406,7 +1431,28 @@ export interface HubCloudConnectorCreateInput {
     readonly transportMode?: string
     readonly agentId?: string
     readonly systemInstruction?: string
+    readonly temperature?: number
+    readonly enableSearchGrounding?: boolean
+    readonly showThinking?: boolean
+    readonly thinkingLevel?: 'low' | 'medium' | 'high'
+    readonly models?: readonly GeminiModel[]
   }
+}
+
+export interface HubCloudConnectorConfigView {
+  readonly baseUrl?: string
+  readonly gatewayUrl?: string
+  readonly region?: string
+  readonly model?: string
+  readonly transportMode?: string
+  readonly agentId?: string
+  readonly systemInstruction?: string
+  readonly temperature?: number
+  readonly enableSearchGrounding?: boolean
+  readonly showThinking?: boolean
+  readonly thinkingLevel?: 'low' | 'medium' | 'high'
+  readonly models?: readonly GeminiModel[]
+  readonly [key: string]: unknown
 }
 
 export interface HubCloudConnectorView {
@@ -1422,12 +1468,65 @@ export interface HubCloudConnectorView {
   readonly hasCredential?: boolean
   readonly keyFingerprint?: string
   readonly revoked?: boolean
+  readonly lastTestedAtMs?: number
+  readonly updatedAtMs?: number
   readonly lastTestStatus?: 'untested' | 'ok' | 'failed'
   readonly lastTestErrorCode?: string
-  readonly config?: Record<string, unknown>
+  readonly config?: HubCloudConnectorConfigView
 }
 
-export interface HubCloudConnectorCreateResult extends HubCloudConnectorView {}
+export interface HubCloudConnectorCreateResult extends HubCloudConnectorView {
+  readonly conversationId?: string
+}
+
+export type HubProviderModelListMode = 'dynamic' | 'manual_or_preset' | 'manual_required'
+
+export interface HubGeminiModelsFetchResult {
+  readonly ok: true
+  readonly providerId: 'gemini' | 'qwen' | 'doubao'
+  readonly connectorId?: string
+  readonly baseUrl: string
+  readonly modelListMode?: HubProviderModelListMode
+  readonly models: readonly GeminiModel[]
+  readonly notice?: string
+  readonly fetchedAtMs: number
+}
+
+export interface HubCloudConnectorConfigPatchInput {
+  readonly displayName?: string
+  readonly alias?: string
+  readonly secret?: {
+    readonly apiKey?: string
+    readonly token?: string
+  }
+  readonly config?: {
+    readonly baseUrl?: string
+    readonly gatewayUrl?: string
+    readonly endpointUrl?: string
+    readonly region?: string
+    readonly model?: string
+    readonly transportMode?: string
+    readonly agentId?: string
+    readonly systemInstruction?: string
+    readonly temperature?: number | null
+    readonly enableSearchGrounding?: boolean
+    readonly showThinking?: boolean
+    readonly thinkingLevel?: 'low' | 'medium' | 'high' | null
+    readonly models?: readonly GeminiModel[]
+  }
+}
+
+export interface HubConnectorRunResult {
+  readonly ok: boolean
+  readonly requestId: string
+  readonly connectorId: string
+  readonly messageId?: string
+  readonly finalText: string
+  readonly state: 'completed' | 'cancelled'
+  readonly model?: string
+  readonly thought?: string
+  readonly usage?: GeminiUsage
+}
 
 export interface HubConnectorCatalogItem {
   readonly providerId: string
@@ -1446,6 +1545,7 @@ export interface HubCloudConnectorTestResult {
   readonly latencyMs: number
   readonly errorCode?: string
   readonly modelCount?: number
+  readonly models?: readonly GeminiModel[]
 }
 
 function parseConnectorView(
@@ -1476,6 +1576,10 @@ function parseConnectorView(
     hasCredential: typeof nested['hasCredential'] === 'boolean' ? nested['hasCredential'] : undefined,
     keyFingerprint: typeof nested['keyFingerprint'] === 'string' ? nested['keyFingerprint'] : undefined,
     revoked: typeof nested['revoked'] === 'boolean' ? nested['revoked'] : undefined,
+    lastTestedAtMs:
+      typeof nested['lastTestedAtMs'] === 'number' ? nested['lastTestedAtMs'] : undefined,
+    updatedAtMs:
+      typeof nested['updatedAtMs'] === 'number' ? nested['updatedAtMs'] : undefined,
     lastTestStatus:
       nested['lastTestStatus'] === 'ok' ||
       nested['lastTestStatus'] === 'failed' ||
@@ -1486,7 +1590,7 @@ function parseConnectorView(
       typeof nested['lastTestErrorCode'] === 'string' ? nested['lastTestErrorCode'] : undefined,
     config:
       nested['config'] && typeof nested['config'] === 'object' && !Array.isArray(nested['config'])
-        ? (nested['config'] as Record<string, unknown>)
+        ? (nested['config'] as HubCloudConnectorConfigView)
         : undefined
   }
 }
@@ -1523,8 +1627,23 @@ export async function registerHubCloudConnector(
   if (input.config?.model?.trim()) configPayload['model'] = input.config.model.trim()
   if (input.config?.transportMode?.trim()) configPayload['transportMode'] = input.config.transportMode.trim()
   if (input.config?.agentId?.trim()) configPayload['agentId'] = input.config.agentId.trim()
-  if (input.config?.systemInstruction?.trim()) {
+  if (input.config?.systemInstruction !== undefined && input.config.systemInstruction.trim()) {
     configPayload['systemInstruction'] = input.config.systemInstruction.trim()
+  }
+  if (typeof input.config?.temperature === 'number') {
+    configPayload['temperature'] = input.config.temperature
+  }
+  if (typeof input.config?.enableSearchGrounding === 'boolean') {
+    configPayload['enableSearchGrounding'] = input.config.enableSearchGrounding
+  }
+  if (typeof input.config?.showThinking === 'boolean') {
+    configPayload['showThinking'] = input.config.showThinking
+  }
+  if (input.config?.thinkingLevel) {
+    configPayload['thinkingLevel'] = input.config.thinkingLevel
+  }
+  if (Array.isArray(input.config?.models) && input.config.models.length > 0) {
+    configPayload['models'] = input.config.models
   }
 
   const res = await fetch(`${base}/api/hub/v1/connectors`, {
@@ -1574,7 +1693,15 @@ export async function registerHubCloudConnector(
           : `注册云端连接器失败（HTTP ${res.status}）`
     throw new HubClientError(res.status, code, message, data)
   }
-  return parseConnectorView(data, { providerId: input.providerId, locality: input.locality })
+  const view = parseConnectorView(data, { providerId: input.providerId, locality: input.locality })
+  const conversationId =
+    typeof data['conversationId'] === 'string' && data['conversationId'].trim()
+      ? data['conversationId'].trim()
+      : undefined
+  return {
+    ...view,
+    ...(conversationId ? { conversationId } : {})
+  }
 }
 
 export async function fetchConnectorCatalog(
@@ -1651,8 +1778,129 @@ export async function testHubCloudConnector(
     connector: parseConnectorView(data),
     latencyMs: typeof data['latencyMs'] === 'number' ? data['latencyMs'] : 0,
     errorCode: typeof data['errorCode'] === 'string' ? data['errorCode'] : undefined,
-    modelCount: typeof data['modelCount'] === 'number' ? data['modelCount'] : undefined
+    modelCount: typeof data['modelCount'] === 'number' ? data['modelCount'] : undefined,
+    models: Array.isArray(data['models']) ? (data['models'] as GeminiModel[]) : undefined
   }
+}
+
+export async function fetchHubProviderModels(
+  auth: HubAuthParams,
+  input: {
+    readonly providerId?: 'gemini' | 'qwen' | 'doubao'
+    readonly connectorId?: string
+    readonly apiKey?: string
+    readonly baseUrl?: string
+    readonly region?: string
+    readonly model?: string
+  } = {}
+): Promise<HubGeminiModelsFetchResult> {
+  const normalized = normalizeServerUrl(auth.endpointUrl)
+  if (!normalized.ok) {
+    throw new HubClientError(400, 'INVALID_SERVER_URL', normalized.error)
+  }
+  const connectorId = input.connectorId?.trim()
+  const provider = input.providerId ?? 'gemini'
+  const url = connectorId
+    ? `${normalized.endpointUrl}/api/hub/v1/connectors/${encodeURIComponent(connectorId)}/models`
+    : `${normalized.endpointUrl}/api/hub/v1/connectors/${encodeURIComponent(provider)}/models`
+  const payload: Record<string, unknown> = {}
+  if (input.apiKey?.trim()) {
+    payload['secret'] = { apiKey: input.apiKey.trim() }
+  }
+  const config: Record<string, unknown> = {}
+  if (input.baseUrl?.trim()) config['baseUrl'] = input.baseUrl.trim()
+  if (input.region?.trim()) config['region'] = input.region.trim()
+  if (input.model?.trim()) config['model'] = input.model.trim()
+  if (Object.keys(config).length > 0) {
+    payload['config'] = config
+  }
+  return requestJson<HubGeminiModelsFetchResult>(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      ...buildReplayHeaders(auth.clockOffsetMs)
+    },
+    body: JSON.stringify(payload)
+  })
+}
+
+export async function fetchHubGeminiModels(
+  auth: HubAuthParams,
+  input: {
+    readonly connectorId?: string
+    readonly apiKey?: string
+    readonly baseUrl?: string
+  } = {}
+): Promise<HubGeminiModelsFetchResult> {
+  return fetchHubProviderModels(auth, { ...input, providerId: 'gemini' })
+}
+
+export async function updateHubCloudConnectorConfig(
+  auth: HubAuthParams,
+  connectorId: string,
+  patch: HubCloudConnectorConfigPatchInput
+): Promise<HubCloudConnectorView> {
+  const normalized = normalizeServerUrl(auth.endpointUrl)
+  if (!normalized.ok) {
+    throw new HubClientError(400, 'INVALID_SERVER_URL', normalized.error)
+  }
+  const body: Record<string, unknown> = {}
+  if (patch.displayName !== undefined) body['displayName'] = patch.displayName
+  if (patch.alias !== undefined) body['alias'] = patch.alias
+  if (patch.secret && (patch.secret.apiKey?.trim() || patch.secret.token?.trim())) {
+    body['secret'] = {
+      ...(patch.secret.apiKey?.trim() ? { apiKey: patch.secret.apiKey.trim() } : {}),
+      ...(patch.secret.token?.trim() ? { token: patch.secret.token.trim() } : {})
+    }
+  }
+  if (patch.config) {
+    body['config'] = patch.config
+  }
+  const res = await requestJson<Record<string, unknown>>(
+    `${normalized.endpointUrl}/api/hub/v1/connectors/${encodeURIComponent(connectorId)}/config`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify(body)
+    }
+  )
+  return parseConnectorView(res)
+}
+
+export async function executeHubConnectorRun(
+  auth: HubAuthParams,
+  input: {
+    readonly connectorId?: string
+    readonly providerId: HubPlatformId
+    readonly accountId: string
+    readonly botId: string
+    readonly conversationId: string
+    readonly prompt: string
+    readonly requestId?: string
+    readonly isolatedRun?: boolean
+  }
+): Promise<HubConnectorRunResult> {
+  const normalized = normalizeServerUrl(auth.endpointUrl)
+  if (!normalized.ok) {
+    throw new HubClientError(400, 'INVALID_SERVER_URL', normalized.error)
+  }
+  return requestJson<HubConnectorRunResult>(`${normalized.endpointUrl}/api/hub/v1/connector-runs`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      ...buildReplayHeaders(auth.clockOffsetMs)
+    },
+    body: JSON.stringify({
+      action: 'execute',
+      ...input
+    })
+  })
 }
 
 export async function deleteHubCloudConnector(
