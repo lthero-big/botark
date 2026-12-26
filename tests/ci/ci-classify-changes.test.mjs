@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { dirname, resolve } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -9,7 +12,8 @@ import {
   classifyChangedFiles,
   classifyEvent,
   formatGitHubOutputs,
-  hasRecentCommitsWithin24h
+  hasRecentCommitsWithin24h,
+  resolveEventFromEnv
 } from '../../scripts/ci-classify-changes.mjs'
 import {
   extractHtmlIconHrefs,
@@ -239,6 +243,250 @@ test('formatGitHubOutputs emits clean single-line key=value pairs', () => {
   assert.match(formatted, /^run_android=false$/m)
   assert.match(formatted, /^run_desktop_package=false$/m)
   assert.match(formatted, /^fail_closed=false$/m)
+})
+
+test('workflow/classifier changes trigger full cross-platform verification, while Hub adapter changes skip Desktop Package', () => {
+  for (const wfFile of ['.github/workflows/ci.yml', 'scripts/ci-classify-changes.mjs']) {
+    const res = classifyEvent({
+      eventName: 'pull_request',
+      headRef: 'agent/de-neon/stage-b-pr2',
+      files: [wfFile]
+    })
+    assert.equal(res.run_web, true, wfFile)
+    assert.equal(res.run_site, true, wfFile)
+    assert.equal(res.run_android, true, wfFile)
+    assert.equal(res.run_desktop_package, true, wfFile)
+    assert.equal(res.should_run_schedule, false, wfFile)
+    assert.equal(res.fail_closed, false, wfFile)
+    assert.match(res.reason, /workflow_changed_full_verify/)
+  }
+
+  const electronMainEntry = classifyEvent({
+    eventName: 'pull_request',
+    headRef: 'fix/updater-manifest',
+    files: ['src/main/updater.ts']
+  })
+  assert.equal(electronMainEntry.run_desktop_package, true)
+  assert.equal(electronMainEntry.run_android, false)
+
+  const hubBackendOnly = classifyEvent({
+    eventName: 'pull_request',
+    headRef: 'feat/hub-security',
+    files: ['src/main/grok/client.ts', 'tests/hub-security/access.test.mjs']
+  })
+  assert.equal(hubBackendOnly.run_desktop_package, false)
+  assert.equal(hubBackendOnly.run_android, false)
+  assert.equal(hubBackendOnly.run_web, false)
+
+  const webPreviewHarness = classifyEvent({
+    eventName: 'pull_request',
+    headRef: 'feat/web-preview',
+    files: ['scripts/hub-lab/preview.mjs']
+  })
+  assert.equal(webPreviewHarness.run_web, true)
+  assert.equal(webPreviewHarness.run_desktop_package, false)
+  assert.equal(webPreviewHarness.run_android, false)
+})
+
+test('resolveEventFromEnv handles PR, push GITHUB_REF_NAME, schedule, and malformed LABELS_JSON fail-closed', () => {
+  const prRes = resolveEventFromEnv(
+    {
+      EVENT_NAME: 'pull_request',
+      GITHUB_REPOSITORY: 'lthero-big/botark',
+      PR_NUMBER: '25',
+      HEAD_REF: 'feat/ui-polish',
+      LABELS_JSON: '[]'
+    },
+    { queryGitHub: () => 'src/renderer/src/App.tsx\n' }
+  )
+  assert.equal(prRes.run_web, true)
+  assert.equal(prRes.run_desktop_package, false)
+  assert.equal(prRes.fail_closed, false)
+
+  const badLabels = resolveEventFromEnv(
+    {
+      EVENT_NAME: 'pull_request',
+      GITHUB_REPOSITORY: 'lthero-big/botark',
+      PR_NUMBER: '25',
+      HEAD_REF: 'feat/ui-polish',
+      LABELS_JSON: '[not-valid-json'
+    },
+    { queryGitHub: () => 'src/renderer/src/App.tsx\n' }
+  )
+  assert.equal(badLabels.fail_closed, true)
+  assert.equal(badLabels.run_desktop_package, true)
+  assert.equal(badLabels.run_android, true)
+
+  const pushIntegration = resolveEventFromEnv(
+    {
+      EVENT_NAME: 'push',
+      GITHUB_REPOSITORY: 'lthero-big/botark',
+      GITHUB_REF_NAME: 'integration/batch-5',
+      BEFORE_SHA: '1111111111111111111111111111111111111111',
+      HEAD_SHA: '2222222222222222222222222222222222222222'
+    },
+    { queryGitHub: () => 'docs/README.md\n' }
+  )
+  assert.equal(pushIntegration.run_web, true)
+  assert.equal(pushIntegration.run_android, true)
+  assert.equal(pushIntegration.run_desktop_package, true)
+
+  const idleSchedule = resolveEventFromEnv(
+    {
+      EVENT_NAME: 'schedule',
+      GITHUB_REPOSITORY: 'lthero-big/botark'
+    },
+    { queryGitHub: () => '[]' }
+  )
+  assert.equal(idleSchedule.should_run_schedule, false)
+  assert.equal(idleSchedule.run_desktop_package, false)
+  assert.equal(idleSchedule.fail_closed, false)
+
+  const missingRepoSchedule = resolveEventFromEnv(
+    { EVENT_NAME: 'schedule' },
+    { queryGitHub: () => '[]' }
+  )
+  assert.equal(missingRepoSchedule.should_run_schedule, true)
+  assert.equal(missingRepoSchedule.run_desktop_package, true)
+  assert.equal(missingRepoSchedule.fail_closed, true)
+})
+
+test('ci.yml structure removes transition verify bridge, wires changes + schedule, and keeps required check names', () => {
+  const ciYaml = readFileSync(resolve(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8')
+
+  // Transition bridge job removed
+  assert.doesNotMatch(ciYaml, /^  verify:/m)
+  assert.doesNotMatch(ciYaml, /name:\s*Typecheck, test & bundle/)
+
+  // Required check job names exact match
+  assert.match(ciYaml, /name:\s*Core Verify \(Typecheck, Unit, Security & Assets\)/)
+  assert.match(ciYaml, /name:\s*CI Gate/)
+  assert.match(ciYaml, /name:\s*Web-First Preview & Site Check/)
+  assert.match(ciYaml, /name:\s*Android build & unit tests/)
+
+  // Triggers, permissions, concurrency
+  assert.match(ciYaml, /pull-requests:\s*read/)
+  assert.match(ciYaml, /contents:\s*read/)
+  assert.match(ciYaml, /types:\s*\[opened, synchronize, reopened, labeled, unlabeled\]/)
+  assert.match(ciYaml, /schedule:\n(?:[ \t]*#.*\n)*[ \t]*- cron:/)
+  assert.match(ciYaml, /node scripts\/ci-classify-changes\.mjs/)
+  assert.match(ciYaml, /botark-android-debug-test-only/)
+  assert.match(ciYaml, /cancel-in-progress:\s*\$\{\{\s*github\.ref != 'refs\/heads\/main'\s*\}\}/)
+
+  // Core verify must have NO conditional `if:` skip
+  const coreBlockMatch = ciYaml.match(/^  core-verify:\n([\s\S]*?)(?=^  [a-z-]+:|\Z)/m)
+  assert.ok(coreBlockMatch, 'core-verify job block missing')
+  assert.doesNotMatch(coreBlockMatch[1], /^    if:/m)
+})
+
+test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without false greens', { skip: process.platform === 'win32' }, () => {
+  const ciYaml = readFileSync(resolve(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8')
+  const gateIdx = ciYaml.indexOf('  ci-gate:')
+  assert.ok(gateIdx >= 0, 'ci-gate job not found')
+  const gateSection = ciYaml.slice(gateIdx)
+  const runIdx = gateSection.indexOf('        run: |\n')
+  assert.ok(runIdx >= 0, 'ci-gate run block not found')
+  const script = gateSection
+    .slice(runIdx + '        run: |\n'.length)
+    .split('\n')
+    .map((line) => (line.startsWith('          ') ? line.slice(10) : line))
+    .join('\n')
+
+  const baseGreen = {
+    RES_CHANGES: 'success',
+    RES_CORE: 'success',
+    RES_WEB: 'success',
+    RES_ANDROID: 'success',
+    RES_PACKAGE: 'success',
+    RUN_WEB: 'true',
+    RUN_SITE: 'true',
+    RUN_ANDROID: 'true',
+    RUN_DESKTOP: 'true',
+    SHOULD_RUN_SCHEDULE: 'false',
+    FAIL_CLOSED: 'false',
+    REASON: 'test'
+  }
+
+  const runGate = (overrides) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botark-ci-gate-'))
+    const summaryPath = join(dir, 'summary.md')
+    try {
+      const res = spawnSync('bash', ['-c', script], {
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_STEP_SUMMARY: summaryPath,
+          ...baseGreen,
+          ...overrides
+        },
+        encoding: 'utf8'
+      })
+      return res
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // Valid pass cases
+  assert.equal(runGate({}).status, 0, 'full green must pass')
+  assert.equal(
+    runGate({
+      RUN_WEB: 'true',
+      RUN_SITE: 'false',
+      RUN_ANDROID: 'false',
+      RUN_DESKTOP: 'false',
+      RES_WEB: 'success',
+      RES_ANDROID: 'skipped',
+      RES_PACKAGE: 'skipped'
+    }).status,
+    0,
+    'web-only PR with android & package skipped must pass'
+  )
+  assert.equal(
+    runGate({
+      RUN_WEB: 'false',
+      RUN_SITE: 'false',
+      RUN_ANDROID: 'false',
+      RUN_DESKTOP: 'false',
+      RES_WEB: 'skipped',
+      RES_ANDROID: 'skipped',
+      RES_PACKAGE: 'skipped',
+      REASON: 'pure_brand_icons_asset_check_only(files=3)'
+    }).status,
+    0,
+    'pure brand icon / idle schedule with all conditional jobs skipped must pass'
+  )
+  assert.equal(
+    runGate({ FAIL_CLOSED: 'true' }).status,
+    0,
+    'fail_closed=true with all layers enabled and succeeded must pass'
+  )
+
+  // Fail-closed rejection cases (MUST exit non-zero)
+  const mustFailCases = [
+    ['changes failure', { RES_CHANGES: 'failure', RES_WEB: 'skipped', RES_ANDROID: 'skipped', RES_PACKAGE: 'skipped' }],
+    ['changes cancelled', { RES_CHANGES: 'cancelled' }],
+    ['core-verify failure', { RES_CORE: 'failure' }],
+    ['core-verify cancelled', { RES_CORE: 'cancelled' }],
+    ['core-verify skipped', { RES_CORE: 'skipped' }],
+    ['triggered web-preview skipped (false green attempt)', { RUN_WEB: 'true', RUN_SITE: 'false', RES_WEB: 'skipped' }],
+    ['triggered site-only web-preview skipped', { RUN_WEB: 'false', RUN_SITE: 'true', RES_WEB: 'skipped' }],
+    ['triggered web-preview failure', { RUN_WEB: 'true', RES_WEB: 'failure' }],
+    ['triggered android skipped', { RUN_ANDROID: 'true', RES_ANDROID: 'skipped' }],
+    ['triggered android cancelled', { RUN_ANDROID: 'true', RES_ANDROID: 'cancelled' }],
+    ['triggered package failure (e.g. 1 of 3 OS failed)', { RUN_DESKTOP: 'true', RES_PACKAGE: 'failure' }],
+    ['triggered package skipped', { RUN_DESKTOP: 'true', RES_PACKAGE: 'skipped' }],
+    ['non-triggered android failed abnormally', { RUN_ANDROID: 'false', RES_ANDROID: 'failure' }],
+    ['non-triggered package cancelled abnormally', { RUN_DESKTOP: 'false', RES_PACKAGE: 'cancelled' }],
+    ['empty RUN_DESKTOP output must not fall through to skipped', { RUN_DESKTOP: '', RES_PACKAGE: 'skipped' }],
+    ['malformed RUN_ANDROID output', { RUN_ANDROID: 'yes', RES_ANDROID: 'skipped' }],
+    ['fail_closed=true with a layer disabled violates invariant', { FAIL_CLOSED: 'true', RUN_DESKTOP: 'false', RES_PACKAGE: 'skipped' }],
+    ['should_run_schedule=true with a layer disabled violates invariant', { SHOULD_RUN_SCHEDULE: 'true', RUN_ANDROID: 'false', RES_ANDROID: 'skipped' }]
+  ]
+
+  for (const [label, overrides] of mustFailCases) {
+    const res = runGate(overrides)
+    assert.notEqual(res.status, 0, `Expected non-zero exit for: ${label}`)
+  }
 })
 
 // ---------------------------------------------------------------------------
