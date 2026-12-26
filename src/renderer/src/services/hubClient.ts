@@ -52,9 +52,67 @@ export interface HubUserProfile {
   readonly lastLoginAtMs?: number
 }
 
+export type HubManagedDeviceStatus = 'current' | 'online' | 'offline' | 'revoked'
+
 export interface HubManagedDevice extends HubDeviceGrant {
   readonly isCurrent: boolean
-  readonly status: 'active' | 'access_expired' | 'revoked'
+  /** Canonical lifecycle status; preserves legacy `'active' | 'access_expired'` in union for compatibility. */
+  readonly status: HubManagedDeviceStatus | 'active' | 'access_expired'
+  readonly tokenStatus?: 'active' | 'access_expired' | 'revoked'
+  readonly hasActiveWs?: boolean
+  readonly online?: boolean
+  readonly archived?: boolean
+  readonly archivedAtMs?: number
+  readonly archivedBy?: string
+}
+
+export interface HubManagedDeviceCounts {
+  readonly all: number
+  readonly current: number
+  readonly online: number
+  readonly offline: number
+  readonly revoked: number
+  readonly archived: number
+}
+
+export interface HubAuthDevicesQuery {
+  readonly status?: 'all' | HubManagedDeviceStatus
+  readonly q?: string
+  readonly includeArchived?: boolean
+  readonly limit?: number
+  readonly offset?: number
+}
+
+export interface HubAuthDevicesResponse {
+  readonly currentDeviceId: string
+  readonly totalCount: number
+  readonly filteredCount: number
+  readonly unfilteredTotalCount: number
+  readonly counts: HubManagedDeviceCounts
+  readonly limit: number
+  readonly offset: number
+  readonly hasMore: boolean
+  readonly includeArchived: boolean
+  readonly auditEntryCount: number
+  readonly devices: HubManagedDevice[]
+}
+
+export interface HubArchiveRevokedResult {
+  readonly archivedCount: number
+  readonly archivedDeviceIds: readonly string[]
+  readonly auditEntryCount: number
+  readonly counts?: HubManagedDeviceCounts
+}
+
+export function normalizeManagedDeviceStatus(
+  device: Pick<HubManagedDevice, 'isCurrent' | 'status' | 'revokedAtMs' | 'online'>
+): HubManagedDeviceStatus {
+  if (device.revokedAtMs !== undefined || device.status === 'revoked') return 'revoked'
+  if (device.isCurrent || device.status === 'current') return 'current'
+  if (device.status === 'online' || device.status === 'active' || device.online === true) {
+    return 'online'
+  }
+  return 'offline'
 }
 
 export interface HubAuthMeResult {
@@ -275,6 +333,18 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
       return '短期会话令牌已过期，正在尝试刷新或需要重新配对。'
     case 'DEVICE_REVOKED':
       return '当前设备授权已被撤销，本机凭据已清理，请使用新配对码重新连接服务器。'
+    case 'CANNOT_REVOKE_CURRENT_DEVICE':
+      return '不能通过远程设备踢出按钮撤销当前会话，请使用「退出登录」流程安全退出本机。'
+    case 'CLOUD_CONNECTOR_NOT_ENABLED':
+      return rawMessage || '当前中央服务器尚未启用云端连接器 API，请确认服务端版本后再试。'
+    case 'CONNECTOR_AUTH_FAILED':
+    case 'UPSTREAM_401':
+      return rawMessage || '云端连接器凭据无效或已过期，请核对 API Key / 网关令牌后重新测试。'
+    case 'CONNECTOR_TIMEOUT':
+    case 'UPSTREAM_TIMEOUT':
+      return rawMessage || '连接器上游响应超时，请检查网关地址与网络连通性后重试。'
+    case 'DESKTOP_NODE_REQUIRED':
+      return rawMessage || '该平台需要已授权桌面执行节点，请先在桌面端完成登录并保持节点在线。'
     case 'FORBIDDEN':
       return `权限不足或来源受限：${rawMessage}`
     case 'REPLAY_DETECTED':
@@ -508,10 +578,22 @@ export async function fetchHubAuthMe(auth: HubAuthParams): Promise<HubAuthMeResu
 }
 
 export async function fetchHubAuthDevices(
-  auth: HubAuthParams
-): Promise<{ currentDeviceId: string; devices: HubManagedDevice[] }> {
-  const res = await requestJson<{ currentDeviceId: string; devices: HubManagedDevice[] }>(
-    `${auth.endpointUrl}/api/hub/v1/auth/devices`,
+  auth: HubAuthParams,
+  query: HubAuthDevicesQuery = {}
+): Promise<HubAuthDevicesResponse> {
+  const params = new URLSearchParams()
+  if (query.status && query.status !== 'all') params.set('status', query.status)
+  if (query.q && query.q.trim()) params.set('q', query.q.trim())
+  if (query.includeArchived) params.set('includeArchived', 'true')
+  if (typeof query.limit === 'number' && Number.isFinite(query.limit)) {
+    params.set('limit', String(Math.max(1, Math.floor(query.limit))))
+  }
+  if (typeof query.offset === 'number' && Number.isFinite(query.offset)) {
+    params.set('offset', String(Math.max(0, Math.floor(query.offset))))
+  }
+  const qs = params.toString()
+  const res = await requestJson<Partial<HubAuthDevicesResponse> & { currentDeviceId: string; devices?: HubManagedDevice[] }>(
+    `${auth.endpointUrl}/api/hub/v1/auth/devices${qs ? `?${qs}` : ''}`,
     {
       method: 'GET',
       headers: {
@@ -520,15 +602,57 @@ export async function fetchHubAuthDevices(
       }
     }
   )
+  const devices = res.devices ?? []
+  const fallbackCounts = computeFallbackDeviceCounts(devices)
+  const counts = res.counts ?? fallbackCounts
+  const totalCount = typeof res.totalCount === 'number' ? res.totalCount : devices.length
+  const limit = typeof res.limit === 'number' ? res.limit : query.limit ?? 50
+  const offset = typeof res.offset === 'number' ? res.offset : query.offset ?? 0
   return {
     currentDeviceId: res.currentDeviceId,
-    devices: res.devices ?? []
+    totalCount,
+    filteredCount: typeof res.filteredCount === 'number' ? res.filteredCount : totalCount,
+    unfilteredTotalCount:
+      typeof res.unfilteredTotalCount === 'number' ? res.unfilteredTotalCount : counts.all,
+    counts,
+    limit,
+    offset,
+    hasMore:
+      typeof res.hasMore === 'boolean' ? res.hasMore : offset + devices.length < totalCount,
+    includeArchived: Boolean(res.includeArchived ?? query.includeArchived),
+    auditEntryCount: typeof res.auditEntryCount === 'number' ? res.auditEntryCount : 0,
+    devices
+  }
+}
+
+function computeFallbackDeviceCounts(devices: readonly HubManagedDevice[]): HubManagedDeviceCounts {
+  let current = 0
+  let online = 0
+  let offline = 0
+  let revoked = 0
+  let archived = 0
+  for (const d of devices) {
+    if (d.archived) archived += 1
+    const st = normalizeManagedDeviceStatus(d)
+    if (st === 'current') current += 1
+    else if (st === 'online') online += 1
+    else if (st === 'offline') offline += 1
+    else revoked += 1
+  }
+  return {
+    all: devices.length,
+    current,
+    online,
+    offline,
+    revoked,
+    archived
   }
 }
 
 export async function revokeHubAuthDevice(
   auth: HubAuthParams,
-  deviceId: string
+  deviceId: string,
+  options: { readonly forbidSelf?: boolean } = {}
 ): Promise<{ device: HubDeviceGrant }> {
   return requestJson<{ device: HubDeviceGrant }>(
     `${auth.endpointUrl}/api/hub/v1/auth/devices/${encodeURIComponent(deviceId)}/revoke`,
@@ -539,9 +663,107 @@ export async function revokeHubAuthDevice(
         Authorization: `Bearer ${auth.accessToken}`,
         ...buildReplayHeaders(auth.clockOffsetMs)
       },
+      body: JSON.stringify({ forbidSelf: options.forbidSelf ?? true })
+    }
+  )
+}
+
+export async function archiveHubAuthDevice(
+  auth: HubAuthParams,
+  deviceId: string
+): Promise<{ device: HubManagedDevice; auditEntryCount: number; counts?: HubManagedDeviceCounts }> {
+  return requestJson<{
+    device: HubManagedDevice
+    auditEntryCount: number
+    counts?: HubManagedDeviceCounts
+  }>(`${auth.endpointUrl}/api/hub/v1/auth/devices/${encodeURIComponent(deviceId)}/archive`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      ...buildReplayHeaders(auth.clockOffsetMs)
+    },
+    body: JSON.stringify({})
+  })
+}
+
+export async function archiveRevokedHubAuthDevices(
+  auth: HubAuthParams
+): Promise<HubArchiveRevokedResult> {
+  return requestJson<HubArchiveRevokedResult>(
+    `${auth.endpointUrl}/api/hub/v1/auth/devices/archive-revoked`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
       body: JSON.stringify({})
     }
   )
+}
+
+export interface ConnectorErrorDiagnosis {
+  readonly code: string
+  readonly summary: string
+  readonly recoverySteps: readonly string[]
+}
+
+export function diagnoseConnectorError(
+  code?: string,
+  fallbackMessage?: string
+): ConnectorErrorDiagnosis {
+  const normalized = (code || 'UNKNOWN_ERROR').trim().toUpperCase()
+  if (normalized.includes('401') || normalized.includes('UNAUTHORIZED') || normalized.includes('AUTH')) {
+    return {
+      code: normalized,
+      summary: '凭据鉴权未通过，上游拒绝了当前 API Key 或网关令牌。',
+      recoverySteps: [
+        '核对 API Key / 网关 Token 是否完整且未过期',
+        '撤销当前连接器后重新录入并点击「测试连通」'
+      ]
+    }
+  }
+  if (normalized.includes('403') || normalized.includes('FORBIDDEN') || normalized.includes('QUOTA')) {
+    return {
+      code: normalized,
+      summary: '账号权限或配额不足，上游拒绝访问目标模型或接口。',
+      recoverySteps: [
+        '前往官方控制台检查该 Key 的模型权限与余额配额',
+        '必要时切换可用默认模型并重新测试'
+      ]
+    }
+  }
+  if (normalized.includes('TIMEOUT') || normalized.includes('502') || normalized.includes('504') || normalized.includes('NETWORK')) {
+    return {
+      code: normalized,
+      summary: '中央服务器无法及时连通目标上游或私网网关。',
+      recoverySteps: [
+        '确认 Base URL / 网关地址可达且使用有效 HTTPS 证书',
+        '稍后点击「测试连通」复测，或检查私网网关运行状态'
+      ]
+    }
+  }
+  if (normalized === 'CLOUD_CONNECTOR_NOT_ENABLED') {
+    return {
+      code: normalized,
+      summary: fallbackMessage || '当前中央服务器尚未启用云端连接器 API。',
+      recoverySteps: ['升级并启用 Hub 云端连接器网关后重试']
+    }
+  }
+  if (normalized === 'SECRET_REJECTED' || normalized === 'INVALID_INPUT') {
+    return {
+      code: normalized,
+      summary: fallbackMessage || '连接器参数校验未通过，请检查地址协议与必填项。',
+      recoverySteps: ['确认非回环网关地址使用 https://', '切勿将浏览器 Cookie 或私钥填入配置字段']
+    }
+  }
+  return {
+    code: normalized,
+    summary: fallbackMessage || `连接器异常（${normalized}）`,
+    recoverySteps: ['点击「测试连通」复现错误，或撤销连接器后重新配置']
+  }
 }
 
 export async function logoutHubUser(

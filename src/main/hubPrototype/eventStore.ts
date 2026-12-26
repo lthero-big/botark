@@ -416,7 +416,17 @@ function canActorSeeVisibility(actorId: string, visibility: MessageVisibility): 
   return visibility.allowedParticipantIds.includes(actorId)
 }
 
-function toDeviceView(record: DeviceGrantRecord): DeviceGrantView {
+type StoredDeviceGrantRecord = DeviceGrantRecord & {
+  archivedAtMs?: number
+  archivedBy?: string
+}
+
+export interface ManagedDeviceGrantView extends DeviceGrantView {
+  archivedAtMs?: number
+  archivedBy?: string
+}
+
+function toDeviceView(record: StoredDeviceGrantRecord): ManagedDeviceGrantView {
   return {
     deviceId: record.deviceId,
     tenantId: record.tenantId,
@@ -432,7 +442,9 @@ function toDeviceView(record: DeviceGrantRecord): DeviceGrantView {
     scopes: [...record.scopes],
     createdAtMs: record.createdAtMs,
     lastSeenAtMs: record.lastSeenAtMs,
-    ...(record.revokedAtMs !== undefined ? { revokedAtMs: record.revokedAtMs } : {})
+    ...(record.revokedAtMs !== undefined ? { revokedAtMs: record.revokedAtMs } : {}),
+    ...(record.archivedAtMs !== undefined ? { archivedAtMs: record.archivedAtMs } : {}),
+    ...(record.archivedBy ? { archivedBy: record.archivedBy } : {})
   }
 }
 
@@ -721,6 +733,13 @@ export class HubStore {
     if (filter?.tenantId) entries = entries.filter((e) => e.tenantId === filter.tenantId)
     if (filter?.actorId) entries = entries.filter((e) => e.actorId === filter.actorId)
     return entries.map(clone)
+  }
+
+  getAuditEntryCount(filter?: { tenantId?: string; actorId?: string }): number {
+    let entries = this.secState.auditLog
+    if (filter?.tenantId) entries = entries.filter((e) => e.tenantId === filter.tenantId)
+    if (filter?.actorId) entries = entries.filter((e) => e.actorId === filter.actorId)
+    return entries.length
   }
 
   private enforceSecretGuard(
@@ -1699,11 +1718,191 @@ export class HubStore {
     return toDeviceView(record)
   }
 
-  listDevices(ownerId: string, tenantId?: string): DeviceGrantView[] {
+  listDevices(ownerId: string, tenantId?: string): ManagedDeviceGrantView[] {
     const t = normalizeTenant(tenantId)
-    return this.secState.devices
+    return (this.secState.devices as StoredDeviceGrantRecord[])
       .filter((d) => d.ownerId === ownerId && d.tenantId === t)
       .map(toDeviceView)
+  }
+
+  hasActiveStreamForDevice(deviceId: string, tenantId?: string): boolean {
+    const t = tenantId ? normalizeTenant(tenantId) : undefined
+    for (const stream of this.activeStreams.values()) {
+      if (stream._closed) continue
+      if (stream.deviceId !== deviceId) continue
+      if (t && stream.tenantId !== t) continue
+      return true
+    }
+    return false
+  }
+
+  getActiveStreamDeviceIds(tenantId?: string): Set<string> {
+    const t = tenantId ? normalizeTenant(tenantId) : undefined
+    const active = new Set<string>()
+    for (const stream of this.activeStreams.values()) {
+      if (stream._closed) continue
+      if (t && stream.tenantId !== t) continue
+      active.add(stream.deviceId)
+    }
+    return active
+  }
+
+  /**
+   * Pure read-only lookup used by `UserAuthGatewayServer` during WS upgrades to track live
+   * per-device WS connections without consuming one-time tickets or mutating device state.
+   */
+  peekDeviceIdFromWsHeaders(headers: {
+    authorization?: string
+    wsTicket?: string
+    wsProtocol?: string
+  }): string | null {
+    const nowMs = this.now()
+    if (typeof headers.authorization === 'string' && headers.authorization.startsWith('Bearer ')) {
+      const token = headers.authorization.slice(7).trim()
+      if (token) {
+        const incomingHash = sha256Hex(token)
+        for (const record of this.secState.devices) {
+          if (
+            record.revokedAtMs === undefined &&
+            nowMs < record.accessExpiresAtMs &&
+            safeEqualHex(record.accessTokenHash, incomingHash)
+          ) {
+            return record.deviceId
+          }
+        }
+      }
+    }
+
+    let rawTicket = typeof headers.wsTicket === 'string' ? headers.wsTicket.trim() : ''
+    if (!rawTicket && typeof headers.wsProtocol === 'string') {
+      const protos = headers.wsProtocol.split(',').map((p) => p.trim())
+      const ticketProto = protos.find((p) => p.startsWith('botark-ticket.'))
+      if (ticketProto) {
+        rawTicket = ticketProto.slice('botark-ticket.'.length).trim()
+      }
+    }
+    if (rawTicket) {
+      const ticketHash = sha256Hex(rawTicket)
+      for (const ticket of this.secState.wsTickets ?? []) {
+        if (
+          ticket.consumedAtMs === undefined &&
+          nowMs < ticket.expiresAtMs &&
+          safeEqualHex(ticket.tokenHash, ticketHash)
+        ) {
+          const rec = this.secState.devices.find(
+            (d) => d.deviceId === ticket.deviceId && d.tenantId === ticket.tenantId
+          )
+          if (rec && rec.revokedAtMs === undefined && nowMs < rec.accessExpiresAtMs) {
+            return rec.deviceId
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  /**
+   * Archives a single ALREADY-REVOKED device so it is hidden from default device lists while
+   * preserving immutable security audit entries (`auditLog` is NEVER deleted or truncated).
+   */
+  archiveRevokedDevice(
+    ownerId: string,
+    deviceId: string,
+    actorDeviceId = 'hub-admin',
+    tenantId?: string
+  ): ManagedDeviceGrantView {
+    const record = (this.secState.devices as StoredDeviceGrantRecord[]).find(
+      (d) => d.deviceId === deviceId
+    )
+    if (!record) {
+      throw new HubError('NOT_FOUND', `Device not found: ${deviceId}`, 404)
+    }
+    const expectedTenant = tenantId ? normalizeTenant(tenantId) : record.tenantId
+    if (record.ownerId !== ownerId || record.tenantId !== expectedTenant) {
+      this.recordAudit({
+        action: 'acl.denied',
+        outcome: 'deny',
+        tenantId: expectedTenant,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: deviceId,
+        reasonCode: 'FORBIDDEN'
+      })
+      throw new HubError('FORBIDDEN', 'Only the device owner may archive this device', 403)
+    }
+    if (record.deviceId === actorDeviceId || record.revokedAtMs === undefined) {
+      this.recordAudit({
+        action: 'acl.denied',
+        outcome: 'deny',
+        tenantId: record.tenantId,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: deviceId,
+        reasonCode: 'FORBIDDEN'
+      })
+      throw new HubError(
+        'CONFLICT',
+        'Only revoked remote devices can be archived; active or current devices cannot be archived',
+        409
+      )
+    }
+    if (record.archivedAtMs === undefined) {
+      record.archivedAtMs = this.now()
+      record.archivedBy = ownerId
+      this.recordAudit({
+        action: 'device.revoked',
+        outcome: 'allow',
+        tenantId: record.tenantId,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: deviceId,
+        reasonCode: 'DEVICE_REVOKED'
+      })
+    }
+    return toDeviceView(record)
+  }
+
+  /**
+   * Archives all unarchived ALREADY-REVOKED devices belonging to `(ownerId, tenantId)`.
+   * Never archives active/current/offline devices and NEVER deletes any `auditLog` entry.
+   */
+  archiveAllRevokedDevices(
+    ownerId: string,
+    actorDeviceId = 'hub-admin',
+    tenantId?: string
+  ): { archivedCount: number; archivedDeviceIds: string[]; auditEntryCount: number } {
+    const t = normalizeTenant(tenantId)
+    const nowMs = this.now()
+    const archivedDeviceIds: string[] = []
+    for (const record of this.secState.devices as StoredDeviceGrantRecord[]) {
+      if (record.ownerId !== ownerId || record.tenantId !== t) continue
+      if (record.deviceId === actorDeviceId) continue
+      if (record.revokedAtMs === undefined) continue
+      if (record.archivedAtMs !== undefined) continue
+      record.archivedAtMs = nowMs
+      record.archivedBy = ownerId
+      archivedDeviceIds.push(record.deviceId)
+    }
+    if (archivedDeviceIds.length > 0) {
+      this.recordAudit({
+        action: 'device.revoked',
+        outcome: 'allow',
+        tenantId: t,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: archivedDeviceIds[0],
+        reasonCode: 'DEVICE_REVOKED'
+      })
+    }
+    return {
+      archivedCount: archivedDeviceIds.length,
+      archivedDeviceIds,
+      auditEntryCount: this.getAuditEntryCount({ tenantId: t })
+    }
   }
 
   /**
