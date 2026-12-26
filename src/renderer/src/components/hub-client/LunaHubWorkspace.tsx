@@ -236,7 +236,7 @@ export function LunaHubWorkspace({
             <div className="space-y-1.5">
               <h2 className="text-[22px] font-semibold tracking-tight text-ink">连接服务器</h2>
               <p className="text-[13px] leading-relaxed text-ink-secondary">
-                输入你的 BotArk 独立服务器地址并完成一次性配对码授权，即可在浏览器、桌面端与移动端统一使用私聊、群聊、长文阅读、富交互卡片与多账号隔离协同。
+                输入你的 BotArk 独立服务器地址（同源访问将自动预填当前地址），使用 BotArk 账号密码登录或一次性配对码授权，即可在浏览器、桌面端与移动端统一使用私聊、群聊、长文阅读、富交互卡片与多账号隔离协同。
               </p>
             </div>
 

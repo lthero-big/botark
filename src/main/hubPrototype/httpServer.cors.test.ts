@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { HubStore } from './eventStore.ts'
 import { resolveAllowedCorsOrigin, StandaloneHubServer } from './httpServer.ts'
+import { UserAuthGatewayServer, UserAuthStore } from './userAuth.ts'
 import { connectRfc6455WebSocket, type WsConnectError } from './wsTransport.ts'
 
 describe('StandaloneHubServer strict loopback CORS & browser WS protocol', () => {
@@ -178,6 +179,167 @@ describe('StandaloneHubServer strict loopback CORS & browser WS protocol', () =>
       expect(closeInfo.code).toBe(4401)
     } finally {
       await server.stop()
+    }
+  })
+
+  it('enforces consistent Origin, OPTIONS preflight, and /api/hub/v1/ws subprotocol across proxy.mjs -> UserAuthGatewayServer -> StandaloneHubServer for loopback and Tailnet HTTPS', async () => {
+    const tailnetOrigin = 'https://netcup-de.tail416d55.ts.net:8443'
+    const store = new HubStore({ hubId: 'hub-same-origin-test' })
+    const userStore = new UserAuthStore()
+    userStore.ensureUser({
+      userId: 'usr_cors_lab',
+      username: 'cors_tester',
+      password: 'Synth-Password-1234!',
+      displayName: 'CORS Lab Tester',
+      tenantId: 'default',
+      accountId: 'acct_cors',
+      role: 'admin'
+    })
+
+    const gateway = new UserAuthGatewayServer({
+      store,
+      userStore,
+      bootstrapToken: 'boot-same-origin-test-token',
+      host: '127.0.0.1',
+      port: 0,
+      allowedOrigins: [tailnetOrigin],
+      hubOptions: {
+        hubId: 'hub-same-origin-test',
+        allowedOrigins: [tailnetOrigin]
+      }
+    })
+    const gwInfo = await gateway.start()
+
+    const proxyModPath = '../../../scripts/hub-lab/proxy.mjs'
+    const { createHubLabProxyServer } = (await import(/* @vite-ignore */ proxyModPath)) as {
+      createHubLabProxyServer: (opts: {
+        host: string
+        port: number
+        upstreamHost: string
+        upstreamPort: number
+        allowedOrigins: string[]
+      }) => {
+        start: () => Promise<{ host: string; port: number; baseUrl: string }>
+        stop: () => Promise<void>
+      }
+    }
+    const proxy = createHubLabProxyServer({
+      host: '127.0.0.1',
+      port: 0,
+      upstreamHost: '127.0.0.1',
+      upstreamPort: gwInfo.port,
+      allowedOrigins: [tailnetOrigin]
+    })
+    const proxyInfo = await proxy.start()
+    const loopbackOrigin = proxyInfo.baseUrl
+
+    let nonce = 0
+    const replay = () => ({
+      'X-Hub-Timestamp': String(Date.now()),
+      'X-Hub-Nonce': `so_nonce_${++nonce}`
+    })
+
+    try {
+      // 1. Both loopback and Tailnet origins pass OPTIONS preflight with exact Origin (never `*`)
+      for (const origin of [loopbackOrigin, tailnetOrigin]) {
+        const pre = await fetch(`${proxyInfo.baseUrl}/api/hub/v1/auth/login`, {
+          method: 'OPTIONS',
+          headers: { Origin: origin }
+        })
+        expect(pre.status).toBe(204)
+        expect(pre.headers.get('access-control-allow-origin')).toBe(origin)
+        expect(pre.headers.get('access-control-allow-origin')).not.toBe('*')
+        expect(pre.headers.get('access-control-allow-headers')).toContain('X-Hub-Ws-Ticket')
+      }
+
+      // 2. Untrusted origin rejected with 403 on OPTIONS & API
+      const badPre = await fetch(`${proxyInfo.baseUrl}/api/hub/v1/auth/login`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example.com' }
+      })
+      expect(badPre.status).toBe(403)
+      expect(badPre.headers.get('access-control-allow-origin')).toBeNull()
+
+      // 3. /api/hub/v1/health exposes auth.enabled = true for Web auto-detection
+      const healthRes = await fetch(`${proxyInfo.baseUrl}/api/hub/v1/health?clientVersion=0.27.0`, {
+        headers: { Origin: tailnetOrigin }
+      })
+      expect(healthRes.status).toBe(200)
+      expect(healthRes.headers.get('access-control-allow-origin')).toBe(tailnetOrigin)
+      const healthBody = (await healthRes.json()) as {
+        ok: boolean
+        auth?: { enabled?: boolean }
+        compatibility?: { compatible?: boolean }
+      }
+      expect(healthBody.ok).toBe(true)
+      expect(healthBody.auth?.enabled).toBe(true)
+      expect(healthBody.compatibility?.compatible).toBe(true)
+
+      // 4. Login via proxy with Tailnet Origin + issue WS ticket + open WS over proxy with Tailnet Origin
+      const loginRes = await fetch(`${proxyInfo.baseUrl}/api/hub/v1/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: tailnetOrigin,
+          ...replay()
+        },
+        body: JSON.stringify({
+          username: 'cors_tester',
+          password: 'Synth-Password-1234!',
+          deviceName: 'Tailnet Web Browser',
+          platform: 'web'
+        })
+      })
+      expect(loginRes.status).toBe(200)
+      expect(loginRes.headers.get('access-control-allow-origin')).toBe(tailnetOrigin)
+      const loggedIn = (await loginRes.json()) as { accessToken: string }
+
+      const ticketRes = await fetch(`${proxyInfo.baseUrl}/api/hub/v1/ws/tickets`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: tailnetOrigin,
+          Authorization: `Bearer ${loggedIn.accessToken}`,
+          ...replay()
+        },
+        body: JSON.stringify({})
+      })
+      expect(ticketRes.status).toBe(201)
+      const { ticket } = (await ticketRes.json()) as { ticket: string }
+
+      // Disallowed origin fails WS upgrade before consuming ticket
+      await expect(
+        connectRfc6455WebSocket(`ws://127.0.0.1:${proxyInfo.port}/api/hub/v1/ws`, {
+          headers: { Origin: 'https://evil.example.com' },
+          protocols: ['botark-hub-v1', `botark-ticket.${ticket}`]
+        })
+      ).rejects.toMatchObject({ statusCode: 403 } satisfies Partial<WsConnectError>)
+
+      // Tailnet origin succeeds end-to-end across proxy -> gateway -> internal Hub with subprotocol
+      const ws = await connectRfc6455WebSocket(`ws://127.0.0.1:${proxyInfo.port}/api/hub/v1/ws`, {
+        headers: { Origin: tailnetOrigin },
+        protocols: ['botark-hub-v1', `botark-ticket.${ticket}`]
+      })
+      const ready = await ws.waitForMessage((m) => m['type'] === 'ws.ready')
+      expect(ready['hubId']).toBe('hub-same-origin-test')
+
+      // Logout revokes device and disconnects live WS immediately with 4401
+      const logoutRes = await fetch(`${proxyInfo.baseUrl}/api/hub/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: tailnetOrigin,
+          Authorization: `Bearer ${loggedIn.accessToken}`,
+          ...replay()
+        },
+        body: JSON.stringify({})
+      })
+      expect(logoutRes.status).toBe(200)
+      const closeInfo = await ws.closedPromise
+      expect(closeInfo.code).toBe(4401)
+    } finally {
+      await proxy.stop()
+      await gateway.stop()
     }
   })
 })

@@ -28,16 +28,22 @@ import {
   fetchConversationSnapshot,
   fetchDirectoryBots,
   fetchExecutionNodes,
+  fetchHubAuthDevices,
+  fetchHubAuthMe,
   fetchHubDelegations,
   fetchWorkspaceContacts,
   HubClientError,
   issueHubWsTicket,
+  loginWithHubUser,
+  logoutHubUser,
   normalizeServerUrl,
   postHubMessage,
   probeHubHealth,
   refreshHubSession,
+  revokeHubAuthDevice,
   revokeHubDevice,
   updateWorkspaceMembership,
+  type HubAuthMeResult,
   type HubAuthParams,
   type HubBotRouteReceipt,
   type HubCollaborationImpact,
@@ -45,8 +51,10 @@ import {
   type HubConversationView,
   type HubDelegationView,
   type HubHealthCompatibility,
+  type HubManagedDevice,
   type HubMessageView,
   type HubProjectedEvent,
+  type HubUserProfile,
   type LiveHubWsHandle
 } from '@/services/hubClient'
 import {
@@ -80,6 +88,8 @@ export interface PairedAccountSession {
   readonly refreshExpiresAtMs: number
   readonly scopes: readonly string[]
   readonly pairedAtMs: number
+  readonly authMode?: 'user_password' | 'pairing_token'
+  readonly user?: HubUserProfile | null
 }
 
 export interface HubServerProfile {
@@ -96,6 +106,7 @@ export interface HubServerProfile {
   readonly serverTimeMs: number | null
   readonly clockOffsetMs: number
   readonly tlsEnabled: boolean
+  readonly userAuthEnabled?: boolean
   readonly connectionState: ServerConnectionState
   readonly lastError: string | null
   readonly lastProbedAtMs: number | null
@@ -141,6 +152,8 @@ export interface ScopedHubData {
   readonly activeConversationId: string | null
   readonly lastCollaborationImpact: HubCollaborationImpact | null
   readonly offlineNodeAlert: OfflineNodeAlert | null
+  readonly authMe?: HubAuthMeResult | null
+  readonly authDevices?: readonly HubManagedDevice[]
   readonly lastSyncedAtMs: number | null
 }
 
@@ -179,6 +192,8 @@ export function createEmptyScopedHubData(hubId: string, accountId: string): Scop
     activeConversationId: null,
     lastCollaborationImpact: null,
     offlineNodeAlert: null,
+    authMe: null,
+    authDevices: [],
     lastSyncedAtMs: null
   }
 }
@@ -235,7 +250,9 @@ function teardownActiveWs(manual = true): void {
     clearTimeout(wsReconnectTimer)
     wsReconnectTimer = null
   }
-  wsReconnectAttempt = 0
+  if (manual) {
+    wsReconnectAttempt = 0
+  }
   activeWsScope = null
   if (activeWs) {
     const handle = activeWs
@@ -273,6 +290,15 @@ export interface HubConnectionStoreState {
     profileId: string,
     input: { readonly pairingToken: string; readonly deviceName: string }
   ) => Promise<{ ok: true; accountId: string; deviceId: string } | { ok: false; error: string }>
+  readonly loginWithPassword: (
+    profileId: string,
+    input: { readonly username: string; readonly password: string; readonly deviceName: string }
+  ) => Promise<
+    { ok: true; accountId: string; deviceId: string; user: HubUserProfile | null } | { ok: false; error: string }
+  >
+  readonly refreshAuthDirectory: () => Promise<void>
+  readonly revokeManagedDevice: (targetDeviceId: string) => Promise<boolean>
+  readonly logoutCurrentUser: () => Promise<boolean>
   readonly requestSwitchTarget: (profileId: string, accountId?: string | null) => boolean
   readonly confirmPendingSwitch: () => Promise<void>
   readonly cancelPendingSwitch: () => void
@@ -394,11 +420,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       let pending = refreshLocks.get(lockKey)
       if (!pending) {
         pending = (async () => {
-          const refreshed = await refreshHubSession(profile.endpointUrl, profile.clockOffsetMs, {
-            refreshToken: session.refreshToken,
-            deviceId: session.deviceId,
-            publicKeyFingerprint: session.deviceKeyFingerprint
-          })
+          const refreshed = await refreshHubSession(
+            profile.endpointUrl,
+            profile.clockOffsetMs,
+            {
+              refreshToken: session.refreshToken,
+              deviceId: session.deviceId,
+              publicKeyFingerprint: session.deviceKeyFingerprint
+            },
+            session.authMode === 'user_password' || Boolean(profile.userAuthEnabled)
+          )
           const nextSession: PairedAccountSession = {
             ...session,
             deviceId: refreshed.device.deviceId,
@@ -414,7 +445,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               typeof refreshed.refreshExpiresAtMs === 'number'
                 ? refreshed.refreshExpiresAtMs
                 : refreshed.device.refreshExpiresAtMs,
-            scopes: refreshed.device.scopes
+            scopes: refreshed.device.scopes,
+            ...(refreshed.user ? { user: refreshed.user } : {})
           }
           updateAndPersist((st) => ({
             profiles: st.profiles.map((p) =>
@@ -654,6 +686,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         serverTimeMs: null,
         clockOffsetMs: 0,
         tlsEnabled: normalized.endpointUrl.startsWith('https://'),
+        userAuthEnabled: false,
         connectionState: 'idle',
         lastError: null,
         lastProbedAtMs: null,
@@ -721,6 +754,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   serverTimeMs: result.serverTimeMs,
                   clockOffsetMs: result.clockOffsetMs,
                   tlsEnabled: result.tlsEnabled,
+                  userAuthEnabled: result.userAuthEnabled,
                   connectionState: p.accounts.length > 0 ? 'connected' : 'idle',
                   lastError: null,
                   lastProbedAtMs: Date.now()
@@ -783,7 +817,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               ? issued.refreshExpiresAtMs
               : issued.device.refreshExpiresAtMs,
           scopes: issued.device.scopes,
-          pairedAtMs: Date.now()
+          pairedAtMs: Date.now(),
+          authMode: 'pairing_token'
         }
 
         teardownActiveWs(true)
@@ -823,6 +858,206 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         pushNotice('error', msg)
         return { ok: false, error: msg }
       }
+    },
+
+    loginWithPassword: async (profileId, { username, password, deviceName }) => {
+      const probe = await get().probeProfile(profileId)
+      if (!probe.ok) {
+        return { ok: false, error: probe.error }
+      }
+      const profile = get().profiles.find((p) => p.id === profileId)
+      if (!profile || !profile.hubId) {
+        return { ok: false, error: '无法读取服务器 Hub 标识，请重试连接探测。' }
+      }
+
+      try {
+        const issued = await loginWithHubUser(profile.endpointUrl, profile.clockOffsetMs, {
+          username,
+          password,
+          deviceName,
+          platform: 'web'
+        })
+        const session: PairedAccountSession = {
+          accountId: issued.device.accountId,
+          tenantId: issued.device.tenantId,
+          ownerId: issued.device.ownerId,
+          deviceId: issued.device.deviceId,
+          deviceName: issued.device.deviceName,
+          deviceKeyFingerprint: issued.device.deviceKeyFingerprint,
+          sessionId: issued.device.sessionId,
+          accessToken: issued.accessToken,
+          refreshToken: issued.refreshToken,
+          accessExpiresAtMs:
+            typeof issued.accessExpiresAtMs === 'number'
+              ? issued.accessExpiresAtMs
+              : issued.device.accessExpiresAtMs,
+          refreshExpiresAtMs:
+            typeof issued.refreshExpiresAtMs === 'number'
+              ? issued.refreshExpiresAtMs
+              : issued.device.refreshExpiresAtMs,
+          scopes: issued.device.scopes,
+          pairedAtMs: Date.now(),
+          authMode: 'user_password',
+          user: issued.user ?? null
+        }
+
+        teardownActiveWs(true)
+
+        const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+        updateAndPersist((st) => ({
+          profiles: st.profiles.map((p) =>
+            p.id !== profileId
+              ? p
+              : {
+                  ...p,
+                  userAuthEnabled: true,
+                  connectionState: 'connected',
+                  lastError: null,
+                  accounts: [
+                    ...p.accounts.filter((a) => a.accountId !== session.accountId),
+                    session
+                  ]
+                }
+          ),
+          activeProfileId: profileId,
+          activeAccountId: session.accountId,
+          wsLastRevokeReason: null,
+          scopedData: {
+            ...st.scopedData,
+            [scopeKey]:
+              st.scopedData[scopeKey] ?? createEmptyScopedHubData(profile.hubId!, session.accountId)
+          }
+        }))
+
+        await get().syncActiveHub()
+        const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
+        await get().connectActiveWs(activeConvId)
+        const displayUser = issued.user?.displayName || issued.user?.username || session.accountId
+        pushNotice(
+          'success',
+          `已登录 BotArk 账号「${displayUser}」（${profile.displayName} · 设备 ${session.deviceId.slice(0, 12)}…）`
+        )
+        return {
+          ok: true,
+          accountId: session.accountId,
+          deviceId: session.deviceId,
+          user: issued.user ?? null
+        }
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError
+            ? err.friendlyMessage
+            : 'BotArk 账号登录失败，请检查用户名与口令。'
+        pushNotice('error', msg)
+        return { ok: false, error: msg }
+      }
+    },
+
+    refreshAuthDirectory: async () => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      try {
+        const [me, devicesRes] = await runAuthed(async (auth) =>
+          Promise.all([fetchHubAuthMe(auth), fetchHubAuthDevices(auth)])
+        )
+        updateScopeData(hubId, accountId, (prev) => ({
+          ...prev,
+          authMe: me,
+          authDevices: devicesRes.devices
+        }))
+        if (me.user) {
+          updateAndPersist((st) => ({
+            profiles: st.profiles.map((p) =>
+              p.id !== profile.id
+                ? p
+                : {
+                    ...p,
+                    userAuthEnabled: true,
+                    accounts: p.accounts.map((a) =>
+                      a.accountId === accountId ? { ...a, user: me.user } : a
+                    )
+                  }
+            )
+          }))
+        }
+      } catch (err) {
+        if (err instanceof HubClientError && err.status !== 404 && err.status !== 401) {
+          pushNotice('error', err.friendlyMessage)
+        }
+      }
+    },
+
+    revokeManagedDevice: async (targetDeviceId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return false
+      try {
+        await runAuthed((auth) =>
+          profile.userAuthEnabled || session.authMode === 'user_password'
+            ? revokeHubAuthDevice(auth, targetDeviceId)
+            : revokeHubDevice(auth, targetDeviceId)
+        )
+        if (targetDeviceId === session.deviceId) {
+          get().handleSessionRevoked(profile.hubId, session.accountId, 'device_revoked')
+          return true
+        }
+        await get().refreshAuthDirectory()
+        pushNotice('success', `已吊销远端设备 ${targetDeviceId.slice(0, 14)}…，其实时流将立即断流。`)
+        return true
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '吊销设备失败'
+        pushNotice('error', msg)
+        return false
+      }
+    },
+
+    logoutCurrentUser: async () => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return false
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const key = makeHubScopeKey(hubId, accountId)
+
+      try {
+        await runAuthed<unknown>((auth) =>
+          profile.userAuthEnabled || session.authMode === 'user_password'
+            ? logoutHubUser(auth)
+            : revokeHubDevice(auth, session.deviceId)
+        )
+      } catch {
+        /* always clear local short-lived session and close WS even if server/network already disconnected */
+      }
+
+      teardownActiveWs(true)
+      updateAndPersist((st) => {
+        const nextScoped = { ...st.scopedData }
+        delete nextScoped[key]
+        return {
+          wsStatus: 'disconnected',
+          wsLastRevokeReason: null,
+          scopedData: nextScoped,
+          profiles: st.profiles.map((p) => {
+            if (p.id !== profile.id) return p
+            const remaining = p.accounts.filter((a) => a.accountId !== accountId)
+            return {
+              ...p,
+              connectionState: remaining.length > 0 ? 'connected' : 'idle',
+              lastError: null,
+              accounts: remaining
+            }
+          }),
+          activeAccountId:
+            st.activeProfileId === profile.id && st.activeAccountId === accountId
+              ? null
+              : st.activeAccountId
+        }
+      })
+      pushNotice('success', '已安全退出登录，当前短期令牌已撤销并断开实时 WS 连接。')
+      return true
     },
 
     requestSwitchTarget: (targetProfileId, targetAccountId) => {
@@ -1007,17 +1242,23 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
       set({ syncing: true })
       try {
-        const [previews, bots, nodes, policy, workspaceContacts, delegations] = await runAuthed(
-          async (auth) =>
+        const shouldFetchUserAuth =
+          Boolean(profile.userAuthEnabled) || session.authMode === 'user_password'
+        const [previews, bots, nodes, policy, workspaceContacts, delegations, authMe, authDevicesRes] =
+          await runAuthed(async (auth) =>
             Promise.all([
               fetchConversationPreviews(auth),
               fetchDirectoryBots(auth),
               fetchExecutionNodes(auth),
               fetchAccountPolicy(auth),
               fetchWorkspaceContacts(auth),
-              fetchHubDelegations(auth)
+              fetchHubDelegations(auth),
+              shouldFetchUserAuth ? fetchHubAuthMe(auth).catch(() => null) : Promise.resolve(null),
+              shouldFetchUserAuth
+                ? fetchHubAuthDevices(auth).catch(() => null)
+                : Promise.resolve(null)
             ])
-        )
+          )
 
         const currentScoped = get().scopedData[makeHubScopeKey(hubId, accountId)]
         const existingConvId = currentScoped?.activeConversationId
@@ -1034,9 +1275,27 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           policy,
           workspaceContacts,
           delegations,
+          ...(authMe ? { authMe } : {}),
+          ...(authDevicesRes ? { authDevices: authDevicesRes.devices } : {}),
           activeConversationId: nextActiveConvId,
           lastSyncedAtMs: Date.now()
         }))
+
+        if (authMe?.user) {
+          updateAndPersist((st) => ({
+            profiles: st.profiles.map((p) =>
+              p.id !== profile.id
+                ? p
+                : {
+                    ...p,
+                    userAuthEnabled: true,
+                    accounts: p.accounts.map((a) =>
+                      a.accountId === accountId ? { ...a, user: authMe.user } : a
+                    )
+                  }
+            )
+          }))
+        }
 
         if (nextActiveConvId) {
           const snapshot = await runAuthed((auth) =>
@@ -1099,6 +1358,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           onReady: () => {
             wsReconnectAttempt = 0
             set({ wsStatus: 'connected' })
+            updateAndPersist((st) => ({
+              profiles: st.profiles.map((p) =>
+                p.id === profile.id && p.connectionState === 'offline'
+                  ? { ...p, connectionState: 'connected', lastError: null }
+                  : p
+              )
+            }))
           },
           onSubscribed: (frame) => {
             const convId = String(frame['conversationId'] ?? '')
@@ -1131,6 +1397,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           }
         })
       } catch (err) {
+        if (err instanceof HubClientError && err.code === 'NETWORK_ERROR' && !wsManualClosed) {
+          set({ wsStatus: 'reconnecting' })
+          const delayMs = Math.min(15_000, 1000 * Math.pow(2, wsReconnectAttempt))
+          wsReconnectAttempt += 1
+          wsReconnectTimer = setTimeout(() => {
+            if (!wsManualClosed && get().getActiveScopeKey() === scopeKey) {
+              void get().connectActiveWs(
+                get().getActiveScopedData()?.activeConversationId ?? undefined
+              )
+            }
+          }, delayMs)
+          return
+        }
         set({ wsStatus: 'disconnected' })
         if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
           updateAndPersist((st) => ({

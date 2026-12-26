@@ -4,13 +4,16 @@ import {
   Cpu,
   KeyRound,
   Lock,
+  LogOut,
   MonitorOff,
   Radio,
   RefreshCw,
   Send,
   ShieldAlert,
   ShieldOff,
+  Smartphone,
   Sparkles,
+  UserCheck,
   Users
 } from 'lucide-react'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
@@ -61,6 +64,9 @@ export function LunaGovernanceInspector({
   const testBotDispatch = useHubConnectionStore((s) => s.testBotDispatch)
   const refreshActiveToken = useHubConnectionStore((s) => s.refreshActiveToken)
   const revokeCurrentDevice = useHubConnectionStore((s) => s.revokeCurrentDevice)
+  const refreshAuthDirectory = useHubConnectionStore((s) => s.refreshAuthDirectory)
+  const revokeManagedDevice = useHubConnectionStore((s) => s.revokeManagedDevice)
+  const logoutCurrentUser = useHubConnectionStore((s) => s.logoutCurrentUser)
   const syncActiveHub = useHubConnectionStore((s) => s.syncActiveHub)
 
   const [modeBusy, setModeBusy] = useState(false)
@@ -425,21 +431,46 @@ export function LunaGovernanceInspector({
                   WS: {wsStatus}
                 </span>
               </div>
+              {(scoped.authMe?.user ?? session.user) && (
+                <div
+                  data-testid="inspector-auth-me-card"
+                  className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-line bg-canvas/80 px-2.5 py-2 text-[11.5px]"
+                >
+                  <div className="min-w-0">
+                    <p className="inline-flex items-center gap-1 font-semibold text-ink">
+                      <UserCheck className="size-3.5 text-status-online-ink" aria-hidden />
+                      {(scoped.authMe?.user ?? session.user)!.displayName}
+                    </p>
+                    <p className="truncate font-mono text-[10.5px] text-ink-muted">
+                      @{(scoped.authMe?.user ?? session.user)!.username} · {(scoped.authMe?.user ?? session.user)!.role}
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="inspector-logout-btn"
+                    onClick={() => void logoutCurrentUser()}
+                  >
+                    <LogOut className="size-3" aria-hidden />
+                    退出登录
+                  </Button>
+                </div>
+              )}
               <dl className="mt-2 space-y-1 text-[11.5px]">
                 <div className="flex justify-between gap-2">
-                  <dt className="text-ink-muted">服务器 Hub</dt>
+                  <dt className="shrink-0 text-ink-muted">服务器 Hub</dt>
                   <dd className="font-mono font-medium text-ink">{profile.hubId}</dd>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <dt className="text-ink-muted">当前账号</dt>
+                  <dt className="shrink-0 text-ink-muted">当前账号</dt>
                   <dd className="font-medium text-ink">{session.accountId}</dd>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <dt className="text-ink-muted">设备标识</dt>
+                  <dt className="shrink-0 text-ink-muted">设备标识</dt>
                   <dd className="truncate font-mono text-ink">{session.deviceId}</dd>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <dt className="text-ink-muted">授权范围</dt>
+                  <dt className="shrink-0 text-ink-muted">授权范围</dt>
                   <dd className="truncate text-right text-ink-secondary">
                     {session.scopes.join(', ')}
                   </dd>
@@ -471,6 +502,70 @@ export function LunaGovernanceInspector({
                 </Button>
               </div>
             </section>
+
+            {/* Cross-Device Sessions from /api/hub/v1/auth/devices */}
+            {(scoped.authDevices?.length ?? 0) > 0 && (
+              <section
+                className="rounded-2xl border border-line bg-main p-3 shadow-soft"
+                data-testid="inspector-auth-devices-card"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
+                    <Smartphone className="size-3.5 text-ink-muted" aria-hidden />
+                    跨端登录设备（{scoped.authDevices!.length}）
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => void refreshAuthDirectory()}
+                    className="inline-flex items-center gap-1 text-[11px] text-ink-muted hover:text-ink"
+                  >
+                    <RefreshCw className="size-3" aria-hidden />
+                    刷新
+                  </button>
+                </div>
+                <div className="mt-2 space-y-1.5">
+                  {[...scoped.authDevices!]
+                    .sort((a, b) => {
+                      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
+                      if ((a.status === 'active') !== (b.status === 'active')) {
+                        return a.status === 'active' ? -1 : 1
+                      }
+                      return (b.lastSeenAtMs ?? 0) - (a.lastSeenAtMs ?? 0)
+                    })
+                    .slice(0, 6)
+                    .map((dev) => (
+                    <div
+                      key={dev.deviceId}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-line bg-canvas/70 px-2.5 py-2 text-[11.5px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate font-medium text-ink">{dev.deviceName}</span>
+                          {dev.isCurrent && (
+                            <span className="rounded-full bg-accent-50 px-1.5 py-0.5 text-[10px] font-medium text-accent-700">
+                              本机
+                            </span>
+                          )}
+                        </div>
+                        <p className="truncate font-mono text-[10px] text-ink-muted">
+                          {dev.platform} · {dev.status}
+                        </p>
+                      </div>
+                      {!dev.isCurrent && dev.status === 'active' && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          className="text-status-error-ink"
+                          onClick={() => void revokeManagedDevice(dev.deviceId)}
+                        >
+                          吊销
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
 
             {/* Cross-Bot Delegations Trace */}
             <section className="rounded-2xl border border-line bg-main p-3 shadow-soft" data-testid="delegations-trace-card">

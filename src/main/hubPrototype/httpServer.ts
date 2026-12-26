@@ -63,8 +63,8 @@ const DEFAULT_PROTOCOL_VERSION = 'hub-protocol/1.0'
 const DEFAULT_MIN_CLIENT_VERSION = '0.27.0'
 const WORKSPACE_CONTACTS_CAPABILITY = 'workspace-contacts/1'
 const WS_PATH = '/api/hub/v1/ws'
-const CORS_ALLOWED_METHODS = 'GET, POST, PATCH, DELETE, OPTIONS'
-const CORS_ALLOWED_HEADERS =
+export const CORS_ALLOWED_METHODS = 'GET, POST, PATCH, DELETE, OPTIONS'
+export const CORS_ALLOWED_HEADERS =
   'Content-Type, Authorization, X-Hub-Timestamp, X-Hub-Nonce, Idempotency-Key, X-Client-Version, X-Hub-Ws-Ticket'
 
 /**
@@ -850,14 +850,8 @@ export class StandaloneHubServer {
     }
   }
 
-  private buildHealthPayload(req: IncomingMessage, url: URL): Record<string, unknown> {
+  getHealthPayload(clientVersion?: string): Record<string, unknown> {
     const handshake = this.getHandshakeInfo()
-    const clientVersion =
-      url.searchParams.get('clientVersion')?.trim() ||
-      (typeof req.headers['x-client-version'] === 'string'
-        ? req.headers['x-client-version'].trim()
-        : undefined)
-
     let compatibility: Record<string, unknown> | undefined
     if (clientVersion) {
       const cmp = compareSemver(clientVersion, this.minClientVersion)
@@ -910,6 +904,15 @@ export class StandaloneHubServer {
         activeWsConnections: this.wsClients.size
       }
     }
+  }
+
+  private buildHealthPayload(req: IncomingMessage, url: URL): Record<string, unknown> {
+    const clientVersion =
+      url.searchParams.get('clientVersion')?.trim() ||
+      (typeof req.headers['x-client-version'] === 'string'
+        ? req.headers['x-client-version'].trim()
+        : undefined)
+    return this.getHealthPayload(clientVersion)
   }
 
   private async route(req: IncomingMessage, res: ServerResponse): Promise<void> {

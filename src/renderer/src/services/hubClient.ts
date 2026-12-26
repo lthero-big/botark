@@ -36,8 +36,44 @@ export interface HubHealthProbeResult {
   readonly latencyMs: number
   readonly tlsEnabled: boolean
   readonly replayProtection: boolean
+  readonly userAuthEnabled: boolean
   readonly compatibility: HubHealthCompatibility
   readonly handshake: HubHandshakeInfo
+}
+
+export interface HubUserProfile {
+  readonly userId: string
+  readonly username: string
+  readonly displayName: string
+  readonly tenantId: string
+  readonly accountId: string
+  readonly role: 'user' | 'admin'
+  readonly createdAtMs?: number
+  readonly lastLoginAtMs?: number
+}
+
+export interface HubManagedDevice extends HubDeviceGrant {
+  readonly isCurrent: boolean
+  readonly status: 'active' | 'access_expired' | 'revoked'
+}
+
+export interface HubAuthMeResult {
+  readonly user: HubUserProfile | null
+  readonly currentDevice: HubDeviceGrant
+  readonly hubId: string
+  readonly protocolVersion: string
+  readonly minClientVersion: string
+  readonly serverTimeMs: number
+  readonly wsPath: string
+}
+
+export interface HubUserLoginResult extends HubIssuedSession {
+  readonly user?: HubUserProfile | null
+  readonly hubId?: string
+  readonly protocolVersion?: string
+  readonly minClientVersion?: string
+  readonly serverTimeMs?: number
+  readonly wsPath?: string
 }
 
 export interface HubDeviceGrant {
@@ -234,7 +270,7 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
     case 'NETWORK_ERROR':
       return '无法连接到服务器，请确认服务器已启动、地址正确且允许当前回环/受信来源访问。'
     case 'UNAUTHORIZED':
-      return '服务器鉴权失败：配对码可能已失效、已被使用，或当前设备令牌已撤销，请重新配对。'
+      return '服务器鉴权失败：账号密码错误、配对码已失效，或当前设备令牌已撤销，请重新登录或配对。'
     case 'TOKEN_EXPIRED':
       return '短期会话令牌已过期，正在尝试刷新或需要重新配对。'
     case 'DEVICE_REVOKED':
@@ -295,6 +331,19 @@ export function normalizeServerUrl(
   const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
   const wsUrl = `${wsProto}//${parsed.host}${basePath}/api/hub/v1/ws`
   return { ok: true, endpointUrl, wsUrl, isLoopback }
+}
+
+/**
+ * Returns `window.location.origin` when the Web app is served over HTTP(S) from a
+ * valid loopback or HTTPS same-origin Hub proxy (e.g. `http://127.0.0.1:18842` or
+ * `https://netcup-de.tail416d55.ts.net:8443`), otherwise `null`.
+ */
+export function detectSameOriginServerUrl(): string | null {
+  if (typeof window === 'undefined' || !window.location?.origin) return null
+  const origin = window.location.origin
+  if (!origin || origin === 'null') return null
+  const normalized = normalizeServerUrl(origin)
+  return normalized.ok ? normalized.endpointUrl : null
 }
 
 function makeNonce(): string {
@@ -395,6 +444,12 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
   const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
   const wsUrl = `${wsProto}//${parsed.host}${wsPath}`
 
+  const authMeta =
+    raw['auth'] && typeof raw['auth'] === 'object'
+      ? (raw['auth'] as Record<string, unknown>)
+      : undefined
+  const userAuthEnabled = Boolean(authMeta?.['enabled'])
+
   return {
     endpointUrl: normalized.endpointUrl,
     wsUrl,
@@ -408,9 +463,101 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
     latencyMs,
     tlsEnabled: Boolean(raw['tlsEnabled']),
     replayProtection: raw['replayProtection'] !== false,
+    userAuthEnabled,
     compatibility,
     handshake
   }
+}
+
+export async function loginWithHubUser(
+  endpointUrl: string,
+  clockOffsetMs: number,
+  input: {
+    readonly username: string
+    readonly password: string
+    readonly deviceName: string
+    readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
+    readonly tenantId?: string
+  }
+): Promise<HubUserLoginResult> {
+  return requestJson<HubUserLoginResult>(`${endpointUrl}/api/hub/v1/auth/login`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...buildReplayHeaders(clockOffsetMs)
+    },
+    body: JSON.stringify({
+      username: input.username.trim(),
+      password: input.password,
+      deviceName: input.deviceName.trim() || 'BotArk Web 客户端',
+      platform: input.platform ?? 'web',
+      ...(input.tenantId ? { tenantId: input.tenantId } : {})
+    })
+  })
+}
+
+export async function fetchHubAuthMe(auth: HubAuthParams): Promise<HubAuthMeResult> {
+  return requestJson<HubAuthMeResult>(`${auth.endpointUrl}/api/hub/v1/auth/me`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${auth.accessToken}`,
+      'X-Client-Version': WEB_HUB_CLIENT_VERSION
+    }
+  })
+}
+
+export async function fetchHubAuthDevices(
+  auth: HubAuthParams
+): Promise<{ currentDeviceId: string; devices: HubManagedDevice[] }> {
+  const res = await requestJson<{ currentDeviceId: string; devices: HubManagedDevice[] }>(
+    `${auth.endpointUrl}/api/hub/v1/auth/devices`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return {
+    currentDeviceId: res.currentDeviceId,
+    devices: res.devices ?? []
+  }
+}
+
+export async function revokeHubAuthDevice(
+  auth: HubAuthParams,
+  deviceId: string
+): Promise<{ device: HubDeviceGrant }> {
+  return requestJson<{ device: HubDeviceGrant }>(
+    `${auth.endpointUrl}/api/hub/v1/auth/devices/${encodeURIComponent(deviceId)}/revoke`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({})
+    }
+  )
+}
+
+export async function logoutHubUser(
+  auth: HubAuthParams
+): Promise<{ loggedOut: boolean; device?: HubDeviceGrant }> {
+  return requestJson<{ loggedOut: boolean; device?: HubDeviceGrant }>(
+    `${auth.endpointUrl}/api/hub/v1/auth/logout`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({})
+    }
+  )
 }
 
 export async function completeHubPairing(
@@ -443,9 +590,11 @@ export async function refreshHubSession(
     readonly refreshToken: string
     readonly deviceId: string
     readonly publicKeyFingerprint?: string
-  }
-): Promise<HubIssuedSession> {
-  return requestJson<HubIssuedSession>(`${endpointUrl}/api/hub/v1/sessions/refresh`, {
+  },
+  useUserAuthEndpoint = false
+): Promise<HubUserLoginResult> {
+  const path = useUserAuthEndpoint ? '/api/hub/v1/auth/refresh' : '/api/hub/v1/sessions/refresh'
+  return requestJson<HubUserLoginResult>(`${endpointUrl}${path}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

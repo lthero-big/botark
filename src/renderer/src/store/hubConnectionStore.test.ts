@@ -233,4 +233,159 @@ describe('useHubConnectionStore real dual-Hub loopback integration', () => {
       useHubConnectionStore.getState().scopedData[makeHubScopeKey('hub-work-a', 'work')]
     ).toBeUndefined()
   })
+
+  it('supports BotArk user login (/auth/login), /auth/me, /auth/devices, and clean /auth/logout via same-origin proxy', async () => {
+    const eventStoreModPath = '../../../main/hubPrototype/eventStore.ts'
+    const userAuthModPath = '../../../main/hubPrototype/userAuth.ts'
+    const { HubStore } = (await import(/* @vite-ignore */ eventStoreModPath)) as {
+      HubStore: new (opts: { hubId: string }) => {
+        registerBot: (ctx: Record<string, string>, input: Record<string, unknown>) => unknown
+        createConversation: (ctx: Record<string, string>, input: Record<string, unknown>) => unknown
+      }
+    }
+    const { UserAuthGatewayServer, UserAuthStore } = (await import(
+      /* @vite-ignore */ userAuthModPath
+    )) as {
+      UserAuthStore: new () => {
+        ensureUser: (input: Record<string, unknown>) => {
+          user: { userId: string; tenantId: string; accountId: string; displayName: string }
+        }
+      }
+      UserAuthGatewayServer: new (opts: Record<string, unknown>) => {
+        start: () => Promise<{ port: number; baseUrl: string }>
+        stop: () => Promise<void>
+      }
+    }
+    const proxyModPath = '../../../../scripts/hub-lab/proxy.mjs'
+    const { createHubLabProxyServer } = (await import(/* @vite-ignore */ proxyModPath)) as {
+      createHubLabProxyServer: (opts: {
+        host: string
+        port: number
+        upstreamHost: string
+        upstreamPort: number
+      }) => {
+        start: () => Promise<{ host: string; port: number; baseUrl: string }>
+        stop: () => Promise<void>
+      }
+    }
+
+    const store = new HubStore({ hubId: 'hub-user-auth-store-test' })
+    const userStore = new UserAuthStore()
+    const { user } = userStore.ensureUser({
+      userId: 'usr_store_tester',
+      username: 'store_tester',
+      password: 'Synth-Store-Password-99!',
+      displayName: 'Store Lab Tester',
+      tenantId: 'default',
+      accountId: 'acct_store_lab',
+      role: 'admin'
+    })
+    store.registerBot(
+      { tenantId: user.tenantId, accountId: user.accountId, actorId: user.userId, deviceId: 'seed' },
+      {
+        providerId: 'grok',
+        botId: 'synth-grok',
+        displayName: 'Grok (Synthetic)',
+        locality: 'cloud_bot',
+        onlineStatus: 'online',
+        capabilities: ['analysis'],
+        acceptsDelegation: true
+      }
+    )
+    store.createConversation(
+      { tenantId: user.tenantId, accountId: user.accountId, actorId: user.userId, deviceId: 'seed' },
+      {
+        conversationId: 'conv_store_dm',
+        kind: 'dm',
+        title: 'Grok (Synthetic)',
+        participants: [
+          { participantId: user.userId, kind: 'human', role: 'owner', displayName: user.displayName },
+          {
+            participantId: `hub-user-auth-store-test::grok::${user.accountId}::synth-grok`,
+            kind: 'bot',
+            role: 'bot',
+            displayName: 'Grok (Synthetic)',
+            platformId: 'grok',
+            accountId: user.accountId,
+            route: {
+              hubId: 'hub-user-auth-store-test',
+              providerId: 'grok',
+              accountId: user.accountId,
+              botId: 'synth-grok'
+            }
+          }
+        ],
+        idempotencyKey: 'seed-conv-store-dm'
+      }
+    )
+
+    const gateway = new UserAuthGatewayServer({
+      store,
+      userStore,
+      bootstrapToken: 'boot-store-auth-test',
+      host: '127.0.0.1',
+      port: 0,
+      hubOptions: { hubId: 'hub-user-auth-store-test' }
+    })
+    const gwInfo = await gateway.start()
+    const proxy = createHubLabProxyServer({
+      host: '127.0.0.1',
+      port: 0,
+      upstreamHost: '127.0.0.1',
+      upstreamPort: gwInfo.port
+    })
+    const proxyInfo = await proxy.start()
+
+    try {
+      const added = useHubConnectionStore.getState().addOrUpdateProfile({
+        displayName: 'Same-Origin Lab Hub',
+        endpointUrl: proxyInfo.baseUrl
+      })
+      expect(added.ok).toBe(true)
+      if (!added.ok) return
+
+      const probed = await useHubConnectionStore.getState().probeProfile(added.profileId)
+      expect(probed.ok).toBe(true)
+      const profile = useHubConnectionStore
+        .getState()
+        .profiles.find((p) => p.id === added.profileId)!
+      expect(profile.userAuthEnabled).toBe(true)
+
+      const loggedIn = await useHubConnectionStore.getState().loginWithPassword(added.profileId, {
+        username: 'store_tester',
+        password: 'Synth-Store-Password-99!',
+        deviceName: 'Vitest Same-Origin Web'
+      })
+      expect(loggedIn.ok).toBe(true)
+      if (!loggedIn.ok) return
+      expect(loggedIn.user?.username).toBe('store_tester')
+
+      const scoped = useHubConnectionStore.getState().getActiveScopedData()!
+      expect(scoped.authMe?.user?.username).toBe('store_tester')
+      expect(scoped.authDevices?.some((d) => d.deviceId === loggedIn.deviceId && d.isCurrent)).toBe(
+        true
+      )
+      expect(scoped.previews.some((p) => p.conversationId === 'conv_store_dm')).toBe(true)
+
+      // Refresh short-lived token via /api/hub/v1/auth/refresh
+      const tok1 = useHubConnectionStore.getState().getActiveSession()!.accessToken
+      expect(await useHubConnectionStore.getState().refreshActiveToken()).toBe(true)
+      const tok2 = useHubConnectionStore.getState().getActiveSession()!.accessToken
+      expect(tok2).not.toBe(tok1)
+
+      // Logout clears local short-lived session, scoped data, and disconnects WS
+      expect(await useHubConnectionStore.getState().logoutCurrentUser()).toBe(true)
+      expect(useHubConnectionStore.getState().getActiveSession()).toBeNull()
+      expect(useHubConnectionStore.getState().wsStatus).toBe('disconnected')
+      expect(
+        useHubConnectionStore.getState().scopedData[
+          makeHubScopeKey('hub-user-auth-store-test', 'acct_store_lab')
+        ]
+      ).toBeUndefined()
+    } finally {
+      useHubConnectionStore.getState().disconnectActive()
+      await proxy.stop()
+      await gateway.stop()
+    }
+  })
 })

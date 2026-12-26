@@ -1,10 +1,12 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
   Clock3,
   KeyRound,
   Link2,
+  LogIn,
+  LogOut,
   Pencil,
   PlugZap,
   Plus,
@@ -12,12 +14,15 @@ import {
   Server,
   ShieldCheck,
   ShieldOff,
+  Smartphone,
   Trash2,
+  UserCheck,
   Wifi,
   WifiOff
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
+import { detectSameOriginServerUrl } from '@/services/hubClient'
 import {
   makeHubScopeKey,
   useHubConnectionStore,
@@ -99,6 +104,10 @@ export function ServerConnectionPanel({
   const removeProfile = useHubConnectionStore((s) => s.removeProfile)
   const probeProfile = useHubConnectionStore((s) => s.probeProfile)
   const pairWithServer = useHubConnectionStore((s) => s.pairWithServer)
+  const loginWithPassword = useHubConnectionStore((s) => s.loginWithPassword)
+  const refreshAuthDirectory = useHubConnectionStore((s) => s.refreshAuthDirectory)
+  const revokeManagedDevice = useHubConnectionStore((s) => s.revokeManagedDevice)
+  const logoutCurrentUser = useHubConnectionStore((s) => s.logoutCurrentUser)
   const requestSwitchTarget = useHubConnectionStore((s) => s.requestSwitchTarget)
   const confirmPendingSwitch = useHubConnectionStore((s) => s.confirmPendingSwitch)
   const cancelPendingSwitch = useHubConnectionStore((s) => s.cancelPendingSwitch)
@@ -107,17 +116,82 @@ export function ServerConnectionPanel({
   const refreshActiveToken = useHubConnectionStore((s) => s.refreshActiveToken)
   const revokeCurrentDevice = useHubConnectionStore((s) => s.revokeCurrentDevice)
 
+  const sameOriginUrl = useMemo(() => detectSameOriginServerUrl(), [])
+  const defaultServerUrl = sameOriginUrl ?? 'http://127.0.0.1:18741'
+
   const [editingId, setEditingId] = useState<string | null>(null)
   const [displayName, setDisplayName] = useState('')
-  const [endpointUrl, setEndpointUrl] = useState('http://127.0.0.1:18741')
+  const [endpointUrl, setEndpointUrl] = useState(defaultServerUrl)
   const [formError, setFormError] = useState<string | null>(null)
   const [busyProfileId, setBusyProfileId] = useState<string | null>(null)
 
   const [pairingProfileId, setPairingProfileId] = useState<string | null>(null)
+  const [authMode, setAuthMode] = useState<'password' | 'pairing'>('password')
+  const [authUsername, setAuthUsername] = useState('')
+  const [authPassword, setAuthPassword] = useState('')
   const [pairingToken, setPairingToken] = useState('')
   const [deviceName, setDeviceName] = useState('BotArk Web 浏览器')
   const [pairingError, setPairingError] = useState<string | null>(null)
   const [pairingBusy, setPairingBusy] = useState(false)
+  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null)
+  const autoProbedSameOriginRef = useRef(false)
+
+  // When served by a same-origin Hub proxy (e.g. http://127.0.0.1:18842 or Tailscale HTTPS),
+  // auto-detect and probe it once when no profile exists yet, without blocking manual servers.
+  useEffect(() => {
+    if (autoProbedSameOriginRef.current || !sameOriginUrl) return
+    autoProbedSameOriginRef.current = true
+    const existing = useHubConnectionStore
+      .getState()
+      .profiles.find((p) => p.endpointUrl === sameOriginUrl)
+    if (existing) {
+      if (existing.accounts.length === 0) {
+        setPairingProfileId(existing.id)
+        setAuthMode(existing.userAuthEnabled ? 'password' : 'pairing')
+      }
+      return
+    }
+    if (useHubConnectionStore.getState().profiles.length > 0) return
+
+    let cancelled = false
+    void fetch(`${sameOriginUrl}/api/hub/v1/health?clientVersion=0.27.0`, {
+      method: 'GET',
+      cache: 'no-store'
+    })
+      .then(async (res) => {
+        if (!res.ok || cancelled) return
+        const body = (await res.json().catch(() => null)) as Record<string, unknown> | null
+        if (!body || body['ok'] !== true || !body['hubId'] || cancelled) return
+        const saved = useHubConnectionStore.getState().addOrUpdateProfile({
+          displayName: `当前同源服务器 (${String(body['hubId'])})`,
+          endpointUrl: sameOriginUrl
+        })
+        if (!saved.ok || cancelled) return
+        const probed = await useHubConnectionStore.getState().probeProfile(saved.profileId)
+        if (!probed.ok || cancelled) return
+        const fresh = useHubConnectionStore
+          .getState()
+          .profiles.find((p) => p.id === saved.profileId)
+        setPairingProfileId(saved.profileId)
+        setAuthMode(fresh?.userAuthEnabled ? 'password' : 'pairing')
+      })
+      .catch(() => {
+        /* standalone Vite dev server without co-located Hub: ignore silently */
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [sameOriginUrl])
+
+  const openAuthForProfile = (profile: HubServerProfile, forceOpen = false) => {
+    const nextId = !forceOpen && pairingProfileId === profile.id ? null : profile.id
+    setPairingProfileId(nextId)
+    setPairingError(null)
+    if (nextId) {
+      setAuthMode(profile.userAuthEnabled ? 'password' : 'pairing')
+    }
+  }
 
   const handleSaveAndProbe = async (e: FormEvent) => {
     e.preventDefault()
@@ -137,7 +211,9 @@ export function ServerConnectionPanel({
     const probed = await probeProfile(saved.profileId)
     setBusyProfileId(null)
     if (probed.ok) {
+      const fresh = useHubConnectionStore.getState().profiles.find((p) => p.id === saved.profileId)
       setPairingProfileId(saved.profileId)
+      setAuthMode(fresh?.userAuthEnabled ? 'password' : 'pairing')
       setPairingError(null)
     } else {
       setFormError(probed.error)
@@ -149,6 +225,29 @@ export function ServerConnectionPanel({
     setDisplayName(profile.displayName)
     setEndpointUrl(profile.endpointUrl)
     setFormError(null)
+  }
+
+  const handleCompleteUserLogin = async (e: FormEvent, profileId: string) => {
+    e.preventDefault()
+    if (!authUsername.trim() || !authPassword) {
+      setPairingError('请输入 BotArk 用户名与密码')
+      return
+    }
+    setPairingBusy(true)
+    setPairingError(null)
+    const res = await loginWithPassword(profileId, {
+      username: authUsername.trim(),
+      password: authPassword,
+      deviceName: deviceName.trim() || 'BotArk Web 浏览器'
+    })
+    setPairingBusy(false)
+    if (!res.ok) {
+      setPairingError(res.error)
+      return
+    }
+    setAuthPassword('')
+    setPairingProfileId(null)
+    onConnected?.()
   }
 
   const handleCompletePairing = async (e: FormEvent, profileId: string) => {
@@ -242,7 +341,7 @@ export function ServerConnectionPanel({
               onClick={() => {
                 setEditingId(null)
                 setDisplayName('')
-                setEndpointUrl('http://127.0.0.1:18741')
+                setEndpointUrl(defaultServerUrl)
               }}
               className="text-[12px] text-ink-muted hover:text-ink"
             >
@@ -270,7 +369,7 @@ export function ServerConnectionPanel({
               required
               value={endpointUrl}
               onChange={(e) => setEndpointUrl(e.target.value)}
-              placeholder="http://127.0.0.1:18741"
+              placeholder={defaultServerUrl}
               data-testid="server-url-input"
               className="h-10 w-full rounded-xl border border-line bg-main px-3 font-mono text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent-500"
             />
@@ -315,7 +414,7 @@ export function ServerConnectionPanel({
             <Server className="mx-auto size-7 text-ink-faint" aria-hidden />
             <p className="mt-2 text-[13.5px] font-medium text-ink">尚未连接任何服务器</p>
             <p className="mt-1 text-[12px] text-ink-muted">
-              在上方填写你的 BotArk 独立服务器地址并测试连接，然后使用一次性配对码完成授权。
+              在上方填写你的 BotArk 独立服务器地址并测试连接，然后使用 BotArk 账号密码登录或一次性配对码完成授权。
             </p>
           </div>
         ) : (
@@ -383,13 +482,10 @@ export function ServerConnectionPanel({
                         size="sm"
                         variant="secondary"
                         data-testid={`open-pair-server-${profile.hubId ?? profile.id}`}
-                        onClick={() => {
-                          setPairingProfileId(isPairingOpen ? null : profile.id)
-                          setPairingError(null)
-                        }}
+                        onClick={() => openAuthForProfile(profile)}
                       >
                         <KeyRound className="size-3.5" aria-hidden />
-                        配对账号
+                        登录 / 配对
                       </Button>
                       <button
                         type="button"
@@ -459,60 +555,170 @@ export function ServerConnectionPanel({
                     </p>
                   )}
 
-                  {/* Inline One-Time Pairing Form */}
+                  {/* Dual-Mode Auth Form: BotArk Account Login OR One-Time Pairing */}
                   {isPairingOpen && (
-                    <form
-                      onSubmit={(e) => void handleCompletePairing(e, profile.id)}
+                    <div
                       data-testid={`pair-form-${profile.hubId ?? profile.id}`}
-                      className="mt-3 space-y-2.5 rounded-xl border border-accent-200 bg-accent-50/60 p-3"
+                      className="mt-3 space-y-3 rounded-xl border border-accent-200 bg-accent-50/60 p-3"
                     >
-                      <div className="flex items-center gap-1.5 text-[12px] font-semibold text-accent-700">
-                        <Link2 className="size-3.5" aria-hidden />
-                        一次性配对码授权（POST /api/hub/v1/pairing/complete）
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="inline-flex rounded-lg border border-line bg-main p-0.5" role="tablist">
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={authMode === 'password'}
+                            data-testid="auth-mode-password-tab"
+                            onClick={() => {
+                              setAuthMode('password')
+                              setPairingError(null)
+                            }}
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors',
+                              authMode === 'password'
+                                ? 'bg-ink text-main'
+                                : 'text-ink-secondary hover:text-ink'
+                            )}
+                          >
+                            <LogIn className="size-3" aria-hidden />
+                            BotArk 账号登录
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={authMode === 'pairing'}
+                            data-testid="auth-mode-pairing-tab"
+                            onClick={() => {
+                              setAuthMode('pairing')
+                              setPairingError(null)
+                            }}
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors',
+                              authMode === 'pairing'
+                                ? 'bg-ink text-main'
+                                : 'text-ink-secondary hover:text-ink'
+                            )}
+                          >
+                            <Link2 className="size-3" aria-hidden />
+                            一次性配对码
+                          </button>
+                        </div>
+                        <span className="font-mono text-[11px] text-accent-700">
+                          {authMode === 'password'
+                            ? 'POST /api/hub/v1/auth/login'
+                            : 'POST /api/hub/v1/pairing/complete'}
+                        </span>
                       </div>
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        <input
-                          type="text"
-                          value={pairingToken}
-                          onChange={(e) => setPairingToken(e.target.value)}
-                          placeholder="粘贴一次性配对码（hubpair_...）"
-                          data-testid="pairing-token-input"
-                          className="h-9 rounded-lg border border-line bg-main px-2.5 font-mono text-[12px] text-ink placeholder:text-ink-faint focus:border-accent-500"
-                        />
-                        <input
-                          type="text"
-                          value={deviceName}
-                          onChange={(e) => setDeviceName(e.target.value)}
-                          placeholder="设备名称（如 Chrome Web）"
-                          data-testid="pairing-device-name-input"
-                          className="h-9 rounded-lg border border-line bg-main px-2.5 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent-500"
-                        />
-                      </div>
-                      {pairingError && (
-                        <p role="alert" className="text-[12px] text-status-error-ink">
-                          {pairingError}
-                        </p>
+
+                      {authMode === 'password' ? (
+                        <form
+                          onSubmit={(e) => void handleCompleteUserLogin(e, profile.id)}
+                          data-testid="user-login-form"
+                          className="space-y-2.5"
+                        >
+                          <div className="grid gap-2 sm:grid-cols-3">
+                            <input
+                              type="text"
+                              autoComplete="username"
+                              value={authUsername}
+                              onChange={(e) => setAuthUsername(e.target.value)}
+                              placeholder="BotArk 用户名（如 lab_tester）"
+                              data-testid="auth-username-input"
+                              className="h-9 rounded-lg border border-line bg-main px-2.5 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent-500"
+                            />
+                            <input
+                              type="password"
+                              autoComplete="current-password"
+                              value={authPassword}
+                              onChange={(e) => setAuthPassword(e.target.value)}
+                              placeholder="登录密码"
+                              data-testid="auth-password-input"
+                              className="h-9 rounded-lg border border-line bg-main px-2.5 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent-500"
+                            />
+                            <input
+                              type="text"
+                              value={deviceName}
+                              onChange={(e) => setDeviceName(e.target.value)}
+                              placeholder="设备名称（如 Chrome Web）"
+                              data-testid="auth-device-name-input"
+                              className="h-9 rounded-lg border border-line bg-main px-2.5 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent-500"
+                            />
+                          </div>
+                          {pairingError && (
+                            <p role="alert" data-testid="auth-form-error" className="text-[12px] text-status-error-ink">
+                              {pairingError}
+                            </p>
+                          )}
+                          <div className="flex items-center justify-end gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => setPairingProfileId(null)}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              type="submit"
+                              size="sm"
+                              disabled={pairingBusy}
+                              data-testid="submit-user-login-btn"
+                            >
+                              <LogIn className="size-3.5" aria-hidden />
+                              {pairingBusy ? '登录中…' : '登录并连接'}
+                            </Button>
+                          </div>
+                        </form>
+                      ) : (
+                        <form
+                          onSubmit={(e) => void handleCompletePairing(e, profile.id)}
+                          data-testid="pairing-token-form"
+                          className="space-y-2.5"
+                        >
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <input
+                              type="text"
+                              value={pairingToken}
+                              onChange={(e) => setPairingToken(e.target.value)}
+                              placeholder="粘贴一次性配对码（hubpair_...）"
+                              data-testid="pairing-token-input"
+                              className="h-9 rounded-lg border border-line bg-main px-2.5 font-mono text-[12px] text-ink placeholder:text-ink-faint focus:border-accent-500"
+                            />
+                            <input
+                              type="text"
+                              value={deviceName}
+                              onChange={(e) => setDeviceName(e.target.value)}
+                              placeholder="设备名称（如 Chrome Web）"
+                              data-testid="pairing-device-name-input"
+                              className="h-9 rounded-lg border border-line bg-main px-2.5 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent-500"
+                            />
+                          </div>
+                          {pairingError && (
+                            <p role="alert" data-testid="auth-form-error" className="text-[12px] text-status-error-ink">
+                              {pairingError}
+                            </p>
+                          )}
+                          <div className="flex items-center justify-end gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => setPairingProfileId(null)}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              type="submit"
+                              size="sm"
+                              disabled={pairingBusy}
+                              data-testid="submit-pairing-btn"
+                            >
+                              <PlugZap className="size-3.5" aria-hidden />
+                              {pairingBusy ? '配对中…' : '完成配对并连接'}
+                            </Button>
+                          </div>
+                        </form>
                       )}
-                      <div className="flex items-center justify-end gap-2">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="secondary"
-                          onClick={() => setPairingProfileId(null)}
-                        >
-                          取消
-                        </Button>
-                        <Button
-                          type="submit"
-                          size="sm"
-                          disabled={pairingBusy}
-                          data-testid="submit-pairing-btn"
-                        >
-                          <PlugZap className="size-3.5" aria-hidden />
-                          {pairingBusy ? '配对中…' : '完成配对并连接'}
-                        </Button>
-                      </div>
-                    </form>
+                    </div>
                   )}
 
                   {/* Paired Accounts under this Server */}
@@ -529,94 +735,207 @@ export function ServerConnectionPanel({
                         const outboxCount = scopeKey
                           ? (scopedData[scopeKey]?.offlineOutbox.length ?? 0)
                           : 0
+                        const authMe = scopeKey ? scopedData[scopeKey]?.authMe : null
+                        const authDevices = scopeKey ? (scopedData[scopeKey]?.authDevices ?? []) : []
+                        const userInfo = authMe?.user ?? acc.user ?? null
 
                         return (
                           <div
                             key={acc.accountId}
                             data-testid={`paired-account-${profile.hubId ?? profile.id}-${acc.accountId}`}
                             className={cn(
-                              'flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2',
+                              'space-y-2.5 rounded-xl border px-3 py-2.5',
                               isCurrent
                                 ? 'border-accent-300 bg-accent-50/50'
                                 : 'border-line bg-canvas/50'
                             )}
                           >
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-ink">
-                                <span>账号：{acc.accountId}</span>
-                                <span className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-ink-secondary">
-                                  {acc.deviceId.slice(0, 14)}…
-                                </span>
-                                {isCurrent && (
-                                  <span className="rounded-full bg-status-online/15 px-2 py-0.5 text-[10.5px] font-medium text-status-online-ink">
-                                    WS: {wsStatus === 'connected' ? '实时在线' : wsStatus}
-                                  </span>
-                                )}
-                                {outboxCount > 0 && (
-                                  <span className="rounded-full bg-status-attention/15 px-2 py-0.5 text-[10.5px] font-medium text-status-attention-ink">
-                                    离线待发 {outboxCount}
-                                  </span>
-                                )}
-                              </div>
-                              <p className="mt-0.5 text-[11px] text-ink-muted">
-                                设备「{acc.deviceName}」· 短期令牌剩余{' '}
-                                {formatExpiryCountdown(acc.accessExpiresAtMs, profile.clockOffsetMs)}
-                              </p>
-                            </div>
-
-                            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                              {!isCurrent ? (
-                                <Button
-                                  size="sm"
-                                  data-testid={`switch-to-${profile.hubId ?? profile.id}-${acc.accountId}`}
-                                  onClick={() => {
-                                    const switched = requestSwitchTarget(profile.id, acc.accountId)
-                                    if (switched) onConnected?.()
-                                  }}
-                                >
-                                  切换使用
-                                </Button>
-                              ) : (
-                                <>
-                                  {profile.connectionState === 'offline' ? (
-                                    <Button
-                                      size="sm"
-                                      data-testid="reconnect-active-server-btn"
-                                      onClick={() => void reconnectActive()}
-                                    >
-                                      重连并补发
-                                    </Button>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-ink">
+                                  {userInfo ? (
+                                    <span className="inline-flex items-center gap-1" data-testid="auth-me-summary">
+                                      <UserCheck className="size-3.5 text-status-online-ink" aria-hidden />
+                                      {userInfo.displayName} (@{userInfo.username})
+                                    </span>
                                   ) : (
+                                    <span>账号：{acc.accountId}</span>
+                                  )}
+                                  <span className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-ink-secondary">
+                                    {acc.deviceId.slice(0, 14)}…
+                                  </span>
+                                  {isCurrent && (
+                                    <span className="rounded-full bg-status-online/15 px-2 py-0.5 text-[10.5px] font-medium text-status-online-ink">
+                                      WS: {wsStatus === 'connected' ? '实时在线' : wsStatus}
+                                    </span>
+                                  )}
+                                  {outboxCount > 0 && (
+                                    <span className="rounded-full bg-status-attention/15 px-2 py-0.5 text-[10.5px] font-medium text-status-attention-ink">
+                                      离线待发 {outboxCount}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="mt-0.5 text-[11px] text-ink-muted">
+                                  账号 {acc.accountId} · 设备「{acc.deviceName}」· 短期令牌剩余{' '}
+                                  {formatExpiryCountdown(acc.accessExpiresAtMs, profile.clockOffsetMs)}
+                                </p>
+                              </div>
+
+                              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                {!isCurrent ? (
+                                  <Button
+                                    size="sm"
+                                    data-testid={`switch-to-${profile.hubId ?? profile.id}-${acc.accountId}`}
+                                    onClick={() => {
+                                      const switched = requestSwitchTarget(profile.id, acc.accountId)
+                                      if (switched) onConnected?.()
+                                    }}
+                                  >
+                                    切换使用
+                                  </Button>
+                                ) : (
+                                  <>
+                                    {profile.connectionState === 'offline' ? (
+                                      <Button
+                                        size="sm"
+                                        data-testid="reconnect-active-server-btn"
+                                        onClick={() => void reconnectActive()}
+                                      >
+                                        重连并补发
+                                      </Button>
+                                    ) : (
+                                      <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        data-testid="disconnect-active-server-btn"
+                                        onClick={disconnectActive}
+                                      >
+                                        断开
+                                      </Button>
+                                    )}
                                     <Button
                                       size="sm"
                                       variant="secondary"
-                                      data-testid="disconnect-active-server-btn"
-                                      onClick={disconnectActive}
+                                      data-testid="refresh-token-btn"
+                                      onClick={() => void refreshActiveToken()}
                                     >
-                                      断开
+                                      刷新令牌
                                     </Button>
-                                  )}
-                                  <Button
-                                    size="sm"
-                                    variant="secondary"
-                                    data-testid="refresh-token-btn"
-                                    onClick={() => void refreshActiveToken()}
-                                  >
-                                    刷新令牌
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant="secondary"
-                                    data-testid="revoke-current-device-btn"
-                                    className="text-status-error-ink hover:border-status-error/40 hover:bg-status-error/10"
-                                    onClick={() => void revokeCurrentDevice()}
-                                  >
-                                    <ShieldOff className="size-3.5" aria-hidden />
-                                    撤权清退
-                                  </Button>
-                                </>
-                              )}
+                                    {(profile.userAuthEnabled || acc.authMode === 'user_password') && (
+                                      <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        data-testid="logout-user-btn"
+                                        onClick={() => void logoutCurrentUser()}
+                                      >
+                                        <LogOut className="size-3.5" aria-hidden />
+                                        退出登录
+                                      </Button>
+                                    )}
+                                    <Button
+                                      size="sm"
+                                      variant="secondary"
+                                      data-testid="revoke-current-device-btn"
+                                      className="text-status-error-ink hover:border-status-error/40 hover:bg-status-error/10"
+                                      onClick={() => void revokeCurrentDevice()}
+                                    >
+                                      <ShieldOff className="size-3.5" aria-hidden />
+                                      撤权清退
+                                    </Button>
+                                  </>
+                                )}
+                              </div>
                             </div>
+
+                            {isCurrent && (authMe || authDevices.length > 0) && (
+                              <div
+                                data-testid="auth-devices-section"
+                                className="space-y-2 rounded-lg border border-line bg-main/90 p-2.5 text-[11.5px]"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1 font-semibold text-ink">
+                                    <Smartphone className="size-3.5 text-ink-muted" aria-hidden />
+                                    跨端登录设备（{authDevices.length}）
+                                  </span>
+                                  <button
+                                    type="button"
+                                    data-testid="refresh-auth-devices-btn"
+                                    onClick={() => void refreshAuthDirectory()}
+                                    className="inline-flex items-center gap-1 text-[11px] text-ink-muted hover:text-ink"
+                                  >
+                                    <RefreshCw className="size-3" aria-hidden />
+                                    刷新设备
+                                  </button>
+                                </div>
+                                <ul className="space-y-1.5" data-testid="auth-devices-list">
+                                  {[...authDevices]
+                                    .sort((a, b) => {
+                                      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
+                                      if ((a.status === 'active') !== (b.status === 'active')) {
+                                        return a.status === 'active' ? -1 : 1
+                                      }
+                                      return (b.lastSeenAtMs ?? 0) - (a.lastSeenAtMs ?? 0)
+                                    })
+                                    .slice(0, 6)
+                                    .map((dev) => (
+                                    <li
+                                      key={dev.deviceId}
+                                      className="flex items-center justify-between gap-2 rounded-lg bg-canvas px-2 py-1.5"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1.5">
+                                          <span className="truncate font-medium text-ink">
+                                            {dev.deviceName}
+                                          </span>
+                                          <span className="rounded bg-sunken px-1 py-0.5 font-mono text-[10px] text-ink-muted">
+                                            {dev.platform}
+                                          </span>
+                                          {dev.isCurrent && (
+                                            <span className="rounded-full bg-accent-50 px-1.5 py-0.5 text-[10px] font-medium text-accent-700">
+                                              本机
+                                            </span>
+                                          )}
+                                          <span
+                                            className={cn(
+                                              'rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+                                              dev.status === 'active'
+                                                ? 'bg-status-online/12 text-status-online-ink'
+                                                : 'bg-status-error/10 text-status-error-ink'
+                                            )}
+                                          >
+                                            {dev.status === 'active'
+                                              ? '在线有效'
+                                              : dev.status === 'revoked'
+                                                ? '已吊销'
+                                                : '已过期'}
+                                          </span>
+                                        </div>
+                                        <p className="truncate font-mono text-[10px] text-ink-faint">
+                                          {dev.deviceId}
+                                        </p>
+                                      </div>
+                                      {!dev.isCurrent && dev.status === 'active' && (
+                                        <Button
+                                          size="sm"
+                                          variant="secondary"
+                                          disabled={revokingDeviceId === dev.deviceId}
+                                          data-testid={`revoke-remote-device-${dev.deviceId}`}
+                                          className="text-status-error-ink"
+                                          onClick={() => {
+                                            setRevokingDeviceId(dev.deviceId)
+                                            void revokeManagedDevice(dev.deviceId).finally(() =>
+                                              setRevokingDeviceId(null)
+                                            )
+                                          }}
+                                        >
+                                          吊销
+                                        </Button>
+                                      )}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
                           </div>
                         )
                       })}

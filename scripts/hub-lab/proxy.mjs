@@ -15,6 +15,10 @@ import { createServer, request as httpRequest } from 'node:http'
 import { connect as netConnect } from 'node:net'
 import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  CORS_ALLOWED_HEADERS,
+  CORS_ALLOWED_METHODS
+} from '../../src/main/hubPrototype/httpServer.ts'
 import { assertNoUrlQueryToken, isLoopbackHost } from '../../src/main/hubPrototype/security.ts'
 import { writeHttpUpgradeRejection } from '../../src/main/hubPrototype/wsTransport.ts'
 
@@ -235,17 +239,36 @@ function renderStatusHtml({ upstreamHost, upstreamPort, listenHost, listenPort }
 </html>`
 }
 
+function normalizeExactOrigin(raw) {
+  if (typeof raw !== 'string') return null
+  const clean = raw.trim().replace(/\/+$/, '')
+  if (!clean || clean === '*' || clean === 'null') return null
+  try {
+    const parsed = new URL(clean)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (parsed.username || parsed.password) return null
+    if (parsed.origin !== clean) return null
+    return parsed.origin
+  } catch {
+    return null
+  }
+}
+
 function buildAllowedOrigins(host, port, rawExtra) {
   const set = new Set([
     `http://${host}:${port}`,
     `http://localhost:${port}`,
+    `http://[::1]:${port}`,
     'https://netcup-de.tail416d55.ts.net:8443'
   ])
-  if (rawExtra && String(rawExtra).trim()) {
-    for (const entry of String(rawExtra).split(',')) {
-      const clean = entry.trim().replace(/\/+$/, '')
-      if (clean && clean !== '*') set.add(clean)
-    }
+  const entries = Array.isArray(rawExtra)
+    ? rawExtra
+    : typeof rawExtra === 'string' && rawExtra.trim()
+      ? rawExtra.split(',')
+      : []
+  for (const entry of entries) {
+    const normalized = normalizeExactOrigin(entry)
+    if (normalized) set.add(normalized)
   }
   return set
 }
@@ -255,7 +278,10 @@ function validateOrigin(req, allowedOrigins) {
   if (typeof origin !== 'string' || !origin.trim()) {
     return { allowed: true, origin: null }
   }
-  const normalized = origin.trim().replace(/\/+$/, '')
+  const normalized = normalizeExactOrigin(origin)
+  if (!normalized) {
+    return { allowed: false, origin: null }
+  }
   return { allowed: allowedOrigins.has(normalized), origin: normalized }
 }
 
@@ -318,7 +344,36 @@ export function createHubLabProxyServer(options = {}) {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       assertNoUrlQueryToken(url.searchParams)
 
-      if (method === 'GET' && url.pathname === '/health') {
+      if (url.pathname === '/health' && (method === 'GET' || method === 'OPTIONS')) {
+        const originCheck = validateOrigin(req, allowedOrigins)
+        if (!originCheck.allowed) {
+          sendJson(res, 403, {
+            ok: false,
+            code: 'ORIGIN_FORBIDDEN',
+            message: 'Untrusted Origin rejected by Hub proxy'
+          })
+          return
+        }
+        if (method === 'OPTIONS') {
+          res.writeHead(204, {
+            ...(originCheck.origin
+              ? {
+                  'Access-Control-Allow-Origin': originCheck.origin,
+                  Vary: 'Origin'
+                }
+              : {}),
+            'Access-Control-Allow-Methods': CORS_ALLOWED_METHODS,
+            'Access-Control-Allow-Headers': CORS_ALLOWED_HEADERS,
+            'Access-Control-Max-Age': '600',
+            'Cache-Control': 'no-store'
+          })
+          res.end()
+          return
+        }
+        if (originCheck.origin) {
+          res.setHeader('Access-Control-Allow-Origin', originCheck.origin)
+          res.setHeader('Vary', 'Origin')
+        }
         const mounted = resolveMountedWebDist(webDistDir)
         try {
           const upstream = await fetchUpstreamHealth(upstreamHost, upstreamPort)
@@ -366,9 +421,8 @@ export function createHubLabProxyServer(options = {}) {
                   Vary: 'Origin'
                 }
               : {}),
-            'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-            'Access-Control-Allow-Headers':
-              'Authorization, Content-Type, Idempotency-Key, X-Hub-Timestamp, X-Hub-Nonce, X-Client-Version',
+            'Access-Control-Allow-Methods': CORS_ALLOWED_METHODS,
+            'Access-Control-Allow-Headers': CORS_ALLOWED_HEADERS,
             'Access-Control-Max-Age': '600',
             'Cache-Control': 'no-store'
           })
@@ -579,6 +633,9 @@ export function createHubLabProxyServer(options = {}) {
         server.listen(port, host, () => {
           const addr = server.address()
           const boundPort = typeof addr === 'object' && addr ? addr.port : port
+          allowedOrigins.add(`http://${host}:${boundPort}`)
+          allowedOrigins.add(`http://localhost:${boundPort}`)
+          allowedOrigins.add(`http://[::1]:${boundPort}`)
           resolveStart({
             host,
             port: boundPort,

@@ -41,7 +41,13 @@ import {
   type HubHandshakeInfo
 } from './contract.ts'
 import type { HubStore, IssuedDeviceCredentials, RegisterDeviceInput } from './eventStore.ts'
-import { StandaloneHubServer, type StandaloneHubServerOptions } from './httpServer.ts'
+import {
+  CORS_ALLOWED_HEADERS,
+  CORS_ALLOWED_METHODS,
+  resolveAllowedCorsOrigin,
+  StandaloneHubServer,
+  type StandaloneHubServerOptions
+} from './httpServer.ts'
 import { generateUuidV7, isValidEntityId } from './id.ts'
 import { assertNoSecrets, scanMetadataForSecrets, scanTextForSecrets } from './secretGuard.ts'
 import {
@@ -491,6 +497,8 @@ export interface UserAuthGatewayServerOptions {
   host?: string
   port?: number
   tls?: HubTlsConfig
+  /** Optional explicit CORS / WS Origin allowlist in addition to strict loopback origins. Never accepts `*`. */
+  allowedOrigins?: readonly string[]
   /** Allow unauthenticated `POST /api/hub/v1/auth/register`. Defaults to `false` (bootstrap-token gated). */
   allowSelfRegistration?: boolean
   /** Require `X-Hub-Timestamp` + `X-Hub-Nonce` on mutating `/api/hub/v1/auth/*` calls. Defaults to `true`. */
@@ -678,6 +686,7 @@ export class UserAuthGatewayServer {
   private readonly host: string
   private readonly requestedPort: number
   private readonly tls: HubTlsConfig | undefined
+  private readonly allowedOrigins: readonly string[]
   private readonly allowSelfRegistration: boolean
   private readonly requireReplayHeaders: boolean
   private readonly deploymentMode: string
@@ -698,6 +707,10 @@ export class UserAuthGatewayServer {
     this.host = host
     this.requestedPort = options.port ?? 0
     this.tls = options.tls
+    this.allowedOrigins = [
+      ...(options.allowedOrigins ?? []),
+      ...(options.hubOptions?.allowedOrigins ?? [])
+    ].filter((entry) => typeof entry === 'string' && entry.trim() !== '' && entry.trim() !== '*')
     this.allowSelfRegistration = options.allowSelfRegistration ?? false
     this.requireReplayHeaders = options.requireReplayHeaders ?? true
     this.deploymentMode = options.deploymentMode ?? 'isolated_single_user_test_lab'
@@ -721,6 +734,7 @@ export class UserAuthGatewayServer {
       bootstrapToken: this.bootstrapToken,
       host: '127.0.0.1',
       port: 0,
+      allowedOrigins: this.allowedOrigins,
       now: this.now,
       requireReplayHeaders: options.hubOptions?.requireReplayHeaders ?? this.requireReplayHeaders,
       preAuthRateLimit: options.hubOptions?.preAuthRateLimit ?? {
@@ -907,14 +921,16 @@ export class UserAuthGatewayServer {
     }
   }
 
-  private buildGatewayHealthPayload(): Record<string, unknown> {
-    const handshake = this.getHandshakeInfo()
+  private buildGatewayHealthPayload(req?: IncomingMessage, url?: URL): Record<string, unknown> {
+    const clientVersion =
+      url?.searchParams.get('clientVersion')?.trim() ||
+      (typeof req?.headers['x-client-version'] === 'string'
+        ? req.headers['x-client-version'].trim()
+        : undefined)
+    const baseHealth = this.hubServer.getHealthPayload(clientVersion)
     return {
-      ok: true,
-      protocol: 'hub-prototype-v1',
+      ...baseHealth,
       deploymentMode: this.deploymentMode,
-      ...handshake,
-      handshake,
       tlsEnabled: Boolean(this.tls),
       replayProtection: this.requireReplayHeaders,
       auth: {
@@ -937,11 +953,40 @@ export class UserAuthGatewayServer {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       const pathname = url.pathname
 
+      // Strict loopback + explicit allowlist Origin handling (never `*`).
+      const rawOrigin = req.headers['origin']
+      const allowedOrigin = resolveAllowedCorsOrigin(rawOrigin, this.allowedOrigins)
+      if (allowedOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', allowedOrigin)
+        res.setHeader('Vary', 'Origin')
+      }
+
       this.enforcePreAuthRateLimit(req)
       assertNoUrlQueryToken(url.searchParams)
 
-      if (method === 'GET' && pathname === '/health') {
-        sendJson(res, 200, this.buildGatewayHealthPayload())
+      if (method === 'OPTIONS') {
+        if (!allowedOrigin) {
+          sendJson(res, 403, {
+            ok: false,
+            code: 'FORBIDDEN',
+            message: 'Origin not allowed by Hub CORS policy'
+          })
+          return
+        }
+        res.writeHead(204, {
+          'Access-Control-Allow-Origin': allowedOrigin,
+          Vary: 'Origin',
+          'Access-Control-Allow-Methods': CORS_ALLOWED_METHODS,
+          'Access-Control-Allow-Headers': CORS_ALLOWED_HEADERS,
+          'Access-Control-Max-Age': '600',
+          'Cache-Control': 'no-store'
+        })
+        res.end()
+        return
+      }
+
+      if (method === 'GET' && (pathname === '/health' || pathname === '/api/hub/v1/health')) {
+        sendJson(res, 200, this.buildGatewayHealthPayload(req, url))
         return
       }
 
@@ -1177,6 +1222,18 @@ export class UserAuthGatewayServer {
   private handleUpgrade(req: IncomingMessage, clientSocket: Duplex, head: Buffer): void {
     try {
       this.enforcePreAuthRateLimit(req)
+      const rawOrigin = req.headers['origin']
+      if (rawOrigin !== undefined) {
+        const allowedOrigin = resolveAllowedCorsOrigin(rawOrigin, this.allowedOrigins)
+        if (!allowedOrigin) {
+          writeHttpUpgradeRejection(clientSocket, 403, 'Forbidden', {
+            ok: false,
+            code: 'FORBIDDEN',
+            message: 'WebSocket Origin not allowed by Hub CORS policy'
+          })
+          return
+        }
+      }
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       assertNoUrlQueryToken(url.searchParams)
 

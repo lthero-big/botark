@@ -273,17 +273,27 @@ if (seedUsername && seedPassword) {
   }
 }
 
+const explicitAllowedOrigins = [
+  'https://netcup-de.tail416d55.ts.net:8443',
+  ...(process.env.BOTARK_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter((s) => Boolean(s) && s !== '*' && s !== 'null')
+]
+
 const gateway = new UserAuthGatewayServer({
   store,
   userStore,
   bootstrapToken,
   host: hubHost,
   port: hubPort,
+  allowedOrigins: explicitAllowedOrigins,
   allowSelfRegistration,
   requireReplayHeaders: true,
   deploymentMode: '152_isolated_single_user_test_lab',
   hubOptions: {
     hubId,
+    allowedOrigins: explicitAllowedOrigins,
     requireReplayHeaders: true
   }
 })
@@ -300,6 +310,7 @@ if (startProxy) {
     port: proxyPort,
     upstreamHost: hubHost,
     upstreamPort: hubInfo.port,
+    allowedOrigins: explicitAllowedOrigins,
     webDistDir
   })
   const proxyInfo = await proxy.start()
