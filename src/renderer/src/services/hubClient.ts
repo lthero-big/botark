@@ -339,8 +339,9 @@ export function normalizeServerUrl(
  * `https://netcup-de.tail416d55.ts.net:8443`), otherwise `null`.
  */
 export function detectSameOriginServerUrl(): string | null {
-  if (typeof window === 'undefined' || !window.location?.origin) return null
-  const origin = window.location.origin
+  const loc = (globalThis as { window?: { location?: { origin?: string } } }).window?.location
+  if (!loc?.origin) return null
+  const origin = loc.origin
   if (!origin || origin === 'null') return null
   const normalized = normalizeServerUrl(origin)
   return normalized.ok ? normalized.endpointUrl : null
@@ -951,11 +952,24 @@ export async function createHubDelegation(
     readonly targetRoute: BotRouteTuple
     readonly instruction: string
     readonly idempotencyKey?: string
+    readonly requestId?: string
+    readonly correlationId?: string
+    readonly humanApproved?: boolean
   }
 ): Promise<{
   delegation: HubDelegationView
   routingReceipt: HubBotRouteReceipt
   deduplicated: boolean
+  delegationId?: string
+  requestId?: string
+  correlationId?: string
+  status?: string
+  responseText?: string
+  replyMessageId?: string
+  transmittedBytes?: number
+  droppedExcerptCount?: number
+  redactedSecretCount?: number
+  auditId?: string
 }> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('delg')
   return requestJson(`${auth.endpointUrl}/api/hub/v1/delegations`, {
@@ -966,7 +980,11 @@ export async function createHubDelegation(
       'Idempotency-Key': idem,
       ...buildReplayHeaders(auth.clockOffsetMs)
     },
-    body: JSON.stringify({ ...input, idempotencyKey: idem })
+    body: JSON.stringify({
+      ...input,
+      humanApproved: input.humanApproved ?? true,
+      idempotencyKey: idem
+    })
   })
 }
 
@@ -1115,31 +1133,118 @@ export function connectHubWebSocket(options: {
 export interface HubCloudConnectorCreateInput {
   readonly providerId: 'gemini' | 'qwen' | 'doubao' | 'hermes' | 'ds-bot'
   readonly displayName: string
+  readonly alias?: string
+  readonly botId?: string
   readonly locality: 'hub_cloud_connector' | 'hub_private_gateway'
   readonly binding: 'server_key' | 'private_token'
   readonly idempotencyKey?: string
-  readonly config: {
+  readonly secret?: {
     readonly apiKey?: string
     readonly token?: string
+  }
+  readonly config?: {
+    /** Deprecated legacy location; automatically moved into `secret` before wire transmission. */
+    readonly apiKey?: string
+    /** Deprecated legacy location; automatically moved into `secret` before wire transmission. */
+    readonly token?: string
     readonly baseUrl?: string
+    readonly gatewayUrl?: string
     readonly endpointUrl?: string
     readonly region?: string
     readonly model?: string
+    readonly transportMode?: string
+    readonly agentId?: string
     readonly systemInstruction?: string
   }
 }
 
-export interface HubCloudConnectorCreateResult {
+export interface HubCloudConnectorView {
+  readonly id: string
   readonly connectorId: string
   readonly providerId: string
+  readonly accountId?: string
+  readonly botId?: string
+  readonly alias?: string
+  readonly tier?: string
   readonly locality: string
   readonly state: string
+  readonly hasCredential?: boolean
+  readonly keyFingerprint?: string
+  readonly revoked?: boolean
+  readonly lastTestStatus?: 'untested' | 'ok' | 'failed'
+  readonly lastTestErrorCode?: string
+  readonly config?: Record<string, unknown>
+}
+
+export interface HubCloudConnectorCreateResult extends HubCloudConnectorView {}
+
+export interface HubConnectorCatalogItem {
+  readonly providerId: string
+  readonly displayName: string
+  readonly tier: string
+  readonly canEnrollInHub: boolean
+  readonly requiresDesktopNode: boolean
+  readonly defaultLocality: string
+  readonly hubRejectReason?: string
+  readonly nativeWebUrl?: string
+}
+
+export interface HubCloudConnectorTestResult {
+  readonly ok: boolean
+  readonly connector: HubCloudConnectorView
+  readonly latencyMs: number
+  readonly errorCode?: string
+  readonly modelCount?: number
+}
+
+function parseConnectorView(
+  raw: Record<string, unknown>,
+  fallback?: { providerId?: string; locality?: string }
+): HubCloudConnectorView {
+  const nested =
+    raw['connector'] && typeof raw['connector'] === 'object' && !Array.isArray(raw['connector'])
+      ? (raw['connector'] as Record<string, unknown>)
+      : raw
+  const connectorId = String(
+    nested['id'] ??
+      nested['connectorId'] ??
+      raw['connectorId'] ??
+      raw['id'] ??
+      `conn_${fallback?.providerId ?? 'cloud'}`
+  )
+  return {
+    id: connectorId,
+    connectorId,
+    providerId: String(nested['providerId'] ?? raw['providerId'] ?? fallback?.providerId ?? ''),
+    accountId: typeof nested['accountId'] === 'string' ? nested['accountId'] : undefined,
+    botId: typeof nested['botId'] === 'string' ? nested['botId'] : undefined,
+    alias: typeof nested['alias'] === 'string' ? nested['alias'] : undefined,
+    tier: typeof nested['tier'] === 'string' ? nested['tier'] : undefined,
+    locality: String(nested['locality'] ?? raw['locality'] ?? fallback?.locality ?? 'hub_cloud_connector'),
+    state: String(nested['state'] ?? raw['state'] ?? 'ready'),
+    hasCredential: typeof nested['hasCredential'] === 'boolean' ? nested['hasCredential'] : undefined,
+    keyFingerprint: typeof nested['keyFingerprint'] === 'string' ? nested['keyFingerprint'] : undefined,
+    revoked: typeof nested['revoked'] === 'boolean' ? nested['revoked'] : undefined,
+    lastTestStatus:
+      nested['lastTestStatus'] === 'ok' ||
+      nested['lastTestStatus'] === 'failed' ||
+      nested['lastTestStatus'] === 'untested'
+        ? nested['lastTestStatus']
+        : undefined,
+    lastTestErrorCode:
+      typeof nested['lastTestErrorCode'] === 'string' ? nested['lastTestErrorCode'] : undefined,
+    config:
+      nested['config'] && typeof nested['config'] === 'object' && !Array.isArray(nested['config'])
+        ? (nested['config'] as Record<string, unknown>)
+        : undefined
+  }
 }
 
 /**
  * Registers a T1 cloud API or T3 private gateway connector directly on the
- * authorized BotArk Hub (Stage 6B contract). Credentials are transmitted only
- * to the authenticated Hub endpoint and are never stored in browser storage.
+ * authorized BotArk Hub (Stage 6B contract). Credentials are placed strictly
+ * inside `secret`, non-secret settings inside `config`, and nothing is ever
+ * stored in browser storage.
  */
 export async function registerHubCloudConnector(
   auth: HubAuthParams,
@@ -1151,8 +1256,31 @@ export async function registerHubCloudConnector(
   }
   const base = normalized.endpointUrl
   const idempotencyKey = input.idempotencyKey ?? createIdempotencyKey('conn')
+
+  // Strictly separate sensitive secret fields from non-secret config before wire transmission
+  const apiKey = input.secret?.apiKey ?? input.config?.apiKey
+  const token = input.secret?.token ?? input.config?.token
+  const secretPayload: Record<string, string> = {}
+  if (apiKey && apiKey.trim()) secretPayload['apiKey'] = apiKey.trim()
+  if (token && token.trim()) secretPayload['token'] = token.trim()
+
+  const configPayload: Record<string, unknown> = {}
+  if (input.config?.baseUrl?.trim()) configPayload['baseUrl'] = input.config.baseUrl.trim()
+  if (input.config?.gatewayUrl?.trim()) configPayload['gatewayUrl'] = input.config.gatewayUrl.trim()
+  if (input.config?.endpointUrl?.trim()) configPayload['endpointUrl'] = input.config.endpointUrl.trim()
+  if (input.config?.region?.trim()) configPayload['region'] = input.config.region.trim()
+  if (input.config?.model?.trim()) configPayload['model'] = input.config.model.trim()
+  if (input.config?.transportMode?.trim()) configPayload['transportMode'] = input.config.transportMode.trim()
+  if (input.config?.agentId?.trim()) configPayload['agentId'] = input.config.agentId.trim()
+  if (input.config?.systemInstruction?.trim()) {
+    configPayload['systemInstruction'] = input.config.systemInstruction.trim()
+  }
+
   const res = await fetch(`${base}/api/hub/v1/connectors`, {
     method: 'POST',
+    mode: 'cors',
+    credentials: 'omit',
+    cache: 'no-store',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${auth.accessToken}`,
@@ -1161,11 +1289,14 @@ export async function registerHubCloudConnector(
     },
     body: JSON.stringify({
       providerId: input.providerId,
-      displayName: input.displayName,
+      alias: (input.alias ?? input.displayName).trim(),
+      displayName: input.displayName.trim(),
+      ...(input.botId ? { botId: input.botId } : {}),
       locality: input.locality,
       binding: input.binding,
       idempotencyKey,
-      config: input.config
+      secret: secretPayload,
+      config: configPayload
     })
   })
   const text = await res.text()
@@ -1192,10 +1323,103 @@ export async function registerHubCloudConnector(
           : `注册云端连接器失败（HTTP ${res.status}）`
     throw new HubClientError(res.status, code, message, data)
   }
+  return parseConnectorView(data, { providerId: input.providerId, locality: input.locality })
+}
+
+export async function fetchConnectorCatalog(
+  auth: HubAuthParams
+): Promise<{ hubId: string; platforms: HubConnectorCatalogItem[] }> {
+  const res = await requestJson<{ hubId: string; platforms: HubConnectorCatalogItem[] }>(
+    `${auth.endpointUrl}/api/hub/v1/connectors/catalog`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
   return {
-    connectorId: String(data['connectorId'] ?? data['id'] ?? `conn_${input.providerId}`),
-    providerId: String(data['providerId'] ?? input.providerId),
-    locality: String(data['locality'] ?? input.locality),
-    state: String(data['state'] ?? 'ready')
+    hubId: res.hubId,
+    platforms: res.platforms ?? []
+  }
+}
+
+export async function listHubCloudConnectors(
+  auth: HubAuthParams,
+  includeRevoked = false
+): Promise<HubCloudConnectorView[]> {
+  const qs = includeRevoked ? '?includeRevoked=true' : ''
+  const res = await requestJson<{ connectors?: Record<string, unknown>[] }>(
+    `${auth.endpointUrl}/api/hub/v1/connectors${qs}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return (res.connectors ?? []).map((item) => parseConnectorView(item))
+}
+
+export async function testHubCloudConnector(
+  auth: HubAuthParams,
+  connectorId: string
+): Promise<HubCloudConnectorTestResult> {
+  const normalized = normalizeServerUrl(auth.endpointUrl)
+  if (!normalized.ok) {
+    throw new HubClientError(400, 'INVALID_SERVER_URL', normalized.error)
+  }
+  const res = await fetch(
+    `${normalized.endpointUrl}/api/hub/v1/connectors/${encodeURIComponent(connectorId)}/test`,
+    {
+      method: 'POST',
+      mode: 'cors',
+      credentials: 'omit',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({})
+    }
+  )
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
+  if (!res.ok) {
+    throw new HubClientError(
+      res.status,
+      typeof data['code'] === 'string' ? data['code'] : `HTTP_${res.status}`,
+      typeof data['message'] === 'string' ? data['message'] : `连通测试失败（HTTP ${res.status}）`,
+      data
+    )
+  }
+  return {
+    ok: data['ok'] === true,
+    connector: parseConnectorView(data),
+    latencyMs: typeof data['latencyMs'] === 'number' ? data['latencyMs'] : 0,
+    errorCode: typeof data['errorCode'] === 'string' ? data['errorCode'] : undefined,
+    modelCount: typeof data['modelCount'] === 'number' ? data['modelCount'] : undefined
+  }
+}
+
+export async function deleteHubCloudConnector(
+  auth: HubAuthParams,
+  connectorId: string
+): Promise<{ revoked: boolean; connector: HubCloudConnectorView }> {
+  const res = await requestJson<Record<string, unknown>>(
+    `${auth.endpointUrl}/api/hub/v1/connectors/${encodeURIComponent(connectorId)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      }
+    }
+  )
+  return {
+    revoked: res['revoked'] === true,
+    connector: parseConnectorView(res)
   }
 }

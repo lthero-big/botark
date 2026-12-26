@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react'
+import { useMemo, useState } from 'react'
 import {
   AtSign,
   CheckCircle2,
@@ -108,8 +108,7 @@ export function FriendDelegationBar({
     onClearPreselected?.()
   }
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault()
+  const handleSubmit = async () => {
     if (!activeFriend || busy) return
     setGuardError(null)
 
@@ -361,10 +360,11 @@ export function FriendDelegationBar({
         </div>
       )}
 
-      {/* Controlled Cross-Bot Delegation Composer Card */}
+      {/* Controlled Cross-Bot Delegation Composer Card (div, never nested <form>) */}
       {activeFriend && (
-        <form
-          onSubmit={(e) => void handleSubmit(e)}
+        <div
+          role="region"
+          aria-label="受控跨 Bot 委派表单"
           data-testid="controlled-delegation-form"
           className="space-y-2 rounded-2xl border border-accent-300/70 bg-accent-50/40 p-3 shadow-soft"
         >
@@ -402,6 +402,12 @@ export function FriendDelegationBar({
               setInstruction(e.target.value)
               setGuardError(null)
             }}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault()
+                void handleSubmit()
+              }
+            }}
             placeholder={`例如：请帮我独立核查该方案的风险点并给出可执行建议…`}
             data-testid="delegation-instruction-input"
             className="w-full resize-none rounded-xl border border-line bg-main px-3 py-2 text-[12.5px] text-ink placeholder:text-ink-faint outline-none focus:border-accent-500"
@@ -435,18 +441,19 @@ export function FriendDelegationBar({
                 取消
               </Button>
               <Button
-                type="submit"
+                type="button"
                 size="sm"
                 variant="primary"
                 disabled={busy || !instruction.trim()}
                 data-testid="submit-delegation-btn"
+                onClick={() => void handleSubmit()}
               >
                 <Send className="size-3" aria-hidden />
                 {busy ? '发送委派中…' : '发起受控委派'}
               </Button>
             </div>
           </div>
-        </form>
+        </div>
       )}
     </div>
   )

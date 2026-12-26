@@ -455,6 +455,21 @@ export default function App() {
     })
   }, [])
 
+  const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 767px)')
+    const onChange = (e: MediaQueryListEvent) => setIsNarrowViewport(e.matches)
+    setIsNarrowViewport(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
   return (
     <>
       <div className="relative isolate flex h-full flex-col" data-testid="botark-unified-app">
@@ -527,9 +542,10 @@ export default function App() {
                       resetKey={`hub-conv:${activeHubConvId}`}
                     >
                       <LunaChatPane
-                        viewport="desktop"
+                        viewport={isNarrowViewport ? 'mobile' : 'desktop'}
                         inspectorOpen={infoOpen}
                         onToggleInspector={toggleInfoPanel}
+                        onBackMobile={() => useBotStore.setState({ sidebarCollapsed: false })}
                       />
                     </ErrorBoundary>
                   ) : creatingPeerRoom ? (

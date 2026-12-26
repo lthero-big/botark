@@ -8,8 +8,8 @@
  * across the renderer, main process, standalone Hub, context compiler, and delegation router.
  */
 
-import { PLATFORMS } from './platforms'
-import type { PlatformId } from './types'
+import { PLATFORMS } from './platforms.ts'
+import type { PlatformId } from './types.ts'
 
 /**
  * Upstream conversation state model:

@@ -12,6 +12,11 @@
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import {
+  CloudConnectorGatewayServer,
+  CloudConnectorRuntime
+} from '../../src/main/hubPrototype/cloudConnectorRuntime.ts'
+import { CloudConnectorVault } from '../../src/main/hubPrototype/cloudConnectorVault.ts'
 import { HubStore } from '../../src/main/hubPrototype/eventStore.ts'
 import { isLoopbackHost } from '../../src/main/hubPrototype/security.ts'
 import { UserAuthGatewayServer, UserAuthStore } from '../../src/main/hubPrototype/userAuth.ts'
@@ -111,6 +116,31 @@ const store = new HubStore({
 const userStore = new UserAuthStore({
   dirPath: dataDir,
   encryptionKeyBase64Url: masterKey
+})
+
+// Trust Zone 2B: physically isolated `connectors-vault.json` (atomic 0600 AES-256-GCM)
+const allowLoopbackConnectors = process.env.BOTARK_HUB_ALLOW_LOOPBACK_CONNECTORS !== 'false'
+const connectorVault = new CloudConnectorVault({
+  hubId,
+  dirPath: dataDir,
+  encryptionKeyBase64Url: masterKey,
+  allowLoopbackEndpoints: allowLoopbackConnectors,
+  onAudit: (ev) =>
+    store.recordAudit({
+      action: ev.outcome === 'allow' ? 'acl.allowed' : 'acl.denied',
+      outcome: ev.outcome,
+      tenantId: ev.tenantId,
+      actorId: ev.actorId,
+      deviceId: ev.deviceId,
+      resourceKind: 'tool',
+      resourceId: ev.resourceId,
+      reasonCode: ev.reasonCode
+    })
+})
+
+const connectorRuntime = new CloudConnectorRuntime({
+  store,
+  vault: connectorVault
 })
 
 // Idempotent synthetic test user & fixture seed (ONLY synthetic data; never overwrites existing state)
@@ -271,9 +301,134 @@ if (seedUsername && seedPassword) {
     })
     console.log('[botark-hub-lab] seeded initial synthetic bot directory & starter conversations')
   }
+
+  // Idempotent synthetic Bot Friend Network fixtures (NEVER overwrites or clears existing conversations):
+  // Ensures `lab_tester` sits in a shared_workspace with discoverable friend bots (including a
+  // duplicate-name 4-tuple disambiguation sample, a T4 offline desktop node sample, and a strictly
+  // isolated_account control bot that MUST remain invisible and non-delegatable).
+  const labCtx = {
+    tenantId: user.tenantId,
+    accountId: user.accountId,
+    actorId: user.userId,
+    deviceId: 'hub-lab-seeder'
+  }
+  const partnerAccountId = 'acct_lab_partner'
+  const partnerCtx = {
+    tenantId: user.tenantId,
+    accountId: partnerAccountId,
+    actorId: 'usr_lab_partner',
+    deviceId: 'hub-lab-seeder'
+  }
+  const isolatedAccountId = 'acct_lab_isolated'
+  const isolatedCtx = {
+    tenantId: user.tenantId,
+    accountId: isolatedAccountId,
+    actorId: 'usr_lab_isolated',
+    deviceId: 'hub-lab-seeder'
+  }
+  const sharedWorkspaceId = 'ws_lab_boardroom'
+
+  const existingLabPolicy = store.getAccountCollaborationPolicy(labCtx, user.accountId)
+  const effectiveWorkspaceId =
+    existingLabPolicy?.collaborationMode === 'shared_workspace' && existingLabPolicy.workspaceId
+      ? existingLabPolicy.workspaceId
+      : sharedWorkspaceId
+  if (!existingLabPolicy) {
+    store.setAccountCollaborationPolicy(labCtx, {
+      providerId: 'gemini',
+      accountId: user.accountId,
+      accountAlias: 'Lab 主账号',
+      collaborationMode: 'shared_workspace',
+      workspaceId: effectiveWorkspaceId
+    })
+  }
+  const existingPartnerPolicy = store.getAccountCollaborationPolicy(partnerCtx, partnerAccountId)
+  if (!existingPartnerPolicy || existingPartnerPolicy.workspaceId !== effectiveWorkspaceId) {
+    store.setAccountCollaborationPolicy(partnerCtx, {
+      providerId: 'gemini',
+      accountId: partnerAccountId,
+      accountAlias: '协作伙伴账号',
+      collaborationMode: 'shared_workspace',
+      workspaceId: effectiveWorkspaceId
+    })
+  }
+  const existingIsolatedPolicy = store.getAccountCollaborationPolicy(isolatedCtx, isolatedAccountId)
+  if (!existingIsolatedPolicy) {
+    store.setAccountCollaborationPolicy(isolatedCtx, {
+      providerId: 'gemini',
+      accountId: isolatedAccountId,
+      accountAlias: '隔离对照账号',
+      collaborationMode: 'isolated_account'
+    })
+  }
+
+  const partnerBots = store.listVisibleBots(partnerCtx)
+  const hasPartnerGeminiDup = partnerBots.some(
+    (b) => b.route.accountId === partnerAccountId && b.route.botId === 'synth-gemini-partner'
+  )
+  if (!hasPartnerGeminiDup) {
+    // Deliberate duplicate displayName (`Gemini (Synthetic Cloud)`) under a second account for 4-tuple disambiguation
+    store.registerBot(partnerCtx, {
+      providerId: 'gemini',
+      botId: 'synth-gemini-partner',
+      displayName: 'Gemini (Synthetic Cloud)',
+      locality: 'cloud_bot',
+      onlineStatus: 'online',
+      capabilities: ['analysis', 'reasoning'],
+      acceptsDelegation: true
+    })
+  }
+  const hasPartnerQwen = partnerBots.some(
+    (b) => b.route.accountId === partnerAccountId && b.route.botId === 'synth-qwen-partner'
+  )
+  if (!hasPartnerQwen) {
+    store.registerBot(partnerCtx, {
+      providerId: 'qwen',
+      botId: 'synth-qwen-partner',
+      displayName: 'Qwen Advisor (Partner Cloud)',
+      locality: 'cloud_bot',
+      onlineStatus: 'online',
+      capabilities: ['coding', 'analysis'],
+      acceptsDelegation: true
+    })
+  }
+  const hasPartnerMuseOffline = partnerBots.some(
+    (b) => b.route.accountId === partnerAccountId && b.route.botId === 'synth-muse-offline'
+  )
+  if (!hasPartnerMuseOffline) {
+    store.registerBot(partnerCtx, {
+      providerId: 'meta-muse',
+      botId: 'synth-muse-offline',
+      displayName: 'Muse Desktop (Synthetic Offline)',
+      locality: 'desktop_local_node',
+      executionNodeId: 'node_synth_desktop',
+      onlineStatus: 'offline',
+      capabilities: ['design', 'execution'],
+      acceptsDelegation: true
+    })
+  }
+
+  const isolatedBots = store.listVisibleBots(isolatedCtx)
+  const hasIsolatedControlBot = isolatedBots.some(
+    (b) => b.route.accountId === isolatedAccountId && b.route.botId === 'synth-isolated-bot'
+  )
+  if (!hasIsolatedControlBot) {
+    store.registerBot(isolatedCtx, {
+      providerId: 'gemini',
+      botId: 'synth-isolated-bot',
+      displayName: 'Isolated Control Bot (Hidden)',
+      locality: 'cloud_bot',
+      onlineStatus: 'online',
+      capabilities: ['analysis'],
+      acceptsDelegation: true
+    })
+  }
 }
 
 const explicitAllowedOrigins = [
+  `http://${proxyHost}:${proxyPort}`,
+  `http://localhost:${proxyPort}`,
+  `http://${hubHost}:${hubPort}`,
   'https://netcup-de.tail416d55.ts.net:8443',
   ...(process.env.BOTARK_ALLOWED_ORIGINS || '')
     .split(',')
@@ -281,16 +436,17 @@ const explicitAllowedOrigins = [
     .filter((s) => Boolean(s) && s !== '*' && s !== 'null')
 ]
 
-const gateway = new UserAuthGatewayServer({
+const userAuthGateway = new UserAuthGatewayServer({
   store,
   userStore,
   bootstrapToken,
-  host: hubHost,
-  port: hubPort,
+  host: '127.0.0.1',
+  port: 0,
   allowedOrigins: explicitAllowedOrigins,
   allowSelfRegistration,
   requireReplayHeaders: true,
   deploymentMode: '152_isolated_single_user_test_lab',
+  preAuthRateLimit: { maxRequests: 2000, windowMs: 60_000 },
   hubOptions: {
     hubId,
     allowedOrigins: explicitAllowedOrigins,
@@ -298,9 +454,20 @@ const gateway = new UserAuthGatewayServer({
   }
 })
 
+const gateway = new CloudConnectorGatewayServer({
+  store,
+  runtime: connectorRuntime,
+  upstreamHub: userAuthGateway,
+  host: hubHost,
+  port: hubPort,
+  allowedOrigins: explicitAllowedOrigins,
+  requireReplayHeaders: true,
+  preAuthRateLimit: { maxRequests: 2000, windowMs: 60_000 }
+})
+
 const hubInfo = await gateway.start()
 console.log(
-  `[botark-hub-lab] Hub core listening on ${hubInfo.baseUrl} (hubId=${hubId}, dataDir=${dataDir}, encrypted=AES-256-GCM)`
+  `[botark-hub-lab] Hub core + Trust Zone 2B connector gateway listening on ${hubInfo.baseUrl} (hubId=${hubId}, dataDir=${dataDir}, encrypted=AES-256-GCM, loopbackConnectors=${allowLoopbackConnectors})`
 )
 
 let proxy = null

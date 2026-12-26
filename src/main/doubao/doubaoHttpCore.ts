@@ -10,8 +10,8 @@ import {
   DOUBAO_MODELS,
   type DoubaoModel,
   type DoubaoUsage
-} from '../../shared/doubao'
-import { SseParser } from '../sseParser'
+} from '../../shared/doubao.ts'
+import { SseParser } from '../sseParser.ts'
 
 export const DOUBAO_FALLBACK_MODELS: DoubaoModel[] = DOUBAO_MODELS.map((model) => ({ ...model }))
 export const DOUBAO_CONNECT_TIMEOUT_MS = 45_000

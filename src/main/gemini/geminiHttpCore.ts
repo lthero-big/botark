@@ -12,8 +12,8 @@ import {
   type GeminiModel,
   type GeminiSearchWidget,
   type GeminiUsage
-} from '../../shared/gemini'
-import { SseParser } from '../sseParser'
+} from '../../shared/gemini.ts'
+import { SseParser } from '../sseParser.ts'
 
 export const GEMINI_FALLBACK_MODELS: GeminiModel[] = [
   'gemini-2.5-pro',

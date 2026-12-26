@@ -4367,6 +4367,33 @@ export class HubStore {
       .map(clone)
   }
 
+  updateDelegationResult(
+    ctx: RequestContext,
+    delegationId: string,
+    update: { replyText?: string; status?: HubDelegationRecord['status'] }
+  ): HubDelegationRecord | null {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const delegations = (this.logState.delegations ??= [])
+    const target = delegations.find(
+      (d) =>
+        d.tenantId === tenantId &&
+        d.delegationId === delegationId &&
+        d.callerAccountId === callerAccountId
+    )
+    if (!target) return null
+    if (typeof update.replyText === 'string' && update.replyText.trim()) {
+      target.replyText = update.replyText
+    }
+    if (update.status) {
+      target.status = update.status
+    }
+    target.updatedAtMs = this.now()
+    this.persistAll()
+    return clone(target)
+  }
+
   // ---------------------------------------------------------------------------
   // AC-8A Android-Aligned Workspace Contacts & Actions (`workspace/contacts`, `workspace/actions`)
   // ---------------------------------------------------------------------------

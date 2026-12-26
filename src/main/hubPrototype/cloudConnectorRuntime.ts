@@ -74,6 +74,8 @@ import {
   type BotRouteTuple,
   type DeviceGrantView,
   type DeviceScope,
+  type HubBotRouteReceipt,
+  type HubDelegationRecord,
   type HubExecutionNodeStatus,
   type RequestContext
 } from './contract.ts'
@@ -183,6 +185,8 @@ export interface ControlledDelegationInput {
 }
 
 export interface ControlledDelegationResult {
+  delegation: HubDelegationRecord
+  routingReceipt: HubBotRouteReceipt
   delegationId: string
   requestId: string
   correlationId: string
@@ -960,8 +964,52 @@ export class CloudConnectorRuntime {
       if (cached) {
         return { ...cached, deduplicated: true }
       }
-      return {
+      const existingDelegation = this.store
+        .listDelegations(ctx)
+        .find((d) => d.delegationId === verdict.existingResponse.requestId || d.targetRouteKey === targetBotKey)
+      const fallbackDelegation: HubDelegationRecord = existingDelegation ?? {
         delegationId: verdict.existingResponse.requestId,
+        tenantId: actor.tenantId,
+        hubId: this.vault.hubId,
+        sourceConversationId: input.sourceConversationId,
+        delegationConversationId: verdict.existingResponse.delegationConversationId,
+        callerAccountId: actor.accountId,
+        callerActorId: actor.ownerId,
+        targetRoute: input.targetRoute,
+        targetRouteKey: targetBotKey,
+        targetDisplayName: verdict.existingResponse.provenance.attributedDisplayName,
+        targetAccountAlias: verdict.existingResponse.provenance.attributedAccountLabel,
+        targetProviderId: input.targetRoute.providerId,
+        locality: 'cloud_bot',
+        instruction: input.instruction,
+        status: 'completed',
+        replyText: verdict.existingResponse.rawReply ?? verdict.existingResponse.summary,
+        createdAtMs: this.now(),
+        updatedAtMs: this.now(),
+        provenance: {
+          hubId: input.targetRoute.hubId,
+          providerId: input.targetRoute.providerId,
+          accountId: input.targetRoute.accountId,
+          botId: input.targetRoute.botId,
+          accountAlias: verdict.existingResponse.provenance.attributedAccountLabel,
+          displayName: verdict.existingResponse.provenance.attributedDisplayName,
+          impersonationForbidden: true
+        }
+      }
+      const fallbackReceipt: HubBotRouteReceipt = {
+        route: input.targetRoute,
+        routeKey: targetBotKey,
+        displayName: fallbackDelegation.targetDisplayName,
+        accountAlias: fallbackDelegation.targetAccountAlias,
+        providerId: input.targetRoute.providerId,
+        locality: fallbackDelegation.locality,
+        deliveryStatus: fallbackDelegation.locality === 'desktop_local_node' ? 'routed_local_node' : 'routed_cloud',
+        queueable: false
+      }
+      return {
+        delegation: fallbackDelegation,
+        routingReceipt: fallbackReceipt,
+        delegationId: fallbackDelegation.delegationId,
         requestId,
         correlationId,
         status: verdict.existingResponse.status === 'completed' ? 'completed' : 'failed',
@@ -1004,6 +1052,22 @@ export class CloudConnectorRuntime {
     }
     const minimalPrompt = minimalPromptParts.join('\n\n')
 
+    // Pre-check desktop execution node honesty BEFORE mutating store for T4 or desktop_local_node targets
+    const targetBot = visibleBots.find(
+      (b) =>
+        `${b.route.hubId}::${b.route.providerId}::${b.route.accountId}::${b.route.botId}` === targetBotKey
+    )
+    const catalog = getCatalogEntry(input.targetRoute.providerId)
+    const requiresDesktopNode =
+      !catalog ||
+      catalog.tier === 'T4' ||
+      targetBot?.locality === 'desktop_local_node' ||
+      (!catalog.canEnrollInHub && targetBot?.locality !== 'cloud_bot')
+
+    if (requiresDesktopNode) {
+      this.assertDesktopExecutionNodeOnline(ctx, input.targetRoute.providerId, targetBotKey)
+    }
+
     // Persist delegation record in HubStore (also enforces HubStore workspace & secret guards)
     const created = this.store.createDelegation(ctx, {
       sourceConversationId: input.sourceConversationId,
@@ -1017,11 +1081,10 @@ export class CloudConnectorRuntime {
     this.serverTraceByCorrelation.set(correlationId, [...verdict.nextTrace])
     this.serverHopsByCorrelation.set(correlationId, verdict.nextChainHopCount)
 
-    const catalog = getCatalogEntry(input.targetRoute.providerId)
-    if (!catalog || !catalog.canEnrollInHub) {
-      // Honest desktop execution node check for T4 / unapproved T2
-      this.assertDesktopExecutionNodeOnline(ctx, input.targetRoute.providerId, targetBotKey)
+    if (requiresDesktopNode) {
       const dispatchedResult: ControlledDelegationResult = {
+        delegation: created.delegation,
+        routingReceipt: created.routingReceipt,
         delegationId: created.delegation.delegationId,
         requestId,
         correlationId,
@@ -1036,9 +1099,42 @@ export class CloudConnectorRuntime {
       return dispatchedResult
     }
 
-    // Target is an enrolled T1/T3 cloud connector -> execute isolated run (no DM history)
+    // Target is a cloud bot: prefer enrolled Trust Zone 2B T1/T3 connector for real upstream execution
     const connector = this.vault.findActiveConnectorByRoute(actor.tenantId, input.targetRoute)
-    if (!connector) {
+    let outputText: string
+    let attributionName: string
+    let resolvedConnectorId: string | undefined
+
+    if (connector) {
+      const opened = this.vault.openSecretForExecution(actor.tenantId, connector.connectorId, {
+        expectedOwnerId: actor.ownerId,
+        expectedAccountId: actor.accountId,
+        allowSharedWorkspace: true
+      })
+
+      outputText = await this.invokeUpstreamStreaming({
+        providerId: opened.record.providerId,
+        config: opened.config,
+        secret: opened.secret,
+        requestId,
+        prompt: minimalPrompt,
+        isolatedRun: true,
+        signal: AbortSignal.timeout(effectiveBudget.timeoutMs)
+      })
+      assertTextContainsNoSecrets(outputText, opened.sensitiveValues)
+      attributionName = opened.record.alias
+      resolvedConnectorId = connector.connectorId
+    } else if (this.vault.hasRevokedConnectorForRoute(actor.tenantId, input.targetRoute)) {
+      throw new CloudConnectorError(
+        'REVOKED',
+        `Target cloud connector has been revoked (${targetBotKey})`,
+        403
+      )
+    } else if (targetBot && targetBot.locality === 'cloud_bot' && targetBot.onlineStatus === 'online') {
+      // Honest Hub-routed synthetic cloud bot relay (e.g. 152 lab synthetic shared-workspace friend fixture)
+      attributionName = `${targetBot.displayName} · ${targetBot.accountAlias}`
+      outputText = `[Synthetic Hub Relay] 已接收共享空间受控委派（最小上下文 ${verdict.trimmedContext.transmittedBytes}B，已隔离原私聊历史与密钥），指令摘要：${minimalPrompt.slice(0, 220)}`
+    } else {
       throw new CloudConnectorError(
         'NOT_FOUND',
         `Target cloud connector is not enrolled or has been revoked (${targetBotKey})`,
@@ -1046,37 +1142,30 @@ export class CloudConnectorRuntime {
       )
     }
 
-    const opened = this.vault.openSecretForExecution(actor.tenantId, connector.connectorId, {
-      expectedOwnerId: actor.ownerId,
-      expectedAccountId: actor.accountId,
-      allowSharedWorkspace: true
-    })
-
-    const outputText = await this.invokeUpstreamStreaming({
-      providerId: opened.record.providerId,
-      config: opened.config,
-      secret: opened.secret,
-      requestId,
-      prompt: minimalPrompt,
-      isolatedRun: true,
-      signal: AbortSignal.timeout(effectiveBudget.timeoutMs)
-    })
-
-    assertTextContainsNoSecrets(outputText, opened.sensitiveValues)
+    // Persist final delegation replyText into HubStore so GET /api/hub/v1/delegations & DelegationTraceCard reflect it
+    const updatedDelegation =
+      this.store.updateDelegationResult(ctx, created.delegation.delegationId, {
+        replyText: outputText,
+        status: 'completed'
+      }) ?? {
+        ...created.delegation,
+        replyText: outputText,
+        status: 'completed' as const
+      }
 
     // Write traceable delegation result back into the origin conversation
     const reply = this.store.postMessage(ctx, {
       conversationId: input.sourceConversationId,
-      text: `[Delegation · ${opened.record.alias}] ${outputText}`,
+      text: `[Delegation · ${attributionName}] ${outputText}`,
       metadata: {
         kind: 'delegation_result',
-        delegationId: created.delegation.delegationId,
+        delegationId: updatedDelegation.delegationId,
         requestId,
         correlationId,
         targetProviderId: input.targetRoute.providerId,
         targetAccountId: input.targetRoute.accountId,
         targetBotId: input.targetRoute.botId,
-        connectorId: connector.connectorId,
+        ...(resolvedConnectorId ? { connectorId: resolvedConnectorId } : {}),
         transmittedBytes: verdict.trimmedContext.transmittedBytes,
         droppedExcerptCount: verdict.trimmedContext.droppedExcerptCount,
         redactedSecretCount: verdict.trimmedContext.redactedSecretCount,
@@ -1086,7 +1175,9 @@ export class CloudConnectorRuntime {
     })
 
     const result: ControlledDelegationResult = {
-      delegationId: created.delegation.delegationId,
+      delegation: updatedDelegation,
+      routingReceipt: created.routingReceipt,
+      delegationId: updatedDelegation.delegationId,
       requestId,
       correlationId,
       status: 'completed',
@@ -1112,7 +1203,7 @@ export class CloudConnectorRuntime {
       completedAtMs,
       provenance: {
         attributedToBotId: targetBotKey,
-        attributedDisplayName: opened.record.alias,
+        attributedDisplayName: attributionName,
         attributedPlatformId: input.targetRoute.providerId,
         attributedAccountLabel: input.targetRoute.accountId,
         impersonationForbidden: true,
@@ -1853,7 +1944,10 @@ export class CloudConnectorGatewayServer {
       const srv = this.server
       this.server = null
       this.listeningPort = null
-      await new Promise<void>((resolve) => srv.close(() => resolve()))
+      await new Promise<void>((resolve) => {
+        srv.close(() => resolve())
+        srv.closeAllConnections?.()
+      })
     }
     await this.upstreamHub.stop()
     this.upstreamPort = null

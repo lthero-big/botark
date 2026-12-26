@@ -834,12 +834,8 @@ export function LunaChatPane({
         )}
       </div>
 
-      {/* Composer */}
-      <form
-        onSubmit={(e) => void handleSubmit(e)}
-        className="shrink-0 border-t border-line bg-canvas/70 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-4"
-        data-testid="chat-composer-form"
-      >
+      {/* Composer & Discoverable Bot Friend Network */}
+      <div className="shrink-0 border-t border-line bg-canvas/70 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-4">
         {/* Real Discoverable Bot Friend Network & Controlled Cross-Bot Delegation (DM & Group) */}
         <FriendDelegationBar
           sourceConversationId={activeConvId}
@@ -852,6 +848,11 @@ export function LunaChatPane({
           preselectedTargetKey={followUpTargetKey}
           onClearPreselected={() => setFollowUpTargetKey(null)}
         />
+
+        <form
+          onSubmit={(e) => void handleSubmit(e)}
+          data-testid="chat-composer-form"
+        >
 
         {/* 4-Tuple @ Mention Selector for Group / Multi-Bot Conversations */}
         {conversationBots.length > 0 && (
@@ -936,6 +937,7 @@ export function LunaChatPane({
           </Button>
         </div>
       </form>
+      </div>
 
       {/* Optional Split/Modal Canvas Reader for Long Messages */}
       {canvasDoc && (

@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react'
-import { CheckCircle2, Cloud, ExternalLink, Lock, MonitorOff, Server, ShieldCheck } from 'lucide-react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { CheckCircle2, Cloud, ExternalLink, Lock, MonitorOff, RefreshCw, Server, ShieldCheck, Trash2 } from 'lucide-react'
 import { getPlatform } from '@adapters/platforms'
 import type { PlatformId } from '@adapters/types'
 import { GEMINI_BASE_URL, GEMINI_MODEL } from '@shared/gemini'
@@ -10,7 +10,13 @@ import { Button } from '@/components/ui/Button'
 import { PlatformGlyph } from '@/components/ui/PlatformGlyph'
 import { cn } from '@/lib/cn'
 import { getPlatformCapability } from '@/lib/platformCapabilities'
-import { registerHubCloudConnector } from '@/services/hubClient'
+import {
+  deleteHubCloudConnector,
+  listHubCloudConnectors,
+  registerHubCloudConnector,
+  testHubCloudConnector,
+  type HubCloudConnectorView
+} from '@/services/hubClient'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 
@@ -64,9 +70,29 @@ export function WebCloudConnectorStep({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [resultMsg, setResultMsg] = useState<string | null>(null)
+  const [enrolled, setEnrolled] = useState<HubCloudConnectorView[]>([])
+  const [connectorActionId, setConnectorActionId] = useState<string | null>(null)
 
   const isT3 = cap.tier === 'T3'
   const connected = Boolean(profile?.hubId && session)
+
+  const refreshConnectors = useCallback(async () => {
+    if (!profile?.hubId || !session) return
+    try {
+      const list = await listHubCloudConnectors({
+        endpointUrl: profile.endpointUrl,
+        accessToken: session.accessToken,
+        clockOffsetMs: profile.clockOffsetMs
+      })
+      setEnrolled(list.filter((c) => c.providerId === platformId && !c.revoked))
+    } catch {
+      /* optional refresh if server does not expose connectors yet */
+    }
+  }, [profile?.hubId, profile?.endpointUrl, profile?.clockOffsetMs, session?.accessToken, platformId])
+
+  useEffect(() => {
+    void refreshConnectors()
+  }, [refreshConnectors])
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -86,13 +112,16 @@ export function WebCloudConnectorStep({
           displayName: displayName.trim() || platform.name,
           locality: isT3 ? 'hub_private_gateway' : 'hub_cloud_connector',
           binding: isT3 ? 'private_token' : 'server_key',
+          secret: isT3
+            ? { token: secret.trim() || undefined }
+            : { apiKey: secret.trim() },
           config: isT3
             ? {
+                gatewayUrl: endpointUrl.trim(),
                 endpointUrl: endpointUrl.trim(),
-                token: secret.trim() || undefined
+                ...(platformId === 'ds-bot' ? { transportMode: endpointUrl.includes('/mcp') ? 'mcp' : 'channel' } : {})
               }
             : {
-                apiKey: secret.trim(),
                 ...(platformId === 'gemini' && endpointUrl.trim() ? { baseUrl: endpointUrl.trim() } : {}),
                 ...(platformId === 'qwen' ? { region } : {}),
                 ...(model.trim() ? { model: model.trim() } : {})
@@ -100,13 +129,62 @@ export function WebCloudConnectorStep({
         }
       )
       setSecret('')
-      setResultMsg(`已提交至中央服务器（${res.connectorId} · 状态 ${res.state}）`)
-      await syncActiveHub()
-      onSuccess()
+      setResultMsg(`已提交至中央服务器（${res.connectorId} · 状态 ${res.state} · 指纹 ${res.keyFingerprint ?? '已加密'}）`)
+      await Promise.all([syncActiveHub(), refreshConnectors()])
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
+    }
+  }
+
+  const handleTestConnector = async (connectorId: string) => {
+    if (!profile || !session || connectorActionId) return
+    setConnectorActionId(connectorId)
+    setError(null)
+    try {
+      const res = await testHubCloudConnector(
+        {
+          endpointUrl: profile.endpointUrl,
+          accessToken: session.accessToken,
+          clockOffsetMs: profile.clockOffsetMs
+        },
+        connectorId
+      )
+      if (res.ok) {
+        setResultMsg(
+          `连通测试通过（${connectorId} · ${res.latencyMs}ms${res.modelCount !== undefined ? ` · ${res.modelCount} 个模型` : ''}）`
+        )
+      } else {
+        setError(`连通测试失败（${res.errorCode ?? 'UPSTREAM_ERROR'}）`)
+      }
+      await refreshConnectors()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setConnectorActionId(null)
+    }
+  }
+
+  const handleDeleteConnector = async (connectorId: string) => {
+    if (!profile || !session || connectorActionId) return
+    setConnectorActionId(connectorId)
+    setError(null)
+    try {
+      await deleteHubCloudConnector(
+        {
+          endpointUrl: profile.endpointUrl,
+          accessToken: session.accessToken,
+          clockOffsetMs: profile.clockOffsetMs
+        },
+        connectorId
+      )
+      setResultMsg(`已物理撤销并擦除连接器密钥（${connectorId}）`)
+      await Promise.all([syncActiveHub(), refreshConnectors()])
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setConnectorActionId(null)
     }
   }
 
@@ -275,14 +353,77 @@ export function WebCloudConnectorStep({
             ) : (
               <span />
             )}
-            <Button
-              type="submit"
-              variant="primary"
-              disabled={busy || (isT3 ? !endpointUrl.trim() : !secret.trim())}
-            >
-              {busy ? '提交授权中…' : '通过中央服务器连接'}
-            </Button>
+            <div className="flex items-center gap-2">
+              {enrolled.length > 0 && (
+                <Button type="button" size="sm" variant="secondary" onClick={onSuccess}>
+                  完成关闭
+                </Button>
+              )}
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={busy || (isT3 ? !endpointUrl.trim() : !secret.trim())}
+                data-testid={`submit-cloud-connector-${platformId}`}
+              >
+                {busy ? '提交授权中…' : '通过中央服务器连接'}
+              </Button>
+            </div>
           </div>
+
+          {enrolled.length > 0 && (
+            <div
+              className="space-y-2 rounded-2xl border border-line bg-canvas/70 p-3"
+              data-testid={`enrolled-connectors-list-${platformId}`}
+            >
+              <p className="text-[11.5px] font-semibold text-ink">
+                当前服务器已托管的 {platform.name} 连接器（{enrolled.length}）
+              </p>
+              <ul className="space-y-1.5">
+                {enrolled.map((conn) => (
+                  <li
+                    key={conn.connectorId}
+                    data-testid={`enrolled-connector-${conn.connectorId}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-main px-2.5 py-2 text-[11.5px]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-semibold text-ink">
+                        {conn.alias || conn.connectorId}
+                      </p>
+                      <p className="truncate font-mono text-[10.5px] text-ink-muted">
+                        {conn.connectorId} · 状态 {conn.state}
+                        {conn.lastTestStatus ? ` · 测试 ${conn.lastTestStatus}` : ''}
+                        {conn.keyFingerprint ? ` · 指纹 ${conn.keyFingerprint}` : ''}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={connectorActionId === conn.connectorId}
+                        data-testid={`test-connector-btn-${conn.connectorId}`}
+                        onClick={() => void handleTestConnector(conn.connectorId)}
+                      >
+                        <RefreshCw className="size-3" aria-hidden />
+                        测试连通
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={connectorActionId === conn.connectorId}
+                        data-testid={`revoke-connector-btn-${conn.connectorId}`}
+                        onClick={() => void handleDeleteConnector(conn.connectorId)}
+                      >
+                        <Trash2 className="size-3" aria-hidden />
+                        撤销删除
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </form>
       )}
     </div>

@@ -13,8 +13,8 @@ import {
   type QwenModel,
   type QwenRegion,
   type QwenUsage
-} from '../../shared/qwen'
-import { SseParser } from '../sseParser'
+} from '../../shared/qwen.ts'
+import { SseParser } from '../sseParser.ts'
 
 export const QWEN_FALLBACK_MODELS: QwenModel[] = QWEN_MODELS.map((model) => ({ ...model }))
 export const QWEN_CONNECT_TIMEOUT_MS = 45_000
