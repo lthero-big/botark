@@ -1,6 +1,7 @@
 package com.qybaihe.botark
 
 import com.qybaihe.botark.service.*
+import com.qybaihe.botark.ui.screens.selectedHub
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
@@ -14,6 +15,87 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LoopbackHubTest {
+    @Test fun clockSkew() = withServers { cmd ->
+        val url = cmd("start a")
+        for (offset in listOf(-800L, -5000L, 5000L, -120000L, 120000L)) {
+            val p = HubProfile("a", "work", "work", url)
+            val client = HubClient(HubState(p), http, "0.27.0", { System.currentTimeMillis() + offset }) {}
+            val ticket = cmd("pair a work")
+            if (offset in -60000..60000) {
+                client.pair(ticket)
+                val grant = client.state.grant!!
+                client.sync()
+                assertEquals(grant, client.state.grant)
+                val stale = client.state.copy(grant = grant.copy(token = "stale"))
+                val refreshed = HubClient(stale, http, "0.27.0", { System.currentTimeMillis() + offset }) {}
+                refreshed.sync()
+                assertNotEquals(grant.token, refreshed.state.grant!!.token)
+            } else {
+                assertThrows(ClockSkew::class.java) { client.pair(ticket) }
+                assertNull(client.state.grant)
+            }
+        }
+    }
+
+    @Test fun enforceIssuedLifetimeAndSingleUsePairing() = withServers { cmd ->
+        val url = cmd("start a 0.27.0 900001")
+        val profile = HubProfile("a", "one", "one", url)
+        val client = HubClient(HubState(profile), http, "0.27.0") {}
+        val ticket = cmd("pair a one")
+        assertThrows(IllegalArgumentException::class.java) { client.pair(ticket) }
+        assertNull(client.state.grant)
+        assertThrows(InvalidPairing::class.java) { client.pair(ticket) }
+    }
+
+    @Test fun resumePairedSession() = verifySession("start a")
+    @Test fun resumeShortenedSession() = verifySession("start a 0.27.0 840000")
+
+    private fun verifySession(start: String) = withServers { cmd ->
+        val url = cmd(start)
+        val profile = HubProfile("a", "one", "one", url)
+        var saved = ""
+        fun restore(state: HubState) = HubClient(state, http, "0.27.0") { saved = Json.encodeToString(it) }
+        val a = restore(HubState(profile))
+        a.pair(cmd("pair a one"))
+        val grant = a.state.grant!!
+        assertTrue(a.setWorkspace(null))
+        a.sync()
+        a.listen(null, events::offer).use { await(StreamSignal.PONG) }
+        a.create()
+        a.listen(room, events::offer).use { await(StreamSignal.PONG) }
+        val clients = listOf(restore(Json.decodeFromString(saved)))
+        assertNull(selectedHub(clients, "other::one"))
+        val resumed = checkNotNull(selectedHub(clients, profile.key))
+        resumed.sync()
+        assertEquals(grant, resumed.state.grant)
+        resumed.enqueue(room, "retry")
+        resumed.listen(null, events::offer).use {
+            await(StreamSignal.PONG)
+            cmd("disconnect a")
+            await(StreamSignal.DISCONNECTED)
+        }
+        assertEquals(grant, resumed.state.grant)
+        assertEquals(1, resumed.state.queue.size)
+        resumed.listen(null, events::offer).use {
+            await(StreamSignal.PONG)
+            cmd("stop a")
+            await(StreamSignal.DISCONNECTED)
+        }
+        assertThrows(IOException::class.java) { resumed.sync() }
+        assertEquals(grant, resumed.state.grant)
+        assertEquals(1, resumed.state.queue.size)
+        assertEquals(url, cmd(start))
+        http.http.connectionPool.evictAll()
+        resumed.sync(room)
+        assertEquals(listOf("retry"), resumed.texts())
+        resumed.listen(room, events::offer).use {
+            await(StreamSignal.PONG)
+            cmd("revoke a ${grant.deviceId}")
+            await(StreamSignal.DEVICE_REVOKED)
+        }
+        assertNull(Json.decodeFromString<HubState>(saved).grant)
+    }
+
     private val http = HttpsHub()
     private val room = "room"
     private val events = LinkedBlockingQueue<StreamSignal>()

@@ -33,6 +33,7 @@ class WorkspaceTest {
                 "health" -> {
                     put("hubId", "hub")
                     put("protocolVersion", PROTOCOL)
+                    put("serverTimeMs", now)
                     put("minClientVersion", "0.27.0")
                     if (supported) putJsonArray("capabilities") { add(WORKSPACE_CAPABILITY) }
                 }

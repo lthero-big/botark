@@ -81,7 +81,7 @@ internal class HubStream(
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
         end(webSocket, when (code) {
-            4401 -> if (reason == "token_expired") StreamSignal.DISCONNECTED else StreamSignal.DEVICE_REVOKED
+            4401 -> if (reason == "device_revoked") StreamSignal.DEVICE_REVOKED else StreamSignal.DISCONNECTED
             4403 -> StreamSignal.MEMBERSHIP_REVOKED
             else -> StreamSignal.DISCONNECTED
         })

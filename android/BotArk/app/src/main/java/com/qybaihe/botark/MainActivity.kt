@@ -70,7 +70,6 @@ import com.qybaihe.botark.ui.screens.ApprovalsScreen
 import com.qybaihe.botark.ui.screens.BotListScreen
 import com.qybaihe.botark.ui.screens.ChatScreen
 import com.qybaihe.botark.ui.screens.CreateRoomSheet
-import com.qybaihe.botark.ui.screens.QRScannerSheet
 import com.qybaihe.botark.ui.screens.RoomChatScreen
 import com.qybaihe.botark.ui.screens.RoomsScreen
 import com.qybaihe.botark.ui.screens.StandaloneWebScreen
@@ -78,6 +77,8 @@ import com.qybaihe.botark.ui.screens.SyncSettingsScreen
 import com.qybaihe.botark.ui.theme.ArkColors
 import com.qybaihe.botark.ui.theme.ArkMonoFamily
 import com.qybaihe.botark.ui.theme.ArkSansFamily
+import androidx.compose.ui.tooling.preview.Preview
+import com.qybaihe.botark.viewmodel.BotArkUiState
 import com.qybaihe.botark.ui.theme.BotArkTheme
 import com.qybaihe.botark.viewmodel.BotArkViewModel
 
@@ -86,6 +87,12 @@ enum class MainTab(val label: String, val icon: ImageVector) {
     ROOMS(tr("协作群"), Icons.Rounded.Groups),
     APPROVALS(tr("审批"), Icons.Rounded.VerifiedUser),
     SYNC(tr("同步"), Icons.Rounded.Sensors)
+}
+
+
+internal object ServerEntry {
+    val tab = MainTab.SYNC
+    const val expandPanel = true
 }
 
 class MainActivity : ComponentActivity() {
@@ -309,10 +316,14 @@ private fun BotArkRoot(
             } }
         )
     }
+    var expandHub by remember { mutableStateOf(false) }
     var currentTab by remember { mutableStateOf(MainTab.CHATS) }
     var activeBotId by remember { mutableStateOf<String?>(null) }
     var activeRoomId by remember { mutableStateOf<String?>(null) }
-    var showScanner by remember { mutableStateOf(false) }
+    val connectServer: () -> Unit = {
+        expandHub = ServerEntry.expandPanel
+        currentTab = ServerEntry.tab
+    }
     var showCreateRoom by remember { mutableStateOf(false) }
     var showAddHermes by remember { mutableStateOf(false) }
     var showAddPicker by remember { mutableStateOf(false) }
@@ -399,9 +410,10 @@ private fun BotArkRoot(
         } else {
             when (currentTab) {
                 MainTab.CHATS -> BotListScreen(
+                    hasHub = if (state.snapshot.bots.isEmpty()) hasSavedHub() else null,
+                    onConnectServer = connectServer,
                     state = state,
                     onOpenBot = { activeBotId = it },
-                    onOpenScanner = { showScanner = true },
                     onOpenAddPicker = { showAddPicker = true },
                     onPickPlatform = handlePickPlatform,
                     onReconnect = { viewModel.reconnectDesktop() },
@@ -415,7 +427,7 @@ private fun BotArkRoot(
                 MainTab.ROOMS -> RoomsScreen(
                     state = state,
                     onOpenRoom = { activeRoomId = it },
-                    onOpenScanner = { showScanner = true },
+                    onConnectServer = connectServer,
                     onReconnect = { viewModel.reconnectDesktop() },
                     onOpenCreateRoom = { showCreateRoom = true },
                     onOpenBot = { botId ->
@@ -432,8 +444,8 @@ private fun BotArkRoot(
                     onSubmitSecret = { decision, option, value, scope -> viewModel.decideDecision(decision, option, value, scope) }
                 )
                 MainTab.SYNC -> SyncSettingsScreen(
+                    expandHub = expandHub,
                     state = state,
-                    onOpenScanner = { showScanner = true },
                     onReconnect = { viewModel.reconnectDesktop() },
                     onUnpair = { viewModel.unpairDesktop() },
                     onOpenAddHermes = { showAddHermes = true },
@@ -458,6 +470,7 @@ private fun BotArkRoot(
                 onSelect = { tab ->
                     activeBotId = null
                     activeRoomId = null
+                    expandHub = false
                     currentTab = tab
                 }
             )
@@ -465,17 +478,6 @@ private fun BotArkRoot(
         SnackbarHost(
             hostState = commandSnackbar,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (activeBotId == null && activeRoomId == null) 72.dp else 0.dp)
-        )
-    }
-
-    if (showScanner) {
-        QRScannerSheet(
-            pairingBusy = state.pairingBusy,
-            lastError = state.lastError,
-            onPair = { uri ->
-                viewModel.pair(uri) { showScanner = false }
-            },
-            onDismiss = { showScanner = false }
         )
     }
 
@@ -514,7 +516,6 @@ private fun BotArkRoot(
     if (showAddPicker) {
         AddBotPickerSheet(
             onPickPlatform = handlePickPlatform,
-            onOpenScanner = { showScanner = true },
             onDismiss = { showAddPicker = false }
         )
     }
@@ -527,7 +528,6 @@ private fun BotArkRoot(
                 currentTab = MainTab.CHATS
                 activeBotId = created.id
             },
-            onSwitchToQR = { showScanner = true },
             onDismiss = { pendingWebPlatform = null }
         )
     }
@@ -601,6 +601,33 @@ private fun FloatingObsidianDock(
                         maxLines = 1
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun hasSavedHub(): Boolean? {
+    val context = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    return androidx.compose.runtime.produceState<Boolean?>(null, context) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.qybaihe.botark.service.SecureVault(context).prefs.all.keys.any { it.startsWith("hub:") }
+        }
+    }.value
+}
+
+@Preview(widthDp = 375, heightDp = 812, locale = "zh")
+@Preview(widthDp = 390, heightDp = 844, locale = "zh")
+@Composable
+private fun FirstLaunchPreview() {
+    BotArkTheme(darkTheme = false) {
+        Box(Modifier.fillMaxSize()) {
+            BotListScreen(
+                hasHub = false, onConnectServer = {}, state = BotArkUiState(), onOpenBot = {},
+                onOpenAddPicker = {}, onPickPlatform = {}, onReconnect = {}
+            )
+            Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)) {
+                FloatingObsidianDock(MainTab.CHATS, 0) {}
             }
         }
     }
