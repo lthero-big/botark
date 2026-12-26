@@ -1,0 +1,448 @@
+//! Authoritative Orthogonal Bot Availability State Machine (exact port of `botAvailability.ts`).
+//!
+//! Separates:
+//! 1. Platform Tier (`T1|T2|T3|T4`) & Effective Execution Locality (`hub_cloud_connector`,
+//!    `hub_private_gateway`, `desktop_local_node`)
+//! 2. Real Provider Auth / Connector State (`unauthenticated | authenticated | expired | revoked | error`)
+//! 3. Desktop Execution Node Health & Heartbeat Freshness (evaluated ONLY for `desktop_local_node`)
+
+use crate::crypto::now_ms;
+use crate::models::{CloudConnectorPublicView, HubBotDirectoryItem, HubExecutionNodeStatus};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS: i64 = 90_000;
+const MAX_FUTURE_HEARTBEAT_SKEW_MS: i64 = 60_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotAvailabilityInput {
+    pub provider_id: String,
+    pub tier: Option<String>,
+    pub locality: Option<String>,
+    pub provider_auth_state: String,
+    pub official_oauth_verified: Option<bool>,
+    pub node_health: Option<String>,
+    pub node_id: Option<String>,
+    pub node_display_name: Option<String>,
+    pub node_offline_reason: Option<String>,
+    pub last_heartbeat_at_ms: Option<i64>,
+    pub heartbeat_timeout_ms: Option<i64>,
+    pub now_ms: Option<i64>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotAvailabilityResolution {
+    pub state: String,
+    pub provider_id: String,
+    pub tier: String,
+    pub effective_locality: String,
+    pub provider_auth_state: String,
+    pub node_health: String,
+    pub heartbeat_fresh: Option<bool>,
+    pub local_node_independent: bool,
+    pub is_available: bool,
+    pub is_healthy_normal: bool,
+    pub label: String,
+    pub compact_label: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    pub recovery_action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub official_web_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_at_ms: Option<i64>,
+}
+
+pub fn get_official_web_fallback_url(provider_id: &str) -> Option<&'static str> {
+    match provider_id.trim().to_ascii_lowercase().as_str() {
+        "grok" => Some("https://x.ai/bot"),
+        "meta-muse" => Some("https://muse.ai/"),
+        "dot" => Some("https://chatgpt.com/dots"),
+        "codex" => Some("https://chatgpt.com/codex"),
+        "gemini" => Some("https://aistudio.google.com/apikey"),
+        "gemini-web" => Some("https://gemini.google.com/app"),
+        "antigravity" => Some("https://antigravity.google.com/"),
+        "qwen" => Some("https://dashscope.console.aliyun.com/"),
+        "doubao" => Some("https://ark.volcengine.com/"),
+        "hark" => Some("https://app.hark.com/"),
+        "cue" => Some("https://cue.im/"),
+        "today" => Some("https://today.ai/"),
+        "orca" => Some("https://orca.dev/docs/bots"),
+        _ => None,
+    }
+}
+
+pub fn resolve_platform_tier(provider_id: &str, override_tier: Option<&str>) -> &'static str {
+    if let Some(ov) = override_tier {
+        match ov {
+            "T1" => return "T1",
+            "T2" => return "T2",
+            "T3" => return "T3",
+            "T4" => return "T4",
+            _ => {}
+        }
+    }
+    match provider_id.trim().to_ascii_lowercase().as_str() {
+        "gemini" | "qwen" | "doubao" => "T1",
+        "grok" | "cue" | "dot" | "codex" => "T2",
+        "hermes" | "ds-bot" => "T3",
+        _ => "T4",
+    }
+}
+
+pub fn resolve_effective_locality(
+    tier: &str,
+    locality: Option<&str>,
+    official_oauth_verified: bool,
+) -> &'static str {
+    if locality == Some("desktop_local_node") {
+        return "desktop_local_node";
+    }
+    match tier {
+        "T4" => "desktop_local_node",
+        "T2" => {
+            if official_oauth_verified
+                && matches!(locality, Some("hub_cloud_connector") | Some("cloud_bot"))
+            {
+                "hub_cloud_connector"
+            } else {
+                "desktop_local_node"
+            }
+        }
+        "T3" => {
+            if locality == Some("hub_cloud_connector") {
+                "hub_cloud_connector"
+            } else {
+                "hub_private_gateway"
+            }
+        }
+        _ => "hub_cloud_connector",
+    }
+}
+
+pub fn resolve_bot_availability(input: &BotAvailabilityInput) -> BotAvailabilityResolution {
+    let provider_id = input.provider_id.trim().to_ascii_lowercase();
+    let tier = resolve_platform_tier(&provider_id, input.tier.as_deref());
+    let effective_locality = resolve_effective_locality(
+        tier,
+        input.locality.as_deref(),
+        input.official_oauth_verified.unwrap_or(false),
+    );
+    let is_cloud = effective_locality != "desktop_local_node";
+    let node_health = input
+        .node_health
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string());
+    let now = input.now_ms.unwrap_or_else(now_ms);
+    let timeout_ms = input
+        .heartbeat_timeout_ms
+        .unwrap_or(DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS)
+        .max(1_000);
+    let official_web_url = get_official_web_fallback_url(&provider_id).map(|s| s.to_string());
+
+    let heartbeat_fresh = if is_cloud {
+        None
+    } else if let Some(hb) = input.last_heartbeat_at_ms {
+        Some(now - hb <= timeout_ms && hb - now <= MAX_FUTURE_HEARTBEAT_SKEW_MS)
+    } else {
+        Some(node_health == "online")
+    };
+
+    let make = |state: &str,
+                is_available: bool,
+                is_healthy_normal: bool,
+                label: &str,
+                compact_label: &str,
+                detail: String,
+                error_code: Option<String>,
+                recovery_action: &str,
+                recovery_label: Option<&str>,
+                recovery_hint: Option<&str>| BotAvailabilityResolution {
+        state: state.to_string(),
+        provider_id: provider_id.clone(),
+        tier: tier.to_string(),
+        effective_locality: effective_locality.to_string(),
+        provider_auth_state: input.provider_auth_state.clone(),
+        node_health: node_health.clone(),
+        heartbeat_fresh,
+        local_node_independent: is_cloud,
+        is_available,
+        is_healthy_normal,
+        label: label.to_string(),
+        compact_label: compact_label.to_string(),
+        detail,
+        error_code,
+        recovery_action: recovery_action.to_string(),
+        recovery_label: recovery_label.map(|s| s.to_string()),
+        recovery_hint: recovery_hint.map(|s| s.to_string()),
+        official_web_url: official_web_url.clone(),
+        node_id: input.node_id.clone(),
+        node_display_name: input.node_display_name.clone(),
+        last_heartbeat_at_ms: input.last_heartbeat_at_ms,
+    };
+
+    if input.provider_auth_state == "revoked" {
+        return make(
+            "revoked",
+            false,
+            false,
+            "已撤销",
+            "已撤销",
+            input
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "该平台连接器或账号授权已被撤销，需要重新完成授权后才能继续使用。".to_string()),
+            Some(
+                input
+                    .error_code
+                    .clone()
+                    .unwrap_or_else(|| "PROVIDER_AUTH_REVOKED".to_string()),
+            ),
+            "reauthorize",
+            Some("重新授权"),
+            Some(if is_cloud {
+                "在连接器面板重新录入有效 API Key / 网关令牌并测试连通。"
+            } else {
+                "在桌面端重新登录该平台账号并确认本地执行节点在线。"
+            }),
+        );
+    }
+
+    if input.provider_auth_state == "error" || input.provider_auth_state == "expired" {
+        let is_expired = input.provider_auth_state == "expired";
+        return make(
+            "degraded_error",
+            false,
+            false,
+            if is_expired { "授权已过期" } else { "连接异常" },
+            if is_expired { "授权过期" } else { "连接异常" },
+            input.error_message.clone().unwrap_or_else(|| {
+                if is_expired {
+                    "平台登录态或云端凭据已过期，请刷新或重新授权。".to_string()
+                } else {
+                    "平台连接器测试或调用失败，请检查凭据、网关地址与网络连通性。".to_string()
+                }
+            }),
+            Some(input.error_code.clone().unwrap_or_else(|| {
+                if is_expired {
+                    "PROVIDER_AUTH_EXPIRED".to_string()
+                } else {
+                    "PROVIDER_CONNECTION_ERROR".to_string()
+                }
+            })),
+            if is_expired { "reauthorize" } else { "retry" },
+            Some(if is_expired { "重新授权" } else { "诊断并重试" }),
+            Some(if is_cloud {
+                "检查 API Key / 网关地址并点击「测试连通」，或撤销后重新录入。"
+            } else {
+                "在桌面执行节点重新登录原生会话，或临时打开官方网页继续对话。"
+            }),
+        );
+    }
+
+    if input.provider_auth_state == "unauthenticated" {
+        return make(
+            "unconnected",
+            false,
+            false,
+            "未连接",
+            "未连接",
+            if is_cloud {
+                "尚未在中央服务器配置有效云端连接器，录入并验证凭据后即可使用。".to_string()
+            } else {
+                "尚未在已授权桌面执行节点登录真实账号（不上传本地 Cookie/私钥）。".to_string()
+            },
+            None,
+            "configure",
+            Some(if is_cloud { "配置连接器" } else { "去桌面端登录" }),
+            Some(if is_cloud {
+                "录入该平台的 API Key 或私网网关令牌并执行连通测试。"
+            } else {
+                "打开桌面端 BotArk 完成真实账号登录后即可接入，也可先打开官方原生网页。"
+            }),
+        );
+    }
+
+    if is_cloud {
+        let is_gateway = effective_locality == "hub_private_gateway";
+        return make(
+            "cloud_ready",
+            true,
+            true,
+            "云端可用",
+            if is_gateway { "云端网关" } else { "云端可用" },
+            if is_gateway {
+                "已通过中央服务器私网网关授权就绪，桌面离线时仍可独立对话。".to_string()
+            } else {
+                "已通过中央服务器云端连接器授权就绪，不受本地桌面节点离线影响。".to_string()
+            },
+            None,
+            "none",
+            None,
+            None,
+        );
+    }
+
+    if node_health == "degraded" {
+        return make(
+            "degraded_error",
+            false,
+            false,
+            "节点异常",
+            "节点异常",
+            input
+                .error_message
+                .clone()
+                .or_else(|| input.node_offline_reason.clone())
+                .unwrap_or_else(|| "对应桌面执行节点处于异常降级状态，请检查桌面客户端日志后重试。".to_string()),
+            Some(
+                input
+                    .error_code
+                    .clone()
+                    .unwrap_or_else(|| "EXECUTION_NODE_DEGRADED".to_string()),
+            ),
+            "start_desktop_node",
+            Some("检查桌面节点"),
+            Some("重启桌面端 BotArk 或检查本机执行节点状态，也可打开官方网页回退。"),
+        );
+    }
+
+    if node_health == "online" && heartbeat_fresh == Some(true) {
+        let detail = match &input.node_display_name {
+            Some(name) => format!("已授权并连接桌面执行节点「{}」，心跳正常。", name),
+            None => "已授权并连接桌面执行节点，心跳正常。".to_string(),
+        };
+        return make(
+            "local_online",
+            true,
+            true,
+            "本机在线",
+            "本机在线",
+            detail,
+            None,
+            "none",
+            None,
+            None,
+        );
+    }
+
+    let is_hb_timeout = node_health == "online" && heartbeat_fresh == Some(false);
+    let node_label = input
+        .node_display_name
+        .as_ref()
+        .map(|n| format!("「{}」", n))
+        .unwrap_or_default();
+    let detail = if is_hb_timeout {
+        format!("桌面执行节点{}心跳已超时，暂无法路由原生会话。", node_label)
+    } else {
+        input.node_offline_reason.clone().unwrap_or_else(|| {
+            format!(
+                "该平台依赖已授权桌面执行节点{}，当前节点离线，请启动桌面端 BotArk 恢复。",
+                node_label
+            )
+        })
+    };
+    make(
+        "waiting_local_node",
+        false,
+        false,
+        "等待本地节点",
+        "等待本地节点",
+        detail,
+        Some(input.error_code.clone().unwrap_or_else(|| {
+            if is_hb_timeout {
+                "NODE_HEARTBEAT_TIMEOUT".to_string()
+            } else {
+                "EXECUTION_NODE_OFFLINE".to_string()
+            }
+        })),
+        "start_desktop_node",
+        Some("启动桌面节点"),
+        Some("打开并保持桌面端 BotArk 在线以恢复原生执行，或点击打开官方网页进行临时回退。"),
+    )
+}
+
+pub fn resolve_hub_bot_availability(
+    bot: &HubBotDirectoryItem,
+    nodes: &[HubExecutionNodeStatus],
+    connector: Option<&CloudConnectorPublicView>,
+    now: i64,
+) -> BotAvailabilityResolution {
+    let tier = resolve_platform_tier(&bot.provider_id, None);
+    let matched_node = bot
+        .execution_node_id
+        .as_deref()
+        .and_then(|nid| nodes.iter().find(|n| n.node_id == nid))
+        .or_else(|| {
+            nodes
+                .iter()
+                .find(|n| n.exposed_bot_keys.iter().any(|k| k == &bot.route_key))
+        });
+
+    let (provider_auth_state, error_code) = if let Some(conn) = connector {
+        if conn.revoked {
+            ("revoked", Some("CONNECTOR_REVOKED".to_string()))
+        } else if conn.last_test_status == "failed" || conn.state == "error" {
+            (
+                "error",
+                Some(
+                    conn.last_test_error_code
+                        .clone()
+                        .unwrap_or_else(|| "CONNECTOR_TEST_FAILED".to_string()),
+                ),
+            )
+        } else if conn.has_credential || conn.state == "ready" {
+            ("authenticated", None)
+        } else {
+            ("unauthenticated", None)
+        }
+    } else if !bot.enabled {
+        ("revoked", Some("BOT_DISABLED".to_string()))
+    } else if bot.online_status == "error" {
+        ("error", Some("BOT_PROVIDER_ERROR".to_string()))
+    } else if tier == "T2" && bot.locality == "cloud_bot" {
+        ("unauthenticated", None)
+    } else if bot.locality == "desktop_local_node"
+        && bot.online_status == "offline"
+        && matched_node.is_none()
+    {
+        ("unauthenticated", None)
+    } else {
+        ("authenticated", None)
+    };
+
+    resolve_bot_availability(&BotAvailabilityInput {
+        provider_id: bot.provider_id.clone(),
+        tier: Some(tier.to_string()),
+        locality: Some(bot.locality.clone()),
+        provider_auth_state: provider_auth_state.to_string(),
+        official_oauth_verified: Some(false),
+        node_health: Some(
+            matched_node
+                .map(|n| n.status.clone())
+                .unwrap_or_else(|| "offline".to_string()),
+        ),
+        node_id: matched_node
+            .map(|n| n.node_id.clone())
+            .or_else(|| bot.execution_node_id.clone()),
+        node_display_name: matched_node.map(|n| n.display_name.clone()),
+        node_offline_reason: matched_node.and_then(|n| n.offline_reason.clone()),
+        last_heartbeat_at_ms: matched_node.map(|n| n.last_heartbeat_at_ms),
+        heartbeat_timeout_ms: Some(DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS),
+        now_ms: Some(now),
+        error_code,
+        error_message: None,
+    })
+}
