@@ -65,11 +65,14 @@ impl HubError {
 
     /// Formats the wire JSON payload, enforcing uniform opaque 401 UNAUTHORIZED
     /// on authentication failures (matching TS `httpServer.ts` / `userAuth.ts`)
-    /// while preserving explicit `URL_TOKEN_FORBIDDEN` and `REPLAY_DETECTED` codes.
+    /// while preserving explicit `URL_TOKEN_FORBIDDEN`, `REPLAY_DETECTED`,
+    /// `SIGNATURE_INVALID`, and `UPSTREAM_HTTP_401` contract codes.
     pub fn to_wire_json(&self) -> (StatusCode, Value) {
         if self.status == StatusCode::UNAUTHORIZED
             && self.code != "URL_TOKEN_FORBIDDEN"
             && self.code != "REPLAY_DETECTED"
+            && self.code != "SIGNATURE_INVALID"
+            && self.code != "UPSTREAM_HTTP_401"
         {
             return (
                 StatusCode::UNAUTHORIZED,

@@ -4,17 +4,24 @@
 
 use crate::availability::resolve_hub_bot_availability;
 use crate::connectors::{
-    get_catalog_entry, invoke_connector_upstream, list_connector_catalog, probe_connector_upstream,
-    sanitize_upstream_error, CloudConnectorTestResult, ConnectorRunChunk, EnrollConnectorInput,
+    fetch_t1_provider_models, get_catalog_entry, invoke_connector_upstream_full,
+    list_connector_catalog, probe_connector_upstream, sanitize_upstream_error,
+    CloudConnectorTestResult, ConnectorRunChunk, EnrollConnectorInput, FetchProviderModelsInput,
+    UpdateConnectorConfigInput,
 };
+use crate::context_governance::{build_bidirectional_contracts_payload, CorrectRoomMemoryInput};
 use crate::crypto::{now_ms, random_hex, safe_equal_str};
-use crate::delegation::{ControlledDelegationInput, DelegateParallelInput, DelegationEngine};
+use crate::delegation::{
+    AutonomousFriendDmInput, ControlledDelegationInput, DelegateParallelInput, DelegationEngine,
+};
 use crate::error::{HubError, HubResult};
 use crate::hub_state::{HubEngine, WsOutgoingSignal};
-use crate::models::{BotRouteTuple, DeviceGrantView, MessageVisibility, RequestContext};
+use crate::models::{
+    BotRouteTuple, DeviceGrantView, MessageVisibility, OfflineQueueReplayItem, RequestContext,
+};
 use crate::security::{
-    assert_no_auth_payload_secrets, assert_no_url_query_token, resolve_allowed_cors_origin,
-    CORS_ALLOWED_HEADERS, CORS_ALLOWED_METHODS,
+    assert_no_auth_payload_secrets, assert_no_local_credential_upload, assert_no_url_query_token,
+    resolve_allowed_cors_origin, CORS_ALLOWED_HEADERS, CORS_ALLOWED_METHODS,
 };
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -134,6 +141,18 @@ pub fn build_router(state: AppState) -> Router {
             "/api/hub/v1/conversations/{conversation_id}/cursor",
             post(handle_ack_cursor),
         )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/context-preview",
+            get(handle_conv_context_preview),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/memory",
+            get(handle_get_conv_memory).patch(handle_patch_conv_memory),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/offline-replay",
+            post(handle_offline_replay),
+        )
         .route("/api/hub/v1/events", get(handle_pull_global_events))
         .route("/api/hub/v1/messages/search", get(handle_global_search_messages))
         .route("/api/hub/v1/audit", get(handle_list_audit))
@@ -184,6 +203,14 @@ pub fn build_router(state: AppState) -> Router {
             get(handle_get_connector).delete(handle_revoke_connector),
         )
         .route(
+            "/api/hub/v1/connectors/{target}/models",
+            post(handle_connector_or_provider_models),
+        )
+        .route(
+            "/api/hub/v1/connectors/{connector_id}/config",
+            patch(handle_update_connector_config),
+        )
+        .route(
             "/api/hub/v1/connectors/{connector_id}/test",
             post(handle_test_connector),
         )
@@ -191,6 +218,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/hub/v1/connector-runs/{request_id}/chunks/{chunk_id}",
             get(handle_get_run_chunk),
+        )
+        .route(
+            "/api/hub/v1/adapters/bidirectional-contracts",
+            get(handle_adapters_bidirectional_contracts),
         )
         // Delegations, Approvals & Autonomous Parallel Friend Tools
         .route(
@@ -202,6 +233,14 @@ pub fn build_router(state: AppState) -> Router {
             post(handle_decide_approval),
         )
         .route("/api/hub/v1/friends/discover", get(handle_friends_discover))
+        .route(
+            "/api/hub/v1/friends/relationships",
+            get(handle_friends_relationships_get).patch(handle_friends_relationships_patch),
+        )
+        .route(
+            "/api/hub/v1/friends/autonomous-dm",
+            post(handle_friends_autonomous_dm),
+        )
         .route(
             "/api/hub/v1/friends/delegate-parallel",
             post(handle_friends_delegate_parallel),
@@ -1359,9 +1398,10 @@ async fn handle_post_message(
     let mentions: Option<Vec<BotRouteTuple>> = obj
         .get("mentions")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let (msg, dup, receipts) = state.hub.post_message(
+    let (msg, dup, receipts) = state.hub.post_message_with_id(
         &ctx,
         &conversation_id,
+        obj.get("messageId").and_then(|v| v.as_str()),
         obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
         obj.get("threadId").and_then(|v| v.as_str()).map(String::from),
         obj.get("parentMessageId")
@@ -1807,6 +1847,7 @@ async fn handle_report_node(
         header_str(&headers, "x-hub-client-seq"),
     )?;
     let obj = parse_json_object(body)?;
+    assert_no_local_credential_upload(&obj)?;
     let keys = obj
         .get("exposedBotKeys")
         .and_then(|v| v.as_array())
@@ -1905,11 +1946,223 @@ async fn handle_enroll_connector(
         header_str(&headers, "x-hub-client-seq"),
     )?;
     let obj = parse_json_object(body)?;
-    let input: EnrollConnectorInput = serde_json::from_value(obj)
+    assert_no_local_credential_upload(&obj)?;
+    let header_idem = idempotency_key_from(&headers, &obj);
+    let mut input: EnrollConnectorInput = serde_json::from_value(obj)
         .map_err(|e| HubError::invalid_input(format!("Invalid connector payload: {}", e)))?;
-    let connector = state.hub.enroll_connector(&ctx, &input)?;
+    if input
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        input.idempotency_key = header_idem;
+    }
+    let (connector, conversation_id) = state.hub.enroll_connector_with_conversation(&ctx, &input)?;
+    let mut resp = json!({ "ok": true, "connector": connector });
+    if let Some(cid) = conversation_id {
+        resp["conversationId"] = json!(cid);
+    }
+    Ok(json_ok(StatusCode::CREATED, resp))
+}
+
+async fn handle_connector_or_provider_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = match body {
+        Some(Json(v)) if v.is_object() => v,
+        None => json!({}),
+        _ => return Err(HubError::invalid_input("Request body must be a JSON object")),
+    };
+    assert_no_local_credential_upload(&obj)?;
+    let mut input: FetchProviderModelsInput = serde_json::from_value(obj)
+        .map_err(|e| HubError::invalid_input(format!("Invalid models request payload: {}", e)))?;
+
+    let is_provider_route = matches!(target.as_str(), "gemini" | "qwen" | "doubao");
+    if is_provider_route {
+        input.provider_id = Some(target);
+    } else {
+        input.connector_id = Some(target);
+    }
+
+    if let Some(Value::Object(ref cfg_map)) = input.config {
+        if cfg_map.contains_key("apiKey") || cfg_map.contains_key("token") {
+            return Err(HubError::invalid_input(
+                "Sensitive credentials (apiKey/token) must be placed in `secret`, never inside `config`",
+            ));
+        }
+    }
+
+    let secret_obj = input.secret.as_ref().and_then(|v| v.as_object());
+    let config_obj = input.config.as_ref().and_then(|v| v.as_object());
+    let raw_draft_key = secret_obj
+        .and_then(|m| m.get("apiKey"))
+        .and_then(|v| v.as_str())
+        .or(input.api_key.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let raw_base_url = config_obj
+        .and_then(|m| m.get("baseUrl"))
+        .and_then(|v| v.as_str())
+        .or(input.base_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let raw_region = config_obj
+        .and_then(|m| m.get("region"))
+        .and_then(|v| v.as_str())
+        .or(input.region.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let raw_model = config_obj
+        .and_then(|m| m.get("model"))
+        .and_then(|v| v.as_str())
+        .or(input.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let raw_loopback_override = config_obj
+        .and_then(|m| m.get("loopbackEndpointOverride"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let connector_id_opt = input
+        .connector_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let opened = if let Some(ref cid) = connector_id_opt {
+        let inner = state.hub.inner.read().unwrap();
+        Some(inner.vault.open_secret_for_execution(
+            &ctx.tenant_id,
+            cid,
+            Some(&ctx.actor_id),
+            Some(&ctx.account_id),
+            false,
+            None,
+        )?)
+    } else {
+        None
+    };
+
+    let provider_id = opened
+        .as_ref()
+        .map(|(v, _, _, _)| v.provider_id.clone())
+        .or_else(|| input.provider_id.clone())
+        .unwrap_or_else(|| "gemini".to_string());
+
+    let (api_key, using_saved_key) = if let Some(ref dk) = raw_draft_key {
+        let valid = {
+            let inner = state.hub.inner.read().unwrap();
+            inner
+                .vault
+                .validate_draft_secret(Some(dk), &format!("{} apiKey", provider_id))?
+        };
+        (valid, false)
+    } else if let Some((_, _, ref sec, _)) = opened {
+        let saved = sec.api_key.clone().ok_or_else(|| {
+            HubError::invalid_input(format!(
+                "请提供 {} API Key 或指定已保存的连接器 ID",
+                provider_id
+            ))
+        })?;
+        (saved, true)
+    } else {
+        return Err(HubError::invalid_input(format!(
+            "请提供 {} API Key 或指定已保存的连接器 ID",
+            provider_id
+        )));
+    };
+
+    let stored_base_url = opened
+        .as_ref()
+        .and_then(|(_, cfg, _, _)| cfg.base_url.clone());
+    let effective_region = raw_region.or_else(|| {
+        opened
+            .as_ref()
+            .and_then(|(_, cfg, _, _)| cfg.region.clone())
+    });
+    let effective_model = raw_model.or_else(|| {
+        opened
+            .as_ref()
+            .and_then(|(_, cfg, _, _)| cfg.model.clone())
+    });
+    let effective_loopback = raw_loopback_override.or_else(|| {
+        opened
+            .as_ref()
+            .and_then(|(_, cfg, _, _)| cfg.loopback_endpoint_override.clone())
+    });
+
+    let result = fetch_t1_provider_models(
+        &provider_id,
+        opened.as_ref().map(|(v, _, _, _)| v.connector_id.as_str()),
+        &api_key,
+        raw_base_url.as_deref(),
+        stored_base_url.as_deref(),
+        using_saved_key,
+        effective_region.as_deref(),
+        effective_model.as_deref(),
+        effective_loopback.as_deref(),
+        state.hub.config.allow_loopback_connectors,
+    )
+    .await?;
+
+    if let Some((ref v, _, _, _)) = opened {
+        if using_saved_key && !result.models.is_empty() {
+            let _ = state
+                .hub
+                .save_connector_models_cache(&ctx, &v.connector_id, &result.models);
+        }
+    }
+
+    let mut payload = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+    if let Some(m) = payload.as_object_mut() {
+        m.insert("ok".into(), Value::Bool(true));
+    }
+    Ok(json_ok(StatusCode::OK, payload))
+}
+
+async fn handle_update_connector_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(connector_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    assert_no_local_credential_upload(&obj)?;
+    let input: UpdateConnectorConfigInput = serde_json::from_value(obj)
+        .map_err(|e| HubError::invalid_input(format!("Invalid connector config update: {}", e)))?;
+    let connector = state
+        .hub
+        .update_connector_config(&ctx, &connector_id, &input)?;
     Ok(json_ok(
-        StatusCode::CREATED,
+        StatusCode::OK,
         json!({ "ok": true, "connector": connector }),
     ))
 }
@@ -1983,9 +2236,12 @@ async fn handle_test_connector(
     let latency = (now_ms() - start).max(0);
 
     let result = match probe {
-        Ok(model_count) => {
+        Ok((model_count, fetched_models)) => {
             let updated = {
                 let mut inner = state.hub.inner.write().unwrap();
+                if let Some(ref fm) = fetched_models {
+                    let _ = inner.vault.save_models_cache(&ctx, &connector_id, fm);
+                }
                 let u = inner.vault.record_test_result(&ctx, &connector_id, true, None)?;
                 let _ = state.hub.storage.save_connectors_vault(&inner.vault.to_snapshot());
                 u
@@ -1996,6 +2252,7 @@ async fn handle_test_connector(
                 latency_ms: latency,
                 error_code: None,
                 model_count,
+                models: fetched_models,
             }
         }
         Err(err_msg) => {
@@ -2014,6 +2271,7 @@ async fn handle_test_connector(
                 latency_ms: latency,
                 error_code: Some(code),
                 model_count: None,
+                models: None,
             }
         }
     };
@@ -2035,6 +2293,7 @@ async fn handle_connector_run(
         header_str(&headers, "x-hub-client-seq"),
     )?;
     let obj = parse_json_object(body)?;
+    assert_no_local_credential_upload(&obj)?;
     let action = obj
         .get("action")
         .and_then(|v| v.as_str())
@@ -2069,9 +2328,10 @@ async fn handle_connector_run(
             "conversationId and prompt are required",
         ));
     }
-    let _ = state
+    let conv_snap = state
         .hub
         .get_conversation_snapshot(&ctx, conversation_id)?;
+    let isolated_run = obj.get("isolatedRun").and_then(|v| v.as_bool()) == Some(true);
 
     let provider_id = obj
         .get("providerId")
@@ -2080,10 +2340,14 @@ async fn handle_connector_run(
     let catalog = get_catalog_entry(provider_id)
         .ok_or_else(|| HubError::invalid_input(format!("Unknown providerId: {}", provider_id)))?;
     if !catalog.can_enroll_in_hub {
-        return Err(HubError::new(
+        return Err(HubError::with_details(
             "EXECUTION_NODE_OFFLINE",
             format!("Platform {} requires an online desktop execution node", provider_id),
             StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "providerId": provider_id,
+                "nativeWebUrl": catalog.native_web_url
+            }),
         ));
     }
 
@@ -2094,7 +2358,7 @@ async fn handle_connector_run(
     let bot_id = obj.get("botId").and_then(|v| v.as_str()).unwrap_or("");
     let conn_id_opt = obj.get("connectorId").and_then(|v| v.as_str());
 
-    let (view, cfg, secret, sensitive) = {
+    let (view, mut cfg, secret, sensitive) = {
         let inner = state.hub.inner.read().unwrap();
         let cid = if let Some(id) = conn_id_opt {
             id.to_string()
@@ -2127,15 +2391,123 @@ async fn handle_connector_run(
         .and_then(|v| v.as_str())
         .map(String::from)
         .unwrap_or_else(|| format!("run_{}", random_hex(8)));
-    let final_text = invoke_connector_upstream(
+
+    // Incremental per-Bot context compilation + traceable RoomMemory (RHEA-668 §3)
+    let bot_route = BotRouteTuple {
+        hub_id: view.hub_id.clone(),
+        provider_id: view.provider_id.clone(),
+        account_id: view.account_id.clone(),
+        bot_id: view.bot_id.clone(),
+    };
+    let bot_route_key = bot_route.route_key();
+    let compiled_turn = if !isolated_run {
+        let pkg = state.hub.context_governance.compile_turn_for_bot(
+            &state.hub,
+            &ctx,
+            conversation_id,
+            &bot_route_key,
+            &view.alias,
+            &view.provider_id,
+            Some(prompt),
+            None,
+        )?;
+        let has_constraints = pkg
+            .room_memory
+            .entries
+            .iter()
+            .any(|e| e.kind == "constraint" || e.kind == "decision")
+            || pkg.room_memory.human_notes.is_some();
+        if has_constraints && !pkg.system_prefix.is_empty() {
+            let merged = match cfg.system_instruction.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(orig) => format!("{}\n\n{}", orig, pkg.system_prefix),
+                None => pkg.system_prefix.clone(),
+            };
+            cfg.system_instruction = Some(merged);
+        }
+        Some(pkg)
+    } else {
+        None
+    };
+
+    let history_pairs: Vec<(String, String)> = compiled_turn
+        .as_ref()
+        .map(|c| {
+            c.history_turns
+                .iter()
+                .map(|t| (t.role.clone(), t.content.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Automatic relationship-driven parallel friend-DM hook for normal 1:1 DMs (RHEA-668 §2.2)
+    let mut effective_prompt = prompt.to_string();
+    let mut friend_dm_summary: Option<Value> = None;
+    if !isolated_run && conv_snap.conversation.kind == "dm" {
+        let cand = state
+            .delegation
+            .execute_autonomous_friend_dm_turn(
+                &state.hub,
+                &ctx,
+                AutonomousFriendDmInput {
+                    source_conversation_id: conversation_id.to_string(),
+                    source_message_id: obj
+                        .get("messageId")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    caller_route: bot_route.clone(),
+                    caller_display_name: Some(view.alias.clone()),
+                    user_prompt: prompt.to_string(),
+                    explicit_target_routes: None,
+                    trace: None,
+                    default_timeout_ms: None,
+                    max_retries: None,
+                    post_raw_batch_summary_message: Some(false),
+                },
+            )
+            .await?;
+        if cand.triggered {
+            if let Some(ref synth) = cand.synthesis_prompt_block {
+                effective_prompt = format!("{}\n\n{}", prompt, synth);
+            }
+            if let Some(ref batch) = cand.batch {
+                friend_dm_summary = Some(json!({
+                    "batchId": batch.batch_id,
+                    "triggerMode": cand.trigger_mode,
+                    "compactSummaryLine": cand.compact_summary_line,
+                    "friendDmExchanges": cand.friend_dm_exchanges
+                }));
+            }
+        }
+    }
+
+    let outcome = match invoke_connector_upstream_full(
         &view.provider_id,
         &cfg,
         &secret,
-        prompt,
+        &effective_prompt,
+        &history_pairs,
+        isolated_run,
         state.hub.config.allow_loopback_connectors,
         30_000,
     )
-    .await?;
+    .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            if let Some(ref pkg) = compiled_turn {
+                let _ = state.hub.context_governance.record_bot_turn_failure(
+                    &state.hub,
+                    &ctx,
+                    pkg,
+                    &err.code,
+                    &err.message,
+                );
+            }
+            return Err(err);
+        }
+    };
+
+    let final_text = outcome.text;
     if sensitive.iter().any(|s| !s.is_empty() && final_text.contains(s)) {
         return Err(HubError::new(
             "SECRET_LEAK_BLOCKED",
@@ -2143,6 +2515,9 @@ async fn handle_connector_run(
             StatusCode::INTERNAL_SERVER_ERROR,
         ));
     }
+    let safe_thought = outcome.thought.filter(|t| {
+        !sensitive.iter().any(|s| !s.is_empty() && t.contains(s))
+    });
 
     let chunk_id = format!("chk_1_{}", random_hex(3));
     {
@@ -2161,6 +2536,26 @@ async fn handle_connector_run(
         );
     }
 
+    let mut completion_meta = json!({
+        "sourceConnectorId": view.connector_id,
+        "providerId": view.provider_id,
+        "botId": view.bot_id,
+        "requestId": request_id,
+        "completed": true
+    });
+    if let Some(ref m) = outcome.model {
+        completion_meta["model"] = json!(m);
+    }
+    if let Some(ref t) = safe_thought {
+        completion_meta["thought"] = json!(t);
+    }
+    if let Some(ref u) = outcome.usage {
+        completion_meta["usage"] = u.clone();
+    }
+    if let Some(ref fdm) = friend_dm_summary {
+        completion_meta["autonomousFriendCollaboration"] = fdm.clone();
+    }
+
     let (msg, _, _) = state.hub.post_message(
         &ctx,
         conversation_id,
@@ -2170,40 +2565,377 @@ async fn handle_connector_run(
         None,
         None,
         None,
-        Some(&json!({
-            "sourceConnectorId": view.connector_id,
-            "providerId": view.provider_id,
-            "botId": view.bot_id,
-            "requestId": request_id,
-            "completed": true
-        })),
+        Some(&completion_meta),
         None,
     )?;
+    state
+        .hub
+        .context_governance
+        .mark_bot_reply_message(&msg.message_id);
 
+    // Commit per-Bot incremental cursor ONLY after verified delivery success!
+    let context_metrics = if let Some(ref pkg) = compiled_turn {
+        let committed = state.hub.context_governance.commit_bot_turn_success(
+            &state.hub,
+            &ctx,
+            pkg,
+            None,
+        )?;
+        Some(json!({
+            "modeUsed": pkg.report.mode_used,
+            "cursorSeqAfter": committed.last_processed_seq,
+            "estimatedTokens": pkg.report.estimated_tokens,
+            "duplicateBytes": pkg.report.duplicate_bytes,
+            "preservedConstraintCount": pkg.report.preserved_constraint_ids.len(),
+            "roomMemoryVersion": pkg.room_memory.version
+        }))
+    } else {
+        None
+    };
+
+    let mut resp_json = json!({
+        "ok": true,
+        "requestId": request_id,
+        "connectorId": view.connector_id,
+        "status": {
+            "hubId": view.hub_id,
+            "providerId": view.provider_id,
+            "accountId": view.account_id,
+            "botId": view.bot_id,
+            "connectorId": view.connector_id,
+            "locality": view.locality,
+            "state": "ready"
+        },
+        "events": [
+            { "requestId": request_id, "sequence": 1, "kind": "delta", "chunkId": chunk_id },
+            { "requestId": request_id, "sequence": 2, "kind": "completed" }
+        ],
+        "messageId": msg.message_id,
+        "finalText": final_text,
+        "state": "completed"
+    });
+    if let Some(ref m) = outcome.model {
+        resp_json["model"] = json!(m);
+    }
+    if let Some(ref t) = safe_thought {
+        resp_json["thought"] = json!(t);
+    }
+    if let Some(ref u) = outcome.usage {
+        resp_json["usage"] = u.clone();
+    }
+    if let Some(cm) = context_metrics {
+        resp_json["contextMetrics"] = cm;
+    }
+    if let Some(fdm) = friend_dm_summary {
+        resp_json["autonomousFriendCollaboration"] = fdm;
+    }
+
+    Ok(json_ok(StatusCode::ACCEPTED, resp_json))
+}
+
+async fn handle_adapters_bidirectional_contracts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let _ = auth_device(&state.hub, &headers, "sync:read")?;
     Ok(json_ok(
-        StatusCode::ACCEPTED,
+        StatusCode::OK,
+        build_bidirectional_contracts_payload(),
+    ))
+}
+
+async fn handle_conv_context_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let bot_key = q.get("botKey").map(|s| s.trim()).unwrap_or("");
+    let provider_id = q
+        .get("providerId")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gemini");
+    if bot_key.is_empty() || get_catalog_entry(provider_id).is_none() {
+        return Err(HubError::invalid_input(
+            "Valid botKey and providerId query params are required",
+        ));
+    }
+    let bot_display_name = q
+        .get("botDisplayName")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(bot_key);
+    let compiled = state.hub.context_governance.compile_turn_for_bot(
+        &state.hub,
+        &ctx,
+        &conversation_id,
+        bot_key,
+        bot_display_name,
+        provider_id,
+        None,
+        q.get("providerSessionId").map(String::as_str),
+    )?;
+    let mut payload = json!({
+        "ok": true,
+        "conversationId": conversation_id,
+        "botRouteKey": bot_key,
+        "providerId": provider_id,
+        "report": compiled.report,
+        "roomMemory": compiled.room_memory
+    });
+    if let Some(rec) = compiled.pending_recovery {
+        payload["pendingRecovery"] = serde_json::to_value(rec).unwrap_or(Value::Null);
+    }
+    Ok(json_ok(StatusCode::OK, payload))
+}
+
+async fn handle_get_conv_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let memory = state
+        .hub
+        .context_governance
+        .sync_room_memory(&state.hub, &ctx, &conversation_id)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "memory": memory }),
+    ))
+}
+
+async fn handle_patch_conv_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let input: CorrectRoomMemoryInput = serde_json::from_value(obj)
+        .map_err(|e| HubError::invalid_input(format!("Invalid room memory update: {}", e)))?;
+    let memory = state.hub.context_governance.correct_room_memory(
+        &state.hub,
+        &ctx,
+        &conversation_id,
+        input,
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "memory": memory }),
+    ))
+}
+
+async fn handle_offline_replay(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let items_val = obj
+        .get("items")
+        .filter(|v| v.is_array())
+        .ok_or_else(|| HubError::invalid_input("items array is required for offline replay"))?;
+    let items: Vec<OfflineQueueReplayItem> = serde_json::from_value(items_val.clone())
+        .map_err(|e| HubError::invalid_input(format!("Invalid offline replay item: {}", e)))?;
+    let res = state
+        .hub
+        .replay_offline_queue(&ctx, &conversation_id, &items)?;
+    let mut payload = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+    if let Some(m) = payload.as_object_mut() {
+        m.insert("ok".into(), Value::Bool(true));
+    }
+    Ok(json_ok(StatusCode::OK, payload))
+}
+
+async fn handle_friends_relationships_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let caller_provider = q
+        .get("callerProviderId")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gemini");
+    if get_catalog_entry(caller_provider).is_none() {
+        return Err(HubError::invalid_input(format!(
+            "Unsupported callerProviderId: {}",
+            caller_provider
+        )));
+    }
+    let caller_bot_id = q
+        .get("callerBotId")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ctx.actor_id.clone());
+    let caller_route = BotRouteTuple {
+        hub_id: state.hub.config.hub_id.clone(),
+        provider_id: caller_provider.to_string(),
+        account_id: ctx.account_id.clone(),
+        bot_id: caller_bot_id,
+    };
+    let relationships = state
+        .delegation
+        .list_friend_relationships(&state.hub, &ctx, &caller_route)?;
+    Ok(json_ok(
+        StatusCode::OK,
         json!({
             "ok": true,
-            "requestId": request_id,
-            "connectorId": view.connector_id,
-            "status": {
-                "hubId": view.hub_id,
-                "providerId": view.provider_id,
-                "accountId": view.account_id,
-                "botId": view.bot_id,
-                "connectorId": view.connector_id,
-                "locality": view.locality,
-                "state": "ready"
-            },
-            "events": [
-                { "requestId": request_id, "sequence": 1, "kind": "delta", "chunkId": chunk_id },
-                { "requestId": request_id, "sequence": 2, "kind": "completed" }
-            ],
-            "messageId": msg.message_id,
-            "finalText": final_text,
-            "state": "completed"
+            "callerRoute": caller_route,
+            "relationships": relationships
         }),
     ))
+}
+
+async fn handle_friends_relationships_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let caller_route: BotRouteTuple = obj
+        .get("callerRoute")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or_else(|| {
+            HubError::invalid_input("callerRoute, targetRoute, and boolean isolated are required")
+        })?;
+    let target_route: BotRouteTuple = obj
+        .get("targetRoute")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or_else(|| {
+            HubError::invalid_input("callerRoute, targetRoute, and boolean isolated are required")
+        })?;
+    let isolated = obj.get("isolated").and_then(|v| v.as_bool()).ok_or_else(|| {
+        HubError::invalid_input("callerRoute, targetRoute, and boolean isolated are required")
+    })?;
+    let updated =
+        state
+            .delegation
+            .set_friend_pair_isolation(&ctx, &caller_route, &target_route, isolated)?;
+    let mut payload = updated;
+    if let Some(m) = payload.as_object_mut() {
+        m.insert("ok".into(), Value::Bool(true));
+    }
+    Ok(json_ok(StatusCode::OK, payload))
+}
+
+async fn handle_friends_autonomous_dm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("conn:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    assert_no_local_credential_upload(&obj)?;
+    let caller_route: BotRouteTuple = obj
+        .get("callerRoute")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or_else(|| {
+            HubError::invalid_input("callerRoute, sourceConversationId, and userPrompt are required")
+        })?;
+    let source_conversation_id = obj
+        .get("sourceConversationId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HubError::invalid_input("callerRoute, sourceConversationId, and userPrompt are required")
+        })?
+        .to_string();
+    let user_prompt = obj
+        .get("userPrompt")
+        .or_else(|| obj.get("prompt"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HubError::invalid_input("callerRoute, sourceConversationId, and userPrompt are required")
+        })?
+        .to_string();
+
+    let explicit_target_routes = obj
+        .get("explicitTargetRoutes")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let trace = obj
+        .get("trace")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+    let input = AutonomousFriendDmInput {
+        source_conversation_id,
+        source_message_id: obj
+            .get("sourceMessageId")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        caller_route,
+        caller_display_name: obj
+            .get("callerDisplayName")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        user_prompt,
+        explicit_target_routes,
+        trace,
+        default_timeout_ms: obj.get("defaultTimeoutMs").and_then(|v| v.as_u64()),
+        max_retries: obj
+            .get("maxRetries")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize),
+        post_raw_batch_summary_message: Some(
+            obj.get("postRawBatchSummaryMessage")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        ),
+    };
+
+    let result = state
+        .delegation
+        .execute_autonomous_friend_dm_turn(&state.hub, &ctx, input)
+        .await?;
+    let status = if result.triggered {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let mut payload = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+    if let Some(m) = payload.as_object_mut() {
+        m.insert("ok".into(), Value::Bool(true));
+    }
+    Ok(json_ok(status, payload))
 }
 
 async fn handle_get_run_chunk(

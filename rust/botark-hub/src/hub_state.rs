@@ -6,8 +6,9 @@
 
 use crate::connectors::{
     default_capabilities_for_provider, get_catalog_entry, ConnectorRunChunk, ConnectorVaultState,
-    EnrollConnectorInput,
+    EnrollConnectorInput, UpdateConnectorConfigInput,
 };
+use crate::context_governance::ContextGovernanceEngine;
 use crate::crypto::{
     compute_key_fingerprint, decode_base64url_tolerant, generate_uuid_v7, hash_password_scrypt,
     now_ms, random_base64url, random_hex, safe_equal_str, seal_bound_cursor, sha256_hex,
@@ -218,6 +219,7 @@ pub struct HubInner {
 pub struct HubEngine {
     pub config: HubConfig,
     pub storage: Arc<dyn StorageBackend>,
+    pub context_governance: Arc<ContextGovernanceEngine>,
     pub inner: RwLock<HubInner>,
 }
 
@@ -304,6 +306,7 @@ impl HubEngine {
         Ok(Arc::new(Self {
             config,
             storage,
+            context_governance: ContextGovernanceEngine::new(),
             inner: RwLock::new(HubInner {
                 event_log,
                 content_slots,
@@ -3006,6 +3009,36 @@ impl HubEngine {
         metadata: Option<&Value>,
         idempotency_key: Option<&str>,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
+        self.post_message_with_id(
+            ctx,
+            conversation_id,
+            None,
+            text,
+            thread_id,
+            parent_message_id,
+            reply_to_message_id,
+            visibility_opt,
+            mentions,
+            metadata,
+            idempotency_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_message_with_id(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        explicit_message_id_opt: Option<&str>,
+        text: &str,
+        thread_id: Option<String>,
+        parent_message_id: Option<String>,
+        reply_to_message_id: Option<String>,
+        visibility_opt: Option<MessageVisibility>,
+        mentions: Option<Vec<BotRouteTuple>>,
+        metadata: Option<&Value>,
+        idempotency_key: Option<&str>,
+    ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
         if text.trim().is_empty() || text.len() > MAX_TEXT_CHARS {
             return Err(HubError::invalid_input(
                 "Message text must be non-empty and within 64 KiB",
@@ -3098,6 +3131,49 @@ impl HubEngine {
         };
 
         let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+        let content_sha256 = sha256_hex(text);
+
+        // Strict client-generated messageId idempotent deduplication (RHEA-668 §3.3)
+        let explicit_message_id: Option<String> = match explicit_message_id_opt {
+            Some(raw_id) => {
+                let trimmed_id = raw_id.trim();
+                if !is_valid_entity_id(trimmed_id) {
+                    return Err(HubError::invalid_input("Invalid messageId format"));
+                }
+                if let Some(existing) = inner
+                    .event_log
+                    .messages_by_conversation
+                    .get(&key)
+                    .and_then(|list| list.iter().find(|m| m.message_id == trimmed_id))
+                {
+                    let same_author = existing.author_id == ctx.actor_id;
+                    let initial_rev_text = existing
+                        .revisions
+                        .first()
+                        .and_then(|r| inner.content_slots.slots.get(&r.content_slot_id));
+                    let matches_content = existing.audit.content_sha256 == content_sha256
+                        || initial_rev_text.is_some_and(|t| sha256_hex(t) == content_sha256);
+                    let same_payload = matches_content
+                        && existing.thread_id == thread_id
+                        && existing.parent_message_id == parent_message_id
+                        && existing.reply_to_message_id == reply_to_message_id;
+                    if !same_author || !same_payload {
+                        return Err(HubError::conflict(
+                            "IDEMPOTENCY_CONFLICT",
+                            format!(
+                                "messageId \"{}\" was already committed with different content or author",
+                                trimmed_id
+                            ),
+                        ));
+                    }
+                    let hydrated = Self::hydrate_message(&inner, existing);
+                    return Ok((hydrated, true, routing_receipts));
+                }
+                Some(trimmed_id.to_string())
+            }
+            None => None,
+        };
+
         if let Some(ref r_id) = reply_to_message_id {
             let exists = inner
                 .event_log
@@ -3151,9 +3227,8 @@ impl HubEngine {
             conv.latest_seq
         };
 
-        let message_id = format!("msg_{}", generate_uuid_v7(now));
+        let message_id = explicit_message_id.unwrap_or_else(|| format!("msg_{}", generate_uuid_v7(now)));
         let content_slot_id = format!("slot_msg_{}", generate_uuid_v7(now));
-        let content_sha256 = sha256_hex(text);
         inner
             .content_slots
             .slots
@@ -5275,6 +5350,463 @@ impl HubEngine {
             Some(true),
         );
         Ok(view)
+    }
+
+    /// Enrolls a T1/T3 cloud connector idempotently and ensures a DM conversation
+    /// (`idempotencyKey: "connector_dm_" + connectorId`) exists for `(owner, bot)` (RHEA-665 §2.4).
+    pub fn enroll_connector_with_conversation(
+        &self,
+        ctx: &RequestContext,
+        input: &EnrollConnectorInput,
+    ) -> HubResult<(CloudConnectorPublicView, Option<String>)> {
+        let view = self.enroll_connector(ctx, input)?;
+        let bot_route = BotRouteTuple {
+            hub_id: view.hub_id.clone(),
+            provider_id: view.provider_id.clone(),
+            account_id: view.account_id.clone(),
+            bot_id: view.bot_id.clone(),
+        };
+        let bot_participant_id = bot_route.route_key();
+        let dm_participants = vec![
+            json!({
+                "participantId": ctx.actor_id,
+                "kind": "human",
+                "role": "owner",
+                "displayName": ctx.actor_id
+            }),
+            json!({
+                "participantId": bot_participant_id,
+                "kind": "bot",
+                "role": "bot",
+                "displayName": view.alias,
+                "platformId": view.provider_id,
+                "accountId": view.account_id,
+                "route": bot_route
+            }),
+        ];
+        let idem_key = format!("connector_dm_{}", view.connector_id);
+        let conv_id = self
+            .create_conversation(
+                ctx,
+                None,
+                "dm",
+                &view.alias,
+                dm_participants,
+                None,
+                None,
+                Some(&idem_key),
+            )
+            .ok()
+            .map(|(c, _)| c.conversation_id);
+        Ok((view, conv_id))
+    }
+
+    /// Updates non-secret connector config (preserving sealed key unless rotated) and syncs
+    /// updated displayName/alias into the Hub bot directory (RHEA-665 §2.3).
+    pub fn update_connector_config(
+        &self,
+        ctx: &RequestContext,
+        connector_id: &str,
+        input: &UpdateConnectorConfigInput,
+    ) -> HubResult<CloudConnectorPublicView> {
+        let view = {
+            let mut inner = self.inner.write().unwrap();
+            let v = inner.vault.update_config(ctx, connector_id, input)?;
+            Self::push_audit(
+                &mut inner,
+                "connector.updated",
+                "allow",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                None,
+                Some("tool"),
+                Some(&v.connector_id),
+                Some("OK"),
+            );
+            self.persist_vault(&inner)?;
+            self.persist_security_state(&mut inner)?;
+            v
+        };
+        let catalog = get_catalog_entry(&view.provider_id);
+        let _ = self.register_bot(
+            ctx,
+            &view.provider_id,
+            &view.bot_id,
+            &view.alias,
+            Some(if view.locality == "desktop_local_node" {
+                "desktop_local_node"
+            } else {
+                "cloud_bot"
+            }),
+            None,
+            Some(if view.revoked { "offline" } else { "online" }),
+            Some(default_capabilities_for_provider(&view.provider_id)),
+            Some(catalog.is_some_and(|c| c.isolated_delegation != "none")),
+            Some(!view.revoked),
+        );
+        Ok(view)
+    }
+
+    pub fn save_connector_models_cache(
+        &self,
+        ctx: &RequestContext,
+        connector_id: &str,
+        models: &[GeminiModel],
+    ) -> HubResult<CloudConnectorPublicView> {
+        let mut inner = self.inner.write().unwrap();
+        let v = inner.vault.save_models_cache(ctx, connector_id, models)?;
+        self.persist_vault(&inner)?;
+        Ok(v)
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-Bot Incremental Cursors, Persisted RoomMemory & Offline Replay (RHEA-668)
+    // -----------------------------------------------------------------------
+
+    pub fn get_bot_cursor(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        bot_route_key: &str,
+    ) -> HubResult<Option<BotConversationCursor>> {
+        let inner = self.inner.read().unwrap();
+        let _ = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let composite = format!("{}::{}::{}", ctx.tenant_id, conversation_id, bot_route_key);
+        Ok(inner.event_log.bot_cursors.get(&composite).cloned())
+    }
+
+    pub fn save_bot_cursor(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        bot_route_key: &str,
+        cursor: BotConversationCursor,
+    ) -> HubResult<BotConversationCursor> {
+        let mut inner = self.inner.write().unwrap();
+        let _ = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let composite = format!("{}::{}::{}", ctx.tenant_id, conversation_id, bot_route_key);
+        inner
+            .event_log
+            .bot_cursors
+            .insert(composite, cursor.clone());
+        self.persist_event_log(&inner)?;
+        Ok(cursor)
+    }
+
+    pub fn get_persisted_room_memory(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+    ) -> HubResult<Option<PersistedHubRoomMemory>> {
+        let inner = self.inner.read().unwrap();
+        let _ = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let composite = conv_composite_key(&ctx.tenant_id, conversation_id);
+        Ok(inner.event_log.room_memories.get(&composite).cloned())
+    }
+
+    pub fn save_persisted_room_memory(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        memory: PersistedHubRoomMemory,
+    ) -> HubResult<PersistedHubRoomMemory> {
+        let mut inner = self.inner.write().unwrap();
+        let _ = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let composite = conv_composite_key(&ctx.tenant_id, conversation_id);
+        inner
+            .event_log
+            .room_memories
+            .insert(composite, memory.clone());
+        self.persist_event_log(&inner)?;
+        Ok(memory)
+    }
+
+    /// Replays an offline client mutation queue (`create`, `edit`, `retract`) idempotently
+    /// in order, returning per-item outcomes and a fresh opaque `resumeCursor` (RHEA-668 §3.4).
+    pub fn replay_offline_queue(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        items: &[OfflineQueueReplayItem],
+    ) -> HubResult<OfflineQueueReplayResult> {
+        let _ = self.get_conversation_snapshot(ctx, conversation_id)?;
+        let mut outcomes = Vec::with_capacity(items.len());
+
+        for item in items {
+            match item {
+                OfflineQueueReplayItem::Create {
+                    mutation_id,
+                    message_id,
+                    idempotency_key,
+                    text,
+                    thread_id,
+                    parent_message_id,
+                    reply_to_message_id,
+                    visibility,
+                } => {
+                    match self.post_message_with_id(
+                        ctx,
+                        conversation_id,
+                        message_id.as_deref(),
+                        text,
+                        thread_id.clone(),
+                        parent_message_id.clone(),
+                        reply_to_message_id.clone(),
+                        visibility.clone(),
+                        None,
+                        None,
+                        Some(idempotency_key.as_str()),
+                    ) {
+                        Ok((msg, dedup, _)) => outcomes.push(OfflineQueueReplayItemOutcome {
+                            mutation_id: mutation_id.clone(),
+                            kind: "create".to_string(),
+                            status: if dedup { "deduplicated" } else { "applied" }.to_string(),
+                            message_id: Some(msg.message_id),
+                            seq: Some(msg.seq),
+                            version: Some(msg.version),
+                            current_version: None,
+                            server_text: None,
+                            error_code: None,
+                            error_message: None,
+                        }),
+                        Err(err) => {
+                            let st = if err.code == "IDEMPOTENCY_CONFLICT" {
+                                "idempotency_conflict"
+                            } else {
+                                "error"
+                            };
+                            outcomes.push(OfflineQueueReplayItemOutcome {
+                                mutation_id: mutation_id.clone(),
+                                kind: "create".to_string(),
+                                status: st.to_string(),
+                                message_id: message_id.clone(),
+                                seq: None,
+                                version: None,
+                                current_version: None,
+                                server_text: None,
+                                error_code: Some(err.code),
+                                error_message: Some(err.message),
+                            });
+                        }
+                    }
+                }
+                OfflineQueueReplayItem::Edit {
+                    mutation_id,
+                    idempotency_key,
+                    message_id,
+                    base_version,
+                    next_text,
+                } => {
+                    match self.edit_message(
+                        ctx,
+                        conversation_id,
+                        message_id,
+                        next_text,
+                        *base_version,
+                        Some(idempotency_key.as_str()),
+                    ) {
+                        Ok((msg, dedup)) => outcomes.push(OfflineQueueReplayItemOutcome {
+                            mutation_id: mutation_id.clone(),
+                            kind: "edit".to_string(),
+                            status: if dedup { "deduplicated" } else { "applied" }.to_string(),
+                            message_id: Some(msg.message_id),
+                            seq: None,
+                            version: Some(msg.version),
+                            current_version: None,
+                            server_text: None,
+                            error_code: None,
+                            error_message: None,
+                        }),
+                        Err(err) => {
+                            let (status_str, cur_ver, srv_text) = match err.code.as_str() {
+                                "DELETED_CONFLICT" => ("rejected_tombstoned", None, None),
+                                "VERSION_CONFLICT" => {
+                                    let snap = self.get_conversation_snapshot(ctx, conversation_id).ok();
+                                    let found = snap.and_then(|s| {
+                                        s.messages.into_iter().find(|m| &m.message_id == message_id)
+                                    });
+                                    (
+                                        "conflict_version_mismatch",
+                                        found.as_ref().map(|m| m.version),
+                                        found.map(|m| m.text),
+                                    )
+                                }
+                                "IDEMPOTENCY_CONFLICT" => ("idempotency_conflict", None, None),
+                                _ => ("error", None, None),
+                            };
+                            outcomes.push(OfflineQueueReplayItemOutcome {
+                                mutation_id: mutation_id.clone(),
+                                kind: "edit".to_string(),
+                                status: status_str.to_string(),
+                                message_id: Some(message_id.clone()),
+                                seq: None,
+                                version: None,
+                                current_version: cur_ver,
+                                server_text: srv_text,
+                                error_code: Some(err.code),
+                                error_message: Some(err.message),
+                            });
+                        }
+                    }
+                }
+                OfflineQueueReplayItem::Retract {
+                    mutation_id,
+                    idempotency_key,
+                    message_id,
+                    base_version,
+                    reason,
+                } => {
+                    // Check if already deleted (tombstoned) vs version mismatch
+                    let pre_check = {
+                        let inner = self.inner.read().unwrap();
+                        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+                        inner
+                            .event_log
+                            .messages_by_conversation
+                            .get(&key)
+                            .and_then(|list| list.iter().find(|m| &m.message_id == message_id))
+                            .map(|m| (m.status.clone(), m.version))
+                    };
+                    if let Some((ref st, cur_v)) = pre_check {
+                        if st == "deleted" {
+                            // Check if this exact idempotency_key was already committed
+                            let was_same_idem = {
+                                let inner = self.inner.read().unwrap();
+                                let lk = format!(
+                                    "deleteMessage:{}:{}:{}:{}:{}",
+                                    ctx.tenant_id,
+                                    ctx.actor_id,
+                                    ctx.device_id,
+                                    conversation_id,
+                                    idempotency_key
+                                );
+                                inner
+                                    .security_state
+                                    .idempotency
+                                    .iter()
+                                    .any(|e| e.key == lk)
+                            };
+                            if was_same_idem {
+                                outcomes.push(OfflineQueueReplayItemOutcome {
+                                    mutation_id: mutation_id.clone(),
+                                    kind: "retract".to_string(),
+                                    status: "deduplicated".to_string(),
+                                    message_id: Some(message_id.clone()),
+                                    seq: None,
+                                    version: Some(cur_v),
+                                    current_version: None,
+                                    server_text: None,
+                                    error_code: None,
+                                    error_message: None,
+                                });
+                            } else {
+                                outcomes.push(OfflineQueueReplayItemOutcome {
+                                    mutation_id: mutation_id.clone(),
+                                    kind: "retract".to_string(),
+                                    status: "rejected_tombstoned".to_string(),
+                                    message_id: Some(message_id.clone()),
+                                    seq: None,
+                                    version: None,
+                                    current_version: Some(cur_v),
+                                    server_text: None,
+                                    error_code: Some("DELETED_CONFLICT".to_string()),
+                                    error_message: Some("Message was already deleted".to_string()),
+                                });
+                            }
+                            continue;
+                        }
+                        if *base_version > 0 && cur_v != *base_version {
+                            outcomes.push(OfflineQueueReplayItemOutcome {
+                                mutation_id: mutation_id.clone(),
+                                kind: "retract".to_string(),
+                                status: "conflict_version_mismatch".to_string(),
+                                message_id: Some(message_id.clone()),
+                                seq: None,
+                                version: None,
+                                current_version: Some(cur_v),
+                                server_text: None,
+                                error_code: Some("VERSION_CONFLICT".to_string()),
+                                error_message: Some("Message version mismatch".to_string()),
+                            });
+                            continue;
+                        }
+                    }
+
+                    match self.delete_message(
+                        ctx,
+                        conversation_id,
+                        message_id,
+                        reason.as_deref(),
+                        Some(idempotency_key.as_str()),
+                    ) {
+                        Ok((msg, dedup)) => outcomes.push(OfflineQueueReplayItemOutcome {
+                            mutation_id: mutation_id.clone(),
+                            kind: "retract".to_string(),
+                            status: if dedup { "deduplicated" } else { "applied" }.to_string(),
+                            message_id: Some(msg.message_id),
+                            seq: None,
+                            version: Some(msg.version),
+                            current_version: None,
+                            server_text: None,
+                            error_code: None,
+                            error_message: None,
+                        }),
+                        Err(err) => outcomes.push(OfflineQueueReplayItemOutcome {
+                            mutation_id: mutation_id.clone(),
+                            kind: "retract".to_string(),
+                            status: if err.code == "DELETED_CONFLICT" {
+                                "rejected_tombstoned"
+                            } else if err.code == "IDEMPOTENCY_CONFLICT" {
+                                "idempotency_conflict"
+                            } else {
+                                "error"
+                            }
+                            .to_string(),
+                            message_id: Some(message_id.clone()),
+                            seq: None,
+                            version: None,
+                            current_version: None,
+                            server_text: None,
+                            error_code: Some(err.code),
+                            error_message: Some(err.message),
+                        }),
+                    }
+                }
+            }
+        }
+
+        let snap = self.get_conversation_snapshot(ctx, conversation_id)?;
+        Ok(OfflineQueueReplayResult {
+            conversation_id: conversation_id.to_string(),
+            resume_cursor: snap.resume_cursor,
+            latest_seq: snap.conversation.latest_seq,
+            outcomes,
+        })
     }
 
     pub fn list_connectors(

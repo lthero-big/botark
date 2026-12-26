@@ -27,7 +27,11 @@ async fn spawn_gemini_loopback_stub() -> (String, tokio::task::JoinHandle<()>) {
             get(|| async {
                 Json(json!({
                     "models": [
-                        { "name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash" }
+                        {
+                            "name": "models/gemini-2.5-flash",
+                            "displayName": "Gemini 2.5 Flash",
+                            "supportedGenerationMethods": ["generateContent"]
+                        }
                     ]
                 }))
             }),

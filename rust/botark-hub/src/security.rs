@@ -795,6 +795,165 @@ pub fn validate_connector_endpoint_url(
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
+/// Pre-request DNS resolution SSRF / DNS-rebinding guard (`RHEA-665`).
+/// Resolves non-IP hostnames via Tokio DNS lookup and rejects any private,
+/// loopback (unless `allow_loopback`), CGNAT, link-local, ULA, or cloud metadata IP.
+pub async fn assert_safe_outbound_endpoint_dns(
+    raw_url: &str,
+    allow_loopback: bool,
+    label: &str,
+) -> HubResult<()> {
+    let normalized = validate_connector_endpoint_url(raw_url, allow_loopback, label)?;
+    let parsed = Url::parse(&normalized).map_err(|_| {
+        HubError::new(
+            "UNSAFE_ENDPOINT",
+            format!("{} must be a valid URL", label),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    let host_raw = parsed.host_str().unwrap_or("").trim().to_ascii_lowercase();
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if host == "localhost" {
+        if !allow_loopback {
+            return Err(HubError::new(
+                "UNSAFE_ENDPOINT",
+                format!("{} must not resolve to loopback host", label),
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+        return Ok(());
+    }
+
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((host, port)).await.map_err(|_| {
+        HubError::new(
+            "UPSTREAM_UNAVAILABLE",
+            format!("Failed to resolve hostname for {}", label),
+            StatusCode::BAD_GATEWAY,
+        )
+    })?;
+
+    let mut saw_any = false;
+    for sa in addrs {
+        saw_any = true;
+        match classify_ip_address(&sa.ip().to_string()) {
+            IpClass::Public => {}
+            IpClass::Loopback => {
+                if !allow_loopback {
+                    return Err(HubError::new(
+                        "UNSAFE_ENDPOINT",
+                        format!("{} resolved to loopback IP (DNS rebinding blocked)", label),
+                        StatusCode::BAD_REQUEST,
+                    ));
+                }
+            }
+            IpClass::Blocked => {
+                return Err(HubError::new(
+                    "UNSAFE_ENDPOINT",
+                    format!(
+                        "{} resolved to private, link-local, ULA, or cloud metadata IP (DNS rebinding blocked)",
+                        label
+                    ),
+                    StatusCode::BAD_REQUEST,
+                ));
+            }
+        }
+    }
+    if !saw_any {
+        return Err(HubError::new(
+            "UNSAFE_ENDPOINT",
+            format!("{} hostname resolved to no valid addresses", label),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    Ok(())
+}
+
+/// Hard zero-upload guard for local browser cookies, Electron partitions (`persist:*`),
+/// OSID / `__Secure-1PSID`, PKCE refresh tokens, Noise private keys, and local CLI credentials
+/// (`RHEA-668`). Fails closed with `403 LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN`.
+pub fn assert_no_local_credential_upload(payload: &Value) -> HubResult<()> {
+    static FORBIDDEN_VALUE_RE: OnceLock<Regex> = OnceLock::new();
+    let value_re = FORBIDDEN_VALUE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:__Secure-1PSID|__Secure-3PSID|OSID=|persist:[a-z0-9_-]+|session_cookie=|refresh_token=)",
+        )
+        .expect("valid local credential value regex")
+    });
+    const FORBIDDEN_KEYS: &[&str] = &[
+        "cookie",
+        "cookies",
+        "storageState",
+        "electronPartition",
+        "localCliCredentials",
+        "refreshToken",
+        "notary",
+        "noisePrivateKey",
+        "osid",
+        "__Secure-1PSID",
+    ];
+
+    fn visit(node: &Value, depth: usize, value_re: &Regex) -> HubResult<()> {
+        if depth > 8 {
+            return Ok(());
+        }
+        match node {
+            Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+            Value::String(s) => {
+                if value_re.is_match(s) {
+                    return Err(HubError::with_details(
+                        "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN",
+                        "Blocked upload of local cookies/browser partition/session credentials to Hub (cookies must stay strictly on local desktop / Mac mini node)",
+                        StatusCode::FORBIDDEN,
+                        json!({ "errorCode": "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN" }),
+                    ));
+                }
+                Ok(())
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    visit(item, depth + 1, value_re)?;
+                }
+                Ok(())
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let is_empty = v.is_null() || v.as_str().is_some_and(|s| s.is_empty());
+                    if !is_empty
+                        && FORBIDDEN_KEYS
+                            .iter()
+                            .any(|fk| fk.eq_ignore_ascii_case(k))
+                    {
+                        return Err(HubError::with_details(
+                            "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN",
+                            format!(
+                                "Blocked upload of forbidden local credential field \"{}\" to Hub",
+                                k
+                            ),
+                            StatusCode::FORBIDDEN,
+                            json!({
+                                "errorCode": "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN",
+                                "field": k
+                            }),
+                        ));
+                    }
+                    visit(v, depth + 1, value_re)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    visit(payload, 0, value_re)
+}
+
 pub fn is_valid_entity_id(value: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._:-]{1,128}$").unwrap());

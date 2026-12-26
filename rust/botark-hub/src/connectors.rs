@@ -8,9 +8,12 @@ use crate::crypto::{
 use crate::error::{HubError, HubResult};
 use crate::models::{
     BotRouteTuple, CloudConnectorNonSecretConfig, CloudConnectorPublicView,
-    CloudConnectorSecretPayload, RequestContext, StoredConnectorRecord, VaultSnapshotFile,
+    CloudConnectorSecretPayload, GeminiModel, RequestContext, StoredConnectorRecord,
+    VaultSnapshotFile,
 };
-use crate::security::{is_valid_connector_id, validate_connector_endpoint_url};
+use crate::security::{
+    assert_safe_outbound_endpoint_dns, is_valid_connector_id, validate_connector_endpoint_url,
+};
 use http::StatusCode;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -95,7 +98,71 @@ pub struct EnrollConnectorInput {
     pub temperature: Option<f64>,
     pub enable_search_grounding: Option<bool>,
     pub show_thinking: Option<bool>,
+    pub thinking_level: Option<String>,
+    pub models: Option<Value>,
     pub loopback_endpoint_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateConnectorConfigInput {
+    pub display_name: Option<String>,
+    pub alias: Option<String>,
+    pub secret: Option<Value>,
+    pub config: Option<Value>,
+    pub api_key: Option<String>,
+    pub token: Option<String>,
+    pub gateway_url: Option<String>,
+    pub base_url: Option<String>,
+    pub region: Option<String>,
+    pub model: Option<String>,
+    pub transport_mode: Option<String>,
+    pub agent_id: Option<String>,
+    pub system_instruction: Option<String>,
+    pub temperature: Option<Value>,
+    pub enable_search_grounding: Option<bool>,
+    pub show_thinking: Option<bool>,
+    pub thinking_level: Option<Value>,
+    pub models: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchProviderModelsInput {
+    pub provider_id: Option<String>,
+    pub connector_id: Option<String>,
+    pub secret: Option<Value>,
+    pub config: Option<Value>,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub region: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchProviderModelsResult {
+    pub provider_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connector_id: Option<String>,
+    pub base_url: String,
+    pub model_list_mode: String,
+    pub models: Vec<GeminiModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    pub fetched_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorStreamOutcome {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +175,8 @@ pub struct CloudConnectorTestResult {
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<GeminiModel>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,6 +604,104 @@ fn is_valid_model_name(model: &str) -> bool {
     re.is_match(model) && model != "." && model != ".."
 }
 
+fn is_thinking_capable_gemini_model(id: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^gemini-(2\.5|3[.-]|4[.-])").unwrap());
+    re.is_match(id)
+}
+
+pub fn sanitize_gemini_models(raw: &Value) -> HubResult<Vec<GeminiModel>> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| HubError::invalid_input("models must be an array"))?;
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<GeminiModel> = Vec::new();
+    for item in arr.iter().take(500) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or_else(|| {
+                obj.get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+            });
+        if raw_id.is_empty() || !is_valid_model_name(raw_id) {
+            continue;
+        }
+        let label_raw = obj
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_id);
+        let label: String = label_raw.chars().take(160).collect();
+        let thinking = obj
+            .get("thinking")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| is_thinking_capable_gemini_model(raw_id));
+        let model = GeminiModel {
+            id: raw_id.to_string(),
+            label,
+            thinking,
+        };
+        if let Some(&idx) = seen.get(raw_id) {
+            out[idx] = model;
+        } else {
+            seen.insert(raw_id.to_string(), out.len());
+            out.push(model);
+        }
+    }
+    Ok(out)
+}
+
+pub fn gemini_fallback_models() -> Vec<GeminiModel> {
+    ["gemini-2.5-pro", GEMINI_MODEL, "gemini-2.5-flash-lite"]
+        .into_iter()
+        .map(|id| GeminiModel {
+            id: id.to_string(),
+            label: id.to_string(),
+            thinking: true,
+        })
+        .collect()
+}
+
+pub fn qwen_preset_models() -> Vec<GeminiModel> {
+    [
+        ("qwen-plus", "Qwen Plus"),
+        ("qwen-max", "Qwen Max"),
+        ("qwen-turbo", "Qwen Turbo"),
+    ]
+    .into_iter()
+    .map(|(id, label)| GeminiModel {
+        id: id.to_string(),
+        label: label.to_string(),
+        thinking: false,
+    })
+    .collect()
+}
+
+pub fn doubao_preset_models() -> Vec<GeminiModel> {
+    [
+        ("doubao-seed-2-2-turbo-261215", "Doubao Seed 2.2 Turbo"),
+        ("doubao-seed-2-1-pro-260915", "Doubao Seed 2.1 Pro"),
+        ("doubao-seed-2-1-lite-260915", "Doubao Seed 2.1 Lite"),
+    ]
+    .into_iter()
+    .map(|(id, label)| GeminiModel {
+        id: id.to_string(),
+        label: label.to_string(),
+        thinking: true,
+    })
+    .collect()
+}
+
 pub struct ConnectorVaultState {
     pub hub_id: String,
     pub vault_master_key: Zeroizing<[u8; 32]>,
@@ -616,6 +783,7 @@ impl ConnectorVaultState {
             approved: rec.approved,
             revoked: rec.revoked,
             revoked_at_ms: rec.revoked_at_ms,
+            idempotency_key: rec.idempotency_key.clone(),
             key_version: rec.key_version,
             key_fingerprint: rec.key_fingerprint.clone(),
             has_credential: !rec.revoked && rec.sealed_secret.is_some(),
@@ -689,6 +857,26 @@ impl ConnectorVaultState {
             ));
         }
 
+        // Idempotent enrollment scoped to (tenantId, ownerId, accountId, providerId)
+        let idem_key = input
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let Some(ref ik) = idem_key {
+            if let Some(existing) = self.records.values().find(|r| {
+                !r.revoked
+                    && r.tenant_id == ctx.tenant_id
+                    && r.owner_id == ctx.actor_id
+                    && r.account_id == account_id
+                    && r.provider_id == catalog.provider_id
+                    && r.idempotency_key.as_deref() == Some(ik.as_str())
+            }) {
+                return Ok(Self::to_public_view(existing));
+            }
+        }
+
         let connector_id = match input.connector_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => {
                 if !is_valid_connector_id(id) {
@@ -756,6 +944,12 @@ impl ConnectorVaultState {
             .and_then(|m| m.get("showThinking"))
             .and_then(|v| v.as_bool())
             .or(input.show_thinking);
+        let resolved_thinking_level = str_from(config_obj, "thinkingLevel")
+            .or_else(|| input.thinking_level.clone());
+        let resolved_models = config_obj
+            .and_then(|m| m.get("models"))
+            .cloned()
+            .or_else(|| input.models.clone());
         let resolved_loopback_override = str_from(config_obj, "loopbackEndpointOverride")
             .or_else(|| input.loopback_endpoint_override.clone());
 
@@ -845,6 +1039,21 @@ impl ConnectorVaultState {
                     config.model = Some(model.to_string());
                     config.enable_search_grounding = Some(resolved_grounding.unwrap_or(false));
                     config.show_thinking = Some(resolved_thinking.unwrap_or(false));
+                    if let Some(ref tl) = resolved_thinking_level {
+                        let clean_tl = tl.trim().to_ascii_lowercase();
+                        if !matches!(clean_tl.as_str(), "low" | "medium" | "high") {
+                            return Err(HubError::invalid_input(
+                                "thinkingLevel must be \"low\", \"medium\", or \"high\"",
+                            ));
+                        }
+                        config.thinking_level = Some(clean_tl);
+                    }
+                    if let Some(ref rm) = resolved_models {
+                        let sanitized = sanitize_gemini_models(rm)?;
+                        if !sanitized.is_empty() {
+                            config.models = Some(sanitized);
+                        }
+                    }
                 }
                 "qwen" => {
                     if resolved_base_url
@@ -877,6 +1086,12 @@ impl ConnectorVaultState {
                         return Err(HubError::invalid_input("Invalid Qwen model"));
                     }
                     config.model = Some(model.to_string());
+                    if let Some(ref rm) = resolved_models {
+                        let sanitized = sanitize_gemini_models(rm)?;
+                        if !sanitized.is_empty() {
+                            config.models = Some(sanitized);
+                        }
+                    }
                     if let Some(ov) = resolved_loopback_override
                         .as_deref()
                         .map(str::trim)
@@ -908,6 +1123,12 @@ impl ConnectorVaultState {
                         return Err(HubError::invalid_input("Invalid Doubao model"));
                     }
                     config.model = Some(model.to_string());
+                    if let Some(ref rm) = resolved_models {
+                        let sanitized = sanitize_gemini_models(rm)?;
+                        if !sanitized.is_empty() {
+                            config.models = Some(sanitized);
+                        }
+                    }
                     if let Some(ov) = resolved_loopback_override
                         .as_deref()
                         .map(str::trim)
@@ -1013,6 +1234,7 @@ impl ConnectorVaultState {
             approved: true,
             revoked: false,
             revoked_at_ms: None,
+            idempotency_key: idem_key,
             key_version: 1,
             revocation_version: 0,
             key_fingerprint: sha256_hex(&secret_for_fp)[..16].to_string(),
@@ -1212,15 +1434,794 @@ impl ConnectorVaultState {
         }
         Ok((Self::to_public_view(rec), rec.config.clone(), secret, sensitive))
     }
+
+    pub fn validate_draft_secret(&self, raw: Option<&str>, label: &str) -> HubResult<String> {
+        validate_secret_material(raw, label)
+    }
+
+    pub fn validate_endpoint_url(&self, raw: &str, label: &str) -> HubResult<String> {
+        validate_connector_endpoint_url(raw, self.allow_loopback_endpoints, label)
+    }
+
+    pub fn save_models_cache(
+        &mut self,
+        ctx: &RequestContext,
+        connector_id: &str,
+        models: &[GeminiModel],
+    ) -> HubResult<CloudConnectorPublicView> {
+        let rec = self
+            .records
+            .get_mut(connector_id)
+            .filter(|r| r.tenant_id == ctx.tenant_id)
+            .ok_or_else(|| HubError::not_found("Connector not found"))?;
+        if rec.owner_id != ctx.actor_id || rec.account_id != ctx.account_id {
+            return Err(HubError::forbidden("Connector access denied"));
+        }
+        if rec.revoked {
+            return Err(HubError::new(
+                "REVOKED",
+                "Connector has been revoked",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        if !models.is_empty() {
+            rec.config.models = Some(models.to_vec());
+            rec.updated_at_ms = now_ms();
+        }
+        Ok(Self::to_public_view(rec))
+    }
+
+    /// Updates non-secret per-connector configuration while preserving the sealed API key
+    /// in Trust Zone 2B (`PATCH /api/hub/v1/connectors/:connectorId/config`, RHEA-665 §2.3).
+    pub fn update_config(
+        &mut self,
+        ctx: &RequestContext,
+        connector_id: &str,
+        input: &UpdateConnectorConfigInput,
+    ) -> HubResult<CloudConnectorPublicView> {
+        let rec = self
+            .records
+            .get_mut(connector_id)
+            .filter(|r| r.tenant_id == ctx.tenant_id)
+            .ok_or_else(|| HubError::not_found("Connector not found"))?;
+        if rec.owner_id != ctx.actor_id || rec.account_id != ctx.account_id {
+            return Err(HubError::forbidden("Connector access denied"));
+        }
+        if rec.revoked {
+            return Err(HubError::new(
+                "REVOKED",
+                "Connector has been revoked",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+
+        if let Some(Value::Object(cfg_map)) = &input.config {
+            if cfg_map.contains_key("apiKey") || cfg_map.contains_key("token") {
+                return Err(HubError::invalid_input(
+                    "Sensitive credentials (apiKey/token) must be placed in `secret`, never inside `config`",
+                ));
+            }
+        }
+
+        let secret_obj = input.secret.as_ref().and_then(|v| v.as_object());
+        let config_obj = input.config.as_ref().and_then(|v| v.as_object());
+
+        let str_opt = |obj: Option<&serde_json::Map<String, Value>>, key: &str| -> Option<String> {
+            obj.and_then(|m| m.get(key))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        };
+
+        let resolved_api_key = str_opt(secret_obj, "apiKey").or_else(|| input.api_key.clone());
+        let resolved_token = str_opt(secret_obj, "token").or_else(|| input.token.clone());
+        let resolved_base_url = str_opt(config_obj, "baseUrl").or_else(|| input.base_url.clone());
+        let resolved_gateway_url = str_opt(config_obj, "gatewayUrl")
+            .or_else(|| str_opt(config_obj, "endpointUrl"))
+            .or_else(|| input.gateway_url.clone());
+        let resolved_region = str_opt(config_obj, "region").or_else(|| input.region.clone());
+        let resolved_model = str_opt(config_obj, "model").or_else(|| input.model.clone());
+        let resolved_transport =
+            str_opt(config_obj, "transportMode").or_else(|| input.transport_mode.clone());
+        let resolved_agent_id = str_opt(config_obj, "agentId").or_else(|| input.agent_id.clone());
+        let resolved_sys_instr = if let Some(v) = config_obj.and_then(|m| m.get("systemInstruction"))
+        {
+            match v {
+                Value::String(s) => Some(s.clone()),
+                _ => {
+                    return Err(HubError::invalid_input(
+                        "systemInstruction must be a string",
+                    ));
+                }
+            }
+        } else {
+            input.system_instruction.clone()
+        };
+        let resolved_temp = config_obj
+            .and_then(|m| m.get("temperature"))
+            .cloned()
+            .or_else(|| input.temperature.clone());
+        let resolved_grounding = config_obj
+            .and_then(|m| m.get("enableSearchGrounding"))
+            .and_then(|v| v.as_bool())
+            .or(input.enable_search_grounding);
+        let resolved_thinking = config_obj
+            .and_then(|m| m.get("showThinking"))
+            .and_then(|v| v.as_bool())
+            .or(input.show_thinking);
+        let resolved_thinking_level = config_obj
+            .and_then(|m| m.get("thinkingLevel"))
+            .cloned()
+            .or_else(|| input.thinking_level.clone());
+        let resolved_models = config_obj
+            .and_then(|m| m.get("models"))
+            .cloned()
+            .or_else(|| input.models.clone());
+        let resolved_alias = input.alias.as_deref().or(input.display_name.as_deref());
+
+        let mut next_config = rec.config.clone();
+        let mut rotated_secret: Option<CloudConnectorSecretPayload> = None;
+        let mut rotated_fp: Option<String> = None;
+
+        if rec.tier == "T1" {
+            let has_new_key = resolved_api_key
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if has_new_key {
+                let valid_key = validate_secret_material(
+                    resolved_api_key.as_deref(),
+                    &format!("{} apiKey", rec.provider_id),
+                )?;
+                rotated_fp = Some(sha256_hex(&valid_key)[..16].to_string());
+                rotated_secret = Some(CloudConnectorSecretPayload {
+                    api_key: Some(valid_key),
+                    token: None,
+                });
+            }
+
+            if let Some(ref tv) = resolved_temp {
+                if tv.is_null() {
+                    next_config.temperature = None;
+                } else if let Some(n) = tv.as_f64() {
+                    if !n.is_finite() || !(0.0..=2.0).contains(&n) {
+                        return Err(HubError::invalid_input(
+                            "temperature must be between 0 and 2",
+                        ));
+                    }
+                    next_config.temperature = Some(n);
+                } else {
+                    return Err(HubError::invalid_input(
+                        "temperature must be a number between 0 and 2 or null",
+                    ));
+                }
+            }
+
+            if let Some(ref si) = resolved_sys_instr {
+                let trimmed = si.trim();
+                if trimmed.is_empty() {
+                    next_config.system_instruction = None;
+                } else {
+                    next_config.system_instruction = Some(trimmed.chars().take(8192).collect());
+                }
+            }
+
+            match rec.provider_id.as_str() {
+                "gemini" => {
+                    if let Some(ref raw_bu) = resolved_base_url {
+                        let candidate = if raw_bu.trim().is_empty() {
+                            GEMINI_BASE_URL
+                        } else {
+                            raw_bu.trim()
+                        };
+                        let norm = validate_connector_endpoint_url(
+                            candidate,
+                            self.allow_loopback_endpoints,
+                            "Gemini baseUrl",
+                        )?
+                        .trim_end_matches("/v1beta")
+                        .to_string();
+                        let current_base = rec
+                            .config
+                            .base_url
+                            .as_deref()
+                            .unwrap_or(GEMINI_BASE_URL)
+                            .trim_end_matches("/v1beta");
+                        if norm != current_base && !has_new_key {
+                            return Err(HubError::invalid_input(
+                                "Changing Gemini baseUrl requires providing a new secret.apiKey for the new endpoint",
+                            ));
+                        }
+                        next_config.base_url = Some(norm);
+                    }
+                    if let Some(ref m) = resolved_model {
+                        let clean = m.trim();
+                        if !is_valid_model_name(clean) {
+                            return Err(HubError::invalid_input("Invalid Gemini model"));
+                        }
+                        next_config.model = Some(clean.to_string());
+                    }
+                    if let Some(g) = resolved_grounding {
+                        next_config.enable_search_grounding = Some(g);
+                    }
+                    if let Some(st) = resolved_thinking {
+                        next_config.show_thinking = Some(st);
+                    }
+                    if let Some(ref tl) = resolved_thinking_level {
+                        if tl.is_null() {
+                            next_config.thinking_level = None;
+                        } else if let Some(s) = tl.as_str() {
+                            let clean = s.trim().to_ascii_lowercase();
+                            if !matches!(clean.as_str(), "low" | "medium" | "high") {
+                                return Err(HubError::invalid_input(
+                                    "thinkingLevel must be \"low\", \"medium\", or \"high\"",
+                                ));
+                            }
+                            next_config.thinking_level = Some(clean);
+                        } else {
+                            return Err(HubError::invalid_input(
+                                "thinkingLevel must be \"low\", \"medium\", \"high\", or null",
+                            ));
+                        }
+                    }
+                    if let Some(ref rm) = resolved_models {
+                        let sanitized = sanitize_gemini_models(rm)?;
+                        if !sanitized.is_empty() {
+                            next_config.models = Some(sanitized);
+                        }
+                    }
+                }
+                "qwen" => {
+                    if let Some(ref bu) = resolved_base_url {
+                        if !bu.trim().is_empty() {
+                            return Err(HubError::new(
+                                "UNSAFE_ENDPOINT",
+                                "Qwen pins official DashScope endpoints and does not accept arbitrary baseUrl",
+                                StatusCode::BAD_REQUEST,
+                            ));
+                        }
+                    }
+                    if let Some(ref reg) = resolved_region {
+                        let clean = reg.trim();
+                        if clean != "cn" && clean != "intl" {
+                            return Err(HubError::invalid_input(
+                                "Qwen region must be cn or intl",
+                            ));
+                        }
+                        next_config.region = Some(clean.to_string());
+                    }
+                    if let Some(ref m) = resolved_model {
+                        let clean = m.trim();
+                        if !is_valid_model_name(clean) {
+                            return Err(HubError::invalid_input("Invalid Qwen model"));
+                        }
+                        next_config.model = Some(clean.to_string());
+                    }
+                    if let Some(ref rm) = resolved_models {
+                        let sanitized = sanitize_gemini_models(rm)?;
+                        if !sanitized.is_empty() {
+                            next_config.models = Some(sanitized);
+                        }
+                    }
+                }
+                "doubao" => {
+                    if let Some(ref bu) = resolved_base_url {
+                        if !bu.trim().is_empty() {
+                            return Err(HubError::new(
+                                "UNSAFE_ENDPOINT",
+                                "Doubao pins the official Volcengine Ark endpoint and does not accept arbitrary baseUrl",
+                                StatusCode::BAD_REQUEST,
+                            ));
+                        }
+                    }
+                    if let Some(ref m) = resolved_model {
+                        let clean = m.trim();
+                        if !is_valid_model_name(clean) {
+                            return Err(HubError::invalid_input("Invalid Doubao model"));
+                        }
+                        next_config.model = Some(clean.to_string());
+                    }
+                    if let Some(ref rm) = resolved_models {
+                        let sanitized = sanitize_gemini_models(rm)?;
+                        if !sanitized.is_empty() {
+                            next_config.models = Some(sanitized);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            // T3 private gateway
+            let raw_new_tok = resolved_token.as_deref().or(resolved_api_key.as_deref());
+            let has_new_tok = raw_new_tok.map(str::trim).is_some_and(|s| !s.is_empty());
+            if has_new_tok {
+                let valid_tok = validate_secret_material(
+                    raw_new_tok,
+                    &format!("{} gateway token", rec.provider_id),
+                )?;
+                rotated_fp = Some(sha256_hex(&valid_tok)[..16].to_string());
+                rotated_secret = Some(CloudConnectorSecretPayload {
+                    api_key: None,
+                    token: Some(valid_tok),
+                });
+            }
+            if let Some(ref gw) = resolved_gateway_url {
+                let next_url = validate_connector_endpoint_url(
+                    gw,
+                    self.allow_loopback_endpoints,
+                    &format!("{} gatewayUrl", rec.provider_id),
+                )?;
+                if rec.config.gateway_url.as_deref() != Some(next_url.as_str()) && !has_new_tok {
+                    return Err(HubError::invalid_input(format!(
+                        "Changing {} gatewayUrl requires providing a new secret.token",
+                        rec.provider_id
+                    )));
+                }
+                next_config.gateway_url = Some(next_url);
+            }
+            if rec.provider_id == "ds-bot" {
+                if let Some(ref tm) = resolved_transport {
+                    let clean = tm.trim().to_ascii_lowercase();
+                    if clean != "channel" && clean != "mcp" {
+                        return Err(HubError::invalid_input(
+                            "DS-Bot private gateway transportMode must be \"channel\" or \"mcp\"",
+                        ));
+                    }
+                    next_config.transport_mode = Some(clean);
+                }
+                if let Some(ref aid) = resolved_agent_id {
+                    let clean = aid.trim();
+                    next_config.agent_id = if clean.is_empty() {
+                        None
+                    } else {
+                        Some(clean.chars().take(128).collect())
+                    };
+                }
+            }
+            if let Some(ref m) = resolved_model {
+                let clean = m.trim();
+                next_config.model = if clean.is_empty() {
+                    None
+                } else {
+                    Some(clean.chars().take(128).collect())
+                };
+            }
+        }
+
+        if let Some(alias_raw) = resolved_alias {
+            let clean = alias_raw.trim();
+            if clean.is_empty() {
+                return Err(HubError::invalid_input(
+                    "displayName/alias must not be empty",
+                ));
+            }
+            rec.alias = clean.chars().take(80).collect();
+        }
+
+        rec.config = next_config;
+        if let (Some(secret_payload), Some(fp)) = (rotated_secret, rotated_fp) {
+            rec.key_version += 1;
+            rec.key_fingerprint = fp;
+            let aad = build_connector_aad(
+                &rec.tenant_id,
+                &rec.hub_id,
+                &rec.provider_id,
+                &rec.account_id,
+                &rec.bot_id,
+                &rec.connector_id,
+                rec.key_version,
+            );
+            let secret_json = serde_json::to_string(&secret_payload)
+                .map_err(|_| HubError::internal("Secret serialization failed"))?;
+            rec.sealed_secret = Some(seal_record_secret(
+                &secret_json,
+                &self.vault_master_key,
+                &aad,
+                rec.key_version,
+            )?);
+        }
+        rec.updated_at_ms = now_ms();
+        Ok(Self::to_public_view(rec))
+    }
 }
 
-/// Probes an enrolled T1/T3 upstream endpoint with strict redirect=none & timeout.
+/// Maps upstream HTTP / network errors to structured zero-secret-echo HubErrors (RHEA-665 §2.1).
+pub fn map_upstream_error(status: Option<u16>, is_timeout: bool) -> HubError {
+    if is_timeout {
+        return HubError::new(
+            "UPSTREAM_TIMEOUT",
+            "上游响应超时，请检查网络连通性或 Base URL 后重试",
+            StatusCode::GATEWAY_TIMEOUT,
+        );
+    }
+    match status {
+        Some(401) => HubError::new(
+            "UPSTREAM_HTTP_401",
+            "API Key 无效或已失效（HTTP 401）",
+            StatusCode::UNAUTHORIZED,
+        ),
+        Some(403) => HubError::new(
+            "UPSTREAM_HTTP_403",
+            "API 权限不足、未启用服务或地区受限（HTTP 403）",
+            StatusCode::FORBIDDEN,
+        ),
+        Some(429) => HubError::new(
+            "UPSTREAM_HTTP_429",
+            "API 触发限流或配额不足（HTTP 429），请稍后重试",
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        Some(404) => HubError::new(
+            "UPSTREAM_HTTP_404",
+            "上游接口路径或所选模型不存在（HTTP 404），请检查 Base URL 与模型 ID",
+            StatusCode::BAD_GATEWAY,
+        ),
+        Some(s) if s >= 500 => HubError::new(
+            "UPSTREAM_HTTP_5XX",
+            "上游服务暂时异常（HTTP 5xx），请稍后重试",
+            StatusCode::BAD_GATEWAY,
+        ),
+        _ => HubError::new(
+            "UPSTREAM_UNAVAILABLE",
+            "无法连接上游服务，请检查 Base URL 与网络连通性",
+            StatusCode::BAD_GATEWAY,
+        ),
+    }
+}
+
+/// Fetches `generateContent`-capable models from Gemini `${baseUrl}/v1beta/models?pageSize=1000`
+/// using `x-goog-api-key` header ONLY (NEVER `?key=`). Supports full `nextPageToken` pagination.
+pub async fn fetch_gemini_models_upstream(
+    base_url: &str,
+    api_key: &str,
+    allow_loopback: bool,
+) -> HubResult<Vec<GeminiModel>> {
+    let base = validate_connector_endpoint_url(base_url, allow_loopback, "Gemini baseUrl")?
+        .trim_end_matches("/v1beta")
+        .trim_end_matches('/')
+        .to_string();
+    assert_safe_outbound_endpoint_dns(&base, allow_loopback, "Gemini baseUrl").await?;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| map_upstream_error(None, false))?;
+
+    let mut models_by_id: HashMap<String, usize> = HashMap::new();
+    let mut models: Vec<GeminiModel> = Vec::new();
+    let mut seen_pages: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut page_token = String::new();
+    let mut has_metadata = false;
+
+    loop {
+        if !seen_pages.insert(page_token.clone()) {
+            return Err(map_upstream_error(Some(502), false));
+        }
+        let url = if page_token.is_empty() {
+            format!("{}/v1beta/models?pageSize=1000", base)
+        } else {
+            let encoded = percent_encoding::utf8_percent_encode(
+                &page_token,
+                percent_encoding::NON_ALPHANUMERIC,
+            );
+            format!("{}/v1beta/models?pageSize=1000&pageToken={}", base, encoded)
+        };
+
+        let resp = client
+            .get(&url)
+            .header("x-goog-api-key", api_key)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| map_upstream_error(None, e.is_timeout()))?;
+
+        if !resp.status().is_success() {
+            let st = resp.status().as_u16();
+            // Never read/relay upstream error body (could echo request headers!)
+            drop(resp);
+            return Err(map_upstream_error(Some(st), false));
+        }
+
+        let page: Value = resp
+            .json()
+            .await
+            .map_err(|_| map_upstream_error(Some(502), false))?;
+
+        if let Some(arr) = page.get("models").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(methods) = item
+                    .get("supportedGenerationMethods")
+                    .and_then(|v| v.as_array())
+                else {
+                    continue;
+                };
+                has_metadata = true;
+                let supports_gen = methods
+                    .iter()
+                    .any(|m| m.as_str() == Some("generateContent"));
+                if !supports_gen {
+                    continue;
+                }
+                let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
+                if id.is_empty() || !is_valid_model_name(id) {
+                    continue;
+                }
+                let label = item
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id)
+                    .to_string();
+                let thinking = item
+                    .get("thinking")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| is_thinking_capable_gemini_model(id));
+                let entry = GeminiModel {
+                    id: id.to_string(),
+                    label,
+                    thinking,
+                };
+                if let Some(&idx) = models_by_id.get(id) {
+                    models[idx] = entry;
+                } else {
+                    models_by_id.insert(id.to_string(), models.len());
+                    models.push(entry);
+                }
+            }
+        }
+
+        match page
+            .get("nextPageToken")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(tok) => page_token = tok.to_string(),
+            None => break,
+        }
+    }
+
+    if has_metadata && models.is_empty() {
+        return Err(HubError::new(
+            "UPSTREAM_UNAVAILABLE",
+            "此账号没有支持 generateContent 的模型",
+            StatusCode::BAD_GATEWAY,
+        ));
+    }
+    if has_metadata {
+        Ok(models)
+    } else {
+        Ok(gemini_fallback_models())
+    }
+}
+
+/// Fetches models or verifies credentials for T1 API Key providers (`gemini`, `qwen`, `doubao`).
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_t1_provider_models(
+    provider_id: &str,
+    connector_id: Option<&str>,
+    api_key: &str,
+    raw_base_url: Option<&str>,
+    stored_base_url: Option<&str>,
+    using_saved_key: bool,
+    region: Option<&str>,
+    probe_model: Option<&str>,
+    loopback_override: Option<&str>,
+    allow_loopback: bool,
+) -> HubResult<FetchProviderModelsResult> {
+    if !matches!(provider_id, "gemini" | "qwen" | "doubao") {
+        return Err(HubError::invalid_input(format!(
+            "Model discovery is supported for T1 API Key providers (gemini, qwen, doubao); got {}",
+            provider_id
+        )));
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| map_upstream_error(None, false))?;
+
+    match provider_id {
+        "gemini" => {
+            let stored = stored_base_url
+                .unwrap_or(GEMINI_BASE_URL)
+                .trim_end_matches("/v1beta")
+                .trim_end_matches('/');
+            let candidate = raw_base_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(stored);
+            let base_url =
+                validate_connector_endpoint_url(candidate, allow_loopback, "Gemini baseUrl")?
+                    .trim_end_matches("/v1beta")
+                    .trim_end_matches('/')
+                    .to_string();
+
+            // Base URL Exfiltration Guard (RHEA-665 §2.1 & §4 #2):
+            // NEVER send a saved key to a different baseUrl!
+            if using_saved_key && base_url != stored {
+                return Err(HubError::invalid_input(
+                    "更改 Gemini Base URL 时请重新输入对应的 API Key",
+                ));
+            }
+
+            let models = fetch_gemini_models_upstream(&base_url, api_key, allow_loopback).await?;
+            Ok(FetchProviderModelsResult {
+                provider_id: "gemini".to_string(),
+                connector_id: connector_id.map(String::from),
+                base_url,
+                model_list_mode: "dynamic".to_string(),
+                models,
+                notice: None,
+                fetched_at_ms: now_ms(),
+            })
+        }
+        "qwen" => {
+            let reg = region
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("cn");
+            if reg != "cn" && reg != "intl" {
+                return Err(HubError::invalid_input("Qwen region must be cn or intl"));
+            }
+            let models_base = if let Some(ov) = loopback_override.filter(|s| !s.trim().is_empty())
+            {
+                validate_connector_endpoint_url(ov, allow_loopback, "Qwen endpoint")?
+                    .trim_end_matches("/chat/completions")
+                    .trim_end_matches('/')
+                    .to_string()
+            } else if reg == "intl" {
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".to_string()
+            } else {
+                "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string()
+            };
+            let models_url = format!("{}/models", models_base);
+            let chat_url = loopback_override
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("{}/chat/completions", models_base));
+
+            assert_safe_outbound_endpoint_dns(&models_url, allow_loopback, "Qwen endpoint").await?;
+
+            let resp = client
+                .get(&models_url)
+                .bearer_auth(api_key)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| map_upstream_error(None, e.is_timeout()))?;
+
+            if resp.status().is_success() {
+                if let Ok(payload) = resp.json::<Value>().await {
+                    let mut dynamic_models = Vec::new();
+                    if let Some(arr) = payload.get("data").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            let id = item
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .unwrap_or("");
+                            if !id.is_empty() && is_valid_model_name(id) {
+                                let lower = id.to_ascii_lowercase();
+                                dynamic_models.push(GeminiModel {
+                                    id: id.to_string(),
+                                    label: id.to_string(),
+                                    thinking: lower.contains("qwq")
+                                        || lower.contains("thinking")
+                                        || lower.contains("qwen3"),
+                                });
+                            }
+                        }
+                    }
+                    if !dynamic_models.is_empty() {
+                        return Ok(FetchProviderModelsResult {
+                            provider_id: "qwen".to_string(),
+                            connector_id: connector_id.map(String::from),
+                            base_url: models_base,
+                            model_list_mode: "dynamic".to_string(),
+                            models: dynamic_models,
+                            notice: None,
+                            fetched_at_ms: now_ms(),
+                        });
+                    }
+                }
+            } else {
+                let st = resp.status().as_u16();
+                drop(resp);
+                if matches!(st, 401 | 403 | 429) {
+                    return Err(map_upstream_error(Some(st), false));
+                }
+            }
+
+            // Fallback: verify key via chat probe & return official presets
+            assert_safe_outbound_endpoint_dns(&chat_url, allow_loopback, "Qwen chat endpoint")
+                .await?;
+            let pm = probe_model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(QWEN_MODEL);
+            let chat_resp = client
+                .post(&chat_url)
+                .bearer_auth(api_key)
+                .json(&json!({
+                    "model": pm,
+                    "messages": [{ "role": "user", "content": "ping" }],
+                    "max_tokens": 1
+                }))
+                .send()
+                .await
+                .map_err(|e| map_upstream_error(None, e.is_timeout()))?;
+            if !chat_resp.status().is_success() {
+                let st = chat_resp.status().as_u16();
+                drop(chat_resp);
+                return Err(map_upstream_error(Some(st), false));
+            }
+            Ok(FetchProviderModelsResult {
+                provider_id: "qwen".to_string(),
+                connector_id: connector_id.map(String::from),
+                base_url: models_base,
+                model_list_mode: "manual_or_preset".to_string(),
+                models: qwen_preset_models(),
+                notice: Some(
+                    "当前 DashScope 接口未返回动态模型目录，已校验 API Key 并加载官方预设列表，也支持手动输入其他模型 ID。"
+                        .to_string(),
+                ),
+                fetched_at_ms: now_ms(),
+            })
+        }
+        _ => {
+            // doubao
+            let ark_endpoint = loopback_override
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DOUBAO_CHAT_URL);
+            assert_safe_outbound_endpoint_dns(ark_endpoint, allow_loopback, "Doubao endpoint")
+                .await?;
+            let pm = probe_model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DOUBAO_MODEL);
+            let resp = client
+                .post(ark_endpoint)
+                .bearer_auth(api_key)
+                .json(&json!({
+                    "model": pm,
+                    "messages": [{ "role": "user", "content": "ping" }],
+                    "max_tokens": 1
+                }))
+                .send()
+                .await
+                .map_err(|e| map_upstream_error(None, e.is_timeout()))?;
+            if !resp.status().is_success() {
+                let st = resp.status().as_u16();
+                drop(resp);
+                return Err(map_upstream_error(Some(st), false));
+            }
+            Ok(FetchProviderModelsResult {
+                provider_id: "doubao".to_string(),
+                connector_id: connector_id.map(String::from),
+                base_url: "https://ark.cn-beijing.volces.com/api/v3".to_string(),
+                model_list_mode: "manual_required".to_string(),
+                models: doubao_preset_models(),
+                notice: Some(
+                    "火山方舟豆包不支持动态拉取账号模型列表；API Key 连通测试已通过，请选择已在方舟控制台开通的预设模型或手动填写模型/接入点 ID。"
+                        .to_string(),
+                ),
+                fetched_at_ms: now_ms(),
+            })
+        }
+    }
+}
+
+/// Probes an enrolled T1/T3 upstream endpoint with strict redirect=none, DNS SSRF guard & timeout.
+/// Gemini uses `x-goog-api-key` header ONLY (NEVER `?key=`).
 pub async fn probe_connector_upstream(
     provider_id: &str,
     config: &CloudConnectorNonSecretConfig,
     secret: &CloudConnectorSecretPayload,
     allow_loopback: bool,
-) -> Result<Option<usize>, String> {
+) -> Result<(Option<usize>, Option<Vec<GeminiModel>>), String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
@@ -1234,21 +2235,11 @@ pub async fn probe_connector_upstream(
                 .as_deref()
                 .unwrap_or(GEMINI_BASE_URL)
                 .trim_end_matches('/');
-            validate_connector_endpoint_url(base, allow_loopback, "Gemini baseUrl")
-                .map_err(|e| e.code)?;
             let api_key = secret.api_key.as_deref().unwrap_or("");
-            let url = format!("{}/v1beta/models?key={}", base, api_key);
-            let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
-            }
-            let body: Value = resp.json().await.unwrap_or(json!({}));
-            let count = body
-                .get("models")
-                .and_then(|m| m.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            Ok(Some(count))
+            let models = fetch_gemini_models_upstream(base, api_key, allow_loopback)
+                .await
+                .map_err(|e| e.code)?;
+            Ok((Some(models.len()), Some(models)))
         }
         "qwen" | "doubao" => {
             let endpoint = if provider_id == "qwen" {
@@ -1268,7 +2259,8 @@ pub async fn probe_connector_upstream(
                     .as_deref()
                     .unwrap_or(DOUBAO_CHAT_URL)
             };
-            validate_connector_endpoint_url(endpoint, allow_loopback, provider_id)
+            assert_safe_outbound_endpoint_dns(endpoint, allow_loopback, provider_id)
+                .await
                 .map_err(|e| e.code)?;
             let api_key = secret.api_key.as_deref().unwrap_or("");
             let model = config.model.as_deref().unwrap_or(if provider_id == "qwen" {
@@ -1290,7 +2282,7 @@ pub async fn probe_connector_upstream(
             if !resp.status().is_success() {
                 return Err(format!("HTTP {}", resp.status().as_u16()));
             }
-            Ok(Some(1))
+            Ok((Some(1), None))
         }
         "hermes" => {
             let base = config
@@ -1298,7 +2290,8 @@ pub async fn probe_connector_upstream(
                 .as_deref()
                 .unwrap_or("")
                 .trim_end_matches('/');
-            validate_connector_endpoint_url(base, allow_loopback, "Hermes gatewayUrl")
+            assert_safe_outbound_endpoint_dns(base, allow_loopback, "Hermes gatewayUrl")
+                .await
                 .map_err(|e| e.code)?;
             let token = secret.token.as_deref().unwrap_or("");
             let resp = client
@@ -1310,7 +2303,7 @@ pub async fn probe_connector_upstream(
             if !resp.status().is_success() {
                 return Err(format!("HTTP {}", resp.status().as_u16()));
             }
-            Ok(None)
+            Ok((None, None))
         }
         "ds-bot" => {
             let base = config
@@ -1318,7 +2311,8 @@ pub async fn probe_connector_upstream(
                 .as_deref()
                 .unwrap_or("")
                 .trim_end_matches('/');
-            validate_connector_endpoint_url(base, allow_loopback, "DS-Bot gatewayUrl")
+            assert_safe_outbound_endpoint_dns(base, allow_loopback, "DS-Bot gatewayUrl")
+                .await
                 .map_err(|e| e.code)?;
             let token = secret.token.as_deref().unwrap_or("");
             let resp = if config.transport_mode.as_deref() == Some("mcp") {
@@ -1345,26 +2339,31 @@ pub async fn probe_connector_upstream(
             if !resp.status().is_success() {
                 return Err(format!("HTTP {}", resp.status().as_u16()));
             }
-            Ok(None)
+            Ok((None, None))
         }
         _ => Err("LOCAL_NODE_ONLY".to_string()),
     }
 }
 
-/// Invokes an enrolled T1/T3 upstream endpoint for a single prompt (supports JSON & SSE responses).
-pub async fn invoke_connector_upstream(
+/// Invokes an enrolled T1/T3 upstream endpoint with full RHEA-665 §3 config injection
+/// (`systemInstruction`, `enableSearchGrounding`, `showThinking`, `thinkingLevel`,
+/// compiled multi-turn history, and `x-goog-api-key` header ONLY for Gemini).
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_connector_upstream_full(
     provider_id: &str,
     config: &CloudConnectorNonSecretConfig,
     secret: &CloudConnectorSecretPayload,
     prompt: &str,
+    history_turns: &[(String, String)],
+    isolated_run: bool,
     allow_loopback: bool,
     timeout_ms: u64,
-) -> HubResult<String> {
+) -> HubResult<ConnectorStreamOutcome> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(timeout_ms.clamp(500, 90_000)))
         .build()
-        .map_err(|e| HubError::new("UPSTREAM_ERROR", e.to_string(), StatusCode::BAD_GATEWAY))?;
+        .map_err(|_| map_upstream_error(None, false))?;
 
     match provider_id {
         "gemini" => {
@@ -1372,33 +2371,106 @@ pub async fn invoke_connector_upstream(
                 .base_url
                 .as_deref()
                 .unwrap_or(GEMINI_BASE_URL)
+                .trim_end_matches("/v1beta")
                 .trim_end_matches('/');
-            validate_connector_endpoint_url(base, allow_loopback, "Gemini baseUrl")?;
+            assert_safe_outbound_endpoint_dns(base, allow_loopback, "Gemini baseUrl").await?;
             let model = config.model.as_deref().unwrap_or(GEMINI_MODEL);
             let api_key = secret.api_key.as_deref().unwrap_or("");
-            let url = format!(
-                "{}/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
-                base, model, api_key
-            );
+            // NEVER pass ?key= in query string; x-goog-api-key header ONLY (RHEA-665 §3 & §4 #7)
+            let url = format!("{}/v1beta/models/{}:streamGenerateContent?alt=sse", base, model);
+
+            // Build alternating user/model contents array
+            let mut contents: Vec<Value> = Vec::new();
+            if !isolated_run {
+                let mut merged: Vec<(&str, Vec<Value>)> = Vec::new();
+                for (role, content) in history_turns {
+                    let g_role = if role == "assistant" || role == "model" {
+                        "model"
+                    } else {
+                        "user"
+                    };
+                    if let Some(last) = merged.last_mut() {
+                        if last.0 == g_role {
+                            last.1.push(json!({ "text": content }));
+                            continue;
+                        }
+                    }
+                    merged.push((g_role, vec![json!({ "text": content })]));
+                }
+                while merged.first().is_some_and(|(r, _)| *r != "user") {
+                    merged.remove(0);
+                }
+                for (r, parts) in merged {
+                    contents.push(json!({ "role": r, "parts": parts }));
+                }
+            }
+            contents.push(json!({ "role": "user", "parts": [{ "text": prompt }] }));
+
+            let mut body_map = serde_json::Map::new();
+            body_map.insert("contents".into(), Value::Array(contents));
+
+            if !isolated_run {
+                if let Some(ref si) = config.system_instruction {
+                    if !si.trim().is_empty() {
+                        body_map.insert(
+                            "systemInstruction".into(),
+                            json!({ "parts": [{ "text": si.trim() }] }),
+                        );
+                    }
+                }
+            }
+
+            let cached_thinking = config
+                .models
+                .as_ref()
+                .and_then(|list| list.iter().find(|m| m.id == model))
+                .map(|m| m.thinking)
+                .unwrap_or_else(|| is_thinking_capable_gemini_model(model));
+
+            let mut gen_cfg = serde_json::Map::new();
+            if let Some(t) = config.temperature {
+                gen_cfg.insert("temperature".into(), json!(t));
+            }
+            if !isolated_run && cached_thinking {
+                let mut tc = serde_json::Map::new();
+                if config.show_thinking == Some(true) {
+                    tc.insert("includeThoughts".into(), json!(true));
+                }
+                if let Some(ref tl) = config.thinking_level {
+                    let upper = tl.trim().to_ascii_uppercase();
+                    if matches!(upper.as_str(), "LOW" | "MEDIUM" | "HIGH") {
+                        tc.insert("thinkingLevel".into(), json!(upper));
+                    }
+                }
+                if !tc.is_empty() {
+                    gen_cfg.insert("thinkingConfig".into(), Value::Object(tc));
+                }
+            }
+            if !gen_cfg.is_empty() {
+                body_map.insert("generationConfig".into(), Value::Object(gen_cfg));
+            }
+            if !isolated_run && config.enable_search_grounding == Some(true) {
+                body_map.insert("tools".into(), json!([{ "google_search": {} }]));
+            }
+
             let resp = client
                 .post(&url)
-                .json(&json!({
-                    "contents": [{ "role": "user", "parts": [{ "text": prompt }] }]
-                }))
+                .header("x-goog-api-key", api_key)
+                .header("Accept", "text/event-stream")
+                .json(&Value::Object(body_map))
                 .send()
                 .await
-                .map_err(|e| {
-                    HubError::new("UPSTREAM_ERROR", sanitize_upstream_error(&e.to_string()), StatusCode::BAD_GATEWAY)
-                })?;
+                .map_err(|e| map_upstream_error(None, e.is_timeout()))?;
             if !resp.status().is_success() {
-                return Err(HubError::new(
-                    "UPSTREAM_ERROR",
-                    format!("UPSTREAM_HTTP_{}", resp.status().as_u16()),
-                    StatusCode::BAD_GATEWAY,
-                ));
+                let st = resp.status().as_u16();
+                drop(resp);
+                return Err(map_upstream_error(Some(st), false));
             }
             let text_body = resp.text().await.unwrap_or_default();
             let mut acc = String::new();
+            let mut thought_acc = String::new();
+            let mut usage: Option<Value> = None;
+
             for line in text_body.lines() {
                 let trimmed = line.trim();
                 let payload = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
@@ -1411,9 +2483,20 @@ pub async fn invoke_connector_upstream(
                         .and_then(|p| p.as_array())
                     {
                         for part in parts {
+                            let is_thought =
+                                part.get("thought").and_then(|x| x.as_bool()) == Some(true);
                             if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
-                                acc.push_str(t);
+                                if is_thought {
+                                    thought_acc.push_str(t);
+                                } else {
+                                    acc.push_str(t);
+                                }
                             }
+                        }
+                    }
+                    if let Some(um) = v.get("usageMetadata") {
+                        if um.is_object() {
+                            usage = Some(um.clone());
                         }
                     }
                 }
@@ -1425,10 +2508,19 @@ pub async fn invoke_connector_upstream(
                     StatusCode::BAD_GATEWAY,
                 ));
             }
-            Ok(acc)
+            Ok(ConnectorStreamOutcome {
+                text: acc,
+                thought: if !isolated_run && config.show_thinking == Some(true) && !thought_acc.is_empty() {
+                    Some(thought_acc)
+                } else {
+                    None
+                },
+                usage,
+                model: Some(model.to_string()),
+            })
         }
         "qwen" | "doubao" | "hermes" | "ds-bot" => {
-            let (url, token, body) = match provider_id {
+            let (url, token, body, used_model) = match provider_id {
                 "qwen" => {
                     let ep = config
                         .loopback_endpoint_override
@@ -1440,15 +2532,28 @@ pub async fn invoke_connector_upstream(
                                 QWEN_CHAT_URL
                             }
                         });
-                    validate_connector_endpoint_url(ep, allow_loopback, "Qwen endpoint")?;
+                    assert_safe_outbound_endpoint_dns(ep, allow_loopback, "Qwen endpoint").await?;
+                    let mut msgs = Vec::new();
+                    if !isolated_run {
+                        if let Some(ref si) = config.system_instruction {
+                            if !si.trim().is_empty() {
+                                msgs.push(json!({ "role": "system", "content": si.trim() }));
+                            }
+                        }
+                        for (role, content) in history_turns {
+                            msgs.push(json!({
+                                "role": if role == "assistant" { "assistant" } else { "user" },
+                                "content": content
+                            }));
+                        }
+                    }
+                    msgs.push(json!({ "role": "user", "content": prompt }));
+                    let m = config.model.as_deref().unwrap_or(QWEN_MODEL);
                     (
                         ep.to_string(),
                         secret.api_key.as_deref().unwrap_or(""),
-                        json!({
-                            "model": config.model.as_deref().unwrap_or(QWEN_MODEL),
-                            "messages": [{ "role": "user", "content": prompt }],
-                            "stream": false
-                        }),
+                        json!({ "model": m, "messages": msgs, "stream": false }),
+                        Some(m.to_string()),
                     )
                 }
                 "doubao" => {
@@ -1456,15 +2561,28 @@ pub async fn invoke_connector_upstream(
                         .loopback_endpoint_override
                         .as_deref()
                         .unwrap_or(DOUBAO_CHAT_URL);
-                    validate_connector_endpoint_url(ep, allow_loopback, "Doubao endpoint")?;
+                    assert_safe_outbound_endpoint_dns(ep, allow_loopback, "Doubao endpoint").await?;
+                    let mut msgs = Vec::new();
+                    if !isolated_run {
+                        if let Some(ref si) = config.system_instruction {
+                            if !si.trim().is_empty() {
+                                msgs.push(json!({ "role": "system", "content": si.trim() }));
+                            }
+                        }
+                        for (role, content) in history_turns {
+                            msgs.push(json!({
+                                "role": if role == "assistant" { "assistant" } else { "user" },
+                                "content": content
+                            }));
+                        }
+                    }
+                    msgs.push(json!({ "role": "user", "content": prompt }));
+                    let m = config.model.as_deref().unwrap_or(DOUBAO_MODEL);
                     (
                         ep.to_string(),
                         secret.api_key.as_deref().unwrap_or(""),
-                        json!({
-                            "model": config.model.as_deref().unwrap_or(DOUBAO_MODEL),
-                            "messages": [{ "role": "user", "content": prompt }],
-                            "stream": false
-                        }),
+                        json!({ "model": m, "messages": msgs, "stream": false }),
+                        Some(m.to_string()),
                     )
                 }
                 "hermes" => {
@@ -1473,15 +2591,18 @@ pub async fn invoke_connector_upstream(
                         .as_deref()
                         .unwrap_or("")
                         .trim_end_matches('/');
-                    validate_connector_endpoint_url(base, allow_loopback, "Hermes gatewayUrl")?;
+                    assert_safe_outbound_endpoint_dns(base, allow_loopback, "Hermes gatewayUrl")
+                        .await?;
+                    let m = config.model.as_deref().unwrap_or("hermes-agent");
                     (
                         format!("{}/v1/chat/completions", base),
                         secret.token.as_deref().unwrap_or(""),
                         json!({
-                            "model": config.model.as_deref().unwrap_or("hermes-agent"),
+                            "model": m,
                             "messages": [{ "role": "user", "content": prompt }],
                             "stream": false
                         }),
+                        Some(m.to_string()),
                     )
                 }
                 _ => {
@@ -1490,7 +2611,8 @@ pub async fn invoke_connector_upstream(
                         .as_deref()
                         .unwrap_or("")
                         .trim_end_matches('/');
-                    validate_connector_endpoint_url(base, allow_loopback, "DS-Bot gatewayUrl")?;
+                    assert_safe_outbound_endpoint_dns(base, allow_loopback, "DS-Bot gatewayUrl")
+                        .await?;
                     let is_mcp = config.transport_mode.as_deref() == Some("mcp");
                     let u = if is_mcp {
                         base.to_string()
@@ -1510,7 +2632,7 @@ pub async fn invoke_connector_upstream(
                     } else {
                         json!({ "text": prompt, "stream": false })
                     };
-                    (u, secret.token.as_deref().unwrap_or(""), b)
+                    (u, secret.token.as_deref().unwrap_or(""), b, config.model.clone())
                 }
             };
 
@@ -1520,19 +2642,11 @@ pub async fn invoke_connector_upstream(
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| {
-                    HubError::new(
-                        "UPSTREAM_ERROR",
-                        sanitize_upstream_error(&e.to_string()),
-                        StatusCode::BAD_GATEWAY,
-                    )
-                })?;
+                .map_err(|e| map_upstream_error(None, e.is_timeout()))?;
             if !resp.status().is_success() {
-                return Err(HubError::new(
-                    "UPSTREAM_ERROR",
-                    format!("UPSTREAM_HTTP_{}", resp.status().as_u16()),
-                    StatusCode::BAD_GATEWAY,
-                ));
+                let st = resp.status().as_u16();
+                drop(resp);
+                return Err(map_upstream_error(Some(st), false));
             }
             let raw = resp.text().await.unwrap_or_default();
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
@@ -1544,10 +2658,15 @@ pub async fn invoke_connector_upstream(
                     .or_else(|| v.pointer("/result/text").and_then(|x| x.as_str()))
                     .unwrap_or("");
                 if !extracted.trim().is_empty() {
-                    return Ok(extracted.to_string());
+                    let usage = v.get("usage").cloned();
+                    return Ok(ConnectorStreamOutcome {
+                        text: extracted.to_string(),
+                        thought: None,
+                        usage,
+                        model: used_model,
+                    });
                 }
             }
-            // Fallback SSE parsing
             let mut acc = String::new();
             for line in raw.lines() {
                 if let Some(data) = line.trim().strip_prefix("data:").map(str::trim) {
@@ -1573,7 +2692,12 @@ pub async fn invoke_connector_upstream(
                     StatusCode::BAD_GATEWAY,
                 ));
             }
-            Ok(acc)
+            Ok(ConnectorStreamOutcome {
+                text: acc,
+                thought: None,
+                usage: None,
+                model: used_model,
+            })
         }
         _ => Err(HubError::new(
             "LOCAL_NODE_ONLY",
@@ -1581,6 +2705,29 @@ pub async fn invoke_connector_upstream(
             StatusCode::FORBIDDEN,
         )),
     }
+}
+
+/// Backward-compatible wrapper invoking an isolated single-turn upstream run.
+pub async fn invoke_connector_upstream(
+    provider_id: &str,
+    config: &CloudConnectorNonSecretConfig,
+    secret: &CloudConnectorSecretPayload,
+    prompt: &str,
+    allow_loopback: bool,
+    timeout_ms: u64,
+) -> HubResult<String> {
+    let outcome = invoke_connector_upstream_full(
+        provider_id,
+        config,
+        secret,
+        prompt,
+        &[],
+        true,
+        allow_loopback,
+        timeout_ms,
+    )
+    .await?;
+    Ok(outcome.text)
 }
 
 pub fn sanitize_upstream_error(msg: &str) -> String {
@@ -1592,6 +2739,8 @@ pub fn sanitize_upstream_error(msg: &str) -> String {
         "UPSTREAM_HTTP_404".into()
     } else if msg.contains("429") {
         "UPSTREAM_HTTP_429".into()
+    } else if msg.contains("500") || msg.contains("502") || msg.contains("503") || msg.contains("5XX") {
+        "UPSTREAM_HTTP_5XX".into()
     } else if msg.to_ascii_lowercase().contains("timeout") {
         "UPSTREAM_TIMEOUT".into()
     } else {
