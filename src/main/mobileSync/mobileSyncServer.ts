@@ -346,7 +346,7 @@ export class MobileSyncServer {
   private pairToken: string | null = null
   private pairKey: string | null = null
   private pairExpiresAtMs: number | null = null
-  private includeDirectCredentials = true
+  private includeDirectCredentials = false
   private latestSnapshot: MobileWorkspaceSnapshot
   private botPlatformsRef: MobileWorkspaceSnapshot['bots'] | undefined
   private readonly botPlatformById = new Map<string, MobilePlatformId>()
