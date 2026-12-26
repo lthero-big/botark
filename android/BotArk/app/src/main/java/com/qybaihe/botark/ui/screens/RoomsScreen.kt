@@ -47,7 +47,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
@@ -157,7 +157,7 @@ object RoomMentionAutocomplete {
 fun RoomsScreen(
     state: BotArkUiState,
     onOpenRoom: (String) -> Unit,
-    onOpenScanner: () -> Unit,
+    onConnectServer: () -> Unit,
     onReconnect: () -> Unit,
     onOpenCreateRoom: () -> Unit,
     onOpenBot: (String) -> Unit = {},
@@ -232,11 +232,11 @@ fun RoomsScreen(
                         .size(34.dp)
                         .clip(CircleShape)
                         .background(palette.ink)
-                        .clickable { onOpenScanner() }
+                        .clickable { onConnectServer() }
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.QrCodeScanner,
-                        contentDescription = tr("扫码配对"),
+                        imageVector = Icons.Rounded.Dns,
+                        contentDescription = tr("连接服务器"),
                         tint = palette.onInk,
                         modifier = Modifier.size(16.dp)
                     )
@@ -285,7 +285,7 @@ fun RoomsScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = tr("在电脑端 BotArk 创建协作群或开启「管理员调度」，扫码配对后即可在这里查看成员、任务进度并接续讨论。"),
+                        text = tr("连接服务器后，可在同步页查看已授权的群聊。"),
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         fontFamily = ArkSansFamily,

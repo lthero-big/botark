@@ -13,7 +13,9 @@ import { ErrorBoundary } from '@/components/ui/ErrorBoundary'
 import { UpdateBanner } from '@/components/update/UpdateBanner'
 import { ToastHost } from '@/components/ui/ToastHost'
 import { openSettingsFromMenu, useGlobalShortcuts } from '@/lib/shortcuts'
-import { getBridge } from '@/lib/bridge'
+import { getBridge, isElectron } from '@/lib/bridge'
+import { LunaHubWorkspace } from '@/components/hub-client/LunaHubWorkspace'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { startMcpAutoStart } from '@/services/mcpAutoStart'
 import { useRooms } from '@/rooms/roomStore'
 import { applySlackConnection } from '@/rooms/slackRooms'
@@ -90,6 +92,14 @@ export default function App() {
       (s.bots.some((b) => b.id === s.selectedBotId) || Boolean(activeRoom) || peerRoomSelected)
   )
   const setAddBotOpen = useBotStore((s) => s.setAddBotOpen)
+  const [surfaceMode, setSurfaceMode] = useState<'luna-hub' | 'local-workbench'>(() => {
+    if (typeof window !== 'undefined') {
+      const modeParam = new URLSearchParams(window.location.search).get('mode')
+      if (modeParam === 'local') return 'local-workbench'
+      if (modeParam === 'hub') return 'luna-hub'
+    }
+    return isElectron ? 'local-workbench' : 'luna-hub'
+  })
 
   useEffect(() => {
     const stop = startAdapterBridge()
@@ -241,7 +251,7 @@ export default function App() {
       return () => clearTimeout(timer)
     }
 
-    if (!hasSeenOnboarding() && useBotStore.getState().bots.length > 0) {
+    if (!hasSeenOnboarding() && isElectron && useBotStore.getState().bots.length > 0) {
       useBotStore.getState().setOnboardingOpen(true)
     }
 
@@ -291,6 +301,7 @@ export default function App() {
     Object.assign(window, {
       __bothub: {
         store: useBotStore,
+        hub: useHubConnectionStore,
         rooms: useRooms,
         outbox: useOutboxStore,
         prefs: usePrefsStore,
@@ -299,12 +310,50 @@ export default function App() {
     })
   }, [])
 
-  return (
-    <>
-      <div className="relative isolate h-full">
+  if (surfaceMode === 'luna-hub') {
+    return (
+      <div className="relative isolate flex h-full flex-col">
         <UpdateBanner />
         <ToastHost />
-        <AppShell
+        {settingsOpen ? (
+          <ErrorBoundary surface={desktopCopy('管理控制台', 'Management Console')} resetKey="luna-settings">
+            <Suspense fallback={null}>
+              <SettingsView />
+            </Suspense>
+          </ErrorBoundary>
+        ) : (
+          <ErrorBoundary surface={desktopCopy('BotArk 共享客户端', 'BotArk Shared Client')} resetKey="luna-hub">
+            <LunaHubWorkspace
+              showLocalWorkbenchEntry
+              onSwitchToLocalWorkbench={() => setSurfaceMode('local-workbench')}
+            />
+          </ErrorBoundary>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <>
+      <div className="relative isolate flex h-full flex-col">
+        {!isElectron && !settingsOpen && (
+          <div className="flex shrink-0 items-center justify-between border-b border-line bg-surface px-3 py-1.5 text-[12px]">
+            <span className="font-medium text-ink-secondary">
+              当前处于经典本地工作台（AC-7 兼容视图）
+            </span>
+            <button
+              type="button"
+              onClick={() => setSurfaceMode('luna-hub')}
+              className="press rounded-full bg-ink px-3 py-1 text-[11.5px] font-medium text-main hover:opacity-90"
+            >
+              返回连接服务器（Luna 主界面）
+            </button>
+          </div>
+        )}
+        <UpdateBanner />
+        <ToastHost />
+        <div className="min-h-0 flex-1">
+          <AppShell
           asideOpen={infoOpen}
           sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
           main={
@@ -339,6 +388,7 @@ export default function App() {
             </ErrorBoundary>
           }
         />
+        </div>
       </div>
       <OnDemandMount open={addBotOpen}>
         <AddBotDialog />

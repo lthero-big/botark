@@ -1,0 +1,272 @@
+import { hostname } from 'node:os'
+import {
+  makeHubAccountNamespace,
+  type ExecutionNodeOnlineStatus,
+  type HubExecutionNodeStatus
+} from '@shared/hub/types'
+import type {
+  DesktopExecutionNodeConfigInput,
+  DesktopExecutionNodeStatusView
+} from '@shared/desktopServerBridge'
+import {
+  postExecutionNodeStatus,
+  type PostExecutionNodeStatusParams,
+  type PostExecutionNodeStatusResult
+} from './hubTransport'
+import type { DesktopServerProfileStore } from './serverProfileStore'
+
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000
+const MIN_HEARTBEAT_INTERVAL_MS = 5_000
+const MAX_HEARTBEAT_INTERVAL_MS = 300_000
+
+function mapNodePlatform(platform: NodeJS.Platform): 'mac' | 'windows' | 'linux' {
+  if (platform === 'darwin') return 'mac'
+  if (platform === 'win32') return 'windows'
+  return 'linux'
+}
+
+export interface LocalExecutionNodeManagerOptions {
+  readonly store: DesktopServerProfileStore
+  readonly nodeId?: string
+  readonly displayName?: string
+  readonly platform?: 'mac' | 'windows' | 'linux'
+  readonly postStatus?: (params: PostExecutionNodeStatusParams) => Promise<PostExecutionNodeStatusResult>
+  readonly now?: () => number
+}
+
+/**
+ * Desktop Local Execution Node lifecycle manager.
+ *
+ * Registers this desktop instance as an explicit Hub execution node, maintains periodic
+ * heartbeats via `POST /api/hub/v1/nodes/status`, and emits explicit `offline` notifications
+ * when switching Hubs or quitting the app. Completely independent of legacy LAN QR sync.
+ */
+export class LocalExecutionNodeManager {
+  private readonly store: DesktopServerProfileStore
+  private readonly postStatus: (params: PostExecutionNodeStatusParams) => Promise<PostExecutionNodeStatusResult>
+  private readonly now: () => number
+  private readonly listeners = new Set<(status: DesktopExecutionNodeStatusView) => void>()
+
+  private enabled = false
+  private hubId: string | null = null
+  private accountId: string | null = null
+  private nodeId: string
+  private displayName: string
+  private readonly platform: 'mac' | 'windows' | 'linux'
+  private exposedBotKeys: string[] = []
+  private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS
+  private status: ExecutionNodeOnlineStatus = 'offline'
+  private lastHeartbeatAtMs: number | null = null
+  private lastReportedNode: HubExecutionNodeStatus | undefined
+  private offlineReason: string | undefined = 'not_configured'
+  private lastErrorCode: string | undefined
+  private lastErrorMessage: string | undefined
+  private timer: ReturnType<typeof setInterval> | null = null
+  private inFlight: Promise<DesktopExecutionNodeStatusView> | null = null
+
+  constructor(options: LocalExecutionNodeManagerOptions) {
+    this.store = options.store
+    this.postStatus = options.postStatus ?? postExecutionNodeStatus
+    this.now = options.now ?? Date.now
+    this.platform = options.platform ?? mapNodePlatform(process.platform)
+    const host = hostname().replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 32) || 'desktop'
+    this.nodeId = options.nodeId?.trim() || `desktop-node-${host}`
+    this.displayName = options.displayName?.trim() || `Desktop (${host})`
+  }
+
+  getStatus(): DesktopExecutionNodeStatusView {
+    const namespaceKey =
+      this.hubId && this.accountId ? makeHubAccountNamespace(this.hubId, this.accountId) : null
+    return {
+      enabled: this.enabled,
+      hubId: this.hubId,
+      accountId: this.accountId,
+      namespaceKey,
+      nodeId: this.nodeId,
+      displayName: this.displayName,
+      platform: this.platform,
+      status: this.status,
+      exposedBotKeys: [...this.exposedBotKeys],
+      lastHeartbeatAtMs: this.lastHeartbeatAtMs,
+      ...(this.lastReportedNode ? { lastReportedNode: { ...this.lastReportedNode } } : {}),
+      ...(this.offlineReason ? { offlineReason: this.offlineReason } : {}),
+      ...(this.lastErrorCode ? { lastErrorCode: this.lastErrorCode } : {}),
+      ...(this.lastErrorMessage ? { lastErrorMessage: this.lastErrorMessage } : {}),
+      legacyLanIndependent: true
+    }
+  }
+
+  onStatusChanged(listener: (status: DesktopExecutionNodeStatusView) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private emit(): void {
+    const snapshot = this.getStatus()
+    for (const listener of this.listeners) {
+      try {
+        listener(snapshot)
+      } catch {
+        /* isolate listener failures */
+      }
+    }
+  }
+
+  private clearTimer(): void {
+    if (this.timer) {
+      clearInterval(this.timer)
+      this.timer = null
+    }
+  }
+
+  private scheduleTimer(): void {
+    this.clearTimer()
+    if (!this.enabled || !this.hubId || !this.accountId) return
+    this.timer = setInterval(() => {
+      void this.heartbeatNow().catch(() => undefined)
+    }, this.heartbeatIntervalMs)
+    this.timer.unref?.()
+  }
+
+  async configure(input: DesktopExecutionNodeConfigInput): Promise<DesktopExecutionNodeStatusView> {
+    const nextHubId = input.hubId.trim()
+    const nextAccountId = input.accountId.trim()
+    makeHubAccountNamespace(nextHubId, nextAccountId)
+
+    const switchingTarget =
+      this.enabled &&
+      this.status === 'online' &&
+      this.hubId &&
+      this.accountId &&
+      (this.hubId !== nextHubId || this.accountId !== nextAccountId)
+
+    if (switchingTarget) {
+      await this.setOffline('switched_hub_target')
+    }
+
+    this.hubId = nextHubId
+    this.accountId = nextAccountId
+    if (input.nodeId?.trim()) this.nodeId = input.nodeId.trim()
+    if (input.displayName?.trim()) this.displayName = input.displayName.trim()
+    if (Array.isArray(input.exposedBotKeys)) {
+      this.exposedBotKeys = Array.from(
+        new Set(input.exposedBotKeys.map((k) => k.trim()).filter(Boolean))
+      )
+    }
+    if (typeof input.heartbeatIntervalMs === 'number' && Number.isFinite(input.heartbeatIntervalMs)) {
+      this.heartbeatIntervalMs = Math.max(
+        MIN_HEARTBEAT_INTERVAL_MS,
+        Math.min(Math.round(input.heartbeatIntervalMs), MAX_HEARTBEAT_INTERVAL_MS)
+      )
+    }
+    this.enabled = input.enabled !== false
+
+    if (!this.enabled) {
+      this.clearTimer()
+      return this.setOffline('disabled_by_user')
+    }
+
+    this.scheduleTimer()
+    return this.heartbeatNow()
+  }
+
+  heartbeatNow(): Promise<DesktopExecutionNodeStatusView> {
+    if (this.inFlight) return this.inFlight
+    const task = this.reportStatus('online').finally(() => {
+      if (this.inFlight === task) this.inFlight = null
+    })
+    this.inFlight = task
+    return task
+  }
+
+  async setOffline(reason = 'desktop_offline'): Promise<DesktopExecutionNodeStatusView> {
+    this.clearTimer()
+    return this.reportStatus('offline', reason)
+  }
+
+  async stop(): Promise<void> {
+    this.clearTimer()
+    if (this.enabled && this.hubId && this.accountId && this.status !== 'offline') {
+      await this.reportStatus('offline', 'desktop_app_shutdown', 1_800).catch(() => undefined)
+    }
+    this.enabled = false
+  }
+
+  private async reportStatus(
+    desiredStatus: ExecutionNodeOnlineStatus,
+    offlineReason?: string,
+    timeoutMs?: number
+  ): Promise<DesktopExecutionNodeStatusView> {
+    if (!this.hubId || !this.accountId) {
+      this.status = 'offline'
+      this.offlineReason = offlineReason ?? 'not_configured'
+      this.lastErrorCode = 'node_not_configured'
+      this.lastErrorMessage = 'Execution node is not bound to an active (hubId, accountId) target.'
+      this.emit()
+      return this.getStatus()
+    }
+
+    const profile = this.store.getProfile(this.hubId)
+    if (!profile) {
+      this.status = 'offline'
+      this.offlineReason = offlineReason ?? 'hub_not_found'
+      this.lastErrorCode = 'hub_not_found'
+      this.lastErrorMessage = `Hub profile "${this.hubId}" does not exist.`
+      this.emit()
+      return this.getStatus()
+    }
+
+    const secret = await this.store.readSessionSecretForMain({
+      hubId: this.hubId,
+      accountId: this.accountId
+    })
+    if (!secret) {
+      this.status = 'offline'
+      this.offlineReason = offlineReason ?? 'session_not_authenticated'
+      this.lastErrorCode = 'session_not_authenticated'
+      this.lastErrorMessage = `No encrypted desktop session found for (${this.hubId}, ${this.accountId}).`
+      this.emit()
+      return this.getStatus()
+    }
+
+    const result = await this.postStatus({
+      endpointUrl: profile.endpointUrl,
+      kind: profile.kind,
+      allowIsolatedLoopback: profile.allowIsolatedLoopback,
+      legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed,
+      trustedCertPinSha256: profile.trustedCertPinSha256,
+      accessToken: secret.accessToken,
+      nodeId: this.nodeId,
+      displayName: this.displayName,
+      platform: this.platform,
+      status: desiredStatus,
+      exposedBotKeys: this.exposedBotKeys,
+      offlineReason: desiredStatus === 'offline' ? (offlineReason ?? 'desktop_offline') : undefined,
+      timeoutMs,
+      now: this.now
+    })
+
+    if (!result.ok) {
+      this.status = 'offline'
+      this.offlineReason = offlineReason ?? result.errorCode
+      this.lastErrorCode = result.errorCode
+      this.lastErrorMessage = result.errorMessage
+      if (result.errorCode === 'DEVICE_REVOKED' || result.errorCode === 'UNAUTHORIZED') {
+        this.clearTimer()
+      }
+      this.emit()
+      return this.getStatus()
+    }
+
+    this.status = result.node.status
+    this.lastHeartbeatAtMs = result.node.lastHeartbeatAtMs || this.now()
+    this.lastReportedNode = result.node
+    this.offlineReason = result.node.status === 'offline' ? (result.node.offlineReason ?? offlineReason) : undefined
+    this.lastErrorCode = undefined
+    this.lastErrorMessage = undefined
+    this.emit()
+    return this.getStatus()
+  }
+}

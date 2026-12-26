@@ -67,6 +67,15 @@ if (releaseTasksRequested && !hasUploadKeystore) {
     )
 }
 
+val repository = packageJsonFile.parentFile
+val gitSha = if (repository.resolve(".git").exists()) {
+    providers.exec {
+        workingDir(repository)
+        commandLine("git", "rev-parse", "--short", "HEAD")
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim().ifEmpty { "unknown" }
+} else "unknown"
+
 android {
     namespace = "com.qybaihe.botark"
     compileSdk = 35
@@ -81,6 +90,7 @@ android {
         targetSdk = 35
         versionCode = packageVersionCode
         versionName = packageVersionName
+        buildConfigField("String", "GIT_SHA", "\"$gitSha\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -162,13 +172,6 @@ dependencies {
 
     // Encrypted Local Keystore Vault
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
-
-    // Native CameraX + ZXing QR Code Scanner (100% offline, zero Google Play Services dependency!)
-    implementation("androidx.camera:camera-core:1.4.2")
-    implementation("androidx.camera:camera-camera2:1.4.2")
-    implementation("androidx.camera:camera-lifecycle:1.4.2")
-    implementation("androidx.camera:camera-view:1.4.2")
-    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")

@@ -43,6 +43,7 @@ class HubClientTest {
                 when (path) {
                     "health" -> {
                         put("protocolVersion", PROTOCOL)
+                        put("serverTimeMs", now)
                         put("minClientVersion", minimum)
                         put("hubId", hub)
                     }
@@ -59,6 +60,8 @@ class HubClientTest {
                             put("accountId", profile.accountId)
                             put("deviceId", key)
                             put("deviceKeyFingerprint", key)
+                            put("createdAtMs", now)
+                            put("lastSeenAtMs", now)
                             put("accessExpiresAtMs", now + 900000)
                         }
                     }

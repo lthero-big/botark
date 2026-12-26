@@ -63,6 +63,54 @@ const DEFAULT_PROTOCOL_VERSION = 'hub-protocol/1.0'
 const DEFAULT_MIN_CLIENT_VERSION = '0.27.0'
 const WORKSPACE_CONTACTS_CAPABILITY = 'workspace-contacts/1'
 const WS_PATH = '/api/hub/v1/ws'
+export const CORS_ALLOWED_METHODS = 'GET, POST, PATCH, DELETE, OPTIONS'
+export const CORS_ALLOWED_HEADERS =
+  'Content-Type, Authorization, X-Hub-Timestamp, X-Hub-Nonce, Idempotency-Key, X-Client-Version, X-Hub-Ws-Ticket'
+
+/**
+ * Strict loopback + explicit allowlist Origin validator.
+ * NEVER permits wildcard `*` or `null` origins.
+ */
+export function resolveAllowedCorsOrigin(
+  rawOrigin: string | string[] | undefined,
+  explicitAllowedOrigins: readonly string[] = []
+): string | null {
+  if (typeof rawOrigin !== 'string') return null
+  const trimmed = rawOrigin.trim()
+  if (!trimmed || trimmed === 'null' || trimmed === '*') return null
+
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (parsed.origin !== trimmed) return null
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  if (parsed.username || parsed.password) return null
+
+  // 1. Explicit allowlist match (exact normalized origin, rejecting '*' entries)
+  for (const candidate of explicitAllowedOrigins) {
+    const clean = candidate.trim()
+    if (!clean || clean === '*') continue
+    try {
+      const normalized = new URL(clean)
+      if (normalized.origin === clean && normalized.origin === parsed.origin) {
+        return parsed.origin
+      }
+    } catch {
+      /* ignore malformed allowlist entry */
+    }
+  }
+
+  // 2. Strict loopback origin allowlist (127.0.0.1 / localhost / [::1])
+  const host = parsed.hostname.toLowerCase()
+  if (host === '127.0.0.1' || host === 'localhost' || host === '[::1]') {
+    return parsed.origin
+  }
+
+  return null
+}
 
 export interface StandaloneHubServerOptions {
   store: HubStore
@@ -78,6 +126,8 @@ export interface StandaloneHubServerOptions {
   host?: string
   port?: number
   tls?: HubTlsConfig
+  /** Optional explicit CORS / WS Origin allowlist in addition to strict loopback origins. Never accepts `*`. */
+  allowedOrigins?: readonly string[]
   requireReplayHeaders?: boolean
   now?: () => number
   rateLimit?: { maxRequests: number; windowMs: number }
@@ -206,6 +256,7 @@ export class StandaloneHubServer {
   private readonly host: string
   private readonly requestedPort: number
   private readonly tls: HubTlsConfig | undefined
+  private readonly allowedOrigins: readonly string[]
   private readonly requireReplayHeaders: boolean
   private readonly now: () => number
   private readonly replayGuard: ReplayGuard
@@ -233,6 +284,9 @@ export class StandaloneHubServer {
     this.host = host
     this.requestedPort = options.port ?? 0
     this.tls = options.tls
+    this.allowedOrigins = (options.allowedOrigins ?? []).filter(
+      (entry) => typeof entry === 'string' && entry.trim() !== '' && entry.trim() !== '*'
+    )
     this.requireReplayHeaders = options.requireReplayHeaders ?? true
     this.now = options.now ?? Date.now
     this.replayGuard = new ReplayGuard({ now: this.now })
@@ -519,6 +573,18 @@ export class StandaloneHubServer {
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     try {
       this.enforcePreAuthRateLimit(req)
+      const rawOrigin = req.headers['origin']
+      if (rawOrigin !== undefined) {
+        const allowedOrigin = resolveAllowedCorsOrigin(rawOrigin, this.allowedOrigins)
+        if (!allowedOrigin) {
+          writeHttpUpgradeRejection(socket, 403, 'Forbidden', {
+            ok: false,
+            code: 'FORBIDDEN',
+            message: 'WebSocket Origin not allowed by Hub CORS policy'
+          })
+          return
+        }
+      }
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       assertNoUrlQueryToken(url.searchParams)
 
@@ -784,14 +850,8 @@ export class StandaloneHubServer {
     }
   }
 
-  private buildHealthPayload(req: IncomingMessage, url: URL): Record<string, unknown> {
+  getHealthPayload(clientVersion?: string): Record<string, unknown> {
     const handshake = this.getHandshakeInfo()
-    const clientVersion =
-      url.searchParams.get('clientVersion')?.trim() ||
-      (typeof req.headers['x-client-version'] === 'string'
-        ? req.headers['x-client-version'].trim()
-        : undefined)
-
     let compatibility: Record<string, unknown> | undefined
     if (clientVersion) {
       const cmp = compareSemver(clientVersion, this.minClientVersion)
@@ -846,17 +906,56 @@ export class StandaloneHubServer {
     }
   }
 
+  private buildHealthPayload(req: IncomingMessage, url: URL): Record<string, unknown> {
+    const clientVersion =
+      url.searchParams.get('clientVersion')?.trim() ||
+      (typeof req.headers['x-client-version'] === 'string'
+        ? req.headers['x-client-version'].trim()
+        : undefined)
+    return this.getHealthPayload(clientVersion)
+  }
+
   private async route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const method = (req.method ?? 'GET').toUpperCase()
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       const pathname = url.pathname
 
+      // 0. Strict loopback / explicit allowlist CORS header binding (never `*`).
+      const rawOrigin = req.headers['origin']
+      const allowedOrigin = resolveAllowedCorsOrigin(rawOrigin, this.allowedOrigins)
+      if (allowedOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', allowedOrigin)
+        res.setHeader('Vary', 'Origin')
+      }
+
       // 1. Pre-auth rate limiting BEFORE any authentication or JSON parsing!
       this.enforcePreAuthRateLimit(req)
 
       // 2. Forbid URL query tokens on every endpoint (RFC 6750 §2.3).
       assertNoUrlQueryToken(url.searchParams)
+
+      // 3. CORS Preflight (`OPTIONS`) handled strictly against loopback/explicit allowlist.
+      if (method === 'OPTIONS') {
+        if (!allowedOrigin) {
+          sendJson(res, 403, {
+            ok: false,
+            code: 'FORBIDDEN',
+            message: 'Origin not allowed by Hub CORS policy'
+          })
+          return
+        }
+        res.writeHead(204, {
+          'Access-Control-Allow-Origin': allowedOrigin,
+          Vary: 'Origin',
+          'Access-Control-Allow-Methods': CORS_ALLOWED_METHODS,
+          'Access-Control-Allow-Headers': CORS_ALLOWED_HEADERS,
+          'Access-Control-Max-Age': '600',
+          'Cache-Control': 'no-store'
+        })
+        res.end()
+        return
+      }
 
       if (
         method === 'GET' &&

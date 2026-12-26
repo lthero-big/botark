@@ -1,0 +1,1113 @@
+import type {
+  AccountCollaborationMode,
+  BotRouteTuple,
+  ConversationKind,
+  HubAccountCollaborationPolicy,
+  HubBotDirectoryItem,
+  HubExecutionNodeStatus,
+  HubHandshakeInfo,
+  HubPlatformId,
+  WorkspaceContactGrant
+} from '@shared/hub/types'
+
+export const WEB_HUB_CLIENT_VERSION = '0.27.0'
+
+export interface HubHealthCompatibility {
+  readonly compatible: boolean
+  readonly upgradeRequired: boolean
+  readonly mode: 'full' | 'read_only_degraded' | 'upgrade_required_blocked'
+  readonly reasonCode: string
+  readonly clientVersion: string
+  readonly minClientVersion: string
+  readonly preserveLocalData: boolean
+  readonly preserveOfflineOutbox: boolean
+}
+
+export interface HubHealthProbeResult {
+  readonly endpointUrl: string
+  readonly wsUrl: string
+  readonly hubId: string
+  readonly hubVersion: string
+  readonly protocolVersion: string
+  readonly minClientVersion: string
+  readonly capabilities: readonly string[]
+  readonly serverTimeMs: number
+  readonly clockOffsetMs: number
+  readonly latencyMs: number
+  readonly tlsEnabled: boolean
+  readonly replayProtection: boolean
+  readonly userAuthEnabled: boolean
+  readonly compatibility: HubHealthCompatibility
+  readonly handshake: HubHandshakeInfo
+}
+
+export interface HubUserProfile {
+  readonly userId: string
+  readonly username: string
+  readonly displayName: string
+  readonly tenantId: string
+  readonly accountId: string
+  readonly role: 'user' | 'admin'
+  readonly createdAtMs?: number
+  readonly lastLoginAtMs?: number
+}
+
+export interface HubManagedDevice extends HubDeviceGrant {
+  readonly isCurrent: boolean
+  readonly status: 'active' | 'access_expired' | 'revoked'
+}
+
+export interface HubAuthMeResult {
+  readonly user: HubUserProfile | null
+  readonly currentDevice: HubDeviceGrant
+  readonly hubId: string
+  readonly protocolVersion: string
+  readonly minClientVersion: string
+  readonly serverTimeMs: number
+  readonly wsPath: string
+}
+
+export interface HubUserLoginResult extends HubIssuedSession {
+  readonly user?: HubUserProfile | null
+  readonly hubId?: string
+  readonly protocolVersion?: string
+  readonly minClientVersion?: string
+  readonly serverTimeMs?: number
+  readonly wsPath?: string
+}
+
+export interface HubDeviceGrant {
+  readonly deviceId: string
+  readonly tenantId: string
+  readonly accountId: string
+  readonly ownerId: string
+  readonly deviceName: string
+  readonly platform: string
+  readonly deviceKeyFingerprint: string
+  readonly sessionId: string
+  readonly accessExpiresAtMs: number
+  readonly refreshExpiresAtMs: number
+  readonly scopes: readonly string[]
+  readonly createdAtMs: number
+  readonly lastSeenAtMs: number
+  readonly revokedAtMs?: number
+}
+
+export interface HubIssuedSession {
+  readonly device: HubDeviceGrant
+  readonly accessToken: string
+  readonly refreshToken: string
+  readonly accessExpiresAtMs: number
+  readonly refreshExpiresAtMs: number
+  readonly signingKeyBase64Url?: string
+}
+
+export interface HubConversationPreview {
+  readonly conversationId: string
+  readonly kind: ConversationKind
+  readonly title: string
+  readonly lastVisibleSeq: number
+  readonly lastMessagePreview?: string
+  readonly lastMessageAuthor?: string
+  readonly lastActivityAtMs: number
+  readonly unreadCount: number
+  readonly pinned: boolean
+}
+
+export interface HubParticipantView {
+  readonly participantId: string
+  readonly kind: 'human' | 'bot'
+  readonly role: string
+  readonly displayName: string
+  readonly platformId?: string
+  readonly accountId?: string
+  readonly accountAlias?: string
+  readonly route?: BotRouteTuple
+  readonly muted?: boolean
+  readonly joinedAtMs: number
+  readonly leftAtMs?: number
+}
+
+export interface HubConversationView {
+  readonly tenantId: string
+  readonly accountId: string
+  readonly conversationId: string
+  readonly kind: ConversationKind
+  readonly title: string
+  readonly createdBy: string
+  readonly createdAtMs: number
+  readonly updatedAtMs: number
+  readonly latestSeq: number
+  readonly pinned?: boolean
+  readonly participants: readonly HubParticipantView[]
+}
+
+export interface HubMessageView {
+  readonly tenantId: string
+  readonly messageId: string
+  readonly conversationId: string
+  readonly seq: number
+  readonly threadId?: string
+  readonly parentMessageId?: string
+  readonly replyToMessageId?: string
+  readonly authorId: string
+  readonly authorKind: 'human' | 'bot'
+  readonly authorDeviceId: string
+  readonly text: string
+  readonly version: number
+  readonly status: 'active' | 'deleted'
+  readonly createdAtMs: number
+  readonly updatedAtMs: number
+  readonly deletedAtMs?: number
+  readonly deletedBy?: string
+}
+
+export interface HubConversationSnapshot {
+  readonly conversation: HubConversationView
+  readonly resumeCursor: string
+  readonly messages: readonly HubMessageView[]
+  readonly watermark: {
+    readonly conversationId: string
+    readonly principalId: string
+    readonly lastReadSeq: number
+    readonly lastDeliveredSeq: number
+    readonly unreadCount: number
+    readonly unreadMentionCount: number
+    readonly updatedAtMs: number
+  }
+}
+
+export interface HubProjectedEvent {
+  readonly eventId: string
+  readonly conversationId: string
+  readonly visibleSeq: number
+  readonly type: string
+  readonly actorId: string
+  readonly occurredAtMs: number
+  readonly payload: Record<string, unknown>
+}
+
+export interface HubBotRouteReceipt {
+  readonly route: BotRouteTuple
+  readonly routeKey: string
+  readonly displayName: string
+  readonly accountAlias: string
+  readonly providerId: HubPlatformId
+  readonly locality: 'cloud_bot' | 'desktop_local_node'
+  readonly executionNodeId?: string
+  readonly deliveryStatus: 'routed_cloud' | 'routed_local_node' | 'node_offline_queueable'
+  readonly queueable: boolean
+  readonly errorCode?: 'EXECUTION_NODE_OFFLINE'
+  readonly errorMessage?: string
+}
+
+export interface HubDelegationView {
+  readonly delegationId: string
+  readonly hubId: string
+  readonly sourceConversationId: string
+  readonly delegationConversationId: string
+  readonly callerAccountId: string
+  readonly callerActorId: string
+  readonly targetRoute: BotRouteTuple
+  readonly targetRouteKey: string
+  readonly targetDisplayName: string
+  readonly targetAccountAlias: string
+  readonly targetProviderId: HubPlatformId
+  readonly locality: 'cloud_bot' | 'desktop_local_node'
+  readonly executionNodeId?: string
+  readonly instruction: string
+  readonly status: 'completed' | 'queued' | 'revoked'
+  readonly replyText?: string
+  readonly createdAtMs: number
+  readonly updatedAtMs: number
+  readonly revokedAtMs?: number
+  readonly revokedReason?: string
+}
+
+export interface HubCollaborationImpact {
+  readonly previousMode?: AccountCollaborationMode
+  readonly previousWorkspaceId?: string
+  readonly nextMode: AccountCollaborationMode
+  readonly nextWorkspaceId?: string
+  readonly nextRevision: string
+  readonly revokedGroupConversationIds: readonly string[]
+  readonly revokedDelegationIds: readonly string[]
+  readonly revokedGrantIds: readonly string[]
+  readonly closedStreamCount: number
+  readonly dmHistoryMigrated: false
+  readonly credentialsIsolated: true
+}
+
+export interface HubAuthParams {
+  readonly endpointUrl: string
+  readonly accessToken: string
+  readonly clockOffsetMs: number
+}
+
+export class HubClientError extends Error {
+  readonly status: number
+  readonly code: string
+  readonly details?: Record<string, unknown>
+  readonly friendlyMessage: string
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: Record<string, unknown>
+  ) {
+    super(message)
+    this.name = 'HubClientError'
+    this.status = status
+    this.code = code
+    this.details = details
+    this.friendlyMessage = humanizeHubError(code, message, status)
+  }
+}
+
+export function humanizeHubError(code: string, rawMessage: string, status: number): string {
+  switch (code) {
+    case 'NETWORK_ERROR':
+      return '无法连接到服务器，请确认服务器已启动、地址正确且允许当前回环/受信来源访问。'
+    case 'UNAUTHORIZED':
+      return '服务器鉴权失败：账号密码错误、配对码已失效，或当前设备令牌已撤销，请重新登录或配对。'
+    case 'TOKEN_EXPIRED':
+      return '短期会话令牌已过期，正在尝试刷新或需要重新配对。'
+    case 'DEVICE_REVOKED':
+      return '当前设备授权已被撤销，本机凭据已清理，请使用新配对码重新连接服务器。'
+    case 'FORBIDDEN':
+      return `权限不足或来源受限：${rawMessage}`
+    case 'REPLAY_DETECTED':
+      return '请求时间戳超出防重放窗口或检测到重复序号，请重新测试连接以校准服务器时钟偏移。'
+    case 'EXECUTION_NODE_OFFLINE':
+      return rawMessage || '目标桌面本地执行节点当前离线（503 EXECUTION_NODE_OFFLINE），可加入离线待发队列或改派云端 Bot。'
+    case 'AMBIGUOUS_NAME_ROUTING_FORBIDDEN':
+      return '禁止仅按名称路由同名 Bot，请明确选择带账号标识的四元组目标。'
+    case 'SECRET_REJECTED':
+      return '出于隐私保护，消息中包含疑似密钥/Token/Cookie，已被服务器拒绝同步。'
+    case 'VERSION_CONFLICT':
+      return '该消息已被其他设备更新（版本冲突），请刷新后重试编辑。'
+    case 'DELETED_CONFLICT':
+      return '该消息已撤回删除，无法继续编辑。'
+    case 'RATE_LIMITED':
+      return '请求过于频繁，请稍候几秒后再试。'
+    default:
+      if (status === 503) {
+        return rawMessage || '目标服务或本地执行节点当前不可用（503）。'
+      }
+      return rawMessage || `服务器请求失败（HTTP ${status} · ${code}）`
+  }
+}
+
+export function normalizeServerUrl(
+  raw: string
+): { ok: true; endpointUrl: string; wsUrl: string; isLoopback: boolean } | { ok: false; error: string } {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) {
+    return { ok: false, error: '请输入服务器地址（例如 http://127.0.0.1:18741 或 https://hub.example.com）' }
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return { ok: false, error: '服务器地址格式无效，请包含 http:// 或 https:// 协议头。' }
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: '仅支持 http://（仅限本机回环）或 https:// 协议。' }
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return { ok: false, error: '服务器地址不允许包含账号密码、查询参数或锚点。' }
+  }
+  const host = parsed.hostname.toLowerCase()
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]'
+  if (parsed.protocol === 'http:' && !isLoopback) {
+    return {
+      ok: false,
+      error: '安全策略要求非本机回环服务器必须使用 https://（TLS 1.3）。'
+    }
+  }
+  const basePath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '')
+  const endpointUrl = `${parsed.origin}${basePath}`
+  const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
+  const wsUrl = `${wsProto}//${parsed.host}${basePath}/api/hub/v1/ws`
+  return { ok: true, endpointUrl, wsUrl, isLoopback }
+}
+
+/**
+ * Returns `window.location.origin` when the Web app is served over HTTP(S) from a
+ * valid loopback or HTTPS same-origin Hub proxy (e.g. `http://127.0.0.1:18842` or
+ * `https://netcup-de.tail416d55.ts.net:8443`), otherwise `null`.
+ */
+export function detectSameOriginServerUrl(): string | null {
+  if (typeof window === 'undefined' || !window.location?.origin) return null
+  const origin = window.location.origin
+  if (!origin || origin === 'null') return null
+  const normalized = normalizeServerUrl(origin)
+  return normalized.ok ? normalized.endpointUrl : null
+}
+
+function makeNonce(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `hubn_${crypto.randomUUID().replace(/-/g, '')}`
+  }
+  return `hubn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`
+}
+
+export function createIdempotencyKey(prefix = 'web'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+}
+
+export function buildReplayHeaders(clockOffsetMs: number): Record<string, string> {
+  return {
+    'X-Hub-Timestamp': String(Math.round(Date.now() + clockOffsetMs)),
+    'X-Hub-Nonce': makeNonce(),
+    'X-Client-Version': WEB_HUB_CLIENT_VERSION
+  }
+}
+
+async function requestJson<T>(
+  url: string,
+  init: RequestInit
+): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(url, {
+      ...init,
+      mode: 'cors',
+      credentials: 'omit',
+      cache: 'no-store'
+    })
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'Network failure'
+    throw new HubClientError(0, 'NETWORK_ERROR', detail)
+  }
+
+  let data: Record<string, unknown> = {}
+  try {
+    data = (await response.json()) as Record<string, unknown>
+  } catch {
+    data = {}
+  }
+
+  if (!response.ok || data['ok'] === false) {
+    const code = typeof data['code'] === 'string' ? data['code'] : `HTTP_${response.status}`
+    const message =
+      typeof data['message'] === 'string'
+        ? data['message']
+        : `Server returned HTTP ${response.status}`
+    const details =
+      data['details'] && typeof data['details'] === 'object'
+        ? (data['details'] as Record<string, unknown>)
+        : undefined
+    throw new HubClientError(response.status, code, message, details)
+  }
+
+  return data as T
+}
+
+export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthProbeResult> {
+  const normalized = normalizeServerUrl(rawEndpointUrl)
+  if (!normalized.ok) {
+    throw new HubClientError(400, 'INVALID_INPUT', normalized.error)
+  }
+  const started = performance.now ? performance.now() : Date.now()
+  const raw = await requestJson<Record<string, unknown>>(
+    `${normalized.endpointUrl}/api/hub/v1/health?clientVersion=${encodeURIComponent(WEB_HUB_CLIENT_VERSION)}`,
+    {
+      method: 'GET',
+      headers: {
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  const ended = performance.now ? performance.now() : Date.now()
+  const latencyMs = Math.max(1, Math.round(ended - started))
+  const handshake = (raw['handshake'] ?? raw) as HubHandshakeInfo
+  const serverTimeMs =
+    typeof handshake.serverTimeMs === 'number' ? handshake.serverTimeMs : Date.now()
+  const clockOffsetMs = serverTimeMs - Date.now()
+  const compatibility = (raw['compatibility'] as HubHealthCompatibility | undefined) ?? {
+    compatible: true,
+    upgradeRequired: false,
+    mode: 'full',
+    reasonCode: 'ok',
+    clientVersion: WEB_HUB_CLIENT_VERSION,
+    minClientVersion: handshake.minClientVersion ?? '0.27.0',
+    preserveLocalData: true,
+    preserveOfflineOutbox: true
+  }
+  const wsPath = handshake.wsPath || '/api/hub/v1/ws'
+  const parsed = new URL(normalized.endpointUrl)
+  const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
+  const wsUrl = `${wsProto}//${parsed.host}${wsPath}`
+
+  const authMeta =
+    raw['auth'] && typeof raw['auth'] === 'object'
+      ? (raw['auth'] as Record<string, unknown>)
+      : undefined
+  const userAuthEnabled = Boolean(authMeta?.['enabled'])
+
+  return {
+    endpointUrl: normalized.endpointUrl,
+    wsUrl,
+    hubId: handshake.hubId,
+    hubVersion: handshake.hubVersion,
+    protocolVersion: handshake.protocolVersion,
+    minClientVersion: handshake.minClientVersion,
+    capabilities: handshake.capabilities ?? [],
+    serverTimeMs,
+    clockOffsetMs,
+    latencyMs,
+    tlsEnabled: Boolean(raw['tlsEnabled']),
+    replayProtection: raw['replayProtection'] !== false,
+    userAuthEnabled,
+    compatibility,
+    handshake
+  }
+}
+
+export async function loginWithHubUser(
+  endpointUrl: string,
+  clockOffsetMs: number,
+  input: {
+    readonly username: string
+    readonly password: string
+    readonly deviceName: string
+    readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
+    readonly tenantId?: string
+  }
+): Promise<HubUserLoginResult> {
+  return requestJson<HubUserLoginResult>(`${endpointUrl}/api/hub/v1/auth/login`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...buildReplayHeaders(clockOffsetMs)
+    },
+    body: JSON.stringify({
+      username: input.username.trim(),
+      password: input.password,
+      deviceName: input.deviceName.trim() || 'BotArk Web 客户端',
+      platform: input.platform ?? 'web',
+      ...(input.tenantId ? { tenantId: input.tenantId } : {})
+    })
+  })
+}
+
+export async function fetchHubAuthMe(auth: HubAuthParams): Promise<HubAuthMeResult> {
+  return requestJson<HubAuthMeResult>(`${auth.endpointUrl}/api/hub/v1/auth/me`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${auth.accessToken}`,
+      'X-Client-Version': WEB_HUB_CLIENT_VERSION
+    }
+  })
+}
+
+export async function fetchHubAuthDevices(
+  auth: HubAuthParams
+): Promise<{ currentDeviceId: string; devices: HubManagedDevice[] }> {
+  const res = await requestJson<{ currentDeviceId: string; devices: HubManagedDevice[] }>(
+    `${auth.endpointUrl}/api/hub/v1/auth/devices`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return {
+    currentDeviceId: res.currentDeviceId,
+    devices: res.devices ?? []
+  }
+}
+
+export async function revokeHubAuthDevice(
+  auth: HubAuthParams,
+  deviceId: string
+): Promise<{ device: HubDeviceGrant }> {
+  return requestJson<{ device: HubDeviceGrant }>(
+    `${auth.endpointUrl}/api/hub/v1/auth/devices/${encodeURIComponent(deviceId)}/revoke`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({})
+    }
+  )
+}
+
+export async function logoutHubUser(
+  auth: HubAuthParams
+): Promise<{ loggedOut: boolean; device?: HubDeviceGrant }> {
+  return requestJson<{ loggedOut: boolean; device?: HubDeviceGrant }>(
+    `${auth.endpointUrl}/api/hub/v1/auth/logout`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({})
+    }
+  )
+}
+
+export async function completeHubPairing(
+  endpointUrl: string,
+  clockOffsetMs: number,
+  input: {
+    readonly pairingToken: string
+    readonly deviceName: string
+    readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
+  }
+): Promise<HubIssuedSession> {
+  return requestJson<HubIssuedSession>(`${endpointUrl}/api/hub/v1/pairing/complete`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...buildReplayHeaders(clockOffsetMs)
+    },
+    body: JSON.stringify({
+      pairingToken: input.pairingToken.trim(),
+      deviceName: input.deviceName.trim() || 'BotArk Web 客户端',
+      platform: input.platform ?? 'web'
+    })
+  })
+}
+
+export async function refreshHubSession(
+  endpointUrl: string,
+  clockOffsetMs: number,
+  input: {
+    readonly refreshToken: string
+    readonly deviceId: string
+    readonly publicKeyFingerprint?: string
+  },
+  useUserAuthEndpoint = false
+): Promise<HubUserLoginResult> {
+  const path = useUserAuthEndpoint ? '/api/hub/v1/auth/refresh' : '/api/hub/v1/sessions/refresh'
+  return requestJson<HubUserLoginResult>(`${endpointUrl}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...buildReplayHeaders(clockOffsetMs)
+    },
+    body: JSON.stringify(input)
+  })
+}
+
+export async function revokeHubDevice(
+  auth: HubAuthParams,
+  deviceId: string
+): Promise<{ device: HubDeviceGrant }> {
+  return requestJson<{ device: HubDeviceGrant }>(
+    `${auth.endpointUrl}/api/hub/v1/devices/${encodeURIComponent(deviceId)}/revoke`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({})
+    }
+  )
+}
+
+export async function issueHubWsTicket(
+  auth: HubAuthParams
+): Promise<{ ticketId: string; ticket: string; expiresAtMs: number; wsPath: string }> {
+  return requestJson(`${auth.endpointUrl}/api/hub/v1/ws/tickets`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      ...buildReplayHeaders(auth.clockOffsetMs)
+    },
+    body: JSON.stringify({})
+  })
+}
+
+export async function fetchConversationPreviews(
+  auth: HubAuthParams
+): Promise<HubConversationPreview[]> {
+  const res = await requestJson<{ previews: HubConversationPreview[] }>(
+    `${auth.endpointUrl}/api/hub/v1/conversations/previews`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return res.previews ?? []
+}
+
+export async function fetchConversationSnapshot(
+  auth: HubAuthParams,
+  conversationId: string
+): Promise<HubConversationSnapshot> {
+  return requestJson<HubConversationSnapshot>(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/snapshot`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+}
+
+export async function pullConversationEvents(
+  auth: HubAuthParams,
+  conversationId: string,
+  afterCursor?: string
+): Promise<{
+  conversationId: string
+  opaqueCursor: string
+  requiresSnapshot: boolean
+  hasMore: boolean
+  events: HubProjectedEvent[]
+}> {
+  const qs = afterCursor ? `?afterCursor=${encodeURIComponent(afterCursor)}&limit=100` : '?limit=100'
+  return requestJson(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/events${qs}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+}
+
+export async function createHubConversation(
+  auth: HubAuthParams,
+  input: {
+    readonly kind: ConversationKind
+    readonly title: string
+    readonly participants: ReadonlyArray<{
+      readonly participantId: string
+      readonly kind: 'human' | 'bot'
+      readonly role: string
+      readonly displayName: string
+      readonly platformId?: string
+      readonly accountId?: string
+      readonly accountAlias?: string
+      readonly route?: BotRouteTuple
+    }>
+    readonly idempotencyKey?: string
+  }
+): Promise<{ data: HubConversationView; deduplicated: boolean }> {
+  const idem = input.idempotencyKey ?? createIdempotencyKey('conv')
+  return requestJson(`${auth.endpointUrl}/api/hub/v1/conversations`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      'Idempotency-Key': idem,
+      ...buildReplayHeaders(auth.clockOffsetMs)
+    },
+    body: JSON.stringify({ ...input, idempotencyKey: idem })
+  })
+}
+
+export async function postHubMessage(
+  auth: HubAuthParams,
+  conversationId: string,
+  input: {
+    readonly text: string
+    readonly replyToMessageId?: string
+    readonly mentions?: readonly BotRouteTuple[]
+    readonly idempotencyKey?: string
+  }
+): Promise<{
+  data: HubMessageView
+  deduplicated: boolean
+  routingReceipts?: readonly HubBotRouteReceipt[]
+}> {
+  const idem = input.idempotencyKey ?? createIdempotencyKey('msg')
+  return requestJson(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': idem,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({
+        text: input.text,
+        ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+        ...(input.mentions && input.mentions.length > 0 ? { mentions: input.mentions } : {}),
+        idempotencyKey: idem
+      })
+    }
+  )
+}
+
+export async function editHubMessage(
+  auth: HubAuthParams,
+  conversationId: string,
+  messageId: string,
+  input: { readonly text: string; readonly expectedVersion: number; readonly idempotencyKey?: string }
+): Promise<{ data: HubMessageView; deduplicated: boolean }> {
+  const idem = input.idempotencyKey ?? createIdempotencyKey('edit')
+  return requestJson(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': idem,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({
+        text: input.text,
+        expectedVersion: input.expectedVersion,
+        idempotencyKey: idem
+      })
+    }
+  )
+}
+
+export async function deleteHubMessage(
+  auth: HubAuthParams,
+  conversationId: string,
+  messageId: string,
+  reason = 'user_retracted'
+): Promise<{ data: HubMessageView; deduplicated: boolean }> {
+  const idem = createIdempotencyKey('del')
+  return requestJson(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': idem,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({ reason, idempotencyKey: idem })
+    }
+  )
+}
+
+export async function ackHubCursor(
+  auth: HubAuthParams,
+  conversationId: string,
+  lastAckedSeq: number,
+  lastReadSeq?: number
+): Promise<void> {
+  await requestJson(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/cursor`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({
+        lastAckedSeq,
+        ...(lastReadSeq !== undefined ? { lastReadSeq } : {})
+      })
+    }
+  )
+}
+
+export async function fetchDirectoryBots(auth: HubAuthParams): Promise<HubBotDirectoryItem[]> {
+  const res = await requestJson<{ bots: HubBotDirectoryItem[] }>(
+    `${auth.endpointUrl}/api/hub/v1/directory/bots`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return res.bots ?? []
+}
+
+export async function fetchExecutionNodes(
+  auth: HubAuthParams
+): Promise<HubExecutionNodeStatus[]> {
+  const res = await requestJson<{ nodes: HubExecutionNodeStatus[] }>(
+    `${auth.endpointUrl}/api/hub/v1/nodes/status`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return res.nodes ?? []
+}
+
+export async function dispatchToHubBots(
+  auth: HubAuthParams,
+  conversationId: string,
+  input: {
+    readonly targetRoutes: readonly BotRouteTuple[]
+    readonly text?: string
+    readonly failOnAllOffline?: boolean
+  }
+): Promise<{ receipts: readonly HubBotRouteReceipt[]; anyNodeOffline: boolean }> {
+  return requestJson(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/dispatch`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify(input)
+    }
+  )
+}
+
+export async function fetchAccountPolicy(
+  auth: HubAuthParams
+): Promise<HubAccountCollaborationPolicy> {
+  const res = await requestJson<{ policy: HubAccountCollaborationPolicy }>(
+    `${auth.endpointUrl}/api/hub/v1/accounts/policy`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return res.policy
+}
+
+export async function updateWorkspaceMembership(
+  auth: HubAuthParams,
+  input: {
+    readonly workspaceMode: AccountCollaborationMode
+    readonly workspaceId?: string | null
+    readonly accountAlias?: string
+  }
+): Promise<{
+  policy: HubAccountCollaborationPolicy
+  impact: HubCollaborationImpact
+  deduplicated: boolean
+}> {
+  const idem = createIdempotencyKey('ws_mode')
+  return requestJson(`${auth.endpointUrl}/api/hub/v1/workspace/membership`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      'Idempotency-Key': idem,
+      ...buildReplayHeaders(auth.clockOffsetMs)
+    },
+    body: JSON.stringify({
+      workspaceMode: input.workspaceMode,
+      ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+      ...(input.accountAlias ? { accountAlias: input.accountAlias } : {}),
+      idempotencyKey: idem
+    })
+  })
+}
+
+export async function fetchWorkspaceContacts(
+  auth: HubAuthParams
+): Promise<WorkspaceContactGrant[]> {
+  const res = await requestJson<{ grants: WorkspaceContactGrant[] }>(
+    `${auth.endpointUrl}/api/hub/v1/workspace/contacts`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return res.grants ?? []
+}
+
+export async function createHubDelegation(
+  auth: HubAuthParams,
+  input: {
+    readonly sourceConversationId: string
+    readonly targetRoute: BotRouteTuple
+    readonly instruction: string
+    readonly idempotencyKey?: string
+  }
+): Promise<{
+  delegation: HubDelegationView
+  routingReceipt: HubBotRouteReceipt
+  deduplicated: boolean
+}> {
+  const idem = input.idempotencyKey ?? createIdempotencyKey('delg')
+  return requestJson(`${auth.endpointUrl}/api/hub/v1/delegations`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      'Idempotency-Key': idem,
+      ...buildReplayHeaders(auth.clockOffsetMs)
+    },
+    body: JSON.stringify({ ...input, idempotencyKey: idem })
+  })
+}
+
+export async function fetchHubDelegations(auth: HubAuthParams): Promise<HubDelegationView[]> {
+  const res = await requestJson<{ delegations: HubDelegationView[] }>(
+    `${auth.endpointUrl}/api/hub/v1/delegations`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return res.delegations ?? []
+}
+
+export interface LiveHubWsHandle {
+  readonly subscribe: (conversationId: string, afterCursor?: string) => void
+  readonly sendMessage: (input: {
+    readonly conversationId: string
+    readonly text: string
+    readonly idempotencyKey: string
+    readonly replyToMessageId?: string
+    readonly mentions?: readonly BotRouteTuple[]
+  }) => void
+  readonly ping: () => void
+  readonly close: (code?: number, reason?: string) => void
+}
+
+export function connectHubWebSocket(options: {
+  readonly wsUrl: string
+  readonly ticket: string
+  readonly conversationId?: string
+  readonly afterCursor?: string
+  readonly onReady?: (frame: Record<string, unknown>) => void
+  readonly onSubscribed?: (frame: Record<string, unknown>) => void
+  readonly onEvent?: (frame: {
+    readonly kind: 'event' | 'patch'
+    readonly hubId: string
+    readonly conversationId: string
+    readonly opaqueCursor: string
+    readonly event: HubProjectedEvent
+  }) => void
+  readonly onAck?: (frame: Record<string, unknown>) => void
+  readonly onRevoked?: (info: { readonly code: number; readonly reason: string; readonly conversationId?: string }) => void
+  readonly onClose?: (info: { readonly code: number; readonly reason: string }) => void
+  readonly onError?: () => void
+}): LiveHubWsHandle {
+  const url = new URL(options.wsUrl)
+  if (options.conversationId) {
+    url.searchParams.set('conversationId', options.conversationId)
+  }
+  if (options.afterCursor) {
+    url.searchParams.set('afterCursor', options.afterCursor)
+  }
+
+  // Browser-native RFC 6455 handshake using one-time ticket subprotocol (NEVER ?token= in URL)
+  const ws = new WebSocket(url.toString(), ['botark-hub-v1', `botark-ticket.${options.ticket}`])
+  let revokedNotified = false
+
+  ws.onmessage = (ev) => {
+    if (typeof ev.data !== 'string') return
+    let frame: Record<string, unknown>
+    try {
+      frame = JSON.parse(ev.data) as Record<string, unknown>
+    } catch {
+      return
+    }
+    const type = typeof frame['type'] === 'string' ? frame['type'] : ''
+    if (type === 'ws.ready') {
+      options.onReady?.(frame)
+    } else if (type === 'subscribed') {
+      options.onSubscribed?.(frame)
+    } else if (type === 'event') {
+      options.onEvent?.({
+        kind: frame['kind'] === 'patch' ? 'patch' : 'event',
+        hubId: String(frame['hubId'] ?? ''),
+        conversationId: String(frame['conversationId'] ?? ''),
+        opaqueCursor: String(frame['opaqueCursor'] ?? ''),
+        event: frame['event'] as HubProjectedEvent
+      })
+    } else if (type === 'ack') {
+      options.onAck?.(frame)
+    } else if (type === 'session.revoked') {
+      if (!revokedNotified) {
+        revokedNotified = true
+        const reason = String(frame['reason'] ?? frame['code'] ?? 'device_revoked')
+        const closeCode = reason === 'membership_revoked' ? 4403 : 4401
+        options.onRevoked?.({
+          code: closeCode,
+          reason,
+          conversationId:
+            typeof frame['conversationId'] === 'string' ? frame['conversationId'] : undefined
+        })
+      }
+    }
+  }
+
+  ws.onerror = () => {
+    options.onError?.()
+  }
+
+  ws.onclose = (ev) => {
+    if ((ev.code === 4401 || ev.code === 4403) && !revokedNotified) {
+      revokedNotified = true
+      options.onRevoked?.({
+        code: ev.code,
+        reason: ev.reason || (ev.code === 4403 ? 'membership_revoked' : 'device_revoked')
+      })
+    }
+    options.onClose?.({ code: ev.code, reason: ev.reason || '' })
+  }
+
+  const sendJson = (payload: Record<string, unknown>) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload))
+    }
+  }
+
+  return {
+    subscribe: (conversationId, afterCursor) =>
+      sendJson({
+        type: 'subscribe',
+        conversationId,
+        ...(afterCursor ? { afterCursor } : {})
+      }),
+    sendMessage: (input) =>
+      sendJson({
+        type: 'message.send',
+        conversationId: input.conversationId,
+        text: input.text,
+        idempotencyKey: input.idempotencyKey,
+        ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+        ...(input.mentions && input.mentions.length > 0 ? { mentions: input.mentions } : {})
+      }),
+    ping: () => sendJson({ type: 'ping' }),
+    close: (code = 1000, reason = 'client_close') => {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close(code, reason)
+      }
+    }
+  }
+}

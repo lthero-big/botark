@@ -89,14 +89,14 @@ class UiTextTest {
         assertEquals("처리됨 · 한 번만 허용", ko("已处理 · 한 번만 허용"))
         assertEquals("대화방", ko("协作群"))
         assertEquals("승인", ko("审批"))
-        assertEquals("스캔하여 페어링", ko("扫码配对"))
+        assertEquals("서버 연결", ko("连接服务器"))
     }
 
     @Test
     fun koreanAndJapaneseCoverTheSameSourceKeys() {
         val samples = listOf(
             "协作群", "审批", "同步", "对话", "关闭", "取消", "允许一次",
-            "决策收件箱", "管理员调度", "扫码配对", "个人智能体", "离线只读"
+            "决策收件箱", "管理员调度", "连接服务器", "个人智能体", "离线只读"
         )
         for (zh in samples) {
             val japanese = ja(zh)
