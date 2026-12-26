@@ -55,6 +55,8 @@ export interface LongMessageInlineViewProps {
   readonly externalAttachments?: readonly ExternalAttachmentPreview[]
   readonly richEnvelopes?: readonly RichMessageEnvelope[]
   readonly nativeSessionFallback?: NativeWebFallback
+  /** Optional prefilled in-message search query (highlights all occurrences per block). */
+  readonly initialSearchQuery?: string
   readonly onOpenCanvas?: (args: {
     readonly messageId: string
     readonly title: string
@@ -234,15 +236,38 @@ function renderInlineSafeText(
 
     if (!q) return <span key={idx}>{part}</span>
     const lower = part.toLowerCase()
-    const pos = lower.indexOf(q)
-    if (pos < 0) return <span key={idx}>{part}</span>
+    if (!lower.includes(q)) return <span key={idx}>{part}</span>
+
+    const chunks: Array<{ text: string; hit: boolean }> = []
+    let cursor = 0
+    let pos = lower.indexOf(q, cursor)
+    while (pos !== -1) {
+      if (pos > cursor) {
+        chunks.push({ text: part.slice(cursor, pos), hit: false })
+      }
+      chunks.push({ text: part.slice(pos, pos + q.length), hit: true })
+      cursor = pos + q.length
+      pos = lower.indexOf(q, cursor)
+    }
+    if (cursor < part.length) {
+      chunks.push({ text: part.slice(cursor), hit: false })
+    }
+
     return (
       <span key={idx}>
-        {part.slice(0, pos)}
-        <mark className="rounded bg-status-attention/25 px-0.5 text-ink">
-          {part.slice(pos, pos + q.length)}
-        </mark>
-        {part.slice(pos + q.length)}
+        {chunks.map((chunk, chunkIdx) =>
+          chunk.hit ? (
+            <mark
+              key={chunkIdx}
+              data-search-hit
+              className="rounded bg-status-attention/25 px-0.5 text-ink"
+            >
+              {chunk.text}
+            </mark>
+          ) : (
+            <span key={chunkIdx}>{chunk.text}</span>
+          )
+        )}
       </span>
     )
   })
@@ -256,7 +281,14 @@ function renderInlineSafeText(
  *   state + scroll anchor restoration, streaming, TOC, code blocks, tables, in-message search,
  *   font size & line-width controls, 375/390px mobile layout, and strict media/privacy gates.
  */
-export const LongMessageInlineView = memo(function LongMessageInlineView({
+export const LongMessageInlineView = memo(function LongMessageInlineView(
+  props: LongMessageInlineViewProps
+) {
+  const scopeInstanceKey = `${buildBotRouteKey(props.route)}::${props.conversationId}::${props.messageId}`
+  return <LongMessageInlineViewInner key={scopeInstanceKey} {...props} />
+})
+
+function LongMessageInlineViewInner({
   route,
   conversationId,
   messageId,
@@ -270,6 +302,7 @@ export const LongMessageInlineView = memo(function LongMessageInlineView({
   externalAttachments,
   richEnvelopes,
   nativeSessionFallback,
+  initialSearchQuery = '',
   onOpenCanvas,
   onCopy,
   onQuote,
@@ -298,8 +331,8 @@ export const LongMessageInlineView = memo(function LongMessageInlineView({
   const [contentWidth, setContentWidth] = useState<'comfortable' | 'wide'>(
     effectivePolicy.contentWidth
   )
-  const [searchOpen, setSearchOpen] = useState(false)
-  const [searchQuery, setSearchQuery] = useState('')
+  const [searchOpen, setSearchOpen] = useState(Boolean(initialSearchQuery))
+  const [searchQuery, setSearchQuery] = useState(initialSearchQuery)
   const [tocOpen, setTocOpen] = useState(false)
   const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null)
   const [copiedAll, setCopiedAll] = useState(false)
@@ -640,7 +673,7 @@ export const LongMessageInlineView = memo(function LongMessageInlineView({
         </div>
       )}
 
-      {/* External attachments: NEVER auto-load unauthorized remote media */}
+      {/* External attachments: NEVER auto-load unauthorized remote media; render real img/link only once authorized */}
       {externalAttachments && externalAttachments.length > 0 && (
         <ul className="flex flex-col gap-2" aria-label="外部附件与图片">
           {externalAttachments.map((att) => {
@@ -655,32 +688,58 @@ export const LongMessageInlineView = memo(function LongMessageInlineView({
                 key={att.id}
                 data-external-attachment={att.id}
                 data-auto-loaded={String(canRender)}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-sunken/45 px-3 py-2 text-[12px]"
+                className="flex flex-col gap-2 rounded-xl border border-line bg-sunken/45 px-3 py-2 text-[12px]"
               >
-                <div className="flex min-w-0 items-center gap-2">
-                  <ImageOff className="size-4 shrink-0 text-ink-muted" aria-hidden />
-                  <div className="min-w-0">
-                    <p className="truncate font-medium text-ink">{att.name}</p>
-                    <p className="text-[11px] text-ink-muted">
-                      {!safeUrl
-                        ? '已拦截不安全外链协议'
-                        : canRender
-                          ? '已获授权加载'
-                          : '默认不自动加载未授权外部附件/图片'}
-                      {att.sizeLabel ? ` · ${att.sizeLabel}` : ''}
-                    </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {!canRender && (
+                      <ImageOff className="size-4 shrink-0 text-ink-muted" aria-hidden />
+                    )}
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-ink">{att.name}</p>
+                      <p className="text-[11px] text-ink-muted">
+                        {!safeUrl
+                          ? '已拦截不安全外链协议'
+                          : canRender
+                            ? '已获授权加载'
+                            : '默认不自动加载未授权外部附件/图片'}
+                        {att.sizeLabel ? ` · ${att.sizeLabel}` : ''}
+                      </p>
+                    </div>
                   </div>
+                  {safeUrl && !canRender && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() =>
+                        setApprovedMediaIds((prev) => new Set([...prev, att.id]))
+                      }
+                    >
+                      手动加载
+                    </Button>
+                  )}
+                  {canRender && att.kind === 'file' && (
+                    <a
+                      href={att.url}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      data-authorized-external-file
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line-strong bg-main px-2.5 py-1 text-[11.5px] font-medium text-accent-600 hover:bg-hover"
+                    >
+                      <ExternalLink className="size-3" aria-hidden />
+                      打开安全附件
+                    </a>
+                  )}
                 </div>
-                {safeUrl && !canRender && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() =>
-                      setApprovedMediaIds((prev) => new Set([...prev, att.id]))
-                    }
-                  >
-                    手动加载
-                  </Button>
+                {canRender && att.kind === 'image' && (
+                  <img
+                    src={att.url}
+                    alt={att.name}
+                    loading="lazy"
+                    referrerPolicy="no-referrer"
+                    data-authorized-external-image
+                    className="max-h-64 w-full rounded-lg border border-line bg-main object-contain"
+                  />
                 )}
               </li>
             )
@@ -737,7 +796,9 @@ export const LongMessageInlineView = memo(function LongMessageInlineView({
           </button>
         </div>
 
-        {nativeSessionFallback && onOpenNativeSession && (
+        {nativeSessionFallback &&
+          onOpenNativeSession &&
+          isSafeActionUrl(nativeSessionFallback.url, route.providerId) && (
           <button
             type="button"
             onClick={() => onOpenNativeSession(nativeSessionFallback)}
@@ -750,4 +811,4 @@ export const LongMessageInlineView = memo(function LongMessageInlineView({
       </div>
     </article>
   )
-})
+}

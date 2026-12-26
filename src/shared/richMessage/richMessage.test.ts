@@ -225,6 +225,9 @@ describe('Security validator: script/HTML/URL allowlist enforcement', () => {
     expect(containsUnsafeMarkupOrScript('<iframe src="https://evil.test"></iframe>')).toBe(true)
     expect(containsUnsafeMarkupOrScript('javascript:alert(1)')).toBe(true)
     expect(containsUnsafeMarkupOrScript('data:text/html,<script>x</script>')).toBe(true)
+    expect(containsUnsafeMarkupOrScript('data:image/svg+xml,<svg onload=alert(1)>')).toBe(true)
+    expect(containsUnsafeMarkupOrScript('data:application/xhtml+xml,<x/>')).toBe(true)
+    expect(containsUnsafeMarkupOrScript('srcdoc="<b>evil</b>"')).toBe(true)
 
     expect(isSafeActionUrl('https://muse.ai/session/123', 'meta-muse')).toBe(true)
     expect(isSafeActionUrl('javascript:alert(1)', 'meta-muse')).toBe(false)
@@ -275,6 +278,68 @@ describe('Security validator: script/HTML/URL allowlist enforcement', () => {
     expect(res.ok).toBe(false)
     expect(res.errorCode).toBe('UNSAFE_CONTENT_BLOCKED')
     expect(executor).not.toHaveBeenCalled()
+  })
+
+  it('rejects unsafe markup in nested form field options, submitLabel, choice values, statusLabel, and botIdentity.accountHandle', () => {
+    const baseEnv = mapLegacyWidgetToEnvelope(
+      {
+        kind: 'grok_form',
+        widgetId: 'gf_opt_sec',
+        formKind: 'user-form',
+        entryId: 'entry_opt_sec',
+        title: 'Safe Title',
+        fields: [
+          {
+            id: 'env',
+            label: 'Env',
+            options: [{ id: 'prod', label: 'Production' }]
+          }
+        ]
+      },
+      {
+        hubId: 'hub_1',
+        accountId: 'acc_g',
+        botId: 'bot_g',
+        platformId: 'grok',
+        conversationId: 'conv_g',
+        messageId: 'msg_g',
+        botIdentity: {
+          botDisplayName: 'Deployer',
+          accountAlias: 'Work',
+          accountHandle: '@work<script>x</script>',
+          providerLabel: 'Grok Bot'
+        }
+      }
+    )
+    expect(validateRichMessageEnvelope(baseEnv).ok).toBe(false)
+
+    // Inject malicious option label directly (bypassing mapper sanitization)
+    const dirtyFormEnv: RichMessageEnvelope = {
+      ...baseEnv,
+      botIdentity: undefined,
+      component: {
+        kind: 'form',
+        formId: 'f1',
+        formKind: 'user_form',
+        title: 'Clean',
+        dispatchMode: 'native_rpc',
+        submitLabel: 'Submit srcdoc="x"',
+        fields: [
+          {
+            fieldId: 'env',
+            label: 'Environment',
+            fieldType: 'select',
+            options: [{ id: 'bad', label: 'data:image/svg+xml,evil' }]
+          }
+        ],
+        riskLevel: 'elevated',
+        requiresConfirmation: false
+      }
+    }
+    const validation = validateRichMessageEnvelope(dirtyFormEnv)
+    expect(validation.ok).toBe(false)
+    expect(validation.issues.some((i) => i.path === 'component.submitLabel')).toBe(true)
+    expect(validation.issues.some((i) => i.path === 'component.fields[0].options[0].label')).toBe(true)
   })
 })
 
@@ -747,6 +812,192 @@ describe('Idempotency, expiry, multi-device concurrency, confirmation gates & of
     expect(flushed[0]!.result.ok).toBe(true)
     expect(flushed[0]!.result.status).toBe('applied')
     expect(receivedTexts).toEqual(['草稿 B'])
+  })
+
+  it('prevents duplicate upstream RPC under true async Promise.all concurrent clicks with deferred executor', async () => {
+    const museOpt = mapLegacyWidgetToEnvelope(
+      {
+        kind: 'option',
+        widgetId: 'opt_async_race',
+        options: ['立即部署', '回滚版本'],
+        baseVersion: 1
+      },
+      {
+        hubId: 'hub_1',
+        accountId: 'acc_m1',
+        botId: 'bot_m1',
+        platformId: 'meta-muse',
+        conversationId: 'conv_m1',
+        messageId: 'msg_race',
+        nowMs: 1000
+      }
+    )
+
+    let releaseExecutor!: () => void
+    const deferred = new Promise<void>((resolve) => {
+      releaseExecutor = resolve
+    })
+    const executor = vi.fn(async () => {
+      await deferred
+      return { accepted: true }
+    })
+
+    const router = new RichActionRouter(executor)
+    router.registerEnvelope(museOpt)
+
+    const p1 = router.dispatchAction(
+      makeAction(museOpt, {
+        idempotencyKey: 'idem_async_devA',
+        deviceId: 'desktop_mac',
+        expectedVersion: 1,
+        payload: { kind: 'choice_select', optionId: '立即部署', optionIndex: 0, selectedText: '立即部署' }
+      }),
+      { authorizedHubId: 'hub_1', authorizedAccountId: 'acc_m1', nowMs: 1100 }
+    )
+    const p2 = router.dispatchAction(
+      makeAction(museOpt, {
+        idempotencyKey: 'idem_async_devB',
+        deviceId: 'ios_phone',
+        expectedVersion: 1,
+        payload: { kind: 'choice_select', optionId: '回滚版本', optionIndex: 1, selectedText: '回滚版本' }
+      }),
+      { authorizedHubId: 'hub_1', authorizedAccountId: 'acc_m1', nowMs: 1101 }
+    )
+
+    releaseExecutor()
+    const [r1, r2] = await Promise.all([p1, p2])
+
+    expect(executor).toHaveBeenCalledTimes(1)
+    expect(r1.ok).toBe(true)
+    expect(r1.status).toBe('applied')
+    expect(r2.ok).toBe(false)
+    expect(r2.errorCode).toBe('VERSION_CONFLICT')
+  })
+
+  it('recovers cleanly from offline replay transport failures (remains editable/revocable/retryable) and enforces 4-tuple on draft ops', async () => {
+    const grokOpt = mapLegacyWidgetToEnvelope(
+      {
+        kind: 'option',
+        widgetId: 'opt_off_recover',
+        widgetSource: 'grok-card',
+        options: ['选项 1', '选项 2']
+      },
+      {
+        hubId: 'hub_1',
+        accountId: 'acc_g1',
+        botId: 'bot_g1',
+        platformId: 'grok',
+        conversationId: 'conv_g1',
+        messageId: 'msg_off_r',
+        nowMs: 1000
+      }
+    )
+
+    let shouldFail = true
+    const router = new RichActionRouter(async () => {
+      if (shouldFail) throw new Error('Temporary gateway 503')
+      return { accepted: true }
+    })
+    router.registerEnvelope(grokOpt)
+
+    const queued = await router.dispatchAction(
+      makeAction(grokOpt, {
+        idempotencyKey: 'idem_off_r1',
+        payload: { kind: 'choice_select', optionId: '选项 1', optionIndex: 0, selectedText: '选项 1' }
+      }),
+      { authorizedHubId: 'hub_1', authorizedAccountId: 'acc_g1', networkStatus: 'offline', nowMs: 1100 }
+    )
+    expect(queued.pendingDraftId).toBeTruthy()
+
+    // Non-flush online click cannot silently collide with queued offline_pending draft
+    const collide = await router.dispatchAction(
+      makeAction(grokOpt, {
+        idempotencyKey: 'idem_online_collide',
+        expectedVersion: queued.newVersion!,
+        payload: { kind: 'choice_select', optionId: '选项 2', optionIndex: 1, selectedText: '选项 2' }
+      }),
+      { authorizedHubId: 'hub_1', authorizedAccountId: 'acc_g1', networkStatus: 'online', nowMs: 1150 }
+    )
+    expect(collide.ok).toBe(false)
+    expect(collide.errorCode).toBe('VERSION_CONFLICT')
+
+    // 4-tuple mismatch on editOfflineAction is denied
+    const wrongBotEdit = router.editOfflineAction(
+      queued.pendingDraftId!,
+      { payload: { kind: 'choice_select', optionId: '选项 2', optionIndex: 1, selectedText: '选项 2' } },
+      {
+        authorizedHubId: 'hub_1',
+        authorizedAccountId: 'acc_g1',
+        authorizedProviderId: 'grok',
+        authorizedBotId: 'bot_other'
+      }
+    )
+    expect(wrongBotEdit.ok).toBe(false)
+
+    // First flush hits transient 503 -> draft stays pending, editable, and retryable (never stuck!)
+    const failedFlush = await router.flushOfflineActions({
+      authorizedHubId: 'hub_1',
+      authorizedAccountId: 'acc_g1',
+      nowMs: 1200
+    })
+    expect(failedFlush[0]!.result.ok).toBe(false)
+    expect(failedFlush[0]!.result.errorCode).toBe('DISPATCH_FAILED')
+    expect(router.listOfflineActions({ hubId: 'hub_1', accountId: 'acc_g1' })).toHaveLength(1)
+
+    const editAfterFail = router.editOfflineAction(
+      queued.pendingDraftId!,
+      { payload: { kind: 'choice_select', optionId: '选项 2', optionIndex: 1, selectedText: '选项 2' } },
+      {
+        authorizedHubId: 'hub_1',
+        authorizedAccountId: 'acc_g1',
+        authorizedProviderId: 'grok',
+        authorizedBotId: 'bot_g1',
+        nowMs: 1250
+      }
+    )
+    expect(editAfterFail.ok).toBe(true)
+
+    // Second flush succeeds once transport recovers
+    shouldFail = false
+    const retryFlush = await router.flushOfflineActions({
+      authorizedHubId: 'hub_1',
+      authorizedAccountId: 'acc_g1',
+      nowMs: 1300
+    })
+    expect(retryFlush[0]!.result.ok).toBe(true)
+    expect(retryFlush[0]!.result.status).toBe('applied')
+    expect(router.getEnvelope(grokOpt, grokOpt.envelopeId)?.state).toBe('responded')
+    expect(router.getEnvelope(grokOpt, grokOpt.envelopeId)?.selectedSummary).toBe('选项 2')
+  })
+
+  it('maps DS-Bot request_secret kind="allow" to approval (dsBotSecrets.allow) without password form', () => {
+    const allowEnv = mapDsBotSecretRequestToEnvelope(
+      {
+        id: 'sec_allow_1',
+        name: 'STRIPE_KEY',
+        botName: 'Billing Bot',
+        purpose: 'Read subscription status',
+        kind: 'allow',
+        delivery: 'vault',
+        status: 'pending'
+      },
+      {
+        hubId: 'hub_1',
+        accountId: 'acc_ds1',
+        botId: 'bot_ds1',
+        platformId: 'ds-bot',
+        conversationId: 'conv_ds',
+        messageId: 'msg_ds_allow'
+      }
+    )
+
+    expect(allowEnv.component.kind).toBe('approval')
+    if (allowEnv.component.kind === 'approval') {
+      expect(allowEnv.component.nativeRpcOp).toBe('dsBotSecrets.allow')
+      expect(allowEnv.component.options.map((o) => o.optionId)).toEqual(['allow', 'cancel'])
+      expect(allowEnv.component.options[0]!.requiresConfirmation).toBe(true)
+    }
+    expect(validateRichMessageEnvelope(allowEnv).ok).toBe(true)
   })
 })
 

@@ -242,6 +242,47 @@ describe('RichMessageCard desktop & 375/390px mobile rendering (RHEA-631)', () =
     expect(expiredHtml).toContain('data-rich-state="expired"')
     expect(expiredHtml).toContain('已过期')
   })
+
+  it('blocks unsanitized javascript: URLs in artifact items and nativeFallback at the UI layer', () => {
+    const dirtyEnv = {
+      schemaVersion: '1.0' as const,
+      envelopeId: 'rm_dirty_url',
+      hubId: 'hub_1',
+      providerId: 'meta-muse' as const,
+      accountId: 'acc_m',
+      botId: 'bot_m',
+      platformId: 'meta-muse' as const,
+      conversationId: 'conv_1',
+      messageId: 'msg_dirty',
+      version: 1,
+      state: 'active' as const,
+      createdAtMs: 1,
+      updatedAtMs: 1,
+      rawPayloadRef: { provider: 'meta-muse' as const, nativeKind: 'shopping_results' },
+      nativeFallback: {
+        url: 'javascript:alert(99)',
+        label: '恶意原生跳转',
+        openMode: 'external_https' as const,
+        reason: 'test'
+      },
+      component: {
+        kind: 'artifact_card' as const,
+        artifactKind: 'shopping_readonly' as const,
+        title: 'Untrusted Card',
+        dispatchMode: 'display_only' as const,
+        items: [
+          { itemId: 'i1', title: 'Evil Link', url: 'javascript:alert(1)' },
+          { itemId: 'i2', title: 'Safe Link', url: 'https://botark.space/safe' }
+        ]
+      }
+    }
+
+    const html = renderToStaticMarkup(createElement(RichMessageCard, { envelope: dirtyEnv }))
+    expect(html).not.toContain('href="javascript:')
+    expect(html).toContain('data-blocked-unsafe-url')
+    expect(html).toContain('data-blocked-unsafe-native-fallback')
+    expect(html).toContain('href="https://botark.space/safe"')
+  })
 })
 
 describe('AC-8B: LongMessageInlineView default full inline expansion, optional Canvas & privacy/media safety', () => {
@@ -363,5 +404,76 @@ describe('AC-8B: LongMessageInlineView default full inline expansion, optional C
     )
     expect(privateHtml).toContain('data-privacy-shield')
     expect(privateHtml).not.toContain('Confidential billing statement')
+  })
+
+  it('renders real <img> / <a> ONLY when external media is explicitly authorized, and highlights ALL search matches in one paragraph', () => {
+    const route = {
+      hubId: 'hub_prod',
+      providerId: 'grok' as const,
+      accountId: 'acc_grok_a',
+      botId: 'bot_news_a'
+    }
+    const repeatedParagraph =
+      'BotArk 支持跨端阅读；在 BotArk 聊天流中，BotArk 默认全文展开长消息。'
+
+    // 1. Default policy: external image NOT rendered even if `authorized: true` unless policy/user allows
+    const defaultHtml = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_m',
+        messageId: 'msg_m1',
+        markdown: repeatedParagraph,
+        initialSearchQuery: 'BotArk',
+        externalAttachments: [
+          {
+            id: 'img_1',
+            name: 'chart.png',
+            url: 'https://cdn.example.com/chart.png',
+            kind: 'image',
+            authorized: true
+          }
+        ]
+      })
+    )
+    expect(defaultHtml).toContain('data-auto-loaded="false"')
+    expect(defaultHtml).not.toContain('<img ')
+    // All 3 occurrences of "BotArk" highlighted in the same paragraph!
+    const markCount = (defaultHtml.match(/data-search-hit/g) ?? []).length
+    expect(markCount).toBe(3)
+    expect(defaultHtml).toContain('3 处匹配')
+
+    // 2. Explicitly authorized policy: renders controlled <img> with lazy + no-referrer and safe file <a>
+    const authorizedHtml = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_m',
+        messageId: 'msg_m2',
+        markdown: repeatedParagraph,
+        policy: { ...DEFAULT_LONG_MESSAGE_POLICY, autoLoadAuthorizedExternalMedia: true },
+        externalAttachments: [
+          {
+            id: 'img_2',
+            name: 'chart.png',
+            url: 'https://cdn.example.com/chart.png',
+            kind: 'image',
+            authorized: true
+          },
+          {
+            id: 'file_2',
+            name: 'report.pdf',
+            url: 'https://cdn.example.com/report.pdf',
+            kind: 'file',
+            authorized: true
+          }
+        ]
+      })
+    )
+    expect(authorizedHtml).toContain('data-auto-loaded="true"')
+    expect(authorizedHtml).toContain('data-authorized-external-image')
+    expect(authorizedHtml).toContain('src="https://cdn.example.com/chart.png"')
+    expect(authorizedHtml).toContain('loading="lazy"')
+    expect(authorizedHtml).toContain('referrerPolicy="no-referrer"')
+    expect(authorizedHtml).toContain('data-authorized-external-file')
+    expect(authorizedHtml).toContain('href="https://cdn.example.com/report.pdf"')
   })
 })

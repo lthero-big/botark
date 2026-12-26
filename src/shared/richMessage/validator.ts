@@ -42,9 +42,9 @@ const MAX_OPTIONS = 24
 const MAX_FIELDS = 24
 const MAX_ITEMS = 40
 
-/** Detects executable scripts, dangerous HTML embeds, and inline JS handlers. */
+/** Detects executable scripts, dangerous HTML/SVG/XHTML embeds, srcdoc, and inline JS handlers. */
 const UNSAFE_MARKUP_RE =
-  /<\s*(?:script|iframe|object|embed|applet|meta|base|link|svg|style)\b|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html|\bon[a-z]{2,20}\s*=|\b(?:eval|Function)\s*\(/i
+  /<\s*(?:script|iframe|object|embed|applet|meta|base|link|svg|style)\b|javascript\s*:|vbscript\s*:|data\s*:\s*(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)|\bsrcdoc\s*=|\bon[a-z]{2,20}\s*=|\b(?:eval|Function)\s*\(/i
 
 export interface ValidationIssue {
   readonly code: RichActionErrorCode
@@ -172,12 +172,14 @@ export function validateRichComponent(
       checkSafeString(issues, 'component.title', component.title, false, 240)
       checkSafeString(issues, 'component.prompt', component.prompt, false, 800)
       checkSafeString(issues, 'component.customInputPlaceholder', component.customInputPlaceholder, false, 160)
+      checkSafeString(issues, 'component.selectedText', component.selectedText, false, 800)
       if (!Array.isArray(component.options) || component.options.length === 0 || component.options.length > MAX_OPTIONS) {
         issues.push({ code: 'INVALID_SCHEMA', path: 'component.options', message: 'choice_single requires 1..24 options' })
       } else {
         component.options.forEach((opt, i) => {
           checkSafeString(issues, `component.options[${i}].optionId`, opt.optionId, true, 128)
           checkSafeString(issues, `component.options[${i}].label`, opt.label, true, 240)
+          checkSafeString(issues, `component.options[${i}].value`, opt.value, false, 240)
           checkSafeString(issues, `component.options[${i}].description`, opt.description, false, 400)
           if (opt.imageUrl && !isSafeActionUrl(opt.imageUrl, platformId)) {
             issues.push({
@@ -193,12 +195,19 @@ export function validateRichComponent(
     case 'choice_multi': {
       checkSafeString(issues, 'component.title', component.title, false, 240)
       checkSafeString(issues, 'component.prompt', component.prompt, false, 800)
+      if (component.selectedOptionIds) {
+        component.selectedOptionIds.forEach((id, i) => {
+          checkSafeString(issues, `component.selectedOptionIds[${i}]`, id, true, 128)
+        })
+      }
       if (!Array.isArray(component.options) || component.options.length === 0 || component.options.length > MAX_OPTIONS) {
         issues.push({ code: 'INVALID_SCHEMA', path: 'component.options', message: 'choice_multi requires 1..24 options' })
       } else {
         component.options.forEach((opt, i) => {
           checkSafeString(issues, `component.options[${i}].optionId`, opt.optionId, true, 128)
           checkSafeString(issues, `component.options[${i}].label`, opt.label, true, 240)
+          checkSafeString(issues, `component.options[${i}].value`, opt.value, false, 240)
+          checkSafeString(issues, `component.options[${i}].description`, opt.description, false, 400)
           if (opt.imageUrl && !isSafeActionUrl(opt.imageUrl, platformId)) {
             issues.push({
               code: 'UNSAFE_CONTENT_BLOCKED',
@@ -263,6 +272,7 @@ export function validateRichComponent(
       checkSafeString(issues, 'component.formId', component.formId, true, 160)
       checkSafeString(issues, 'component.title', component.title, true, 240)
       checkSafeString(issues, 'component.subtitle', component.subtitle, false, 600)
+      checkSafeString(issues, 'component.submitLabel', component.submitLabel, false, 120)
       if (!Array.isArray(component.fields) || component.fields.length === 0 || component.fields.length > MAX_FIELDS) {
         issues.push({ code: 'INVALID_SCHEMA', path: 'component.fields', message: 'form requires 1..24 fields' })
       } else {
@@ -270,6 +280,14 @@ export function validateRichComponent(
           checkSafeString(issues, `component.fields[${i}].fieldId`, field.fieldId, true, 128)
           checkSafeString(issues, `component.fields[${i}].label`, field.label, true, 240)
           checkSafeString(issues, `component.fields[${i}].placeholder`, field.placeholder, false, 240)
+          if (Array.isArray(field.options)) {
+            for (let optIdx = 0; optIdx < field.options.length; optIdx += 1) {
+              const opt = field.options[optIdx]
+              if (!opt) continue
+              checkSafeString(issues, `component.fields[${i}].options[${optIdx}].id`, opt.id, true, 128)
+              checkSafeString(issues, `component.fields[${i}].options[${optIdx}].label`, opt.label, true, 240)
+            }
+          }
         })
       }
       break
@@ -299,6 +317,7 @@ export function validateRichComponent(
     case 'session_handoff': {
       checkSafeString(issues, 'component.title', component.title, true, 240)
       checkSafeString(issues, 'component.subtitle', component.subtitle, false, 400)
+      checkSafeString(issues, 'component.statusLabel', component.statusLabel, false, 120)
       checkSafeString(issues, 'component.actionLabel', component.actionLabel, true, 160)
       break
     }
@@ -336,11 +355,15 @@ export function validateRichMessageEnvelope(envelope: RichMessageEnvelope): Vali
   }
   checkSafeString(issues, 'conversationId', envelope.conversationId, true, 200)
   checkSafeString(issues, 'messageId', envelope.messageId, true, 200)
+  checkSafeString(issues, 'selectedSummary', envelope.selectedSummary, false, 800)
+  checkSafeString(issues, 'fallbackReason', envelope.fallbackReason, false, 400)
   if (envelope.botIdentity) {
     checkSafeString(issues, 'botIdentity.botDisplayName', envelope.botIdentity.botDisplayName, true, 160)
     checkSafeString(issues, 'botIdentity.accountAlias', envelope.botIdentity.accountAlias, true, 160)
+    checkSafeString(issues, 'botIdentity.accountHandle', envelope.botIdentity.accountHandle, false, 160)
     checkSafeString(issues, 'botIdentity.providerLabel', envelope.botIdentity.providerLabel, true, 80)
     checkSafeString(issues, 'botIdentity.hubLabel', envelope.botIdentity.hubLabel, false, 120)
+    checkSafeString(issues, 'botIdentity.workspaceId', envelope.botIdentity.workspaceId, false, 160)
   }
   if (!Number.isInteger(envelope.version) || envelope.version < 1) {
     issues.push({ code: 'INVALID_SCHEMA', path: 'version', message: 'version must be a positive integer' })

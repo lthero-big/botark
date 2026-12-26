@@ -395,6 +395,14 @@ export class RichActionRouter {
     request: InteractiveActionRequest,
     context: ActionExecutionContext
   ): Promise<InteractiveActionResult> {
+    return this.dispatchInternal(request, context, false)
+  }
+
+  private async dispatchInternal(
+    request: InteractiveActionRequest,
+    context: ActionExecutionContext,
+    isOfflineFlush: boolean
+  ): Promise<InteractiveActionResult> {
     const nowMs = context.nowMs ?? Date.now()
     const base = {
       envelopeId: request.envelopeId,
@@ -537,6 +545,32 @@ export class RichActionRouter {
       }
     }
 
+    // Block concurrent async in-flight submissions immediately before `await this.executor(...)`
+    if (envelope.state === 'submitting') {
+      return {
+        ...base,
+        ok: false,
+        status: 'rejected',
+        errorCode: 'VERSION_CONFLICT',
+        errorMessage: 'Concurrent action is already submitting for this card',
+        newVersion: envelope.version,
+        newState: envelope.state
+      }
+    }
+
+    // Prevent non-flush online actions from colliding silently with a queued offline draft
+    if (envelope.state === 'offline_pending' && !isOfflineFlush) {
+      return {
+        ...base,
+        ok: false,
+        status: 'rejected',
+        errorCode: 'VERSION_CONFLICT',
+        errorMessage: 'An offline draft is pending for this card; edit, revoke, or flush it first',
+        newVersion: envelope.version,
+        newState: envelope.state
+      }
+    }
+
     if (envelope.expiresAtMs !== undefined && nowMs >= envelope.expiresAtMs) {
       if (envelope.state !== 'expired') {
         const expiredEnv: RichMessageEnvelope = {
@@ -672,14 +706,17 @@ export class RichActionRouter {
     }
   }
 
-  /** Allows users to edit an unsent offline action before reconnect. */
+  /** Allows users to edit an unsent offline action before reconnect (full 4-tuple check). */
   editOfflineAction(
     draftId: string,
     patch: {
       readonly payload: InteractiveActionPayload
       readonly confirmationAccepted?: boolean
     },
-    context: Pick<ActionExecutionContext, 'authorizedHubId' | 'authorizedAccountId' | 'nowMs'>
+    context: Pick<
+      ActionExecutionContext,
+      'authorizedHubId' | 'authorizedAccountId' | 'authorizedProviderId' | 'authorizedBotId' | 'nowMs'
+    >
   ): { ok: boolean; draft?: OfflinePendingAction; errorMessage?: string } {
     const nowMs = context.nowMs ?? Date.now()
     const existing = this.offlineQueue.get(draftId)
@@ -688,9 +725,13 @@ export class RichActionRouter {
     }
     if (
       existing.request.hubId !== context.authorizedHubId ||
-      existing.request.accountId !== context.authorizedAccountId
+      existing.request.accountId !== context.authorizedAccountId ||
+      (context.authorizedProviderId !== undefined &&
+        existing.request.providerId !== context.authorizedProviderId) ||
+      (context.authorizedBotId !== undefined &&
+        existing.request.botId !== context.authorizedBotId)
     ) {
-      return { ok: false, errorMessage: 'Unauthorized scope for offline draft edit' }
+      return { ok: false, errorMessage: 'Unauthorized 4-tuple scope for offline draft edit' }
     }
     const nextRequest: InteractiveActionRequest = {
       ...existing.request,
@@ -732,10 +773,13 @@ export class RichActionRouter {
     return { ok: true, draft: updatedDraft }
   }
 
-  /** Allows users to cancel/revoke an unsent offline action, restoring the card to `active`. */
+  /** Allows users to cancel/revoke an unsent offline action, restoring the card to `active` (full 4-tuple check). */
   revokeOfflineAction(
     draftId: string,
-    context: Pick<ActionExecutionContext, 'authorizedHubId' | 'authorizedAccountId' | 'nowMs'>
+    context: Pick<
+      ActionExecutionContext,
+      'authorizedHubId' | 'authorizedAccountId' | 'authorizedProviderId' | 'authorizedBotId' | 'nowMs'
+    >
   ): { ok: boolean; newState?: RichMessageEnvelope['state']; errorMessage?: string } {
     const nowMs = context.nowMs ?? Date.now()
     const existing = this.offlineQueue.get(draftId)
@@ -744,9 +788,13 @@ export class RichActionRouter {
     }
     if (
       existing.request.hubId !== context.authorizedHubId ||
-      existing.request.accountId !== context.authorizedAccountId
+      existing.request.accountId !== context.authorizedAccountId ||
+      (context.authorizedProviderId !== undefined &&
+        existing.request.providerId !== context.authorizedProviderId) ||
+      (context.authorizedBotId !== undefined &&
+        existing.request.botId !== context.authorizedBotId)
     ) {
-      return { ok: false, errorMessage: 'Unauthorized scope for offline draft revoke' }
+      return { ok: false, errorMessage: 'Unauthorized 4-tuple scope for offline draft revoke' }
     }
 
     this.offlineQueue.set(draftId, {
@@ -776,10 +824,16 @@ export class RichActionRouter {
     return { ok: true, newState: nextState }
   }
 
-  /** Replays all pending offline drafts for an authorized scope once connectivity resumes. */
+  /**
+   * Replays all pending offline drafts for an authorized scope once connectivity resumes.
+   * - Retryable failures (`DISPATCH_FAILED`, `CONFIRMATION_REQUIRED`) keep the draft `pending`
+   *   so the user can still edit, revoke, or retry without getting stuck in `offline_pending`.
+   * - Terminal failures release `offline_pending` back to the true envelope state (`expired` / `active` / etc.).
+   */
   async flushOfflineActions(
     context: ActionExecutionContext
   ): Promise<ReadonlyArray<{ readonly draftId: string; readonly result: InteractiveActionResult }>> {
+    const nowMs = context.nowMs ?? Date.now()
     const results: Array<{ readonly draftId: string; readonly result: InteractiveActionResult }> = []
     const drafts = this.listOfflineActions({
       hubId: context.authorizedHubId,
@@ -788,15 +842,55 @@ export class RichActionRouter {
       botId: context.authorizedBotId
     })
     for (const draft of drafts) {
-      const result = await this.dispatchAction(draft.request, {
-        ...context,
-        networkStatus: 'online'
-      })
-      this.offlineQueue.set(draft.draftId, {
-        ...draft,
-        status: result.ok ? 'flushed' : 'failed',
-        updatedAtMs: context.nowMs ?? Date.now()
-      })
+      const result = await this.dispatchInternal(
+        draft.request,
+        {
+          ...context,
+          networkStatus: 'online'
+        },
+        true
+      )
+      const isRetryableFailure =
+        !result.ok &&
+        (result.errorCode === 'DISPATCH_FAILED' || result.errorCode === 'CONFIRMATION_REQUIRED')
+
+      if (result.ok) {
+        this.offlineQueue.set(draft.draftId, {
+          ...draft,
+          status: 'flushed',
+          updatedAtMs: nowMs
+        })
+      } else if (isRetryableFailure) {
+        // Keep draft editable, revocable, and retryable on transient transport / confirmation failures
+        this.offlineQueue.set(draft.draftId, {
+          ...draft,
+          status: 'pending',
+          updatedAtMs: nowMs
+        })
+      } else {
+        this.offlineQueue.set(draft.draftId, {
+          ...draft,
+          status: 'failed',
+          updatedAtMs: nowMs
+        })
+        const envKey = scopedEntityKey(draft.request, draft.request.envelopeId)
+        const currentEnv = this.envelopes.get(envKey)
+        if (currentEnv && currentEnv.state === 'offline_pending') {
+          const nextState: RichMessageEnvelope['state'] =
+            currentEnv.expiresAtMs !== undefined && nowMs >= currentEnv.expiresAtMs
+              ? 'expired'
+              : 'active'
+          const releasedEnv: RichMessageEnvelope = {
+            ...currentEnv,
+            state: nextState,
+            version: currentEnv.version + 1,
+            selectedSummary: undefined,
+            updatedAtMs: nowMs
+          }
+          this.envelopes.set(envKey, releasedEnv)
+          this.emitSync(releasedEnv)
+        }
+      }
       results.push({ draftId: draft.draftId, result })
     }
     return results

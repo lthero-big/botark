@@ -15,6 +15,7 @@ import {
 import {
   RICH_MESSAGE_SCHEMA_VERSION,
   buildBotRouteKey,
+  isSafeActionUrl,
   type InteractiveActionPayload,
   type InteractiveActionRequest,
   type NativeWebFallback,
@@ -83,7 +84,12 @@ function buildRequest(
  * never forges unsupported clicks into plain text, gates sensitive actions with
  * inline confirmation, supports offline edit/revoke, and preserves one-click native web handoff.
  */
-export const RichMessageCard = memo(function RichMessageCard({
+export const RichMessageCard = memo(function RichMessageCard(props: RichMessageCardProps) {
+  const scopeInstanceKey = `${buildBotRouteKey(props.envelope)}::${props.envelope.envelopeId}::${props.envelope.messageId}`
+  return <RichMessageCardInner key={scopeInstanceKey} {...props} />
+})
+
+function RichMessageCardInner({
   envelope,
   viewport = 'desktop',
   deviceId = 'desktop_renderer',
@@ -155,7 +161,13 @@ export const RichMessageCard = memo(function RichMessageCard({
     void onDispatchAction?.(buildRequest(envelope, deviceId, current.actionId, current.payload, true))
   }
 
+  const safeNativeFallbackUrl = isSafeActionUrl(envelope.nativeFallback.url, envelope.platformId)
+
   const openNative = () => {
+    if (!safeNativeFallbackUrl) {
+      setLocalError('已拦截不安全的原生会话链接协议')
+      return
+    }
     onOpenNativeSession?.(envelope.nativeFallback, envelope)
   }
 
@@ -628,16 +640,25 @@ export const RichMessageCard = memo(function RichMessageCard({
                         <p className="truncate text-[11.5px] text-ink-muted">{item.subtitle}</p>
                       )}
                     </div>
-                    {item.url && (
-                      <a
-                        href={item.url}
-                        target="_blank"
-                        rel="noreferrer noopener"
-                        className="shrink-0 text-[11.5px] font-medium text-accent-600 hover:underline"
-                      >
-                        打开链接
-                      </a>
-                    )}
+                    {item.url ? (
+                      isSafeActionUrl(item.url, envelope.platformId) ? (
+                        <a
+                          href={item.url}
+                          target="_blank"
+                          rel="noreferrer noopener"
+                          className="shrink-0 text-[11.5px] font-medium text-accent-600 hover:underline"
+                        >
+                          打开链接
+                        </a>
+                      ) : (
+                        <span
+                          data-blocked-unsafe-url
+                          className="shrink-0 rounded bg-sunken px-1.5 py-0.5 text-[11px] text-ink-muted"
+                        >
+                          已拦截不安全链接
+                        </span>
+                      )
+                    ) : null}
                   </li>
                 ))}
               </ul>
@@ -824,19 +845,29 @@ export const RichMessageCard = memo(function RichMessageCard({
             ? '安全降级 · 保留官方原生入口'
             : `v${envelope.version} · ${envelope.platformId}`}
         </span>
-        <button
-          type="button"
-          data-open-native-session
-          onClick={openNative}
-          className={cn(
-            'inline-flex shrink-0 items-center gap-1 rounded-full border border-line-strong bg-main px-2.5 py-1 font-medium text-ink hover:bg-hover',
-            isMobile && 'min-h-[36px] px-3'
-          )}
-        >
-          <ExternalLink className="size-3 shrink-0 text-accent-600" aria-hidden />
-          <span>{envelope.nativeFallback.label}</span>
-        </button>
+        {safeNativeFallbackUrl ? (
+          <button
+            type="button"
+            data-open-native-session
+            onClick={openNative}
+            className={cn(
+              'inline-flex shrink-0 items-center gap-1 rounded-full border border-line-strong bg-main px-2.5 py-1 font-medium text-ink hover:bg-hover',
+              isMobile && 'min-h-[36px] px-3'
+            )}
+          >
+            <ExternalLink className="size-3 shrink-0 text-accent-600" aria-hidden />
+            <span>{envelope.nativeFallback.label}</span>
+          </button>
+        ) : (
+          <span
+            data-blocked-unsafe-native-fallback
+            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sunken px-2.5 py-1 text-[11px] text-ink-muted"
+          >
+            <ShieldAlert className="size-3 shrink-0" aria-hidden />
+            <span>已拦截不安全原生链接</span>
+          </span>
+        )}
       </div>
     </section>
   )
-})
+}

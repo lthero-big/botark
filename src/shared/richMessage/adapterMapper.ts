@@ -919,14 +919,14 @@ export function mapDsBotSecretRequestToEnvelope(
           ? 'disabled'
           : 'active'
 
-  return {
+  const baseEnvelope = {
     schemaVersion: RICH_MESSAGE_SCHEMA_VERSION,
     envelopeId: `rm_dsbot_secret_${secretReq.id}`,
     hubId: ctx.hubId,
-    providerId: 'ds-bot',
+    providerId: 'ds-bot' as const,
     accountId: ctx.accountId,
     botId: ctx.botId,
-    platformId: 'ds-bot',
+    platformId: 'ds-bot' as const,
     conversationId: ctx.conversationId,
     sessionId: ctx.sessionId,
     messageId: ctx.messageId,
@@ -937,8 +937,8 @@ export function mapDsBotSecretRequestToEnvelope(
     updatedAtMs: nowMs,
     expiresAtMs: ctx.expiresAtMs,
     rawPayloadRef: {
-      provider: 'ds-bot',
-      nativeKind: 'request_secret',
+      provider: 'ds-bot' as const,
+      nativeKind: `request_secret:${secretReq.kind}`,
       nativeMessageId: ctx.messageId,
       nativeWidgetId: secretReq.id
     },
@@ -947,7 +947,57 @@ export function mapDsBotSecretRequestToEnvelope(
       secretReq.readOnly
         ? '当前窗口为只读模式，请在 DS Bot 原生客户端处理密钥请求。'
         : '密钥值仅经安全通道下发，不在跨端同步日志中明文留存。'
-    ),
+    )
+  }
+
+  // Matches DsBotSecretCard.tsx:96-102: `kind === 'allow'` authorizes an already-saved secret
+  // via `dsBotSecrets.allow` / `dsBotSecrets.cancel` without prompting for a new password value.
+  if (secretReq.kind === 'allow') {
+    const cleanBot = sanitizeDisplayText(secretReq.botName, 120)
+    const cleanName = sanitizeDisplayText(secretReq.name, 120)
+    return {
+      ...baseEnvelope,
+      ...(secretReq.readOnly
+        ? {
+            fallbackMode: 'safe_card_with_native_link' as const,
+            fallbackReason: '当前窗口为只读模式，请前往 DS Bot 原生客户端完成密钥使用授权。'
+          }
+        : {}),
+      component: {
+        kind: 'approval',
+        approvalId: secretReq.id,
+        title: `允许 ${cleanBot} 使用密钥 ${cleanName}？`,
+        description: secretReq.purpose ? sanitizeDisplayText(secretReq.purpose, 320) : undefined,
+        serviceName: cleanBot,
+        approvalType: 'dsbot_secret_allow',
+        facts: [
+          { key: '密钥名称', value: cleanName },
+          { key: '投递方式', value: secretReq.delivery }
+        ],
+        dispatchMode: secretReq.readOnly ? 'native_web_handoff' : 'native_rpc',
+        nativeRpcOp: secretReq.readOnly ? undefined : 'dsBotSecrets.allow',
+        options: [
+          {
+            optionId: 'allow',
+            decision: 'allow_once',
+            label: '允许使用',
+            riskLevel: 'secret_credential',
+            requiresConfirmation: true
+          },
+          {
+            optionId: 'cancel',
+            decision: 'deny',
+            label: '取消',
+            riskLevel: 'safe',
+            requiresConfirmation: false
+          }
+        ]
+      }
+    }
+  }
+
+  return {
+    ...baseEnvelope,
     component: {
       kind: 'form',
       formId: secretReq.id,
