@@ -88,7 +88,7 @@ export interface BotIdentity {
   accountId: string
   /** Human-readable account label (e.g. "work@example.com" or "personal-acct"). */
   accountLabel: string
-  /** Optional provider-side agent/bot handle (e.g. Grok agentId, Telegram @username). */
+  /** Optional provider-side agent/bot handle (e.g. Grok agentId, Muse bot handle). */
   remoteAgentId?: string
   /** Model or version identifier (e.g. "grok-3", "gemini-2.5-pro"). */
   modelVersion?: string
@@ -260,8 +260,11 @@ export type DelegationErrorCode =
   | 'budget_exceeded'
   | 'duplicate_prompt_loop'
   | 'rate_limit_exceeded'
+  | 'approval_required'
   | 'approval_denied'
   | 'approval_timeout'
+  | 'retry_not_allowed'
+  | 'parent_not_completed'
   | 'timeout'
   | 'cancelled'
   | 'provider_accepted_retry_unsafe'
@@ -347,6 +350,10 @@ export interface DelegationRecord {
   errorCode?: DelegationErrorCode
   errorMessage?: string
   approvalId?: string
+  /** True when human approval was required for this delegation before dispatch. */
+  approvalRequired: boolean
+  /** True when no approval was required OR the required approval was explicitly granted. */
+  approvalGranted: boolean
   degradationNotice?: string
   attribution: DelegationSourceAttribution
   chain: DelegationChainContext
@@ -374,6 +381,10 @@ export interface DelegationResultEnvelope {
   errorCode?: DelegationErrorCode
   errorMessage?: string
   approvalId?: string
+  /** True when human approval was required for this delegation before dispatch. */
+  approvalRequired: boolean
+  /** True when no approval was required OR the required approval was explicitly granted. */
+  approvalGranted: boolean
   degradationNotice?: string
   attribution: DelegationSourceAttribution
 }

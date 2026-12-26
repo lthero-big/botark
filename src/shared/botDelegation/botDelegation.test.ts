@@ -746,4 +746,254 @@ describe('Anti-Loop, Depth/Hop/Budget Caps & Rate-Limit Guardrails', () => {
     expect(r3.status).toBe('rejected')
     expect(r3.errorCode).toBe('rate_limit_exceeded')
   })
+
+  it('accumulates totalHops and spentChars across parallel fan-out branches under the same correlation chain', async () => {
+    // 1. maxTotalHops=2 with 3 parallel targets -> 3rd target rejected with max_hops_exceeded
+    const hopsHarness = setupHarness({
+      limits: { maxDepth: 3, maxTotalHops: 2, maxBudgetChars: 1000 }
+    })
+    const hopsBatch = await hopsHarness.orchestrator.delegateParallel({
+      batchId: 'batch_quota_hops',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      sharedContext: { prompt: 'Short parallel hop check.' },
+      targets: [
+        { requestId: 'req_qh_1', targetBotId: 'bot_grok_work' },
+        { requestId: 'req_qh_2', targetBotId: 'bot_muse_main' },
+        { requestId: 'req_qh_3', targetBotId: 'bot_gemini_api' }
+      ]
+    })
+
+    expect(hopsBatch.status).toBe('partial_success')
+    expect(hopsBatch.succeededCount).toBe(2)
+    expect(hopsBatch.failedCount).toBe(1)
+    expect(hopsBatch.results[2]?.status).toBe('rejected')
+    expect(hopsBatch.results[2]?.errorCode).toBe('max_hops_exceeded')
+    expect(hopsHarness.transport.callsForBot('bot_gemini_api')).toHaveLength(0)
+
+    // 2. maxBudgetChars=60 with 3x30-char parallel prompts -> 3rd target rejected with budget_exceeded
+    const budgetHarness = setupHarness({
+      limits: { maxDepth: 3, maxTotalHops: 5, maxBudgetChars: 60 }
+    })
+    const budgetBatch = await budgetHarness.orchestrator.delegateParallel({
+      batchId: 'batch_quota_budget',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      sharedContext: { prompt: '123456789012345678901234567890' }, // 30 chars
+      targets: [
+        { requestId: 'req_qb_1', targetBotId: 'bot_grok_work' },
+        { requestId: 'req_qb_2', targetBotId: 'bot_muse_main' },
+        { requestId: 'req_qb_3', targetBotId: 'bot_gemini_api' }
+      ]
+    })
+
+    expect(budgetBatch.status).toBe('partial_success')
+    expect(budgetBatch.succeededCount).toBe(2)
+    expect(budgetBatch.failedCount).toBe(1)
+    expect(budgetBatch.results[2]?.status).toBe('rejected')
+    expect(budgetBatch.results[2]?.errorCode).toBe('budget_exceeded')
+    expect(budgetHarness.transport.callsForBot('bot_gemini_api')).toHaveLength(0)
+  })
+})
+
+describe('Security Regressions — Parallel Retry Filtering, Retry State/Approval Gates & Follow-Up Parent State', () => {
+  it('preserves context minimization on retryFailedInParallel so unauthorized snippets/artifacts never leak', async () => {
+    const { orchestrator, transport } = setupHarness()
+    transport.setBehavior('bot_muse_main', {
+      delayMs: 5,
+      failFirstNAttempts: 1,
+      failureMessage: 'Muse transient error before accept'
+    })
+
+    const batch = await orchestrator.delegateParallel({
+      batchId: 'batch_filter_retry',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      sharedContext: {
+        prompt: 'Compare using only explicitly authorized context.',
+        authorizedSnippets: [
+          {
+            snippetId: 's_ok',
+            sourceMessageId: 'm_1',
+            authorLabel: 'User',
+            text: 'Public approved requirement',
+            explicitlyAuthorized: true
+          },
+          {
+            snippetId: 's_private',
+            sourceMessageId: 'm_2',
+            authorLabel: 'User',
+            text: 'Private DM note never authorized for sharing',
+            explicitlyAuthorized: false
+          }
+        ],
+        artifactRefs: [
+          { artifactId: 'a_ok', name: 'brief.md', mimeType: 'text/markdown', explicitlyAuthorized: true },
+          { artifactId: 'a_private', name: 'private-notes.txt', mimeType: 'text/plain', explicitlyAuthorized: false }
+        ]
+      },
+      targets: [
+        { requestId: 'req_fr_grok', targetBotId: 'bot_grok_work' },
+        { requestId: 'req_fr_muse', targetBotId: 'bot_muse_main' }
+      ]
+    })
+
+    expect(batch.status).toBe('partial_success')
+    expect(transport.callsForBot('bot_muse_main')).toHaveLength(1)
+    expect(transport.callsForBot('bot_muse_main')[0]?.snippetCount).toBe(1)
+    expect(transport.callsForBot('bot_muse_main')[0]?.artifactCount).toBe(1)
+
+    // Retrying the failed target MUST still send ONLY the 1 authorized snippet & 1 authorized artifact
+    const retried = await orchestrator.retryFailedInParallel('batch_filter_retry')
+    expect(retried?.status).toBe('completed')
+    const museCalls = transport.callsForBot('bot_muse_main')
+    expect(museCalls).toHaveLength(2)
+    expect(museCalls[1]?.snippetCount).toBe(1)
+    expect(museCalls[1]?.artifactCount).toBe(1)
+  })
+
+  it('blocks retryDelegation on pending_approval, denied, pending_approval->cancel, and running states', async () => {
+    const { orchestrator, transport } = setupHarness({ trustedPairs: [] })
+
+    // 1. pending_approval cannot be retried to bypass human approval
+    const pending = await orchestrator.delegate({
+      requestId: 'req_gate_pending',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      targetBotId: 'bot_grok_personal',
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      context: { prompt: 'Needs approval first.' }
+    })
+    expect(pending.status).toBe('pending_approval')
+
+    const retryPending = await orchestrator.retryDelegation('req_gate_pending')
+    expect(retryPending.errorCode).toBe('approval_required')
+    expect(transport.callsForBot('bot_grok_personal')).toHaveLength(0)
+
+    // 2. denied cannot be retried to bypass human denial
+    const denied = await orchestrator.resolveApproval(pending.approvalId!, 'deny')
+    expect(denied?.status).toBe('denied')
+
+    const retryDenied = await orchestrator.retryDelegation('req_gate_pending')
+    expect(retryDenied.errorCode).toBe('retry_not_allowed')
+    expect(transport.callsForBot('bot_grok_personal')).toHaveLength(0)
+
+    // 3. pending_approval -> cancelDelegation -> retryDelegation cannot bypass ungranted approval
+    const pending2 = await orchestrator.delegate({
+      requestId: 'req_gate_cancel',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      targetBotId: 'bot_grok_personal',
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      context: { prompt: 'Second request needing approval.' }
+    })
+    expect(pending2.status).toBe('pending_approval')
+    expect(orchestrator.cancelDelegation('req_gate_cancel')).toBe(true)
+
+    const retryCancelledUnapproved = await orchestrator.retryDelegation('req_gate_cancel')
+    expect(retryCancelledUnapproved.errorCode).toBe('approval_required')
+    expect(transport.callsForBot('bot_grok_personal')).toHaveLength(0)
+
+    // 4. running (in-flight before onAccepted) cannot be retried concurrently
+    const runningHarness = setupHarness({ defaultTimeoutMs: 500 })
+    runningHarness.transport.setBehavior('bot_grok_work', { delayMs: 80 })
+
+    const inFlightPromise = runningHarness.orchestrator.delegate({
+      requestId: 'req_gate_running',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      targetBotId: 'bot_grok_work',
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      context: { prompt: 'In-flight request' }
+    })
+    await new Promise((r) => setTimeout(r, 15))
+
+    const retryRunning = await runningHarness.orchestrator.retryDelegation('req_gate_running')
+    expect(retryRunning.errorCode).toBe('retry_not_allowed')
+    expect(runningHarness.transport.callsForBot('bot_grok_work')).toHaveLength(1)
+
+    const completed = await inFlightPromise
+    expect(completed.status).toBe('completed')
+    expect(runningHarness.transport.callsForBot('bot_grok_work')).toHaveLength(1)
+  })
+
+  it('rejects followUpDelegation when parent is pending_approval, denied, or failed', async () => {
+    const { orchestrator, transport } = setupHarness({
+      trustedPairs: [[CALLER_DOT, 'bot_grok_work']]
+    })
+
+    // 1. Parent in pending_approval
+    const pendingParent = await orchestrator.delegate({
+      requestId: 'req_fu_pending_parent',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      targetBotId: 'bot_grok_personal',
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      context: { prompt: 'Pending parent' }
+    })
+    expect(pendingParent.status).toBe('pending_approval')
+
+    const fuPending = await orchestrator.followUpDelegation({
+      requestId: 'req_fu_on_pending',
+      parentRequestId: 'req_fu_pending_parent',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      context: { prompt: 'Attempt follow-up on pending' }
+    })
+    expect(fuPending.status).toBe('rejected')
+    expect(fuPending.errorCode).toBe('parent_not_completed')
+
+    // 2. Parent in denied
+    await orchestrator.resolveApproval(pendingParent.approvalId!, 'deny')
+    const fuDenied = await orchestrator.followUpDelegation({
+      requestId: 'req_fu_on_denied',
+      parentRequestId: 'req_fu_pending_parent',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      context: { prompt: 'Attempt follow-up on denied' }
+    })
+    expect(fuDenied.status).toBe('rejected')
+    expect(fuDenied.errorCode).toBe('parent_not_completed')
+    expect(transport.callsForBot('bot_grok_personal')).toHaveLength(0)
+
+    // 3. Parent in failed
+    transport.setBehavior('bot_grok_work', { delayMs: 5, failFirstNAttempts: 1, failureMessage: 'Boom' })
+    const failedParent = await orchestrator.delegate({
+      requestId: 'req_fu_failed_parent',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      targetBotId: 'bot_grok_work',
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      context: { prompt: 'Failed parent' }
+    })
+    expect(failedParent.status).toBe('failed')
+
+    const fuFailed = await orchestrator.followUpDelegation({
+      requestId: 'req_fu_on_failed',
+      parentRequestId: 'req_fu_failed_parent',
+      callerBotId: CALLER_DOT,
+      callerWorkspaceId: WORKSPACE_MAIN,
+      origin: DOT_DM_ORIGIN,
+      initiation: 'user_explicit',
+      context: { prompt: 'Attempt follow-up on failed' }
+    })
+    expect(fuFailed.status).toBe('rejected')
+    expect(fuFailed.errorCode).toBe('parent_not_completed')
+    expect(transport.callsForBot('bot_grok_work')).toHaveLength(1)
+  })
 })

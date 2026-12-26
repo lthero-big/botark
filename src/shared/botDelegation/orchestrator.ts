@@ -79,7 +79,13 @@ interface BatchState {
   origin: OriginThreadRef
   requestIds: string[]
   controller: AbortController
-  targetRequests: Map<string, DelegationRequest>
+  lastEnvelopes: Map<string, DelegationResultEnvelope>
+}
+
+interface CorrelationLedger {
+  totalHops: number
+  spentChars: number
+  seenPromptSignatures: Set<string>
 }
 
 export class CrossBotDelegationOrchestrator {
@@ -99,6 +105,7 @@ export class CrossBotDelegationOrchestrator {
   private readonly trustedPairs = new Set<string>()
   private readonly originThreadDeliveries = new Map<string, DelegationResultEnvelope[]>()
   private readonly batches = new Map<string, BatchState>()
+  private readonly correlationLedgers = new Map<string, CorrelationLedger>()
   private readonly auditTrail: DelegationAuditRecord[] = []
   private seq = 0
 
@@ -135,6 +142,17 @@ export class CrossBotDelegationOrchestrator {
         origin: input.origin,
         errorCode: 'target_not_found_or_unauthorized',
         errorMessage: 'Parent delegation session not found or not owned by caller.'
+      })
+    }
+
+    if (parent.status !== 'completed') {
+      return this.rejectEarly({
+        requestId: input.requestId,
+        callerBotId: input.callerBotId,
+        targetBotId: parent.targetBotId,
+        origin: input.origin,
+        errorCode: 'parent_not_completed',
+        errorMessage: `Cannot follow up on parent delegation "${parent.requestId}" in status "${parent.status}"; parent must be completed.`
       })
     }
 
@@ -193,7 +211,18 @@ export class CrossBotDelegationOrchestrator {
     const batchController = new AbortController()
     const batchSignal = composeAbortSignals([batchRequest.signal, batchController.signal])
     const requestIds: string[] = []
-    const targetRequests = new Map<string, DelegationRequest>()
+    const lastEnvelopes = new Map<string, DelegationResultEnvelope>()
+    const sharedRootCorrelationId =
+      batchRequest.chain?.rootCorrelationId ?? `corr_batch_${batchRequest.batchId}`
+
+    const batchState: BatchState = {
+      batchId: batchRequest.batchId,
+      origin: batchRequest.origin,
+      requestIds,
+      controller: batchController,
+      lastEnvelopes
+    }
+    this.batches.set(batchRequest.batchId, batchState)
 
     const promises = batchRequest.targets.map((item) => {
       const perTargetReq: DelegationRequest = {
@@ -215,16 +244,14 @@ export class CrossBotDelegationOrchestrator {
         ...(batchRequest.maxAutoRetries !== undefined ? { maxAutoRetries: batchRequest.maxAutoRetries } : {})
       }
       requestIds.push(item.requestId)
-      targetRequests.set(item.requestId, perTargetReq)
-      return this.executeDelegation(perTargetReq, { batchId: batchRequest.batchId, turnIndex: 1 })
-    })
-
-    this.batches.set(batchRequest.batchId, {
-      batchId: batchRequest.batchId,
-      origin: batchRequest.origin,
-      requestIds,
-      controller: batchController,
-      targetRequests
+      return this.executeDelegation(perTargetReq, {
+        batchId: batchRequest.batchId,
+        rootCorrelationIdOverride: sharedRootCorrelationId,
+        turnIndex: 1
+      }).then((env) => {
+        lastEnvelopes.set(item.requestId, env)
+        return env
+      })
     })
 
     try {
@@ -258,13 +285,20 @@ export class CrossBotDelegationOrchestrator {
       batch.requestIds.map(async (reqId) => {
         const rec = this.records.get(reqId)
         if (!rec) {
+          const fallback = batch.lastEnvelopes.get(reqId)
+          if (fallback) return fallback
           throw new Error(`Missing batch record ${reqId}`)
         }
         if (rec.status === 'completed') {
           return toEnvelope(rec, true)
         }
-        if (rec.status === 'failed' || rec.status === 'timed_out' || rec.status === 'cancelled') {
-          return this.retryDelegation(reqId)
+        if (
+          (rec.status === 'failed' || rec.status === 'timed_out' || rec.status === 'cancelled') &&
+          (!rec.approvalRequired || rec.approvalGranted)
+        ) {
+          const retried = await this.retryDelegation(reqId)
+          batch.lastEnvelopes.set(reqId, retried)
+          return retried
         }
         return toEnvelope(rec, true)
       })
@@ -326,6 +360,42 @@ export class CrossBotDelegationOrchestrator {
     if (rec.status === 'completed') {
       return toEnvelope(rec, true)
     }
+    if (rec.status === 'pending_approval') {
+      const msg = 'Cannot retry delegation while human approval is still pending.'
+      this.recordAudit(rec, 'guardrail_blocked', msg, 'approval_required')
+      return {
+        ...toEnvelope(rec, false),
+        errorCode: 'approval_required',
+        errorMessage: msg
+      }
+    }
+    if (rec.status === 'running' || rec.status === 'queued' || this.inFlightPromises.has(requestId)) {
+      const msg = `Cannot retry delegation while it is in "${rec.status}" state.`
+      this.recordAudit(rec, 'guardrail_blocked', msg, 'retry_not_allowed')
+      return {
+        ...toEnvelope(rec, false),
+        errorCode: 'retry_not_allowed',
+        errorMessage: msg
+      }
+    }
+    if (rec.status === 'denied' || rec.status === 'rejected') {
+      const msg = `Cannot retry delegation in terminal "${rec.status}" state.`
+      this.recordAudit(rec, 'guardrail_blocked', msg, 'retry_not_allowed')
+      return {
+        ...toEnvelope(rec, false),
+        errorCode: 'retry_not_allowed',
+        errorMessage: msg
+      }
+    }
+    if ((rec.approvalRequired || rec.approvalId !== undefined) && !rec.approvalGranted) {
+      const msg = 'Cannot retry delegation whose required human approval was not granted.'
+      this.recordAudit(rec, 'guardrail_blocked', msg, 'approval_required')
+      return {
+        ...toEnvelope(rec, false),
+        errorCode: 'approval_required',
+        errorMessage: msg
+      }
+    }
     if (rec.providerAccepted && !opts.allowAfterAccept) {
       rec.errorCode = 'provider_accepted_retry_unsafe'
       rec.errorMessage =
@@ -342,10 +412,18 @@ export class CrossBotDelegationOrchestrator {
       rec.updatedAtMs = this.now()
       return toEnvelope(rec, false)
     }
-    const cachedBatchReq = rec.batchId ? this.batches.get(rec.batchId)?.targetRequests.get(requestId) : undefined
-    const prompt = cachedBatchReq?.context.prompt ?? this.lastPrompts.get(requestId) ?? ''
-    const snippets = cachedBatchReq?.context.authorizedSnippets ?? this.lastSnippets.get(requestId) ?? []
-    const artifacts = cachedBatchReq?.context.artifactRefs ?? this.lastArtifacts.get(requestId) ?? []
+    const prompt = this.lastPrompts.get(requestId)
+    if (!prompt) {
+      const msg = 'Sanitized delegation payload is unavailable for retry.'
+      this.recordAudit(rec, 'guardrail_blocked', msg, 'invalid_request')
+      return {
+        ...toEnvelope(rec, false),
+        errorCode: 'invalid_request',
+        errorMessage: msg
+      }
+    }
+    const snippets = this.lastSnippets.get(requestId) ?? []
+    const artifacts = this.lastArtifacts.get(requestId) ?? []
 
     this.recordAudit(rec, 'dispatch_retried', `Manual retry attempt #${rec.attempts + 1}`)
     return this.runTransportWithRetries({
@@ -389,6 +467,7 @@ export class CrossBotDelegationOrchestrator {
     }
 
     pending.approval.status = 'approved'
+    rec.approvalGranted = true
     if (opts.rememberTrustedPair ?? true) {
       this.trustedPairs.add(`${pending.request.callerBotId}->${pending.request.targetBotId}`)
     }
@@ -446,6 +525,7 @@ export class CrossBotDelegationOrchestrator {
     request: DelegationRequest,
     meta: {
       batchId?: string
+      rootCorrelationIdOverride?: string
       parentRequestId?: string
       delegationConversationId?: string
       existingSessionId?: string
@@ -532,13 +612,55 @@ export class CrossBotDelegationOrchestrator {
       })
     }
 
-    // 4. Anti-loop, depth, hop, budget & duplicate-prompt guardrails
+    // 4. Compliant transport / degradation checks (never pretend non-MCP official bots auto-connect)
+    if (target.capabilities.transportMode === 'unsupported') {
+      return this.rejectEarly({
+        requestId,
+        callerBotId: request.callerBotId,
+        targetBotId: request.targetBotId,
+        origin: request.origin,
+        batchId: meta.batchId,
+        target,
+        errorCode: 'unsupported_transport',
+        errorMessage:
+          target.capabilities.degradationReason ??
+          `Platform "${target.identity.platformId}" does not support compliant cross-bot delegation.`,
+        degradationNotice: target.capabilities.degradationReason
+      })
+    }
+
+    // 5. Anti-loop, depth, hop, budget & duplicate-prompt guardrails (accumulated per rootCorrelationId)
+    const rootCorrelationId =
+      request.chain?.rootCorrelationId ?? meta.rootCorrelationIdOverride ?? `corr_${requestId}`
+    const existingLedger = this.correlationLedgers.get(rootCorrelationId)
+    const mergedIncomingChain = existingLedger
+      ? {
+          rootCorrelationId,
+          visitedBotIds: request.chain?.visitedBotIds ?? [request.callerBotId],
+          depth: request.chain?.depth ?? 0,
+          totalHops: Math.max(request.chain?.totalHops ?? 0, existingLedger.totalHops),
+          spentChars: Math.max(request.chain?.spentChars ?? 0, existingLedger.spentChars),
+          seenPromptSignatures: Array.from(
+            new Set([...(request.chain?.seenPromptSignatures ?? []), ...existingLedger.seenPromptSignatures])
+          )
+        }
+      : request.chain
+        ? { ...request.chain, rootCorrelationId }
+        : {
+            rootCorrelationId,
+            visitedBotIds: [request.callerBotId],
+            depth: 0,
+            totalHops: 0,
+            spentChars: 0,
+            seenPromptSignatures: []
+          }
+
     const chainCheck = evaluateDelegationChain({
       callerBotId: request.callerBotId,
       targetBotId: request.targetBotId,
       prompt: ctxCheck.sanitizedPrompt,
-      rootCorrelationIdFallback: `corr_${requestId}`,
-      incomingChain: request.chain,
+      rootCorrelationIdFallback: rootCorrelationId,
+      incomingChain: mergedIncomingChain,
       limits: this.limits
     })
     if (!chainCheck.allowed) {
@@ -555,7 +677,7 @@ export class CrossBotDelegationOrchestrator {
       })
     }
 
-    // 5. Rolling pair rate limit
+    // 6. Rolling pair rate limit
     if (
       !this.rateLimiter.checkAndConsume(
         request.callerBotId,
@@ -577,23 +699,18 @@ export class CrossBotDelegationOrchestrator {
       })
     }
 
-    // 6. Compliant transport / degradation checks (never pretend non-MCP official bots auto-connect)
-    if (target.capabilities.transportMode === 'unsupported') {
-      return this.rejectEarly({
-        requestId,
-        callerBotId: request.callerBotId,
-        targetBotId: request.targetBotId,
-        origin: request.origin,
-        batchId: meta.batchId,
-        target,
-        chain: chainCheck.nextChain,
-        errorCode: 'unsupported_transport',
-        errorMessage:
-          target.capabilities.degradationReason ??
-          `Platform "${target.identity.platformId}" does not support compliant cross-bot delegation.`,
-        degradationNotice: target.capabilities.degradationReason
-      })
+    // Atomically commit hop & budget consumption to the correlation ledger before any await
+    const ledger: CorrelationLedger = existingLedger ?? {
+      totalHops: 0,
+      spentChars: 0,
+      seenPromptSignatures: new Set<string>()
     }
+    ledger.totalHops = chainCheck.nextChain.totalHops
+    ledger.spentChars = chainCheck.nextChain.spentChars
+    for (const sig of chainCheck.nextChain.seenPromptSignatures) {
+      ledger.seenPromptSignatures.add(sig)
+    }
+    this.correlationLedgers.set(rootCorrelationId, ledger)
 
     // 7. Create isolated delegation record and register idempotency fingerprint
     const now = this.now()
@@ -613,6 +730,8 @@ export class CrossBotDelegationOrchestrator {
       status: 'queued',
       attempts: 0,
       providerAccepted: false,
+      approvalRequired: false,
+      approvalGranted: true,
       createdAtMs: now,
       updatedAtMs: now,
       ...(target.capabilities.degradationReason ? { degradationNotice: target.capabilities.degradationReason } : {}),
@@ -668,6 +787,8 @@ export class CrossBotDelegationOrchestrator {
       }
       record.status = 'pending_approval'
       record.approvalId = approvalId
+      record.approvalRequired = true
+      record.approvalGranted = false
       record.updatedAtMs = now
       this.pendingApprovals.set(approvalId, {
         approval,
@@ -910,6 +1031,8 @@ export class CrossBotDelegationOrchestrator {
       status: 'rejected',
       attempts: 0,
       providerAccepted: false,
+      approvalRequired: false,
+      approvalGranted: false,
       createdAtMs: now,
       updatedAtMs: now,
       completedAtMs: now,
@@ -1020,6 +1143,8 @@ function toEnvelope(rec: DelegationRecord, reusedFromIdempotency: boolean): Dele
     ...(rec.errorCode ? { errorCode: rec.errorCode } : {}),
     ...(rec.errorMessage ? { errorMessage: rec.errorMessage } : {}),
     ...(rec.approvalId ? { approvalId: rec.approvalId } : {}),
+    approvalRequired: rec.approvalRequired,
+    approvalGranted: rec.approvalGranted,
     ...(rec.degradationNotice ? { degradationNotice: rec.degradationNotice } : {}),
     attribution: { ...rec.attribution }
   }
