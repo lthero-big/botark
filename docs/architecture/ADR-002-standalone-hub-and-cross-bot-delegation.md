@@ -1,9 +1,10 @@
-# ADR-002: 独立可自部署 Hub、同步安全威胁模型、BotArk/Multica 权责边界与跨 Bot 私聊委派协议
+# ADR-002: 独立可自部署 Hub、同步安全威胁模型、BotArk/Multica 权责边界与跨 Bot 私聊委派协议（v1.1 返修定稿）
 
-- **状态**: Proposed（待 `Lthero` 架构与安全门禁评审拍板）
-- **关联任务**: `RHEA-615`（父任务 `RHEA-612`，覆盖 Project Overview rev 5 & rev 6）
+- **状态**: Proposed（已吸收 `RHEA-612` 第 1 轮对抗评审与 `RHEA-621` 移动端联审修订，待 `Lthero` 最终拍板）
+- **关联任务**: `RHEA-615`（父任务 `RHEA-612`，覆盖 Project Overview rev 5 & rev 6，对齐 PR #1/#2/#5/#7/#8）
 - **冻结源码基线**: `lthero-big/botark` @ `41c02d01faca80a3448e1b9ae9e6bb2bf5992234`
 - **对应共享契约与独立安全/护栏单测**:
+  - `src/shared/hub/crypto.ts`（FIPS 180-4 SHA-256 / HMAC-SHA256）
   - `src/shared/hub/types.ts`
   - `src/shared/hub/delegationGuard.ts` + `src/shared/hub/delegationGuard.test.ts`
   - `src/shared/hub/syncSecurityGuard.ts` + `src/shared/hub/syncSecurityGuard.test.ts`
@@ -12,14 +13,12 @@
 
 ## 1. 现有基础设施审计与复用盘点
 
-基于冻结源码基线的可复用能力与缺口：
-
 | 现有模块 | 源码路径 | 已具备能力（保留复用） | 现有缺口（本 ADR 解决） |
 |---|---|---|---|
-| **Mobile Sync Bridge** | `src/main/mobileSync/mobileSyncServer.ts:1-260`<br>`src/shared/mobileSync.ts:1-600`<br>`src/main/mobileSync/mobileSyncCrypto.ts:1-72` | QR 配对、设备 SHA-256 Token 认证、能力协商降级（`snapshot-patch-v1`, `decisions-v1`, `live-runs-v1` 等）、AES-256-GCM（兼容 Apple CryptoKit）、发送指纹去重。 | 强依赖某台桌面常开；全量快照+补丁而非持久单调游标事件流；无多端离线冲突恢复；无短期凭证轮换与防重放 Nonce/Seq 校验。 |
-| **持久化 Outbox** | `src/main/outbox/outboxStore.ts:1-371`<br>`src/shared/outbox.ts:1-200` | `0600` 原子持久化、`claim -> ack -> release` 状态机、崩溃恢复不盲目重发（`rendererUnavailable()`：已 ACK 删除防双发，未 ACK 转 `paused`）。 | 仅服务单台桌面本地 Renderer；需泛化为跨设备离线变更队列与服务端 CAS 冲突解决。 |
-| **Dispatch MCP Server** | `src/main/mcp/dispatchServer.ts:1-260`<br>`dispatchGrok.ts` / `dispatchRegistry.ts`<br>`dispatchPolicy.ts` / `dispatchApprovals.ts`<br>`dispatchAuditLog.ts` / `activeRuns.ts` | 标准 `StreamableHTTPServerTransport`、多 Token 与吊销、分类策略（`credentials`/`payment` 硬拒绝）、Decision Inbox 人工审批、敏感词脱敏审计日志、`ActiveRunsRegistry` 默认拒绝范围隔离。 | **仅限 Grok Bot**；`DispatchTaskRegistry` 仅内存态（1h TTL / 100 条）；无跨平台好友通讯录、无 `request_id` 幂等、无原线程回传绑定、无并行比较与防循环互问护栏。 |
-| **MCP Client Hub** | `src/main/mcp/hub.ts:1-120` | 已集成 `@modelcontextprotocol/sdk` 的 `StreamableHTTPClientTransport`、`SSEClientTransport`、`StdioClientTransport`。 | 轻量对接 Multica 官方 MCP 时可直接复用，无需另造调度器或复制凭据。 |
+| **Mobile Sync Bridge** | `src/main/mobileSync/mobileSyncServer.ts:1-260`<br>`src/shared/mobileSync.ts:1-600`<br>`src/main/mobileSync/mobileSyncCrypto.ts:1-72` | QR 配对、设备 SHA-256 Token、能力协商降级、AES-256-GCM（兼容 Apple CryptoKit）、发送指纹去重。 | 强依赖桌面常开；全量快照非持久游标事件流；无多端离线冲突恢复；无短期凭证 TTL 上限、Refresh 轮换/宽限窗与防重放校验。 |
+| **持久化 Outbox** | `src/main/outbox/outboxStore.ts:1-371`<br>`src/shared/outbox.ts:1-200` | `0600` 原子持久化、`claim -> ack -> release` 状态机、崩溃恢复防双发。 | 仅服务单桌面 Renderer；需泛化为跨设备离线变更队列与服务端归属+CAS 冲突校验。 |
+| **Dispatch MCP Server** | `src/main/mcp/dispatchServer.ts:1-260`<br>`dispatchGrok.ts` / `dispatchRegistry.ts`<br>`dispatchPolicy.ts` / `dispatchApprovals.ts`<br>`dispatchAuditLog.ts` / `activeRuns.ts` | 标准 `StreamableHTTPServerTransport`、多 Token 吊销、分类策略（`credentials`/`payment` 硬拒绝）、Decision Inbox 审批、脱敏审计、`ActiveRunsRegistry`。 | 仅限 Grok；`DispatchTaskRegistry` 仅内存态；无多平台好友目录、无 `isolatedDelegation` 能力检查、无服务端关联链总跳数与受限信任租约。 |
+| **MCP Client Hub** | `src/main/mcp/hub.ts:1-120` | 已集成 `@modelcontextprotocol/sdk` `StreamableHTTPClientTransport` / `SSE` / `Stdio`。 | 轻量对接 Multica 官方 MCP 时可直接复用，不复刻执行调度器。 |
 
 ---
 
@@ -27,26 +26,24 @@
 
 ### 2.1 四域信任边界与总体拓扑
 
-Hub 可独立部署在用户自管服务器/私有网络中，负责**会话/消息/事件持久化、设备身份注册与撤销、细粒度服务端授权、同步游标、在线状态与审计**；桌面端降级为**可选本地能力桥接节点（Desktop Bridge Node）**，仅在用户显式授权且在线时暴露本地 Adapter、本地文件或本地 MCP 工具。
-
 ```mermaid
 flowchart TB
-    subgraph Z1["Trust Zone 1: Client Devices (不可信网络边缘)"]
-        IOS["iOS / Android App"]
+    subgraph Z1["Trust Zone 1: Client Devices (iOS / Android / Web / Desktop UI)"]
+        IOS["iOS / Android Native App"]
         WEB["Web Client"]
         DESK_UI["Desktop UI (Mac/Win/Linux)"]
     end
 
-    subgraph Z2["Trust Zone 2: Standalone Hub Core (权威协调与安全边界)"]
-        GATE["Sync Security Gate (Release Blocker)<br/>TLS 1.3 + 短凭证 + 防重放 + 5维授权 + 限流 + 审计"]
-        EVENT["Monotonic Event Log & Sync Cursor API<br/>(HubEventStoreContract — 存储引擎暂不绑定 SQL)"]
-        DIR["Authorized Bot Directory & Delegation Guard<br/>(防枚举 / 防循环 / 预算熔断 / 幂等)"]
-        DEC["Decision Document Store & Multica MCP Client"]
+    subgraph Z2["Trust Zone 2: Standalone Hub Core (权威协调与零信任边界)"]
+        GATE["Sync Security Gate (Release Blocker)<br/>前置IP限流 -> 强制TLS 1.3 -> 模糊401防枚举<br/>-> 短凭证(<=15m)+签名+64宽滑窗防重放 -> 2D实时授权"]
+        STOR["三组最小存储抽象 (暂不绑定 SQL/DB)<br/>EventLogStore (主体下推+不透明游标)<br/>ErasableContentStore (物理擦除正文槽)<br/>SecurityStateStore (重启持久化吊销/防重放/配对票)"]
+        DIR["Authorized Bot Directory & Delegation Guard<br/>(防枚举 / 向下裁剪预算 / 服务端总跳数 / Scoped Lease)"]
+        DEC["DecisionDocument Store & Multica MCP Client"]
     end
 
-    subgraph Z3["Trust Zone 3: Desktop Bridge Node (本地私钥/Cookie 边界)"]
+    subgraph Z3["Trust Zone 3: Desktop Bridge Node (本地私钥/Cookie 物理隔离边界)"]
         KEYCHAIN["OS Keychain / Vault<br/>(Cookie / API Key / 私钥永不上传 Hub)"]
-        LOCAL_ADP["Local Browser/CLI Adapters & Local Files<br/>(仅暴露用户显式勾选的 Bot/目录)"]
+        LOCAL_ADP["Local Browser/CLI Adapters & Local Files<br/>(仅暴露显式勾选的 Bot/目录)"]
     end
 
     subgraph Z4["Trust Zone 4: Third-Party Providers & External Systems"]
@@ -54,170 +51,176 @@ flowchart TB
         MULTICA["Multica MCP (Streamable HTTP + OAuth)<br/>研发项目/Issue/拆解/PR 权威系统"]
     end
 
-    IOS & WEB & DESK_UI <-->|"TLS 1.3 + Short-Lived Token + Nonce/Seq"| GATE
-    GATE --> EVENT
+    IOS & WEB & DESK_UI <-->|"TLS 1.3 + Short Token(<=15m) + HMAC/Ed25519 + 64-Window"| GATE
+    GATE --> STOR
     GATE --> DIR
     GATE --> DEC
     Z2 <-->|"mTLS / 短期桥接凭证 (离线排队或显式失败)"| LOCAL_ADP
     KEYCHAIN --- LOCAL_ADP
     DIR -.->|"官方 API / 经桥接执行"| PROVIDERS
-    DEC <-->|"用户审批后幂等提交 / 仅拉取权威状态"| MULTICA
+    DEC <-->|"审批后双幂等键提交 / 只读同步权威状态"| MULTICA
 ```
 
-### 2.2 增量事件同步游标与移动端轻负载协议
+### 2.2 移动端轻负载增量游标协议与三组最小存储抽象（暂缓 SQL/DB 选型）
 
-为兼顾 iOS/Android/Web 达到 Telegram 级聊天体验（冷启动快、弱网低流量、未读角标准确、附件按需加载），协议定义于 `src/shared/hub/types.ts`：
-
-- **冷启动/列表轻投影（`LightweightConversationPreview`）**：仅返回 `conversationId`、`kind`、`title`、`lastSeq`、末条预览、`unreadCount`、`unreadMentionCount`、`pinned`、`activeRunCount`、`pendingApprovalCount`、`linkedExternalTaskCount`，不拉取完整历史。
-- **增量游标拉取（`SyncCursorRequest` / `SyncCursorResponse`）**：
-  - 客户端携带 `afterHubSeq`、`conversationIds?`、`limit` 与 `lightweightMedia: true`（媒体/附件仅传 `Artifact` 元数据与安全引用 URI，按需点击下载）。
-  - 服务端返回有序事件切片 `events[]`、`nextHubSeq`、`latestHubSeq`、`hasMore` 及更新后的 `watermarks[]`（`ConversationReadWatermark`：多端已读/送达水位实时对齐）。
-  - 若客户端离线过久导致 `afterHubSeq` 早于日志保留窗，返回 `requiresFullResync: true` 触发受控快照重同步。
-- **桌面离线时的本地节点降级**：当目标 Bot 仅绑定于某台离线的 `Desktop Bridge Node` 时，Hub 明确区分三种策略：进入受控离线排队（带 TTL）、明确返回 `node_offline` 错误原因，或由用户/策略路由至另一台已授权在线节点；绝不伪造已送达。
-
-### 2.3 离线队列、乱序、重放与冲突恢复
-
-1. **发送幂等**：客户端生成全局唯一 `idempotencyKey`，保留 `OutboxStore` 的 `claim -> ack -> release` 状态机语义（已 ACK 永不重发，未确认中断转为 `paused` 等待确认）。
-2. **乱序收敛**：所有消息与状态变更由 Hub 分配权威单调 `hubSeq` 与 `conversationSeq`；客户端按 `conversationSeq` 排序渲染，忽略重复 `eventId`。
-3. **离线编辑/撤回冲突（已由 `resolveOfflineMutationConflict` 实现并单测）**：
-   - `idempotencyKey` 重复 -> 幂等返回 `deduplicated`。
-   - **Tombstone-Wins（撤回优先）**：若消息已在服务端被撤回/删除，任何离线延迟到达的编辑均返回 `rejected_tombstoned`，绝不“复活”已删除正文。
-   - **Optimistic Version CAS**：离线编辑必须携带 `baseVersion`；若与服务端当前 `version` 不一致，明确返回 `conflict_version_mismatch` 及 `serverText`，交由客户端合并或提示用户，禁止静默 Last-Write-Wins 覆盖。
-
-### 2.4 存储引擎选型明确暂缓（符合 `Lthero` 要求）
-
-> **重要边界**：本阶段**暂不做 SQL/数据库选型**（不在 P0/P1 绑定 PostgreSQL/SQLite 或引入重型外部数据库服务）。所有持久化交互均收敛于 `src/shared/hub/types.ts` 中的抽象接口 `HubEventStoreContract`（`appendEvent` / `readEventsSince` / `getLatestHubSeq`），P0/P1 仅以轻量内存/合成数据集完成协议、并发与安全验证，待架构评审后再独立评估持久存储后端。
+1. **移动端 Telegram 级轻负载同步（`src/shared/hub/types.ts`）**：
+   - `LightweightConversationPreview` 驱动冷启动会话列表（仅含末条预览、未读/提及角标、`boardroomMode`、在途运行/审批/外链任务计数）。
+   - `SyncCursorRequest` / `SyncCursorResponse` 使用**绑定主体的不透明游标 `OpaqueSyncCursor`**（消除连续全局 `hubSeq` 泄露隐藏房间事件量的侧信道），默认 `lightweightMedia: true` 按需加载附件，并随包同步 `ConversationReadWatermark`。
+2. **三组最小存储抽象（DEC-105 C — 仍暂不做 SQL/数据库选型）**：
+   - 遵循 `Lthero` 要求，P0/P1 不绑定 PostgreSQL/SQLite 或引入重型外部服务，但收口为三组清晰抽象接口以支撑 PR #5 集成安全放行条件：
+     1. **`EventLogStore`**：`readEventsForPrincipal(principal, request)` 将租户/账号/成员权限下推至查询层，返回绑定主体的不透明游标，事件元数据仅含 `contentRef`。
+     2. **`ErasableContentStore`**：独立存放加密正文槽，支持 `eraseContent(contentRef)` 物理删除，与 Append-Only 事件日志天然解耦。
+     3. **`SecurityStateStore`**：以原子持久化保证设备注册、吊销列表、一次性 `PairingTicket`、Refresh 轮换状态与防重放滑窗在**进程重启后不丢失**。
 
 ---
 
-## 3. Hub 同步安全架构与威胁模型（发布阻断项 / Release Blocker）
+## 3. Hub 同步安全架构与威胁模型（发布阻断项 / Release Blocker — Overview rev 6）
 
-> **发布阻断原则（Project Overview rev 6）**：**严禁“先公开暴露服务、再补安全”**。以下每一条安全控制均为独立 Hub 上线前的硬性发布阻断门禁，已在 `src/shared/hub/syncSecurityGuard.ts` 中形式化实现，并在 `src/shared/hub/syncSecurityGuard.test.ts` 中完成独立负面验证。
+> **发布阻断原则**：**严禁“先公开暴露服务、再补安全”**。以下控制已完整落地于 `src/shared/hub/syncSecurityGuard.ts` 并经 `syncSecurityGuard.test.ts` 独立负向验证，与 PR #5（`RHEA-622`）及 PR #8（`RHEA-624`）全链路对齐。
 
 ### 3.1 STRIDE 威胁模型与强制控制矩阵
 
-| 威胁类别 | 典型攻击/失效场景 | 强制安全控制（契约与实现） | 独立负面测试覆盖 |
+| 威胁类别 | 典型攻击/失效场景 | 强制安全控制（`syncSecurityGuard.ts`） | 独立负面测试覆盖 |
 |---|---|---|---|
-| **传输窃听/中间人 (Information Disclosure)** | 自部署 Hub 误以明文 HTTP/WS 暴露至局域网或公网 | 强制 `TLS 1.3`（`HubTransportContext.isTls === true`）；仅严格本机 loopback（`127.0.0.1`/`::1`）允许开发态非 TLS，非 loopback 明文请求一律硬拒绝（`tls_required_for_non_loopback`）。 | `syncSecurityGuard.test.ts`（拒绝非 TLS 远程请求） |
-| **凭证泄露与长期滥用 (Spoofing)** | 长期静态 Bearer Token 泄露后被无限期利用，或跨设备盗用 | 禁止长期静态同步令牌；使用绑定单设备与单账号的**短期会话凭证**（`ShortLivedSessionCredential`，默认 TTL <= 15 分钟并支持轮换），强校验 `credential.deviceId === envelope.deviceId`、过期与吊销状态。 | `syncSecurityGuard.test.ts`（拒绝过期凭证、吊销凭证、跨设备盗用） |
-| **重放攻击与乱序注入 (Tampering / Replay)** | 攻击者截获合法同步包并重放，或伪造过期/乱序请求 | 每个请求包（`SignedSyncEnvelope`）强制校验三重防重放：(1) 时间戳偏移窗 `<= 60s`（`replay_timestamp_skew`）；(2) 单次 Nonce 去重（`replay_nonce_reused`）；(3) 每设备严格单调递增 `clientSeq`（`replay_seq_regression`）。 | `syncSecurityGuard.test.ts`（覆盖 Nonce 重放、时钟偏移、序号回退） |
-| **越权访问与横向移动 (Elevation of Privilege)** | 合法设备尝试读取未授权房间、调用受限工具、下载私密附件或访问他人账号 | **服务端五维细粒度授权（Default Deny）**：每次请求在服务端校验 `room`（`allowedConversationIds`）、`account`（`allowedAccountIds`）、`device`（`allowedDeviceIds`）、`tool`（`allowedToolNames`）、`attachment`（`allowedArtifactIds`），并强制 `credential.accountId === envelope.accountId` 杜绝跨账号泄漏。 | `syncSecurityGuard.test.ts`（5 维越权全拒绝 + 跨账号拒绝） |
-| **设备丢失或桌面被控 (Repudiation / Compromise)** | 手机丢失或旧笔记本退役，原凭证仍存活 | **即时原子撤销（`revokeDeviceAndCredentials`）**：标记设备 `revokedAtMs`、置为离线、立即清空其 `exposedBotIds`（切断本地桥接能力）并同步吊销该设备名下全部未过期短期会话凭证。 | `syncSecurityGuard.test.ts`（模拟设备丢失并验证所有旧凭证瞬间失效） |
-| **密钥与私聊外泄 (Privacy Boundary)** | 同步模块误将浏览器 Cookie、API Key、OAuth Refresh Token 或本地私密文件上传至 Hub | **本地优先硬边界**：所有平台登录态/Cookie/密钥仅存储于本机 OS Keychain（复用 `credentialVault.ts` + `mobileSyncCrypto.ts` 的 AES-256-GCM 封装），严禁写入 `HubEvent` 或同步载荷；所有审计日志与摘要强制经 `redactSecretsInText` 脱敏。 | `syncSecurityGuard.test.ts` + `delegationGuard.test.ts`（密文脱敏验证） |
-| **滥用与拒绝服务 (DoS)** | 异常客户端或恶意脚本高频刷同步/委派接口 | 每设备滑动窗口限流（`rate_limit_exceeded`）+ 跨 Bot 委派深度/跳数/轮数/Token 预算熔断。 | `syncSecurityGuard.test.ts`（超限拒绝） |
-
-### 3.2 发布阻断检查清单（Release Gate）
-
-1. [x] 契约层强制非 loopback 拒绝明文传输（无 TLS 不启动公网监听）
-2. [x] 短期会话凭证 + 设备强绑定 + 过期/撤销即时拦截
-3. [x] 三重防重放（Nonce + 时间窗 + 单调 `clientSeq`）
-4. [x] 服务端五维资源授权（room / account / device / tool / attachment）与跨账号隔离
-5. [x] 设备丢失一键撤销（同步废止设备、桥接 Bot 与全部会话凭证）
-6. [x] 审计日志自动脱敏与滑动窗口限流
-7. [ ] Stage 2 运行时实现接入 mTLS/TLS 证书校验与 OS Keychain 集成测试（阻塞公网部署）
+| **未认证探测与暴力破解 (DoS / Enumeration)** | 攻击者向公网 Hub 枚举有效 `deviceId` 或暴力探测令牌 | **前置 IP/连接限流**先于设备/凭证查询执行（超限返回 `429`）；设备不存在、令牌无效、设备-凭证不匹配、公钥指纹不匹配、验签失败均对外返回**统一模糊 `401 authentication_failed`**，彻底消除设备 ID 枚举预言机。 | `syncSecurityGuard.test.ts`（前置限流 + 统一 401 防枚举） |
+| **传输窃听与协议降级 (Information Disclosure)** | 明文 HTTP/WS 暴露公网，或中间人降级至 TLS 1.2 | 非 loopback 请求硬性校验 `transport.isTls === true && transport.tlsVersion === '1.3'`（`tls_required_for_non_loopback` / `tls_version_unsupported`）。 | `syncSecurityGuard.test.ts`（拒绝明文及 TLS 1.2 降级） |
+| **超长凭证与报文篡改 (Spoofing / Tampering)** | 颁发超长有效令牌、伪造/篡改同步报文或跨设备盗用 Token | 强制校验 `expiresAtMs - issuedAtMs <= 15m`（`credential_ttl_exceeded`）；核对 `RegisteredDevice` 与凭证的 `(tenantId, accountId, principalId, deviceId, publicKeyFingerprint)` 五元组一致；校验 `sha256Hex(payloadBody) === payloadHash` 与 HMAC-SHA256/Ed25519 整包签名。 | `syncSecurityGuard.test.ts`（拒绝超长 TTL、篡改载荷、错误签名/指纹） |
+| **重放攻击 vs 移动端并发乱序 (Replay / Availability)** | 截获重放合法报文；或严格全局单调 `clientSeq` 误杀手机 HTTP/2 并发请求 | 60s 时钟偏移窗 + 单次 Nonce 去重 + **64 宽滑动窗口位图（`checkAndAdvanceReplayWindow`）**：放行合法并发乱序（`seq=12` 先于 `seq=11` 到达），拦截重复 `seq`（`replay_seq_duplicate`）与窗外过期序号（`replay_seq_out_of_window`）。 | `syncSecurityGuard.test.ts`（验证并发乱序放行 + 重放/窗外拒绝） |
+| **越权、退房滞留与附件绕过 (Elevation of Privilege)** | 只读手机越权写/审批；成员退房后 15 分钟内仍拉取消息；无权用户跨 Agent 调工具或下载已撤回消息附件 | **二维实时授权（资源 ACL × 动作 `envelope.action`）**：(1) 校验 `allowedActions` 与 per-resource 动作权限；(2) `room` 实时查 `liveRoomMembers`（退房即时 `room_membership_revoked`，不等 15m TTL）；(3) `tool` 强制联合校验 `agentId:toolName`；(4) `attachment` 联检 `artifact.tenantId/accountId`、`parentMessageRetracted` 与父房间实时成员；(5) 能力协商（如 `hub-cursor-v1`）**绝不授予任何资源访问权**。 | `syncSecurityGuard.test.ts`（2D 动作越权、即时退房、agent+tool 联检、附件父消息联检） |
+| **弱网 Refresh 自毁与令牌重用盗号 (Spoofing / Availability)** | 移动端弱网刷新丢包重试触发误吊销；或旧 Refresh Token 被盗重放 | 一次性 `PairingTicket` 消费防重用；`evaluateRefreshTokenRotation` 为已轮换 Refresh Token 提供**同设备公钥证明下 15s 幂等宽限窗**（解决弱网重试），窗外或跨设备重放即判定 `refresh_token_reused` 并触发全设备吊销。 | `syncSecurityGuard.test.ts`（一次性配对票 + 15s 宽限幂等 + 窗外重用触发吊销） |
+| **设备丢失残留活跃连接 (Compromise)** | 手机丢失后旧 WSS/SSE 长连接或 Desktop Bridge 仍在运行 | `revokeDeviceAndCredentials` 同步吊销设备、清空 `exposedBotIds`、作废全部短期凭证与 Refresh Token，并产出 `DeviceRevocationEffect`（含 `session.revoked` 广播事件、切断全部 WSS/SSE 流、中止在途 Desktop Bridge 运行指令）。 | `syncSecurityGuard.test.ts`（全量撤销 + 断流事件验证） |
+| **审计脱敏绕过与离线越权篡改 (Privacy / Tampering)** | 自由文本 `rawSummary` 截断漏脱敏（如 Google `OSID`/`__Secure-1PSID`）；非作者离线撤回他人消息或在撤权后借冲突包窥探 `serverText` | 彻底移除 `rawSummary`，采用**严格白名单结构化 `SyncSecurityAuditRecord`**（仅留 ID/状态/SHA-256 Token 前缀）；`resolveOfflineMutationConflict` 先验目标归属与作者/管理员权限，且仅在 `actorStillCanRead === true` 时返回冲突 `serverText`。 | `syncSecurityGuard.test.ts`（白名单审计验证 + 离线归属/权限/脱敏冲突测试） |
 
 ---
 
 ## 4. BotArk vs Multica 权责矩阵与终局闭环（Overview rev 5）
 
-### 4.1 权责边界矩阵
-
-| 能力维度 | BotArk 职责（统一交互与 AI 董事会入口） | Multica 职责（研发执行与交付权威系统） | 严禁越界红线 |
+| 能力维度 | BotArk 职责（统一交互与 AI 董事会入口） | Multica 职责（研发执行与交付权威系统） | 红线边界 |
 |---|---|---|---|
-| **多 Bot 讨论与异议保留** | 统一私聊/群聊/董事会会话；保留各 Bot 独立身份、风格与反对意见（`DecisionDissentRecord`）及消息溯源。 | 不参与前置自由讨论。 | BotArk 不得抹平 Bot 身份或伪装其他 Bot 发言。 |
-| **决策收敛与版本化** | 维护可编辑、版本化的 `DecisionDocument` / `DecisionRevision`（背景、目标、决定、范围/非目标、需求、技术约束、验收标准、风险、依赖、待决事项、`contentHash`）。 | 仅接收用户明确批准的指定版本 Brief 或文档链接作为单一需求事实源。 | 未经人类明确审批，严禁把完整私聊或草稿自动发往 Multica。 |
-| **任务提交与防重** | 用户批准后，通过标准 Multica MCP（复用 `src/main/mcp/hub.ts`）以确定性 `idempotencyKey` 提交，记录 `ExternalTaskRef`。 | 创建/关联权威 Issue、Project、Squad 与依赖。 | 严禁无幂等键盲目重试导致重复建单与范围漂移。 |
-| **任务拆解、调度与代码执行** | **不负责**。仅展示只读任务卡片（`ExternalTaskRef`）与深链接。 | 自主拆分 Sub-Issue、Agent 调度、代码开发、PR、CI 测试、评审与交付。 | **严禁在 BotArk 复刻项目管理系统、任务调度器或代码执行平台。** |
-| **状态同步与结果回传** | 按需拉取高价值变更（权威状态、里程碑、PR/产物、需人工拍板的阻塞、最终结果摘要与验收证据），回传原聊天并提供深链接。 | 作为状态唯一权威源（SSOT）。 | BotArk **严禁伪造 `done` 状态**；不刷屏推送底层执行日志。 |
-
-### 4.2 终局体验端到端数据流
+| **多 Bot 讨论与异议保留** | 统一 `dm`/`group` 会话（开启 `boardroomMode`）；保留各 Bot 独立身份、引用溯源与异议（`DecisionDissentRecord`）。 | 不参与前置讨论。 | 不得抹平 Bot 身份或伪装发言。 |
+| **决策收敛与版本化** | 维护可编辑版本化 `DecisionDocument` / `DecisionRevision`（SHA-256 `contentHash`）。 | 仅接收人类明确批准版本的 Brief 或文档链接。 | 未经审批严禁发送完整私聊或草稿。 |
+| **幂等提交与变更分流（DEC-104 C）** | 复用 `src/main/mcp/hub.ts` 以双幂等键提交：建单 `create:${docId}:${projectId}`；未关单变更 `amend:${externalTaskId}:rev${n}`；已关单（`done`/`cancelled`）引导新建关联 `follow_up` Issue。 | 创建/管理权威 Issue、拆分子任务、调度 Agent、代码/PR/CI/评审。 | **严禁在 BotArk 复刻调度器/执行平台**；严禁重试误建重复 Issue。 |
+| **权威状态回传** | 只读展示 `ExternalTaskRef`（权威状态、里程碑、PR/产物、需人类决定的阻塞、验收摘要 + 深链接）。 | 状态唯一权威源（SSOT）。 | **严禁 BotArk 伪造 `done` 状态**；不刷屏底层日志。 |
 
 ```mermaid
 sequenceDiagram
     actor User as Lthero (用户)
-    participant Chat as BotArk 统一聊天 / AI 董事会
-    participant Doc as DecisionDocument (版本化决策稿)
+    participant Chat as BotArk 统一聊天 (boardroomMode=true)
+    participant Doc as DecisionDocument (SHA-256 Revision)
     participant Gate as 人类审批门禁
     participant MCP as Multica MCP (Streamable HTTP + OAuth)
     participant Multica as Multica 研发平台
 
-    User->>Chat: 发起讨论 (Dot / Grok / Muse / Gemini 保留各自身份)
-    Chat-->>User: 多方观点、引用溯源与异议 (DecisionDissentRecord)
-    User->>Doc: 收敛生成可编辑 DecisionRevision (含 contentHash)
-    User->>Gate: 明确批准 rev N + 指定目标项目/小队 + 最小分享范围 (brief_only)
-    Gate->>MCP: 幂等提交 (idempotencyKey = docId:revN:projectId)
-    MCP->>Multica: 创建/关联权威 Issue (单一事实源)
-    Multica-->>MCP: 返回 externalTaskId + externalIdentifier + deepLinkUrl
-    MCP-->>Chat: 插入 ExternalTaskRef 卡片 (仅绑定已批准版本)
-    Note over Multica: Multica 自主拆解 / 编码 / PR / 测试 / 评审
-    Multica-->>MCP: 权威状态变更 / 阻塞需人类决策 / 交付物 PR / 验收证据
-    MCP-->>Chat: 回传高价值进度与最终摘要 + Multica 深链接 (不伪造状态)
+    User->>Chat: 多 Bot 讨论 (Dot / Grok / Muse / Gemini 保留独立身份)
+    Chat-->>User: 观点对比、引用溯源与异议 (DecisionDissentRecord)
+    User->>Doc: 收敛生成可编辑 DecisionRevision (SHA-256 contentHash)
+    User->>Gate: 明确批准 rev N + 目标项目 + 最小范围 (brief_only)
+    Gate->>MCP: 幂等提交 (createIdempotencyKey = create:docId:projectId)
+    MCP->>Multica: 创建/关联权威 Issue
+    Multica-->>MCP: 返回 externalTaskId + deepLinkUrl
+    MCP-->>Chat: 插入 ExternalTaskRef 卡片
+    Note over Multica: Multica 自主拆解 / 开发 / PR / CI / 评审
+    Multica-->>MCP: 权威状态 / 阻塞 / PR产物 / 验收证据
+    MCP-->>Chat: 回传高价值摘要 + 深链接 (若后续修改且已关单则分流新建 follow_up)
 ```
 
 ---
 
-## 5. Bot 好友通讯录与跨 Bot 私聊委派协议
+## 5. Bot 好友通讯录与跨 Bot 私聊委派协议（`src/shared/hub/delegationGuard.ts`）
 
-### 5.1 从 Grok-Only `dispatchServer` 升级为多平台受权目录
+### 5.1 对齐 PR #2 能力矩阵与防绕过护栏
 
-现有 `src/main/mcp/dispatchServer.ts` 已具备高质量的安全底座（多 Token、分类策略、Decision Inbox 审批、脱敏审计、`ActiveRunsRegistry`），但绑定了 `dispatchGrok.ts` 的 `{ accountId, agentId }` 结构。升级路径：
+1. **能力声明对齐（PR #2 `src/adapters/capabilities.ts`）**：
+   - `BotDirectoryEntry` 强制携带 `adapterCapabilities: AdapterCapabilitySnapshot`（`returnsStableSessionId`、`isolatedDelegation`、`refusesRoomFrame`、`attachments`、`mcpClientNative`）与 `isReadOnly`。传输属性 `mcpClientNative` 从 `BotCapabilityTag` 剥离。
+   - **主线程污染硬拦截**：对 `isolatedDelegation === 'none'` 的平台（如 `dot`/`cue`/`ds-bot`/`orca`/`today`），默认拒绝作为委派目标（`target_lacks_isolated_delegation`）；仅当显式声明 `allowPrimaryThreadPollution: true` 时放行至**强制人类审批**。
+2. **封堵全部 4 处委派护栏绕过**：
+   - **向下裁剪预算**：`resolveDelegationBudget` 强制 `Math.min(serverCeiling, requested)`，调用方只能收紧、绝不能抬高深度/跳数/Token 预算。
+   - **服务端权威链路与扇出防爆**：由 Hub 服务端维护 `chainHopCountByCorrelationId` 与 `serverTraceByCorrelationId`，即使并行扇出深度为 1 也能精确熔断 `maxTotalHops`；`verifiedHumanTurnTrigger` 与 `serverSensitivityLevel` 由服务端派生，不信任客户端自报。
+   - **鉴权后主体绑定幂等**：先完成租户/账号/目录鉴权，再按 `(tenantId, accountId, callerId, requestId)` 查询幂等表，杜绝已撤权 Bot 或他人撞 `requestId` 窃取缓存回复。
+   - **Artifact ACL 联检 + SHA-256 指纹**：校验每个请求附件的租户/账号/`parentMessageRetracted`/`acl`/`parentMessageAcl`；所有 `taskFingerprint` 与 `auditId` 统一使用 FIPS 180-4 SHA-256。
+3. **受限信任租约（Scoped Trust Lease，DEC-103 C）**：
+   - 取代无约束配对免审：仅当满足 `(tenantId, accountId, callerBotId, targetBotId, conversationId)` 精确匹配、**纯指令无摘录无附件**（`excerpts=0 && artifacts=0`）、**目标为只读（`isReadOnly=true`）**、**服务端确认本轮为人类显式触发**、普通敏感度且租约 `TTL <= 7d` 时，方允许免审；否则一律 `require_approval` 防间接提示词注入外泄。
 
-1. **统一目录模型（`BotDirectoryEntry`）**：以稳定 `botId` 为主键，显式包含 `platformId`、`accountId`、`accountLabel`（**彻底区分同名不同账号，如两个名为 `Grok` 的工作/私人账号**）、`model`/`modelVersion`、`onlineStatus`、`capabilities[]`（`search/design/coding/analysis/execution/reasoning/multimodal/mcp_native`）、`groups[]`、`enabled`、`acceptsDelegation` 与 `visibilityPolicy`。
-2. **防枚举原则**：`filterVisibleBots` 对 Bot 调用方仅返回其明确在 `allowedCallerBotIds` 内且启用接单的 Bot；对未授权存在 Bot 与不存在 Bot 返回**完全一致的模糊错误码** `target_not_found_or_unauthorized`，防止枚举私人账号。
+### 5.2 标准 MCP 工具契约与可选外部桥接边界（Telegram Bot-to-Bot）
 
-### 5.2 委派协议与标准 MCP 工具契约
+- 标准 MCP 工具：`list_friend_bots`（`read`）、`delegate_to_bot`（`send`）、`get_delegation_status`（`read`）、`cancel_delegation`（`manage`）、`followup_delegation`（`send`）。
+- **Telegram 官方 Bot-to-Bot 边界声明**：Telegram 官方 Bot-to-Bot（`https://core.telegram.org/api/bots/bot-to-bot`）在本架构中**仅作为未来可选的外部客户端/桥接调研方向**；不可假设 Dot/Muse/Grok/Gemini 官方身份支持 Telegram，绝不将用户私聊迁移给第三方平台，**独立自部署 BotArk Hub 始终是唯一核心**。
 
-| MCP 工具名 | 策略分类 | 输入关键字段 | 行为与保证 |
+---
+
+## 6. 跨 PR 唯一权威枚举与错误码映射表（SSOT 对齐 PR #1 / #2 / #5 / #7 / #8）
+
+Stage 2 合并与联调统一以 `src/shared/hub/types.ts` + `src/adapters/capabilities.ts` 为单一事实源（SSOT）：
+
+### 6.1 `BotCapabilityTag` 映射
+
+| PR #6 SSOT (`src/shared/hub/types.ts`) | PR #1 (`botDelegation/types.ts`) | PR #7 (`components/hub/types.ts`) | 说明 |
 |---|---|---|---|
-| `list_friend_bots` | `read` | `capability?`, `group?` | 仅返回当前主叫方受权可见的 `BotDirectoryEntry` 子集（不含内部凭据与未授权账号）。 |
-| `delegate_to_bot` | `send` | `request_id`, `correlation_id`, `target_bot_id`, `mode` (`sync\|async\|parallel_compare`), `instruction`, `authorized_excerpt_ids?`, `authorized_artifact_ids?`, `sensitivity_level` | 经 `evaluateDelegationGuard` 校验后，在**独立可追踪 `delegationConversationId`** 执行；支持同步等待、异步轮询与多 Bot 并行比较；绝不污染已有私聊或自动建公开群；返回带 `DelegationProvenance`（不可伪装目标 Bot 身份）的摘要与可展开原文。 |
-| `get_delegation_status` | `read` | `request_id` | 查询进度、部分成功结果、失败原因或待审批状态（仅创建方/同源会话可见）。 |
-| `cancel_delegation` | `manage` | `request_id` | 通过 `AbortSignal` 取消在途委派并清理运行态。 |
-| `followup_delegation` | `send` | `request_id`, `parent_request_id`, `instruction` | 在原 `delegationConversationId` 上续问，计入 `roundNumber` 护栏上限。 |
+| `search`, `design`, `coding`, `analysis`, `execution` | 同名 1:1 | 同名 1:1 | 5 个核心通用能力标签 |
+| `reasoning`, `writing`, `multimodal`, `planning` | `writing`, `multimodal`, `planning`（PR #1 `memory` 归入会话属性） | 归类到扩展标签显示 | 统一移除传输字段 `mcp_native`（改由 `adapterCapabilities.mcpClientNative` 表达） |
 
-### 5.3 防循环互问护栏与最小上下文裁剪（`src/shared/hub/delegationGuard.ts`）
+### 6.2 `DelegationStatus` 映射
 
-- **环路检测**：禁止自委派（`self_delegation_forbidden`）；基于 `trace[]` 祖先链拦截任意 2 节点或 N 节点环路（`Dot -> Grok -> Muse -> Dot` -> `cycle_detected`）；拦截同链内重复语义派单（`duplicate_hop_in_chain`）。
-- **多层熔断**：默认 `maxDepth = 3`（对齐 `peersync/bot-guardrails.ts:16`）、`maxTotalHops = 8`、`maxRoundsPerChain = 6`、`maxTokensPerRequest = 4000`。
-- **幂等去重**：相同 `request_id` + 相同任务指纹 -> 返回 `deduplicated`（确保消息只发一次）；相同 `request_id` + 不同载荷 -> 拒绝 `idempotency_conflict`。
-- **最小授权上下文**：默认不转发任何历史摘录；仅放行 `authorizedExcerptIds` 显式白名单内的摘录并强制脱敏密文（`redactSecretsInText`），超出字符/附件预算部分安全裁剪并在 `DelegationAuditRecord` 记录。
-- **审批策略**：首次向新接收方委派（`requireApprovalForNewCallers`）、敏感/跨工作区上下文、或非用户显式请求的自主转发，均触发 `require_approval` 进入 Decision Inbox 审批。
+| PR #6 SSOT (`src/shared/hub/types.ts`) | PR #1 (`botDelegation/types.ts`) | PR #7 (`components/hub/types.ts`) |
+|---|---|---|
+| `pending_approval` | `pending_approval` | `needs_approval`（Stage 2 适配层映射） |
+| `queued` / `running` / `completed` / `failed` / `cancelled` | 同名 1:1 | `running` / `completed` / `failed` / `cancelled` |
+| `partial` | `ParallelBatchStatus: partial_success` | `partial` |
+| `timed_out` / `blocked` | `timed_out` / `denied` / `rejected` | `failed`（附 `errorCode` 细分） |
 
-### 5.4 可选外部桥接调研边界：Telegram Bot-to-Bot
+### 6.3 上下文排除原因映射（`ContextExclusionReasonCode` ↔ PR #7）
 
-> **明确边界声明**：Telegram 官方 Bot-to-Bot 机制（`https://core.telegram.org/api/bots/bot-to-bot`）在本架构中**仅作为未来可选的外部客户端/桥接调研方向**，而非核心消息底座：
-> 1. **不可假设第三方官方 Bot 支持 Telegram**：Dot、Muse、Grok、Gemini 等官方身份与会话协议各异，不能假设它们原生支持 Telegram Bot-to-Bot 或外部 MCP 自动互通；不支持原生 MCP/工具的平台只能走合规显式桥接或清晰声明降级限制。
-> 2. **绝不将用户私聊迁移至第三方平台**：用户聊天历史、身份目录、权限审计与决策稿必须留在用户自主可控的**独立 BotArk Hub** 中，独立 Hub 始终是唯一核心。
-
----
-
-## 6. 旧客户端与现有本地存储迁移策略
-
-### 6.1 分阶段渐进迁移（零数据丢失、可回滚）
-
-1. **Phase A（只读契约引入 — 本 PR）**：合入 `src/shared/hub/` 契约与纯算法模块，不改动现有 `botStore.ts` / `roomStore.ts` / `mobileSyncServer.ts`。
-2. **Phase B（本地适配层与影子写入 — Stage 2）**：
-   - 将 `bothub-workspace-v1:bot:<botId>`（DM）与 `roomShardKey`（`CollabRoom`）通过只读迁移器映射为统一的 `Conversation`（`kind: 'dm' | 'group'`）+ 单调 `seq` 消息流；原 `localStorage` 数据保留只读备份，支持一键回退。
-   - `OutboxStore`（`botark-outbox.json`）升级键值为 `(conversationId, recipientId)`，保留既有未发送队列与 `acknowledged` 防双发标记。
-3. **Phase C（旧 MobileSync 客户端兼容）**：
-   - 沿用 `src/shared/mobileSync.ts` 的能力协商机制（如新增 `hub-cursor-v1` 能力标志）：新版 iOS/Android 客户端走增量 `SyncCursorRequest`；未升级的旧版 iOS 客户端继续通过兼容投影层消费 `MobileWorkspaceSnapshot`（只降级不崩溃）。
-
-### 6.2 迁移风险与缓解
-
-| 风险 | 缓解措施 |
+| PR #6 SSOT (`ContextExclusionReasonCode`) | PR #7 (`ContextExcludedReason`) |
 |---|---|
-| `localStorage` 历史配额裁剪导致旧 `RoomMember.cursor` 偏移 | 迁移时以最后一轮有效消息 ID 锚定 `BotConversationCursor.lastProcessedMessageId`；若无法匹配则保守将 `lastProcessedSeq = 0` 触发一次安全重建，确保不漏消息。 |
-| 旧版 Mobile 客户端直接连入新 Hub | 严格能力协商，未声明 `hub-cursor-v1` 的客户端回退至兼容投影端点或提示升级，绝不发送无法解码的新枚举。 |
-| 桌面本地凭据在启用 Hub 后被意外同步 | 序列化白名单机制：仅 `HubEvent` 声明字段可离开桌面，浏览器 Partition / Keychain / Cookie 物理隔离于 `Desktop Bridge Node`。 |
+| `visibility_acl_denied`, `summary_acl_denied`, `before_participant_join`, `summary_before_participant_join`, `cross_room_memory_blocked` | `permission_denied` |
+| `budget_evicted_to_summary` | `budget_trimmed` |
+| `before_cursor_already_seen`, `memory_already_delivered` | `already_consumed_by_cursor` |
+| `retracted_message`, `memory_expired` | `sensitive_redacted` |
+| `thread_out_of_scope` | `branch_isolated` |
+| 按需 `Artifact` 延迟加载 | `attachment_on_demand` |
+
+### 6.4 同步安全错误码映射（`HubSyncSecurityDenyCode` ↔ PR #8 `SessionAuthErrorCode` / `ReplayErrorCode`）
+
+| PR #6 SSOT (`HubSyncSecurityDenyCode`) | 对外 `PublicSyncErrorCode` | PR #8 (`mobileClient/sessionGuard.ts`) |
+|---|---|---|
+| `device_not_registered` | `authentication_failed` (401) | `unregistered_device` |
+| `device_credential_mismatch` / `device_key_fingerprint_mismatch` | `authentication_failed` (401) | `credential_binding_mismatch` |
+| `device_revoked` | `device_revoked` (401) | `device_revoked` |
+| `credential_expired` | `credential_expired` (401) | `token_expired` |
+| `credential_ttl_exceeded` | `authentication_failed` (401) | `invalid_token_ttl` |
+| `refresh_token_reused` | `refresh_token_reused` (401) | `refresh_token_reused` |
+| `replay_timestamp_skew` | `replay_rejected` (403) | `timestamp_out_of_window` |
+| `replay_nonce_reused` / `replay_seq_duplicate` | `replay_rejected` (403) | `replay_detected` |
+| `replay_seq_out_of_window` | `replay_rejected` (403) | `client_seq_out_of_order` |
+| `room_unauthorized` / `room_membership_revoked` / `action_unauthorized` / `tool_unauthorized` / `attachment_unauthorized` | `forbidden` (403) | `insufficient_scope` |
+| `tls_required_for_non_loopback` / `tls_version_unsupported` | `tls_required` (403) | `plaintext_fallback_forbidden` |
 
 ---
 
-## 7. 多选项权衡与待人类（`Lthero`）拍板的高风险/不可逆决策点
+## 7. 旧客户端与现有存储迁移策略
 
-| 决策编号 | 议题 | 方案 A（推荐） | 方案 B | 风险与可逆性 |
-|---|---|---|---|---|
-| **DEC-101** | **独立 Hub 的公网接入与零信任层** | **推荐 A**：默认仅内网/Tailscale + 强制 TLS 1.3；如需公网访问，要求用户显式启用 Named Cloudflare Tunnel + Access JWT（复用现有 `cloudflareAccess.ts`）或自有反向代理 mTLS，禁止裸公网端口。 | Hub 内置 ACME 自动申请公网证书并直接监听 `0.0.0.0:443`。 | **高风险（公网攻击面，发布阻断项）** — 需 `Lthero` 确认首版自部署网络边界。 |
-| **DEC-102** | **短期会话凭证 TTL 与刷新策略** | **推荐 A**：Access Session Token TTL = 15 分钟 + Refresh 绑定设备公钥指纹（支持设备丢失即时全量吊销）。 | 24 小时会话 Token + 手动撤销。 | **高风险（设备丢失窗口期）** — 方案 A 将泄露暴露窗压缩至分钟级。 |
-| **DEC-103** | **跨 Bot 委派默认审批模式** | **推荐 A**：对新接收方、敏感/跨工作区上下文、非用户显式请求的自主转交强制 `require_approval`；经用户批准的同对（`caller -> target`）常规咨询可记住信任以提升流畅度。 | 每一次跨 Bot 委派均强制人工点击确认。 | **中风险（安全 vs 体验权衡）** — 需 `Lthero` 确认是否允许“同对首次审批后常规咨询免打扰”。 |
-| **DEC-104** | **Multica MCP 提交后需求变更策略** | **推荐 A**：生成新 `DecisionRevision`（rev N+1）并经用户确认后，以评论/受控变更说明同步至已关联的 `ExternalTaskRef`，不自动重复建新 Issue。 | 每次修改决策稿自动关闭旧 Issue 并新建 Issue。 | **中风险（防重复建单与范围漂移）** — 方案 A 保持单一 Issue 连续追溯。 |
-| **DEC-105** | **持久存储引擎选型时机** | **推荐 A**：遵照当前指示暂不做 SQL/DB 选型，Stage 1–2 先通过 `HubEventStoreContract` 与轻量实现验证协议与安全，待多端同步规模明确后再独立 ADR 选型。 | 立即引入 PostgreSQL / Docker Compose。 | **高架构影响** — 延后绑定避免过早引入运维复杂度。 |
+- **Phase A（本 PR）**：合入零侵入共享契约与纯算法模块，不修改现有运行时文件。
+- **Phase B（Stage 2）**：只读迁移器将 `bothub-workspace-v1:bot:<botId>` 与 `roomShardKey` 映射为统一 `Conversation`（保留原 `localStorage` 只读备份支持回退）；无法精确锚定旧 `RoomMember.cursor` 时保守置 `0` 触发一次安全重建。
+- **Phase C（旧 MobileSync 兼容）**：通过能力协商（`hub-cursor-v1`）区分新旧客户端；能力协商仅控制编码降级，**绝不授予资源访问权**。
+
+---
+
+## 8. 多选项权衡与待人类（`Lthero`）确认决策点（含方案 C）
+
+| 决策编号 | 议题 | 方案 A | 方案 B | 方案 C（推荐 ✅） | 风险与可逆性 |
+|---|---|---|---|---|---|
+| **DEC-101** | **独立 Hub 公网接入与零信任层** | 仅绑定 Cloudflare Named Tunnel + Access JWT（缺陷：`cloudflaredTunnel.ts` 依赖 Electron `app`，且 Access 浏览器登录会 302 拦截原生 iOS/Android 后台重连）。 | Hub 内置 ACME 裸监听公网 443。 | **内网/Overlay 起步 + 标准反代解耦零信任层**：Stage 2 默认仅 loopback / 私有 Overlay（Tailscale/WireGuard），严禁裸公网；公网部署以**标准 HTTPS/WSS 反代（Caddy/Nginx 终结 TLS 1.3）+ Hub 自有设备私钥签名/短期凭证鉴权**为主方案，Cloudflare 仅作可选部署模板。 | **高风险（发布阻断项 + 移动端可用性）** — 避免移动端被浏览器 SSO 302 阻断。 |
+| **DEC-102** | **短期会话凭证 TTL 与弱网刷新** | 15m TTL（无刷新宽限窗与实时退房校验，手机切后台易误断连且退房有 15m 滞留窗）。 | 24h 长 Token。 | **15m TTL + 四项前置闭环**：Refresh 轮换与重用全设备吊销 + **15s 同设备公钥证明弱网幂等宽限窗** + 设备密钥指纹签名 + 服务端实时成员与动作权限校验。 | **高风险（安全与弱网体验平衡）** — 已在 `syncSecurityGuard.ts` 契约闭环。 |
+| **DEC-103** | **跨 Bot 委派默认审批策略** | 同对首次审批后无约束免审（高危：恶意网页间接提示词注入可借免审通道外泄摘录或触发写工具）。 | 每一次委派全强制弹窗确认。 | **受限信任租约（Scoped Lease）**：记住信任仅限 `(tenant, account, caller, target, conversationId, instruction_only无摘录无附件, 只读目标, TTL<=7d)` 且须服务端确认本轮为人类显式触发；其余一律强制审批。 | **高风险（防混淆代理人外泄）** — 兼顾高频只读咨询流畅性与安全边界。 |
+| **DEC-104** | **Multica 提交后需求变更策略** | 按 `rev` 生成单一幂等键（缺陷：已关单追加评论不重启执行，且重试可能误建重单）。 | 每次修改自动关闭旧单并新建单。 | **双幂等键 + 生命周期分流**：建单键固定 `create:${docId}:${projectId}`，变更键 `amend:${externalTaskId}:rev${n}`；未关单追加受控变更说明；原单已 `done`/`cancelled` 时引导用户确认新建关联 `follow_up` Issue。 | **中风险（防重复建单与范围漂移）** — 保持单一事实源与清晰审计链。 |
+| **DEC-105** | **持久存储引擎选型时机** | 单一 `HubEventStoreContract` 无安全状态抽象（缺陷：重启后防重放与吊销表清空）。 | 立即引入重型 PostgreSQL 服务。 | **维持暂缓 SQL/DB 选型 + 三组最小存储抽象**：收敛为 `EventLogStore`（主体鉴权下推+不透明游标）+ `ErasableContentStore`（物理擦除）+ `SecurityStateStore`（原子加密落盘防重启失效），待规模明确后再独立选型 DB。 | **高架构影响** — 满足 `Lthero` 暂不选型 DB 要求且满足 PR #5 重启安全门禁。 |
+
+---
+
+## 9. 明确放弃条件（Abandonment Conditions）
+
+出现以下任一实测信号时，立即暂停全量方案并切回最小渐进路径（且第 4 条为公网部署硬阻断）：
+1. **真实 API 缓存证伪**：Gemini / Qwen / Doubao 真实接口实测 `stateless_prefix_rebuild` 缓存命中率 `< 50%` 或 10 轮总计费 Token 降幅 `< 15%`。
+2. **弱网并发同步失稳**：真实手机蜂窝网络 + 并发操作（发消息 + 拉游标 + 切后台 20 分钟恢复）下，短期凭证刷新或防重放导致的误断连/误拒率 `> 1%`。
+3. **公网零信任阻断移动端独立可用**：若选用外部零信任网关导致原生 iOS/Android 无法稳定静默重连与后台拉取，立即切回标准反代 TLS 1.3 + Hub 自有设备密钥签名鉴权。
+4. **安全门禁未 100% 通过 PR #5 集成放行条件**：双租户同名资源、退房即时断流、重启后防重放与吊销持久化、附件继承父消息受众任一项未通过真实隔离集成测试，**严禁进入公网部署阶段**。

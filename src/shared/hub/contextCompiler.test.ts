@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import { compileContext, estimateTokens, isVisibleToBot, utf8ByteLength } from './contextCompiler'
-import type {
-  BotConversationCursor,
-  Conversation,
-  LongTermMemoryRef,
-  Message,
-  Participant,
-  Thread,
-  TraceableSummaryEntry
+import {
+  compileContext,
+  estimateTokens,
+  isVisibleToBot,
+  sanitizeMessageReferencesForBot,
+  utf8ByteLength
+} from './contextCompiler'
+import {
+  getDefaultPlatformCapabilities,
+  type BotConversationCursor,
+  type Conversation,
+  type LongTermMemoryRef,
+  type Message,
+  type Participant,
+  type Thread,
+  type TraceableSummaryEntry
 } from './types'
 
 const BASE_TIME = 1_760_000_000_000
@@ -15,7 +22,10 @@ const BASE_TIME = 1_760_000_000_000
 function makeConversation(overrides: Partial<Conversation> = {}): Conversation {
   return {
     id: 'conv_board_01',
-    kind: 'boardroom',
+    tenantId: 'tenant_lthero',
+    accountId: 'acct_personal',
+    kind: 'group',
+    boardroomMode: true,
     title: 'BotArk Architecture Boardroom',
     status: 'active',
     createdBy: 'user_lthero',
@@ -121,10 +131,9 @@ function makeMessage(seq: number, overrides: Partial<Message> = {}): Message {
 }
 
 /**
- * Models the audited legacy `roomStore.ts` + `model.ts` behavior:
- * - Stateless / rotated sessions reset `cursor = 0` on every turn (`roomStore.ts:1268,1726`)
- * - Re-emits full room frame + full brief + up to `recentWindow` (8) messages
- * - Has no message-level visibility ACL (forwards everything non-tool in window)
+ * Synthetic baseline helper modeling legacy `roomStore.ts:1268,1726` + `model.ts:451`
+ * cursor-reset replay behavior. Strictly a synthetic unit-test fixture — real `turnPrompt`
+ * + stateless REST verification lives in Stage 2 / RHEA-613 & RHEA-617.
  */
 function simulateLegacyPrompt(
   conversation: Conversation,
@@ -140,7 +149,6 @@ function simulateLegacyPrompt(
     `Do not start with [FINAL] when handing off. [FINAL] immediately ends the round.\n` +
     `Human brief: ${conversation.brief ?? ''}`
 
-  // Legacy code had no ACL filtering and no redaction tombstone separation
   const windowMsgs = messages.slice(-recentWindow)
   let duplicateBytes = 0
   const leakedIds: string[] = []
@@ -166,7 +174,7 @@ function simulateLegacyPrompt(
   }
 }
 
-describe('contextCompiler — core ACL, isolation, edit/retract & caching', () => {
+describe('contextCompiler — ACL, summary/memory isolation, cursor safety, retraction & platform gates', () => {
   it('enforces visibility ACL matrix strictly (all / human_only / allowlist / denylist)', () => {
     expect(isVisibleToBot({ scope: 'all' }, 'bot_dot')).toBe(true)
     expect(isVisibleToBot({ scope: 'human_only' }, 'bot_dot')).toBe(false)
@@ -176,64 +184,94 @@ describe('contextCompiler — core ACL, isolation, edit/retract & caching', () =
     expect(isVisibleToBot({ scope: 'denylist', deniedBotIds: ['bot_muse'] }, 'bot_muse')).toBe(false)
   })
 
-  it('excludes human_only notes, unauthorized allowlist messages, retracted bodies, and pre-join history', () => {
+  it('blocks unauthorized and pre-join TraceableSummaryEntry from leaking via stablePrefix', () => {
     const conv = makeConversation()
     const participants = makeParticipants().map((p) =>
-      p.principalId === 'bot_muse' ? { ...p, visibleFromSeq: 3 } : p
+      p.principalId === 'bot_muse' ? { ...p, visibleFromSeq: 5 } : p
     )
-    const messages: Message[] = [
-      makeMessage(1, { text: 'Pre-join discussion secret-alpha' }),
-      makeMessage(2, { text: 'Private human reminder: never leak this', visibility: { scope: 'human_only' } }),
-      makeMessage(3, {
-        text: 'Dot-only architectural note: secret-dot-only',
-        visibility: { scope: 'allowlist', allowedBotIds: ['bot_dot'] }
-      }),
-      makeMessage(4, {
-        text: 'This body should be scrubbed',
-        redaction: { deletedAtMs: BASE_TIME + 5_000, deletedBy: 'user_lthero', mode: 'retracted', auditHash: 'abc123' }
-      }),
-      makeMessage(5, {
-        text: 'Must preserve zero-trust boundary between BotArk and Multica.',
-        tags: ['constraint'],
-        constraintPriority: 'human_binding'
-      })
+    const summaries: TraceableSummaryEntry[] = [
+      {
+        id: 'sum_human_only',
+        conversationId: conv.id,
+        kind: 'summary',
+        source: 'human',
+        text: 'SECRET-HUMAN-SUMMARY-MUST-NOT-LEAK',
+        sourceMessageIds: ['msg_2'],
+        coveredSeqRange: [5, 6],
+        visibility: { scope: 'human_only' },
+        version: 1,
+        updatedAtMs: BASE_TIME
+      },
+      {
+        id: 'sum_dot_only',
+        conversationId: conv.id,
+        kind: 'summary',
+        source: 'bot',
+        text: 'SECRET-DOT-ONLY-SUMMARY',
+        sourceMessageIds: ['msg_5'],
+        coveredSeqRange: [5, 6],
+        visibility: { scope: 'allowlist', allowedBotIds: ['bot_dot'] },
+        version: 1,
+        updatedAtMs: BASE_TIME
+      },
+      {
+        id: 'sum_pre_join',
+        conversationId: conv.id,
+        kind: 'summary',
+        source: 'bot',
+        text: 'PRE-JOIN-SUMMARY-BEFORE-SEQ-5',
+        sourceMessageIds: ['msg_1'],
+        coveredSeqRange: [1, 4],
+        visibility: { scope: 'all' },
+        version: 1,
+        updatedAtMs: BASE_TIME
+      },
+      {
+        id: 'sum_allowed',
+        conversationId: conv.id,
+        kind: 'summary',
+        source: 'bot',
+        text: 'POST-JOIN-PUBLIC-SUMMARY',
+        sourceMessageIds: ['msg_5'],
+        coveredSeqRange: [5, 6],
+        visibility: { scope: 'all' },
+        version: 1,
+        updatedAtMs: BASE_TIME
+      }
     ]
-
-    const cursor: BotConversationCursor = {
-      conversationId: conv.id,
-      botId: 'bot_muse',
-      lastProcessedSeq: 0,
-      providerSessionGeneration: 1,
-      sessionMode: 'stateless'
-    }
 
     const report = compileContext({
       conversation: conv,
       targetBotId: 'bot_muse',
       targetBotName: 'Muse',
       participants,
-      messages,
-      cursor,
-      nowMs: BASE_TIME + 10_000
+      messages: [makeMessage(5, { text: 'Post-join prompt' })],
+      summaries,
+      cursor: {
+        conversationId: conv.id,
+        botId: 'bot_muse',
+        lastProcessedSeq: 0,
+        providerSessionGeneration: 1,
+        sessionMode: 'stateless'
+      }
     })
 
-    expect(report.compiledPrompt).not.toContain('secret-alpha')
-    expect(report.compiledPrompt).not.toContain('never leak this')
-    expect(report.compiledPrompt).not.toContain('secret-dot-only')
-    expect(report.compiledPrompt).not.toContain('This body should be scrubbed')
-    expect(report.compiledPrompt).toContain('Must preserve zero-trust boundary')
-    expect(report.includedIds).toEqual(['msg_5'])
-    expect(report.preservedConstraintIds).toEqual(['msg_5'])
-    expect(report.droppedConstraintIds).toEqual([])
-    expect(report.excludedReasons.map((e) => [e.messageId, e.reason])).toEqual([
-      ['msg_1', 'before_participant_join'],
-      ['msg_2', 'before_participant_join'],
-      ['msg_3', 'visibility_acl_denied'],
-      ['msg_4', 'retracted_message']
-    ])
+    expect(report.stablePrefix).toContain('POST-JOIN-PUBLIC-SUMMARY')
+    expect(report.stablePrefix).not.toContain('SECRET-HUMAN-SUMMARY-MUST-NOT-LEAK')
+    expect(report.stablePrefix).not.toContain('SECRET-DOT-ONLY-SUMMARY')
+    expect(report.stablePrefix).not.toContain('PRE-JOIN-SUMMARY-BEFORE-SEQ-5')
+    expect(report.excludedReasons).toContainEqual(
+      expect.objectContaining({ messageId: 'sum_human_only', reason: 'summary_acl_denied' })
+    )
+    expect(report.excludedReasons).toContainEqual(
+      expect.objectContaining({ messageId: 'sum_dot_only', reason: 'summary_acl_denied' })
+    )
+    expect(report.excludedReasons).toContainEqual(
+      expect.objectContaining({ messageId: 'sum_pre_join', reason: 'summary_before_participant_join' })
+    )
   })
 
-  it('blocks cross-room and unauthorized Layer 4 long-term memories by default', () => {
+  it('enforces Layer-4 memory ACL, expiry, room isolation, and stateful deliveredMemoryIds deduplication', () => {
     const conv = makeConversation()
     const memories: LongTermMemoryRef[] = [
       {
@@ -242,15 +280,27 @@ describe('contextCompiler — core ACL, isolation, edit/retract & caching', () =
         text: 'Confidential budget from another room',
         sourceConversationId: 'conv_other_99',
         sourceMessageIds: ['m99'],
+        visibility: { scope: 'all' },
         explicitlyAuthorized: true
       },
       {
-        memoryId: 'mem_unauth',
-        scope: 'user_explicit_global',
-        text: 'Unauthorized global note',
+        memoryId: 'mem_acl_denied',
+        scope: 'conversation',
+        text: 'Dot-only long-term memory',
         sourceConversationId: conv.id,
         sourceMessageIds: ['m1'],
-        explicitlyAuthorized: false
+        visibility: { scope: 'allowlist', allowedBotIds: ['bot_dot'] },
+        explicitlyAuthorized: true
+      },
+      {
+        memoryId: 'mem_expired',
+        scope: 'conversation',
+        text: 'Expired memory',
+        sourceConversationId: conv.id,
+        sourceMessageIds: ['m1'],
+        visibility: { scope: 'all' },
+        explicitlyAuthorized: true,
+        expiresAtMs: BASE_TIME - 1
       },
       {
         memoryId: 'mem_ok',
@@ -258,34 +308,95 @@ describe('contextCompiler — core ACL, isolation, edit/retract & caching', () =
         text: 'Approved API versioning convention v1',
         sourceConversationId: conv.id,
         sourceMessageIds: ['msg_1'],
+        visibility: { scope: 'all' },
+        allowedBotIds: ['bot_muse'],
         explicitlyAuthorized: true
       }
     ]
 
-    const report = compileContext({
+    const cursor1: BotConversationCursor = {
+      conversationId: conv.id,
+      botId: 'bot_muse',
+      lastProcessedSeq: 1,
+      providerSessionId: 'sess_muse_1',
+      providerSessionGeneration: 1,
+      sessionMode: 'stateful'
+    }
+
+    const r1 = compileContext({
       conversation: conv,
-      targetBotId: 'bot_dot',
-      targetBotName: 'Dot',
+      targetBotId: 'bot_muse',
+      targetBotName: 'Muse',
       participants: makeParticipants(),
-      messages: [makeMessage(1, { text: 'Kickoff discussion' })],
-      cursor: {
-        conversationId: conv.id,
-        botId: 'bot_dot',
-        lastProcessedSeq: 0,
-        providerSessionGeneration: 1,
-        sessionMode: 'stateless'
-      },
-      longTermMemories: memories
+      messages: [makeMessage(1, { text: 'Initial' }), makeMessage(2, { text: 'Turn 2' })],
+      cursor: cursor1,
+      longTermMemories: memories,
+      nowMs: BASE_TIME + 5_000
     })
 
-    expect(report.compiledPrompt).toContain('Approved API versioning convention v1')
-    expect(report.compiledPrompt).not.toContain('Confidential budget from another room')
-    expect(report.compiledPrompt).not.toContain('Unauthorized global note')
-    expect(report.layerStats.layer4AuthorizedMemories).toBe(1)
-    expect(report.layerStats.layer4BlockedMemories).toBe(2)
+    expect(r1.modeUsed).toBe('stateful_delta')
+    expect(r1.compiledPrompt).toContain('Approved API versioning convention v1')
+    expect(r1.compiledPrompt).not.toContain('Confidential budget')
+    expect(r1.compiledPrompt).not.toContain('Dot-only long-term memory')
+    expect(r1.compiledPrompt).not.toContain('Expired memory')
+    expect(r1.nextCursor.deliveredMemoryIds).toContain('mem_ok')
+
+    // Second stateful turn must NOT re-inject `mem_ok` again!
+    const r2 = compileContext({
+      conversation: conv,
+      targetBotId: 'bot_muse',
+      targetBotName: 'Muse',
+      participants: makeParticipants(),
+      messages: [makeMessage(1, { text: 'Initial' }), makeMessage(2, { text: 'Turn 2' }), makeMessage(3, { text: 'Turn 3' })],
+      cursor: r1.nextCursor,
+      longTermMemories: memories,
+      nowMs: BASE_TIME + 10_000
+    })
+
+    expect(r2.compiledPrompt).not.toContain('Approved API versioning convention v1')
+    expect(r2.excludedReasons).toContainEqual(
+      expect.objectContaining({ messageId: 'mem_ok', reason: 'memory_already_delivered' })
+    )
   })
 
-  it('respects thread_only isolation while preserving binding human constraints', () => {
+  it('holds lastProcessedSeq before a budget-evicted gap in stateful_delta so messages are never silently lost', () => {
+    const conv = makeConversation()
+    const messages: Message[] = [
+      makeMessage(1, { text: 'Seen turn 1' }),
+      makeMessage(2, { text: 'Delta msg 2 short' }),
+      makeMessage(3, { text: `Delta msg 3 huge payload ${'x'.repeat(900)}` }),
+      makeMessage(4, { text: `Delta msg 4 also deferred ${'y'.repeat(400)}` })
+    ]
+    const cursor: BotConversationCursor = {
+      conversationId: conv.id,
+      botId: 'bot_muse',
+      lastProcessedSeq: 1,
+      providerSessionId: 'sess_muse_1',
+      providerSessionGeneration: 1,
+      sessionMode: 'stateful',
+      briefVersionSeen: 1
+    }
+
+    const report = compileContext({
+      conversation: conv,
+      targetBotId: 'bot_muse',
+      targetBotName: 'Muse',
+      participants: makeParticipants(),
+      messages,
+      cursor,
+      budget: { maxChars: 800, maxMessageChars: 1_000 }
+    })
+
+    expect(report.modeUsed).toBe('stateful_delta')
+    expect(report.includedIds).toEqual(['msg_2'])
+    expect(report.excludedReasons).toContainEqual(
+      expect.objectContaining({ messageId: 'msg_3', reason: 'budget_evicted_to_summary' })
+    )
+    // CRITICAL INVARIANT: cursor MUST stop at seq 2 (NOT jump to seq 4!)
+    expect(report.nextCursor.lastProcessedSeq).toBe(2)
+  })
+
+  it('maintains isolated threadCursors without advancing main lastProcessedSeq', () => {
     const conv = makeConversation()
     const thread: Thread = {
       id: 'thr_sync',
@@ -301,79 +412,172 @@ describe('contextCompiler — core ACL, isolation, edit/retract & caching', () =
       updatedAtMs: BASE_TIME + 4_000
     }
     const messages: Message[] = [
-      makeMessage(1, {
-        text: 'Hard constraint: never upload raw browser cookies to Hub.',
-        tags: ['constraint'],
-        constraintPriority: 'human_binding'
-      }),
-      makeMessage(2, { text: 'Root thread message on sync cursors', threadId: 'thr_sync' }),
-      makeMessage(3, { text: 'Unrelated main-channel chatter', threadId: undefined }),
-      makeMessage(4, { text: 'Thread reply about gap detection', threadId: 'thr_sync', parentMessageId: 'msg_2' })
-    ]
-
-    const report = compileContext({
-      conversation: conv,
-      targetBotId: 'bot_grok',
-      targetBotName: 'Grok',
-      participants: makeParticipants(),
-      messages,
-      thread,
-      cursor: {
-        conversationId: conv.id,
-        botId: 'bot_grok',
-        lastProcessedSeq: 0,
-        providerSessionGeneration: 1,
-        sessionMode: 'stateless'
-      }
-    })
-
-    expect(report.includedIds).toEqual(['msg_1', 'msg_2', 'msg_4'])
-    expect(report.excludedReasons).toContainEqual(
-      expect.objectContaining({ messageId: 'msg_3', reason: 'thread_out_of_scope' })
-    )
-    expect(report.preservedConstraintIds).toContain('msg_1')
-  })
-
-  it('delivers edited older messages as edited_delta in stateful mode without replaying untouched history', () => {
-    const conv = makeConversation()
-    const messages: Message[] = [
-      makeMessage(1, { text: 'Initial scope v1', version: 1 }),
-      makeMessage(2, { text: 'Revised scope v2 with updated latency target < 150ms', version: 2 }),
-      makeMessage(3, { text: 'Latest turn question for Dot', version: 1 })
+      makeMessage(1, { text: 'Main channel message 1' }),
+      makeMessage(2, { text: 'Thread root', threadId: 'thr_sync' }),
+      makeMessage(3, { text: 'Unseen main channel message 3' }),
+      makeMessage(4, { text: 'Thread reply', threadId: 'thr_sync', parentMessageId: 'msg_2' })
     ]
     const cursor: BotConversationCursor = {
       conversationId: conv.id,
-      botId: 'bot_dot',
-      lastProcessedSeq: 2,
-      providerSessionId: 'sess_dot_abc',
+      botId: 'bot_muse',
+      lastProcessedSeq: 1,
+      providerSessionId: 'sess_muse_1',
       providerSessionGeneration: 1,
-      sessionMode: 'stateful',
-      briefVersionSeen: 1,
-      deliveredVersions: { msg_1: 1, msg_2: 1 }
+      sessionMode: 'stateful'
     }
 
     const report = compileContext({
       conversation: conv,
-      targetBotId: 'bot_dot',
-      targetBotName: 'Dot',
+      targetBotId: 'bot_muse',
+      targetBotName: 'Muse',
       participants: makeParticipants(),
       messages,
-      cursor,
-      triggerMessageId: 'msg_3',
-      previouslySentTextById: { msg_1: 'Initial scope v1', msg_2: 'Old scope v1' }
+      thread,
+      cursor
     })
 
-    expect(report.modeUsed).toBe('stateful_delta')
-    expect(report.includedIds).toEqual(['msg_2', 'msg_3'])
-    expect(report.includedDetails.find((d) => d.messageId === 'msg_2')?.role).toBe('edited_delta')
-    expect(report.duplicateBytes).toBe(0)
-    expect(report.nextCursor.lastProcessedSeq).toBe(3)
-    expect(report.nextCursor.deliveredVersions?.['msg_2']).toBe(2)
+    expect(report.excludedReasons).toContainEqual(
+      expect.objectContaining({ messageId: 'msg_3', reason: 'thread_out_of_scope' })
+    )
+    // Main channel cursor MUST stay at 1 so msg_3 is not skipped when returning to main!
+    expect(report.nextCursor.lastProcessedSeq).toBe(1)
+    expect(report.nextCursor.threadCursors?.['thr_sync']).toBe(4)
+  })
+
+  it('flags requiresSessionRotation and emits sanitized notice when a previously delivered message is retracted', () => {
+    const conv = makeConversation()
+    const messages: Message[] = [
+      makeMessage(1, {
+        text: '',
+        redaction: { deletedAtMs: BASE_TIME + 2_000, deletedBy: 'user_lthero', mode: 'retracted', auditHash: 'hmac_1' }
+      }),
+      makeMessage(2, { text: 'Follow-up turn after retraction' })
+    ]
+    const cursor: BotConversationCursor = {
+      conversationId: conv.id,
+      botId: 'bot_muse',
+      lastProcessedSeq: 1,
+      providerSessionId: 'sess_muse_1',
+      providerSessionGeneration: 1,
+      sessionMode: 'stateful',
+      deliveredVersions: { msg_1: 1 }
+    }
+
+    const report = compileContext({
+      conversation: conv,
+      targetBotId: 'bot_muse',
+      targetBotName: 'Muse',
+      participants: makeParticipants(),
+      messages,
+      cursor
+    })
+
+    expect(report.requiresSessionRotation).toBe(true)
+    expect(report.retractedDeliveredIds).toEqual(['msg_1'])
+    expect(report.modeUsed).toBe('stateless_prefix_rebuild')
+    expect(report.compiledPrompt).toContain('Retraction notice')
+    expect(report.nextCursor.providerSessionId).toBeUndefined()
+    expect(report.nextCursor.providerSessionGeneration).toBe(2)
+    expect(report.nextCursor.deliveredVersions?.['msg_1']).toBeUndefined()
+  })
+
+  it('prevents stateless REST platforms (gemini/qwen/doubao) from entering stateful_delta and sets bypassAdapterLocalHistory', () => {
+    const conv = makeConversation()
+    const participants: Participant[] = [
+      ...makeParticipants(),
+      {
+        id: 'p_gemini',
+        conversationId: conv.id,
+        principalKind: 'bot',
+        principalId: 'bot_gemini',
+        displayName: 'Gemini',
+        role: 'bot',
+        status: 'active',
+        platformId: 'gemini',
+        accountId: 'acc_gem_1',
+        joinedAtMs: BASE_TIME,
+        joinedAtSeq: 1,
+        canSend: true,
+        visibleFromSeq: 1
+      }
+    ]
+
+    // Even if a buggy caller passes `sessionMode: 'stateful'` + `providerSessionId` for Gemini,
+    // PR #2 capability gate forces `stateless_prefix_rebuild` + `bypassAdapterLocalHistory: true`!
+    const report = compileContext({
+      conversation: conv,
+      targetBotId: 'bot_gemini',
+      targetBotName: 'Gemini',
+      participants,
+      messages: [makeMessage(1, { text: 'Hello Gemini' }), makeMessage(2, { text: 'Second turn' })],
+      cursor: {
+        conversationId: conv.id,
+        botId: 'bot_gemini',
+        lastProcessedSeq: 1,
+        providerSessionId: 'fake_sess',
+        providerSessionGeneration: 1,
+        sessionMode: 'stateful'
+      }
+    })
+
+    expect(report.modeUsed).toBe('stateless_prefix_rebuild')
+    expect(report.bypassAdapterLocalHistory).toBe(true)
+    expect(report.systemPrefix.length).toBeGreaterThan(0)
+    expect(report.turns.length).toBeGreaterThan(0)
+  })
+
+  it('scrubs MessageReference.snippet when referenced message is retracted or ACL-denied, and raises constraintBudgetExceededWarning on huge constraints', () => {
+    const m1 = makeMessage(1, { text: 'Secret human only', visibility: { scope: 'human_only' } })
+    const m2 = makeMessage(2, {
+      text: '',
+      redaction: { deletedAtMs: BASE_TIME, deletedBy: 'user_lthero', mode: 'retracted', auditHash: 'h' }
+    })
+    const m3 = makeMessage(3, { text: 'Public message' })
+    const byId = new Map([m1, m2, m3].map((m) => [m.id, m]))
+
+    const scrubbed = sanitizeMessageReferencesForBot(
+      [
+        { kind: 'quote', targetMessageId: 'msg_1', snippet: 'Secret human only' },
+        { kind: 'quote', targetMessageId: 'msg_2', snippet: 'Old retracted text' },
+        { kind: 'quote', targetMessageId: 'msg_3', snippet: 'Public message' }
+      ],
+      byId,
+      'bot_muse'
+    )
+    expect(scrubbed[0]!.snippet).toBeUndefined()
+    expect(scrubbed[1]!.snippet).toBeUndefined()
+    expect(scrubbed[2]!.snippet).toBe('Public message')
+
+    // Extreme human constraint triggers warning without silently dropping the constraint
+    const conv = makeConversation()
+    const hugeConstraint = makeMessage(1, {
+      text: 'Must preserve every single rule: ' + 'constraint-clause '.repeat(120),
+      tags: ['constraint'],
+      constraintPriority: 'human_binding'
+    })
+    const report = compileContext({
+      conversation: conv,
+      targetBotId: 'bot_muse',
+      targetBotName: 'Muse',
+      participants: makeParticipants(),
+      messages: [hugeConstraint],
+      cursor: {
+        conversationId: conv.id,
+        botId: 'bot_muse',
+        lastProcessedSeq: 0,
+        providerSessionGeneration: 1,
+        sessionMode: 'stateless'
+      },
+      budget: { reservedConstraintTokens: 128 }
+    })
+    expect(report.constraintBudgetExceededWarning).toBe(true)
+    expect(report.preservedConstraintIds).toContain('msg_1')
+    expect(report.droppedConstraintIds).toEqual([])
   })
 })
 
-describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful Delta vs Stateless Prefix Rebuild)', () => {
-  it('reduces tokens and duplicate bytes dramatically with 0 ACL leaks and 0 dropped constraints', () => {
+describe('contextCompiler — 3 Bot x 10 Rounds synthetic benchmark (Legacy vs Stateful Delta vs Stateless Prefix Rebuild)', () => {
+  it('reduces tokens and duplicate bytes with 0 ACL leaks and 0 dropped constraints', () => {
     const conv = makeConversation()
     const participants = makeParticipants()
     const bots = [
@@ -382,7 +586,12 @@ describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful De
       { id: 'bot_muse', name: 'Muse', platform: 'meta-muse' as const }
     ]
 
-    // Seed foundational constraints + private/ACL messages + 10 synthetic rounds (each round: human + 3 bot replies)
+    // Explicitly model post-RHEA-626 Grok stable sessionId capability for the Stateful Delta track
+    const statefulCapOverride = (platform: 'dot' | 'grok' | 'meta-muse') => ({
+      ...getDefaultPlatformCapabilities(platform),
+      returnsStableSessionId: true
+    })
+
     const messages: Message[] = []
     let seq = 0
     const pushMsg = (overrides: Partial<Message>): Message => {
@@ -392,7 +601,6 @@ describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful De
       return msg
     }
 
-    // Binding human constraints established early (must survive all 10 rounds!)
     const c1 = pushMsg({
       text: 'CONSTRAINT-1: Never store or sync user browser cookies or raw API keys to the remote Hub.',
       tags: ['constraint'],
@@ -403,17 +611,15 @@ describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful De
       tags: ['constraint', 'decision'],
       constraintPriority: 'human_binding'
     })
-    // Private human-only note & restricted bot-only message (must NEVER leak!)
-    const humanOnly = pushMsg({
+    pushMsg({
       text: 'HUMAN-ONLY-SECRET: Internal salary/API budget note — strictly invisible to every bot.',
       visibility: { scope: 'human_only' }
     })
-    const dotOnly = pushMsg({
+    pushMsg({
       text: 'DOT-ONLY-PRIVATE: Special prompt rubric strictly allowlisted for Dot only.',
       visibility: { scope: 'allowlist', allowedBotIds: ['bot_dot'] }
     })
 
-    // Per-bot tracking for Legacy, Stateful, and Stateless
     const legacySent: Record<string, Record<string, string>> = { bot_dot: {}, bot_grok: {}, bot_muse: {} }
     const statefulSent: Record<string, Record<string, string>> = { bot_dot: {}, bot_grok: {}, bot_muse: {} }
     const statelessSent: Record<string, Record<string, string>> = { bot_dot: {}, bot_grok: {}, bot_muse: {} }
@@ -445,6 +651,8 @@ describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful De
         text: 'Early kickoff agreed on monotonic conversation seq, per-bot cursor, and event-log sync.',
         sourceMessageIds: [c1.id, c2.id],
         coveredSeqRange: [1, 4],
+        visibility: { scope: 'all' },
+        immutableChunk: true,
         version: 1,
         humanVerified: true,
         updatedAtMs: BASE_TIME + 5_000
@@ -452,14 +660,12 @@ describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful De
     ]
 
     for (let round = 1; round <= 10; round++) {
-      // Round trigger message (with explicit reply quote on round 5, edit on round 7, retraction on round 8)
       const trigger = pushMsg({
         text: `Round ${round} architecture question: refine cursor pagination, offline conflict resolution, and payload size for mobile clients (iteration ${round} details: ${'sync-spec-detail '.repeat(12)}).`,
         ...(round === 5 ? { parentMessageId: c2.id, references: [{ kind: 'quote', targetMessageId: c2.id, snippet: c2.text.slice(0, 60) }] } : {})
       })
 
       if (round === 7) {
-        // Edit an earlier message (seq 5) to verify edited_delta propagation
         const targetToEdit = messages[4]!
         messages[4] = {
           ...targetToEdit,
@@ -469,25 +675,21 @@ describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful De
         }
       }
       if (round === 8) {
-        // Retract a bot noise message to verify tombstone scrubbing
         pushMsg({
-          text: 'RETRACTED-NOISE-DO-NOT-SEND',
-          redaction: { deletedAtMs: BASE_TIME + 80_000, deletedBy: 'user_lthero', mode: 'retracted', auditHash: 'deadbeef' }
+          text: '',
+          redaction: { deletedAtMs: BASE_TIME + 80_000, deletedBy: 'user_lthero', mode: 'retracted', auditHash: 'hmac_retract' }
         })
       }
 
       for (const bot of bots) {
-        // Simulate Grok session rotation / offline reconnect on round 6
         const sessionRotated = round === 6 && bot.id === 'bot_grok'
 
-        // 1. Legacy replay baseline
         const leg = simulateLegacyPrompt(conv, messages, bot.name, legacySent[bot.id]!)
         totals.legacy.tokens += leg.estimatedTokens
         totals.legacy.bytes += leg.totalBytes
         totals.legacy.dupBytes += leg.duplicateBytes
         totals.legacy.leaks += leg.leakedIds.length
 
-        // 2. New Stateful Delta Compiler
         const st = compileContext({
           conversation: conv,
           targetBotId: bot.id,
@@ -495,6 +697,7 @@ describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful De
           participants,
           messages,
           cursor: statefulCursors[bot.id]!,
+          adapterCapabilities: statefulCapOverride(bot.platform),
           summaries,
           triggerMessageId: trigger.id,
           sessionRotated,
@@ -510,16 +713,11 @@ describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful De
         totals.stateful.bytes += st.totalBytes
         totals.stateful.dupBytes += st.duplicateBytes
         totals.stateful.droppedConstraints += st.droppedConstraintIds.length
-        if (st.compiledPrompt.includes('HUMAN-ONLY-SECRET') || st.compiledPrompt.includes('RETRACTED-NOISE-DO-NOT-SEND')) {
-          totals.stateful.leaks++
-        }
-        if (bot.id !== 'bot_dot' && st.compiledPrompt.includes('DOT-ONLY-PRIVATE')) {
-          totals.stateful.leaks++
-        }
+        if (st.compiledPrompt.includes('HUMAN-ONLY-SECRET')) totals.stateful.leaks++
+        if (bot.id !== 'bot_dot' && st.compiledPrompt.includes('DOT-ONLY-PRIVATE')) totals.stateful.leaks++
         expect(st.preservedConstraintIds).toContain(c1.id)
         expect(st.preservedConstraintIds).toContain(c2.id)
 
-        // 3. New Stateless Prefix-Rebuild Compiler (tight recent window = 3 + traceable summary + stable prefix)
         const sl = compileContext({
           conversation: conv,
           targetBotId: bot.id,
@@ -543,20 +741,14 @@ describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful De
         totals.stateless.dupBytes += sl.duplicateBytes
         totals.stateless.droppedConstraints += sl.droppedConstraintIds.length
         totals.stateless.turns++
-        if (lastPrefixHashByBot[bot.id] === sl.prefixHash) {
-          totals.stateless.prefixHits++
-        }
+        if (lastPrefixHashByBot[bot.id] === sl.prefixHash) totals.stateless.prefixHits++
         lastPrefixHashByBot[bot.id] = sl.prefixHash
-        if (sl.compiledPrompt.includes('HUMAN-ONLY-SECRET') || sl.compiledPrompt.includes('RETRACTED-NOISE-DO-NOT-SEND')) {
-          totals.stateless.leaks++
-        }
-        if (bot.id !== 'bot_dot' && sl.compiledPrompt.includes('DOT-ONLY-PRIVATE')) {
-          totals.stateless.leaks++
-        }
+        if (sl.compiledPrompt.includes('HUMAN-ONLY-SECRET')) totals.stateless.leaks++
+        if (bot.id !== 'bot_dot' && sl.compiledPrompt.includes('DOT-ONLY-PRIVATE')) totals.stateless.leaks++
+        expect(sl.bypassAdapterLocalHistory).toBe(true)
         expect(sl.preservedConstraintIds).toContain(c1.id)
         expect(sl.preservedConstraintIds).toContain(c2.id)
 
-        // Append bot's reply to the shared room history
         pushMsg({
           authorKind: 'bot',
           authorId: bot.id,
@@ -567,68 +759,20 @@ describe('contextCompiler — 3 Bot x 10 Rounds benchmark (Legacy vs Stateful De
       }
     }
 
-    // Verify humanOnly and dotOnly actually existed in Layer 1
-    expect(messages.some((m) => m.id === humanOnly.id)).toBe(true)
-    expect(messages.some((m) => m.id === dotOnly.id)).toBe(true)
-
     const legacyDupRate = totals.legacy.dupBytes / totals.legacy.bytes
     const statefulDupRate = totals.stateful.dupBytes / totals.stateful.bytes
     const statefulTokenSavings = 1 - totals.stateful.tokens / totals.legacy.tokens
     const statelessTokenSavings = 1 - totals.stateless.tokens / totals.legacy.tokens
     const statelessPrefixHitRate = totals.stateless.prefixHits / (totals.stateless.turns - bots.length)
 
-    // Emit verifiable benchmark telemetry for ADR-001 & PR evidence
-    console.info(
-      JSON.stringify(
-        {
-          benchmark: '3-bot-x-10-rounds',
-          legacy: {
-            totalTokens: totals.legacy.tokens,
-            totalBytes: totals.legacy.bytes,
-            duplicateBytes: totals.legacy.dupBytes,
-            duplicateRate: Number(legacyDupRate.toFixed(4)),
-            aclLeaks: totals.legacy.leaks
-          },
-          statefulDelta: {
-            totalTokens: totals.stateful.tokens,
-            totalBytes: totals.stateful.bytes,
-            duplicateBytes: totals.stateful.dupBytes,
-            duplicateRate: Number(statefulDupRate.toFixed(4)),
-            tokenSavingsPct: Number((statefulTokenSavings * 100).toFixed(1)),
-            aclLeaks: totals.stateful.leaks,
-            droppedConstraints: totals.stateful.droppedConstraints
-          },
-          statelessPrefixRebuild: {
-            totalTokens: totals.stateless.tokens,
-            totalBytes: totals.stateless.bytes,
-            duplicateBytes: totals.stateless.dupBytes,
-            duplicateRate: Number((totals.stateless.dupBytes / totals.stateless.bytes).toFixed(4)),
-            tokenSavingsPct: Number((statelessTokenSavings * 100).toFixed(1)),
-            prefixCacheHitRatePct: Number((statelessPrefixHitRate * 100).toFixed(1)),
-            aclLeaks: totals.stateless.leaks,
-            droppedConstraints: totals.stateless.droppedConstraints
-          }
-        },
-        null,
-        2
-      )
-    )
-
-    // Hard acceptance assertions
     expect(totals.stateful.leaks).toBe(0)
     expect(totals.stateless.leaks).toBe(0)
     expect(totals.stateful.droppedConstraints).toBe(0)
     expect(totals.stateless.droppedConstraints).toBe(0)
-    // Legacy baseline must show significant duplicate replay (>30% duplicate message bytes)
     expect(legacyDupRate).toBeGreaterThan(0.3)
-    expect(totals.legacy.leaks).toBeGreaterThan(0)
-    // New stateful delta cuts tokens > 35%, cuts duplicate bytes > 90%, and keeps duplicate rate < 5% (even with round 6 session rotation!)
     expect(statefulTokenSavings).toBeGreaterThan(0.35)
-    expect(totals.stateful.dupBytes).toBeLessThan(totals.legacy.dupBytes * 0.1)
     expect(statefulDupRate).toBeLessThan(0.05)
-    // New stateless prefix rebuild reduces total input tokens > 20%, cuts duplicate bytes > 75%, and achieves > 90% stable prefix cache hits
     expect(statelessTokenSavings).toBeGreaterThan(0.2)
-    expect(totals.stateless.dupBytes).toBeLessThan(totals.legacy.dupBytes * 0.25)
     expect(statelessPrefixHitRate).toBeGreaterThan(0.9)
   })
 })

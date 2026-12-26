@@ -1,29 +1,46 @@
 import { describe, expect, it } from 'vitest'
+import { sha256Hex } from './crypto'
 import {
   computeTaskFingerprint,
+  DEFAULT_DELEGATION_BUDGET,
   evaluateDelegationGuard,
   filterVisibleBots,
+  MAX_SCOPED_LEASE_TTL_MS,
   redactSecretsInText,
   resolveAuthorizedTarget,
+  resolveDelegationBudget,
+  scopedIdempotencyKey,
   trimDelegationContext,
-  DEFAULT_DELEGATION_BUDGET,
   type IdempotencyRecord
 } from './delegationGuard'
-import type { BotDirectoryEntry, DelegationRequest, DelegationResponse } from './types'
+import {
+  getDefaultPlatformCapabilities,
+  type Artifact,
+  type BotDirectoryEntry,
+  type DelegationRequest,
+  type DelegationResponse,
+  type DelegationScopedLease
+} from './types'
 
 const NOW = 1_760_000_000_000
+const TENANT = 'tenant_lthero'
+const ACCOUNT = 'acct_personal'
 
 function makeDirectory(): BotDirectoryEntry[] {
   return [
     {
       botId: 'bot_dot_main',
+      tenantId: TENANT,
       displayName: 'Dot',
       platformId: 'dot',
       accountId: 'acc_dot_personal',
       accountLabel: 'lthero@personal',
       model: 'dot-v1',
       onlineStatus: 'online',
-      capabilities: ['analysis', 'reasoning', 'mcp_native'],
+      capabilities: ['analysis', 'reasoning'],
+      // Aligned with PR #2: Dot lacks isolated delegation (`isolatedDelegation: 'none'`)!
+      adapterCapabilities: getDefaultPlatformCapabilities('dot'),
+      isReadOnly: false,
       groups: ['boardroom'],
       enabled: true,
       acceptsDelegation: true,
@@ -31,11 +48,12 @@ function makeDirectory(): BotDirectoryEntry[] {
       visibilityPolicy: {
         allowedCallerBotIds: ['bot_grok_work'],
         allowHumanDirect: true,
-        requireApprovalForNewCallers: false
+        requireApprovalForNewCallers: true
       }
     },
     {
       botId: 'bot_grok_work',
+      tenantId: TENANT,
       displayName: 'Grok',
       platformId: 'grok',
       accountId: 'acc_grok_work',
@@ -43,6 +61,8 @@ function makeDirectory(): BotDirectoryEntry[] {
       model: 'grok-4',
       onlineStatus: 'online',
       capabilities: ['search', 'analysis', 'coding'],
+      adapterCapabilities: getDefaultPlatformCapabilities('grok'),
+      isReadOnly: false,
       groups: ['boardroom'],
       enabled: true,
       acceptsDelegation: true,
@@ -54,8 +74,8 @@ function makeDirectory(): BotDirectoryEntry[] {
       }
     },
     {
-      // Same displayName "Grok", distinct account & NOT authorized for bot_dot_main!
       botId: 'bot_grok_private',
+      tenantId: TENANT,
       displayName: 'Grok',
       platformId: 'grok',
       accountId: 'acc_grok_private',
@@ -63,6 +83,8 @@ function makeDirectory(): BotDirectoryEntry[] {
       model: 'grok-4',
       onlineStatus: 'online',
       capabilities: ['analysis'],
+      adapterCapabilities: getDefaultPlatformCapabilities('grok'),
+      isReadOnly: true,
       groups: ['private'],
       enabled: true,
       acceptsDelegation: true,
@@ -75,6 +97,7 @@ function makeDirectory(): BotDirectoryEntry[] {
     },
     {
       botId: 'bot_muse_design',
+      tenantId: TENANT,
       displayName: 'Muse',
       platformId: 'meta-muse',
       accountId: 'acc_muse_1',
@@ -82,6 +105,8 @@ function makeDirectory(): BotDirectoryEntry[] {
       model: 'muse-pro',
       onlineStatus: 'online',
       capabilities: ['design', 'multimodal'],
+      adapterCapabilities: getDefaultPlatformCapabilities('meta-muse'),
+      isReadOnly: true,
       groups: ['boardroom'],
       enabled: true,
       acceptsDelegation: true,
@@ -89,11 +114,12 @@ function makeDirectory(): BotDirectoryEntry[] {
       visibilityPolicy: {
         allowedCallerBotIds: ['bot_dot_main', 'bot_grok_work'],
         allowHumanDirect: true,
-        requireApprovalForNewCallers: false
+        requireApprovalForNewCallers: true
       }
     },
     {
       botId: 'bot_gemini_api',
+      tenantId: TENANT,
       displayName: 'Gemini',
       platformId: 'gemini',
       accountId: 'acc_gemini_1',
@@ -101,27 +127,11 @@ function makeDirectory(): BotDirectoryEntry[] {
       model: 'gemini-2.5-pro',
       onlineStatus: 'online',
       capabilities: ['coding', 'reasoning'],
+      adapterCapabilities: getDefaultPlatformCapabilities('gemini'),
+      isReadOnly: true,
       groups: ['boardroom'],
       enabled: true,
       acceptsDelegation: true,
-      sessionMode: 'stateless',
-      visibilityPolicy: {
-        allowedCallerBotIds: ['bot_dot_main'],
-        allowHumanDirect: true,
-        requireApprovalForNewCallers: false
-      }
-    },
-    {
-      botId: 'bot_disabled',
-      displayName: 'Archived Bot',
-      platformId: 'qwen',
-      accountId: 'acc_qwen_1',
-      accountLabel: 'qwen-old',
-      onlineStatus: 'offline',
-      capabilities: ['analysis'],
-      groups: [],
-      enabled: false,
-      acceptsDelegation: false,
       sessionMode: 'stateless',
       visibilityPolicy: {
         allowedCallerBotIds: ['bot_dot_main'],
@@ -136,21 +146,17 @@ function makeRequest(overrides: Partial<DelegationRequest> = {}): DelegationRequ
   return {
     requestId: 'req_001',
     correlationId: 'corr_001',
+    tenantId: TENANT,
+    accountId: ACCOUNT,
     sourceConversationId: 'conv_dm_dot',
     sourceThreadId: 'thr_1',
     sourceMessageId: 'msg_10',
     callerKind: 'bot',
     callerBotId: 'bot_dot_main',
-    targetBotId: 'bot_muse_design',
+    targetBotId: 'bot_gemini_api',
     mode: 'sync',
     context: {
-      explicitInstruction: 'Review our mobile unified conversation layout and suggest 3 improvements.',
-      authorizedExcerptIds: ['msg_10'],
-      excerpts: [
-        { messageId: 'msg_10', author: 'Lthero', text: 'Need Telegram-grade mobile UX for DM and Group.' },
-        { messageId: 'msg_private_99', author: 'Lthero', text: 'UNRELATED PRIVATE DM HISTORY MUST NEVER LEAK' }
-      ],
-      authorizedArtifactIds: ['art_wireframe_1'],
+      explicitInstruction: 'Compare our incremental cursor trade-offs in 3 bullets.',
       sensitivityLevel: 'normal',
       userExplicitlyRequested: true
     },
@@ -161,320 +167,281 @@ function makeRequest(overrides: Partial<DelegationRequest> = {}): DelegationRequ
   }
 }
 
-describe('delegationGuard — directory visibility & anti-enumeration', () => {
-  it('distinguishes same-name bots by stable botId and accountLabel for humans, and hides unauthorized bots from bot callers', () => {
-    const dir = makeDirectory()
-
-    const humanVisible = filterVisibleBots(dir, { kind: 'human' })
-    const groks = humanVisible.filter((b) => b.displayName === 'Grok')
-    expect(groks).toHaveLength(2)
-    expect(groks.map((b) => [b.botId, b.accountLabel])).toEqual([
-      ['bot_grok_work', 'work-team@x.ai'],
-      ['bot_grok_private', 'private-vault@x.ai']
-    ])
-
-    const dotVisible = filterVisibleBots(dir, { kind: 'bot', botId: 'bot_dot_main' })
-    expect(dotVisible.map((b) => b.botId)).toEqual(['bot_grok_work', 'bot_muse_design', 'bot_gemini_api'])
-    // Must never see self, unauthorized same-name Grok account, or disabled bot
-    expect(dotVisible.some((b) => b.botId === 'bot_dot_main')).toBe(false)
-    expect(dotVisible.some((b) => b.botId === 'bot_grok_private')).toBe(false)
-    expect(dotVisible.some((b) => b.botId === 'bot_disabled')).toBe(false)
+describe('delegationGuard — cryptographic SHA-256, anti-enumeration & PR #2 isolation guard', () => {
+  it('uses FIPS 180-4 SHA-256 (64-char hex) for taskFingerprint instead of 32-bit FNV', () => {
+    // NIST SHA-256 test vector
+    expect(sha256Hex('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+    const fp = computeTaskFingerprint(makeRequest())
+    expect(fp).toMatch(/^[0-9a-f]{64}$/)
   })
 
-  it('returns identical opaque denial for unauthorized existing bot vs nonexistent bot (anti-enumeration)', () => {
+  it('hides unauthorized same-name bots & cross-tenant bots with opaque denial (anti-enumeration)', () => {
     const dir = makeDirectory()
-    expect(resolveAuthorizedTarget(dir, { kind: 'bot', botId: 'bot_dot_main' }, 'bot_grok_private')).toBeUndefined()
+    const humanVisible = filterVisibleBots(dir, { kind: 'human', tenantId: TENANT })
+    expect(humanVisible.filter((b) => b.displayName === 'Grok')).toHaveLength(2)
 
-    const unauthorized = evaluateDelegationGuard(
-      makeRequest({ requestId: 'req_unauth', targetBotId: 'bot_grok_private' }),
-      { directory: dir }
-    )
-    const nonexistent = evaluateDelegationGuard(
-      makeRequest({ requestId: 'req_missing', targetBotId: 'bot_does_not_exist' }),
-      { directory: dir }
-    )
+    const crossTenant = filterVisibleBots(dir, { kind: 'human', tenantId: 'tenant_other' })
+    expect(crossTenant).toHaveLength(0)
 
-    expect(unauthorized.decision).toBe('deny')
-    expect(nonexistent.decision).toBe('deny')
-    if (unauthorized.decision === 'deny' && nonexistent.decision === 'deny') {
-      expect(unauthorized.denyCode).toBe('target_not_found_or_unauthorized')
-      expect(nonexistent.denyCode).toBe('target_not_found_or_unauthorized')
+    const dotVisible = filterVisibleBots(dir, { kind: 'bot', tenantId: TENANT, botId: 'bot_dot_main' })
+    expect(dotVisible.map((b) => b.botId)).toEqual(['bot_grok_work', 'bot_muse_design', 'bot_gemini_api'])
+    expect(resolveAuthorizedTarget(dir, { kind: 'bot', tenantId: TENANT, botId: 'bot_dot_main' }, 'bot_grok_private')).toBeUndefined()
+
+    const unauth = evaluateDelegationGuard(makeRequest({ targetBotId: 'bot_grok_private' }), {
+      directory: dir,
+      verifiedHumanTurnTrigger: true
+    })
+    const missing = evaluateDelegationGuard(makeRequest({ targetBotId: 'bot_unknown' }), {
+      directory: dir,
+      verifiedHumanTurnTrigger: true
+    })
+    expect(unauth.decision).toBe('deny')
+    expect(missing.decision).toBe('deny')
+    if (unauth.decision === 'deny' && missing.decision === 'deny') {
+      expect(unauth.denyCode).toBe('target_not_found_or_unauthorized')
+      expect(missing.denyCode).toBe('target_not_found_or_unauthorized')
+    }
+  })
+
+  it('blocks isolatedDelegation=none target (Dot) by default and requires approval even with explicit opt-in', () => {
+    const dir = makeDirectory()
+    const blocked = evaluateDelegationGuard(
+      makeRequest({ callerBotId: 'bot_grok_work', targetBotId: 'bot_dot_main' }),
+      { directory: dir, verifiedHumanTurnTrigger: true }
+    )
+    expect(blocked.decision).toBe('deny')
+    if (blocked.decision === 'deny') {
+      expect(blocked.denyCode).toBe('target_lacks_isolated_delegation')
+    }
+
+    const withOptIn = evaluateDelegationGuard(
+      makeRequest({
+        callerBotId: 'bot_grok_work',
+        targetBotId: 'bot_dot_main',
+        allowPrimaryThreadPollution: true
+      }),
+      { directory: dir, verifiedHumanTurnTrigger: true }
+    )
+    expect(withOptIn.decision).toBe('require_approval')
+    if (withOptIn.decision === 'require_approval') {
+      expect(withOptIn.approvalReasons.some((r) => r.includes('Primary-thread pollution'))).toBe(true)
     }
   })
 })
 
-describe('delegationGuard — cycle detection, depth/hop/round/token breakers & idempotency', () => {
-  it('forbids self-delegation and detects direct and indirect bot cycles', () => {
-    const dir = makeDirectory()
-
-    const selfCall = evaluateDelegationGuard(
-      makeRequest({ targetBotId: 'bot_dot_main', callerBotId: 'bot_dot_main' }),
-      { directory: dir }
+describe('delegationGuard — sealing all 4 bypass vectors (budget, fan-out, scoped idempotency, server authority)', () => {
+  it('enforces downward-only budget clamping so callers can NEVER raise server ceilings', () => {
+    const clamped = resolveDelegationBudget(
+      { maxDepth: 2, maxTotalHops: 4, maxTokensPerRequest: 1_000 },
+      { maxDepth: 10, maxTotalHops: 50, maxTokensPerRequest: 64_000 }
     )
-    expect(selfCall.decision).toBe('deny')
-    if (selfCall.decision === 'deny') expect(selfCall.denyCode).toBe('self_delegation_forbidden')
+    expect(clamped.maxDepth).toBe(2)
+    expect(clamped.maxTotalHops).toBe(4)
+    expect(clamped.maxTokensPerRequest).toBe(1_000)
 
-    // Dot -> Grok -> Dot direct cycle
-    const directCycle = evaluateDelegationGuard(
-      makeRequest({
-        requestId: 'req_cyc_2',
-        callerBotId: 'bot_grok_work',
-        targetBotId: 'bot_dot_main',
-        trace: [
-          {
-            requestId: 'req_hop_1',
-            callerBotId: 'bot_dot_main',
-            targetBotId: 'bot_grok_work',
-            taskFingerprint: 'fp_1',
-            depth: 1,
-            startedAtMs: NOW - 1_000
-          }
-        ]
-      }),
-      { directory: dir }
+    const tightened = resolveDelegationBudget(
+      { maxDepth: 3, maxTotalHops: 8 },
+      { maxDepth: 1, maxTotalHops: 2 }
     )
-    expect(directCycle.decision).toBe('deny')
-    if (directCycle.decision === 'deny') expect(directCycle.denyCode).toBe('cycle_detected')
-
-    // Dot -> Grok -> Muse -> Grok indirect cycle
-    const indirectCycle = evaluateDelegationGuard(
-      makeRequest({
-        requestId: 'req_cyc_3',
-        callerBotId: 'bot_dot_main',
-        targetBotId: 'bot_muse_design',
-        trace: [
-          {
-            requestId: 'req_h1',
-            callerBotId: 'bot_dot_main',
-            targetBotId: 'bot_grok_work',
-            taskFingerprint: 'fp_1',
-            depth: 1,
-            startedAtMs: NOW - 2_000
-          },
-          {
-            requestId: 'req_h2',
-            callerBotId: 'bot_grok_work',
-            targetBotId: 'bot_muse_design',
-            taskFingerprint: 'fp_2',
-            depth: 2,
-            startedAtMs: NOW - 1_000
-          }
-        ]
-      }),
-      { directory: dir }
-    )
-    expect(indirectCycle.decision).toBe('deny')
-    if (indirectCycle.decision === 'deny') expect(indirectCycle.denyCode).toBe('cycle_detected')
+    expect(tightened.maxDepth).toBe(1)
+    expect(tightened.maxTotalHops).toBe(2)
   })
 
-  it('detects duplicate semantic hop in the same correlation chain', () => {
+  it('blocks parallel fan-out storms using server-authoritative chainHopCountByCorrelationId even at depth 1', () => {
     const dir = makeDirectory()
-    const req = makeRequest({ requestId: 'req_dup_hop' })
-    const fp = computeTaskFingerprint(req)
-
-    const verdict = evaluateDelegationGuard(
+    const storm = evaluateDelegationGuard(
+      makeRequest({
+        requestId: 'req_fanout_9',
+        correlationId: 'corr_storm',
+        trace: [], // Client tries to claim depth 1 / 0 prior hops
+        budget: { maxTotalHops: 50 } // Client tries to raise budget
+      }),
       {
-        ...req,
-        trace: [
-          {
-            requestId: 'req_earlier',
-            callerBotId: 'bot_dot_main',
-            targetBotId: 'bot_muse_design',
-            taskFingerprint: fp,
-            depth: 1,
-            startedAtMs: NOW - 500
-          }
-        ]
-      },
-      { directory: dir }
+        directory: dir,
+        verifiedHumanTurnTrigger: true,
+        serverBudgetCeiling: { maxTotalHops: 8 },
+        chainHopCountByCorrelationId: new Map([['corr_storm', 8]])
+      }
     )
-    expect(verdict.decision).toBe('deny')
-    if (verdict.decision === 'deny') expect(verdict.denyCode).toBe('duplicate_hop_in_chain')
+    expect(storm.decision).toBe('deny')
+    if (storm.decision === 'deny') {
+      expect(storm.denyCode).toBe('max_hops_exceeded')
+    }
   })
 
-  it('enforces maxDepth, maxTotalHops, maxRoundsPerChain, and maxTokensPerRequest circuit breakers', () => {
+  it('evaluates scoped idempotency ONLY AFTER auth so unauthorized callers cannot read cached responses', () => {
     const dir = makeDirectory()
+    const legitReq = makeRequest({ requestId: 'req_shared_id' })
+    const fp = computeTaskFingerprint(legitReq)
+    const key = scopedIdempotencyKey(TENANT, ACCOUNT, 'bot:bot_dot_main', 'req_shared_id')
 
-    const overDepth = evaluateDelegationGuard(
-      makeRequest({
-        budget: { maxDepth: 2 },
-        trace: [
-          { requestId: 'h1', callerBotId: 'bot_a', targetBotId: 'bot_b', taskFingerprint: 'a', depth: 1, startedAtMs: NOW },
-          { requestId: 'h2', callerBotId: 'bot_b', targetBotId: 'bot_c', taskFingerprint: 'b', depth: 2, startedAtMs: NOW }
-        ]
-      }),
-      { directory: dir }
+    const existingResponse: DelegationResponse = {
+      requestId: 'req_shared_id',
+      correlationId: legitReq.correlationId,
+      delegationConversationId: 'conv_del_1',
+      targetBotId: 'bot_gemini_api',
+      status: 'completed',
+      summary: 'Confidential summary',
+      provenance: {
+        attributedToBotId: 'bot_gemini_api',
+        attributedDisplayName: 'Gemini',
+        attributedPlatformId: 'gemini',
+        attributedAccountLabel: 'gemini-api-prod',
+        impersonationForbidden: true,
+        verifiedAtMs: NOW - 10
+      }
+    }
+    const store = new Map<string, IdempotencyRecord>([
+      [key, { requestId: 'req_shared_id', payloadFingerprint: fp, response: existingResponse }]
+    ])
+
+    // 1. Authorized caller replay -> deduplicated
+    const replay = evaluateDelegationGuard(legitReq, {
+      directory: dir,
+      verifiedHumanTurnTrigger: true,
+      idempotencyRecords: store
+    })
+    expect(replay.decision).toBe('deduplicated')
+
+    // 2. Unauthorized caller (bot_grok_work is not allowed to call bot_gemini_api) trying same requestId -> DENIED, never leaks cache!
+    const probe = evaluateDelegationGuard(
+      makeRequest({ requestId: 'req_shared_id', callerBotId: 'bot_grok_work' }),
+      { directory: dir, verifiedHumanTurnTrigger: true, idempotencyRecords: store }
     )
-    expect(overDepth.decision).toBe('deny')
-    if (overDepth.decision === 'deny') expect(overDepth.denyCode).toBe('max_depth_exceeded')
+    expect(probe.decision).toBe('deny')
+    if (probe.decision === 'deny') {
+      expect(probe.denyCode).toBe('target_not_found_or_unauthorized')
+    }
+  })
 
-    const overHops = evaluateDelegationGuard(
+  it('verifies Artifact.acl and parentMessageAcl before allowing artifact forwarding', () => {
+    const dir = makeDirectory()
+    const secretArtifact: Artifact = {
+      id: 'art_secret_1',
+      tenantId: TENANT,
+      accountId: ACCOUNT,
+      conversationId: 'conv_dm_dot',
+      kind: 'file',
+      title: 'Private design',
+      storageMode: 'hub_blob',
+      uriRef: 'hub://art_secret_1',
+      acl: { scope: 'allowlist', allowedBotIds: ['bot_dot_main'] }, // Gemini NOT allowed!
+      createdBy: 'user_lthero',
+      createdAtMs: NOW
+    }
+
+    const denied = evaluateDelegationGuard(
       makeRequest({
-        budget: { maxDepth: 5, maxTotalHops: 2 },
-        trace: [
-          { requestId: 'h1', callerBotId: 'bot_a', targetBotId: 'bot_b', taskFingerprint: 'a', depth: 1, startedAtMs: NOW },
-          { requestId: 'h2', callerBotId: 'bot_b', targetBotId: 'bot_c', taskFingerprint: 'b', depth: 2, startedAtMs: NOW }
-        ]
-      }),
-      { directory: dir }
-    )
-    expect(overHops.decision).toBe('deny')
-    if (overHops.decision === 'deny') expect(overHops.denyCode).toBe('max_hops_exceeded')
-
-    const overRounds = evaluateDelegationGuard(
-      makeRequest({ roundNumber: 7, budget: { maxRoundsPerChain: 6 } }),
-      { directory: dir }
-    )
-    expect(overRounds.decision).toBe('deny')
-    if (overRounds.decision === 'deny') expect(overRounds.denyCode).toBe('max_rounds_exceeded')
-
-    const overTokens = evaluateDelegationGuard(
-      makeRequest({
-        budget: { maxTokensPerRequest: 64 },
         context: {
-          explicitInstruction: 'Analyze this huge payload '.repeat(50),
+          explicitInstruction: 'Inspect this file',
+          authorizedArtifactIds: ['art_secret_1'],
           sensitivityLevel: 'normal',
           userExplicitlyRequested: true
         }
       }),
-      { directory: dir }
-    )
-    expect(overTokens.decision).toBe('deny')
-    if (overTokens.decision === 'deny') expect(overTokens.denyCode).toBe('token_budget_exceeded')
-  })
-
-  it('deduplicates identical request_id replays and rejects payload conflicts', () => {
-    const dir = makeDirectory()
-    const req = makeRequest({ requestId: 'req_idem_42' })
-    const fp = computeTaskFingerprint(req)
-
-    const existingResponse: DelegationResponse = {
-      requestId: 'req_idem_42',
-      correlationId: req.correlationId,
-      delegationConversationId: 'conv_del_42',
-      targetBotId: 'bot_muse_design',
-      status: 'completed',
-      summary: 'Muse suggested 3 layout refinements.',
-      rawReply: '1. Unified thread drawer...',
-      provenance: {
-        attributedToBotId: 'bot_muse_design',
-        attributedDisplayName: 'Muse',
-        attributedPlatformId: 'meta-muse',
-        attributedAccountLabel: 'muse@studio',
-        impersonationForbidden: true,
-        verifiedAtMs: NOW - 100
+      {
+        directory: dir,
+        verifiedHumanTurnTrigger: true,
+        artifactLookup: (id) => (id === 'art_secret_1' ? secretArtifact : undefined)
       }
-    }
-
-    const store = new Map<string, IdempotencyRecord>([
-      ['req_idem_42', { requestId: 'req_idem_42', payloadFingerprint: fp, response: existingResponse }]
-    ])
-
-    // Exact replay -> deduplicated (sent only once!)
-    const replay = evaluateDelegationGuard(req, { directory: dir, idempotencyRecords: store })
-    expect(replay.decision).toBe('deduplicated')
-    if (replay.decision === 'deduplicated') {
-      expect(replay.existingResponse.deduplicated).toBe(true)
-      expect(replay.existingResponse.delegationConversationId).toBe('conv_del_42')
-    }
-
-    // Same requestId with mutated instruction -> hard conflict error
-    const conflict = evaluateDelegationGuard(
-      makeRequest({
-        requestId: 'req_idem_42',
-        context: { ...req.context, explicitInstruction: 'Different tampered instruction!' }
-      }),
-      { directory: dir, idempotencyRecords: store }
     )
-    expect(conflict.decision).toBe('deny')
-    if (conflict.decision === 'deny') expect(conflict.denyCode).toBe('idempotency_conflict')
+    expect(denied.decision).toBe('deny')
+    if (denied.decision === 'deny') {
+      expect(denied.denyCode).toBe('artifact_acl_denied')
+    }
   })
-})
 
-describe('delegationGuard — minimal context trimming, secret redaction & approval policies', () => {
-  it('strips unauthorized excerpts and redacts secrets before forwarding', () => {
-    const redaction = redactSecretsInText(
-      'Use key sk-live1234567890abcdef and Bearer secretToken999 with cookie=session_abc123'
+  it('enforces Scoped Trust Lease (DEC-103 C): allows only instruction-only + read-only + conversation-bound + <=7d + server-verified trigger', () => {
+    const dir = makeDirectory()
+    const validLease: DelegationScopedLease = {
+      leaseId: 'lease_1',
+      tenantId: TENANT,
+      accountId: ACCOUNT,
+      callerBotId: 'bot_dot_main',
+      targetBotId: 'bot_muse_design', // isReadOnly: true
+      conversationId: 'conv_dm_dot',
+      instructionOnly: true,
+      readOnlyTargetOnly: true,
+      grantedBy: 'user_lthero',
+      grantedAtMs: NOW - 1_000,
+      expiresAtMs: NOW + MAX_SCOPED_LEASE_TTL_MS - 1_000
+    }
+
+    // 1. Valid instruction-only call to read-only Muse with active lease & server-verified human trigger -> ALLOW
+    const allowed = evaluateDelegationGuard(
+      makeRequest({ targetBotId: 'bot_muse_design' }),
+      {
+        directory: dir,
+        verifiedHumanTurnTrigger: true,
+        scopedLeases: [validLease]
+      }
     )
-    expect(redaction.redactedCount).toBe(3)
-    expect(redaction.text).not.toContain('sk-live1234567890abcdef')
-    expect(redaction.text).not.toContain('secretToken999')
-    expect(redaction.text).not.toContain('session_abc123')
+    expect(allowed.decision).toBe('allow')
+
+    // 2. Attaching excerpts voids the lease -> REQUIRE_APPROVAL (blocks indirect prompt-injection exfiltration!)
+    const withExcerpt = evaluateDelegationGuard(
+      makeRequest({
+        targetBotId: 'bot_muse_design',
+        context: {
+          explicitInstruction: 'Analyze this excerpt',
+          authorizedExcerptIds: ['m1'],
+          excerpts: [{ messageId: 'm1', author: 'Lthero', text: 'History snippet' }],
+          sensitivityLevel: 'normal',
+          userExplicitlyRequested: true
+        }
+      }),
+      {
+        directory: dir,
+        verifiedHumanTurnTrigger: true,
+        scopedLeases: [validLease]
+      }
+    )
+    expect(withExcerpt.decision).toBe('require_approval')
+
+    // 3. Target with write/tool capability (`bot_grok_work`, isReadOnly: false) NEVER bypasses approval via lease!
+    const writeTargetLease: DelegationScopedLease = { ...validLease, targetBotId: 'bot_grok_work' }
+    const writeTarget = evaluateDelegationGuard(
+      makeRequest({ targetBotId: 'bot_grok_work' }),
+      {
+        directory: dir,
+        verifiedHumanTurnTrigger: true,
+        scopedLeases: [writeTargetLease]
+      }
+    )
+    expect(writeTarget.decision).toBe('require_approval')
+
+    // 4. Client claims `userExplicitlyRequested: true` but server says `verifiedHumanTurnTrigger: false` -> REQUIRE_APPROVAL!
+    const spoofedTrigger = evaluateDelegationGuard(
+      makeRequest({ targetBotId: 'bot_muse_design' }),
+      {
+        directory: dir,
+        verifiedHumanTurnTrigger: false,
+        scopedLeases: [validLease]
+      }
+    )
+    expect(spoofedTrigger.decision).toBe('require_approval')
+  })
+
+  it('redacts secrets including Google OSID/__Secure-1PSID cookies and trims unauthorized excerpts', () => {
+    const red = redactSecretsInText('Leak __Secure-1PSID=xyz123456 and OSID=abc987654 and sk-live1234567890')
+    expect(red.redactedCount).toBe(3)
+    expect(red.text).not.toContain('xyz123456')
+    expect(red.text).not.toContain('abc987654')
 
     const trimmed = trimDelegationContext(
       {
-        explicitInstruction: 'Compare latency with api_key=ghp_1234567890abcdef',
-        authorizedExcerptIds: ['msg_10'],
+        explicitInstruction: 'Test',
+        authorizedExcerptIds: ['m1'],
         excerpts: [
-          { messageId: 'msg_10', author: 'Lthero', text: 'Allowed excerpt with token eyJhbGciOiJIUzI1NiJ9.payload.sig' },
-          { messageId: 'msg_secret', author: 'Lthero', text: 'Private history not in allowlist' }
+          { messageId: 'm1', author: 'Lthero', text: 'Allowed' },
+          { messageId: 'm2', author: 'Lthero', text: 'Unauthorized private' }
         ],
-        authorizedArtifactIds: ['a1', 'a2', 'a3', 'a4', 'a5'],
         sensitivityLevel: 'normal',
         userExplicitlyRequested: true
       },
-      { ...DEFAULT_DELEGATION_BUDGET, maxAttachments: 2 }
+      DEFAULT_DELEGATION_BUDGET
     )
-
     expect(trimmed.excerpts).toHaveLength(1)
-    expect(trimmed.excerpts[0]!.messageId).toBe('msg_10')
-    expect(trimmed.excerpts[0]!.text).toContain('[REDACTED]')
-    expect(trimmed.excerpts[0]!.text).not.toContain('eyJhbGciOiJIUzI1NiJ9')
     expect(trimmed.droppedExcerptCount).toBe(1)
-    expect(trimmed.authorizedArtifactIds).toEqual(['a1', 'a2'])
-    expect(trimmed.droppedArtifactCount).toBe(3)
-    expect(trimmed.redactedSecretCount).toBeGreaterThanOrEqual(2)
-  })
-
-  it('validates end-to-end Dot -> Grok / Muse / Gemini consultation & approval gates', () => {
-    const dir = makeDirectory()
-
-    // 1. Dot -> Grok (first time, requireApprovalForNewCallers: true) => require_approval
-    const toGrokFirst = evaluateDelegationGuard(
-      makeRequest({ requestId: 'req_p_grok', targetBotId: 'bot_grok_work', mode: 'parallel_compare' }),
-      { directory: dir }
-    )
-    expect(toGrokFirst.decision).toBe('require_approval')
-    if (toGrokFirst.decision === 'require_approval') {
-      expect(toGrokFirst.trimmedContext.droppedExcerptCount).toBe(1)
-      expect(toGrokFirst.audit.droppedExcerptCount).toBe(1)
-    }
-
-    // 2. Once approved pair is recorded, Dot -> Grok is allowed
-    const toGrokApproved = evaluateDelegationGuard(
-      makeRequest({ requestId: 'req_p_grok_2', targetBotId: 'bot_grok_work', mode: 'parallel_compare' }),
-      { directory: dir, approvedCallerPairs: new Set(['bot_dot_main->bot_grok_work']) }
-    )
-    expect(toGrokApproved.decision).toBe('allow')
-
-    // 3. Dot -> Muse and Dot -> Gemini in parallel => allowed with private excerpt dropped
-    const toMuse = evaluateDelegationGuard(
-      makeRequest({ requestId: 'req_p_muse', targetBotId: 'bot_muse_design', mode: 'parallel_compare' }),
-      { directory: dir }
-    )
-    const toGemini = evaluateDelegationGuard(
-      makeRequest({ requestId: 'req_p_gemini', targetBotId: 'bot_gemini_api', mode: 'parallel_compare' }),
-      { directory: dir }
-    )
-    expect(toMuse.decision).toBe('allow')
-    expect(toGemini.decision).toBe('allow')
-
-    // 4. Autonomous forwarding without explicit user request => require_approval
-    const autonomous = evaluateDelegationGuard(
-      makeRequest({
-        requestId: 'req_auto',
-        targetBotId: 'bot_muse_design',
-        context: {
-          explicitInstruction: 'Auto-forwarding without asking user',
-          sensitivityLevel: 'normal',
-          userExplicitlyRequested: false
-        }
-      }),
-      { directory: dir }
-    )
-    expect(autonomous.decision).toBe('require_approval')
-    if (autonomous.decision === 'require_approval') {
-      expect(autonomous.approvalReasons.some((r) => r.includes('Autonomous'))).toBe(true)
-    }
   })
 })

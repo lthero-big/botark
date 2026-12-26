@@ -1,17 +1,28 @@
 /**
- * Shared Hub Protocol & Domain Contracts (v1)
+ * Shared Hub Protocol & Domain Contracts (v1.1 — Post Adversarial & Mobile Review)
  *
  * Pure, runtime-agnostic TypeScript contracts shared across BotArk Hub server,
- * Electron main process, Web/Desktop renderer, and mobile sync clients.
+ * Electron main process, Web/Desktop renderer, and iOS/Android mobile clients.
  *
  * Zero dependencies on Node, DOM, Electron, or renderer stores so this module
  * compiles cleanly under both `tsconfig.node.json` and `tsconfig.web.json`.
+ *
+ * Authoritative alignment:
+ * - Platform capabilities mirror `src/adapters/capabilities.ts` (PR #2 / RHEA-618)
+ * - Security & tenant/account/actor/device/action/attachment semantics align with
+ *   `tests/hub-security/` (PR #5 / RHEA-622) and `src/shared/mobileClient/` (PR #8 / RHEA-624)
+ * - Frontend view models and delegation enums align with PR #1 (RHEA-619) and PR #7 (RHEA-620)
  */
 
 /* -------------------------------------------------------------------------- */
-/* Platform & Principal Primitives                                            */
+/* Platform & Adapter Capability Primitives (Isomorphic to PR #2)             */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Exact 14-platform union isomorphic to `PlatformId` in `src/adapters/types.ts`
+ * and `MobilePlatformId` in `src/shared/mobileSync.ts`. Kept local to `src/shared/`
+ * because `tsconfig.node.json` does not include `src/adapters/*`.
+ */
 export const HUB_PLATFORM_IDS = [
   'meta-muse',
   'grok',
@@ -31,6 +42,179 @@ export const HUB_PLATFORM_IDS = [
 
 export type HubPlatformId = (typeof HUB_PLATFORM_IDS)[number]
 
+export type ProviderSessionMode = 'stateful' | 'stateless' | 'ephemeral'
+export type IsolatedDelegationMode = 'ephemeral-stateless' | 'fresh-session' | 'none'
+export type AttachmentSupport = 'none' | 'images-only' | 'full'
+
+/**
+ * Isomorphic projection of PR #2 `AdapterCapabilities` (`src/adapters/capabilities.ts`)
+ * needed by the Hub context compiler and cross-bot delegation guard.
+ */
+export interface AdapterCapabilitySnapshot {
+  readonly platformId: HubPlatformId
+  readonly sessionPersistence: ProviderSessionMode
+  /** True only when the adapter returns a stable `sessionId` / `hermesSessionKey` usable for delta cursors. */
+  readonly returnsStableSessionId: boolean
+  /** Isolation level available for cross-bot delegation without polluting primary DM history. */
+  readonly isolatedDelegation: IsolatedDelegationMode
+  /** True when the platform rejects BotArk's multi-agent room frame & `[TOOL]` protocol (e.g. Hark). */
+  readonly refusesRoomFrame: boolean
+  readonly attachments: AttachmentSupport
+  /** Transport property: native external MCP client capability (kept separate from `BotCapabilityTag`). */
+  readonly mcpClientNative: boolean
+}
+
+/**
+ * Source-verified baseline capability table aligned with PR #2 (`src/adapters/capabilities.ts`).
+ * Ensures stateless REST platforms (`gemini`, `qwen`, `doubao`) and currently unstable-receipt
+ * adapters (`grok`, `ds-bot`) never falsely enter `stateful_delta`, and `isolatedDelegation: 'none'`
+ * platforms (`dot`, `cue`, `ds-bot`, `orca`, `today`) never silently pollute primary user threads.
+ */
+export const DEFAULT_PLATFORM_CAPABILITIES: Readonly<Record<HubPlatformId, AdapterCapabilitySnapshot>> =
+  Object.freeze({
+    'meta-muse': {
+      platformId: 'meta-muse',
+      sessionPersistence: 'stateful',
+      returnsStableSessionId: true,
+      isolatedDelegation: 'fresh-session',
+      refusesRoomFrame: false,
+      attachments: 'full',
+      mcpClientNative: false
+    },
+    grok: {
+      platformId: 'grok',
+      sessionPersistence: 'stateful',
+      returnsStableSessionId: false,
+      isolatedDelegation: 'fresh-session',
+      refusesRoomFrame: false,
+      attachments: 'full',
+      mcpClientNative: true
+    },
+    hark: {
+      platformId: 'hark',
+      sessionPersistence: 'stateful',
+      returnsStableSessionId: true,
+      isolatedDelegation: 'fresh-session',
+      refusesRoomFrame: true,
+      attachments: 'full',
+      mcpClientNative: false
+    },
+    dot: {
+      platformId: 'dot',
+      sessionPersistence: 'stateful',
+      returnsStableSessionId: true,
+      isolatedDelegation: 'none',
+      refusesRoomFrame: false,
+      attachments: 'images-only',
+      mcpClientNative: true
+    },
+    hermes: {
+      platformId: 'hermes',
+      sessionPersistence: 'stateful',
+      returnsStableSessionId: true,
+      isolatedDelegation: 'fresh-session',
+      refusesRoomFrame: false,
+      attachments: 'full',
+      mcpClientNative: true
+    },
+    antigravity: {
+      platformId: 'antigravity',
+      sessionPersistence: 'stateful',
+      returnsStableSessionId: true,
+      isolatedDelegation: 'fresh-session',
+      refusesRoomFrame: false,
+      attachments: 'full',
+      mcpClientNative: false
+    },
+    cue: {
+      platformId: 'cue',
+      sessionPersistence: 'stateful',
+      returnsStableSessionId: false,
+      isolatedDelegation: 'none',
+      refusesRoomFrame: false,
+      attachments: 'none',
+      mcpClientNative: false
+    },
+    'ds-bot': {
+      platformId: 'ds-bot',
+      sessionPersistence: 'stateful',
+      returnsStableSessionId: false,
+      isolatedDelegation: 'none',
+      refusesRoomFrame: false,
+      attachments: 'full',
+      mcpClientNative: false
+    },
+    gemini: {
+      platformId: 'gemini',
+      sessionPersistence: 'stateless',
+      returnsStableSessionId: false,
+      isolatedDelegation: 'ephemeral-stateless',
+      refusesRoomFrame: false,
+      attachments: 'full',
+      mcpClientNative: false
+    },
+    'gemini-web': {
+      platformId: 'gemini-web',
+      sessionPersistence: 'stateful',
+      returnsStableSessionId: true,
+      isolatedDelegation: 'fresh-session',
+      refusesRoomFrame: false,
+      attachments: 'images-only',
+      mcpClientNative: false
+    },
+    qwen: {
+      platformId: 'qwen',
+      sessionPersistence: 'stateless',
+      returnsStableSessionId: false,
+      isolatedDelegation: 'ephemeral-stateless',
+      refusesRoomFrame: false,
+      attachments: 'full',
+      mcpClientNative: false
+    },
+    doubao: {
+      platformId: 'doubao',
+      sessionPersistence: 'stateless',
+      returnsStableSessionId: false,
+      isolatedDelegation: 'ephemeral-stateless',
+      refusesRoomFrame: false,
+      attachments: 'full',
+      mcpClientNative: false
+    },
+    orca: {
+      platformId: 'orca',
+      sessionPersistence: 'stateful',
+      returnsStableSessionId: false,
+      isolatedDelegation: 'none',
+      refusesRoomFrame: false,
+      attachments: 'none',
+      mcpClientNative: false
+    },
+    today: {
+      platformId: 'today',
+      sessionPersistence: 'ephemeral',
+      returnsStableSessionId: false,
+      isolatedDelegation: 'none',
+      refusesRoomFrame: false,
+      attachments: 'none',
+      mcpClientNative: false
+    }
+  })
+
+/**
+ * Isomorphic to `supportsStatefulCursor(platformId)` in PR #2 (`src/adapters/capabilities.ts`).
+ */
+export function supportsStatefulCursorForCapability(cap: Pick<AdapterCapabilitySnapshot, 'sessionPersistence' | 'returnsStableSessionId'>): boolean {
+  return cap.sessionPersistence === 'stateful' && cap.returnsStableSessionId
+}
+
+export function getDefaultPlatformCapabilities(platformId: HubPlatformId): AdapterCapabilitySnapshot {
+  return DEFAULT_PLATFORM_CAPABILITIES[platformId]
+}
+
+/* -------------------------------------------------------------------------- */
+/* Common Sequence, Principal & ACL Primitives                                */
+/* -------------------------------------------------------------------------- */
+
 /** Monotonic per-conversation sequence number (1-based). */
 export type ConversationSeq = number
 
@@ -42,8 +226,8 @@ export type HubPrincipalKind = 'human' | 'bot' | 'system'
 export type VisibilityScope = 'all' | 'human_only' | 'allowlist' | 'denylist'
 
 /**
- * Per-message or per-artifact visibility ACL.
- * Prohibits default full-history broadcast to unauthorized bots.
+ * Per-message, per-summary, per-memory, or per-artifact visibility ACL.
+ * Fail-closed: unknown scopes deny bot access.
  */
 export interface VisibilityAcl {
   scope: VisibilityScope
@@ -58,53 +242,48 @@ export interface VisibilityAcl {
 /* -------------------------------------------------------------------------- */
 
 /**
- * Unified conversation model:
- * - `dm`: 2-party conversation (1 human + 1 bot, or 2 principals) — no separate data model.
+ * Unified conversation model (converged per review):
+ * - `dm`: 2-party conversation (1 human + 1 bot, or 2 principals).
  * - `group`: multi-participant collaboration room.
- * - `boardroom`: multi-bot advisory discussion oriented toward converging a DecisionDocument.
  * - `delegation`: isolated, traceable sub-conversation created by cross-bot delegation.
+ *
+ * Boardroom / decision convergence is modeled as a toggleable mode (`boardroomMode` /
+ * `activeDecisionDocId`) so any DM or Group can seamlessly evolve into decision convergence
+ * without migrating an immutable `kind`.
  */
-export type ConversationKind = 'dm' | 'group' | 'boardroom' | 'delegation'
+export type ConversationKind = 'dm' | 'group' | 'delegation'
 
 export type ConversationStatus = 'active' | 'paused' | 'archived' | 'closed'
 
 export interface ConversationGovernance {
-  /** Max autonomous bot turns per user trigger before requiring human continuation. */
   maxBotTurnsPerTrigger: number
-  /** Max bot messages per rolling minute per bot. */
   maxBotMessagesPerMinute: number
-  /** Whether bots may hand off to other bots via @mentions / [HANDOFF]. */
   allowBotHandoffs: boolean
-  /** Hard human pause flag: stops all automated bot dispatch while preserving reads. */
   humanStopped: boolean
-  /** If true, bot-authored content is always marked untrusted relative to human instructions. */
   isolateUntrustedBotPrompts: boolean
 }
 
 export interface Conversation {
   id: string
+  tenantId: string
+  accountId: string
   kind: ConversationKind
   title: string
   topic?: string
   status: ConversationStatus
+  /** Toggleable AI Boardroom mode for converging a versioned DecisionDocument. */
+  boardroomMode?: boolean
   createdBy: string
   createdAtMs: number
   updatedAtMs: number
-  /** Latest assigned per-conversation message sequence number. */
   lastSeq: ConversationSeq
-  /** Optional parent conversation when branched or spawned via delegation. */
   parentConversationId?: string
-  /** Optional parent message ID where this branch or delegation originated. */
   branchFromMessageId?: string
-  /** Default visibility policy applied to newly posted messages unless overridden. */
   defaultVisibility: VisibilityAcl
   governance: ConversationGovernance
   pinnedMessageIds: readonly string[]
-  /** Active DecisionDocument being converged in this conversation, if any. */
   activeDecisionDocId?: string
-  /** External execution references (e.g. Multica issues) linked to this conversation. */
   linkedExternalTaskIds?: readonly string[]
-  /** Current human brief / goal statement for group/boardroom rooms. */
   brief?: string
   briefVersion?: number
 }
@@ -120,11 +299,13 @@ export type ParticipantRole =
 
 export type ParticipantStatus = 'active' | 'muted' | 'blocked' | 'left' | 'removed'
 
+/** Explicit history share tier selected by human when inviting a bot into an existing room (DEC-003 C). */
+export type ParticipantJoinGrantMode = 'none' | 'brief_and_constraints' | 'recent_public_n'
+
 export interface Participant {
   id: string
   conversationId: string
   principalKind: HubPrincipalKind
-  /** Human user ID or stable Hub `botId`. */
   principalId: string
   displayName: string
   role: ParticipantRole
@@ -136,8 +317,12 @@ export interface Participant {
   joinedAtSeq: ConversationSeq
   leftAtMs?: number
   canSend: boolean
-  /** Earliest sequence this participant is permitted to inspect (prevents retroactive leakage). */
+  /** Earliest sequence this participant is permitted to inspect (default: `joinedAtSeq`). */
   visibleFromSeq: ConversationSeq
+  /** Explicit human-granted join sharing mode (default `'none'`). Never overrides `human_only` or `allowlist`. */
+  joinGrantMode?: ParticipantJoinGrantMode
+  /** When `joinGrantMode === 'recent_public_n'`, caps how many pre-join public messages are shared. */
+  joinGrantRecentCount?: number
   mutedUntilMs?: number
 }
 
@@ -204,6 +389,10 @@ export interface MessageReference {
   decisionDocId?: string
   decisionRevision?: number
   externalTaskId?: string
+  /**
+   * Display cache only: projection & compiler layers MUST clear `snippet` whenever
+   * `targetMessageId` is retracted or invisible to the requesting principal/bot.
+   */
   snippet?: string
   label?: string
 }
@@ -215,15 +404,20 @@ export interface MessageReaction {
 }
 
 /**
- * Separates deletable user content from retained compliance/audit metadata.
- * When `redaction` is present, `Message.text` MUST be emptied/scrubbed before sync or prompt compile.
+ * Two-tier deletion/redaction state (DEC-001 C):
+ * - `retracted`: bot-invisible, cascades to clear `revisions[]` / `snippet` / invalidate summaries
+ *   and forces stateful session rotation; optional local 24h encrypted undo.
+ * - `purged`: physical erasure of content slot in `ErasableContentStore`, retaining only
+ *   server-salted HMAC-SHA256 `auditHmac` + structural metadata.
  */
 export interface MessageRedaction {
   deletedAtMs: number
   deletedBy: string
   mode: 'retracted' | 'tombstoned' | 'purged'
-  /** Cryptographic digest of the original payload retained strictly for audit integrity. */
+  /** Server-salted HMAC-SHA256 digest of the original payload retained strictly for audit integrity. */
   auditHash: string
+  /** Optional local-only encrypted undo expiry (only valid when `mode === 'retracted'`). */
+  undoExpiresAtMs?: number
   reason?: string
 }
 
@@ -235,14 +429,16 @@ export interface Message {
   parentMessageId?: string
   kind: MessageKind
   authorKind: HubPrincipalKind
-  /** Human user ID, stable `botId`, or `'system'`. */
   authorId: string
   authorDisplayName: string
   platformId?: HubPlatformId
   accountId?: string
-  /** Starts at 1 and increments on every edit. */
   version: number
+  /** Empty string when `redaction` is present. */
   text: string
+  /** Indirection pointer into `ErasableContentStore` so append-only events never store raw body. */
+  contentRef?: string
+  /** Cleared on retraction/purge to prevent body residue. */
   revisions?: readonly MessageRevision[]
   references?: readonly MessageReference[]
   artifactIds?: readonly string[]
@@ -251,7 +447,6 @@ export interface Message {
   visibility: VisibilityAcl
   tags?: readonly MessageTag[]
   constraintPriority?: ConstraintPriority
-  /** Client-generated idempotency key for multi-device deduplication. */
   idempotencyKey: string
   causedByEventId?: string
   runId?: string
@@ -275,6 +470,8 @@ export type ArtifactStorageMode = 'hub_blob' | 'local_desktop_ref' | 'external_u
 
 export interface Artifact {
   id: string
+  tenantId: string
+  accountId: string
   conversationId: string
   messageId?: string
   kind: ArtifactKind
@@ -283,10 +480,14 @@ export interface Artifact {
   sizeBytes?: number
   sha256?: string
   storageMode: ArtifactStorageMode
-  /** Safe reference URI (never an unredacted local absolute filesystem path on untrusted links). */
   uriRef: string
   ownerDeviceId?: string
+  /** Independent artifact ACL. */
   acl: VisibilityAcl
+  /** Inherited parent message ACL; server auth requires BOTH `acl` AND `parentMessageAcl` to allow. */
+  parentMessageAcl?: VisibilityAcl
+  /** True if the parent message was retracted/purged (blocks download immediately). */
+  parentMessageRetracted?: boolean
   createdBy: string
   createdAtMs: number
   expiresAtMs?: number
@@ -315,7 +516,6 @@ export interface Run {
   triggeredByMessageId?: string
   delegationRequestId?: string
   status: RunStatus
-  /** Short sanitized phase/tool label; never prompt text or secrets. */
   phaseDetail?: string
   startedAtMs: number
   lastActivityAtMs: number
@@ -357,7 +557,7 @@ export interface Delivery {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Incremental Event Stream & Standalone Hub Sync                             */
+/* Incremental Event Stream, Opaque Cursors & Standalone Hub Sync             */
 /* -------------------------------------------------------------------------- */
 
 export type HubEventType =
@@ -382,9 +582,12 @@ export type HubEventType =
   | 'decision.revision_created'
   | 'decision.approved'
   | 'external_task.synced'
+  | 'session.revoked'
 
 export interface HubEvent<TPayload = unknown> {
   eventId: string
+  tenantId: string
+  accountId: string
   hubSeq: HubSeq
   conversationId: string
   conversationSeq: ConversationSeq
@@ -392,6 +595,10 @@ export interface HubEvent<TPayload = unknown> {
   actorKind: HubPrincipalKind
   actorId: string
   deviceId?: string
+  /** Principal/bot visibility governing who may read this event from EventLogStore. */
+  visibility: VisibilityAcl
+  /** Optional erasable content slot reference (append-only event never holds raw erasable body). */
+  contentRef?: string
   idempotencyKey: string
   causedByEventId?: string
   occurredAtMs: number
@@ -415,11 +622,14 @@ export type DeviceCapability =
 
 export interface RegisteredDevice {
   deviceId: string
+  tenantId: string
+  accountId: string
+  principalId: string
   name: string
   kind: DeviceKind
+  /** Device Ed25519 / ECDSA public key fingerprint verified on every signed request & refresh. */
   publicKeyFingerprint: string
   capabilities: readonly DeviceCapability[]
-  /** Bot IDs this device is authorized to execute locally via bridge. */
   exposedBotIds: readonly string[]
   online: boolean
   lastSeenAtMs: number
@@ -427,8 +637,19 @@ export interface RegisteredDevice {
   revokedAtMs?: number
 }
 
+/**
+ * Principal- and scope-bound opaque sync cursor.
+ * Prevents leaking hidden event volume across rooms/tenants via raw global sequence gaps.
+ */
+export interface OpaqueSyncCursor {
+  /** Signed/HMAC-protected opaque token bound to `(tenantId, accountId, principalId, scopeHash)`. */
+  token: string
+  issuedAtMs: number
+}
+
 export interface SyncCursorRequest {
-  afterHubSeq: HubSeq
+  /** Principal-bound opaque cursor (`null` for initial sync). */
+  cursor: OpaqueSyncCursor | null
   conversationIds?: readonly string[]
   limit?: number
   includeRedactedAudit?: boolean
@@ -436,7 +657,6 @@ export interface SyncCursorRequest {
   lightweightMedia?: boolean
 }
 
-/** Per-device / per-principal read watermark for Telegram-grade unread & multi-device read sync. */
 export interface ConversationReadWatermark {
   conversationId: string
   principalId: string
@@ -447,10 +667,10 @@ export interface ConversationReadWatermark {
   updatedAtMs: number
 }
 
-/** Compact conversation list projection for mobile/web cold-start and incremental sidebar updates. */
 export interface LightweightConversationPreview {
   conversationId: string
   kind: ConversationKind
+  boardroomMode?: boolean
   title: string
   lastSeq: ConversationSeq
   lastMessagePreview?: string
@@ -466,12 +686,9 @@ export interface LightweightConversationPreview {
 
 export interface SyncCursorResponse {
   events: readonly HubEvent[]
-  nextHubSeq: HubSeq
-  latestHubSeq: HubSeq
+  nextCursor: OpaqueSyncCursor
   hasMore: boolean
-  /** Updated read watermarks since `afterHubSeq` for mobile/desktop badge parity. */
   watermarks?: readonly ConversationReadWatermark[]
-  /** True when the requested cursor predates the Hub's retained log window. */
   requiresFullResync?: boolean
   resyncReason?: string
 }
@@ -480,13 +697,14 @@ export interface SyncCursorResponse {
 /* 4-Layer Context Isolation & Context Compiler Contracts                     */
 /* -------------------------------------------------------------------------- */
 
-export type ProviderSessionMode = 'stateful' | 'stateless' | 'ephemeral'
-
 export interface BotConversationCursor {
   conversationId: string
   botId: string
+  /** Highest CONTIGUOUSLY delivered main-channel sequence number (never skips evicted messages). */
   lastProcessedSeq: ConversationSeq
   lastProcessedMessageId?: string
+  /** Independent cursors per isolated (`thread_only`) thread so thread turns never advance main seq. */
+  threadCursors?: Readonly<Record<string, ConversationSeq>>
   providerSessionId?: string
   providerSessionGeneration: number
   sessionMode: ProviderSessionMode
@@ -494,13 +712,15 @@ export interface BotConversationCursor {
   lastCompiledAtMs?: number
   /** Map of messageId -> version previously delivered to this bot's active session. */
   deliveredVersions?: Readonly<Record<string, number>>
+  /** Layer-4 memory IDs already delivered to this stateful session (prevents per-turn replay). */
+  deliveredMemoryIds?: readonly string[]
 }
 
 export type TraceableSummaryKind = 'summary' | 'constraint' | 'decision' | 'open_task' | 'dissent'
 
 /**
- * Traceable, human-correctable summary entry.
- * Every entry MUST link back to source message IDs and covered sequence range.
+ * Immutable-chunk traceable summary entry (DEC-002 C).
+ * Strictly inherits ACL from its source messages so summaries never bypass Layer-2 isolation.
  */
 export interface TraceableSummaryEntry {
   id: string
@@ -510,6 +730,12 @@ export interface TraceableSummaryEntry {
   text: string
   sourceMessageIds: readonly string[]
   coveredSeqRange: readonly [ConversationSeq, ConversationSeq]
+  /** Visibility ACL derived as intersection of source message ACLs. */
+  visibility: VisibilityAcl
+  /** True when explicitly marked shareable with newly joined bots under `brief_and_constraints`. */
+  shareableOnJoin?: boolean
+  /** True for finalized immutable historical chunks (never rewritten, preserving prompt cache). */
+  immutableChunk?: boolean
   version: number
   humanVerified?: boolean
   humanCorrectionNote?: string
@@ -518,8 +744,9 @@ export interface TraceableSummaryEntry {
 }
 
 /**
- * Layer 4 cross-session memory reference.
- * Strictly isolated by conversation/room by default; requires explicit authorization to inject.
+ * Layer 4 cross-session memory reference (DEC-004).
+ * Strictly isolated by conversation/room by default; carries explicit ACL, bot allowlist,
+ * and optional single-use or expiry bounds.
  */
 export interface LongTermMemoryRef {
   memoryId: string
@@ -527,26 +754,30 @@ export interface LongTermMemoryRef {
   text: string
   sourceConversationId: string
   sourceMessageIds: readonly string[]
+  visibility: VisibilityAcl
+  /** Optional explicit per-bot allowlist further restricting which bots may read this memory. */
+  allowedBotIds?: readonly string[]
   explicitlyAuthorized: boolean
+  singleUse?: boolean
+  expiresAtMs?: number
 }
 
 export interface ContextBudget {
-  /** Hard ceiling on total compiled prompt tokens (estimated). */
   maxTokens: number
-  /** Hard ceiling on total compiled prompt UTF-16 chars. */
   maxChars: number
-  /** Reserved budget for framing and binding constraints/decisions. */
   reservedConstraintTokens: number
-  /** Maximum number of raw messages in the stateless recent window. */
   maxRecentMessages: number
-  /** Per-message truncation cap in chars. */
   maxMessageChars: number
-  /** Maximum chars allocated to traceable summaries. */
   maxSummaryChars: number
 }
 
+/**
+ * Authoritative exclusion reason codes (mapped 1:1 to PR #7 `ContextExcludedReason` in ADR-002).
+ */
 export type ContextExclusionReasonCode =
   | 'visibility_acl_denied'
+  | 'summary_acl_denied'
+  | 'summary_before_participant_join'
   | 'before_cursor_already_seen'
   | 'retracted_message'
   | 'thread_out_of_scope'
@@ -554,6 +785,8 @@ export type ContextExclusionReasonCode =
   | 'system_or_internal_excluded'
   | 'before_participant_join'
   | 'cross_room_memory_blocked'
+  | 'memory_already_delivered'
+  | 'memory_expired'
 
 export interface ContextExclusionEntry {
   messageId: string
@@ -569,6 +802,7 @@ export type ContextInclusionRole =
   | 'quoted_reference'
   | 'recent_window'
   | 'trigger'
+  | 'retraction_notice'
 
 export interface ContextInclusionEntry {
   messageId: string
@@ -578,25 +812,29 @@ export interface ContextInclusionEntry {
   replayed: boolean
 }
 
+/** Structured turn output for stateless REST providers (Gemini / Qwen / Doubao) & prompt caching. */
+export interface CompiledPromptTurn {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+  sourceMessageIds: readonly string[]
+  cacheable?: boolean
+}
+
 export interface ContextCompileInput {
   conversation: Conversation
   targetBotId: string
   targetBotName: string
   participants: readonly Participant[]
-  /** Layer 1: complete human conversation history (ordered by ascending `seq`). */
   messages: readonly Message[]
   cursor: BotConversationCursor
+  /** Optional explicit adapter capabilities (defaults to `DEFAULT_PLATFORM_CAPABILITIES[platformId]`). */
+  adapterCapabilities?: AdapterCapabilitySnapshot
   summaries?: readonly TraceableSummaryEntry[]
   longTermMemories?: readonly LongTermMemoryRef[]
   thread?: Thread
   triggerMessageId?: string
-  /** True when the upstream provider rotated/reset its server-side session. */
   sessionRotated?: boolean
   budget?: Partial<ContextBudget>
-  /**
-   * Optional telemetry input: map of `messageId -> last sent text` across earlier turns
-   * for this bot so the compiler can report exact re-transmitted duplicate bytes.
-   */
   previouslySentTextById?: Readonly<Record<string, string>>
   nowMs?: number
 }
@@ -613,26 +851,36 @@ export interface ContextLayerStats {
 
 export interface CompiledContextReport {
   modeUsed: ContextCompileMode
-  /** Deterministic, cache-friendly prefix (identity + binding constraints + verified summary). */
+  /** Structured system prompt / stable prefix for providers with native system role & prompt caching. */
+  systemPrefix: string
+  /** Structured multi-turn messages for stateless REST adapters (eliminating local history double-replay). */
+  turns: readonly CompiledPromptTurn[]
+  /**
+   * When `true`, stateless REST adapters (Gemini / Qwen / Doubao) MUST bypass their own local
+   * `getContents()` history replay because this compiler owns the full budgeted turn list.
+   */
+  bypassAdapterLocalHistory: boolean
+  /** Flattened stable prefix string (matches `systemPrefix`). */
   stablePrefix: string
-  /** Turn-specific dynamic content (delta / recent window / quotes / trigger). */
   dynamicSuffix: string
-  /** Final prompt string sent to the provider adapter. */
   compiledPrompt: string
-  /** Deterministic FNV-1a hex hash of `stablePrefix` for prompt-cache hit verification. */
+  /** Non-security prompt-cache stability hint (FNV-1a). */
   prefixHash: string
   estimatedTokens: number
   totalBytes: number
-  /** Exact UTF-8 bytes of message bodies that were already sent in an earlier turn. */
   duplicateBytes: number
-  /** Ratio `duplicateBytes / totalBytes` in `[0, 1]`. */
   duplicateRate: number
   includedIds: readonly string[]
   includedDetails: readonly ContextInclusionEntry[]
   excludedReasons: readonly ContextExclusionEntry[]
   preservedConstraintIds: readonly string[]
-  /** Must be empty for all human-binding constraints; non-empty signals a budget violation. */
   droppedConstraintIds: readonly string[]
+  /** Telemetry flag: true when human-binding constraints alone exceed `reservedConstraintTokens`. */
+  constraintBudgetExceededWarning: boolean
+  /** True when a previously delivered message was retracted and upstream stateful session must rotate. */
+  requiresSessionRotation: boolean
+  /** Message IDs that were previously delivered to this bot and have since been retracted/purged. */
+  retractedDeliveredIds: readonly string[]
   nextCursor: BotConversationCursor
   layerStats: ContextLayerStats
 }
@@ -641,6 +889,10 @@ export interface CompiledContextReport {
 /* Bot Friends Directory & Cross-Bot Private Delegation                       */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Authoritative Bot capability tags (transport flag `mcp_native` removed and moved to
+ * `AdapterCapabilitySnapshot.mcpClientNative`; aligned with PR #1 & PR #7 in ADR-002).
+ */
 export type BotCapabilityTag =
   | 'search'
   | 'design'
@@ -648,33 +900,34 @@ export type BotCapabilityTag =
   | 'analysis'
   | 'execution'
   | 'reasoning'
+  | 'writing'
   | 'multimodal'
-  | 'mcp_native'
+  | 'planning'
 
 export type BotOnlineStatus = 'online' | 'busy' | 'offline' | 'error'
 
 export interface BotFriendVisibilityPolicy {
-  /** Bot IDs permitted to discover and delegate to this bot. Empty = no bot-to-bot calls. */
   allowedCallerBotIds: readonly string[]
-  /** Whether the human owner may directly delegate to this bot from any conversation. */
   allowHumanDirect: boolean
-  /** Require explicit human confirmation when a caller delegates to this bot for the first time. */
   requireApprovalForNewCallers: boolean
 }
 
 export interface BotDirectoryEntry {
-  /** Stable Hub-scoped Bot ID (never reused across accounts). */
   botId: string
+  tenantId: string
   displayName: string
   avatar?: string
   platformId: HubPlatformId
   accountId: string
-  /** Disambiguates same-name bots across accounts (e.g. email/handle/workspace). */
   accountLabel: string
   model?: string
   modelVersion?: string
   onlineStatus: BotOnlineStatus
   capabilities: readonly BotCapabilityTag[]
+  /** Verified adapter capabilities aligned with PR #2 (`src/adapters/capabilities.ts`). */
+  adapterCapabilities: AdapterCapabilitySnapshot
+  /** True only when this bot has zero write/external-side-effect tools (required for Scoped Lease). */
+  isReadOnly: boolean
   groups: readonly string[]
   enabled: boolean
   acceptsDelegation: boolean
@@ -685,6 +938,9 @@ export interface BotDirectoryEntry {
 
 export type DelegationMode = 'sync' | 'async' | 'parallel_compare'
 
+/**
+ * Authoritative DelegationStatus enum (mapped to PR #1 & PR #7 in ADR-002).
+ */
 export type DelegationStatus =
   | 'pending_approval'
   | 'queued'
@@ -697,19 +953,12 @@ export type DelegationStatus =
   | 'blocked'
 
 export interface DelegationBudget {
-  /** Maximum call-chain depth (default 3). */
   maxDepth: number
-  /** Maximum total hops across a correlation chain (default 8). */
   maxTotalHops: number
-  /** Maximum conversational rounds within one delegation chain (default 6). */
   maxRoundsPerChain: number
-  /** Maximum estimated input tokens per delegated request (default 4,000). */
   maxTokensPerRequest: number
-  /** Maximum characters of authorized context excerpts (default 8,000). */
   maxContextChars: number
-  /** Maximum artifact references per delegation request (default 4). */
   maxAttachments: number
-  /** Execution timeout in milliseconds (default 90,000). */
   timeoutMs: number
 }
 
@@ -717,6 +966,7 @@ export interface DelegationTraceHop {
   requestId: string
   callerBotId: string
   targetBotId: string
+  /** SHA-256 task fingerprint (never 32-bit FNV). */
   taskFingerprint: string
   depth: number
   startedAtMs: number
@@ -731,39 +981,57 @@ export interface DelegationContextExcerpt {
 export type DelegationSensitivityLevel = 'normal' | 'sensitive' | 'cross_workspace'
 
 export interface DelegationContextSlice {
-  /** The specific question or task to ask the target bot. */
   explicitInstruction: string
-  /** Explicit allowlist of source message IDs authorized to be shared. */
   authorizedExcerptIds?: readonly string[]
-  /** Candidate excerpts supplied by caller; guard filters strictly against `authorizedExcerptIds`. */
   excerpts?: readonly DelegationContextExcerpt[]
-  /** Explicit allowlist of artifact IDs authorized for read-only reference. */
   authorizedArtifactIds?: readonly string[]
   sensitivityLevel: DelegationSensitivityLevel
-  /** Distinguishes explicit user-initiated consultation from autonomous bot forwarding. */
+  /** Client claim only — guard MUST require server-verified human turn trigger to treat as true. */
   userExplicitlyRequested: boolean
 }
 
+/**
+ * Scoped Trust Lease (DEC-103 C): replaces unbounded pair trust.
+ * Valid ONLY for `(tenantId, accountId, callerBotId, targetBotId, conversationId)`,
+ * instruction-only (0 excerpts, 0 artifacts), read-only target, TTL <= 7 days.
+ */
+export interface DelegationScopedLease {
+  leaseId: string
+  tenantId: string
+  accountId: string
+  callerBotId: string
+  targetBotId: string
+  conversationId: string
+  instructionOnly: true
+  readOnlyTargetOnly: true
+  grantedBy: string
+  grantedAtMs: number
+  expiresAtMs: number
+}
+
 export interface DelegationRequest {
-  /** Globally unique idempotency key for this delegation call. */
   requestId: string
-  /** Shared correlation ID across a multi-hop or parallel comparison chain. */
   correlationId: string
+  tenantId: string
+  accountId: string
   parentRequestId?: string
   sourceConversationId: string
   sourceThreadId?: string
   sourceMessageId?: string
   callerKind: HubPrincipalKind
-  /** Required when `callerKind === 'bot'`. */
   callerBotId?: string
+  /** Authenticated human principal ID when `callerKind === 'human'`. */
+  callerPrincipalId?: string
   targetBotId: string
   mode: DelegationMode
   context: DelegationContextSlice
-  /** Ordered ancestor hops leading to this request. */
+  /** Advisory client trace; Hub guard uses server-authoritative trace when present. */
   trace: readonly DelegationTraceHop[]
-  /** Current round count within this correlation chain (1-based). */
   roundNumber?: number
+  /** Client may only TIGHTEN budget relative to server ceiling (`Math.min`). */
   budget?: Partial<DelegationBudget>
+  /** Must be true + human-approved to invoke a target whose `isolatedDelegation === 'none'`. */
+  allowPrimaryThreadPollution?: boolean
   createdAtMs: number
 }
 
@@ -772,7 +1040,6 @@ export interface DelegationProvenance {
   attributedDisplayName: string
   attributedPlatformId: HubPlatformId
   attributedAccountLabel: string
-  /** Structural invariant: callers may never impersonate the target bot. */
   impersonationForbidden: true
   verifiedAtMs: number
 }
@@ -780,7 +1047,6 @@ export interface DelegationProvenance {
 export interface DelegationResponse {
   requestId: string
   correlationId: string
-  /** Isolated, traceable Hub conversation where the target bot worked. */
   delegationConversationId: string
   targetBotId: string
   status: DelegationStatus
@@ -799,6 +1065,7 @@ export interface DelegationResponse {
 export type DelegationGuardDenyCode =
   | 'target_not_found_or_unauthorized'
   | 'target_disabled_or_not_accepting'
+  | 'target_lacks_isolated_delegation'
   | 'self_delegation_forbidden'
   | 'cycle_detected'
   | 'duplicate_hop_in_chain'
@@ -806,11 +1073,14 @@ export type DelegationGuardDenyCode =
   | 'max_hops_exceeded'
   | 'max_rounds_exceeded'
   | 'token_budget_exceeded'
+  | 'artifact_acl_denied'
   | 'idempotency_conflict'
   | 'invalid_request'
 
 export interface DelegationAuditRecord {
   auditId: string
+  tenantId: string
+  accountId: string
   requestId: string
   correlationId: string
   callerKind: HubPrincipalKind
@@ -822,6 +1092,7 @@ export interface DelegationAuditRecord {
   transmittedBytes: number
   transmittedExcerptCount: number
   droppedExcerptCount: number
+  droppedArtifactCount: number
   redactedSecretCount: number
   timestampMs: number
 }
@@ -863,11 +1134,9 @@ export interface DecisionRevision {
   risks: readonly string[]
   dependencies: readonly string[]
   openQuestions: readonly string[]
-  /** Traceable references back to originating boardroom/DM messages. */
   sourceCitations: readonly MessageReference[]
-  /** Preserved minority / opposing bot viewpoints. */
   dissents: readonly DecisionDissentRecord[]
-  /** Immutable content digest binding approval to this exact revision. */
+  /** SHA-256 content digest binding approval to this exact immutable revision. */
   contentHash: string
 }
 
@@ -881,7 +1150,6 @@ export interface DecisionApprovalRecord {
   targetSystem: 'multica'
   targetProjectId?: string
   targetAssigneeOrSquad?: string
-  /** Never allows forwarding raw private DM transcripts. */
   shareScope: DecisionShareScope
 }
 
@@ -898,10 +1166,6 @@ export interface DecisionDocument {
   updatedAtMs: number
 }
 
-/**
- * Authoritative execution statuses mirrored from Multica (read-only in BotArk).
- * BotArk MUST NEVER fabricate `done` locally; status always originates from Multica MCP.
- */
 export type ExternalTaskAuthorityStatus =
   | 'backlog'
   | 'todo'
@@ -934,9 +1198,10 @@ export interface ExternalTaskBlocker {
 }
 
 /**
- * Lightweight external execution reference card displayed inside BotArk chat streams.
- * Prevents duplicate Multica issue creation via `idempotencyKey` and binds execution
- * strictly to an approved `DecisionRevision`.
+ * Dual-key ExternalTaskRef (DEC-104 C):
+ * - `createIdempotencyKey`: fixed `create:${decisionDocumentId}:${externalProjectId}` (prevents duplicate issue creation)
+ * - `latestAmendIdempotencyKey`: `amend:${externalTaskId}:rev${submittedRevision}` (tracks amendments on open issues)
+ * - `followUpOfExternalTaskId`: set when original issue is already `done`/`cancelled` and user confirms a follow-up issue.
  */
 export interface ExternalTaskRef {
   id: string
@@ -951,8 +1216,12 @@ export interface ExternalTaskRef {
   submittedRevision: number
   submittedContentHash: string
   submittedBy: string
-  /** Deterministic idempotency key (e.g. `${decisionDocumentId}:rev${submittedRevision}:${targetProjectId}`). */
-  idempotencyKey: string
+  /** Fixed creation idempotency key: `create:${decisionDocumentId}:${externalProjectId}`. */
+  createIdempotencyKey: string
+  /** Amendment idempotency key for post-submission revisions: `amend:${externalTaskId}:rev${n}`. */
+  latestAmendIdempotencyKey?: string
+  /** Linked predecessor externalTaskId if spawned as a follow-up after a closed issue. */
+  followUpOfExternalTaskId?: string
   deliveryTarget?: string
   authorityStatus: ExternalTaskAuthorityStatus
   milestones: readonly ExternalTaskMilestone[]
@@ -966,7 +1235,7 @@ export interface ExternalTaskRef {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Hub Sync Security, Trust Boundaries & Storage Abstraction (Release Blocker)*/
+/* Hub Sync Security, Pairing/Refresh, Trust Boundaries & Minimal Storage     */
 /* -------------------------------------------------------------------------- */
 
 export type HubTrustZone =
@@ -976,35 +1245,52 @@ export type HubTrustZone =
   | 'third_party_provider'
 
 export interface HubTransportContext {
-  /** True when transport is protected by TLS 1.3 (or mTLS). */
   isTls: boolean
-  /** True only for strictly local loopback (`127.0.0.1` / `::1`) development/IPC. */
   isLoopback: boolean
   tlsVersion?: '1.2' | '1.3'
   clientCertFingerprint?: string
+  /** Source IP / connection key used for pre-authentication rate limiting. */
+  clientIp?: string
 }
 
+export type HubAuthResourceType = 'room' | 'account' | 'device' | 'tool' | 'attachment'
+export type HubAuthAction = 'read' | 'write' | 'execute' | 'sync'
+
 /**
- * Fine-grained server-side authorization scopes enforced on every Hub request.
- * Default-deny across all five resource dimensions.
+ * 2D Resource × Action permission entry (RHEA-621 #2 + PR #5).
+ * For `tool`, `boundAgentId` enforces joint `agent + tool` authorization.
  */
+export interface HubResourcePermission {
+  resourceType: HubAuthResourceType
+  resourceId: string
+  allowedActions: readonly HubAuthAction[]
+  /** Required when `resourceType === 'tool'` to prevent unbound cross-agent tool calls. */
+  boundAgentId?: string
+}
+
 export interface HubSessionScopes {
+  tenantId: string
   allowedConversationIds: readonly string[]
   allowedAccountIds: readonly string[]
   allowedDeviceIds: readonly string[]
-  allowedToolNames: readonly string[]
+  /** Joint `agentId:toolName` allowlist (e.g. `bot_grok_work:delegate_task`). */
+  allowedAgentTools: readonly string[]
   allowedArtifactIds: readonly string[]
+  /** Allowed actions for this session (e.g. read-only mobile observer gets `['read', 'sync']`). */
+  allowedActions: readonly HubAuthAction[]
+  /** Optional fine-grained per-resource action overrides (intersection with `allowedActions`). */
+  resourcePermissions?: readonly HubResourcePermission[]
 }
 
-/**
- * Short-lived session credential bound to one registered device and one account.
- * Indefinite static bearer tokens are forbidden for remote Hub sync.
- */
 export interface ShortLivedSessionCredential {
   sessionTokenId: string
-  deviceId: string
-  principalId: string
+  refreshTokenId: string
+  tenantId: string
   accountId: string
+  principalId: string
+  deviceId: string
+  /** Bound to `RegisteredDevice.publicKeyFingerprint`. */
+  publicKeyFingerprint: string
   issuedAtMs: number
   expiresAtMs: number
   rotatedFromTokenId?: string
@@ -1012,88 +1298,221 @@ export interface ShortLivedSessionCredential {
   scopes: HubSessionScopes
 }
 
-export type HubAuthResourceType = 'room' | 'account' | 'device' | 'tool' | 'attachment'
-export type HubAuthAction = 'read' | 'write' | 'execute' | 'sync'
+/** One-time device pairing ticket (PR #5). */
+export interface PairingTicket {
+  ticketId: string
+  tenantId: string
+  accountId: string
+  principalId: string
+  issuedAtMs: number
+  expiresAtMs: number
+  consumedAtMs?: number
+  consumedByDeviceId?: string
+}
 
-/** Replay-protected sync or RPC request envelope validated by the Hub security gate. */
+/** Refresh token record with rotation, reuse detection, and 10-15s weak-network grace window (RHEA-621 #3). */
+export interface RefreshTokenRecord {
+  refreshTokenId: string
+  tenantId: string
+  accountId: string
+  principalId: string
+  deviceId: string
+  publicKeyFingerprint: string
+  issuedAtMs: number
+  expiresAtMs: number
+  rotatedAtMs?: number
+  /** Same-device PoP idempotent retry grace window (`rotatedAtMs + 10..15s`) for flaky mobile networks. */
+  graceUntilMs?: number
+  replacedByRefreshTokenId?: string
+  cachedRotatedSessionTokenId?: string
+  revokedAtMs?: number
+}
+
+/** Sliding-window sequence state (64-wide) supporting out-of-order concurrent mobile HTTP/2 requests. */
+export interface ReplaySequenceWindow {
+  highestSeq: number
+  seenInWindow: ReadonlySet<number>
+}
+
+/**
+ * Cryptographically authenticated sync/RPC envelope.
+ * Free-text `rawSummary` is intentionally omitted to enforce whitelist-only structured auditing.
+ */
 export interface SignedSyncEnvelope {
   envelopeId: string
+  tenantId: string
+  accountId: string
   sessionTokenId: string
   deviceId: string
-  accountId: string
-  /** Single-use cryptographically random nonce within the replay window. */
+  publicKeyFingerprint: string
   nonce: string
-  /** Strictly monotonic per-device sequence number to block out-of-order replays. */
   clientSeq: number
   sentAtMs: number
   resourceType: HubAuthResourceType
   resourceId: string
   action: HubAuthAction
+  /** Required when `resourceType === 'tool'` for joint `agent + tool` authorization. */
+  agentId?: string
+  /** SHA-256 hex hash of canonical payload body. */
   payloadHash: string
-  /** Optional raw summary for audit trail (always redacted before persistence). */
-  rawSummary?: string
+  /** Optional raw payload body; when provided, gate verifies `sha256Hex(payloadBody) === payloadHash`. */
+  payloadBody?: string
+  /** HMAC-SHA256 or Ed25519 signature over canonical envelope fields + `payloadHash`. */
+  signature: string
 }
 
+/**
+ * Authoritative Hub sync security error codes (aligned with PR #5 & PR #8 in ADR-002).
+ */
 export type HubSyncSecurityDenyCode =
   | 'tls_required_for_non_loopback'
+  | 'tls_version_unsupported'
   | 'credential_missing_or_invalid'
+  | 'credential_ttl_exceeded'
   | 'credential_expired'
   | 'credential_revoked'
   | 'device_not_registered'
   | 'device_revoked'
   | 'device_credential_mismatch'
-  | 'cross_account_access_denied'
+  | 'device_key_fingerprint_mismatch'
+  | 'envelope_signature_invalid'
+  | 'payload_hash_mismatch'
+  | 'cross_tenant_or_account_denied'
   | 'room_unauthorized'
+  | 'room_membership_revoked'
   | 'account_unauthorized'
   | 'device_unauthorized'
   | 'tool_unauthorized'
   | 'attachment_unauthorized'
+  | 'attachment_parent_inaccessible'
+  | 'action_unauthorized'
   | 'replay_nonce_reused'
   | 'replay_timestamp_skew'
-  | 'replay_seq_regression'
+  | 'replay_seq_duplicate'
+  | 'replay_seq_out_of_window'
   | 'rate_limit_exceeded'
+  | 'pairing_ticket_invalid_or_expired'
+  | 'pairing_ticket_already_used'
+  | 'refresh_token_invalid_or_expired'
+  | 'refresh_token_reused'
 
+/**
+ * External client-facing error code (hides internal device/credential existence to block enumeration oracles).
+ */
+export type PublicSyncErrorCode =
+  | 'authentication_failed'
+  | 'credential_expired'
+  | 'device_revoked'
+  | 'forbidden'
+  | 'replay_rejected'
+  | 'rate_limit_exceeded'
+  | 'tls_required'
+  | 'refresh_token_reused'
+
+/**
+ * Strictly whitelisted structured audit record (PR #5 compliant: zero free-text `rawSummary`).
+ */
 export interface SyncSecurityAuditRecord {
   auditId: string
   envelopeId: string
-  deviceId: string
+  tenantId: string
   accountId: string
-  sessionTokenId: string
+  deviceId: string
+  principalId?: string
+  /** Truncated SHA-256 hash of `sessionTokenId` (never stores raw bearer token). */
+  sessionTokenHashPrefix: string
   resourceType: HubAuthResourceType
   resourceId: string
   action: HubAuthAction
   decision: 'allow' | 'deny'
+  httpStatus: 200 | 401 | 403 | 429
+  publicErrorCode?: PublicSyncErrorCode
   denyCode?: HubSyncSecurityDenyCode
-  redactedSummary?: string
-  redactedSecretCount: number
   timestampMs: number
+}
+
+export interface DeviceRevocationEffect {
+  deviceId: string
+  revokedAtMs: number
+  revokedCredentialIds: readonly string[]
+  revokedRefreshTokenIds: readonly string[]
+  /** Broadcast event instructing all gateways to drop WSS/SSE streams for this device immediately. */
+  sessionRevokedEvent: HubEvent<{
+    deviceId: string
+    revokedAtMs: number
+    terminateStreams: 'all_wss_and_sse'
+    abortDesktopBridgeRuns: true
+  }>
 }
 
 export interface OfflineMessageMutation {
   mutationId: string
   idempotencyKey: string
+  tenantId: string
   conversationId: string
   messageId: string
   kind: 'edit' | 'retract'
-  /** Message version observed by the offline client before mutating. */
   baseVersion: number
   nextText?: string
   actorId: string
+  actorRole: ParticipantRole
+  /** Server-verified flag indicating whether `actorId` currently has read access to this message. */
+  actorStillCanRead: boolean
   clientAtMs: number
 }
 
 export type OfflineConflictOutcome =
   | { status: 'applied'; nextVersion: number }
   | { status: 'deduplicated'; currentVersion: number }
+  | { status: 'rejected_target_mismatch'; reason: string }
+  | { status: 'rejected_unauthorized'; reason: string }
   | { status: 'rejected_tombstoned'; reason: string }
-  | { status: 'conflict_version_mismatch'; expectedBaseVersion: number; currentVersion: number; serverText: string }
+  | {
+      status: 'conflict_version_mismatch'
+      expectedBaseVersion: number
+      currentVersion: number
+      /** Included ONLY when `actorStillCanRead === true`; omitted otherwise to prevent post-revocation leakage. */
+      serverText?: string
+      serverTextRedacted: boolean
+    }
 
-/**
- * Storage-engine-agnostic repository contract (SQL/DB choice intentionally deferred).
- * Allows in-memory synthetic verification today and pluggable durable engines later.
- */
-export interface HubEventStoreContract {
+/* -------------------------------------------------------------------------- */
+/* Three Minimal Storage Abstractions (DEC-105 C — SQL/DB Choice Deferred)    */
+/* -------------------------------------------------------------------------- */
+
+export interface SyncPrincipalContext {
+  tenantId: string
+  accountId: string
+  principalId: string
+  deviceId: string
+  activeConversationIds: ReadonlySet<string>
+}
+
+/** 1. Append-only event metadata log with principal-level pushdown filtering & opaque cursors. */
+export interface EventLogStore {
   appendEvent(event: HubEvent): Promise<{ hubSeq: HubSeq; deduplicated: boolean }>
-  readEventsSince(request: SyncCursorRequest): Promise<SyncCursorResponse>
-  getLatestHubSeq(): Promise<HubSeq>
+  readEventsForPrincipal(
+    principal: SyncPrincipalContext,
+    request: SyncCursorRequest
+  ): Promise<SyncCursorResponse>
+  getLatestHubSeq(tenantId: string): Promise<HubSeq>
+}
+
+/** 2. Physically erasable content slot store (enables true physical erasure alongside append-only event logs). */
+export interface ErasableContentStore {
+  putContent(contentRef: string, encryptedPayload: Uint8Array): Promise<void>
+  getContent(contentRef: string): Promise<Uint8Array | null>
+  eraseContent(contentRef: string): Promise<boolean>
+}
+
+/** 3. Atomic durable security state store (ensures revocations, replay windows & tickets survive restarts). */
+export interface SecurityStateStore {
+  getDevice(deviceId: string): Promise<RegisteredDevice | null>
+  saveDevice(device: RegisteredDevice): Promise<void>
+  consumePairingTicket(ticketId: string, deviceId: string, nowMs: number): Promise<PairingTicket | null>
+  getRefreshToken(refreshTokenId: string): Promise<RefreshTokenRecord | null>
+  saveRefreshToken(record: RefreshTokenRecord): Promise<void>
+  recordNonceIfFresh(deviceId: string, nonce: string, expiresAtMs: number): Promise<boolean>
+  getReplayWindow(deviceId: string): Promise<ReplaySequenceWindow>
+  saveReplayWindow(deviceId: string, window: ReplaySequenceWindow): Promise<void>
 }

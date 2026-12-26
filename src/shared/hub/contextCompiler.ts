@@ -1,32 +1,38 @@
 /**
- * Pure, Side-Effect-Free Incremental Context Compiler (v1)
+ * Pure, Side-Effect-Free Incremental Context Compiler (v1.1)
  *
  * Implements 4-layer context isolation:
  *   Layer 1: Complete human chat history (input `messages`)
- *   Layer 2: Agent-visible history (ACL + thread + join-seq + redaction filtered)
- *   Layer 3: Model actual input (stateful delta OR stateless cache-friendly prefix rebuild)
- *   Layer 4: Cross-session long-term memory (strictly opt-in & room-isolated)
+ *   Layer 2: Agent-visible history (ACL + thread + join-seq/joinGrant + redaction filtered)
+ *   Layer 3: Model actual input (stateful delta OR stateless structured prefix rebuild)
+ *   Layer 4: Cross-session long-term memory (strictly ACL-checked, opt-in & room-isolated)
  *
- * Guarantees:
- * - Zero unauthorized message leakage (fail-closed ACL evaluation)
- * - Zero silent dropping of human-binding constraints/decisions
- * - Accurate UTF-8 duplicate-byte and token estimation telemetry
- * - Deterministic `stablePrefix` + `prefixHash` for stateless prompt caching
+ * Security & Correctness Invariants:
+ * - Zero unauthorized message, summary, snippet, or Layer-4 memory leakage
+ * - Zero silent dropping of human-binding constraints/decisions (+ budget overrun warning telemetry)
+ * - Contiguous cursor advancement (never skips budget-evicted messages) + isolated `threadCursors`
+ * - Retraction of previously delivered messages flags `requiresSessionRotation: true` + sanitized notice
+ * - Platform-capability gate via `supportsStatefulCursorForCapability` (stateless REST never enters delta)
+ * - Structured `systemPrefix` + `turns[]` + `bypassAdapterLocalHistory` for stateless REST providers
  */
 
-import type {
-  BotConversationCursor,
-  CompiledContextReport,
-  ContextBudget,
-  ContextCompileInput,
-  ContextCompileMode,
-  ContextExclusionEntry,
-  ContextInclusionEntry,
-  LongTermMemoryRef,
-  Message,
-  Participant,
-  TraceableSummaryEntry,
-  VisibilityAcl
+import {
+  getDefaultPlatformCapabilities,
+  supportsStatefulCursorForCapability,
+  type BotConversationCursor,
+  type CompiledContextReport,
+  type CompiledPromptTurn,
+  type ContextBudget,
+  type ContextCompileInput,
+  type ContextCompileMode,
+  type ContextExclusionEntry,
+  type ContextInclusionEntry,
+  type LongTermMemoryRef,
+  type Message,
+  type MessageReference,
+  type Participant,
+  type TraceableSummaryEntry,
+  type VisibilityAcl
 } from './types'
 
 export const DEFAULT_CONTEXT_BUDGET: ContextBudget = {
@@ -48,7 +54,6 @@ export function utf8ByteLength(text: string): number {
     } else if (code < 0x800) {
       bytes += 2
     } else if (code >= 0xd800 && code <= 0xdbff) {
-      // Surrogate pair -> 4 UTF-8 bytes
       bytes += 4
       i++
     } else {
@@ -82,7 +87,10 @@ export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(weighted))
 }
 
-/** Deterministic FNV-1a 32-bit hex hash (zero crypto imports, pure JS). */
+/**
+ * Non-security FNV-1a 32-bit hex hash — strictly for prompt-cache stability hints (`prefixHash`).
+ * Never use for security IDs, fingerprints, or content integrity (use `sha256Hex` in `./crypto`).
+ */
 export function fnv1aHex(text: string): string {
   let hash = 0x811c9dc5
   for (let i = 0; i < text.length; i++) {
@@ -92,7 +100,6 @@ export function fnv1aHex(text: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0')
 }
 
-/** Safe UTF-16 truncation that never splits a surrogate pair. */
 function truncateText(text: string, maxChars: number): string {
   if (maxChars <= 0) return ''
   if (text.length <= maxChars) return text
@@ -103,11 +110,7 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, Math.max(0, end)).trimEnd()}…`
 }
 
-/**
- * Fail-closed visibility ACL check for a target bot.
- * Humans are not subject to bot-visibility restrictions; bots only see messages
- * explicitly permitted by `acl`.
- */
+/** Fail-closed visibility ACL check for a target bot. */
 export function isVisibleToBot(acl: VisibilityAcl, targetBotId: string): boolean {
   switch (acl.scope) {
     case 'all':
@@ -121,6 +124,27 @@ export function isVisibleToBot(acl: VisibilityAcl, targetBotId: string): boolean
     default:
       return false
   }
+}
+
+/**
+ * Projects `MessageReference[]` for a target bot, scrubbing `snippet` whenever the
+ * referenced message was retracted or is invisible to `targetBotId`.
+ */
+export function sanitizeMessageReferencesForBot(
+  references: readonly MessageReference[] | undefined,
+  messagesById: ReadonlyMap<string, Message>,
+  targetBotId: string
+): MessageReference[] {
+  if (!references?.length) return []
+  return references.map((ref) => {
+    if (!ref.targetMessageId || !ref.snippet) return ref
+    const target = messagesById.get(ref.targetMessageId)
+    if (!target || target.redaction || !isVisibleToBot(target.visibility, targetBotId)) {
+      const { snippet: _cleared, ...rest } = ref
+      return rest
+    }
+    return ref
+  })
 }
 
 export function isBindingConstraintMessage(message: Message): boolean {
@@ -182,58 +206,144 @@ function formatSummaryLine(entry: TraceableSummaryEntry): string {
   return `- [${entry.kind.toUpperCase()} v${entry.version}${verified} | ${range} | src:${src}] ${entry.text.trim()}${correction}`
 }
 
+function evaluateSummaries(
+  conversationId: string,
+  targetBotId: string,
+  visibleFromSeq: number,
+  participant: Participant | undefined,
+  summaries: readonly TraceableSummaryEntry[] | undefined,
+  exclusions: ContextExclusionEntry[]
+): TraceableSummaryEntry[] {
+  if (!summaries?.length) return []
+  const allowed: TraceableSummaryEntry[] = []
+  for (const s of summaries) {
+    if (s.conversationId !== conversationId || s.supersededById) continue
+    if (!isVisibleToBot(s.visibility, targetBotId)) {
+      exclusions.push({
+        messageId: s.id,
+        seq: s.coveredSeqRange[1],
+        reason: 'summary_acl_denied',
+        detail: `Summary ${s.id} visibility scope '${s.visibility.scope}' denies bot ${targetBotId}`
+      })
+      continue
+    }
+    const coversPreJoin = s.coveredSeqRange[0] < visibleFromSeq
+    const grantedOnJoin =
+      participant?.joinGrantMode === 'brief_and_constraints' &&
+      s.shareableOnJoin === true &&
+      s.visibility.scope === 'all'
+    if (coversPreJoin && !grantedOnJoin) {
+      exclusions.push({
+        messageId: s.id,
+        seq: s.coveredSeqRange[1],
+        reason: 'summary_before_participant_join',
+        detail: `Summary ${s.id} starts at seq ${s.coveredSeqRange[0]} before participant visibleFromSeq ${visibleFromSeq}`
+      })
+      continue
+    }
+    allowed.push(s)
+  }
+  return allowed
+}
+
 function evaluateLayer4Memories(
   conversationId: string,
+  targetBotId: string,
   memories: readonly LongTermMemoryRef[] | undefined,
+  alreadyDeliveredIds: ReadonlySet<string>,
+  isStatefulDelta: boolean,
+  nowMs: number,
   exclusions: ContextExclusionEntry[]
 ): { authorized: LongTermMemoryRef[]; blockedCount: number } {
   if (!memories?.length) return { authorized: [], blockedCount: 0 }
   const authorized: LongTermMemoryRef[] = []
   let blockedCount = 0
   for (const mem of memories) {
-    const sameRoom = mem.sourceConversationId === conversationId
-    const allowed =
-      mem.explicitlyAuthorized && (mem.scope === 'user_explicit_global' || (mem.scope === 'conversation' && sameRoom))
-    if (allowed) {
-      authorized.push(mem)
-    } else {
+    if (mem.expiresAtMs !== undefined && mem.expiresAtMs <= nowMs) {
       blockedCount++
       exclusions.push({
         messageId: mem.memoryId,
         seq: 0,
-        reason: 'cross_room_memory_blocked',
+        reason: 'memory_expired',
+        detail: `Long-term memory ${mem.memoryId} expired at ${mem.expiresAtMs}`
+      })
+      continue
+    }
+    const sameRoom = mem.sourceConversationId === conversationId
+    const scopeAllowed =
+      mem.explicitlyAuthorized && (mem.scope === 'user_explicit_global' || (mem.scope === 'conversation' && sameRoom))
+    const aclAllowed =
+      isVisibleToBot(mem.visibility, targetBotId) &&
+      (!mem.allowedBotIds || mem.allowedBotIds.includes(targetBotId))
+
+    if (!scopeAllowed || !aclAllowed) {
+      blockedCount++
+      exclusions.push({
+        messageId: mem.memoryId,
+        seq: 0,
+        reason: !scopeAllowed ? 'cross_room_memory_blocked' : 'visibility_acl_denied',
         detail: !mem.explicitlyAuthorized
           ? 'Long-term memory not explicitly authorized'
-          : `Memory scoped to conversation ${mem.sourceConversationId}, blocked in ${conversationId}`
+          : !aclAllowed
+            ? `Memory ${mem.memoryId} ACL denies bot ${targetBotId}`
+            : `Memory scoped to conversation ${mem.sourceConversationId}, blocked in ${conversationId}`
       })
+      continue
     }
+
+    if (isStatefulDelta && alreadyDeliveredIds.has(mem.memoryId)) {
+      exclusions.push({
+        messageId: mem.memoryId,
+        seq: 0,
+        reason: 'memory_already_delivered',
+        detail: `Memory ${mem.memoryId} already delivered to stateful session`
+      })
+      continue
+    }
+
+    authorized.push(mem)
   }
   return { authorized, blockedCount }
 }
 
 /**
- * Pure v1 incremental context compiler.
- *
- * Given Layer 1 messages, a per-bot cursor, optional traceable summaries, and
- * optional Layer 4 memory refs, computes:
- * - The exact prompt (`stablePrefix` + `dynamicSuffix`)
- * - Observability metrics (`estimatedTokens`, `duplicateBytes`, `duplicateRate`,
- *   `includedIds`, `excludedReasons`, `preservedConstraintIds`, `droppedConstraintIds`)
- * - The advanced `nextCursor` (pure return value; caller persists after delivery)
+ * Pure v1.1 incremental context compiler.
  */
 export function compileContext(input: ContextCompileInput): CompiledContextReport {
   const budget = resolveBudget(input.budget)
   const nowMs = input.nowMs ?? Date.now()
   const { conversation, targetBotId, targetBotName, cursor } = input
 
-  // Sort deterministically by seq ascending (without mutating input array).
   const orderedMessages = [...input.messages].sort((a, b) => a.seq - b.seq)
+  const allMessagesById = new Map<string, Message>(orderedMessages.map((m) => [m.id, m]))
   const participant: Participant | undefined = input.participants.find(
     (p) => p.principalKind === 'bot' && p.principalId === targetBotId
   )
   const visibleFromSeq = participant?.visibleFromSeq ?? 0
+  const deliveredVersions = cursor.deliveredVersions ?? {}
+
+  // Pre-compute optional explicit pre-join public window for `joinGrantMode === 'recent_public_n'`
+  const preJoinGrantedIds = new Set<string>()
+  if (participant?.joinGrantMode === 'recent_public_n' && (participant.joinGrantRecentCount ?? 0) > 0) {
+    const publicPreJoin = orderedMessages.filter(
+      (m) => m.seq < visibleFromSeq && !m.redaction && !isExcludedInternalKind(m) && m.visibility.scope === 'all'
+    )
+    for (const m of publicPreJoin.slice(-(participant.joinGrantRecentCount ?? 0))) {
+      preJoinGrantedIds.add(m.id)
+    }
+  }
 
   const excludedReasons: ContextExclusionEntry[] = []
+
+  // Detect any previously delivered messages that have since been retracted/purged!
+  const retractedDeliveredIds: string[] = []
+  for (const msg of orderedMessages) {
+    if (msg.redaction && deliveredVersions[msg.id] !== undefined) {
+      retractedDeliveredIds.push(msg.id)
+    }
+  }
+  const requiresSessionRotation =
+    retractedDeliveredIds.length > 0 && Boolean(cursor.providerSessionId) && cursor.sessionMode === 'stateful'
 
   // --- Layer 1 -> Layer 2: Agent-Visible History Filtering ---
   const visibleMessages: Message[] = []
@@ -258,15 +368,6 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
       })
       continue
     }
-    if (msg.seq < visibleFromSeq) {
-      excludedReasons.push({
-        messageId: msg.id,
-        seq: msg.seq,
-        reason: 'before_participant_join',
-        detail: `Message seq ${msg.seq} precedes participant visibleFromSeq ${visibleFromSeq}`
-      })
-      continue
-    }
     if (!isVisibleToBot(msg.visibility, targetBotId)) {
       excludedReasons.push({
         messageId: msg.id,
@@ -275,6 +376,22 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
         detail: `Visibility scope '${msg.visibility.scope}' denies bot ${targetBotId}`
       })
       continue
+    }
+    if (msg.seq < visibleFromSeq) {
+      const grantedConstraint =
+        participant?.joinGrantMode === 'brief_and_constraints' &&
+        isBindingConstraintMessage(msg) &&
+        msg.visibility.scope === 'all'
+      const grantedRecent = preJoinGrantedIds.has(msg.id)
+      if (!grantedConstraint && !grantedRecent) {
+        excludedReasons.push({
+          messageId: msg.id,
+          seq: msg.seq,
+          reason: 'before_participant_join',
+          detail: `Message seq ${msg.seq} precedes participant visibleFromSeq ${visibleFromSeq}`
+        })
+        continue
+      }
     }
     if (
       input.thread &&
@@ -292,31 +409,66 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
       continue
     }
 
-    visibleMessages.push(msg)
-    visibleById.set(msg.id, msg)
+    // Scrub stale/unauthorized reference snippets on the projected copy
+    const safeRefs = sanitizeMessageReferencesForBot(msg.references, allMessagesById, targetBotId)
+    const projectedMsg: Message = safeRefs.length ? { ...msg, references: safeRefs } : msg
+    visibleMessages.push(projectedMsg)
+    visibleById.set(projectedMsg.id, projectedMsg)
   }
 
-  // Evaluate Layer 4 long-term memories (default closed across rooms).
-  const layer4 = evaluateLayer4Memories(conversation.id, input.longTermMemories, excludedReasons)
+  // Platform capability gate (PR #2 alignment): stateless REST or unstable-receipt platforms
+  // NEVER mistakenly enter `stateful_delta`.
+  const resolvedCaps =
+    input.adapterCapabilities ??
+    (participant?.platformId ? getDefaultPlatformCapabilities(participant.platformId) : undefined)
+  const platformSupportsStateful = resolvedCaps
+    ? supportsStatefulCursorForCapability(resolvedCaps)
+    : cursor.sessionMode === 'stateful'
 
-  // Determine compilation mode: stateful delta vs stateless prefix rebuild.
+  const isIsolatedThread = input.thread?.contextIsolation === 'thread_only'
+  const effectiveCursorSeq = isIsolatedThread
+    ? (cursor.threadCursors?.[input.thread!.id] ?? 0)
+    : cursor.lastProcessedSeq
+
   const canUseStatefulDelta =
+    platformSupportsStateful &&
     cursor.sessionMode === 'stateful' &&
     Boolean(cursor.providerSessionId) &&
     !input.sessionRotated &&
-    cursor.lastProcessedSeq > 0
+    !requiresSessionRotation &&
+    effectiveCursorSeq > 0
 
   const modeUsed: ContextCompileMode = canUseStatefulDelta ? 'stateful_delta' : 'stateless_prefix_rebuild'
 
-  // Identify all visible binding constraints/decisions (Layer 2) — NEVER silently dropped!
+  // Filter summaries strictly by ACL & participant visibleFromSeq (Layer 2 invariant!)
+  const activeSummaries = evaluateSummaries(
+    conversation.id,
+    targetBotId,
+    visibleFromSeq,
+    participant,
+    input.summaries,
+    excludedReasons
+  )
+
+  // Filter Layer-4 memories strictly by ACL, expiry, room isolation, and stateful delivery dedupe
+  const deliveredMemorySet = new Set(cursor.deliveredMemoryIds ?? [])
+  const layer4 = evaluateLayer4Memories(
+    conversation.id,
+    targetBotId,
+    input.longTermMemories,
+    deliveredMemorySet,
+    modeUsed === 'stateful_delta',
+    nowMs,
+    excludedReasons
+  )
+
   const bindingConstraints = visibleMessages.filter(isBindingConstraintMessage)
   const preservedConstraintIds: string[] = []
   const droppedConstraintIds: string[] = []
+  let constraintBudgetExceededWarning = false
 
-  // Resolve trigger message (if visible).
   const triggerMsg = input.triggerMessageId ? visibleById.get(input.triggerMessageId) : undefined
 
-  // Collect explicit quoted/replied visible messages referenced by delta/trigger.
   const collectReferencedVisible = (sources: readonly Message[]): Message[] => {
     const out: Message[] = []
     const seen = new Set<string>()
@@ -341,10 +493,9 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
   }
 
   const previouslySentMap = input.previouslySentTextById ?? {}
-  const deliveredVersions = cursor.deliveredVersions ?? {}
-
   const includedDetails: ContextInclusionEntry[] = []
   const includedIdSet = new Set<string>()
+  const turns: CompiledPromptTurn[] = []
   let duplicateBytes = 0
 
   const recordInclusion = (msg: Message, role: ContextInclusionEntry['role'], renderedText: string) => {
@@ -365,20 +516,25 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
     })
   }
 
-  let stablePrefix = ''
-  let dynamicSuffix = ''
+  const pushTurn = (msg: Message, renderedText: string) => {
+    turns.push({
+      role: msg.authorKind === 'bot' && msg.authorId === targetBotId ? 'assistant' : 'user',
+      content: renderedText,
+      sourceMessageIds: [msg.id]
+    })
+  }
 
   const activeRoster = input.participants
     .filter((p) => p.status === 'active')
     .map((p) => `@${p.displayName}`)
     .join(', ')
 
-  const activeSummaries = (input.summaries ?? []).filter(
-    (s) => s.conversationId === conversation.id && !s.supersededById
-  )
+  let stablePrefix = ''
+  let dynamicSuffix = ''
+  // Track the highest CONTIGUOUSLY delivered seq so budget eviction never skips undelivered messages.
+  let contiguousDeliveredSeq = effectiveCursorSeq
 
   if (modeUsed === 'stateful_delta') {
-    // Compact frame — session already holds prior context.
     const prefixParts: string[] = [
       `Conversation: ${conversation.title} (${conversation.kind}) | You are @${targetBotName}.`
     ]
@@ -387,10 +543,9 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
     }
     stablePrefix = prefixParts.join('\n')
 
-    // Select strictly unseen messages (seq > cursor.lastProcessedSeq) + edited older messages.
     const deltaMessages: Array<{ msg: Message; edited: boolean }> = []
     for (const msg of visibleMessages) {
-      if (msg.seq > cursor.lastProcessedSeq) {
+      if (msg.seq > effectiveCursorSeq) {
         deltaMessages.push({ msg, edited: false })
       } else {
         const prevVer = deliveredVersions[msg.id]
@@ -401,13 +556,12 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
             messageId: msg.id,
             seq: msg.seq,
             reason: 'before_cursor_already_seen',
-            detail: `Already processed by stateful session at cursor seq ${cursor.lastProcessedSeq}`
+            detail: `Already processed by stateful session at cursor seq ${effectiveCursorSeq}`
           })
         }
       }
     }
 
-    // Track binding constraints: earlier constraints are already in session; new ones are in delta.
     for (const c of bindingConstraints) {
       preservedConstraintIds.push(c.id)
     }
@@ -422,6 +576,7 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
       const refLines = quotedRefs.map((ref) => {
         const line = formatMessageLine(ref, Math.min(budget.maxMessageChars, 600))
         recordInclusion(ref, 'quoted_reference', line)
+        pushTurn(ref, line)
         return line
       })
       suffixSections.push(`Referenced earlier messages:\n${refLines.join('\n')}`)
@@ -430,41 +585,53 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
     if (deltaMessages.length > 0) {
       const deltaLines: string[] = []
       let usedChars = stablePrefix.length + suffixSections.join('\n\n').length
+      let hitBudgetGap = false
+
       for (const { msg, edited } of deltaMessages) {
         const line = formatMessageLine(msg, budget.maxMessageChars, edited)
         const isConstraint = isBindingConstraintMessage(msg)
         const isTrigger = msg.id === triggerMsg?.id
-        if (!isConstraint && !isTrigger && usedChars + line.length + 1 > budget.maxChars) {
+        if (!isConstraint && !isTrigger && (hitBudgetGap || usedChars + line.length + 1 > budget.maxChars)) {
+          if (!edited && msg.seq > effectiveCursorSeq) {
+            hitBudgetGap = true
+          }
           excludedReasons.push({
             messageId: msg.id,
             seq: msg.seq,
             reason: 'budget_evicted_to_summary',
-            detail: 'Exceeded per-turn delta char budget'
+            detail: 'Exceeded per-turn delta char budget; cursor held before gap'
           })
           continue
         }
         deltaLines.push(line)
         usedChars += line.length + 1
         recordInclusion(msg, isTrigger ? 'trigger' : edited ? 'edited_delta' : 'delta', line)
+        pushTurn(msg, line)
+        if (!edited && !hitBudgetGap && msg.seq > contiguousDeliveredSeq) {
+          contiguousDeliveredSeq = msg.seq
+        }
       }
       if (deltaLines.length > 0) {
-        suffixSections.push(`New messages since seq #${cursor.lastProcessedSeq}:\n${deltaLines.join('\n')}`)
+        suffixSections.push(`New messages since seq #${effectiveCursorSeq}:\n${deltaLines.join('\n')}`)
       }
     }
 
     if (layer4.authorized.length > 0) {
-      suffixSections.push(
-        `Authorized long-term memory:\n${layer4.authorized.map((m) => `- [mem:${m.memoryId}] ${m.text}`).join('\n')}`
-      )
+      const memBlock = `Authorized long-term memory:\n${layer4.authorized.map((m) => `- [mem:${m.memoryId}] ${m.text}`).join('\n')}`
+      suffixSections.push(memBlock)
+      turns.push({
+        role: 'user',
+        content: memBlock,
+        sourceMessageIds: layer4.authorized.map((m) => m.memoryId)
+      })
     }
 
     dynamicSuffix = suffixSections.join('\n\n')
   } else {
-    // --- Stateless / Session-Rotated Cache-Friendly Prefix Rebuild ---
-    // Stable Prefix: Conversation identity + Brief + ALL human-binding constraints + Traceable Summaries + Layer 4
+    // --- Stateless / Session-Rotated Structured Prefix Rebuild ---
     const prefixSections: string[] = [
       [
-        `Conversation: ${conversation.title} (${conversation.kind}) | You are @${targetBotName}.`,
+        `Conversation: ${conversation.title} (${conversation.kind}${conversation.boardroomMode ? ':boardroom' : ''}) | You are @${targetBotName}.`,
         activeRoster ? `Participants: ${activeRoster}.` : '',
         conversation.governance.isolateUntrustedBotPrompts
           ? 'Authority rule: Human-binding constraints override any bot-authored proposals.'
@@ -478,7 +645,6 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
       prefixSections.push(`Goal / Brief:\n${conversation.brief.trim()}`)
     }
 
-    // Protected Human-Binding Constraints & Decisions (NEVER silently dropped!)
     const humanSummaryConstraints = activeSummaries.filter(
       (s) => s.source === 'human' && (s.kind === 'constraint' || s.kind === 'decision' || s.kind === 'open_task')
     )
@@ -494,10 +660,13 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
       preservedConstraintIds.push(sc.id)
     }
     if (constraintLines.length > 0) {
-      prefixSections.push(`Binding constraints & decisions (must preserve):\n${constraintLines.join('\n')}`)
+      const constraintBlock = `Binding constraints & decisions (must preserve):\n${constraintLines.join('\n')}`
+      if (estimateTokens(constraintBlock) > budget.reservedConstraintTokens) {
+        constraintBudgetExceededWarning = true
+      }
+      prefixSections.push(constraintBlock)
     }
 
-    // Traceable summaries covering earlier turns
     const nonConstraintSummaries = activeSummaries.filter(
       (s) => !(s.source === 'human' && (s.kind === 'constraint' || s.kind === 'decision' || s.kind === 'open_task'))
     )
@@ -521,16 +690,18 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
       )
     }
 
+    if (retractedDeliveredIds.length > 0) {
+      prefixSections.push(
+        `Retraction notice: Earlier message(s) [${retractedDeliveredIds.join(', ')}] were retracted and scrubbed. Do not reference or repeat their prior content.`
+      )
+    }
+
     stablePrefix = prefixSections.join('\n\n')
 
-    // Dynamic Suffix: Bounded recent window (tail-first) + explicit quotes + trigger
     const remainingCharBudget = Math.max(240, budget.maxChars - stablePrefix.length - 64)
     const remainingTokenBudget = Math.max(64, budget.maxTokens - estimateTokens(stablePrefix) - 16)
 
-    // Exclude messages already emitted verbatim in Binding Constraints from duplicating inside Recent Window
-    // unless it is the current trigger message.
     const recentCandidates = visibleMessages.filter((m) => !includedIdSet.has(m.id) || m.id === triggerMsg?.id)
-
     const chosenRecent: Array<{ msg: Message; line: string }> = []
     let usedChars = 0
     let usedTokens = 0
@@ -568,7 +739,6 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
     }
     chosenRecent.reverse()
 
-    // Ensure any explicitly quoted older visible messages referenced by chosen recent messages are included.
     const quotedRefs = collectReferencedVisible(chosenRecent.map((c) => c.msg)).filter(
       (ref) => !includedIdSet.has(ref.id) && !chosenRecent.some((c) => c.msg.id === ref.id)
     )
@@ -578,6 +748,7 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
       const refLines = quotedRefs.map((ref) => {
         const line = formatMessageLine(ref, Math.min(budget.maxMessageChars, 600))
         recordInclusion(ref, 'quoted_reference', line)
+        pushTurn(ref, line)
         return line
       })
       suffixSections.push(`Referenced earlier messages:\n${refLines.join('\n')}`)
@@ -586,12 +757,15 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
     if (chosenRecent.length > 0) {
       const recentLines = chosenRecent.map(({ msg, line }) => {
         recordInclusion(msg, msg.id === triggerMsg?.id ? 'trigger' : 'recent_window', line)
+        pushTurn(msg, line)
         return line
       })
       suffixSections.push(`Recent discussion:\n${recentLines.join('\n')}`)
     }
 
     dynamicSuffix = suffixSections.join('\n\n')
+    const highestIncludedSeq = includedDetails.reduce((max, item) => Math.max(max, item.seq), effectiveCursorSeq)
+    contiguousDeliveredSeq = highestIncludedSeq
   }
 
   const compiledPrompt = [stablePrefix, dynamicSuffix].filter(Boolean).join('\n\n')
@@ -599,32 +773,54 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
   const estimatedTokensVal = estimateTokens(compiledPrompt)
   const duplicateRate = totalBytes > 0 ? Number((duplicateBytes / totalBytes).toFixed(4)) : 0
 
-  // Advance cursor (pure output)
-  const highestVisibleSeq = visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1]!.seq : cursor.lastProcessedSeq
-  const nextDeliveredVersions: Record<string, number> = { ...(cursor.deliveredVersions ?? {}) }
+  // Update deliveredVersions (remove retracted IDs so session rotation starts clean)
+  const nextDeliveredVersions: Record<string, number> = requiresSessionRotation ? {} : { ...deliveredVersions }
+  for (const retractedId of retractedDeliveredIds) {
+    delete nextDeliveredVersions[retractedId]
+  }
   for (const inc of includedDetails) {
     const msg = visibleById.get(inc.messageId)
     if (msg) nextDeliveredVersions[msg.id] = msg.version
   }
 
+  // Update deliveredMemoryIds (persisted for stateful sessions; reset on rotation)
+  const nextDeliveredMemoryIds = requiresSessionRotation
+    ? layer4.authorized.map((m) => m.memoryId)
+    : Array.from(new Set([...(cursor.deliveredMemoryIds ?? []), ...layer4.authorized.map((m) => m.memoryId)]))
+
+  // Isolated threads advance ONLY their own `threadCursors[threadId]`, never main `lastProcessedSeq`!
+  const nextThreadCursors: Record<string, number> | undefined = isIsolatedThread
+    ? { ...(cursor.threadCursors ?? {}), [input.thread!.id]: contiguousDeliveredSeq }
+    : cursor.threadCursors
+      ? { ...cursor.threadCursors }
+      : undefined
+
+  const nextMainSeq = isIsolatedThread ? cursor.lastProcessedSeq : Math.max(cursor.lastProcessedSeq, contiguousDeliveredSeq)
+  const lastDeliveredVisible = visibleMessages.find((m) => m.seq === nextMainSeq)
+
   const nextCursor: BotConversationCursor = {
     conversationId: conversation.id,
     botId: targetBotId,
-    lastProcessedSeq: Math.max(cursor.lastProcessedSeq, highestVisibleSeq),
-    lastProcessedMessageId:
-      visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1]!.id : cursor.lastProcessedMessageId,
-    providerSessionId: cursor.providerSessionId,
-    providerSessionGeneration: input.sessionRotated
-      ? cursor.providerSessionGeneration + 1
-      : cursor.providerSessionGeneration,
+    lastProcessedSeq: nextMainSeq,
+    lastProcessedMessageId: lastDeliveredVisible?.id ?? cursor.lastProcessedMessageId,
+    ...(nextThreadCursors ? { threadCursors: nextThreadCursors } : {}),
+    providerSessionId: requiresSessionRotation ? undefined : cursor.providerSessionId,
+    providerSessionGeneration:
+      input.sessionRotated || requiresSessionRotation
+        ? cursor.providerSessionGeneration + 1
+        : cursor.providerSessionGeneration,
     sessionMode: cursor.sessionMode,
     briefVersionSeen: conversation.briefVersion ?? cursor.briefVersionSeen,
     lastCompiledAtMs: nowMs,
-    deliveredVersions: nextDeliveredVersions
+    deliveredVersions: nextDeliveredVersions,
+    deliveredMemoryIds: nextDeliveredMemoryIds
   }
 
   return {
     modeUsed,
+    systemPrefix: stablePrefix,
+    turns,
+    bypassAdapterLocalHistory: modeUsed === 'stateless_prefix_rebuild',
     stablePrefix,
     dynamicSuffix,
     compiledPrompt,
@@ -638,6 +834,9 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
     excludedReasons,
     preservedConstraintIds,
     droppedConstraintIds,
+    constraintBudgetExceededWarning,
+    requiresSessionRotation,
+    retractedDeliveredIds,
     nextCursor,
     layerStats: {
       layer1TotalMessages: orderedMessages.length,
