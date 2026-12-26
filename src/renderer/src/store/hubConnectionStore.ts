@@ -15,12 +15,15 @@ import {
 } from '@shared/richMessage'
 import {
   ackHubCursor,
+  archiveHubAuthDevice,
+  archiveRevokedHubAuthDevices,
   completeHubPairing,
   connectHubWebSocket,
   createHubConversation,
   createHubDelegation,
   createIdempotencyKey,
   deleteHubMessage,
+  detectSameOriginServerUrl,
   dispatchToHubBots,
   editHubMessage,
   fetchAccountPolicy,
@@ -43,6 +46,7 @@ import {
   revokeHubAuthDevice,
   revokeHubDevice,
   updateWorkspaceMembership,
+  type HubAuthDevicesQuery,
   type HubAuthMeResult,
   type HubAuthParams,
   type HubBotRouteReceipt,
@@ -52,6 +56,7 @@ import {
   type HubDelegationView,
   type HubHealthCompatibility,
   type HubManagedDevice,
+  type HubManagedDeviceCounts,
   type HubMessageView,
   type HubProjectedEvent,
   type HubUserProfile,
@@ -154,6 +159,9 @@ export interface ScopedHubData {
   readonly offlineNodeAlert: OfflineNodeAlert | null
   readonly authMe?: HubAuthMeResult | null
   readonly authDevices?: readonly HubManagedDevice[]
+  readonly authDeviceTotalCount?: number
+  readonly authDeviceCounts?: HubManagedDeviceCounts | null
+  readonly authDeviceAuditCount?: number
   readonly lastSyncedAtMs: number | null
 }
 
@@ -194,6 +202,9 @@ export function createEmptyScopedHubData(hubId: string, accountId: string): Scop
     offlineNodeAlert: null,
     authMe: null,
     authDevices: [],
+    authDeviceTotalCount: 0,
+    authDeviceCounts: null,
+    authDeviceAuditCount: 0,
     lastSyncedAtMs: null
   }
 }
@@ -206,6 +217,126 @@ interface PersistedHubStateV1 {
   scopedData: Record<string, ScopedHubData>
 }
 
+function canonicalEndpointKey(rawUrl: string): string {
+  const normalized = normalizeServerUrl(rawUrl)
+  if (normalized.ok) {
+    return normalized.endpointUrl.toLowerCase()
+  }
+  return rawUrl.trim().replace(/\/+$/, '').toLowerCase()
+}
+
+function mergeAccountSessions(
+  base: readonly PairedAccountSession[],
+  incoming: readonly PairedAccountSession[]
+): PairedAccountSession[] {
+  const byAccount = new Map<string, PairedAccountSession>()
+  for (const session of base) {
+    byAccount.set(session.accountId, session)
+  }
+  for (const session of incoming) {
+    const existing = byAccount.get(session.accountId)
+    if (!existing || session.pairedAtMs >= existing.pairedAtMs) {
+      byAccount.set(session.accountId, session)
+    }
+  }
+  return [...byAccount.values()]
+}
+
+function scoreServerProfile(
+  profile: HubServerProfile,
+  activeProfileId: string | null,
+  sameOriginKey: string | null
+): number {
+  let score = 0
+  if (profile.id === activeProfileId) score += 100
+  if (profile.accounts.length > 0) score += 50 + profile.accounts.length
+  if (sameOriginKey && canonicalEndpointKey(profile.endpointUrl) === sameOriginKey) score += 20
+  if (profile.hubId) score += 10
+  if (profile.connectionState === 'connected') score += 5
+  return score
+}
+
+/**
+ * Deduplicates server profiles by normalized `endpointUrl` and non-null `hubId` so there
+ * is NEVER more than one entry for the same-origin server or same logical Hub instance.
+ */
+export function deduplicateServerProfiles(
+  profiles: readonly HubServerProfile[],
+  activeProfileId: string | null,
+  sameOriginUrl: string | null = detectSameOriginServerUrl()
+): { profiles: HubServerProfile[]; activeProfileId: string | null } {
+  const sameOriginKey = sameOriginUrl ? canonicalEndpointKey(sameOriginUrl) : null
+  const result: HubServerProfile[] = []
+  const idRemap = new Map<string, string>()
+
+  const findMatchIndex = (candidate: HubServerProfile): number => {
+    const candKey = canonicalEndpointKey(candidate.endpointUrl)
+    return result.findIndex((existing) => {
+      if (canonicalEndpointKey(existing.endpointUrl) === candKey) return true
+      if (candidate.hubId && existing.hubId && candidate.hubId === existing.hubId) return true
+      return false
+    })
+  }
+
+  for (const rawProfile of profiles) {
+    const normalized = normalizeServerUrl(rawProfile.endpointUrl)
+    const profile: HubServerProfile = normalized.ok
+      ? { ...rawProfile, endpointUrl: normalized.endpointUrl, wsUrl: normalized.wsUrl }
+      : rawProfile
+
+    const matchIdx = findMatchIndex(profile)
+    if (matchIdx === -1) {
+      result.push(profile)
+      continue
+    }
+
+    const existing = result[matchIdx]!
+    const existingScore = scoreServerProfile(existing, activeProfileId, sameOriginKey)
+    const incomingScore = scoreServerProfile(profile, activeProfileId, sameOriginKey)
+    const primary = incomingScore > existingScore ? profile : existing
+    const secondary = incomingScore > existingScore ? existing : profile
+
+    const preferSameOriginEndpoint =
+      sameOriginKey && canonicalEndpointKey(secondary.endpointUrl) === sameOriginKey
+    const mergedEndpointUrl = preferSameOriginEndpoint
+      ? secondary.endpointUrl
+      : primary.endpointUrl
+    const mergedWsUrl = preferSameOriginEndpoint ? secondary.wsUrl : primary.wsUrl
+    const mergedAccounts = mergeAccountSessions(secondary.accounts, primary.accounts)
+
+    const merged: HubServerProfile = {
+      ...secondary,
+      ...primary,
+      id: primary.id,
+      endpointUrl: mergedEndpointUrl,
+      wsUrl: mergedWsUrl,
+      hubId: primary.hubId ?? secondary.hubId,
+      hubVersion: primary.hubVersion ?? secondary.hubVersion,
+      protocolVersion: primary.protocolVersion ?? secondary.protocolVersion,
+      minClientVersion: primary.minClientVersion ?? secondary.minClientVersion,
+      compatibility: primary.compatibility ?? secondary.compatibility,
+      userAuthEnabled: Boolean(primary.userAuthEnabled || secondary.userAuthEnabled),
+      accounts: mergedAccounts
+    }
+
+    result[matchIdx] = merged
+    idRemap.set(secondary.id, merged.id)
+    for (const [oldId, mappedId] of idRemap.entries()) {
+      if (mappedId === secondary.id) {
+        idRemap.set(oldId, merged.id)
+      }
+    }
+  }
+
+  const nextActiveId = activeProfileId ? (idRemap.get(activeProfileId) ?? activeProfileId) : null
+  const validActiveId =
+    nextActiveId && result.some((p) => p.id === nextActiveId)
+      ? nextActiveId
+      : (result[0]?.id ?? null)
+
+  return { profiles: result, activeProfileId: validActiveId }
+}
+
 function loadPersistedState(): Partial<PersistedHubStateV1> {
   if (typeof window === 'undefined' || !window.localStorage) return {}
   try {
@@ -213,7 +344,12 @@ function loadPersistedState(): Partial<PersistedHubStateV1> {
     if (!raw) return {}
     const parsed = JSON.parse(raw) as Partial<PersistedHubStateV1>
     if (parsed.version !== 1 || !Array.isArray(parsed.profiles)) return {}
-    return parsed
+    const deduped = deduplicateServerProfiles(parsed.profiles, parsed.activeProfileId ?? null)
+    return {
+      ...parsed,
+      profiles: deduped.profiles,
+      activeProfileId: deduped.activeProfileId
+    }
   } catch {
     return {}
   }
@@ -284,6 +420,7 @@ export interface HubConnectionStoreState {
     readonly displayName: string
     readonly endpointUrl: string
   }) => { ok: true; profileId: string } | { ok: false; error: string }
+  readonly deduplicateProfiles: () => void
   readonly removeProfile: (profileId: string) => void
   readonly probeProfile: (profileId: string) => Promise<{ ok: true } | { ok: false; error: string }>
   readonly pairWithServer: (
@@ -296,8 +433,10 @@ export interface HubConnectionStoreState {
   ) => Promise<
     { ok: true; accountId: string; deviceId: string; user: HubUserProfile | null } | { ok: false; error: string }
   >
-  readonly refreshAuthDirectory: () => Promise<void>
+  readonly refreshAuthDirectory: (query?: HubAuthDevicesQuery) => Promise<void>
   readonly revokeManagedDevice: (targetDeviceId: string) => Promise<boolean>
+  readonly archiveManagedDevice: (targetDeviceId: string) => Promise<boolean>
+  readonly archiveAllRevokedDevices: () => Promise<{ ok: boolean; archivedCount: number }>
   readonly logoutCurrentUser: () => Promise<boolean>
   readonly requestSwitchTarget: (profileId: string, accountId?: string | null) => boolean
   readonly confirmPendingSwitch: () => Promise<void>
@@ -660,13 +799,15 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         return { ok: false, error: normalized.error }
       }
       const cleanName = displayName.trim() || normalized.endpointUrl
+      const targetKey = canonicalEndpointKey(normalized.endpointUrl)
       const existing = id
         ? get().profiles.find((p) => p.id === id)
-        : get().profiles.find((p) => p.endpointUrl === normalized.endpointUrl)
+        : get().profiles.find((p) => canonicalEndpointKey(p.endpointUrl) === targetKey)
 
       if (existing) {
-        updateAndPersist((st) => ({
-          profiles: st.profiles.map((p) =>
+        let survivingId = existing.id
+        updateAndPersist((st) => {
+          const updated = st.profiles.map((p) =>
             p.id === existing.id
               ? {
                   ...p,
@@ -676,8 +817,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 }
               : p
           )
-        }))
-        return { ok: true, profileId: existing.id }
+          const deduped = deduplicateServerProfiles(updated, st.activeProfileId)
+          const matched = deduped.profiles.find(
+            (p) => canonicalEndpointKey(p.endpointUrl) === targetKey
+          )
+          survivingId = matched?.id ?? existing.id
+          return {
+            profiles: deduped.profiles,
+            activeProfileId: deduped.activeProfileId
+          }
+        })
+        return { ok: true, profileId: survivingId }
       }
 
       const profileId = `srv_${createIdempotencyKey('p').slice(-10)}`
@@ -701,10 +851,29 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         lastProbedAtMs: null,
         accounts: []
       }
-      updateAndPersist((st) => ({
-        profiles: [...st.profiles, nextProfile]
-      }))
-      return { ok: true, profileId }
+      let survivingId = profileId
+      updateAndPersist((st) => {
+        const deduped = deduplicateServerProfiles([...st.profiles, nextProfile], st.activeProfileId)
+        const matched = deduped.profiles.find(
+          (p) => canonicalEndpointKey(p.endpointUrl) === targetKey
+        )
+        survivingId = matched?.id ?? profileId
+        return {
+          profiles: deduped.profiles,
+          activeProfileId: deduped.activeProfileId
+        }
+      })
+      return { ok: true, profileId: survivingId }
+    },
+
+    deduplicateProfiles: () => {
+      updateAndPersist((st) => {
+        const deduped = deduplicateServerProfiles(st.profiles, st.activeProfileId)
+        return {
+          profiles: deduped.profiles,
+          activeProfileId: deduped.activeProfileId
+        }
+      })
     },
 
     removeProfile: (profileId) => {
@@ -747,8 +916,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
       try {
         const result = await probeHubHealth(profile.endpointUrl)
-        updateAndPersist((st) => ({
-          profiles: st.profiles.map((p) =>
+        updateAndPersist((st) => {
+          const updated = st.profiles.map((p) =>
             p.id === profileId
               ? {
                   ...p,
@@ -764,13 +933,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   clockOffsetMs: result.clockOffsetMs,
                   tlsEnabled: result.tlsEnabled,
                   userAuthEnabled: result.userAuthEnabled,
-                  connectionState: p.accounts.length > 0 ? 'connected' : 'idle',
+                  connectionState: p.accounts.length > 0 ? ('connected' as const) : ('idle' as const),
                   lastError: null,
                   lastProbedAtMs: Date.now()
                 }
               : p
           )
-        }))
+          const deduped = deduplicateServerProfiles(updated, st.activeProfileId)
+          return {
+            profiles: deduped.profiles,
+            activeProfileId: deduped.activeProfileId
+          }
+        })
         return { ok: true }
       } catch (err) {
         const msg =
@@ -962,7 +1136,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
-    refreshAuthDirectory: async () => {
+    refreshAuthDirectory: async (query) => {
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return
@@ -970,12 +1144,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const accountId = session.accountId
       try {
         const [me, devicesRes] = await runAuthed(async (auth) =>
-          Promise.all([fetchHubAuthMe(auth), fetchHubAuthDevices(auth)])
+          Promise.all([
+            fetchHubAuthMe(auth),
+            fetchHubAuthDevices(auth, { limit: 50, ...query })
+          ])
         )
         updateScopeData(hubId, accountId, (prev) => ({
           ...prev,
           authMe: me,
-          authDevices: devicesRes.devices
+          authDevices: devicesRes.devices,
+          authDeviceTotalCount: devicesRes.totalCount,
+          authDeviceCounts: devicesRes.counts,
+          authDeviceAuditCount: devicesRes.auditEntryCount
         }))
         if (me.user) {
           updateAndPersist((st) => ({
@@ -1003,23 +1183,60 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return false
+      if (targetDeviceId === session.deviceId) {
+        pushNotice('warning', '不能通过远程设备踢出按钮撤销当前会话，请使用「退出登录」流程。')
+        return false
+      }
       try {
         await runAuthed((auth) =>
           profile.userAuthEnabled || session.authMode === 'user_password'
-            ? revokeHubAuthDevice(auth, targetDeviceId)
+            ? revokeHubAuthDevice(auth, targetDeviceId, { forbidSelf: true })
             : revokeHubDevice(auth, targetDeviceId)
         )
-        if (targetDeviceId === session.deviceId) {
-          get().handleSessionRevoked(profile.hubId, session.accountId, 'device_revoked')
-          return true
-        }
         await get().refreshAuthDirectory()
-        pushNotice('success', `已吊销远端设备 ${targetDeviceId.slice(0, 14)}…，其实时流将立即断流。`)
+        pushNotice('success', `已吊销远端设备 ${targetDeviceId.slice(0, 14)}…，其实时流与令牌已立即失效。`)
         return true
       } catch (err) {
         const msg = err instanceof HubClientError ? err.friendlyMessage : '吊销设备失败'
         pushNotice('error', msg)
         return false
+      }
+    },
+
+    archiveManagedDevice: async (targetDeviceId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return false
+      try {
+        await runAuthed((auth) => archiveHubAuthDevice(auth, targetDeviceId))
+        await get().refreshAuthDirectory()
+        pushNotice('success', '已归档该已撤销设备记录（安全审计日志完整保留）。')
+        return true
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '归档设备记录失败'
+        pushNotice('error', msg)
+        return false
+      }
+    },
+
+    archiveAllRevokedDevices: async () => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return { ok: false, archivedCount: 0 }
+      try {
+        const res = await runAuthed((auth) => archiveRevokedHubAuthDevices(auth))
+        await get().refreshAuthDirectory()
+        pushNotice(
+          'success',
+          res.archivedCount > 0
+            ? `已归档 ${res.archivedCount} 条已撤销设备记录（安全审计留存 ${res.auditEntryCount} 条零删除）。`
+            : '当前没有需要归档的已撤销设备记录。'
+        )
+        return { ok: true, archivedCount: res.archivedCount }
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '清理已撤销设备失败'
+        pushNotice('error', msg)
+        return { ok: false, archivedCount: 0 }
       }
     },
 
@@ -1285,7 +1502,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           workspaceContacts,
           delegations,
           ...(authMe ? { authMe } : {}),
-          ...(authDevicesRes ? { authDevices: authDevicesRes.devices } : {}),
+          ...(authDevicesRes
+            ? {
+                authDevices: authDevicesRes.devices,
+                authDeviceTotalCount: authDevicesRes.totalCount,
+                authDeviceCounts: authDevicesRes.counts,
+                authDeviceAuditCount: authDevicesRes.auditEntryCount
+              }
+            : {}),
           activeConversationId: nextActiveConvId,
           lastSyncedAtMs: Date.now()
         }))

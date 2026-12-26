@@ -202,7 +202,7 @@ if (seedUsername && seedPassword) {
       actorId: user.userId,
       deviceId: 'hub-lab-seeder'
     }
-    const cloudGrok = {
+    const localGrok = {
       hubId,
       providerId: 'grok',
       accountId: user.accountId,
@@ -221,12 +221,15 @@ if (seedUsername && seedPassword) {
       botId: 'synth-local-desktop'
     }
 
+    // Honest T2 fixture (RHEA-658): Grok lacks verified official OAuth in 152 lab, so it MUST
+    // NOT be marked `cloud_bot + online`; it honestly requires an online desktop execution node.
     store.registerBot(seedCtx, {
-      providerId: cloudGrok.providerId,
-      botId: cloudGrok.botId,
-      displayName: 'Grok (Synthetic Cloud)',
-      locality: 'cloud_bot',
-      onlineStatus: 'online',
+      providerId: localGrok.providerId,
+      botId: localGrok.botId,
+      displayName: 'Grok (Desktop Node · Pending Auth)',
+      locality: 'desktop_local_node',
+      executionNodeId: 'node_synth_desktop',
+      onlineStatus: 'offline',
       capabilities: ['search', 'analysis'],
       acceptsDelegation: true
     })
@@ -255,6 +258,7 @@ if (seedUsername && seedPassword) {
       platform: 'windows',
       status: 'offline',
       exposedBotKeys: [
+        `${hubId}::${localGrok.providerId}::${localGrok.accountId}::${localGrok.botId}`,
         `${hubId}::${localDesktopBot.providerId}::${localDesktopBot.accountId}::${localDesktopBot.botId}`
       ],
       offlineReason: 'Synthetic lab fixture: desktop execution node offline'
@@ -263,17 +267,17 @@ if (seedUsername && seedPassword) {
     store.createConversation(seedCtx, {
       conversationId: 'conv_lab_welcome_dm',
       kind: 'dm',
-      title: 'Grok (Synthetic Cloud)',
+      title: 'Grok (Desktop Node · Pending Auth)',
       participants: [
         { participantId: user.userId, kind: 'human', role: 'owner', displayName: user.displayName },
         {
           participantId: `${hubId}::grok::${user.accountId}::synth-grok`,
           kind: 'bot',
           role: 'bot',
-          displayName: 'Grok (Synthetic Cloud)',
+          displayName: 'Grok (Desktop Node · Pending Auth)',
           platformId: 'grok',
           accountId: user.accountId,
-          route: cloudGrok
+          route: localGrok
         }
       ],
       idempotencyKey: 'seed-lab-welcome-dm'
@@ -294,10 +298,10 @@ if (seedUsername && seedPassword) {
           participantId: `${hubId}::grok::${user.accountId}::synth-grok`,
           kind: 'bot',
           role: 'bot',
-          displayName: 'Grok (Synthetic Cloud)',
+          displayName: 'Grok (Desktop Node · Pending Auth)',
           platformId: 'grok',
           accountId: user.accountId,
-          route: cloudGrok
+          route: localGrok
         },
         {
           participantId: `${hubId}::gemini::${user.accountId}::synth-gemini`,
