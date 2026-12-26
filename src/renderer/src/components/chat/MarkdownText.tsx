@@ -54,11 +54,13 @@ function InlineMarkdownImage({ src, alt }: { src: string; alt: string }) {
     return (
       <span
         data-external-media-gate="blocked"
+        data-image-alt={alt}
         className="my-1.5 inline-flex flex-wrap items-center gap-2 rounded-xl border border-line bg-sunken/60 px-2.5 py-1.5 text-[12px] text-ink-secondary"
       >
         <ShieldAlert className="size-3.5 shrink-0 text-status-attention-ink" aria-hidden />
         <span className="max-w-60 truncate">
-          {desktopCopy('未授权外链图片已拦截', 'External image blocked')} ({hostLabel})
+          {desktopCopy('未授权外链图片已拦截', 'External image blocked')}
+          {alt.trim() ? ` · ${alt.trim()}` : ''} ({hostLabel})
         </span>
         <button
           type="button"

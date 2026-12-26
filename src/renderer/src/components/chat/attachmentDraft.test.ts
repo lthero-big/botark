@@ -317,7 +317,7 @@ describe('Markdown inline parsing', () => {
       '`[literal](https://literal.test)` and **[link](https://example.test)** and *italic* ~~strike~~',
       '`[` [outside](https://outside.test)',
       '',
-      '![image](https://example.test/a.png) ![](https://example.test/b.png) []() [unfinished',
+      '![image](https://example.test/a.png) ![](https://example.test/b.png) ![inline](data:image/png;base64,iVBORw0KGgo=) []() [unfinished',
       'drop [[hatch_widget:hidden]] keep [[hatch_widget:unfinished',
       '',
       '| Heading |',
@@ -341,8 +341,15 @@ describe('Markdown inline parsing', () => {
     expect(markup).toContain('<strong')
     expect(markup).toContain('<em')
     expect(markup).toContain('<del')
-    expect(markup).toContain('alt="image"')
-    expect(markup).toContain('alt=""')
+    // Unauthorized third-party external images are parsed with alt preserved,
+    // gated by default, and never auto-rendered as <img src="https://...">.
+    expect(markup).toContain('data-external-media-gate="blocked"')
+    expect(markup).toContain('data-image-alt="image"')
+    expect(markup).toContain('data-image-alt=""')
+    expect(markup).not.toContain('<img src="https://example.test/a.png"')
+    expect(markup).not.toContain('<img src="https://example.test/b.png"')
+    // Authorized inline data images continue to render directly with alt semantics.
+    expect(markup).toContain('alt="inline"')
     expect(markup).toContain('[]() [unfinished')
     expect(markup).toContain('drop  keep [[hatch_widget:unfinished')
     expect(markup).toContain('<table')
