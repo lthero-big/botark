@@ -1,4 +1,4 @@
-import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { HarkBrowserCard } from '../hark/HarkBrowserCard'
 import { MuseBrowserCard } from '../muse/MuseBrowserCard'
 import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react'
@@ -11,6 +11,7 @@ import {
   checkOutboxAttachmentLimits,
   validateOutboxEnqueueDraft
 } from '@shared/outbox'
+import type { RichMessagePlatformId } from '@shared/richMessage'
 import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
 import { BotOutboxPanel } from '@/components/outbox/OutboxPanel'
 import { BotAvatar } from '@/components/ui/Avatar'
@@ -20,9 +21,11 @@ const OnboardingStage = lazy(() =>
   import('@/components/onboarding/OnboardingGuide').then(({ OnboardingStage }) => ({ default: OnboardingStage }))
 )
 import { getBotAccounts } from '@/lib/selectors'
+import { DEFAULT_LOCAL_HUB_ID, useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { formatMuseNewSessionError, useBotStore } from '@/store/botStore'
 import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
 import { useOutboxStore } from '@/store/outboxStore'
+import { useRichActionStore } from '@/store/richActionStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { ChatHeader } from './ChatHeader'
 import { Composer } from './Composer'
@@ -33,7 +36,83 @@ import { WebSessionPane } from './WebSessionPane'
 import { DocumentCanvasPane } from './NativeDocumentDialog'
 import { ShareConversationDialog } from './ShareConversationDialog'
 import { t } from '@/lib/i18n'
-import { ChatApprovals } from './ApprovalCard'
+import { ChatApprovals, type ApprovalCapablePlatformId } from './ApprovalCard'
+
+const APPROVAL_PLATFORMS: ReadonlySet<PlatformId> = new Set<ApprovalCapablePlatformId>([
+  'meta-muse',
+  'grok',
+  'hermes',
+  'cue',
+  'ds-bot',
+  'antigravity'
+])
+
+function OfflineRichActionsBar({
+  bot,
+  accountId,
+  canSend
+}: {
+  bot: Bot
+  accountId: string
+  canSend: boolean
+}) {
+  useDesktopLocale()
+  const hubId = useAccountIdentityStore((s) => s.entries[accountId]?.hubId ?? DEFAULT_LOCAL_HUB_ID)
+  const pendingDraftIds = useRichActionStore((s) => s.pendingDraftIds)
+  const listOfflineForScope = useRichActionStore((s) => s.listOfflineForScope)
+  const flushOfflineForScope = useRichActionStore((s) => s.flushOfflineForScope)
+  const [flushing, setFlushing] = useState(false)
+
+  // Depend on pendingDraftIds so the bar stays reactive when drafts are queued/edited/revoked
+  const pendingCount = Object.keys(pendingDraftIds).length
+  const drafts = pendingCount > 0
+    ? listOfflineForScope({
+        hubId,
+        accountId,
+        providerId: bot.platformId as RichMessagePlatformId,
+        botId: bot.id
+      })
+    : []
+
+  if (!drafts.length) return null
+
+  const flushNow = () => {
+    if (flushing) return
+    setFlushing(true)
+    void flushOfflineForScope({
+      authorizedHubId: hubId,
+      authorizedAccountId: accountId,
+      authorizedProviderId: bot.platformId as RichMessagePlatformId,
+      authorizedBotId: bot.id,
+      networkStatus: 'online'
+    }).finally(() => setFlushing(false))
+  }
+
+  return (
+    <div
+      data-chat-offline-rich-bar
+      className="mx-auto mb-2 flex w-full max-w-[720px] flex-wrap items-center justify-between gap-2 rounded-xl border border-status-attention/35 bg-status-attention/8 px-3.5 py-2 text-[12px] text-status-attention-ink"
+    >
+      <span>
+        {desktopCopy(
+          '当前有 {0} 项离线待发的富交互操作（可在原卡片修改或撤销）',
+          '{0} offline interactive action(s) pending (edit or revoke on the card)',
+          [drafts.length]
+        )}
+      </span>
+      <Button
+        size="sm"
+        variant="primary"
+        disabled={!canSend || flushing}
+        onClick={flushNow}
+      >
+        {flushing
+          ? desktopCopy('同步发送中…', 'Flushing…')
+          : desktopCopy('重连并同步发送', 'Flush pending actions')}
+      </Button>
+    </div>
+  )
+}
 
 const NO_MESSAGES: ChatMessage[] = []
 const NO_ACCOUNTS: BotAccount[] = []
@@ -392,12 +471,16 @@ export function ChatArea() {
             ) : (
               <MessageList bot={bot} messages={messages} accounts={accounts} typing={typing} onRetry={onRetry} />
             )}
-            {(bot.platformId === 'meta-muse' || bot.platformId === 'grok') && activeAccount && (
+            {APPROVAL_PLATFORMS.has(bot.platformId) && activeAccount && (
               <ChatApprovals
+                botId={bot.id}
                 accountId={activeAccount.id}
-                platformId={bot.platformId}
+                platformId={bot.platformId as ApprovalCapablePlatformId}
                 agentId={bot.selectedAgentId}
               />
+            )}
+            {activeAccount && (
+              <OfflineRichActionsBar bot={bot} accountId={activeAccount.id} canSend={canSend} />
             )}
           </>
         )}

@@ -21,9 +21,10 @@ import { InlineEdit } from '@/components/ui/InlineEdit'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { cn } from '@/lib/cn'
 import { shortcutLabel } from '@/lib/shortcuts'
+import { DEFAULT_LOCAL_HUB_ID } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import { deriveRoomTasks } from '@/workspace/roomTasks'
-import { roomRecipient, type CollabRoom } from './model'
+import { memberRouteKey, roomRecipient, type CollabRoom } from './model'
 import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { collectOnlineBotIds, memberLiveStatusText } from './RoomGoalStrip'
 import { RoomAvatarEditorDialog } from './RoomAvatarEditorDialog'
@@ -267,6 +268,8 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                     return (
                       <li
                         key={m.botId}
+                        data-route-key={memberRouteKey(m)}
+                        data-member-revoked={m.accessRevoked ? 'true' : undefined}
                         draggable={!cannotRemove && !isMoving}
                         title={cannotRemove ? undefined : desktopCopy("拖到 Bot 列表可移出，拖到其他群聊可转移", "Drag to the bot list to remove this member, or to another group chat to move them.")}
                         onDragStart={(e) => {
@@ -300,10 +303,20 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                                   {desktopCopy("管理员", "Coordinator")}
                                 </span>
                               )}
+                              {m.accessRevoked && (
+                                <span className="shrink-0 rounded-full bg-status-attention/15 px-1.5 py-0.5 text-[10px] font-medium text-status-attention-ink">
+                                  {desktopCopy("隔离已撤权", "Revoked")}
+                                </span>
+                              )}
                             </div>
                             <p className="truncate text-[11px] text-ink-muted">
                               {platform.name}
-                              {acc?.handle && acc.handle !== m.name ? ` · ${acc.handle}` : ''}
+                              {m.accountAlias && m.accountAlias !== m.name
+                                ? ` · ${m.accountAlias}`
+                                : acc?.handle && acc.handle !== m.name
+                                  ? ` · ${acc.handle}`
+                                  : ''}
+                              {m.hubId && m.hubId !== DEFAULT_LOCAL_HUB_ID ? ` · ${m.hubLabel ?? m.hubId}` : ''}
                             </p>
                             {liveStatusText && (
                               <p

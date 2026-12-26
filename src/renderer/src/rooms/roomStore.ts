@@ -8,16 +8,19 @@ import { classifyOutboxSendError, type OutboxItem } from '@shared/outbox'
 import { getBridge } from '@/lib/bridge'
 import { t } from '@/lib/i18n'
 import { cancelPlatformTurn, useBotStore, type DeliverOutcome } from '@/store/botStore'
+import { DEFAULT_LOCAL_HUB_ID, useAccountIdentityStore, type AccountIdentityMeta } from '@/store/accountIdentityStore'
 import { useOutboxStore } from '@/store/outboxStore'
 import { isSupersededTurnError, SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout } from '@/store/delivery'
 import { registerLocalRoomsProvider } from '@/lib/workspaceNavigation'
-import type { Bot } from '@/types'
+import type { Bot, BotAccount } from '@/types'
 import {
+  activeRoomMembers,
   classifyRoomReply,
   cleanRoomReplyText,
   freshRoomSession,
   isFinal,
   isHumanRoomMessage,
+  memberRouteKey,
   mentions,
   normalizeMentionName,
   refusesRoomFrame,
@@ -33,6 +36,16 @@ import {
   type RoomMessage,
   type RoomReference
 } from './model'
+import {
+  buildDisambiguatedMemberName,
+  detectAmbiguousBaseMention,
+  detectRevokedMemberMention,
+  evaluateRoomCollaboration,
+  filterAuthorizedRoomDirectory,
+  formatRevocationReasonMessage,
+  resolveMemberIdentity,
+  validateRoomRosterCollaboration
+} from './roomRouting'
 import {
   buildBranchConclusionMessage,
   canBranchRoom,
@@ -199,8 +212,11 @@ registerLocalRoomsProvider(() => useRooms.getState().rooms)
 const isConnectedStatus = (status?: ConnectionStatus) =>
   status === 'online' || status === 'attention' || status === 'busy'
 
-function turnLockKey(member: Pick<RoomMember, 'accountId' | 'agentId'>): string {
-  return member.agentId ? `${member.accountId}::${member.agentId}` : member.accountId
+function turnLockKey(member: Pick<RoomMember, 'hubId' | 'platform' | 'accountId' | 'agentId'>): string {
+  const hub = member.hubId ?? DEFAULT_LOCAL_HUB_ID
+  return member.agentId
+    ? `${hub}::${member.platform}::${member.accountId}::${member.agentId}`
+    : `${hub}::${member.platform}::${member.accountId}`
 }
 
 function findBotForMember(member: RoomMember, bots: Bot[], occupiedIds: ReadonlySet<string>): Bot | undefined {
@@ -219,8 +235,9 @@ function findBotForMember(member: RoomMember, bots: Bot[], occupiedIds: Readonly
 function reconcileRoomMemberList(
   members: RoomMember[],
   bots: Bot[],
-  accounts: Record<string, { handle?: string } | undefined>
-): { members: RoomMember[]; changed: boolean } {
+  accounts: Record<string, Pick<BotAccount, 'id' | 'displayName' | 'handle' | 'label'> | undefined>,
+  identityEntries: Record<string, AccountIdentityMeta> = {}
+): { members: RoomMember[]; changed: boolean; newlyRevokedBotIds: string[] } {
   let changed = false
   const usedNames = new Set<string>()
   const eligibleMembers = members.filter((member) => {
@@ -229,73 +246,199 @@ function reconcileRoomMemberList(
     return false
   })
   const occupiedIds = new Set(eligibleMembers.map((member) => member.botId))
-  const next = eligibleMembers.map((member) => {
+
+  // Precompute duplicate raw bot names & multi-hub state so ALL colliding duplicate-name
+  // bots get disambiguated symmetrically (never silently leaving the first one ambiguous).
+  const baseNameCounts = new Map<string, number>()
+  const distinctHubs = new Set<string>()
+  for (const member of eligibleMembers) {
     const bot = findBotForMember(member, bots, occupiedIds)
-    if (!bot) {
-      usedNames.add(normalizeMentionName(member.name))
-      return member
-    }
-    const nextBotId = bot.id || member.botId
+    const rawName = (bot?.name?.trim() || member.name.trim())
+    const norm = normalizeMentionName(rawName)
+    if (norm) baseNameCounts.set(norm, (baseNameCounts.get(norm) ?? 0) + 1)
+    const nextAccountId = bot?.activeAccountId || member.accountId
+    const hubId = identityEntries[nextAccountId]?.hubId ?? member.hubId ?? DEFAULT_LOCAL_HUB_ID
+    distinctHubs.add(hubId)
+  }
+  const hasMultipleHubsInRoom =
+    distinctHubs.size > 1 || [...distinctHubs].some((h) => h !== DEFAULT_LOCAL_HUB_ID)
+
+  const preliminaries = eligibleMembers.map((member) => {
+    const bot = findBotForMember(member, bots, occupiedIds)
+    const nextBotId = bot?.id || member.botId
     occupiedIds.add(nextBotId)
     const nextAccountId =
-      bot.activeAccountId ||
-      (bot.accountIds?.includes(member.accountId) ? member.accountId : bot.accountIds?.[0]) ||
+      bot?.activeAccountId ||
+      (bot?.accountIds?.includes(member.accountId) ? member.accountId : bot?.accountIds?.[0]) ||
       member.accountId
-    const nextAgentId = bot.selectedAgentId
-    const rawName = bot.name?.trim()
+    const nextAgentId = bot ? bot.selectedAgentId : member.agentId
+    const resolved = resolveMemberIdentity(
+      { ...member, botId: nextBotId, accountId: nextAccountId },
+      accounts,
+      identityEntries
+    )
+
+    const rawName = bot?.name?.trim()
     let nextName = member.name
     if (rawName) {
+      const normRaw = normalizeMentionName(rawName)
+      const isDupName = (baseNameCounts.get(normRaw) ?? 0) > 1
       const handle = accounts[nextAccountId]?.handle?.trim()
+      const alias = resolved.accountAlias
       const escapedRaw = rawName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       const matchesWithHandle =
         Boolean(handle) && member.name.toLowerCase() === `${rawName} · ${handle}`.toLowerCase()
+      const matchesWithAlias =
+        Boolean(alias) &&
+        (member.name.toLowerCase() === `${rawName} · ${alias}`.toLowerCase() ||
+          member.name.toLowerCase() === `${rawName} · ${alias} · ${resolved.hubLabel}`.toLowerCase())
       const matchesWithNum = new RegExp(`^${escapedRaw} \\(\\d+\\)$`, 'i').test(member.name)
-      if (
+
+      if (isDupName) {
+        nextName = buildDisambiguatedMemberName({
+          baseName: rawName,
+          accountAlias: alias,
+          handle,
+          hubLabel: resolved.hubLabel,
+          showHubBadge: hasMultipleHubsInRoom,
+          usedNames,
+          forceDisambiguate: true
+        })
+      } else if (
         member.name.toLowerCase() === rawName.toLowerCase() ||
         matchesWithHandle ||
+        matchesWithAlias ||
         matchesWithNum
       ) {
         nextName = member.name
-      } else {
-        nextName = rawName
-      }
-      if (usedNames.has(normalizeMentionName(nextName))) {
-        if (handle && !usedNames.has(normalizeMentionName(`${rawName} · ${handle}`))) {
-          nextName = `${rawName} · ${handle}`
-        } else {
-          let n = 2
-          while (usedNames.has(normalizeMentionName(`${rawName} (${n})`))) n++
-          nextName = `${rawName} (${n})`
+        if (usedNames.has(normalizeMentionName(nextName))) {
+          nextName = buildDisambiguatedMemberName({
+            baseName: rawName,
+            accountAlias: alias,
+            handle,
+            hubLabel: resolved.hubLabel,
+            showHubBadge: hasMultipleHubsInRoom,
+            usedNames,
+            forceDisambiguate: true
+          })
         }
+      } else {
+        nextName = buildDisambiguatedMemberName({
+          baseName: rawName,
+          accountAlias: alias,
+          handle,
+          hubLabel: resolved.hubLabel,
+          showHubBadge: hasMultipleHubsInRoom,
+          usedNames
+        })
       }
     }
     usedNames.add(normalizeMentionName(nextName))
+
     const resetSession = nextAccountId !== member.accountId || nextAgentId !== member.agentId
-    if (
-      nextBotId !== member.botId ||
-      nextAccountId !== member.accountId ||
-      nextAgentId !== member.agentId ||
-      nextName !== member.name
-    ) {
-      changed = true
-      return {
+    return {
+      original: member,
+      next: {
         ...member,
         botId: nextBotId,
         accountId: nextAccountId,
         agentId: nextAgentId,
         name: nextName,
+        hubId: resolved.hubId,
+        hubLabel: resolved.hubLabel,
+        accountAlias: resolved.accountAlias,
+        routeKey: resolved.routeKey,
+        ...(resolved.hasExplicitIdentity
+          ? {
+              collaborationMode: resolved.collaborationMode,
+              workspaceId: resolved.workspaceId
+            }
+          : {
+              collaborationMode: undefined,
+              workspaceId: undefined
+            }),
         ...(resetSession ? freshRoomSession(member.platform) : {})
-      }
+      } satisfies RoomMember
     }
-    return member
   })
-  return { members: changed ? next : members, changed }
+
+  const collabMap = evaluateRoomCollaboration(
+    preliminaries.map((p) => p.next),
+    accounts,
+    identityEntries
+  )
+  const newlyRevokedBotIds: string[] = []
+
+  const next = preliminaries.map(({ original, next: candidate }) => {
+    const verdict = collabMap.get(candidate.botId)
+    const nextRevoked = verdict ? !verdict.allowed : false
+    const nextReason = verdict?.revokedReason
+    const becameRevoked = nextRevoked && !original.accessRevoked
+    if (becameRevoked) newlyRevokedBotIds.push(candidate.botId)
+
+    const finalMember: RoomMember = {
+      ...candidate,
+      ...(nextRevoked
+        ? {
+            accessRevoked: true,
+            revokedReason: nextReason,
+            ...(becameRevoked ? freshRoomSession(candidate.platform) : {})
+          }
+        : {
+            accessRevoked: undefined,
+            revokedReason: undefined
+          })
+    }
+
+    if (
+      finalMember.botId !== original.botId ||
+      finalMember.accountId !== original.accountId ||
+      finalMember.agentId !== original.agentId ||
+      finalMember.name !== original.name ||
+      finalMember.hubId !== original.hubId ||
+      finalMember.hubLabel !== original.hubLabel ||
+      finalMember.accountAlias !== original.accountAlias ||
+      finalMember.routeKey !== original.routeKey ||
+      finalMember.collaborationMode !== original.collaborationMode ||
+      finalMember.workspaceId !== original.workspaceId ||
+      Boolean(finalMember.accessRevoked) !== Boolean(original.accessRevoked) ||
+      finalMember.revokedReason !== original.revokedReason
+    ) {
+      changed = true
+      return finalMember
+    }
+    return original
+  })
+
+  return { members: changed ? next : members, changed, newlyRevokedBotIds }
 }
 
-function initialMember(bot: Bot): RoomMember {
+function initialMember(
+  bot: Bot,
+  accounts: Record<string, BotAccount | undefined> = {},
+  identityEntries: Record<string, AccountIdentityMeta> = {}
+): RoomMember {
+  const base: RoomMember = {
+    botId: bot.id,
+    platform: bot.platformId,
+    accountId: bot.activeAccountId,
+    agentId: bot.selectedAgentId,
+    name: bot.name.trim() || bot.id,
+    ...freshRoomSession(bot.platformId)
+  }
+  const resolved = resolveMemberIdentity(base, accounts, identityEntries)
   return {
-    botId: bot.id, platform: bot.platformId, accountId: bot.activeAccountId,
-    agentId: bot.selectedAgentId, name: bot.name.trim() || bot.id, ...freshRoomSession(bot.platformId)
+    ...base,
+    hubId: resolved.hubId,
+    hubLabel: resolved.hubLabel,
+    accountAlias: resolved.accountAlias,
+    routeKey: resolved.routeKey,
+    ...(resolved.hasExplicitIdentity
+      ? {
+          collaborationMode: resolved.collaborationMode,
+          workspaceId: resolved.workspaceId
+        }
+      : {})
   }
 }
 
@@ -314,20 +457,43 @@ export function setRoomAdministrator(botId: string, enabled: boolean) {
     return existing.id
   }
   const { bots, accounts } = useBotStore.getState()
+  const identityEntries = useAccountIdentityStore.getState().entries
   const owner = bots.find((b) => b.id === botId)
   if (!enabled || !owner || !supportsCollabRooms(owner.platformId)) return
-  const members = [owner, ...bots.filter((b) => b !== owner && supportsCollabRooms(b.platformId))].map(initialMember)
+  const authorizedPeers = filterAuthorizedRoomDirectory(bots, identityEntries, owner.activeAccountId)
+  const members = [
+    owner,
+    ...authorizedPeers.filter((b) => b.id !== owner.id && supportsCollabRooms(b.platformId))
+  ].map((b) => initialMember(b, accounts, identityEntries))
   const room: CollabRoom = {
     id: createId('room'), title: owner.name + COORDINATOR_ROOM_SUFFIX, coordinatorId: owner.id,
-    members: reconcileRoomMemberList(members, bots, accounts).members,
+    members: reconcileRoomMemberList(members, bots, accounts, identityEntries).members,
     messages: [], brief: '', mode: 'auto', limit: 8, createdAt: Date.now()
   }
   useRooms.setState((s) => ({ rooms: [...s.rooms, room] }))
   return room.id
 }
 
+function purgeRevokedMemberOutbox(roomId: string, revokedBotIds: ReadonlySet<string>): void {
+  if (!revokedBotIds.size) return
+  const outbox = useOutboxStore.getState()
+  for (const queue of Object.values(outbox.queues)) {
+    if (
+      queue.target.kind === 'room-member' &&
+      queue.target.roomId === roomId &&
+      revokedBotIds.has(queue.target.memberBotId)
+    ) {
+      void outbox.pause(queue.key, 'room-stopped', 'isolated_account_revoked').catch(() => undefined)
+      for (const item of queue.items) {
+        void outbox.remove(item.id).catch(() => undefined)
+      }
+    }
+  }
+}
+
 function reconcileRooms(targetRoomId?: string) {
   const { bots, accounts } = useBotStore.getState()
+  const identityEntries = useAccountIdentityStore.getState().entries
   const { rooms } = useRooms.getState()
   let anyChanged = false
   const nextRooms = rooms.map((room) => {
@@ -340,19 +506,27 @@ function reconcileRooms(targetRoomId?: string) {
         anyChanged = true
         return revokeCoordination(room)
       }
-      const roster = [owner, ...bots.filter((b) => b !== owner && supportsCollabRooms(b.platformId))].map((b) =>
-        members.find((m) => m.botId === b.id) ?? initialMember(b)
-      )
+      const authorizedPeers = filterAuthorizedRoomDirectory(bots, identityEntries, owner.activeAccountId)
+      const roster = [
+        owner,
+        ...authorizedPeers.filter((b) => b.id !== owner.id && supportsCollabRooms(b.platformId))
+      ].map((b) => members.find((m) => m.botId === b.id) ?? initialMember(b, accounts, identityEntries))
       if (roster.length !== members.length || roster.some((m, i) => m !== members[i])) {
         stopRoom(room.id)
         members = roster
       }
     }
-    const res = reconcileRoomMemberList(members, bots, accounts)
+    const res = reconcileRoomMemberList(members, bots, accounts, identityEntries)
     if (!res.changed && members === room.members) return room
     anyChanged = true
-    if (res.members.some((m, i) => m.accountId !== members[i]!.accountId || m.agentId !== members[i]!.agentId)) {
+    if (
+      res.newlyRevokedBotIds.length > 0 ||
+      res.members.some((m, i) => m.accountId !== members[i]!.accountId || m.agentId !== members[i]!.agentId)
+    ) {
       stopRoom(room.id)
+    }
+    if (res.newlyRevokedBotIds.length > 0) {
+      purgeRevokedMemberOutbox(room.id, new Set(res.newlyRevokedBotIds))
     }
     return { ...room, members: res.members }
   })
@@ -363,6 +537,12 @@ function reconcileRooms(targetRoomId?: string) {
 
 useBotStore.subscribe((state, prev) => {
   if (state.bots !== prev.bots) {
+    reconcileRooms()
+  }
+})
+
+useAccountIdentityStore.subscribe((state, prev) => {
+  if (state.entries !== prev.entries) {
     reconcileRooms()
   }
 })
@@ -445,7 +625,7 @@ export function appendSpontaneousBotMessage(botId: string, text: string, refId?:
   const state = useRooms.getState()
   for (const room of state.rooms) {
     const member = room.members.find((m) => m.botId === botId)
-    if (!member) continue
+    if (!member || member.accessRevoked) continue
     // Per-room dedupe on the source message id (re-delivered events must not double-post).
     if (refId) {
       const key = `${room.id}|${botId}|${refId}`
@@ -736,8 +916,9 @@ export function deleteRoom(id: string) {
 
 export function addRoom(title: string, ids: string[], mode: CollabRoom['mode'], limit: number) {
   const { bots, accounts } = useBotStore.getState()
-  const usedNames = new Set<string>()
-  const members: RoomMember[] = [...new Set(ids)].map((id) => {
+  const identityEntries = useAccountIdentityStore.getState().entries
+  const uniqueIds = [...new Set(ids)]
+  const selectedBots = uniqueIds.map((id) => {
     const bot = bots.find((b) => b.id === id)
     const storeStatus = bot ? accounts[bot.activeAccountId]?.status : undefined
     const adapterStatus = bot
@@ -749,30 +930,68 @@ export function addRoom(title: string, ids: string[], mode: CollabRoom['mode'], 
     if (!supportsCollabRooms(bot.platformId)) {
       throw new Error('Orca Bot 暂不支持加入协作群聊（避免向其 Home 会话注入群聊指令）')
     }
-    const rawBase = bot.name?.trim() || accounts[bot.activeAccountId]?.displayName?.trim() || id
-    let candidate = rawBase
-    if (usedNames.has(normalizeMentionName(candidate))) {
-      const handle = accounts[bot.activeAccountId]?.handle?.trim()
-      if (handle && !usedNames.has(normalizeMentionName(`${rawBase} · ${handle}`))) {
-        candidate = `${rawBase} · ${handle}`
-      } else {
-        let n = 2
-        while (usedNames.has(normalizeMentionName(`${rawBase} (${n})`))) n++
-        candidate = `${rawBase} (${n})`
-      }
-    }
+    return bot
+  })
+
+  if (selectedBots.length < 2 || selectedBots.length > 6) throw new Error('请选择 2–6 位成员')
+  if (!Number.isInteger(limit) || limit < 1 || limit > 24) throw new Error('轮数应为 1–24')
+
+  const baseNameCounts = new Map<string, number>()
+  const distinctHubs = new Set<string>()
+  for (const bot of selectedBots) {
+    const rawBase = bot.name?.trim() || accounts[bot.activeAccountId]?.displayName?.trim() || bot.id
+    const norm = normalizeMentionName(rawBase)
+    baseNameCounts.set(norm, (baseNameCounts.get(norm) ?? 0) + 1)
+    const hubId = identityEntries[bot.activeAccountId]?.hubId ?? DEFAULT_LOCAL_HUB_ID
+    distinctHubs.add(hubId)
+  }
+  const hasMultipleHubsInRoom =
+    distinctHubs.size > 1 || [...distinctHubs].some((h) => h !== DEFAULT_LOCAL_HUB_ID)
+
+  const usedNames = new Set<string>()
+  const members: RoomMember[] = selectedBots.map((bot) => {
+    const rawBase = bot.name?.trim() || accounts[bot.activeAccountId]?.displayName?.trim() || bot.id
+    const resolved = resolveMemberIdentity(
+      { botId: bot.id, accountId: bot.activeAccountId, platform: bot.platformId },
+      accounts,
+      identityEntries
+    )
+    const isDupName = (baseNameCounts.get(normalizeMentionName(rawBase)) ?? 0) > 1
+    const candidate = buildDisambiguatedMemberName({
+      baseName: rawBase,
+      accountAlias: resolved.accountAlias,
+      handle: accounts[bot.activeAccountId]?.handle?.trim(),
+      hubLabel: resolved.hubLabel,
+      showHubBadge: hasMultipleHubsInRoom,
+      usedNames,
+      forceDisambiguate: isDupName
+    })
     usedNames.add(normalizeMentionName(candidate))
     return {
-      botId: id,
+      botId: bot.id,
       platform: bot.platformId,
       accountId: bot.activeAccountId,
       name: candidate,
       agentId: bot.selectedAgentId,
+      hubId: resolved.hubId,
+      hubLabel: resolved.hubLabel,
+      accountAlias: resolved.accountAlias,
+      routeKey: resolved.routeKey,
+      ...(resolved.hasExplicitIdentity
+        ? {
+            collaborationMode: resolved.collaborationMode,
+            workspaceId: resolved.workspaceId
+          }
+        : {}),
       ...freshRoomSession(bot.platformId)
     }
   })
-  if (members.length < 2 || members.length > 6) throw new Error('请选择 2–6 位成员')
-  if (!Number.isInteger(limit) || limit < 1 || limit > 24) throw new Error('轮数应为 1–24')
+
+  const collabCheck = validateRoomRosterCollaboration(members, identityEntries)
+  if (!collabCheck.allowed) {
+    throw new Error(collabCheck.message ?? formatRevocationReasonMessage(collabCheck.reason))
+  }
+
   const room: CollabRoom = {
     id: createId('room'),
     title: title.trim() || members.map((m) => m.name).join(' · '),
@@ -872,6 +1091,7 @@ export function addMemberToRoom(roomId: string, botId: string): { ok: boolean; e
     return { ok: false, error: '群聊成员已达上限（6 位）' }
   }
   const { bots, accounts } = useBotStore.getState()
+  const identityEntries = useAccountIdentityStore.getState().entries
   const bot = bots.find((b) => b.id === botId)
   if (!bot) return { ok: false, error: '未找到该 Bot' }
   if (!supportsCollabRooms(bot.platformId)) {
@@ -883,33 +1103,46 @@ export function addMemberToRoom(roomId: string, botId: string): { ok: boolean; e
     return { ok: false, error: '请先连接该 Bot 再加入群聊' }
   }
 
-  const usedNames = new Set(room.members.map((m) => normalizeMentionName(m.name)))
-  const rawBase = bot.name?.trim() || accounts[bot.activeAccountId]?.displayName?.trim() || botId
-  let name = rawBase
-  if (usedNames.has(normalizeMentionName(name))) {
-    const handle = accounts[bot.activeAccountId]?.handle?.trim()
-    if (handle && !usedNames.has(normalizeMentionName(`${rawBase} · ${handle}`))) {
-      name = `${rawBase} · ${handle}`
-    } else {
-      let n = 2
-      while (usedNames.has(normalizeMentionName(`${rawBase} (${n})`))) n++
-      name = `${rawBase} (${n})`
-    }
+  const resolved = resolveMemberIdentity(
+    { botId, accountId: bot.activeAccountId, platform: bot.platformId },
+    accounts,
+    identityEntries
+  )
+  const candidateMember: RoomMember = {
+    botId,
+    platform: bot.platformId,
+    accountId: bot.activeAccountId,
+    name: bot.name?.trim() || accounts[bot.activeAccountId]?.displayName?.trim() || botId,
+    agentId: bot.selectedAgentId,
+    hubId: resolved.hubId,
+    hubLabel: resolved.hubLabel,
+    accountAlias: resolved.accountAlias,
+    routeKey: resolved.routeKey,
+    ...(resolved.hasExplicitIdentity
+      ? {
+          collaborationMode: resolved.collaborationMode,
+          workspaceId: resolved.workspaceId
+        }
+      : {}),
+    ...freshRoomSession(bot.platformId)
+  }
+
+  const collabCheck = validateRoomRosterCollaboration([...room.members, candidateMember], identityEntries)
+  if (!collabCheck.allowed) {
+    return { ok: false, error: collabCheck.message ?? formatRevocationReasonMessage(collabCheck.reason) }
   }
 
   if (runs.has(roomId) || useRooms.getState().speakers[roomId]) {
     stopRoom(roomId)
   }
-  const member: RoomMember = {
-    botId,
-    platform: bot.platformId,
-    accountId: bot.activeAccountId,
-    name,
-    agentId: bot.selectedAgentId,
-    ...freshRoomSession(bot.platformId)
-  }
+  const nextMembers = reconcileRoomMemberList(
+    [...room.members, candidateMember],
+    bots,
+    accounts,
+    identityEntries
+  ).members
   useRooms.setState((s) => ({
-    rooms: s.rooms.map((r) => (r.id === roomId ? { ...r, members: [...r.members, member] } : r)),
+    rooms: s.rooms.map((r) => (r.id === roomId ? { ...r, members: nextMembers } : r)),
     errors: { ...s.errors, [roomId]: undefined },
     roundLimitPauses: { ...s.roundLimitPauses, [roomId]: undefined }
   }))
@@ -940,8 +1173,13 @@ export function moveMemberToRoom(
   if (target.members.length >= 6) {
     return { ok: false, error: '目标群聊成员已达上限（6 位）' }
   }
-  if (target.members.some((m) => m.botId === botId)) {
+  if (target.members.some((m) => m.botId === botId || memberRouteKey(m) === memberRouteKey(member))) {
     return { ok: false, error: '目标群聊中已包含该 Bot' }
+  }
+  const identityEntries = useAccountIdentityStore.getState().entries
+  const collabCheck = validateRoomRosterCollaboration([...target.members, member], identityEntries)
+  if (!collabCheck.allowed) {
+    return { ok: false, error: collabCheck.message ?? formatRevocationReasonMessage(collabCheck.reason) }
   }
   if (target.members.some((m) => normalizeMentionName(m.name) === normalizeMentionName(member.name))) {
     return { ok: false, error: `目标群聊中已存在同名成员「${member.name}」` }
@@ -1120,6 +1358,9 @@ async function memberReply(
   hooks?: { onAccepted?: () => void }
 ) {
   signal.throwIfAborted()
+  if (member.accessRevoked) {
+    throw new Error(formatRevocationReasonMessage(member.revokedReason))
+  }
   const adapter = adapterRegistry.get(member.platform)
   const bot = useBotStore
     .getState()
@@ -1389,12 +1630,13 @@ export async function retryRoomBrief(id: string, botId?: string): Promise<void> 
   if (!brief) return
   const latestNotice = room.messages.findLast((m) => m.notice)
   const roomError = useRooms.getState().errors[id]
+  const eligibleMembers = activeRoomMembers(room.members)
   const failedMember =
-    (botId ? room.members.find((m) => m.botId === botId) : undefined) ??
-    (latestNotice ? roomNoticeMember(latestNotice.text, room.members) : undefined) ??
-    (roomError ? roomNoticeMember(roomError, room.members) : undefined)
+    (botId ? eligibleMembers.find((m) => m.botId === botId) : undefined) ??
+    (latestNotice ? roomNoticeMember(latestNotice.text, eligibleMembers) : undefined) ??
+    (roomError ? roomNoticeMember(roomError, eligibleMembers) : undefined)
   const coordinator = room.coordinatorId
-    ? room.members.find((m) => m.botId === room.coordinatorId)
+    ? eligibleMembers.find((m) => m.botId === room.coordinatorId)
     : undefined
   const target = coordinator ?? failedMember
   if (target) {
@@ -1408,26 +1650,26 @@ export async function retryRoomBrief(id: string, botId?: string): Promise<void> 
     ? [coordinator]
     : failedMember
       ? [failedMember]
-      : mentions(brief, room.members)
+      : mentions(brief, eligibleMembers)
   if (!initial.length && room.mode === 'auto') {
     const { accounts } = useBotStore.getState()
-    const first = room.members.find((member) => {
+    const first = eligibleMembers.find((member) => {
       const status = adapterRegistry.get(member.platform)?.getStatus(member.accountId)
       return status === 'online' || status === 'attention'
-    }) ?? room.members.find((member) => isConnectedStatus(accounts[member.accountId]?.status))
-      ?? room.members[0]
+    }) ?? eligibleMembers.find((member) => isConnectedStatus(accounts[member.accountId]?.status))
+      ?? eligibleMembers[0]
     if (first) initial.push(first)
   }
   stopRoomRun(id, false)
   setError(id)
-  if (room.members.length === 0) {
-    setError(id, '群聊没有可对话的成员')
+  if (eligibleMembers.length === 0) {
+    setError(id, '群聊没有可对话的已授权成员（请检查账号隔离设置）')
     return
   }
   if (!initial.length && room.mode === 'manual') {
     setError(
       id,
-      `当前为「手动 @」模式，请用 @成员名 指定回复的成员（如 @${room.members[0]?.name ?? '成员'}）`
+      `当前为「手动 @」模式，请用 @成员名 指定回复的成员（如 @${eligibleMembers[0]?.name ?? '成员'}）`
     )
     return
   }
@@ -1598,7 +1840,7 @@ async function runRoomLoop(
       }
       const next = queue.shift()!
       const member = current.members.find((m) => m.botId === next.member.botId)
-      if (!member) continue
+      if (!member || member.accessRevoked) continue
       const isCoordinator = member.botId === coordinator?.botId
       if (next.handoff) recordHandoff(id, next.handoff, member.botId)
       const pendingKey = JSON.stringify([id, turnLockKey(member)])
@@ -1628,7 +1870,7 @@ async function runRoomLoop(
         const active = roomById(id)
         if (!active) break
         const currentMember = active.members.find((m) => m.botId === member.botId)
-        if (!currentMember) continue
+        if (!currentMember || currentMember.accessRevoked) continue
         if (next.outboxItemId) {
           const claimed = await useOutboxStore.getState().claim(next.outboxItemId).catch(() => null)
           signal.throwIfAborted()
@@ -1830,7 +2072,7 @@ async function runRoomLoop(
       }
       for (const botId of targets) {
         const target = currentMembers.get(botId)
-        if (!target || botId === member.botId || failed.has(botId)) continue
+        if (!target || target.accessRevoked || botId === member.botId || failed.has(botId)) continue
         const queued = queue.find(({ member }) => member.botId === botId)
         if (queued) {
           queued.trigger = post
@@ -1944,6 +2186,14 @@ export async function deliverQueuedRoomMemberTurn(
   if (!room) return { ok: false, accepted: false, error: 'Room no longer exists', failureKind: 'adapter-error' }
   const member = room.members.find((m) => m.botId === target.memberBotId)
   if (!member) return { ok: false, accepted: false, error: 'Room member no longer exists', failureKind: 'adapter-error' }
+  if (member.accessRevoked) {
+    return {
+      ok: false,
+      accepted: false,
+      error: formatRevocationReasonMessage(member.revokedReason),
+      failureKind: 'auth'
+    }
+  }
   if (isRoomMemberUnavailable(member)) {
     return { ok: false, accepted: false, error: `@${member.name} 正忙或已断开连接`, failureKind: 'busy-offline' }
   }
@@ -2016,26 +2266,47 @@ export async function submitBrief(
   }
   try {
     update(id, (r) => advanceRoomMemory({ ...r, brief: text, finalId: undefined, messages: [...r.messages, message] }))
-    const coordinator = room.members.find((m) => m.botId === room.coordinatorId)
-    const initial = coordinator ? [coordinator] : mentions(text, room.members)
+    const eligibleMembers = activeRoomMembers(room.members)
+    const revokedMention = detectRevokedMemberMention(text, room.members)
+    const matchedMentions = mentions(text, eligibleMembers)
+    const ambiguous = detectAmbiguousBaseMention(text, eligibleMembers, matchedMentions)
+    if (revokedMention && matchedMentions.length === 0) {
+      setError(
+        id,
+        `已拦截跨账号委派：@${revokedMention.name}（${formatRevocationReasonMessage(revokedMention.revokedReason)}）`
+      )
+      return
+    }
+    if (ambiguous && matchedMentions.length === 0) {
+      const optionsLabel = ambiguous.candidates.map((m) => `@${m.name}`).join('、')
+      setError(
+        id,
+        `存在重名成员「@${ambiguous.baseName}」，请按账号别名精确点名（零串号）：${optionsLabel}`
+      )
+      return
+    }
+    const coordinator = room.coordinatorId
+      ? eligibleMembers.find((m) => m.botId === room.coordinatorId)
+      : undefined
+    const initial = coordinator ? [coordinator] : matchedMentions
     if (!initial.length && room.mode === 'auto') {
       const { accounts } = useBotStore.getState()
-      const first = room.members.find((member) => {
+      const first = eligibleMembers.find((member) => {
         const status = adapterRegistry.get(member.platform)?.getStatus(member.accountId)
         return status === 'online' || status === 'attention'
-      }) ?? room.members.find((member) => isConnectedStatus(accounts[member.accountId]?.status))
-        ?? room.members[0]
+      }) ?? eligibleMembers.find((member) => isConnectedStatus(accounts[member.accountId]?.status))
+        ?? eligibleMembers[0]
       if (first) initial.push(first)
     }
     const queue: QueuedRoomTurn[] = initial.map((member) => ({ member, trigger: message }))
-    if (room.members.length === 0) {
-      setError(id, '群聊没有可对话的成员')
+    if (eligibleMembers.length === 0) {
+      setError(id, '群聊没有可对话的已授权成员（请检查账号隔离设置）')
       return
     }
     if (!queue.length && room.mode === 'manual') {
       setError(
         id,
-        `当前为「手动 @」模式，请用 @成员名 指定回复的成员（如 @${room.members[0]?.name ?? '成员'}）`
+        `当前为「手动 @」模式，请用 @成员名 指定回复的成员（如 @${eligibleMembers[0]?.name ?? '成员'}）`
       )
       return
     }

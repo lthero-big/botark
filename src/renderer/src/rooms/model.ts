@@ -1,4 +1,5 @@
 import type { PlatformId } from '@adapters/types'
+import type { AccountCollaborationMode } from '@shared/hub/types'
 import { createId } from '@shared/id'
 import { isToolRequest } from './toolRequests'
 import {
@@ -30,6 +31,30 @@ export interface RoomMember {
   cursor: number
   /** Revision key of the last human brief already delivered to this member's upstream session. */
   briefKey?: string
+  /** Canonical 4-tuple Hub identifier `(hubId, providerId, accountId, botId)` (Stage 4C / AC-8A). */
+  hubId?: string
+  /** Human-readable Hub label when multiple Hubs or remote Hubs are active. */
+  hubLabel?: string
+  /** User-configured or resolved account alias for duplicate-name disambiguation. */
+  accountAlias?: string
+  /** Precomputed canonical 4-tuple route key `${hubId}::${platform}::${accountId}::${botId}`. */
+  routeKey?: string
+  /** Account collaboration boundary (`shared_workspace` vs `isolated_account`). */
+  collaborationMode?: AccountCollaborationMode
+  /** Shared collaboration workspace scope when `collaborationMode === 'shared_workspace'`. */
+  workspaceId?: string
+  /** True when cross-account room access was revoked (e.g. account switched to `isolated_account`). */
+  accessRevoked?: boolean
+  /** Reason code when `accessRevoked` is true. */
+  revokedReason?: 'isolated_account_blocked' | 'cross_hub_blocked' | 'different_workspace_blocked'
+}
+
+export function activeRoomMembers(members: ReadonlyArray<RoomMember>): RoomMember[] {
+  return members.filter((m) => !m.accessRevoked)
+}
+
+export function memberRouteKey(member: Pick<RoomMember, 'hubId' | 'platform' | 'accountId' | 'botId' | 'routeKey'>): string {
+  return member.routeKey || `${member.hubId || 'local-desktop'}::${member.platform}::${member.accountId}::${member.botId}`
 }
 
 export function freshRoomSession(platform: PlatformId) {
@@ -154,18 +179,19 @@ const compiledMentionMatchers = new Map<string, RegExp | undefined>()
 let lastMentionRoster: CompiledMentionRoster | undefined
 
 function compileMentionRoster(members: ReadonlyArray<RoomMember>): CompiledMentionRoster {
+  const eligible = activeRoomMembers(members)
   if (
     lastMentionRoster &&
-    lastMentionRoster.botIds.length === members.length &&
-    lastMentionRoster.botIds.every((id, i) => id === members[i]!.botId && lastMentionRoster!.names[i] === members[i]!.name)
+    lastMentionRoster.botIds.length === eligible.length &&
+    lastMentionRoster.botIds.every((id, i) => id === eligible[i]!.botId && lastMentionRoster!.names[i] === eligible[i]!.name)
   ) {
     return lastMentionRoster
   }
 
   const byName = new Map<string, RoomMember>()
   let signature = ''
-  for (let i = 0; i < members.length; i++) {
-    const member = members[i]!
+  for (let i = 0; i < eligible.length; i++) {
+    const member = eligible[i]!
     const name = normalizeMentionName(member.name)
     if (name && !byName.has(name)) byName.set(name, member)
     signature += `${member.botId.length}:${member.botId}${member.name.length}:${member.name};`
@@ -189,8 +215,8 @@ function compileMentionRoster(members: ReadonlyArray<RoomMember>): CompiledMenti
   }
 
   const compiled: CompiledMentionRoster = {
-    botIds: members.map((m) => m.botId),
-    names: members.map((m) => m.name),
+    botIds: eligible.map((m) => m.botId),
+    names: eligible.map((m) => m.name),
     byName,
     matcher
   }
@@ -243,9 +269,9 @@ export function splitMentionSegments(
 export function mentions(text: string, members: ReadonlyArray<RoomMember>): RoomMember[] {
   const seen = new Set<string>()
   const result: RoomMember[] = []
-  for (const seg of splitMentionSegments(text, members)) {
-    if (!seg.member) continue
-    const key = seg.member.botId || seg.member.name.toLowerCase()
+  for (const seg of splitMentionSegments(text, activeRoomMembers(members))) {
+    if (!seg.member || seg.member.accessRevoked) continue
+    const key = seg.member.routeKey || seg.member.botId || seg.member.name.toLowerCase()
     if (seen.has(key)) continue
     seen.add(key)
     result.push(seg.member)
@@ -315,6 +341,8 @@ type RoomReply =
 
 export function classifyRoomReply(reply: string, speakerId: string, roster: RoomMember[], room: CollabRoom, hasMedia = false): RoomReply {
   if (isToolRequest(reply)) return { kind: 'tool', text: reply }
+  const activeRoster = activeRoomMembers(roster)
+  const activeCurrent = activeRoomMembers(room.members)
   const isCoordinator = speakerId === room.coordinatorId
   const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
   const handoff = explicitHandoff(reply)
@@ -323,8 +351,8 @@ export function classifyRoomReply(reply: string, speakerId: string, roster: Room
   if ((!room.coordinatorId || isCoordinator) && isFinal(reply)) {
     const body = stripFinalPrefix(reply)
     if (!body.trim() && !hasMedia) return { kind: 'post', text: body, botIds: [] }
-    const target = canDelegate ? directHandoff(body, roster) : undefined
-    if (!target || target.botId === speakerId || !room.members.some((m) => m.botId === target.botId)) {
+    const target = canDelegate ? directHandoff(body, activeRoster) : undefined
+    if (!target || target.botId === speakerId || !activeCurrent.some((m) => m.botId === target.botId)) {
       return { kind: 'final', text: reply }
     }
     text = body
@@ -333,8 +361,10 @@ export function classifyRoomReply(reply: string, speakerId: string, roster: Room
   if (room.coordinatorId && !isCoordinator) return { kind: 'post', text, botIds: [room.coordinatorId] }
   if (!canDelegate) return { kind: 'post', text, botIds: [] }
   const botIds = handoff
-    ? handoff.botIds.filter((id) => roster.some((m) => m.botId === id))
-    : mentions(text, roster).map((m) => m.botId)
+    ? handoff.botIds
+        .map((token) => activeRoster.find((m) => m.botId === token || memberRouteKey(m) === token)?.botId)
+        .filter((id): id is string => Boolean(id))
+    : mentions(text, activeRoster).map((m) => m.botId)
   return { kind: 'post', text, botIds }
 }
 
@@ -480,12 +510,13 @@ export function turnPrompt(
   }
   const isContextMessage = (m: RoomMessage) => !m.authorBotId || !isToolRequest(m.text)
 
-  const botIds = room.members.map((m) => `@${m.name} = ${JSON.stringify(m.botId)}`).join(', ')
+  const eligibleMembers = activeRoomMembers(room.members)
+  const botIds = eligibleMembers.map((m) => `@${m.name} = ${JSON.stringify(m.botId)}`).join(', ')
   const frame = plainAssistant
     ? 'Please help with the user’s request using the discussion and references below.'
     : [
         `Collaboration room: ${room.title}. You are @${member.name}.`,
-        `Members: ${room.members.map((m) => '@' + m.name).join(', ')}.`,
+        `Members: ${eligibleMembers.map((m) => '@' + m.name).join(', ')}.`,
         room.coordinatorId
           ? isCoordinator
             ? 'Coordinate the human brief and assign work as needed. Teammates’ replies come back to you.'

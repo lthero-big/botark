@@ -1620,13 +1620,20 @@ export const useBotStore = create<BotHubState>()(
     },
 
     openWebSessionAt: (url) =>
-      set((state) => ({
-        webSessionOpen: true,
-        webSessionByBot: state.selectedBotId
-          ? { ...(state.webSessionByBot ?? {}), [state.selectedBotId]: true }
-          : (state.webSessionByBot ?? {}),
-        webSessionTargetUrl: url && /^https?:\/\//i.test(url) ? url : null
-      })),
+      set((state) => {
+        const trimmed = typeof url === 'string' ? url.trim() : ''
+        const isSafeWebUrl =
+          Boolean(trimmed) &&
+          /^https?:\/\//i.test(trimmed) &&
+          !/^(?:javascript|file|data|vbscript):/i.test(trimmed)
+        return {
+          webSessionOpen: true,
+          webSessionByBot: state.selectedBotId
+            ? { ...(state.webSessionByBot ?? {}), [state.selectedBotId]: true }
+            : (state.webSessionByBot ?? {}),
+          webSessionTargetUrl: isSafeWebUrl ? trimmed : null
+        }
+      }),
 
     closeWebSession: () => {
       const wasOpen = get().webSessionOpen
@@ -2256,11 +2263,12 @@ export const useBotStore = create<BotHubState>()(
           }
         }))
       if (!adapter?.selectOptionWidget) {
-        // Platforms without a native option call (Grok, Hark, Dot): the chip
-        // is just a reply, so send it as a normal message. Before, the chip
-        // showed a "sent" bubble while nothing was sent at all.
-        markChosen(selectedText)
-        await get().sendMessage(botId, selectedText)
+        // Honest capability guard (Stage 4C): never forge unsupported native option clicks
+        // into plain chat text. Surface an explicit notice and let the user open WebSessionPane.
+        setChatActionError(
+          botId,
+          '当前平台未提供原生选项回传接口，已拦截纯文本伪造，请前往官方原生会话操作。'
+        )
         return
       }
       const optId = createId('opt')

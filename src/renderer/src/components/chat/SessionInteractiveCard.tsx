@@ -10,6 +10,7 @@ import {
   type ComputerContextSnap
 } from '@/components/muse/computerContext'
 import { MusePreviewImage } from '@/components/muse/MuseBrowserCard'
+import { isSafeActionUrl } from '@shared/richMessage'
 import { ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
@@ -89,13 +90,20 @@ export const SessionInteractiveCard = memo(function SessionInteractiveCard({
   const image = shownPreview?.src ?? (previewSrc?.startsWith('data:image/') ? previewSrc : undefined)
   const url = shownPreview?.context?.url ?? widget.url
   const interactionUrl = shownPreview?.context?.interactionUrl ?? url
+  const safeInteractionUrl =
+    interactionUrl && isSafeActionUrl(interactionUrl, 'meta-muse') ? interactionUrl : undefined
+  const blockedUnsafeUrl = Boolean(interactionUrl && !safeInteractionUrl)
   const status = shownPreview?.context?.status ?? widget.status
   const title = shownPreview?.context?.title ?? widget.title
   const isSaved = status === '已登录'
-  const openInApp = () => openWebSessionAt(interactionUrl ?? null)
+  const openInApp = () => {
+    if (blockedUnsafeUrl) return
+    openWebSessionAt(safeInteractionUrl ?? null)
+  }
 
   const openPopup = () => {
-    const targetUrl = interactionUrl || 'https://muse.ai'
+    if (blockedUnsafeUrl) return
+    const targetUrl = safeInteractionUrl || 'https://muse.ai'
     void getBridge()?.webViews?.openInPartition?.({
       accountId,
       url: targetUrl,
