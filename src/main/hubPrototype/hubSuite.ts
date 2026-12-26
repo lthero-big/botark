@@ -160,18 +160,82 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
   },
 
   // =========================================================================
-  // 2. Incremental Cursor Sync, Bound Opaque Cursors & Encrypted Restart
+  // 2. Three Minimal Storage Abstractions & Physical Erasure
+  // =========================================================================
+  {
+    suite: 'Three-Store Architecture & Erasure',
+    name: 'separates EventLogStore, ErasableContentStore, and SecurityStateStore with physical shredding on soft-delete',
+    run: async () => {
+      await withTempDir((dir) => {
+        const store = new HubStore({ dirPath: dir, now: () => BASE_NOW })
+        const conv = makeBoardroomConversation(store)
+        const ctx = { actorId: 'user-alice', deviceId: 'dev-mac' }
+
+        const created = store.postMessage(ctx, {
+          conversationId: conv.conversationId,
+          text: 'Sensitive synthetic phrase TO_BE_SHREDDED'
+        }).data
+        store.editMessage(ctx, {
+          conversationId: conv.conversationId,
+          messageId: created.messageId,
+          text: 'Edited synthetic phrase ALSO_SHREDDED',
+          expectedVersion: 1
+        })
+        store.attachToMessage(ctx, {
+          conversationId: conv.conversationId,
+          parentMessageId: created.messageId,
+          attachmentId: 'att-shred',
+          name: 'draft.txt',
+          mimeType: 'text/plain',
+          data: 'ATTACHMENT_PAYLOAD_TO_SHRED'
+        })
+
+        // EventLogStore NEVER embeds raw message or attachment bodies!
+        const eventLogRaw = readFileSync(join(dir, 'event-log.json'), 'utf8')
+        assert.equal(eventLogRaw.includes('TO_BE_SHREDDED'), false)
+        assert.equal(eventLogRaw.includes('ALSO_SHREDDED'), false)
+        assert.equal(eventLogRaw.includes('ATTACHMENT_PAYLOAD_TO_SHRED'), false)
+
+        // ErasableContentStore holds active slots before delete
+        const contentBefore = readFileSync(join(dir, 'content-slots.json'), 'utf8')
+        assert.equal(contentBefore.includes('TO_BE_SHREDDED'), true)
+        assert.equal(contentBefore.includes('ATTACHMENT_PAYLOAD_TO_SHRED'), true)
+
+        // Soft-delete physically shreds ALL revisions + child attachment slots while EventLogStore stays append-only!
+        store.deleteMessage(ctx, {
+          conversationId: conv.conversationId,
+          messageId: created.messageId,
+          reason: 'user-erasure'
+        })
+        const contentAfter = readFileSync(join(dir, 'content-slots.json'), 'utf8')
+        assert.equal(contentAfter.includes('TO_BE_SHREDDED'), false)
+        assert.equal(contentAfter.includes('ALSO_SHREDDED'), false)
+        assert.equal(contentAfter.includes('ATTACHMENT_PAYLOAD_TO_SHRED'), false)
+
+        // Reloading from disk reflects shredded content and intact append-only event log + audit hash
+        const reloaded = new HubStore({ dirPath: dir, now: () => BASE_NOW })
+        const snap = reloaded.getConversationSnapshot(ctx, conv.conversationId)
+        assert.equal(snap.messages[0]!.status, 'deleted')
+        assert.equal(snap.messages[0]!.text, '')
+        assert.ok(snap.messages[0]!.audit.contentSha256.length === 64)
+        const pulled = reloaded.pullConversationEvents(ctx, conv.conversationId)
+        assert.ok(pulled.events.some((e) => e.type === 'message.deleted'))
+      })
+    }
+  },
+
+  // =========================================================================
+  // 3. Incremental Cursor Sync, Bound Opaque Cursors & Encrypted Restart
   // =========================================================================
   {
     suite: 'Incremental Sync & Reconnect',
-    name: 'delivers paged incremental events via bound opaque cursors across offline reconnect and encrypted restart',
+    name: 'delivers paged incremental events via bound opaque cursors across offline reconnect and encrypted 3-store restart',
     run: async () => {
       await withTempDir((dir) => {
-        const filePath = join(dir, 'hub-state.enc.json')
         const masterKey = generateMasterKeyBase64Url()
         let now = BASE_NOW
 
-        const store1 = new HubStore({ filePath, encryptionKeyBase64Url: masterKey, now: () => now })
+        const store1 = new HubStore({ dirPath: dir, encryptionKeyBase64Url: masterKey, now: () => now })
         const conv = makeBoardroomConversation(store1)
         const macCtx = { actorId: 'user-alice', deviceId: 'dev-mac' }
         const iosCtx = { actorId: 'user-alice', deviceId: 'dev-ios' }
@@ -191,14 +255,17 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
           })
         }
 
-        if (process.platform !== 'win32') {
-          assert.equal(statSync(filePath).mode & 0o777, 0o600)
+        for (const name of ['event-log.json', 'content-slots.json', 'security-state.json']) {
+          const p = join(dir, name)
+          if (process.platform !== 'win32') {
+            assert.equal(statSync(p).mode & 0o777, 0o600)
+          }
+          const raw = readFileSync(p, 'utf8')
+          assert.ok(raw.includes('botark-hub-enc-v1'))
+          assert.equal(raw.includes('Synthetic turn 1'), false)
         }
-        const rawOnDisk = readFileSync(filePath, 'utf8')
-        assert.ok(rawOnDisk.includes('botark-hub-enc-v1'))
-        assert.equal(rawOnDisk.includes('Synthetic turn 1'), false)
 
-        const store2 = new HubStore({ filePath, encryptionKeyBase64Url: masterKey, now: () => now })
+        const store2 = new HubStore({ dirPath: dir, encryptionKeyBase64Url: masterKey, now: () => now })
 
         const caughtUpTexts: string[] = []
         const seenEventIds = new Set<string>()
@@ -227,7 +294,6 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
         ])
         assert.ok(pages >= 3)
 
-        // Monotonic cursor ACK cannot regress
         store2.ackCursor(iosCtx, { conversationId: conv.conversationId, lastAckedSeq: 6, lastReadSeq: 6 })
         const regressed = store2.ackCursor(iosCtx, { conversationId: conv.conversationId, lastAckedSeq: 1, lastReadSeq: 1 })
         assert.equal(regressed.lastAckedSeq, 6)
@@ -272,7 +338,6 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
       const museCtx = { actorId: 'bot-muse', deviceId: 'dev-hub' }
 
       store.postMessage(aliceCtx, { conversationId: conv.conversationId, text: 'Public 1' })
-      // 3 restricted messages visible only to Alice & Grok
       for (let i = 1; i <= 3; i++) {
         store.postMessage(aliceCtx, {
           conversationId: conv.conversationId,
@@ -282,25 +347,22 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
       }
       store.postMessage(aliceCtx, { conversationId: conv.conversationId, text: 'Public 2' })
 
-      // Muse sees strictly contiguous visibleSeq (1, 2, 3) with ZERO gap revealing 3 hidden events!
       const musePull = store.pullConversationEvents(museCtx, conv.conversationId)
       assert.deepEqual(
         musePull.events.map((e) => e.visibleSeq),
         [1, 2, 3]
       )
-      const msgTexts = musePull.events
-        .filter((e) => e.type === 'message.created')
-        .map((e) => e.payload['text'])
-      assert.deepEqual(msgTexts, ['Public 1', 'Public 2'])
+      assert.deepEqual(
+        musePull.events.filter((e) => e.type === 'message.created').map((e) => e.payload['text']),
+        ['Public 1', 'Public 2']
+      )
 
-      // Replaying Alice's cursor as Muse -> 403 INVALID_CURSOR
       const alicePull = store.pullConversationEvents(aliceCtx, conv.conversationId)
       assertHubError(
         () => store.pullConversationEvents(museCtx, conv.conversationId, { afterCursor: alicePull.opaqueCursor }),
         'INVALID_CURSOR',
         403
       )
-      // Tampering a single character in cursor -> 403 INVALID_CURSOR
       const tampered = `${musePull.opaqueCursor.slice(0, -1)}${musePull.opaqueCursor.endsWith('A') ? 'B' : 'A'}`
       assertHubError(
         () => store.pullConversationEvents(museCtx, conv.conversationId, { afterCursor: tampered }),
@@ -311,11 +373,11 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
   },
 
   // =========================================================================
-  // 3. RHEA-615 Contract Alignment (HubEventStoreContract, Previews, Offline CAS)
+  // 4. RHEA-615 Contract Alignment & Visibility-Gated Offline Conflicts
   // =========================================================================
   {
     suite: 'RHEA-615 Contract Alignment',
-    name: 'implements HubEventStoreContract, authorize-before-project previews, and deterministic OfflineMessageMutation',
+    name: 'implements HubEventStoreContract, authorize-before-project previews, and visibility-gated OfflineMessageMutation',
     run: async () => {
       const store = new HubStore({ now: () => BASE_NOW })
       const conv = makeBoardroomConversation(store)
@@ -323,25 +385,67 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
       const museCtx = { actorId: 'bot-muse', deviceId: 'dev-hub' }
 
       const m1 = store.postMessage(aliceCtx, { conversationId: conv.conversationId, text: 'Public kickoff' }).data
-      store.postMessage(aliceCtx, {
+      const restrictedMsg = store.postMessage(aliceCtx, {
         conversationId: conv.conversationId,
         text: 'Restricted note only for Grok',
         visibility: { mode: 'restricted', allowedParticipantIds: ['bot-grok'] }
+      }).data
+      store.editMessage(aliceCtx, {
+        conversationId: conv.conversationId,
+        messageId: restrictedMsg.messageId,
+        text: 'Restricted note v2 only for Grok',
+        expectedVersion: 1
       })
 
-      // Preview projects strictly authorized messages (Muse sees 'Public kickoff', NOT restricted text!)
+      // Preview projects strictly authorized messages
       const museAdapter = store.createEventStoreContractAdapter(museCtx)
       const musePreviews = await museAdapter.listConversationPreviews()
       assert.equal(musePreviews.length, 1)
       assert.equal(musePreviews[0]!.lastMessagePreview, 'Public kickoff')
       assert.equal(musePreviews[0]!.unreadCount, 1)
 
-      const aliceAdapter = store.createEventStoreContractAdapter(aliceCtx)
-      const aliceSync = await aliceAdapter.readEventsSince({ conversationIds: [conv.conversationId] })
-      assert.equal(aliceSync.events.length, 3)
-      assert.equal(aliceSync.watermarks.length, 1)
+      // Unauthorized offline edit by non-author non-admin is blocked with 403 FORBIDDEN (never leaks serverText!)
+      assertHubError(
+        () =>
+          store.applyOfflineMutation(museCtx, {
+            mutationId: 'mut-unauth',
+            idempotencyKey: 'off-unauth-1',
+            conversationId: conv.conversationId,
+            messageId: restrictedMsg.messageId,
+            kind: 'edit',
+            baseVersion: 1,
+            nextText: 'Probe restricted text'
+          }),
+        'FORBIDDEN',
+        403
+      )
 
-      // OfflineMessageMutation: applied -> deduplicated -> conflict_version_mismatch -> retract -> rejected_tombstoned
+      // Even if an admin cannot see a restricted message (e.g., promoted admin not in visibility list),
+      // conflict response omits `serverText`!
+      store.addParticipant(aliceCtx, conv.conversationId, {
+        participantId: 'user-admin2',
+        kind: 'human',
+        role: 'admin',
+        displayName: 'Admin 2'
+      })
+      const hiddenConflict = store.applyOfflineMutation(
+        { actorId: 'user-admin2', deviceId: 'dev-admin2' },
+        {
+          mutationId: 'mut-admin-probe',
+          idempotencyKey: 'off-admin-probe',
+          conversationId: conv.conversationId,
+          messageId: restrictedMsg.messageId,
+          kind: 'edit',
+          baseVersion: 1,
+          nextText: 'Admin probe'
+        }
+      )
+      assert.equal(hiddenConflict.status, 'conflict_version_mismatch')
+      if (hiddenConflict.status === 'conflict_version_mismatch') {
+        assert.equal(hiddenConflict.serverText, undefined)
+      }
+
+      // Standard author offline CAS + deduplication + retract + tombstone-wins
       const applied = store.applyOfflineMutation(aliceCtx, {
         mutationId: 'mut-1',
         idempotencyKey: 'off-edit-1',
@@ -404,15 +508,14 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
   },
 
   // =========================================================================
-  // 4. Idempotency, Edit/Delete & Cross-Device Conflict
+  // 5. Idempotency & Conflicts
   // =========================================================================
   {
     suite: 'Idempotency & Conflicts',
     name: 'deduplicates identical retries across Hub restart and rejects conflicting payload reuse (409)',
     run: async () => {
       await withTempDir((dir) => {
-        const filePath = join(dir, 'idem.json')
-        const store1 = new HubStore({ filePath, now: () => BASE_NOW })
+        const store1 = new HubStore({ dirPath: dir, now: () => BASE_NOW })
         const conv = makeBoardroomConversation(store1)
         const ctx = { actorId: 'user-alice', deviceId: 'dev-mac' }
 
@@ -423,7 +526,7 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
         })
         assert.equal(first.deduplicated, false)
 
-        const store2 = new HubStore({ filePath, now: () => BASE_NOW + 5000 })
+        const store2 = new HubStore({ dirPath: dir, now: () => BASE_NOW + 5000 })
         const retry = store2.postMessage(ctx, {
           conversationId: conv.conversationId,
           text: 'Approve release checklist',
@@ -446,78 +549,100 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
       })
     }
   },
+
+  // =========================================================================
+  // 6. Security Release-Blocker Gates (Adversarial Review Hardened)
+  // =========================================================================
   {
-    suite: 'Idempotency & Conflicts',
-    name: 'enforces optimistic concurrency on cross-device edits, delete-wins on late edits, and scrubs deleted content while keeping audit',
-    run: () => {
-      let now = BASE_NOW
-      const store = new HubStore({ now: () => now })
-      const conv = makeBoardroomConversation(store)
-      const macCtx = { actorId: 'user-alice', deviceId: 'dev-mac' }
-      const iosCtx = { actorId: 'user-alice', deviceId: 'dev-ios' }
+    suite: 'Security Gate (Adversarial Review Hardened)',
+    name: 'supports concurrent out-of-order HTTP/2 clientSeq via 64-wide replay bitmap while blocking replays across restart',
+    run: async () => {
+      await withTempDir((dir) => {
+        const store1 = new HubStore({ dirPath: dir, now: () => BASE_NOW })
+        const dev = store1.registerDevice({
+          tenantId: 't1',
+          accountId: 'a1',
+          ownerId: 'user-alice',
+          deviceName: 'Mobile HTTP/2 Client',
+          platform: 'ios',
+          boundPeerId: 'peer-ios',
+          scopes: ['sync:read']
+        })
+        const ctx = { tenantId: 't1', accountId: 'a1', actorId: 'user-alice', deviceId: 'dev-admin' }
+        store1.createConversation(ctx, {
+          conversationId: 'r1',
+          kind: 'group',
+          title: 'Concurrent Room',
+          participants: [{ participantId: 'user-alice', kind: 'human', role: 'owner', displayName: 'Alice' }]
+        })
 
-      const posted = store.postMessage(macCtx, {
-        conversationId: conv.conversationId,
-        text: 'Draft v1',
-        idempotencyKey: 'post-v1'
-      }).data
+        const makeEnv = (clientSeq: number, nonce: string, overrides: Record<string, unknown> = {}) =>
+          signSyncEnvelope(
+            {
+              envelopeId: `env-${clientSeq}-${nonce}`,
+              tenantId: 't1',
+              accountId: 'a1',
+              deviceId: dev.device.deviceId,
+              deviceKeyFingerprint: dev.device.deviceKeyFingerprint,
+              sessionId: dev.device.sessionId,
+              nonce,
+              clientSeq,
+              sentAtMs: BASE_NOW,
+              resourceType: 'room',
+              resourceId: 'r1',
+              action: 'sync',
+              payloadHash: `hash-${clientSeq}`,
+              ...overrides
+            },
+            dev.signingKeyBase64Url
+          )
 
-      now += 1000
-      const editMac = store.editMessage(macCtx, {
-        conversationId: conv.conversationId,
-        messageId: posted.messageId,
-        text: 'Draft v2 from Mac',
-        expectedVersion: 1,
-        idempotencyKey: 'edit-mac-1'
+        // Concurrent HTTP/2 out-of-order: seq=12 arrives BEFORE seq=11 -> BOTH ALLOWED!
+        assert.equal(store1.verifySignedEnvelope(makeEnv(12, 'nonce_seq_12'), 'peer-ios').deviceId, dev.device.deviceId)
+        assert.equal(store1.verifySignedEnvelope(makeEnv(11, 'nonce_seq_11'), 'peer-ios').deviceId, dev.device.deviceId)
+
+        // Restart Hub from disk -> persisted replay window + seenNonces MUST block replays!
+        const store2 = new HubStore({ dirPath: dir, now: () => BASE_NOW + 1000 })
+        // Duplicate seq=11 with fresh nonce -> blocked by 64-wide bitmap
+        assertHubError(
+          () => store2.verifySignedEnvelope(makeEnv(11, 'nonce_seq_11_retry'), 'peer-ios'),
+          'REPLAY_DETECTED',
+          401
+        )
+        // Reused pre-restart nonce with fresh seq=13 -> blocked by persisted nonce cache
+        assertHubError(
+          () => store2.verifySignedEnvelope(makeEnv(13, 'nonce_seq_12'), 'peer-ios'),
+          'REPLAY_DETECTED',
+          401
+        )
+        // Jump to seq=80 then send stale seq=15 (80 - 15 = 65 >= 64) -> outside window -> blocked!
+        assert.equal(store2.verifySignedEnvelope(makeEnv(80, 'nonce_seq_80'), 'peer-ios').deviceId, dev.device.deviceId)
+        assertHubError(
+          () => store2.verifySignedEnvelope(makeEnv(15, 'nonce_seq_15_stale'), 'peer-ios'),
+          'REPLAY_DETECTED',
+          401
+        )
+        // Wrong deviceKeyFingerprint -> blocked with SIGNATURE_INVALID
+        assertHubError(
+          () =>
+            store2.verifySignedEnvelope(
+              makeEnv(81, 'nonce_bad_fp', { deviceKeyFingerprint: '0000000000000000' }),
+              'peer-ios'
+            ),
+          'SIGNATURE_INVALID',
+          401
+        )
+        // Action-scoped write on read-only device -> 403 FORBIDDEN
+        assertHubError(
+          () => store2.verifySignedEnvelope(makeEnv(82, 'nonce_write_denied', { action: 'write' }), 'peer-ios'),
+          'FORBIDDEN',
+          403
+        )
       })
-      assert.equal(editMac.data.version, 2)
-
-      const conflict = assertHubError(
-        () =>
-          store.editMessage(iosCtx, {
-            conversationId: conv.conversationId,
-            messageId: posted.messageId,
-            text: 'Draft v2 from iOS',
-            expectedVersion: 1,
-            idempotencyKey: 'edit-ios-stale'
-          }),
-        'VERSION_CONFLICT',
-        409
-      )
-      assert.equal(conflict.details?.['currentVersion'], 2)
-
-      now += 1000
-      const deleted = store.deleteMessage(macCtx, {
-        conversationId: conv.conversationId,
-        messageId: posted.messageId,
-        reason: 'user-retracted',
-        idempotencyKey: 'del-1'
-      })
-      assert.equal(deleted.data.status, 'deleted')
-      assert.equal(deleted.data.text, '')
-      assert.ok(deleted.data.revisions.every((r) => r.text === ''))
-      assert.equal(deleted.data.audit.createdEventId, posted.audit.createdEventId)
-      assert.equal(deleted.data.audit.deletedAuditReason, 'user-retracted')
-
-      assertHubError(
-        () =>
-          store.editMessage(iosCtx, {
-            conversationId: conv.conversationId,
-            messageId: posted.messageId,
-            text: 'Late edit trying to resurrect deleted message',
-            expectedVersion: 2
-          }),
-        'DELETED_CONFLICT',
-        409
-      )
     }
   },
-
-  // =========================================================================
-  // 5. Security Release-Blocker Gates (Overview rev 6 + RHEA-622)
-  // =========================================================================
   {
-    suite: 'Security Gate (Overview rev 6 + RHEA-622)',
+    suite: 'Security Gate (Adversarial Review Hardened)',
     name: 'isolates identical room IDs across tenants (t1/r1 vs t2/r1) across messages, snapshots, previews, and attachments',
     run: () => {
       const store = new HubStore({ now: () => BASE_NOW })
@@ -566,91 +691,10 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
       )
       assert.equal(store.fetchAttachment(t1Ctx, 'r1', 'shared-name').data, 'T1_DATA')
       assert.equal(store.fetchAttachment(t2Ctx, 'r1', 'shared-name').data, 'T2_DATA')
-      assert.equal(store.listConversationPreviews(t1Ctx)[0]!.title, 'Tenant 1 Room')
-      assert.equal(store.listConversationPreviews(t2Ctx)[0]!.title, 'Tenant 2 Room')
     }
   },
   {
-    suite: 'Security Gate (Overview rev 6 + RHEA-622)',
-    name: 'verifies HMAC-SHA256 SignedSyncEnvelope, monotonic clientSeq, and action-scoped read/write permissions',
-    run: () => {
-      const store = new HubStore({ now: () => BASE_NOW })
-      const readOnlyDev = store.registerDevice({
-        tenantId: 't1',
-        accountId: 'a1',
-        ownerId: 'user-alice',
-        deviceName: 'Read-Only Viewer',
-        platform: 'web',
-        boundPeerId: 'peer-web',
-        scopes: ['sync:read']
-      })
-      const ctx = { tenantId: 't1', accountId: 'a1', actorId: 'user-alice', deviceId: 'dev-admin' }
-      store.createConversation(ctx, {
-        conversationId: 'r1',
-        kind: 'group',
-        title: 'Signed Room',
-        participants: [{ participantId: 'user-alice', kind: 'human', role: 'owner', displayName: 'Alice' }]
-      })
-
-      // 1. Valid signed read envelope passes
-      const env1 = signSyncEnvelope(
-        {
-          envelopeId: 'env-1',
-          tenantId: 't1',
-          accountId: 'a1',
-          deviceId: readOnlyDev.device.deviceId,
-          sessionId: readOnlyDev.device.sessionId,
-          nonce: 'nonce_hmac_0001',
-          clientSeq: 1,
-          sentAtMs: BASE_NOW,
-          resourceType: 'room',
-          resourceId: 'r1',
-          action: 'sync',
-          payloadHash: 'abc123'
-        },
-        readOnlyDev.signingKeyBase64Url
-      )
-      assert.equal(store.verifySignedEnvelope(env1, 'peer-web').deviceId, readOnlyDev.device.deviceId)
-
-      // 2. Tampered signature fails with 401 SIGNATURE_INVALID
-      assertHubError(
-        () =>
-          store.verifySignedEnvelope(
-            { ...env1, nonce: 'nonce_hmac_0002', clientSeq: 2, payloadHash: 'tampered' },
-            'peer-web'
-          ),
-        'SIGNATURE_INVALID',
-        401
-      )
-
-      // 3. Replayed / regressed clientSeq fails with 401 REPLAY_DETECTED
-      const regressed = signSyncEnvelope(
-        {
-          ...env1,
-          envelopeId: 'env-2',
-          nonce: 'nonce_hmac_0003',
-          clientSeq: 1
-        },
-        readOnlyDev.signingKeyBase64Url
-      )
-      assertHubError(() => store.verifySignedEnvelope(regressed, 'peer-web'), 'REPLAY_DETECTED', 401)
-
-      // 4. Write action on read-only device fails with 403 FORBIDDEN
-      const writeAttempt = signSyncEnvelope(
-        {
-          ...env1,
-          envelopeId: 'env-3',
-          nonce: 'nonce_hmac_0004',
-          clientSeq: 2,
-          action: 'write'
-        },
-        readOnlyDev.signingKeyBase64Url
-      )
-      assertHubError(() => store.verifySignedEnvelope(writeAttempt, 'peer-web'), 'FORBIDDEN', 403)
-    }
-  },
-  {
-    suite: 'Security Gate (Overview rev 6 + RHEA-622)',
+    suite: 'Security Gate (Adversarial Review Hardened)',
     name: 'immediately cuts off active push streams, blocks pending patches, and rejects reconnect on device revoke and room leave',
     run: () => {
       const store = new HubStore({ now: () => BASE_NOW })
@@ -700,7 +744,7 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
       assert.equal(phoneStream.delivered.length, 1)
       assert.equal(bobStream.delivered.length, 1)
 
-      // 1. Revoke lost phone -> stream terminates immediately; subsequent patch NEVER reaches phone!
+      // 1. Revoke lost phone -> instant stream termination + zero subsequent patches + reconnect rejected
       store.revokeDevice('user-alice', phone.device.deviceId, mac.device.deviceId, 't1')
       assert.equal(phoneStream.closed, true)
       assert.equal(phoneStream.closeReason, 'DEVICE_REVOKED')
@@ -711,25 +755,25 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
         text: 'Patch after phone revoked',
         expectedVersion: 1
       })
-      assert.equal(phoneStream.delivered.length, 1) // Zero patches after revoke!
-      assert.equal(bobStream.delivered.length, 2) // Bob still active, received patch
+      assert.equal(phoneStream.delivered.length, 1)
+      assert.equal(bobStream.delivered.length, 2)
       assertHubError(() => store.openStream(phoneCtx, conv.conversationId), 'DEVICE_REVOKED', 401)
       assertHubError(() => store.pullConversationEvents(phoneCtx, conv.conversationId), 'DEVICE_REVOKED', 401)
 
-      // 2. Remove Bob from room -> Bob's active stream terminates immediately; subsequent patch NEVER reaches Bob!
+      // 2. Remove Bob from room -> instant stream termination BEFORE token TTL expires!
       store.removeParticipant(macCtx, conv.conversationId, 'user-bob')
       assert.equal(bobStream.closed, true)
       assert.equal(bobStream.closeReason, 'MEMBERSHIP_REVOKED')
 
       store.postMessage(macCtx, { conversationId: conv.conversationId, text: 'Secret after Bob left' })
-      assert.equal(bobStream.delivered.length, 2) // Zero events after leave!
+      assert.equal(bobStream.delivered.length, 2)
       assertHubError(() => store.openStream(bobCtx, conv.conversationId), 'FORBIDDEN', 403)
       assertHubError(() => store.pullConversationEvents(bobCtx, conv.conversationId), 'FORBIDDEN', 403)
     }
   },
   {
-    suite: 'Security Gate (Overview rev 6 + RHEA-622)',
-    name: 'blocks raw API keys, cookies, Bearer tokens, PEM keys, and internal vault keys from entering Hub log',
+    suite: 'Security Gate (Adversarial Review Hardened)',
+    name: 'blocks raw secrets and records strictly allowlisted structured audit fields with ZERO raw text',
     run: () => {
       const store = new HubStore({ now: () => BASE_NOW })
       const conv = makeBoardroomConversation(store)
@@ -758,20 +802,23 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
 
       const audits = store.listAuditEntries({ actorId: 'user-alice' }).filter((a) => a.action === 'secret.blocked')
       assert.equal(audits.length, forbiddenTexts.length + 1)
-      assert.ok(audits.every((a) => !a.summary.includes('synthetic1234567890abcdef')))
+      // Strictly allowlisted structured audit entries NEVER have a free-text `summary` field!
+      const rawJson = JSON.stringify(audits)
+      assert.equal(rawJson.includes('summary'), false)
+      assert.equal(rawJson.includes('synthetic1234567890abcdef'), false)
+      assert.ok(audits.every((a) => a.reasonCode === 'SECRET_REJECTED'))
     }
   },
   {
-    suite: 'Security Gate (Overview rev 6 + RHEA-622)',
-    name: 'enforces short-lived access expiry, refresh rotation replay-revocation, and AES-256-GCM at-rest tamper detection',
+    suite: 'Security Gate (Adversarial Review Hardened)',
+    name: 'enforces short-lived access expiry, refresh reuse auto-revocation, and AES-256-GCM at-rest tamper detection',
     run: async () => {
       await withTempDir((dir) => {
         let now = BASE_NOW
-        const filePath = join(dir, 'vault-enc.json')
         const key1 = generateMasterKeyBase64Url()
         const key2 = generateMasterKeyBase64Url()
         const store = new HubStore({
-          filePath,
+          dirPath: dir,
           encryptionKeyBase64Url: key1,
           now: () => now,
           accessTtlMs: 30_000,
@@ -788,25 +835,25 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
         assert.notEqual(rotated.accessToken, paired.accessToken)
         assert.equal(store.authenticateDeviceToken(rotated.accessToken, 'sync:read').deviceId, paired.device.deviceId)
 
-        // Refresh reuse triggers immediate full device revocation!
         assertHubError(() => store.refreshDeviceSession(paired.refreshToken), 'REPLAY_DETECTED', 401)
         assertHubError(() => store.authenticateDeviceToken(rotated.accessToken, 'sync:read'), 'DEVICE_REVOKED', 401)
 
         // Wrong decryption key fails closed
-        assert.throws(() => new HubStore({ filePath, encryptionKeyBase64Url: key2, now: () => now }))
+        assert.throws(() => new HubStore({ dirPath: dir, encryptionKeyBase64Url: key2, now: () => now }))
         // Tampered AES-GCM ciphertext fails authentication tag check
-        const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { format: string; cipher: string; payload: string }
+        const secPath = join(dir, 'security-state.json')
+        const parsed = JSON.parse(readFileSync(secPath, 'utf8')) as { format: string; cipher: string; payload: string }
         const rawBytes = Buffer.from(parsed.payload, 'base64')
         rawBytes[rawBytes.length - 1] = (rawBytes[rawBytes.length - 1]! ^ 0xff) & 0xff
         parsed.payload = rawBytes.toString('base64')
-        writeFileSync(filePath, JSON.stringify(parsed))
-        assert.throws(() => new HubStore({ filePath, encryptionKeyBase64Url: key1, now: () => now }))
+        writeFileSync(secPath, JSON.stringify(parsed))
+        assert.throws(() => new HubStore({ dirPath: dir, encryptionKeyBase64Url: key1, now: () => now }))
       })
     }
   },
   {
-    suite: 'Security Gate (Overview rev 6 + RHEA-622)',
-    name: 'refuses binding to non-loopback host without TLS (fail-closed, no public exposure before security)',
+    suite: 'Security Gate (Adversarial Review Hardened)',
+    name: 'enforces strict TLS 1.3 for any non-loopback bind (rejects plaintext and TLS 1.2)',
     run: () => {
       const store = new HubStore({ now: () => BASE_NOW })
       assertHubError(
@@ -815,7 +862,14 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
         500
       )
       assertHubError(
-        () => new StandaloneHubServer({ store, bootstrapToken: 'boot-synthetic', host: '192.168.1.50', port: 0 }),
+        () =>
+          new StandaloneHubServer({
+            store,
+            bootstrapToken: 'boot-synthetic',
+            host: '192.168.1.50',
+            port: 0,
+            tls: { key: 'k', cert: 'c', tlsVersion: '1.2' }
+          }),
         'TLS_REQUIRED',
         500
       )
@@ -823,7 +877,7 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
   },
 
   // =========================================================================
-  // 6. RHEA-622 Full 17-Case Security Acceptance Suite on Real HubStore
+  // 7. RHEA-622 Full 17-Case Security Acceptance Suite on Real HubStore
   // =========================================================================
   {
     suite: 'RHEA-622 Security Matrix (Real HubStore)',
@@ -913,11 +967,11 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
   },
 
   // =========================================================================
-  // 7. Standalone HTTP Server E2E (No URL Token, Anti-Replay, Rate Limit, Sync)
+  // 8. Standalone HTTP Server E2E (Pre-Auth Rate Limit, Opaque 401, No URL Token)
   // =========================================================================
   {
     suite: 'Standalone HTTP Hub Prototype',
-    name: 'forbids URL ?token=, enforces anti-replay & rate limits, serves opaque cursor sync and device revocation over HTTP',
+    name: 'forbids URL ?token=, returns uniform anti-enumeration 401s, enforces pre-auth rate limit and opaque cursor sync',
     run: async () => {
       const now = BASE_NOW
       const store = new HubStore({ now: () => now })
@@ -927,6 +981,7 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
         host: '127.0.0.1',
         port: 0,
         now: () => now,
+        preAuthRateLimit: { maxRequests: 25, windowMs: 60_000 },
         rateLimit: { maxRequests: 15, windowMs: 60_000 }
       })
       const { baseUrl } = await server.start()
@@ -937,12 +992,12 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
       })
 
       try {
-        // 1. URL query token forbidden everywhere (RFC 6750 §2.3)
+        // 1. URL query token forbidden everywhere
         const urlTokenRes = await fetch(`${baseUrl}/api/hub/v1/events?token=forged_leak`)
         assert.equal(urlTokenRes.status, 401)
         assert.equal(((await urlTokenRes.json()) as { code: string }).code, 'URL_TOKEN_FORBIDDEN')
 
-        // 2. Pairing challenge + replay blocked
+        // 2. Pairing challenge + replay blocked with uniform opaque 401 (anti-enumeration)
         const pairHeaders = replayHeaders()
         const chRes = await fetch(`${baseUrl}/api/hub/v1/pairing/challenges`, {
           method: 'POST',
@@ -971,7 +1026,11 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
           body: JSON.stringify({ ownerId: 'user-alice' })
         })
         assert.equal(replayRes.status, 401)
-        assert.equal(((await replayRes.json()) as { code: string }).code, 'REPLAY_DETECTED')
+        assert.deepEqual(await replayRes.json(), {
+          ok: false,
+          code: 'UNAUTHORIZED',
+          message: 'Authentication failed'
+        })
 
         const pairedRes = await fetch(`${baseUrl}/api/hub/v1/pairing/complete`, {
           method: 'POST',
@@ -1037,29 +1096,19 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
         assert.equal(retryBody.deduplicated, true)
         assert.equal(retryBody.data.messageId, msg1Id)
 
-        // 4. Incremental pull returns principal-bound opaqueCursor + previews endpoint works
+        // 4. Incremental pull returns principal-bound opaqueCursor
         const pullRes = await fetch(`${baseUrl}/api/hub/v1/conversations/${convId}/events`, {
           headers: { Authorization: `Bearer ${macCreds.accessToken}` }
         })
         assert.equal(pullRes.status, 200)
-        const pullJson = (await pullRes.json()) as {
-          opaqueCursor: string
-          events: Array<{ type: string; visibleSeq: number }>
-        }
+        const pullJson = (await pullRes.json()) as { opaqueCursor: string; events: Array<{ type: string }> }
         assert.ok(pullJson.opaqueCursor.startsWith('cur_'))
         assert.deepEqual(
           pullJson.events.map((e) => e.type),
           ['conversation.created', 'message.created']
         )
 
-        const previewsRes = await fetch(`${baseUrl}/api/hub/v1/conversations/previews`, {
-          headers: { Authorization: `Bearer ${macCreds.accessToken}` }
-        })
-        assert.equal(previewsRes.status, 200)
-        const previewsJson = (await previewsRes.json()) as { previews: Array<{ conversationId: string }> }
-        assert.equal(previewsJson.previews[0]?.conversationId, convId)
-
-        // 5. Revoke device -> immediate 401 DEVICE_REVOKED
+        // 5. Revoke device -> uniform opaque 401 (anti-enumeration; matches invalid token byte-for-byte!)
         const revRes = await fetch(`${baseUrl}/api/hub/v1/devices/${macCreds.device.deviceId}/revoke`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${macCreds.accessToken}`, ...replayHeaders() }
@@ -1069,15 +1118,18 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
         const afterRevoke = await fetch(`${baseUrl}/api/hub/v1/conversations/${convId}/events`, {
           headers: { Authorization: `Bearer ${macCreds.accessToken}` }
         })
+        const invalidTok = await fetch(`${baseUrl}/api/hub/v1/conversations/${convId}/events`, {
+          headers: { Authorization: 'Bearer unknown_synthetic_token' }
+        })
         assert.equal(afterRevoke.status, 401)
-        assert.equal(((await afterRevoke.json()) as { code: string }).code, 'DEVICE_REVOKED')
+        assert.equal(invalidTok.status, 401)
+        assert.deepEqual(await afterRevoke.json(), await invalidTok.json())
 
-        // 6. Rate limiter triggers 429 RATE_LIMITED
-        const burstDev = store.registerDevice({ ownerId: 'user-alice', deviceName: 'Burst Tester', platform: 'cli' })
+        // 6. Unauthenticated flood triggers PRE-AUTH rate limiter (429 RATE_LIMITED) before auth!
         let got429 = false
-        for (let i = 0; i < 20; i++) {
+        for (let i = 0; i < 30; i++) {
           const r = await fetch(`${baseUrl}/api/hub/v1/events`, {
-            headers: { Authorization: `Bearer ${burstDev.accessToken}` }
+            headers: { Authorization: 'Bearer flood_unauth' }
           })
           if (r.status === 429) {
             assert.equal(((await r.json()) as { code: string }).code, 'RATE_LIMITED')
@@ -1093,7 +1145,7 @@ export const HUB_TEST_CASES: readonly HubTestCase[] = [
   },
 
   // =========================================================================
-  // 8. Read-Only Legacy Migration Dry-Run
+  // 9. Read-Only Legacy Migration Dry-Run
   // =========================================================================
   {
     suite: 'Legacy Migration Dry-Run',

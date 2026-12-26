@@ -1,15 +1,14 @@
 /**
- * Minimal Standalone HTTP/HTTPS Hub Prototype (RHEA-614, Overview rev 6 + RHEA-622 gate).
+ * Minimal Standalone HTTP/HTTPS Hub Prototype (RHEA-614, Adversarial Review Hardened).
  *
- * Security gates enforced on every HTTP request:
- * - Fail-closed non-loopback bind policy: refuses non-loopback host without TLS (`TLS_REQUIRED`).
+ * Security gates enforced on every HTTP/HTTPS request:
+ * - Fail-closed non-loopback bind policy: strictly requires TLS 1.3 (`minVersion: 'TLSv1.3'`).
+ * - Pre-auth rate limiting runs BEFORE token verification to block credential stuffing & DoS.
+ * - Uniform opaque `401 UNAUTHORIZED` response on authentication failures (prevents device ID
+ *   enumeration while recording exact internal reason codes in the server-side audit log).
  * - Strictly forbids URL query tokens (`?token=`, `?access_token=`, etc.) per RFC 6750 §2.3.
  * - Server derives `(tenantId, accountId, actorId, deviceId)` strictly from verified session.
- * - Single-use expiring pairing (`POST /api/hub/v1/pairing/challenges` & `/pairing/complete`).
- * - Short-lived access sessions + single-use rotatable refresh (`POST /api/hub/v1/sessions/refresh`).
  * - Anti-replay headers (`X-Hub-Timestamp`, `X-Hub-Nonce`) enforced on pairing & mutations.
- * - Sliding-window rate limiting (`429 RATE_LIMITED`).
- * - Principal- & scope-bound opaque cursors (`afterCursor`) + authorize-before-project previews.
  */
 import { timingSafeEqual } from 'node:crypto'
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http'
@@ -42,6 +41,8 @@ export interface StandaloneHubServerOptions {
   requireReplayHeaders?: boolean
   now?: () => number
   rateLimit?: { maxRequests: number; windowMs: number }
+  /** Pre-auth IP/client rate limit evaluated BEFORE credential verification. */
+  preAuthRateLimit?: { maxRequests: number; windowMs: number }
 }
 
 function safeEqualString(a: string, b: string): boolean {
@@ -97,7 +98,7 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
 function parseBearerToken(req: IncomingMessage): string {
   const header = req.headers['authorization']
   if (typeof header !== 'string' || !header.startsWith('Bearer ')) {
-    throw new HubError('UNAUTHORIZED', 'Authorization: Bearer <token> header required', 401)
+    throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
   }
   return header.slice(7).trim()
 }
@@ -127,6 +128,7 @@ export class StandaloneHubServer {
   private readonly tls: HubTlsConfig | undefined
   private readonly requireReplayHeaders: boolean
   private readonly replayGuard: ReplayGuard
+  private readonly preAuthLimiter: RateLimiter
   private readonly rateLimiter: RateLimiter
   private server: HttpServer | HttpsServer | null = null
   private listeningPort: number | null = null
@@ -141,6 +143,11 @@ export class StandaloneHubServer {
     this.tls = options.tls
     this.requireReplayHeaders = options.requireReplayHeaders ?? true
     this.replayGuard = new ReplayGuard({ now: options.now })
+    this.preAuthLimiter = new RateLimiter({
+      maxRequests: options.preAuthRateLimit?.maxRequests ?? 240,
+      windowMs: options.preAuthRateLimit?.windowMs ?? 60_000,
+      now: options.now
+    })
     this.rateLimiter = new RateLimiter({
       maxRequests: options.rateLimit?.maxRequests ?? 120,
       windowMs: options.rateLimit?.windowMs ?? 60_000,
@@ -169,7 +176,8 @@ export class StandaloneHubServer {
             {
               key: this.tls.key,
               cert: this.tls.cert,
-              ...(this.tls.ca ? { ca: this.tls.ca } : {})
+              ...(this.tls.ca ? { ca: this.tls.ca } : {}),
+              minVersion: 'TLSv1.3'
             },
             handler
           )
@@ -196,6 +204,23 @@ export class StandaloneHubServer {
     })
   }
 
+  private enforcePreAuthRateLimit(req: IncomingMessage): void {
+    const clientIp = req.socket?.remoteAddress ?? 'unknown'
+    try {
+      this.preAuthLimiter.consume(`preauth:${clientIp}`)
+    } catch (error) {
+      if (error instanceof HubError && error.code === 'RATE_LIMITED') {
+        this.store.recordAudit({
+          action: 'rate_limited',
+          outcome: 'deny',
+          resourceKind: 'device',
+          reasonCode: 'RATE_LIMITED'
+        })
+      }
+      throw error
+    }
+  }
+
   private enforceRateLimit(bucketKey: string, actorId?: string, deviceId?: string, tenantId?: string): void {
     try {
       this.rateLimiter.consume(bucketKey)
@@ -207,8 +232,8 @@ export class StandaloneHubServer {
           tenantId,
           actorId,
           deviceId,
-          reasonCode: 'RATE_LIMITED',
-          summary: `Rate limit exceeded for bucket ${bucketKey}`
+          resourceKind: 'device',
+          reasonCode: 'RATE_LIMITED'
         })
       }
       throw error
@@ -237,8 +262,8 @@ export class StandaloneHubServer {
           tenantId,
           actorId,
           deviceId,
-          reasonCode: 'REPLAY_DETECTED',
-          summary: `Replay guard blocked request on scope ${scopeKey}`
+          resourceKind: 'envelope',
+          reasonCode: 'REPLAY_DETECTED'
         })
       }
       throw error
@@ -266,7 +291,10 @@ export class StandaloneHubServer {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       const pathname = url.pathname
 
-      // RHEA-622 gate: strictly forbid URL query tokens on every endpoint (RFC 6750 §2.3).
+      // 1. Pre-auth rate limiting BEFORE any authentication or JSON parsing!
+      this.enforcePreAuthRateLimit(req)
+
+      // 2. Forbid URL query tokens on every endpoint (RFC 6750 §2.3).
       assertNoUrlQueryToken(url.searchParams)
 
       if (method === 'GET' && pathname === '/api/hub/v1/health') {
@@ -284,7 +312,7 @@ export class StandaloneHubServer {
         this.enforceRateLimit('pairing:issue')
         const token = parseBearerToken(req)
         if (!safeEqualString(token, this.bootstrapToken)) {
-          throw new HubError('UNAUTHORIZED', 'Invalid bootstrap token', 401)
+          throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
         }
         this.enforceReplayProtection(req, 'pairing:issue')
         const body = await readJsonBody(req)
@@ -507,6 +535,15 @@ export class StandaloneHubServer {
       sendJson(res, 404, { ok: false, code: 'NOT_FOUND', message: `Unknown route: ${method} ${pathname}` })
     } catch (error) {
       if (error instanceof HubError) {
+        // Uniform opaque 401 response on auth failures prevents device/token enumeration.
+        if (error.status === 401 && error.code !== 'URL_TOKEN_FORBIDDEN') {
+          sendJson(res, 401, {
+            ok: false,
+            code: 'UNAUTHORIZED',
+            message: 'Authentication failed'
+          })
+          return
+        }
         sendJson(res, error.status, {
           ok: false,
           code: error.code,
@@ -518,7 +555,7 @@ export class StandaloneHubServer {
       sendJson(res, 500, {
         ok: false,
         code: 'INTERNAL_ERROR',
-        message: error instanceof Error ? error.message : 'Unexpected Hub error'
+        message: 'Unexpected Hub error'
       })
     }
   }

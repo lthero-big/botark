@@ -1,55 +1,53 @@
 /**
- * Hub Sync Security Primitives (Overview rev 6 + RHEA-622 release-blocker gate).
+ * Hub Sync Security Primitives & Three Minimal Storage Abstractions (RHEA-614).
  *
- * Implements testable, lightweight, zero-dependency security controls:
- * 1. Pluggable storage abstraction (`HubStorageBackend`: in-memory & atomic `0600`
- *    file storage with optional AES-256-GCM at-rest encryption; no SQL DB lock-in).
- * 2. Cryptographic HMAC-SHA256 signing & verification for `SignedSyncEnvelope`
- *    and principal/scope-bound opaque sync cursors (prevents cursor forging &
- *    hidden-event-count side channels).
- * 3. Anti-replay nonce + timestamp window guard (`ReplayGuard`).
- * 4. Sliding-window rate limiter (`RateLimiter`) for pairing, auth & writes.
- * 5. Allowlisted, redacted security audit log (`SecurityAuditEntry`) — never
- *    records raw tokens, cookies, message bodies, or untrusted action strings.
- * 6. Loopback / TLS fail-closed transport guard (`assertSafeBindPolicy`) +
- *    URL query token prohibition (`assertNoUrlQueryToken`, RFC 6750 §2.3).
+ * Adversarial-review-hardened controls (zero SQL/DB lock-in, zero external deps):
+ * 1. Three orthogonal minimal storage abstractions:
+ *    - `EventLogStore`: append-only event metadata, principal-scoped queries, compaction watermarks
+ *    - `ErasableContentStore`: physically erasable content slots (`put`/`get`/`shred`) solving
+ *      right-to-delete vs append-only event log tension
+ *    - `SecurityStateStore`: durable devices, revocations, pairing tickets, seen nonces,
+ *      idempotency ledger, resource grants, and strictly allowlisted structured audit log
+ * 2. 64-wide sliding-window replay bitmap (`verifyAndAdvanceReplayWindow`) + durable time-window
+ *    nonce dedup (`ReplayGuard`) — supports concurrent out-of-order mobile HTTP/2 requests!
+ * 3. Cryptographic HMAC-SHA256 `SignedSyncEnvelope` + `deviceKeyFingerprint` verification &
+ *    principal/scope-bound opaque sync cursors.
+ * 4. Sliding-window `RateLimiter` (used pre-auth and per-device).
+ * 5. Strictly allowlisted structured `SecurityAuditEntry` (ZERO free-form / truncated raw text!).
+ * 6. Fail-closed TLS 1.3 non-loopback bind guard (`assertSafeBindPolicy`) & URL token ban.
  */
-import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
-import { HubError, type SignedSyncEnvelope } from './contract.ts'
-import { redactSecretsInText } from './secretGuard.ts'
+import { dirname, join } from 'node:path'
+import {
+  HubError,
+  type DeviceCursorState,
+  type DeviceGrantRecord,
+  type HubAttachmentRecord,
+  type HubConversation,
+  type HubEvent,
+  type HubMessageRecord,
+  type ReplayWindowState,
+  type ResourcePermissionGrant,
+  type SignedSyncEnvelope
+} from './contract.ts'
 
 // ---------------------------------------------------------------------------
-// 1. Storage Abstraction (In-Memory + Optional AES-256-GCM Encrypted File)
+// 1. Atomic Encrypted / Plain File Primitives (AES-256-GCM `[12B IV][CT][16B Tag]`)
 // ---------------------------------------------------------------------------
-
-export interface HubStorageBackend<TDoc> {
-  load(): TDoc | null
-  save(doc: TDoc): void
-}
-
-export class InMemoryHubStorage<TDoc> implements HubStorageBackend<TDoc> {
-  private snapshot: TDoc | null = null
-
-  load(): TDoc | null {
-    return this.snapshot ? structuredClone(this.snapshot) : null
-  }
-
-  save(doc: TDoc): void {
-    this.snapshot = structuredClone(doc)
-  }
-}
 
 interface EncryptedEnvelopeV1 {
   format: 'botark-hub-enc-v1'
   cipher: 'AES-256-GCM'
-  /** Standard base64 of `[12-byte IV][ciphertext][16-byte authTag]`. */
   payload: string
 }
 
 export function generateMasterKeyBase64Url(): string {
   return randomBytes(32).toString('base64url')
+}
+
+export function computeKeyFingerprint(keyBase64Url: string): string {
+  return createHash('sha256').update(keyBase64Url, 'utf8').digest('hex').slice(0, 16)
 }
 
 function decodeMasterKey(keyBase64Url: string): Buffer {
@@ -115,50 +113,288 @@ function writeTextAtomic0600(filePath: string, payload: string): void {
   }
 }
 
-export interface FileHubStorageOptions {
-  filePath: string
-  encryptionKeyBase64Url?: string
+function loadJsonFile<T>(filePath: string, encryptionKeyBase64Url?: string): T | null {
+  let raw: string
+  try {
+    raw = readFileSync(filePath, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(filePath, 0o600)
+    } catch {
+      /* unsupported fs */
+    }
+  }
+  const text = encryptionKeyBase64Url ? decryptAtRest(raw, encryptionKeyBase64Url) : raw
+  return JSON.parse(text) as T
 }
 
-export class FileHubStorage<TDoc> implements HubStorageBackend<TDoc> {
+function saveJsonFile<T>(filePath: string, data: T, encryptionKeyBase64Url?: string): void {
+  const plaintext = JSON.stringify(data, null, 2)
+  const serialized = encryptionKeyBase64Url ? encryptAtRest(plaintext, encryptionKeyBase64Url) : plaintext
+  writeTextAtomic0600(filePath, serialized)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Three Minimal Storage Abstractions (No SQL / Heavy DB Product Lock-In)
+// ---------------------------------------------------------------------------
+
+/** Persisted state for `EventLogStore` (metadata only — ZERO erasable message bodies). */
+export interface EventLogSnapshot {
+  schemaVersion: 1
+  latestLogSeq: number
+  minRetainedLogSeq: number
+  conversations: HubConversation[]
+  minRetainedSeqByConversation: Record<string, number>
+  messagesByConversation: Record<string, HubMessageRecord[]>
+  attachments: HubAttachmentRecord[]
+  events: HubEvent[]
+  cursors: DeviceCursorState[]
+}
+
+export interface EventLogStore {
+  load(): EventLogSnapshot | null
+  save(snapshot: EventLogSnapshot): void
+}
+
+/**
+ * Physically erasable content slot store (`ErasableContentStore`).
+ * Decouples erasable message/attachment payloads from the append-only `EventLogStore`.
+ */
+export interface ErasableContentStore {
+  get(slotId: string): string | null
+  put(slotId: string, content: string): void
+  /** Physically removes the slot content so shredded text never remains on disk. */
+  shred(slotId: string): boolean
+  has(slotId: string): boolean
+}
+
+export interface PersistedIdempotencyEntry {
+  key: string
+  payloadHash: string
+  eventId: string
+  response: unknown
+  expiresAtMs: number
+}
+
+export interface PersistedPairingChallenge {
+  challengeId: string
+  tenantId: string
+  accountId: string
+  ownerId: string
+  boundPeerId?: string
+  tokenHash: string
+  allowedScopes: DeviceGrantRecord['scopes']
+  createdAtMs: number
+  expiresAtMs: number
+  consumedAtMs?: number
+}
+
+export interface PersistedNonceEntry {
+  key: string
+  expiresAtMs: number
+}
+
+/** Persisted security state surviving restarts (devices, revocations, nonces, tickets, idempotency, audit). */
+export interface SecurityStateSnapshot {
+  schemaVersion: 1
+  cursorSecretBase64Url: string
+  devices: DeviceGrantRecord[]
+  pairingChallenges: PersistedPairingChallenge[]
+  resourceGrants: ResourcePermissionGrant[]
+  idempotency: PersistedIdempotencyEntry[]
+  seenNonces: PersistedNonceEntry[]
+  auditLog: SecurityAuditEntry[]
+}
+
+export interface SecurityStateStore {
+  load(): SecurityStateSnapshot | null
+  save(snapshot: SecurityStateSnapshot): void
+}
+
+export interface HubStorageBundle {
+  eventLog: EventLogStore
+  content: ErasableContentStore
+  security: SecurityStateStore
+}
+
+export class InMemoryEventLogStore implements EventLogStore {
+  private snap: EventLogSnapshot | null = null
+  load(): EventLogSnapshot | null {
+    return this.snap ? structuredClone(this.snap) : null
+  }
+  save(snapshot: EventLogSnapshot): void {
+    this.snap = structuredClone(snapshot)
+  }
+}
+
+export class InMemoryErasableContentStore implements ErasableContentStore {
+  private readonly slots = new Map<string, string>()
+  get(slotId: string): string | null {
+    return this.slots.get(slotId) ?? null
+  }
+  put(slotId: string, content: string): void {
+    this.slots.set(slotId, content)
+  }
+  shred(slotId: string): boolean {
+    return this.slots.delete(slotId)
+  }
+  has(slotId: string): boolean {
+    return this.slots.has(slotId)
+  }
+}
+
+export class InMemorySecurityStateStore implements SecurityStateStore {
+  private snap: SecurityStateSnapshot | null = null
+  load(): SecurityStateSnapshot | null {
+    return this.snap ? structuredClone(this.snap) : null
+  }
+  save(snapshot: SecurityStateSnapshot): void {
+    this.snap = structuredClone(snapshot)
+  }
+}
+
+export function createInMemoryHubStores(): HubStorageBundle {
+  return {
+    eventLog: new InMemoryEventLogStore(),
+    content: new InMemoryErasableContentStore(),
+    security: new InMemorySecurityStateStore()
+  }
+}
+
+export class FileEventLogStore implements EventLogStore {
   private readonly filePath: string
-  private readonly encryptionKeyBase64Url: string | undefined
+  private readonly encryptionKey: string | undefined
+  constructor(filePath: string, encryptionKeyBase64Url?: string) {
+    this.filePath = filePath
+    this.encryptionKey = encryptionKeyBase64Url
+  }
+  load(): EventLogSnapshot | null {
+    return loadJsonFile<EventLogSnapshot>(this.filePath, this.encryptionKey)
+  }
+  save(snapshot: EventLogSnapshot): void {
+    saveJsonFile(this.filePath, snapshot, this.encryptionKey)
+  }
+}
 
-  constructor(options: FileHubStorageOptions) {
-    this.filePath = options.filePath
-    this.encryptionKeyBase64Url = options.encryptionKeyBase64Url
+export class FileErasableContentStore implements ErasableContentStore {
+  private readonly filePath: string
+  private readonly encryptionKey: string | undefined
+  private readonly slots: Map<string, string>
+
+  constructor(filePath: string, encryptionKeyBase64Url?: string) {
+    this.filePath = filePath
+    this.encryptionKey = encryptionKeyBase64Url
+    const loaded = loadJsonFile<{ schemaVersion: 1; slots: Record<string, string> }>(
+      this.filePath,
+      this.encryptionKey
+    )
+    this.slots = new Map(Object.entries(loaded?.slots ?? {}))
   }
 
-  load(): TDoc | null {
-    let raw: string
-    try {
-      raw = readFileSync(this.filePath, 'utf8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-      throw error
-    }
-    if (process.platform !== 'win32') {
-      try {
-        chmodSync(this.filePath, 0o600)
-      } catch {
-        /* unsupported fs */
-      }
-    }
-    const text = this.encryptionKeyBase64Url ? decryptAtRest(raw, this.encryptionKeyBase64Url) : raw
-    return JSON.parse(text) as TDoc
+  private flush(): void {
+    saveJsonFile(
+      this.filePath,
+      { schemaVersion: 1, slots: Object.fromEntries(this.slots) },
+      this.encryptionKey
+    )
   }
 
-  save(doc: TDoc): void {
-    const plaintext = JSON.stringify(doc, null, 2)
-    const serialized = this.encryptionKeyBase64Url
-      ? encryptAtRest(plaintext, this.encryptionKeyBase64Url)
-      : plaintext
-    writeTextAtomic0600(this.filePath, serialized)
+  get(slotId: string): string | null {
+    return this.slots.get(slotId) ?? null
+  }
+  put(slotId: string, content: string): void {
+    this.slots.set(slotId, content)
+    this.flush()
+  }
+  shred(slotId: string): boolean {
+    const deleted = this.slots.delete(slotId)
+    if (deleted) this.flush()
+    return deleted
+  }
+  has(slotId: string): boolean {
+    return this.slots.has(slotId)
+  }
+}
+
+export class FileSecurityStateStore implements SecurityStateStore {
+  private readonly filePath: string
+  private readonly encryptionKey: string | undefined
+  constructor(filePath: string, encryptionKeyBase64Url?: string) {
+    this.filePath = filePath
+    this.encryptionKey = encryptionKeyBase64Url
+  }
+  load(): SecurityStateSnapshot | null {
+    return loadJsonFile<SecurityStateSnapshot>(this.filePath, this.encryptionKey)
+  }
+  save(snapshot: SecurityStateSnapshot): void {
+    saveJsonFile(this.filePath, snapshot, this.encryptionKey)
+  }
+}
+
+/**
+ * Creates a directory-backed bundle of the 3 separated atomic `0600` stores
+ * (`event-log.json`, `content-slots.json`, `security-state.json`) with optional
+ * AES-256-GCM at-rest encryption.
+ */
+export function createFileHubStores(dirPath: string, encryptionKeyBase64Url?: string): HubStorageBundle {
+  return {
+    eventLog: new FileEventLogStore(join(dirPath, 'event-log.json'), encryptionKeyBase64Url),
+    content: new FileErasableContentStore(join(dirPath, 'content-slots.json'), encryptionKeyBase64Url),
+    security: new FileSecurityStateStore(join(dirPath, 'security-state.json'), encryptionKeyBase64Url)
   }
 }
 
 // ---------------------------------------------------------------------------
-// 2. Cryptographic HMAC Signing (SignedSyncEnvelope & Principal-Bound Cursors)
+// 3. 64-Wide Sliding Window Replay Bitmap (Mobile Concurrent HTTP/2 Friendly)
+// ---------------------------------------------------------------------------
+
+export const REPLAY_WINDOW_WIDTH = 64
+const WINDOW_MASK_64 = (1n << BigInt(REPLAY_WINDOW_WIDTH)) - 1n
+
+export function createInitialReplayWindow(): ReplayWindowState {
+  return { highestSeq: 0, windowBitmapHex: '0' }
+}
+
+/**
+ * RFC 6479-style 64-wide sliding window replay check:
+ * - Allows concurrent out-of-order requests within 64 sequence numbers (e.g. `seq=12` then `seq=11`).
+ * - Rejects duplicate replays (`seq=11` a second time) and stale sequences older than `highestSeq - 63`.
+ */
+export function verifyAndAdvanceReplayWindow(
+  state: ReplayWindowState,
+  incomingSeq: number
+): ReplayWindowState {
+  if (!Number.isSafeInteger(incomingSeq) || incomingSeq < 1) {
+    throw new HubError('REPLAY_DETECTED', 'clientSeq must be a positive safe integer', 401)
+  }
+  let highest = state.highestSeq
+  let bitmap = BigInt(`0x${state.windowBitmapHex || '0'}`)
+
+  if (incomingSeq > highest) {
+    const shift = incomingSeq - highest
+    bitmap = shift >= REPLAY_WINDOW_WIDTH ? 1n : ((bitmap << BigInt(shift)) | 1n) & WINDOW_MASK_64
+    highest = incomingSeq
+    return { highestSeq: highest, windowBitmapHex: bitmap.toString(16) }
+  }
+
+  const diff = highest - incomingSeq
+  if (diff >= REPLAY_WINDOW_WIDTH) {
+    throw new HubError('REPLAY_DETECTED', 'clientSeq is outside 64-wide replay window', 401)
+  }
+  const bit = 1n << BigInt(diff)
+  if ((bitmap & bit) !== 0n) {
+    throw new HubError('REPLAY_DETECTED', 'Duplicate clientSeq rejected by replay bitmap', 401)
+  }
+  bitmap |= bit
+  return { highestSeq: highest, windowBitmapHex: bitmap.toString(16) }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cryptographic HMAC Signing (SignedSyncEnvelope & Principal-Bound Cursors)
 // ---------------------------------------------------------------------------
 
 function safeEqualText(a: string, b: string): boolean {
@@ -174,6 +410,7 @@ export function canonicalSyncEnvelopeString(envelope: Omit<SignedSyncEnvelope, '
     envelope.tenantId,
     envelope.accountId,
     envelope.deviceId,
+    envelope.deviceKeyFingerprint,
     envelope.sessionId,
     envelope.nonce,
     envelope.clientSeq,
@@ -214,11 +451,8 @@ export interface BoundCursorPayload {
   tenantId: string
   actorId: string
   deviceId: string
-  /** Either `conv:<conversationId>` or `global`. */
   scope: string
-  /** Monotonic per-principal visible event count (never reveals hidden event count). */
   visiblePos: number
-  /** Internal Hub sequence watermark (encrypted/sealed inside HMAC-protected opaque token). */
   internalSeq: number
 }
 
@@ -273,7 +507,7 @@ export function unsealBoundCursor(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Anti-Replay Guard (Bounded Timestamp Window + Seen Nonce Cache)
+// 5. Anti-Replay Guard (Persistable Nonce Cache + Bounded Timestamp Window)
 // ---------------------------------------------------------------------------
 
 const NONCE_RE = /^[A-Za-z0-9._:-]{8,128}$/
@@ -282,6 +516,7 @@ export interface ReplayGuardOptions {
   maxClockSkewMs?: number
   maxEntries?: number
   now?: () => number
+  initialEntries?: readonly PersistedNonceEntry[]
 }
 
 export class ReplayGuard {
@@ -294,6 +529,9 @@ export class ReplayGuard {
     this.maxClockSkewMs = options.maxClockSkewMs ?? 5 * 60 * 1000
     this.maxEntries = options.maxEntries ?? 8192
     this.now = options.now ?? Date.now
+    for (const entry of options.initialEntries ?? []) {
+      this.seen.set(entry.key, entry.expiresAtMs)
+    }
   }
 
   private prune(nowMs: number): void {
@@ -316,9 +554,7 @@ export class ReplayGuard {
     }
     const nowMs = this.now()
     if (Math.abs(nowMs - timestampMs) > this.maxClockSkewMs) {
-      throw new HubError('REPLAY_DETECTED', 'Request timestamp is outside allowed replay window', 401, {
-        maxClockSkewMs: this.maxClockSkewMs
-      })
+      throw new HubError('REPLAY_DETECTED', 'Request timestamp is outside allowed replay window', 401)
     }
     this.prune(nowMs)
     const composite = `${scopeKey}::${nonce}`
@@ -327,10 +563,15 @@ export class ReplayGuard {
     }
     this.seen.set(composite, nowMs + this.maxClockSkewMs * 2)
   }
+
+  exportEntries(): PersistedNonceEntry[] {
+    this.prune(this.now())
+    return [...this.seen.entries()].map(([key, expiresAtMs]) => ({ key, expiresAtMs }))
+  }
 }
 
 // ---------------------------------------------------------------------------
-// 4. Sliding-Window Rate Limiter
+// 6. Sliding-Window Rate Limiter (Pre-Auth + Per-Device)
 // ---------------------------------------------------------------------------
 
 export interface RateLimiterOptions {
@@ -371,7 +612,7 @@ export class RateLimiter {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Allowlisted, Redacted Security Audit Log
+// 7. Strictly Allowlisted Structured Security Audit Log (NO Raw Free-Text)
 // ---------------------------------------------------------------------------
 
 export const ALLOWED_AUDIT_ACTIONS = [
@@ -403,6 +644,31 @@ export type SecurityAuditAction = (typeof ALLOWED_AUDIT_ACTIONS)[number]
 
 const ALLOWED_AUDIT_SET: ReadonlySet<string> = new Set(ALLOWED_AUDIT_ACTIONS)
 
+export const ALLOWED_AUDIT_REASONS = [
+  'OK',
+  'UNAUTHORIZED',
+  'TOKEN_EXPIRED',
+  'DEVICE_REVOKED',
+  'PEER_MISMATCH',
+  'FINGERPRINT_MISMATCH',
+  'SIGNATURE_INVALID',
+  'REPLAY_DETECTED',
+  'RATE_LIMITED',
+  'FORBIDDEN',
+  'SECRET_REJECTED',
+  'MEMBERSHIP_REVOKED',
+  'CLIENT_CLOSED',
+  'CONTENT_SHREDDED'
+] as const
+
+export type SecurityAuditReason = (typeof ALLOWED_AUDIT_REASONS)[number]
+
+const ALLOWED_REASON_SET: ReadonlySet<string> = new Set(ALLOWED_AUDIT_REASONS)
+
+/**
+ * Strictly allowlisted structured audit entry — NEVER stores free-form text,
+ * truncated `rawSummary`, raw tokens, cookies, or message bodies.
+ */
 export interface SecurityAuditEntry {
   auditId: string
   atMs: number
@@ -412,25 +678,22 @@ export interface SecurityAuditEntry {
   actorId?: string
   deviceId?: string
   conversationId?: string
+  resourceKind?: 'device' | 'room' | 'message' | 'tool' | 'attachment' | 'pairing' | 'stream' | 'envelope'
   resourceId?: string
-  reasonCode?: string
-  /** Always passed through secret redaction; never stores raw tokens or message bodies. */
-  summary: string
+  reasonCode: SecurityAuditReason
 }
 
 export function normalizeAuditAction(raw: string): SecurityAuditAction {
   return ALLOWED_AUDIT_SET.has(raw) ? (raw as SecurityAuditAction) : 'unknown'
 }
 
-export function sanitizeAuditSummary(raw: string): string {
-  return redactSecretsInText(raw).text
-    .replace(/\bhub(?:tok|acc|ref|pair)_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED:hub-token]')
-    .replace(/[\r\n]+/g, ' ')
-    .slice(0, 240)
+export function normalizeAuditReason(raw?: string): SecurityAuditReason {
+  if (raw && ALLOWED_REASON_SET.has(raw)) return raw as SecurityAuditReason
+  return 'OK'
 }
 
 // ---------------------------------------------------------------------------
-// 6. Transport Safety Policy (TLS Fail-Closed + No URL Query Tokens)
+// 8. Transport Safety Policy (TLS 1.3 Non-Loopback + No URL Query Tokens)
 // ---------------------------------------------------------------------------
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost'])
@@ -444,23 +707,31 @@ export interface HubTlsConfig {
   key: string | Buffer
   cert: string | Buffer
   ca?: string | Buffer
+  /** Non-loopback bindings strictly require `'1.3'` (TLS 1.2 is rejected). */
+  tlsVersion?: '1.2' | '1.3'
 }
 
 export function assertSafeBindPolicy(host: string, tls?: HubTlsConfig): void {
-  if (!isLoopbackHost(host) && !tls) {
+  if (isLoopbackHost(host)) return
+  if (!tls) {
     throw new HubError(
       'TLS_REQUIRED',
-      `Refusing to bind non-loopback host "${host}" without TLS (key + cert required)`,
+      `Refusing to bind non-loopback host "${host}" without TLS 1.3 (key + cert required)`,
       500,
       { host }
     )
   }
+  const version = tls.tlsVersion ?? '1.3'
+  if (version !== '1.3') {
+    throw new HubError(
+      'TLS_REQUIRED',
+      `Non-loopback Hub transport strictly requires TLS 1.3 (got TLS ${version})`,
+      500,
+      { host, tlsVersion: version }
+    )
+  }
 }
 
-/**
- * Enforces RFC 6750 §2.3 & RHEA-622 release gate: bearer/session tokens MUST NEVER
- * travel in URL query parameters where proxies and access logs persist them.
- */
 export function assertNoUrlQueryToken(searchParams: URLSearchParams): void {
   for (const param of FORBIDDEN_URL_TOKEN_PARAMS) {
     if (searchParams.has(param)) {

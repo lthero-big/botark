@@ -2,12 +2,15 @@
  * Temporary minimal Hub & Event Protocol contract for the standalone RHEA-614 prototype.
  *
  * PARALLEL WORK BOUNDARY:
- * - RHEA-615 (PR #6 `d4bee77`) owns the formal shared protocol package (`src/shared/hub/types.ts`).
- * - RHEA-622 (PR #5 `c2a3ac5`) owns the independent security harness (`tests/hub-security/`).
- * - This file mirrors the exact RHEA-615 contract semantics (`HubEventStoreContract`,
- *   `SyncCursorRequest`/`Response`, `LightweightConversationPreview`, `ConversationReadWatermark`,
- *   `ShortLivedSessionCredential`, `SignedSyncEnvelope`, `OfflineMessageMutation`) inside our
- *   isolated `src/main/hubPrototype/` module so PR #5, PR #6, and this PR merge with zero conflicts.
+ * - RHEA-615 (PR #6) owns the formal shared protocol package (`src/shared/hub/types.ts`).
+ * - RHEA-622 (PR #5) owns the independent security harness (`tests/hub-security/`).
+ * - Incorporates the adversarial review revisions:
+ *   1. Three minimal storage abstractions (`EventLogStore`, `ErasableContentStore`, `SecurityStateStore`)
+ *      with zero SQL/DB lock-in.
+ *   2. 64-wide sliding-window bitmap + time-window nonce dedup (compatible with mobile HTTP/2 concurrency).
+ *   3. Pre-auth rate limiting, uniform anti-enumeration 401s, TLS 1.3 + device key fingerprint binding,
+ *      strictly allowlisted structured audit fields (no raw/truncated free-text summary), and
+ *      visibility-gated conflict responses.
  */
 
 export type ConversationKind = 'dm' | 'group' | 'delegation'
@@ -50,9 +53,18 @@ export type MessageVisibility =
 
 export type MessageStatus = 'active' | 'deleted'
 
+export interface MessageRevisionMeta {
+  version: number
+  /** Pointer into `ErasableContentStore` (physically shredded on soft-delete). */
+  contentSlotId: string
+  editedBy: string
+  editedAtMs: number
+  deviceId: string
+}
+
 export interface MessageRevision {
   version: number
-  /** Scrubbed to `""` when soft-deleted; immutable audit digest remains intact. */
+  /** Resolved from `ErasableContentStore`; empty string once physically shredded. */
   text: string
   editedBy: string
   editedAtMs: number
@@ -86,17 +98,55 @@ export interface HubAttachmentRecord {
   name: string
   mimeType: string
   sizeBytes: number
-  /** Synthetic content payload or opaque URI reference (never returned without parent+room auth). */
+  /** Stored via `ErasableContentStore` slot so parent-message erasure shreds attachment content too. */
+  contentSlotId: string
+  createdAtMs: number
+  createdBy: string
+}
+
+export interface HubAttachmentView {
+  attachmentId: string
+  tenantId: string
+  accountId: string
+  conversationId: string
+  parentMessageId: string
+  name: string
+  mimeType: string
+  sizeBytes: number
   data: string
   createdAtMs: number
   createdBy: string
+}
+
+/** Internal metadata record; raw bodies live strictly in `ErasableContentStore`. */
+export interface HubMessageRecord {
+  tenantId: string
+  messageId: string
+  conversationId: string
+  seq: number
+  threadId?: string
+  parentMessageId?: string
+  replyToMessageId?: string
+  authorId: string
+  authorKind: ParticipantKind
+  authorDeviceId: string
+  currentContentSlotId: string
+  version: number
+  status: MessageStatus
+  visibility: MessageVisibility
+  createdAtMs: number
+  updatedAtMs: number
+  deletedAtMs?: number
+  deletedBy?: string
+  revisions: MessageRevisionMeta[]
+  audit: MessageAuditMeta
+  externalRef?: ExternalTaskLink
 }
 
 export interface HubMessage {
   tenantId: string
   messageId: string
   conversationId: string
-  /** Server-assigned monotonic per-conversation sequence number (>= 1). */
   seq: number
   threadId?: string
   parentMessageId?: string
@@ -130,13 +180,16 @@ export type HubEventType =
   | 'device.registered'
   | 'device.revoked'
 
+/**
+ * Append-only event metadata stored in `EventLogStore`.
+ * Never embeds erasable message plaintext directly — references `contentSlotId`
+ * in `ErasableContentStore` so physical erasure never conflicts with append-only logs.
+ */
 export interface HubEvent {
   eventId: string
   tenantId: string
-  /** Server-assigned global monotonic Hub log sequence number (>= 1). */
   logSeq: number
   conversationId: string
-  /** Per-conversation monotonic sequence number (0 for device-level events). */
   conversationSeq: number
   type: HubEventType
   actorId: string
@@ -144,14 +197,15 @@ export interface HubEvent {
   occurredAtMs: number
   idempotencyKey?: string
   visibility: MessageVisibility
+  /** Optional erasable slot pointer resolved at projection time (empty once shredded). */
+  contentSlotId?: string
   payload: Record<string, unknown>
 }
 
-/** Projected event delivered to a client after authorize-before-project filtering. */
 export interface ProjectedHubEvent {
   eventId: string
   conversationId: string
-  /** Monotonic per-principal visible index (never leaks count of hidden/restricted events). */
+  /** Monotonic per-principal visible position (never leaks hidden/restricted event counts). */
   visibleSeq: number
   type: HubEventType
   actorId: string
@@ -168,6 +222,12 @@ export type DeviceScope =
 
 export type HubAuthAction = 'read' | 'write' | 'execute' | 'sync'
 
+export interface ReplayWindowState {
+  highestSeq: number
+  /** Hex-encoded 64-bit bitmap (bit 0 = highestSeq, bit k = highestSeq - k). */
+  windowBitmapHex: string
+}
+
 export interface DeviceGrantRecord {
   deviceId: string
   tenantId: string
@@ -175,16 +235,17 @@ export interface DeviceGrantRecord {
   ownerId: string
   deviceName: string
   platform: 'mac' | 'windows' | 'linux' | 'ios' | 'android' | 'web' | 'cli'
-  /** Optional connection/peer identity bound during pairing (prevents cross-peer token theft). */
   boundPeerId?: string
+  /** SHA-256 fingerprint of the device's session/identity signing key. */
+  deviceKeyFingerprint: string
   accessTokenHash: string
   accessExpiresAtMs: number
   refreshTokenHash: string
   refreshExpiresAtMs: number
   usedRefreshTokenHashes: string[]
-  /** Per-session HMAC-SHA256 signing key (base64url) for `SignedSyncEnvelope` verification. */
   signingKeyBase64Url: string
-  lastClientSeq: number
+  /** 64-wide sliding window bitmap allowing concurrent out-of-order HTTP/2 mobile requests. */
+  replayWindow: ReplayWindowState
   sessionId: string
   scopes: DeviceScope[]
   createdAtMs: number
@@ -200,6 +261,7 @@ export interface DeviceGrantView {
   deviceName: string
   platform: DeviceGrantRecord['platform']
   boundPeerId?: string
+  deviceKeyFingerprint: string
   sessionId: string
   accessExpiresAtMs: number
   refreshExpiresAtMs: number
@@ -209,25 +271,25 @@ export interface DeviceGrantView {
   revokedAtMs?: number
 }
 
-/** RHEA-615 aligned short-lived session credential view. */
 export interface ShortLivedSessionCredential {
   sessionTokenId: string
   tenantId: string
   accountId: string
   principalId: string
   deviceId: string
+  deviceKeyFingerprint: string
   issuedAtMs: number
   expiresAtMs: number
   revokedAtMs?: number
   scopes: readonly DeviceScope[]
 }
 
-/** RHEA-615 + RHEA-622 aligned cryptographically signed sync/RPC envelope. */
 export interface SignedSyncEnvelope {
   envelopeId: string
   tenantId: string
   accountId: string
   deviceId: string
+  deviceKeyFingerprint: string
   sessionId: string
   nonce: string
   clientSeq: number
@@ -236,7 +298,6 @@ export interface SignedSyncEnvelope {
   resourceId: string
   action: HubAuthAction
   payloadHash: string
-  /** Hex-encoded HMAC-SHA256 computed with the device's active session `signingKeyBase64Url`. */
   hmacSignature: string
 }
 
@@ -259,7 +320,6 @@ export interface ResourcePermissionGrant {
   conversationId: string
   participantId: string
   deviceId?: string
-  /** Optional agent identifier required for tool dispatch (e.g., `reader`). */
   agentId?: string
   resourceKind: 'tool' | 'attachment'
   resourceId: string
@@ -278,7 +338,6 @@ export interface DeviceCursorState {
   updatedAtMs: number
 }
 
-/** RHEA-615 aligned per-principal read watermark. */
 export interface ConversationReadWatermark {
   conversationId: string
   principalId: string
@@ -289,7 +348,6 @@ export interface ConversationReadWatermark {
   updatedAtMs: number
 }
 
-/** RHEA-615 aligned lightweight conversation preview (authorize-before-project). */
 export interface LightweightConversationPreview {
   conversationId: string
   kind: ConversationKind
@@ -304,7 +362,6 @@ export interface LightweightConversationPreview {
 
 export interface ConversationSyncPullResult {
   conversationId: string
-  /** Principal- and scope-bound HMAC opaque cursor (prevents leaking hidden event counts). */
   opaqueCursor: string
   requiresSnapshot: boolean
   hasMore: boolean
@@ -312,14 +369,12 @@ export interface ConversationSyncPullResult {
 }
 
 export interface GlobalSyncPullResult {
-  /** Principal- and scope-bound HMAC opaque global cursor. */
   opaqueCursor: string
   requiresSnapshot: boolean
   hasMore: boolean
   events: ProjectedHubEvent[]
 }
 
-/** RHEA-615 aligned SyncCursorRequest / SyncCursorResponse + HubEventStoreContract. */
 export interface SyncCursorRequest {
   afterCursor?: string
   conversationIds?: readonly string[]
@@ -341,7 +396,6 @@ export interface HubEventStoreContract {
   getLatestVisibleCursor(): Promise<string>
 }
 
-/** RHEA-615 aligned OfflineMessageMutation & deterministic conflict outcomes. */
 export interface OfflineMessageMutation {
   mutationId: string
   idempotencyKey: string
@@ -357,11 +411,16 @@ export type OfflineConflictOutcome =
   | { status: 'applied'; nextVersion: number; eventId: string }
   | { status: 'deduplicated'; currentVersion: number; eventId: string }
   | { status: 'rejected_tombstoned'; reason: string }
-  | { status: 'conflict_version_mismatch'; expectedBaseVersion: number; currentVersion: number; serverText: string }
+  | {
+      status: 'conflict_version_mismatch'
+      expectedBaseVersion: number
+      currentVersion: number
+      /** Omitted if caller no longer has visibility on the message. */
+      serverText?: string
+    }
 
 export interface ConversationSnapshot {
   conversation: HubConversation
-  /** Principal- and scope-bound opaque cursor to resume incremental sync after this snapshot. */
   resumeCursor: string
   messages: HubMessage[]
   watermark: ConversationReadWatermark

@@ -1,20 +1,20 @@
 /**
  * Standalone Hub Storage, Event Log & Security Engine Prototype (RHEA-614).
  *
- * Aligns with:
- * - RHEA-615 (PR #6 `d4bee77`): `HubEventStoreContract`, `SyncCursorRequest`/`Response`,
- *   `LightweightConversationPreview`, `ConversationReadWatermark`, `ShortLivedSessionCredential`,
- *   `SignedSyncEnvelope`, `OfflineMessageMutation` (idempotency + CAS + tombstone-wins).
- * - RHEA-622 (PR #5 `c2a3ac5`) & Project Overview rev 6 release-blocker security gates:
- *   - Multi-tenant `(tenantId, accountId)` same-name resource isolation
- *   - Peer-bound single-use expiring pairing tickets (atomic under concurrency)
- *   - Short-lived session tokens + single-use rotatable refresh tokens (reuse -> auto-revoke)
- *   - Cryptographic HMAC-SHA256 `SignedSyncEnvelope` + monotonic `clientSeq` + action-scoped auth
- *   - Authorize-before-project across snapshot, incremental pull, preview, and live push streams
- *   - Principal- & scope-bound HMAC opaque cursors (never leaks hidden/restricted event count)
- *   - Attachment inheritance of parent message audience + independent room/tenant verification
- *   - Instant cut-off of live streams, pending patches, and reconnects on device revoke or room leave
- *   - Pluggable storage abstraction (no SQL/DB lock-in) with optional AES-256-GCM at-rest encryption
+ * Adversarial-review-hardened architecture (zero SQL/DB lock-in, zero external deps):
+ * - Three separated minimal storage abstractions:
+ *   1. `EventLogStore`: append-only event metadata (NEVER embeds erasable message plaintext)
+ *   2. `ErasableContentStore`: physically erasable content slots (`put`/`get`/`shred`)
+ *   3. `SecurityStateStore`: durable devices, revocations, pairing tickets, seen nonces,
+ *      64-wide replay windows, idempotency ledger, resource grants, and structured audit log
+ * - 64-wide sliding-window bitmap + persisted time-window nonce dedup (allows concurrent
+ *   mobile HTTP/2 out-of-order `clientSeq` while blocking replays across restarts)
+ * - Cryptographic HMAC-SHA256 `SignedSyncEnvelope` + `deviceKeyFingerprint` verification
+ * - Multi-tenant `(tenantId, accountId)` same-name isolation + real-time membership checks
+ * - Authorize-before-project + principal/scope-bound HMAC opaque cursors
+ * - Live push stream subscriptions with instant cut-off on device revoke or room leave
+ * - Visibility-gated offline conflict resolution (idempotency + CAS + tombstone-wins)
+ * - Strictly allowlisted structured audit log (zero raw/truncated text)
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
@@ -32,11 +32,13 @@ import {
   type EditMessageInput,
   type GlobalSyncPullResult,
   type HubAttachmentRecord,
+  type HubAttachmentView,
   type HubAuthAction,
   type HubConversation,
   type HubEvent,
   type HubEventStoreContract,
   type HubMessage,
+  type HubMessageRecord,
   type HubParticipant,
   type HubPushStream,
   type LightweightConversationPreview,
@@ -68,17 +70,23 @@ import {
 } from './id.ts'
 import { assertNoSecrets } from './secretGuard.ts'
 import {
-  FileHubStorage,
-  InMemoryHubStorage,
+  computeKeyFingerprint,
+  createFileHubStores,
+  createInitialReplayWindow,
+  createInMemoryHubStores,
   normalizeAuditAction,
+  normalizeAuditReason,
   ReplayGuard,
-  sanitizeAuditSummary,
   sealBoundCursor,
   unsealBoundCursor,
+  verifyAndAdvanceReplayWindow,
   verifySyncEnvelopeSignature,
-  type HubStorageBackend,
+  type EventLogSnapshot,
+  type HubStorageBundle,
   type SecurityAuditAction,
-  type SecurityAuditEntry
+  type SecurityAuditEntry,
+  type SecurityAuditReason,
+  type SecurityStateSnapshot
 } from './security.ts'
 
 const DEFAULT_TENANT_ID = 'default'
@@ -93,50 +101,12 @@ const MAX_TEXT_CHARS = 64 * 1024
 const MAX_AUDIT_ENTRIES = 4096
 const ALLOWED_PLATFORMS = new Set(['mac', 'windows', 'linux', 'ios', 'android', 'web', 'cli'])
 
-interface IdempotencyEntry {
-  key: string
-  payloadHash: string
-  eventId: string
-  response: unknown
-  expiresAtMs: number
-}
-
-interface PairingChallengeRecord {
-  challengeId: string
-  tenantId: string
-  accountId: string
-  ownerId: string
-  boundPeerId?: string
-  tokenHash: string
-  allowedScopes: DeviceScope[]
-  createdAtMs: number
-  expiresAtMs: number
-  consumedAtMs?: number
-}
-
-export interface PersistedHubDocument {
-  schemaVersion: 1
-  cursorSecretBase64Url: string
-  latestLogSeq: number
-  minRetainedLogSeq: number
-  conversations: HubConversation[]
-  /** Keyed by composite `${tenantId}::${conversationId}`. */
-  minRetainedSeqByConversation: Record<string, number>
-  /** Keyed by composite `${tenantId}::${conversationId}`. */
-  messagesByConversation: Record<string, HubMessage[]>
-  attachments: HubAttachmentRecord[]
-  events: HubEvent[]
-  devices: DeviceGrantRecord[]
-  pairingChallenges: PairingChallengeRecord[]
-  resourceGrants: ResourcePermissionGrant[]
-  cursors: DeviceCursorState[]
-  idempotency: IdempotencyEntry[]
-  auditLog: SecurityAuditEntry[]
-}
-
 export interface HubStoreOptions {
-  storage?: HubStorageBackend<PersistedHubDocument>
-  filePath?: string
+  /** Inject custom `EventLogStore` + `ErasableContentStore` + `SecurityStateStore`. */
+  stores?: HubStorageBundle
+  /** Directory path shorthand creating the 3 separated atomic `0600` file stores. */
+  dirPath?: string
+  /** Optional 32-byte base64url AES-256-GCM key encrypting all 3 file stores at rest. */
   encryptionKeyBase64Url?: string
   now?: () => number
   idempotencyTtlMs?: number
@@ -160,7 +130,6 @@ export interface IssuedDeviceCredentials {
   device: DeviceGrantView
   accessToken: string
   refreshToken: string
-  /** Per-session HMAC-SHA256 signing key for `SignedSyncEnvelope` requests. */
   signingKeyBase64Url: string
   credential: ShortLivedSessionCredential
 }
@@ -214,10 +183,9 @@ function convCompositeKey(tenantId: string, conversationId: string): string {
   return `${tenantId}::${conversationId}`
 }
 
-function createEmptyDoc(): PersistedHubDocument {
+function createEmptyEventLog(): EventLogSnapshot {
   return {
     schemaVersion: 1,
-    cursorSecretBase64Url: randomBytes(32).toString('base64url'),
     latestLogSeq: 0,
     minRetainedLogSeq: 0,
     conversations: [],
@@ -225,11 +193,19 @@ function createEmptyDoc(): PersistedHubDocument {
     messagesByConversation: {},
     attachments: [],
     events: [],
+    cursors: []
+  }
+}
+
+function createEmptySecurityState(): SecurityStateSnapshot {
+  return {
+    schemaVersion: 1,
+    cursorSecretBase64Url: randomBytes(32).toString('base64url'),
     devices: [],
     pairingChallenges: [],
     resourceGrants: [],
-    cursors: [],
     idempotency: [],
+    seenNonces: [],
     auditLog: []
   }
 }
@@ -248,6 +224,7 @@ function toDeviceView(record: DeviceGrantRecord): DeviceGrantView {
     deviceName: record.deviceName,
     platform: record.platform,
     ...(record.boundPeerId ? { boundPeerId: record.boundPeerId } : {}),
+    deviceKeyFingerprint: record.deviceKeyFingerprint,
     sessionId: record.sessionId,
     accessExpiresAtMs: record.accessExpiresAtMs,
     refreshExpiresAtMs: record.refreshExpiresAtMs,
@@ -265,56 +242,11 @@ function toSessionCredential(record: DeviceGrantRecord): ShortLivedSessionCreden
     accountId: record.accountId,
     principalId: record.ownerId,
     deviceId: record.deviceId,
+    deviceKeyFingerprint: record.deviceKeyFingerprint,
     issuedAtMs: record.lastSeenAtMs,
     expiresAtMs: record.accessExpiresAtMs,
     ...(record.revokedAtMs !== undefined ? { revokedAtMs: record.revokedAtMs } : {}),
     scopes: [...record.scopes]
-  }
-}
-
-/**
- * Authorize-before-project serializer: strips any unallowlisted/internal properties
- * so projected events sent to clients only contain approved fields.
- */
-function projectEventForPrincipal(event: HubEvent, visibleSeq: number): ProjectedHubEvent {
-  const safePayload: Record<string, unknown> = {}
-  const allowKeysByType: Record<HubEvent['type'], readonly string[]> = {
-    'conversation.created': ['kind', 'title', 'participantIds'],
-    'participant.added': ['participant'],
-    'participant.updated': ['participantId', 'patch'],
-    'participant.removed': ['participantId'],
-    'message.created': [
-      'messageId',
-      'threadId',
-      'parentMessageId',
-      'replyToMessageId',
-      'authorId',
-      'authorKind',
-      'text',
-      'version',
-      'contentSha256',
-      'externalRef'
-    ],
-    'message.edited': ['messageId', 'previousVersion', 'version', 'text', 'contentSha256'],
-    'message.deleted': ['messageId', 'deletedBy', 'reason'],
-    'attachment.attached': ['attachmentId', 'parentMessageId', 'name', 'mimeType', 'sizeBytes'],
-    'cursor.acked': ['deviceId', 'lastAckedSeq', 'lastReadSeq'],
-    'device.registered': ['deviceId', 'sessionId', 'deviceName', 'platform', 'scopes'],
-    'device.revoked': ['revokedDeviceId', 'reason']
-  }
-  for (const key of allowKeysByType[event.type]) {
-    if (event.payload[key] !== undefined) {
-      safePayload[key] = clone(event.payload[key])
-    }
-  }
-  return {
-    eventId: event.eventId,
-    conversationId: event.conversationId,
-    visibleSeq,
-    type: event.type,
-    actorId: event.actorId,
-    occurredAtMs: event.occurredAtMs,
-    payload: safePayload
   }
 }
 
@@ -330,7 +262,7 @@ function requiredScopeForAction(
 }
 
 export class HubStore {
-  private readonly storage: HubStorageBackend<PersistedHubDocument>
+  readonly stores: HubStorageBundle
   private readonly now: () => number
   private readonly idempotencyTtlMs: number
   private readonly maxIdempotencyEntries: number
@@ -339,43 +271,41 @@ export class HubStore {
   private readonly pairingTtlMs: number
   private readonly envelopeReplayGuard: ReplayGuard
   private readonly activeStreams = new Map<string, InternalStreamSubscription>()
-  private doc: PersistedHubDocument
+  private logState: EventLogSnapshot
+  private secState: SecurityStateSnapshot
 
   constructor(options: HubStoreOptions = {}) {
-    this.storage =
-      options.storage ??
-      (options.filePath
-        ? new FileHubStorage<PersistedHubDocument>({
-            filePath: options.filePath,
-            encryptionKeyBase64Url: options.encryptionKeyBase64Url
-          })
-        : new InMemoryHubStorage<PersistedHubDocument>())
+    this.stores =
+      options.stores ??
+      (options.dirPath
+        ? createFileHubStores(options.dirPath, options.encryptionKeyBase64Url)
+        : createInMemoryHubStores())
     this.now = options.now ?? Date.now
     this.idempotencyTtlMs = options.idempotencyTtlMs ?? DEFAULT_IDEMPOTENCY_TTL_MS
     this.maxIdempotencyEntries = options.maxIdempotencyEntries ?? DEFAULT_MAX_IDEMPOTENCY_ENTRIES
     this.accessTtlMs = options.accessTtlMs ?? DEFAULT_ACCESS_TTL_MS
     this.refreshTtlMs = options.refreshTtlMs ?? DEFAULT_REFRESH_TTL_MS
     this.pairingTtlMs = options.pairingTtlMs ?? DEFAULT_PAIRING_TTL_MS
-    this.envelopeReplayGuard = new ReplayGuard({ now: this.now })
-    this.doc = this.load()
+    this.logState = this.loadEventLog()
+    this.secState = this.loadSecurityState()
+    this.envelopeReplayGuard = new ReplayGuard({
+      now: this.now,
+      initialEntries: this.secState.seenNonces
+    })
   }
 
   private get cursorSecret(): Buffer {
-    return Buffer.from(this.doc.cursorSecretBase64Url, 'base64url')
+    return Buffer.from(this.secState.cursorSecretBase64Url, 'base64url')
   }
 
-  private load(): PersistedHubDocument {
-    const raw = this.storage.load()
-    if (!raw) return createEmptyDoc()
+  private loadEventLog(): EventLogSnapshot {
+    const raw = this.stores.eventLog.load()
+    if (!raw) return createEmptyEventLog()
     if (raw.schemaVersion !== 1) {
-      throw new HubError('INVALID_INPUT', 'Unsupported Hub store schema version', 500)
+      throw new HubError('INVALID_INPUT', 'Unsupported EventLogStore schema version', 500)
     }
     return {
       schemaVersion: 1,
-      cursorSecretBase64Url:
-        typeof raw.cursorSecretBase64Url === 'string' && raw.cursorSecretBase64Url.length >= 16
-          ? raw.cursorSecretBase64Url
-          : randomBytes(32).toString('base64url'),
       latestLogSeq: typeof raw.latestLogSeq === 'number' ? raw.latestLogSeq : 0,
       minRetainedLogSeq: typeof raw.minRetainedLogSeq === 'number' ? raw.minRetainedLogSeq : 0,
       conversations: Array.isArray(raw.conversations) ? raw.conversations : [],
@@ -383,19 +313,124 @@ export class HubStore {
       messagesByConversation: raw.messagesByConversation ?? {},
       attachments: Array.isArray(raw.attachments) ? raw.attachments : [],
       events: Array.isArray(raw.events) ? raw.events : [],
+      cursors: Array.isArray(raw.cursors) ? raw.cursors : []
+    }
+  }
+
+  private loadSecurityState(): SecurityStateSnapshot {
+    const raw = this.stores.security.load()
+    if (!raw) return createEmptySecurityState()
+    if (raw.schemaVersion !== 1) {
+      throw new HubError('INVALID_INPUT', 'Unsupported SecurityStateStore schema version', 500)
+    }
+    return {
+      schemaVersion: 1,
+      cursorSecretBase64Url:
+        typeof raw.cursorSecretBase64Url === 'string' && raw.cursorSecretBase64Url.length >= 16
+          ? raw.cursorSecretBase64Url
+          : randomBytes(32).toString('base64url'),
       devices: Array.isArray(raw.devices) ? raw.devices : [],
       pairingChallenges: Array.isArray(raw.pairingChallenges) ? raw.pairingChallenges : [],
       resourceGrants: Array.isArray(raw.resourceGrants) ? raw.resourceGrants : [],
-      cursors: Array.isArray(raw.cursors) ? raw.cursors : [],
       idempotency: Array.isArray(raw.idempotency) ? raw.idempotency : [],
+      seenNonces: Array.isArray(raw.seenNonces) ? raw.seenNonces : [],
       auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : []
     }
   }
 
-  private persist(): void {
-    this.storage.save(this.doc)
+  private persistEventLog(): void {
+    this.stores.eventLog.save(this.logState)
   }
 
+  private persistSecurityState(): void {
+    this.secState.seenNonces = this.envelopeReplayGuard.exportEntries()
+    this.stores.security.save(this.secState)
+  }
+
+  private persistAll(): void {
+    this.persistEventLog()
+    this.persistSecurityState()
+  }
+
+  private hydrateMessage(rec: HubMessageRecord): HubMessage {
+    const text = rec.status === 'deleted' ? '' : (this.stores.content.get(rec.currentContentSlotId) ?? '')
+    return {
+      tenantId: rec.tenantId,
+      messageId: rec.messageId,
+      conversationId: rec.conversationId,
+      seq: rec.seq,
+      ...(rec.threadId ? { threadId: rec.threadId } : {}),
+      ...(rec.parentMessageId ? { parentMessageId: rec.parentMessageId } : {}),
+      ...(rec.replyToMessageId ? { replyToMessageId: rec.replyToMessageId } : {}),
+      authorId: rec.authorId,
+      authorKind: rec.authorKind,
+      authorDeviceId: rec.authorDeviceId,
+      text,
+      version: rec.version,
+      status: rec.status,
+      visibility: clone(rec.visibility),
+      createdAtMs: rec.createdAtMs,
+      updatedAtMs: rec.updatedAtMs,
+      ...(rec.deletedAtMs !== undefined ? { deletedAtMs: rec.deletedAtMs } : {}),
+      ...(rec.deletedBy ? { deletedBy: rec.deletedBy } : {}),
+      revisions: rec.revisions.map((r) => ({
+        version: r.version,
+        text: rec.status === 'deleted' ? '' : (this.stores.content.get(r.contentSlotId) ?? ''),
+        editedBy: r.editedBy,
+        editedAtMs: r.editedAtMs,
+        deviceId: r.deviceId
+      })),
+      audit: clone(rec.audit),
+      ...(rec.externalRef ? { externalRef: clone(rec.externalRef) } : {})
+    }
+  }
+
+  private projectEventForPrincipal(event: HubEvent, visibleSeq: number): ProjectedHubEvent {
+    const safePayload: Record<string, unknown> = {}
+    const allowKeysByType: Record<HubEvent['type'], readonly string[]> = {
+      'conversation.created': ['kind', 'title', 'participantIds'],
+      'participant.added': ['participant'],
+      'participant.updated': ['participantId', 'patch'],
+      'participant.removed': ['participantId'],
+      'message.created': [
+        'messageId',
+        'threadId',
+        'parentMessageId',
+        'replyToMessageId',
+        'authorId',
+        'authorKind',
+        'version',
+        'contentSha256',
+        'externalRef'
+      ],
+      'message.edited': ['messageId', 'previousVersion', 'version', 'contentSha256'],
+      'message.deleted': ['messageId', 'deletedBy', 'reason'],
+      'attachment.attached': ['attachmentId', 'parentMessageId', 'name', 'mimeType', 'sizeBytes'],
+      'cursor.acked': ['deviceId', 'lastAckedSeq', 'lastReadSeq'],
+      'device.registered': ['deviceId', 'sessionId', 'deviceName', 'platform', 'scopes'],
+      'device.revoked': ['revokedDeviceId', 'reason']
+    }
+    for (const key of allowKeysByType[event.type]) {
+      if (event.payload[key] !== undefined) {
+        safePayload[key] = clone(event.payload[key])
+      }
+    }
+    // Resolve erasable content slot at projection time (returns "" once physically shredded!).
+    if ((event.type === 'message.created' || event.type === 'message.edited') && event.contentSlotId) {
+      safePayload['text'] = this.stores.content.get(event.contentSlotId) ?? ''
+    }
+    return {
+      eventId: event.eventId,
+      conversationId: event.conversationId,
+      visibleSeq,
+      type: event.type,
+      actorId: event.actorId,
+      occurredAtMs: event.occurredAtMs,
+      payload: safePayload
+    }
+  }
+
+  /** Strictly allowlisted structured audit recorder (ZERO raw/truncated text). */
   recordAudit(entry: {
     action: SecurityAuditAction | string
     outcome: 'allow' | 'deny'
@@ -403,9 +438,9 @@ export class HubStore {
     actorId?: string
     deviceId?: string
     conversationId?: string
+    resourceKind?: SecurityAuditEntry['resourceKind']
     resourceId?: string
-    reasonCode?: string
-    summary: string
+    reasonCode?: SecurityAuditReason | string
   }): SecurityAuditEntry {
     const nowMs = this.now()
     const full: SecurityAuditEntry = {
@@ -417,20 +452,20 @@ export class HubStore {
       ...(entry.actorId ? { actorId: entry.actorId } : {}),
       ...(entry.deviceId ? { deviceId: entry.deviceId } : {}),
       ...(entry.conversationId ? { conversationId: entry.conversationId } : {}),
+      ...(entry.resourceKind ? { resourceKind: entry.resourceKind } : {}),
       ...(entry.resourceId ? { resourceId: entry.resourceId } : {}),
-      ...(entry.reasonCode ? { reasonCode: entry.reasonCode } : {}),
-      summary: sanitizeAuditSummary(entry.summary)
+      reasonCode: normalizeAuditReason(entry.reasonCode)
     }
-    this.doc.auditLog.push(full)
-    if (this.doc.auditLog.length > MAX_AUDIT_ENTRIES) {
-      this.doc.auditLog = this.doc.auditLog.slice(-MAX_AUDIT_ENTRIES)
+    this.secState.auditLog.push(full)
+    if (this.secState.auditLog.length > MAX_AUDIT_ENTRIES) {
+      this.secState.auditLog = this.secState.auditLog.slice(-MAX_AUDIT_ENTRIES)
     }
-    this.persist()
+    this.persistSecurityState()
     return clone(full)
   }
 
   listAuditEntries(filter?: { tenantId?: string; actorId?: string }): SecurityAuditEntry[] {
-    let entries = this.doc.auditLog
+    let entries = this.secState.auditLog
     if (filter?.tenantId) entries = entries.filter((e) => e.tenantId === filter.tenantId)
     if (filter?.actorId) entries = entries.filter((e) => e.actorId === filter.actorId)
     return entries.map(clone)
@@ -452,18 +487,18 @@ export class HubStore {
         actorId: ctx.actorId,
         deviceId: ctx.deviceId,
         ...(conversationId ? { conversationId } : {}),
-        reasonCode: 'SECRET_REJECTED',
-        summary: `Blocked secret material on ${conversationId ?? 'hub'} write`
+        resourceKind: 'message',
+        reasonCode: 'SECRET_REJECTED'
       })
       throw error
     }
   }
 
   private pruneIdempotency(nowMs: number): void {
-    if (this.doc.idempotency.length === 0) return
-    this.doc.idempotency = this.doc.idempotency.filter((entry) => entry.expiresAtMs > nowMs)
-    if (this.doc.idempotency.length > this.maxIdempotencyEntries) {
-      this.doc.idempotency = this.doc.idempotency.slice(-this.maxIdempotencyEntries)
+    if (this.secState.idempotency.length === 0) return
+    this.secState.idempotency = this.secState.idempotency.filter((entry) => entry.expiresAtMs > nowMs)
+    if (this.secState.idempotency.length > this.maxIdempotencyEntries) {
+      this.secState.idempotency = this.secState.idempotency.slice(-this.maxIdempotencyEntries)
     }
   }
 
@@ -493,7 +528,7 @@ export class HubStore {
   ): MutationResult<T> | null {
     if (!ledgerKey) return null
     this.pruneIdempotency(nowMs)
-    const entry = this.doc.idempotency.find((candidate) => candidate.key === ledgerKey)
+    const entry = this.secState.idempotency.find((candidate) => candidate.key === ledgerKey)
     if (!entry) return null
     if (entry.payloadHash !== payloadHash) {
       throw new HubError(
@@ -502,7 +537,7 @@ export class HubStore {
         409
       )
     }
-    const event = this.doc.events.find((candidate) => candidate.eventId === entry.eventId)
+    const event = this.logState.events.find((candidate) => candidate.eventId === entry.eventId)
     return {
       data: clone(entry.response as T),
       event: event
@@ -510,7 +545,7 @@ export class HubStore {
         : {
             eventId: entry.eventId,
             tenantId: DEFAULT_TENANT_ID,
-            logSeq: this.doc.minRetainedLogSeq,
+            logSeq: this.logState.minRetainedLogSeq,
             conversationId: '',
             conversationSeq: 0,
             type: 'message.created',
@@ -533,7 +568,7 @@ export class HubStore {
   ): void {
     if (!ledgerKey) return
     this.pruneIdempotency(nowMs)
-    this.doc.idempotency.push({
+    this.secState.idempotency.push({
       key: ledgerKey,
       payloadHash,
       eventId,
@@ -548,8 +583,7 @@ export class HubStore {
       if (stream._closed) continue
       if (stream.tenantId !== event.tenantId || stream.conversationId !== event.conversationId) continue
 
-      // Re-verify device & active membership BEFORE projecting anything onto the wire!
-      const dev = this.doc.devices.find((d) => d.deviceId === stream.deviceId)
+      const dev = this.secState.devices.find((d) => d.deviceId === stream.deviceId)
       if (dev && (dev.revokedAtMs !== undefined || this.now() >= dev.accessExpiresAtMs)) {
         stream.close(dev.revokedAtMs !== undefined ? 'DEVICE_REVOKED' : 'TOKEN_EXPIRED')
         continue
@@ -566,7 +600,7 @@ export class HubStore {
       }
 
       stream._visiblePos += 1
-      const projected = projectEventForPrincipal(event, stream._visiblePos)
+      const projected = this.projectEventForPrincipal(event, stream._visiblePos)
       const opaqueCursor = sealBoundCursor(
         {
           v: 1,
@@ -590,7 +624,7 @@ export class HubStore {
 
   private terminateStreams(
     predicate: (stream: InternalStreamSubscription) => boolean,
-    reason: string
+    reason: SecurityAuditReason
   ): number {
     let closedCount = 0
     for (const stream of this.activeStreams.values()) {
@@ -613,15 +647,16 @@ export class HubStore {
       occurredAtMs: number
       idempotencyKey?: string
       visibility: MessageVisibility
+      contentSlotId?: string
       payload: Record<string, unknown>
     },
     convForFanout?: HubConversation
   ): HubEvent {
-    this.doc.latestLogSeq += 1
+    this.logState.latestLogSeq += 1
     const event: HubEvent = {
       eventId: createEventId(input.occurredAtMs),
       tenantId: input.tenantId,
-      logSeq: this.doc.latestLogSeq,
+      logSeq: this.logState.latestLogSeq,
       conversationId: input.conversationId,
       conversationSeq: input.conversationSeq,
       type: input.type,
@@ -630,15 +665,16 @@ export class HubStore {
       occurredAtMs: input.occurredAtMs,
       ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       visibility: clone(input.visibility),
+      ...(input.contentSlotId ? { contentSlotId: input.contentSlotId } : {}),
       payload: clone(input.payload)
     }
-    this.doc.events.push(event)
+    this.logState.events.push(event)
     this.fanoutEventToStreams(event, convForFanout)
     return event
   }
 
   private getConversationMutable(tenantId: string, conversationId: string): HubConversation {
-    const conv = this.doc.conversations.find(
+    const conv = this.logState.conversations.find(
       (c) => c.tenantId === tenantId && c.conversationId === conversationId
     )
     if (!conv) {
@@ -659,16 +695,17 @@ export class HubStore {
         actorId,
         deviceId,
         conversationId: conv.conversationId,
-        reasonCode: 'FORBIDDEN',
-        summary: `Non-member access blocked on conversation ${conv.conversationId}`
+        resourceKind: 'room',
+        resourceId: conv.conversationId,
+        reasonCode: 'FORBIDDEN'
       })
-      throw new HubError('FORBIDDEN', `Actor ${actorId} is not an active participant`, 403)
+      throw new HubError('FORBIDDEN', 'Not an active conversation participant', 403)
     }
     return participant
   }
 
   private ensureDeviceActiveIfRegistered(ctx: RequestContext): void {
-    const existing = this.doc.devices.find((d) => d.deviceId === ctx.deviceId)
+    const existing = this.secState.devices.find((d) => d.deviceId === ctx.deviceId)
     if (!existing) return
     const tenantId = normalizeTenant(ctx.tenantId)
     if (existing.tenantId !== tenantId || existing.ownerId !== ctx.actorId) {
@@ -678,8 +715,9 @@ export class HubStore {
         tenantId,
         actorId: ctx.actorId,
         deviceId: ctx.deviceId,
-        reasonCode: 'FORBIDDEN',
-        summary: `Cross-tenant/account device impersonation blocked for device ${ctx.deviceId}`
+        resourceKind: 'device',
+        resourceId: ctx.deviceId,
+        reasonCode: 'FORBIDDEN'
       })
       throw new HubError('FORBIDDEN', 'Device does not belong to caller tenant/account', 403)
     }
@@ -687,7 +725,7 @@ export class HubStore {
       throw new HubError('FORBIDDEN', 'Account mismatch for device session', 403)
     }
     if (existing.boundPeerId && ctx.peerId && existing.boundPeerId !== ctx.peerId) {
-      throw new HubError('UNAUTHORIZED', 'Transport peer does not match bound device identity', 401)
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
     }
     if (existing.revokedAtMs !== undefined) {
       this.recordAudit({
@@ -696,13 +734,14 @@ export class HubStore {
         tenantId: existing.tenantId,
         actorId: existing.ownerId,
         deviceId: ctx.deviceId,
-        reasonCode: 'DEVICE_REVOKED',
-        summary: `Revoked device ${ctx.deviceId} attempted access`
+        resourceKind: 'device',
+        resourceId: ctx.deviceId,
+        reasonCode: 'DEVICE_REVOKED'
       })
-      throw new HubError('DEVICE_REVOKED', `Device ${ctx.deviceId} has been revoked`, 401)
+      throw new HubError('DEVICE_REVOKED', 'Authentication failed', 401)
     }
     if (this.now() >= existing.accessExpiresAtMs) {
-      throw new HubError('TOKEN_EXPIRED', 'Device session has expired', 401)
+      throw new HubError('TOKEN_EXPIRED', 'Authentication failed', 401)
     }
   }
 
@@ -717,7 +756,6 @@ export class HubStore {
     boundPeerId?: string
     allowedScopes?: DeviceScope[]
     ttlMs?: number
-    /** Optional deterministic synthetic ticket string for isolated test harnesses. */
     explicitPairingToken?: string
   }): PairingChallengeView {
     if (!isValidEntityId(input.ownerId)) {
@@ -735,7 +773,7 @@ export class HubStore {
         : ['sync:read', 'sync:write']
     const expiresAtMs = nowMs + (input.ttlMs ?? this.pairingTtlMs)
 
-    this.doc.pairingChallenges.push({
+    this.secState.pairingChallenges.push({
       challengeId,
       tenantId,
       accountId,
@@ -751,8 +789,9 @@ export class HubStore {
       outcome: 'allow',
       tenantId,
       actorId: input.ownerId,
+      resourceKind: 'pairing',
       resourceId: challengeId,
-      summary: `Issued single-use pairing challenge ${challengeId}`
+      reasonCode: 'OK'
     })
     return {
       challengeId,
@@ -770,22 +809,21 @@ export class HubStore {
     pairingToken: string
     deviceName: string
     platform: DeviceGrantRecord['platform']
-    /** Connection/transport peer identity (e.g. mTLS cert fingerprint or device peer ID). */
     peerId?: string
     requestedScopes?: DeviceScope[]
   }): IssuedDeviceCredentials {
     const clean = input.pairingToken.trim()
     const hash = sha256Hex(clean)
     const nowMs = this.now()
-    const challenge = this.doc.pairingChallenges.find((c) => safeEqualHex(c.tokenHash, hash))
+    const challenge = this.secState.pairingChallenges.find((c) => safeEqualHex(c.tokenHash, hash))
     if (!challenge) {
       this.recordAudit({
         action: 'pairing.rejected',
         outcome: 'deny',
-        reasonCode: 'UNAUTHORIZED',
-        summary: 'Unknown pairing token rejected'
+        resourceKind: 'pairing',
+        reasonCode: 'UNAUTHORIZED'
       })
-      throw new HubError('UNAUTHORIZED', 'Invalid pairing token', 401)
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
     }
     if (challenge.boundPeerId && challenge.boundPeerId !== input.peerId) {
       this.recordAudit({
@@ -793,11 +831,11 @@ export class HubStore {
         outcome: 'deny',
         tenantId: challenge.tenantId,
         actorId: challenge.ownerId,
+        resourceKind: 'pairing',
         resourceId: challenge.challengeId,
-        reasonCode: 'UNAUTHORIZED',
-        summary: `Pairing peer mismatch rejected on challenge ${challenge.challengeId}`
+        reasonCode: 'PEER_MISMATCH'
       })
-      throw new HubError('UNAUTHORIZED', 'Pairing peer does not match bound challenge target', 401)
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
     }
     if (challenge.consumedAtMs !== undefined) {
       this.recordAudit({
@@ -805,11 +843,11 @@ export class HubStore {
         outcome: 'deny',
         tenantId: challenge.tenantId,
         actorId: challenge.ownerId,
+        resourceKind: 'pairing',
         resourceId: challenge.challengeId,
-        reasonCode: 'REPLAY_DETECTED',
-        summary: `Replayed pairing challenge ${challenge.challengeId} blocked`
+        reasonCode: 'REPLAY_DETECTED'
       })
-      throw new HubError('REPLAY_DETECTED', 'Pairing challenge was already consumed', 401)
+      throw new HubError('REPLAY_DETECTED', 'Authentication failed', 401)
     }
     if (nowMs >= challenge.expiresAtMs) {
       this.recordAudit({
@@ -817,13 +855,12 @@ export class HubStore {
         outcome: 'deny',
         tenantId: challenge.tenantId,
         actorId: challenge.ownerId,
+        resourceKind: 'pairing',
         resourceId: challenge.challengeId,
-        reasonCode: 'TOKEN_EXPIRED',
-        summary: `Expired pairing challenge ${challenge.challengeId} rejected`
+        reasonCode: 'TOKEN_EXPIRED'
       })
-      throw new HubError('TOKEN_EXPIRED', 'Pairing challenge has expired', 401)
+      throw new HubError('TOKEN_EXPIRED', 'Authentication failed', 401)
     }
-
     if (
       input.requestedScopes &&
       input.requestedScopes.some((s) => !challenge.allowedScopes.includes(s))
@@ -833,14 +870,13 @@ export class HubStore {
         outcome: 'deny',
         tenantId: challenge.tenantId,
         actorId: challenge.ownerId,
+        resourceKind: 'pairing',
         resourceId: challenge.challengeId,
-        reasonCode: 'FORBIDDEN',
-        summary: 'Pairing requested scopes exceeding challenge allowance'
+        reasonCode: 'FORBIDDEN'
       })
-      throw new HubError('FORBIDDEN', 'Requested scopes exceed pairing challenge allowance', 403)
+      throw new HubError('FORBIDDEN', 'Requested scopes exceed pairing allowance', 403)
     }
 
-    // Synchronous single-use consumption BEFORE issuing credentials (atomic under JS event loop).
     challenge.consumedAtMs = nowMs
     const scopes =
       input.requestedScopes && input.requestedScopes.length > 0
@@ -862,8 +898,9 @@ export class HubStore {
       tenantId: challenge.tenantId,
       actorId: challenge.ownerId,
       deviceId: issued.device.deviceId,
+      resourceKind: 'pairing',
       resourceId: challenge.challengeId,
-      summary: `Device ${issued.device.deviceId} paired via challenge ${challenge.challengeId}`
+      reasonCode: 'OK'
     })
     return issued
   }
@@ -887,6 +924,7 @@ export class HubStore {
     const accessToken = `hubacc_${randomBytes(32).toString('base64url')}`
     const refreshToken = `hubref_${randomBytes(32).toString('base64url')}`
     const signingKeyBase64Url = randomBytes(32).toString('base64url')
+    const deviceKeyFingerprint = computeKeyFingerprint(signingKeyBase64Url)
     const scopes: DeviceScope[] =
       input.scopes && input.scopes.length > 0 ? [...new Set(input.scopes)] : ['sync:read', 'sync:write']
 
@@ -898,19 +936,20 @@ export class HubStore {
       deviceName,
       platform: input.platform,
       ...(input.boundPeerId ? { boundPeerId: input.boundPeerId } : {}),
+      deviceKeyFingerprint,
       accessTokenHash: sha256Hex(accessToken),
       accessExpiresAtMs: nowMs + this.accessTtlMs,
       refreshTokenHash: sha256Hex(refreshToken),
       refreshExpiresAtMs: nowMs + this.refreshTtlMs,
       usedRefreshTokenHashes: [],
       signingKeyBase64Url,
-      lastClientSeq: 0,
+      replayWindow: createInitialReplayWindow(),
       sessionId,
       scopes,
       createdAtMs: nowMs,
       lastSeenAtMs: nowMs
     }
-    this.doc.devices.push(record)
+    this.secState.devices.push(record)
     this.appendEvent({
       tenantId,
       conversationId: '__hub__',
@@ -922,7 +961,7 @@ export class HubStore {
       visibility: { mode: 'restricted', allowedParticipantIds: [input.ownerId] },
       payload: { deviceId, sessionId, deviceName, platform: input.platform, scopes }
     })
-    this.persist()
+    this.persistAll()
     return {
       device: toDeviceView(record),
       accessToken,
@@ -939,11 +978,11 @@ export class HubStore {
   ): DeviceGrantView {
     const clean = rawToken.trim()
     if (!clean) {
-      throw new HubError('UNAUTHORIZED', 'Missing device Bearer token', 401)
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
     }
     const incomingHash = sha256Hex(clean)
     const nowMs = this.now()
-    for (const record of this.doc.devices) {
+    for (const record of this.secState.devices) {
       if (safeEqualHex(record.accessTokenHash, incomingHash)) {
         if (record.boundPeerId && peerId !== undefined && record.boundPeerId !== peerId) {
           this.recordAudit({
@@ -952,10 +991,11 @@ export class HubStore {
             tenantId: record.tenantId,
             actorId: record.ownerId,
             deviceId: record.deviceId,
-            reasonCode: 'UNAUTHORIZED',
-            summary: `Session peer mismatch rejected for device ${record.deviceId}`
+            resourceKind: 'device',
+            resourceId: record.deviceId,
+            reasonCode: 'PEER_MISMATCH'
           })
-          throw new HubError('UNAUTHORIZED', 'Transport peer mismatch for session token', 401)
+          throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
         }
         if (record.revokedAtMs !== undefined) {
           this.recordAudit({
@@ -964,10 +1004,11 @@ export class HubStore {
             tenantId: record.tenantId,
             actorId: record.ownerId,
             deviceId: record.deviceId,
-            reasonCode: 'DEVICE_REVOKED',
-            summary: `Revoked device ${record.deviceId} access token rejected`
+            resourceKind: 'device',
+            resourceId: record.deviceId,
+            reasonCode: 'DEVICE_REVOKED'
           })
-          throw new HubError('DEVICE_REVOKED', `Device ${record.deviceId} has been revoked`, 401)
+          throw new HubError('DEVICE_REVOKED', 'Authentication failed', 401)
         }
         if (nowMs >= record.accessExpiresAtMs) {
           this.recordAudit({
@@ -976,10 +1017,11 @@ export class HubStore {
             tenantId: record.tenantId,
             actorId: record.ownerId,
             deviceId: record.deviceId,
-            reasonCode: 'TOKEN_EXPIRED',
-            summary: `Expired short-lived access token rejected for device ${record.deviceId}`
+            resourceKind: 'device',
+            resourceId: record.deviceId,
+            reasonCode: 'TOKEN_EXPIRED'
           })
-          throw new HubError('TOKEN_EXPIRED', 'Access token has expired; refresh session required', 401)
+          throw new HubError('TOKEN_EXPIRED', 'Authentication failed', 401)
         }
         if (requiredScope && !record.scopes.includes(requiredScope)) {
           this.recordAudit({
@@ -988,54 +1030,90 @@ export class HubStore {
             tenantId: record.tenantId,
             actorId: record.ownerId,
             deviceId: record.deviceId,
-            reasonCode: 'FORBIDDEN',
-            summary: `Device ${record.deviceId} missing scope ${requiredScope}`
+            resourceKind: 'device',
+            resourceId: record.deviceId,
+            reasonCode: 'FORBIDDEN'
           })
-          throw new HubError('FORBIDDEN', `Device lacks required scope: ${requiredScope}`, 403)
+          throw new HubError('FORBIDDEN', 'Insufficient device scope', 403)
         }
         record.lastSeenAtMs = nowMs
-        this.persist()
+        this.persistSecurityState()
         return toDeviceView(record)
       }
     }
     this.recordAudit({
       action: 'auth.failed',
       outcome: 'deny',
-      reasonCode: 'UNAUTHORIZED',
-      summary: 'Unknown access token rejected'
+      resourceKind: 'device',
+      reasonCode: 'UNAUTHORIZED'
     })
-    throw new HubError('UNAUTHORIZED', 'Invalid device Bearer token', 401)
+    throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
   }
 
   /**
-   * Cryptographically verifies a RHEA-615/622 `SignedSyncEnvelope`:
-   * HMAC-SHA256 signature + tenant/account/device binding + replay nonce + monotonic `clientSeq`
-   * + action-scoped read/write/execute/sync permission check.
+   * Cryptographically verifies `SignedSyncEnvelope`:
+   * - Active session + `deviceKeyFingerprint` + HMAC-SHA256 signature
+   * - Time-window persisted nonce dedup + 64-wide sliding-window replay bitmap
+   *   (allows concurrent out-of-order HTTP/2 mobile requests while blocking replays!)
+   * - Action-scoped read/write/execute/sync permission + real-time room membership check
    */
   verifySignedEnvelope(envelope: SignedSyncEnvelope, peerId?: string): DeviceGrantView {
-    const record = this.doc.devices.find((d) => d.deviceId === envelope.deviceId)
+    const record = this.secState.devices.find((d) => d.deviceId === envelope.deviceId)
     if (!record) {
       this.recordAudit({
         action: 'envelope.rejected',
         outcome: 'deny',
         tenantId: envelope.tenantId,
-        deviceId: envelope.deviceId,
-        reasonCode: 'UNAUTHORIZED',
-        summary: `Unknown device ${envelope.deviceId} on signed envelope`
+        resourceKind: 'envelope',
+        resourceId: envelope.envelopeId,
+        reasonCode: 'UNAUTHORIZED'
       })
-      throw new HubError('UNAUTHORIZED', 'Device is not registered', 401)
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
     }
     if (record.revokedAtMs !== undefined) {
-      throw new HubError('DEVICE_REVOKED', `Device ${record.deviceId} has been revoked`, 401)
+      this.recordAudit({
+        action: 'envelope.rejected',
+        outcome: 'deny',
+        tenantId: record.tenantId,
+        actorId: record.ownerId,
+        deviceId: record.deviceId,
+        resourceKind: 'envelope',
+        resourceId: envelope.envelopeId,
+        reasonCode: 'DEVICE_REVOKED'
+      })
+      throw new HubError('DEVICE_REVOKED', 'Authentication failed', 401)
     }
     if (this.now() >= record.accessExpiresAtMs) {
-      throw new HubError('TOKEN_EXPIRED', 'Session credential has expired', 401)
+      this.recordAudit({
+        action: 'envelope.rejected',
+        outcome: 'deny',
+        tenantId: record.tenantId,
+        actorId: record.ownerId,
+        deviceId: record.deviceId,
+        resourceKind: 'envelope',
+        resourceId: envelope.envelopeId,
+        reasonCode: 'TOKEN_EXPIRED'
+      })
+      throw new HubError('TOKEN_EXPIRED', 'Authentication failed', 401)
     }
     if (record.sessionId !== envelope.sessionId) {
-      throw new HubError('UNAUTHORIZED', 'Envelope sessionId does not match active device session', 401)
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
     }
     if (record.boundPeerId && peerId !== undefined && record.boundPeerId !== peerId) {
-      throw new HubError('UNAUTHORIZED', 'Transport peer does not match device session', 401)
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
+    }
+    if (!safeEqualHex(record.deviceKeyFingerprint, envelope.deviceKeyFingerprint)) {
+      this.recordAudit({
+        action: 'envelope.rejected',
+        outcome: 'deny',
+        tenantId: record.tenantId,
+        actorId: record.ownerId,
+        deviceId: record.deviceId,
+        resourceKind: 'envelope',
+        resourceId: envelope.envelopeId,
+        reasonCode: 'FINGERPRINT_MISMATCH'
+      })
+      throw new HubError('SIGNATURE_INVALID', 'Authentication failed', 401)
     }
     if (!verifySyncEnvelopeSignature(envelope, record.signingKeyBase64Url)) {
       this.recordAudit({
@@ -1044,10 +1122,11 @@ export class HubStore {
         tenantId: record.tenantId,
         actorId: record.ownerId,
         deviceId: record.deviceId,
-        reasonCode: 'SIGNATURE_INVALID',
-        summary: `HMAC signature verification failed on envelope ${envelope.envelopeId}`
+        resourceKind: 'envelope',
+        resourceId: envelope.envelopeId,
+        reasonCode: 'SIGNATURE_INVALID'
       })
-      throw new HubError('SIGNATURE_INVALID', 'Envelope HMAC signature is invalid', 401)
+      throw new HubError('SIGNATURE_INVALID', 'Authentication failed', 401)
     }
     if (record.tenantId !== envelope.tenantId || record.accountId !== envelope.accountId) {
       this.recordAudit({
@@ -1056,32 +1135,35 @@ export class HubStore {
         tenantId: record.tenantId,
         actorId: record.ownerId,
         deviceId: record.deviceId,
-        reasonCode: 'FORBIDDEN',
-        summary: `Cross-tenant/account envelope rejected (${envelope.tenantId}/${envelope.accountId})`
+        resourceKind: 'envelope',
+        resourceId: envelope.envelopeId,
+        reasonCode: 'FORBIDDEN'
       })
       throw new HubError('FORBIDDEN', 'Envelope tenant or account does not match session', 403)
     }
 
-    // Anti-replay: timestamp window + unique nonce + strictly monotonic clientSeq
-    this.envelopeReplayGuard.verifyAndConsume(
-      `env:${record.tenantId}:${record.deviceId}`,
-      envelope.sentAtMs,
-      envelope.nonce
-    )
-    if (!Number.isSafeInteger(envelope.clientSeq) || envelope.clientSeq <= record.lastClientSeq) {
+    // 1. Time-window nonce dedup + 2. 64-wide sliding window bitmap (HTTP/2 concurrent friendly!)
+    try {
+      this.envelopeReplayGuard.verifyAndConsume(
+        `env:${record.tenantId}:${record.deviceId}`,
+        envelope.sentAtMs,
+        envelope.nonce
+      )
+      record.replayWindow = verifyAndAdvanceReplayWindow(record.replayWindow, envelope.clientSeq)
+    } catch (error) {
       this.recordAudit({
         action: 'replay.blocked',
         outcome: 'deny',
         tenantId: record.tenantId,
         actorId: record.ownerId,
         deviceId: record.deviceId,
-        reasonCode: 'REPLAY_DETECTED',
-        summary: `Monotonic clientSeq regression rejected (${envelope.clientSeq} <= ${record.lastClientSeq})`
+        resourceKind: 'envelope',
+        resourceId: envelope.envelopeId,
+        reasonCode: 'REPLAY_DETECTED'
       })
-      throw new HubError('REPLAY_DETECTED', 'Out-of-order or replayed clientSeq rejected', 401)
+      throw error
     }
 
-    // Action-scoped read/write/execute/sync authorization
     const requiredScope = requiredScopeForAction(envelope.resourceType, envelope.action)
     if (!record.scopes.includes(requiredScope)) {
       this.recordAudit({
@@ -1090,20 +1172,18 @@ export class HubStore {
         tenantId: record.tenantId,
         actorId: record.ownerId,
         deviceId: record.deviceId,
+        resourceKind: envelope.resourceType === 'room' ? 'room' : envelope.resourceType === 'tool' ? 'tool' : 'envelope',
         resourceId: envelope.resourceId,
-        reasonCode: 'FORBIDDEN',
-        summary: `Action ${envelope.action} on ${envelope.resourceType} denied (needs ${requiredScope})`
+        reasonCode: 'FORBIDDEN'
       })
-      throw new HubError('FORBIDDEN', `Device lacks scope "${requiredScope}" for action "${envelope.action}"`, 403)
+      throw new HubError('FORBIDDEN', 'Insufficient device scope for requested action', 403)
     }
 
-    // Room membership check when resourceType === 'room'
     if (envelope.resourceType === 'room') {
       const conv = this.getConversationMutable(record.tenantId, envelope.resourceId)
       this.requireActiveParticipant(conv, record.ownerId, record.deviceId)
     }
 
-    record.lastClientSeq = envelope.clientSeq
     record.lastSeenAtMs = this.now()
     this.recordAudit({
       action: 'envelope.verified',
@@ -1111,8 +1191,9 @@ export class HubStore {
       tenantId: record.tenantId,
       actorId: record.ownerId,
       deviceId: record.deviceId,
-      resourceId: envelope.resourceId,
-      summary: `Verified signed envelope ${envelope.envelopeId} (${envelope.action} ${envelope.resourceType})`
+      resourceKind: 'envelope',
+      resourceId: envelope.envelopeId,
+      reasonCode: 'OK'
     })
     return toDeviceView(record)
   }
@@ -1120,12 +1201,12 @@ export class HubStore {
   refreshDeviceSession(rawRefreshToken: string): IssuedDeviceCredentials {
     const clean = rawRefreshToken.trim()
     if (!clean) {
-      throw new HubError('UNAUTHORIZED', 'Missing refresh token', 401)
+      throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
     }
     const incomingHash = sha256Hex(clean)
     const nowMs = this.now()
 
-    for (const record of this.doc.devices) {
+    for (const record of this.secState.devices) {
       if (record.usedRefreshTokenHashes.some((oldHash) => safeEqualHex(oldHash, incomingHash))) {
         if (record.revokedAtMs === undefined) {
           record.revokedAtMs = nowMs
@@ -1141,6 +1222,7 @@ export class HubStore {
             visibility: { mode: 'restricted', allowedParticipantIds: [record.ownerId] },
             payload: { revokedDeviceId: record.deviceId, reason: 'refresh_token_reuse' }
           })
+          this.persistEventLog()
         }
         this.recordAudit({
           action: 'session.replay_revoked',
@@ -1148,19 +1230,16 @@ export class HubStore {
           tenantId: record.tenantId,
           actorId: record.ownerId,
           deviceId: record.deviceId,
-          reasonCode: 'REPLAY_DETECTED',
-          summary: `Replayed refresh token detected; device ${record.deviceId} auto-revoked`
+          resourceKind: 'device',
+          resourceId: record.deviceId,
+          reasonCode: 'REPLAY_DETECTED'
         })
-        throw new HubError(
-          'REPLAY_DETECTED',
-          'Refresh token reuse detected; device grant has been revoked',
-          401
-        )
+        throw new HubError('REPLAY_DETECTED', 'Authentication failed', 401)
       }
 
       if (safeEqualHex(record.refreshTokenHash, incomingHash)) {
         if (record.revokedAtMs !== undefined) {
-          throw new HubError('DEVICE_REVOKED', `Device ${record.deviceId} has been revoked`, 401)
+          throw new HubError('DEVICE_REVOKED', 'Authentication failed', 401)
         }
         if (nowMs >= record.refreshExpiresAtMs) {
           this.recordAudit({
@@ -1169,10 +1248,11 @@ export class HubStore {
             tenantId: record.tenantId,
             actorId: record.ownerId,
             deviceId: record.deviceId,
-            reasonCode: 'TOKEN_EXPIRED',
-            summary: `Expired refresh token rejected for device ${record.deviceId}`
+            resourceKind: 'device',
+            resourceId: record.deviceId,
+            reasonCode: 'TOKEN_EXPIRED'
           })
-          throw new HubError('TOKEN_EXPIRED', 'Refresh token has expired; re-pair device', 401)
+          throw new HubError('TOKEN_EXPIRED', 'Authentication failed', 401)
         }
 
         const nextAccessToken = `hubacc_${randomBytes(32).toString('base64url')}`
@@ -1188,6 +1268,7 @@ export class HubStore {
         record.refreshTokenHash = sha256Hex(nextRefreshToken)
         record.refreshExpiresAtMs = nowMs + this.refreshTtlMs
         record.signingKeyBase64Url = nextSigningKey
+        record.deviceKeyFingerprint = computeKeyFingerprint(nextSigningKey)
         record.lastSeenAtMs = nowMs
 
         this.recordAudit({
@@ -1196,7 +1277,9 @@ export class HubStore {
           tenantId: record.tenantId,
           actorId: record.ownerId,
           deviceId: record.deviceId,
-          summary: `Rotated session credentials for device ${record.deviceId}`
+          resourceKind: 'device',
+          resourceId: record.deviceId,
+          reasonCode: 'OK'
         })
         return {
           device: toDeviceView(record),
@@ -1211,10 +1294,10 @@ export class HubStore {
     this.recordAudit({
       action: 'auth.failed',
       outcome: 'deny',
-      reasonCode: 'UNAUTHORIZED',
-      summary: 'Unknown refresh token rejected'
+      resourceKind: 'device',
+      reasonCode: 'UNAUTHORIZED'
     })
-    throw new HubError('UNAUTHORIZED', 'Invalid refresh token', 401)
+    throw new HubError('UNAUTHORIZED', 'Authentication failed', 401)
   }
 
   revokeDevice(
@@ -1223,7 +1306,7 @@ export class HubStore {
     actorDeviceId = 'hub-admin',
     tenantId?: string
   ): DeviceGrantView {
-    const record = this.doc.devices.find((d) => d.deviceId === deviceId)
+    const record = this.secState.devices.find((d) => d.deviceId === deviceId)
     if (!record) {
       throw new HubError('NOT_FOUND', `Device not found: ${deviceId}`, 404)
     }
@@ -1235,19 +1318,16 @@ export class HubStore {
         tenantId: expectedTenant,
         actorId: ownerId,
         deviceId: actorDeviceId,
+        resourceKind: 'device',
         resourceId: deviceId,
-        reasonCode: 'FORBIDDEN',
-        summary: `Cross-account device revoke denied for target ${deviceId}`
+        reasonCode: 'FORBIDDEN'
       })
       throw new HubError('FORBIDDEN', 'Only the device owner may revoke this device', 403)
     }
     if (record.revokedAtMs === undefined) {
       const nowMs = this.now()
       record.revokedAtMs = nowMs
-      const closedStreams = this.terminateStreams(
-        (s) => s.deviceId === deviceId,
-        'DEVICE_REVOKED'
-      )
+      this.terminateStreams((s) => s.deviceId === deviceId, 'DEVICE_REVOKED')
       this.appendEvent({
         tenantId: record.tenantId,
         conversationId: '__hub__',
@@ -1259,14 +1339,16 @@ export class HubStore {
         visibility: { mode: 'restricted', allowedParticipantIds: [ownerId] },
         payload: { revokedDeviceId: deviceId }
       })
+      this.persistEventLog()
       this.recordAudit({
         action: 'device.revoked',
         outcome: 'allow',
         tenantId: record.tenantId,
         actorId: ownerId,
         deviceId: actorDeviceId,
+        resourceKind: 'device',
         resourceId: deviceId,
-        summary: `Revoked device ${deviceId} (terminated ${closedStreams} active streams)`
+        reasonCode: 'DEVICE_REVOKED'
       })
     }
     return toDeviceView(record)
@@ -1274,7 +1356,7 @@ export class HubStore {
 
   listDevices(ownerId: string, tenantId?: string): DeviceGrantView[] {
     const t = normalizeTenant(tenantId)
-    return this.doc.devices
+    return this.secState.devices
       .filter((d) => d.ownerId === ownerId && d.tenantId === t)
       .map(toDeviceView)
   }
@@ -1325,9 +1407,9 @@ export class HubStore {
           actorId: ctx.actorId,
           deviceId: ctx.deviceId,
           conversationId,
+          resourceKind: 'stream',
           resourceId: streamId,
-          reasonCode: reason,
-          summary: `Closed live sync stream ${streamId}: ${reason}`
+          reasonCode: normalizeAuditReason(reason)
         })
       }
     }
@@ -1336,10 +1418,10 @@ export class HubStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Attachments (Inherit Parent Message Audience + Room/Tenant Isolation)
+  // Attachments (Stored in `ErasableContentStore`, Inherit Parent Audience)
   // ---------------------------------------------------------------------------
 
-  attachToMessage(ctx: RequestContext, input: AttachToMessageInput): HubAttachmentRecord {
+  attachToMessage(ctx: RequestContext, input: AttachToMessageInput): HubAttachmentView {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
     const conv = this.getConversationMutable(tenantId, input.conversationId)
@@ -1347,7 +1429,7 @@ export class HubStore {
     this.enforceSecretGuard(ctx, input.name, undefined, input.conversationId)
 
     const key = convCompositeKey(tenantId, input.conversationId)
-    const messages = this.doc.messagesByConversation[key] ?? []
+    const messages = this.logState.messagesByConversation[key] ?? []
     const parent = messages.find((m) => m.messageId === input.parentMessageId)
     if (!parent || parent.status === 'deleted') {
       throw new HubError('NOT_FOUND', `Parent message not found or deleted: ${input.parentMessageId}`, 404)
@@ -1355,9 +1437,12 @@ export class HubStore {
 
     const nowMs = this.now()
     const attachmentId = input.attachmentId ?? `att_${generateUuidV7(nowMs)}`
-    if (this.doc.attachments.some((a) => a.tenantId === tenantId && a.attachmentId === attachmentId)) {
+    if (this.logState.attachments.some((a) => a.tenantId === tenantId && a.attachmentId === attachmentId)) {
       throw new HubError('CONFLICT', `Attachment already exists: ${attachmentId}`, 409)
     }
+
+    const contentSlotId = `slot_att_${generateUuidV7(nowMs)}`
+    this.stores.content.put(contentSlotId, input.data)
 
     const record: HubAttachmentRecord = {
       attachmentId,
@@ -1368,14 +1453,13 @@ export class HubStore {
       name: input.name.trim() || 'attachment',
       mimeType: input.mimeType.trim() || 'application/octet-stream',
       sizeBytes: Buffer.byteLength(input.data, 'utf8'),
-      data: input.data,
+      contentSlotId,
       createdAtMs: nowMs,
       createdBy: ctx.actorId
     }
-    this.doc.attachments.push(record)
+    this.logState.attachments.push(record)
     conv.latestSeq += 1
     conv.updatedAtMs = nowMs
-    // Attachment event inherits parent message visibility!
     this.appendEvent(
       {
         tenantId,
@@ -1396,27 +1480,34 @@ export class HubStore {
       },
       conv
     )
-    this.persist()
-    return clone(record)
+    this.persistEventLog()
+    return {
+      attachmentId: record.attachmentId,
+      tenantId: record.tenantId,
+      accountId: record.accountId,
+      conversationId: record.conversationId,
+      parentMessageId: record.parentMessageId,
+      name: record.name,
+      mimeType: record.mimeType,
+      sizeBytes: record.sizeBytes,
+      data: input.data,
+      createdAtMs: record.createdAtMs,
+      createdBy: record.createdBy
+    }
   }
 
-  /**
-   * Authorizes & fetches an attachment:
-   * - Verifies tenant, room membership, attachment room ownership, AND parent message visibility!
-   * - Raw attachment ID alone NEVER grants cross-room, cross-tenant, or restricted-parent access.
-   */
   fetchAttachment(
     ctx: RequestContext,
     conversationId: string,
     attachmentId: string,
     options: { requireExplicitGrant?: boolean } = {}
-  ): HubAttachmentRecord {
+  ): HubAttachmentView {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
     const conv = this.getConversationMutable(tenantId, conversationId)
     this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId)
 
-    const attachment = this.doc.attachments.find(
+    const attachment = this.logState.attachments.find(
       (a) =>
         a.tenantId === tenantId &&
         a.conversationId === conversationId &&
@@ -1430,15 +1521,15 @@ export class HubStore {
         actorId: ctx.actorId,
         deviceId: ctx.deviceId,
         conversationId,
+        resourceKind: 'attachment',
         resourceId: attachmentId,
-        reasonCode: 'FORBIDDEN',
-        summary: `Attachment ${attachmentId} not found in authorized tenant/room`
+        reasonCode: 'FORBIDDEN'
       })
       throw new HubError('FORBIDDEN', `Not authorized to access attachment "${attachmentId}"`, 403)
     }
 
     const key = convCompositeKey(tenantId, conversationId)
-    const parent = (this.doc.messagesByConversation[key] ?? []).find(
+    const parent = (this.logState.messagesByConversation[key] ?? []).find(
       (m) => m.messageId === attachment.parentMessageId
     )
     if (!parent || parent.status === 'deleted' || !canActorSeeVisibility(ctx.actorId, parent.visibility)) {
@@ -1449,9 +1540,9 @@ export class HubStore {
         actorId: ctx.actorId,
         deviceId: ctx.deviceId,
         conversationId,
+        resourceKind: 'attachment',
         resourceId: attachmentId,
-        reasonCode: 'FORBIDDEN',
-        summary: `Attachment ${attachmentId} blocked by parent message audience restriction`
+        reasonCode: 'FORBIDDEN'
       })
       throw new HubError('FORBIDDEN', 'Not authorized to access attachment for restricted parent message', 403)
     }
@@ -1470,15 +1561,29 @@ export class HubStore {
         actorId: ctx.actorId,
         deviceId: ctx.deviceId,
         conversationId,
+        resourceKind: 'attachment',
         resourceId: attachmentId,
-        summary: `Authorized attachment ${attachmentId} via parent message audience`
+        reasonCode: 'OK'
       })
     }
-    return clone(attachment)
+    const data = this.stores.content.get(attachment.contentSlotId) ?? ''
+    return {
+      attachmentId: attachment.attachmentId,
+      tenantId: attachment.tenantId,
+      accountId: attachment.accountId,
+      conversationId: attachment.conversationId,
+      parentMessageId: attachment.parentMessageId,
+      name: attachment.name,
+      mimeType: attachment.mimeType,
+      sizeBytes: attachment.sizeBytes,
+      data,
+      createdAtMs: attachment.createdAtMs,
+      createdBy: attachment.createdBy
+    }
   }
 
   // ---------------------------------------------------------------------------
-  // Server-Side Tool & Attachment Grants
+  // Server-Side Tool & Attachment Grants (`agent + tool` Dual-Factor Auth)
   // ---------------------------------------------------------------------------
 
   grantResourcePermission(ctx: RequestContext, input: GrantResourceInput): ResourcePermissionGrant {
@@ -1507,15 +1612,15 @@ export class HubStore {
       createdAtMs: nowMs,
       ...(input.ttlMs !== undefined ? { expiresAtMs: nowMs + Math.max(1, input.ttlMs) } : {})
     }
-    this.doc.resourceGrants.push(grant)
-    this.persist()
+    this.secState.resourceGrants.push(grant)
+    this.persistSecurityState()
     return clone(grant)
   }
 
   revokeResourcePermission(ctx: RequestContext, grantId: string): ResourcePermissionGrant {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
-    const grant = this.doc.resourceGrants.find((g) => g.tenantId === tenantId && g.grantId === grantId)
+    const grant = this.secState.resourceGrants.find((g) => g.tenantId === tenantId && g.grantId === grantId)
     if (!grant) {
       throw new HubError('NOT_FOUND', `Permission grant not found: ${grantId}`, 404)
     }
@@ -1523,7 +1628,7 @@ export class HubStore {
       throw new HubError('FORBIDDEN', 'Only grant owner may revoke this permission', 403)
     }
     grant.revokedAtMs = this.now()
-    this.persist()
+    this.persistSecurityState()
     return clone(grant)
   }
 
@@ -1542,7 +1647,7 @@ export class HubStore {
     this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId)
 
     const nowMs = this.now()
-    const matching = this.doc.resourceGrants.find(
+    const matching = this.secState.resourceGrants.find(
       (g) =>
         g.tenantId === tenantId &&
         g.conversationId === input.conversationId &&
@@ -1563,13 +1668,13 @@ export class HubStore {
         actorId: ctx.actorId,
         deviceId: ctx.deviceId,
         conversationId: input.conversationId,
+        resourceKind: input.resourceKind,
         resourceId: input.resourceId,
-        reasonCode: 'FORBIDDEN',
-        summary: `Unauthorized ${input.resourceKind} access blocked: ${input.resourceId}`
+        reasonCode: 'FORBIDDEN'
       })
       throw new HubError(
         'FORBIDDEN',
-        `Not authorized to access ${input.resourceKind} "${input.resourceId}" in conversation ${input.conversationId}`,
+        `Not authorized to access ${input.resourceKind} "${input.resourceId}"`,
         403
       )
     }
@@ -1581,8 +1686,9 @@ export class HubStore {
       actorId: ctx.actorId,
       deviceId: ctx.deviceId,
       conversationId: input.conversationId,
+      resourceKind: input.resourceKind,
       resourceId: input.resourceId,
-      summary: `Authorized ${input.resourceKind} access via grant ${matching.grantId}`
+      reasonCode: 'OK'
     })
     return clone(matching)
   }
@@ -1654,7 +1760,7 @@ export class HubStore {
 
     const conversationId = input.conversationId ?? createConversationId(nowMs)
     if (
-      this.doc.conversations.some(
+      this.logState.conversations.some(
         (c) => c.tenantId === tenantId && c.conversationId === conversationId
       )
     ) {
@@ -1677,9 +1783,9 @@ export class HubStore {
     }
 
     const key = convCompositeKey(tenantId, conversationId)
-    this.doc.conversations.push(conv)
-    this.doc.messagesByConversation[key] = []
-    this.doc.minRetainedSeqByConversation[key] = 0
+    this.logState.conversations.push(conv)
+    this.logState.messagesByConversation[key] = []
+    this.logState.minRetainedSeqByConversation[key] = 0
 
     const event = this.appendEvent(
       {
@@ -1701,7 +1807,7 @@ export class HubStore {
       conv
     )
     this.recordIdempotent(ledgerKey, payloadHash, event.eventId, conv, nowMs)
-    this.persist()
+    this.persistAll()
     return { data: clone(conv), event: clone(event), deduplicated: false }
   }
 
@@ -1760,7 +1866,7 @@ export class HubStore {
       },
       conv
     )
-    this.persist()
+    this.persistEventLog()
     return { data: clone(added), event: clone(event), deduplicated: false }
   }
 
@@ -1802,7 +1908,7 @@ export class HubStore {
       },
       conv
     )
-    this.persist()
+    this.persistEventLog()
     return { data: clone(target), event: clone(event), deduplicated: false }
   }
 
@@ -1826,7 +1932,6 @@ export class HubStore {
     }
     const nowMs = this.now()
     target.leftAtMs = nowMs
-    // Immediately terminate active push streams for the removed/departing member!
     this.terminateStreams(
       (s) =>
         s.tenantId === tenantId &&
@@ -1850,12 +1955,12 @@ export class HubStore {
       },
       conv
     )
-    this.persist()
+    this.persistEventLog()
     return { data: clone(target), event: clone(event), deduplicated: false }
   }
 
   // ---------------------------------------------------------------------------
-  // Messages: Post, Edit (OCC + Delete-Wins), Soft-Delete & Offline Mutation
+  // Messages: Post, Edit (CAS + Delete-Wins), Physical Erasure & Offline CAS
   // ---------------------------------------------------------------------------
 
   postMessage(ctx: RequestContext, input: PostMessageInput): MutationResult<HubMessage> {
@@ -1897,7 +2002,7 @@ export class HubStore {
     if (existing) return existing
 
     const key = convCompositeKey(tenantId, input.conversationId)
-    const convMessages = (this.doc.messagesByConversation[key] ??= [])
+    const convMessages = (this.logState.messagesByConversation[key] ??= [])
     if (input.replyToMessageId && !convMessages.some((m) => m.messageId === input.replyToMessageId)) {
       throw new HubError('NOT_FOUND', `replyToMessageId not found: ${input.replyToMessageId}`, 404)
     }
@@ -1908,7 +2013,11 @@ export class HubStore {
     conv.latestSeq += 1
     conv.updatedAtMs = nowMs
     const messageId = createMessageId(nowMs)
+    const contentSlotId = `slot_msg_${generateUuidV7(nowMs)}`
     const contentSha256 = sha256Hex(text)
+
+    // Store raw body strictly in `ErasableContentStore`; `EventLogStore` holds slot ID only!
+    this.stores.content.put(contentSlotId, text)
 
     const event = this.appendEvent(
       {
@@ -1921,6 +2030,7 @@ export class HubStore {
         occurredAtMs: nowMs,
         idempotencyKey: input.idempotencyKey,
         visibility,
+        contentSlotId,
         payload: {
           messageId,
           threadId: input.threadId,
@@ -1928,7 +2038,6 @@ export class HubStore {
           replyToMessageId: input.replyToMessageId,
           authorId: ctx.actorId,
           authorKind: caller.kind,
-          text,
           version: 1,
           contentSha256,
           ...(input.externalRef ? { externalRef: input.externalRef } : {})
@@ -1937,7 +2046,7 @@ export class HubStore {
       conv
     )
 
-    const message: HubMessage = {
+    const record: HubMessageRecord = {
       tenantId,
       messageId,
       conversationId: conv.conversationId,
@@ -1948,7 +2057,7 @@ export class HubStore {
       authorId: ctx.actorId,
       authorKind: caller.kind,
       authorDeviceId: ctx.deviceId,
-      text,
+      currentContentSlotId: contentSlotId,
       version: 1,
       status: 'active',
       visibility,
@@ -1957,7 +2066,7 @@ export class HubStore {
       revisions: [
         {
           version: 1,
-          text,
+          contentSlotId,
           editedBy: ctx.actorId,
           editedAtMs: nowMs,
           deviceId: ctx.deviceId
@@ -1974,10 +2083,11 @@ export class HubStore {
       ...(input.externalRef ? { externalRef: clone(input.externalRef) } : {})
     }
 
-    convMessages.push(message)
-    this.recordIdempotent(ledgerKey, payloadHash, event.eventId, message, nowMs)
-    this.persist()
-    return { data: clone(message), event: clone(event), deduplicated: false }
+    convMessages.push(record)
+    const hydrated = this.hydrateMessage(record)
+    this.recordIdempotent(ledgerKey, payloadHash, event.eventId, hydrated, nowMs)
+    this.persistAll()
+    return { data: hydrated, event: clone(event), deduplicated: false }
   }
 
   editMessage(ctx: RequestContext, input: EditMessageInput): MutationResult<HubMessage> {
@@ -2011,40 +2121,45 @@ export class HubStore {
     if (existing) return existing
 
     const key = convCompositeKey(tenantId, input.conversationId)
-    const convMessages = this.doc.messagesByConversation[key] ?? []
-    const message = convMessages.find((m) => m.messageId === input.messageId)
-    if (!message) {
+    const convMessages = this.logState.messagesByConversation[key] ?? []
+    const record = convMessages.find((m) => m.messageId === input.messageId)
+    if (!record) {
       throw new HubError('NOT_FOUND', `Message not found: ${input.messageId}`, 404)
     }
-    if (message.authorId !== ctx.actorId && caller.role !== 'owner' && caller.role !== 'admin') {
+    if (record.authorId !== ctx.actorId && caller.role !== 'owner' && caller.role !== 'admin') {
       throw new HubError('FORBIDDEN', 'Only author or owner/admin may edit this message', 403)
     }
-    if (message.status === 'deleted') {
+    if (record.status === 'deleted') {
       throw new HubError('DELETED_CONFLICT', 'Cannot edit a deleted message (delete-wins)', 409, {
-        messageId: message.messageId,
-        deletedAtMs: message.deletedAtMs,
-        deletedBy: message.deletedBy
+        messageId: record.messageId,
+        deletedAtMs: record.deletedAtMs,
+        deletedBy: record.deletedBy
       })
     }
-    if (message.version !== input.expectedVersion) {
+    if (record.version !== input.expectedVersion) {
+      const visibleToCaller = canActorSeeVisibility(ctx.actorId, record.visibility)
       throw new HubError(
         'VERSION_CONFLICT',
-        `Version conflict: expected ${input.expectedVersion}, current is ${message.version}`,
+        `Version conflict: expected ${input.expectedVersion}, current is ${record.version}`,
         409,
         {
-          messageId: message.messageId,
+          messageId: record.messageId,
           expectedVersion: input.expectedVersion,
-          currentVersion: message.version,
-          currentText: message.text,
-          updatedAtMs: message.updatedAtMs
+          currentVersion: record.version,
+          ...(visibleToCaller
+            ? { currentText: this.stores.content.get(record.currentContentSlotId) ?? '' }
+            : {}),
+          updatedAtMs: record.updatedAtMs
         }
       )
     }
 
     conv.latestSeq += 1
     conv.updatedAtMs = nowMs
-    const nextVersion = message.version + 1
+    const nextVersion = record.version + 1
+    const contentSlotId = `slot_msg_${generateUuidV7(nowMs)}`
     const contentSha256 = sha256Hex(text)
+    this.stores.content.put(contentSlotId, text)
 
     const event = this.appendEvent(
       {
@@ -2056,34 +2171,35 @@ export class HubStore {
         deviceId: ctx.deviceId,
         occurredAtMs: nowMs,
         idempotencyKey: input.idempotencyKey,
-        visibility: message.visibility,
+        visibility: record.visibility,
+        contentSlotId,
         payload: {
-          messageId: message.messageId,
-          previousVersion: message.version,
+          messageId: record.messageId,
+          previousVersion: record.version,
           version: nextVersion,
-          text,
           contentSha256
         }
       },
       conv
     )
 
-    message.text = text
-    message.version = nextVersion
-    message.updatedAtMs = nowMs
-    message.revisions.push({
+    record.currentContentSlotId = contentSlotId
+    record.version = nextVersion
+    record.updatedAtMs = nowMs
+    record.revisions.push({
       version: nextVersion,
-      text,
+      contentSlotId,
       editedBy: ctx.actorId,
       editedAtMs: nowMs,
       deviceId: ctx.deviceId
     })
-    message.audit.lastEventId = event.eventId
-    message.audit.contentSha256 = contentSha256
+    record.audit.lastEventId = event.eventId
+    record.audit.contentSha256 = contentSha256
 
-    this.recordIdempotent(ledgerKey, payloadHash, event.eventId, message, nowMs)
-    this.persist()
-    return { data: clone(message), event: clone(event), deduplicated: false }
+    const hydrated = this.hydrateMessage(record)
+    this.recordIdempotent(ledgerKey, payloadHash, event.eventId, hydrated, nowMs)
+    this.persistAll()
+    return { data: hydrated, event: clone(event), deduplicated: false }
   }
 
   deleteMessage(ctx: RequestContext, input: DeleteMessageInput): MutationResult<HubMessage> {
@@ -2110,37 +2226,49 @@ export class HubStore {
     if (existing) return existing
 
     const key = convCompositeKey(tenantId, input.conversationId)
-    const convMessages = this.doc.messagesByConversation[key] ?? []
-    const message = convMessages.find((m) => m.messageId === input.messageId)
-    if (!message) {
+    const convMessages = this.logState.messagesByConversation[key] ?? []
+    const record = convMessages.find((m) => m.messageId === input.messageId)
+    if (!record) {
       throw new HubError('NOT_FOUND', `Message not found: ${input.messageId}`, 404)
     }
-    if (message.authorId !== ctx.actorId && caller.role !== 'owner' && caller.role !== 'admin') {
+    if (record.authorId !== ctx.actorId && caller.role !== 'owner' && caller.role !== 'admin') {
       throw new HubError('FORBIDDEN', 'Only author or owner/admin may delete this message', 403)
     }
 
-    if (message.status === 'deleted') {
-      const priorDeleteEvent = this.doc.events.find(
-        (e) => e.eventId === message.audit.lastEventId
+    if (record.status === 'deleted') {
+      const priorDeleteEvent = this.logState.events.find(
+        (e) => e.eventId === record.audit.lastEventId
       )
       return {
-        data: clone(message),
+        data: this.hydrateMessage(record),
         event: priorDeleteEvent
           ? clone(priorDeleteEvent)
           : {
-              eventId: message.audit.lastEventId,
+              eventId: record.audit.lastEventId,
               tenantId,
-              logSeq: this.doc.minRetainedLogSeq,
+              logSeq: this.logState.minRetainedLogSeq,
               conversationId: conv.conversationId,
-              conversationSeq: message.seq,
+              conversationSeq: record.seq,
               type: 'message.deleted',
-              actorId: message.deletedBy ?? ctx.actorId,
+              actorId: record.deletedBy ?? ctx.actorId,
               deviceId: ctx.deviceId,
-              occurredAtMs: message.deletedAtMs ?? nowMs,
-              visibility: clone(message.visibility),
-              payload: { messageId: message.messageId }
+              occurredAtMs: record.deletedAtMs ?? nowMs,
+              visibility: clone(record.visibility),
+              payload: { messageId: record.messageId }
             },
         deduplicated: true
+      }
+    }
+
+    // Physically shred all revision content slots AND any child attachment slots in `ErasableContentStore`!
+    // `EventLogStore` remains append-only with ZERO retained plaintext!
+    for (const rev of record.revisions) {
+      this.stores.content.shred(rev.contentSlotId)
+    }
+    this.stores.content.shred(record.currentContentSlotId)
+    for (const att of this.logState.attachments) {
+      if (att.tenantId === tenantId && att.parentMessageId === record.messageId) {
+        this.stores.content.shred(att.contentSlotId)
       }
     }
 
@@ -2157,9 +2285,9 @@ export class HubStore {
         deviceId: ctx.deviceId,
         occurredAtMs: nowMs,
         idempotencyKey: input.idempotencyKey,
-        visibility: message.visibility,
+        visibility: record.visibility,
         payload: {
-          messageId: message.messageId,
+          messageId: record.messageId,
           deletedBy: ctx.actorId,
           ...(reason ? { reason } : {})
         }
@@ -2167,16 +2295,16 @@ export class HubStore {
       conv
     )
 
-    message.status = 'deleted'
-    message.text = ''
-    message.deletedAtMs = nowMs
-    message.deletedBy = ctx.actorId
-    message.updatedAtMs = nowMs
-    message.revisions = message.revisions.map((rev) => ({ ...rev, text: '' }))
-    message.audit.lastEventId = event.eventId
-    if (reason) message.audit.deletedAuditReason = reason
+    record.status = 'deleted'
+    record.deletedAtMs = nowMs
+    record.deletedBy = ctx.actorId
+    record.updatedAtMs = nowMs
+    record.audit.lastEventId = event.eventId
+    if (reason) record.audit.deletedAuditReason = reason
 
-    this.recordIdempotent(ledgerKey, payloadHash, event.eventId, message, nowMs)
+    const hydrated = this.hydrateMessage(record)
+    this.recordIdempotent(ledgerKey, payloadHash, event.eventId, hydrated, nowMs)
+    this.persistEventLog()
     this.recordAudit({
       action: 'message.deleted',
       outcome: 'allow',
@@ -2184,13 +2312,13 @@ export class HubStore {
       actorId: ctx.actorId,
       deviceId: ctx.deviceId,
       conversationId: conv.conversationId,
-      resourceId: message.messageId,
-      summary: `Soft-deleted message ${message.messageId} (content scrubbed, audit retained)`
+      resourceKind: 'message',
+      resourceId: record.messageId,
+      reasonCode: 'CONTENT_SHREDDED'
     })
-    return { data: clone(message), event: clone(event), deduplicated: false }
+    return { data: hydrated, event: clone(event), deduplicated: false }
   }
 
-  /** RHEA-615 aligned deterministic offline conflict resolver (idempotency + CAS + tombstone-wins). */
   applyOfflineMutation(ctx: RequestContext, mutation: OfflineMessageMutation): OfflineConflictOutcome {
     if (mutation.kind === 'retract') {
       const result = this.deleteMessage(ctx, {
@@ -2219,11 +2347,13 @@ export class HubStore {
         return { status: 'rejected_tombstoned', reason: error.message }
       }
       if (error instanceof HubError && error.code === 'VERSION_CONFLICT') {
+        const serverText =
+          typeof error.details?.['currentText'] === 'string' ? error.details['currentText'] : undefined
         return {
           status: 'conflict_version_mismatch',
           expectedBaseVersion: mutation.baseVersion,
           currentVersion: Number(error.details?.['currentVersion'] ?? 0),
-          serverText: String(error.details?.['currentText'] ?? '')
+          ...(serverText !== undefined ? { serverText } : {})
         }
       }
       throw error
@@ -2236,22 +2366,19 @@ export class HubStore {
 
   private countVisibleEvents(tenantId: string, conversationId: string, actorId: string): number {
     let count = 0
-    for (const event of this.doc.events) {
+    for (const event of this.logState.events) {
       if (event.tenantId !== tenantId || event.conversationId !== conversationId) continue
       if (canActorSeeVisibility(actorId, event.visibility)) count += 1
     }
     return count
   }
 
-  private buildWatermark(
-    conv: HubConversation,
-    ctx: RequestContext
-  ): ConversationReadWatermark {
+  private buildWatermark(conv: HubConversation, ctx: RequestContext): ConversationReadWatermark {
     const key = convCompositeKey(conv.tenantId, conv.conversationId)
-    const visibleMessages = (this.doc.messagesByConversation[key] ?? []).filter((m) =>
+    const visibleMessages = (this.logState.messagesByConversation[key] ?? []).filter((m) =>
       canActorSeeVisibility(ctx.actorId, m.visibility)
     )
-    const cursor = this.doc.cursors.find(
+    const cursor = this.logState.cursors.find(
       (c) =>
         c.tenantId === conv.tenantId &&
         c.deviceId === ctx.deviceId &&
@@ -2299,7 +2426,7 @@ export class HubStore {
 
     const limit = Math.min(MAX_PULL_LIMIT, Math.max(1, Math.floor(options.limit ?? DEFAULT_PULL_LIMIT)))
     const key = convCompositeKey(tenantId, conversationId)
-    const minRetainedSeq = this.doc.minRetainedSeqByConversation[key] ?? 0
+    const minRetainedSeq = this.logState.minRetainedSeqByConversation[key] ?? 0
 
     if (afterInternalSeq < minRetainedSeq) {
       return {
@@ -2326,7 +2453,7 @@ export class HubStore {
     let nextInternalSeq = afterInternalSeq
     let hasMore = false
 
-    for (const event of this.doc.events) {
+    for (const event of this.logState.events) {
       if (event.tenantId !== tenantId || event.conversationId !== conversationId) continue
       if (event.conversationSeq <= afterInternalSeq) continue
 
@@ -2342,7 +2469,7 @@ export class HubStore {
         break
       }
       visiblePos += 1
-      visible.push(projectEventForPrincipal(event, visiblePos))
+      visible.push(this.projectEventForPrincipal(event, visiblePos))
       nextInternalSeq = event.conversationSeq
     }
 
@@ -2386,7 +2513,7 @@ export class HubStore {
     }
     const limit = Math.min(MAX_PULL_LIMIT, Math.max(1, Math.floor(options.limit ?? DEFAULT_PULL_LIMIT)))
 
-    if (afterLogSeq < this.doc.minRetainedLogSeq) {
+    if (afterLogSeq < this.logState.minRetainedLogSeq) {
       return {
         opaqueCursor: sealBoundCursor(
           {
@@ -2396,7 +2523,7 @@ export class HubStore {
             deviceId: ctx.deviceId,
             scope,
             visiblePos,
-            internalSeq: this.doc.latestLogSeq
+            internalSeq: this.logState.latestLogSeq
           },
           this.cursorSecret
         ),
@@ -2408,7 +2535,7 @@ export class HubStore {
 
     const filterConvIds = options.conversationIds ? new Set(options.conversationIds) : null
     const memberConvIds = new Set<string>()
-    for (const conv of this.doc.conversations) {
+    for (const conv of this.logState.conversations) {
       if (conv.tenantId !== tenantId) continue
       if (conv.participants.some((p) => p.participantId === ctx.actorId && p.leftAtMs === undefined)) {
         memberConvIds.add(conv.conversationId)
@@ -2419,7 +2546,7 @@ export class HubStore {
     let nextLogSeq = afterLogSeq
     let hasMore = false
 
-    for (const event of this.doc.events) {
+    for (const event of this.logState.events) {
       if (event.logSeq <= afterLogSeq) continue
       const sameTenant = event.tenantId === tenantId
       const inScope =
@@ -2438,7 +2565,7 @@ export class HubStore {
         break
       }
       visiblePos += 1
-      visible.push(projectEventForPrincipal(event, visiblePos))
+      visible.push(this.projectEventForPrincipal(event, visiblePos))
       nextLogSeq = event.logSeq
     }
 
@@ -2468,9 +2595,9 @@ export class HubStore {
     this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId)
 
     const key = convCompositeKey(tenantId, conversationId)
-    const messages = (this.doc.messagesByConversation[key] ?? [])
+    const messages = (this.logState.messagesByConversation[key] ?? [])
       .filter((msg) => canActorSeeVisibility(ctx.actorId, msg.visibility))
-      .map(clone)
+      .map((msg) => this.hydrateMessage(msg))
 
     const visiblePos = this.countVisibleEvents(tenantId, conversationId, ctx.actorId)
     const resumeCursor = sealBoundCursor(
@@ -2494,13 +2621,12 @@ export class HubStore {
     }
   }
 
-  /** RHEA-615 aligned lightweight conversation list preview (authorize-before-project). */
   listConversationPreviews(ctx: RequestContext): LightweightConversationPreview[] {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
     const previews: LightweightConversationPreview[] = []
 
-    for (const conv of this.doc.conversations) {
+    for (const conv of this.logState.conversations) {
       if (conv.tenantId !== tenantId) continue
       const active = conv.participants.some(
         (p) => p.participantId === ctx.actorId && p.leftAtMs === undefined
@@ -2508,10 +2634,11 @@ export class HubStore {
       if (!active) continue
 
       const key = convCompositeKey(tenantId, conv.conversationId)
-      const visibleMessages = (this.doc.messagesByConversation[key] ?? []).filter(
+      const visibleMessages = (this.logState.messagesByConversation[key] ?? []).filter(
         (m) => m.status === 'active' && canActorSeeVisibility(ctx.actorId, m.visibility)
       )
       const lastVisible = visibleMessages[visibleMessages.length - 1]
+      const lastText = lastVisible ? (this.stores.content.get(lastVisible.currentContentSlotId) ?? '') : undefined
       const watermark = this.buildWatermark(conv, ctx)
 
       previews.push({
@@ -2519,9 +2646,9 @@ export class HubStore {
         kind: conv.kind,
         title: conv.title,
         lastVisibleSeq: visibleMessages.length,
-        ...(lastVisible
+        ...(lastVisible && lastText !== undefined
           ? {
-              lastMessagePreview: lastVisible.text.slice(0, 140),
+              lastMessagePreview: lastText.slice(0, 140),
               lastMessageAuthor: lastVisible.authorId
             }
           : {}),
@@ -2534,7 +2661,6 @@ export class HubStore {
     return previews.sort((a, b) => b.lastActivityAtMs - a.lastActivityAtMs)
   }
 
-  /** RHEA-615 aligned `HubEventStoreContract` adapter scoped to an authenticated principal. */
   createEventStoreContractAdapter(ctx: RequestContext): HubEventStoreContract {
     return {
       readEventsSince: async (request: SyncCursorRequest): Promise<SyncCursorResponse> => {
@@ -2544,7 +2670,7 @@ export class HubStore {
           limit: request.limit
         })
         const tenantId = normalizeTenant(ctx.tenantId)
-        const watermarks = this.doc.conversations
+        const watermarks = this.logState.conversations
           .filter(
             (c) =>
               c.tenantId === tenantId &&
@@ -2582,7 +2708,7 @@ export class HubStore {
         : undefined
     const nowMs = this.now()
 
-    let state = this.doc.cursors.find(
+    let state = this.logState.cursors.find(
       (c) =>
         c.tenantId === tenantId &&
         c.deviceId === ctx.deviceId &&
@@ -2599,7 +2725,7 @@ export class HubStore {
         lastReadSeq: clampedRead ?? 0,
         updatedAtMs: nowMs
       }
-      this.doc.cursors.push(state)
+      this.logState.cursors.push(state)
     } else {
       state.lastAckedSeq = Math.max(state.lastAckedSeq, clampedAck)
       if (clampedRead !== undefined) {
@@ -2626,36 +2752,36 @@ export class HubStore {
       },
       conv
     )
-    this.persist()
+    this.persistEventLog()
     return clone(state)
   }
 
   compactEventsUpTo(upToLogSeq: number): { prunedCount: number; minRetainedLogSeq: number } {
-    const target = Math.min(this.doc.latestLogSeq, Math.max(0, Math.floor(upToLogSeq)))
-    if (target <= this.doc.minRetainedLogSeq) {
-      return { prunedCount: 0, minRetainedLogSeq: this.doc.minRetainedLogSeq }
+    const target = Math.min(this.logState.latestLogSeq, Math.max(0, Math.floor(upToLogSeq)))
+    if (target <= this.logState.minRetainedLogSeq) {
+      return { prunedCount: 0, minRetainedLogSeq: this.logState.minRetainedLogSeq }
     }
 
     let prunedCount = 0
     const kept: HubEvent[] = []
-    for (const event of this.doc.events) {
+    for (const event of this.logState.events) {
       if (event.logSeq <= target) {
         prunedCount += 1
         if (event.conversationId !== '__hub__') {
           const key = convCompositeKey(event.tenantId, event.conversationId)
-          const prev = this.doc.minRetainedSeqByConversation[key] ?? 0
+          const prev = this.logState.minRetainedSeqByConversation[key] ?? 0
           if (event.conversationSeq > prev) {
-            this.doc.minRetainedSeqByConversation[key] = event.conversationSeq
+            this.logState.minRetainedSeqByConversation[key] = event.conversationSeq
           }
         }
       } else {
         kept.push(event)
       }
     }
-    this.doc.events = kept
-    this.doc.minRetainedLogSeq = target
-    this.persist()
-    return { prunedCount, minRetainedLogSeq: this.doc.minRetainedLogSeq }
+    this.logState.events = kept
+    this.logState.minRetainedLogSeq = target
+    this.persistEventLog()
+    return { prunedCount, minRetainedLogSeq: this.logState.minRetainedLogSeq }
   }
 
   getStats(): {
@@ -2668,12 +2794,12 @@ export class HubStore {
     activeStreamCount: number
   } {
     return {
-      latestLogSeq: this.doc.latestLogSeq,
-      minRetainedLogSeq: this.doc.minRetainedLogSeq,
-      conversationCount: this.doc.conversations.length,
-      retainedEventCount: this.doc.events.length,
-      deviceCount: this.doc.devices.length,
-      auditEntryCount: this.doc.auditLog.length,
+      latestLogSeq: this.logState.latestLogSeq,
+      minRetainedLogSeq: this.logState.minRetainedLogSeq,
+      conversationCount: this.logState.conversations.length,
+      retainedEventCount: this.logState.events.length,
+      deviceCount: this.secState.devices.length,
+      auditEntryCount: this.secState.auditLog.length,
       activeStreamCount: this.activeStreams.size
     }
   }
