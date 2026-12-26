@@ -373,9 +373,13 @@ describe('collaboration room failure and stall recovery (#128)', () => {
     await retryRoomBrief('room-stall')
     expect(connectAccount).toHaveBeenCalledExactlyOnceWith('acc_hark-a')
     expect(calls).toEqual(['acc_hark-a', 'acc_hark-a'])
-    expect(useRooms.getState().rooms[0]?.messages.at(-2)?.text).toContain('@steel.slaloms-5f@icloud.com 你们能做什么')
-    expect(useRooms.getState().rooms[0]?.messages.at(-1)?.text).toBe('[FINAL]\n已恢复')
-    expect(useRooms.getState().rooms[0]?.finalId).toBe(useRooms.getState().rooms[0]?.messages.at(-1)?.id)
+    const retried = useRooms.getState().rooms[0]!
+    expect(retried.messages.filter((m) => !m.authorBotId && m.author === 'User').map((m) => m.text)).toEqual(['你们能做什么'])
+    expect(retried.brief).toBe('你们能做什么')
+    expect(retried.messages.at(-1)?.text).toBe('[FINAL]\n已恢复')
+    expect(retried.finalId).toBe(retried.messages.at(-1)?.id)
+    expect(deriveRoomTasks(retried).counts.open).toBe(0)
+    expect(deriveRoomTasks(retried).isFinal).toBe(true)
   })
 
   it('matches room failure notices to exact member names, preferring longer names', () => {

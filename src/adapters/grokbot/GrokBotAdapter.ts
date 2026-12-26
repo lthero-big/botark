@@ -22,6 +22,30 @@ import {
   type Unsubscribe
 } from '../types'
 
+const GROK_DEFAULT_SESSION_PREFIX = 'grok-default:'
+
+export function grokDefaultSessionId(agentId: string): string {
+  return `${GROK_DEFAULT_SESSION_PREFIX}${agentId}`
+}
+
+export function isSyntheticGrokSessionId(sessionId?: string): boolean {
+  return typeof sessionId === 'string' && sessionId.startsWith(GROK_DEFAULT_SESSION_PREFIX)
+}
+
+export function toGrokWireSessionId(sessionId?: string): string {
+  if (!sessionId || isSyntheticGrokSessionId(sessionId)) return ''
+  return sessionId
+}
+
+function extractGrokSessionId(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  const root = payload as Record<string, unknown>
+  const raw = root['sessionId'] ?? root['session_id']
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return trimmed || undefined
+}
+
 function mapAgent(raw: Record<string, unknown>): GrokAgentSummary {
   return {
     id: String(raw['agentId'] ?? raw['agent_id'] ?? raw['legacyAgentId'] ?? raw['id'] ?? ''),
@@ -587,7 +611,7 @@ export class GrokBotAdapter implements PlatformAdapter {
     }
 
     const messageId = createId('tNu')
-    const sessionId = message.sessionId ?? ''
+    const wireSessionId = toGrokWireSessionId(message.sessionId)
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
 
     this.setStatus(message.accountId, 'busy')
@@ -609,7 +633,7 @@ export class GrokBotAdapter implements PlatformAdapter {
         try {
           const watchState = await invokeGrokRpc({
             op: 'ensureWatch', accountId: message.accountId, timeZone,
-            targets: [{ agentId, sessionId, conversationId: message.conversationId }]
+            targets: [{ agentId, sessionId: wireSessionId, conversationId: message.conversationId }]
           }, signal) as { watermark?: unknown } | undefined
           if (typeof watchState?.watermark === 'string' && watchState.watermark) {
             afterSeq = watchState.watermark
@@ -622,7 +646,7 @@ export class GrokBotAdapter implements PlatformAdapter {
         try {
           afterSeq = maxUpdatedSeq(await call({
             accountId: message.accountId, timeZone, op: 'listTranscriptEntries', agentId,
-            sessionId, limit: 5, watermarkOnly: true
+            sessionId: wireSessionId, limit: 5, watermarkOnly: true
           }))
         } catch {
           signal.throwIfAborted()
@@ -633,11 +657,18 @@ export class GrokBotAdapter implements PlatformAdapter {
       const attachments = message.attachments?.flatMap((a) => a.dataBase64 ? [{
         name: a.name, mimeType: a.mimeType, dataBase64: a.dataBase64, size: a.size
       }] : [])
-      await call({
+      const sendRes = await call({
         accountId: message.accountId, timeZone, op: 'sendUserMessage', agentId, messageId,
-        text: message.text, sessionId, machineId: auth.machineId, sentAtMs,
+        text: message.text, sessionId: wireSessionId, machineId: auth.machineId, sentAtMs,
         replyToId: message.replyToId, replyQuote: message.replyQuote, attachments
       })
+      const responseSessionId = extractGrokSessionId(sendRes)
+      const realSessionId = responseSessionId ?? (wireSessionId || undefined)
+      const receiptSessionId =
+        realSessionId ??
+        (message.conversationId.startsWith('room-turn-') || isSyntheticGrokSessionId(message.sessionId)
+          ? grokDefaultSessionId(agentId)
+          : undefined)
       const acceptedAt = Date.now()
       message.onAccepted?.()
 
@@ -645,7 +676,7 @@ export class GrokBotAdapter implements PlatformAdapter {
       let bubbles: Bubble[] = []
       let replyAnchor = messageId
       const watched = await call({
-        accountId: message.accountId, timeZone, op: 'watchUntilReply', agentId, sessionId,
+        accountId: message.accountId, timeZone, op: 'watchUntilReply', agentId, sessionId: wireSessionId,
         conversationId: message.conversationId, afterUpdatedSeq: afterSeq, afterMessageId: messageId,
         timeoutMs: 600_000
       }).catch((error) => {
@@ -665,7 +696,7 @@ export class GrokBotAdapter implements PlatformAdapter {
       for (let attempt = 0; bubbles.length === 0 && attempt < 15; attempt++) {
         if (attempt > 0) await sleep(1000, signal)
         try {
-          const history = await call({ accountId: message.accountId, timeZone, op: 'listTranscriptEntries', agentId, sessionId, limit: 40 })
+          const history = await call({ accountId: message.accountId, timeZone, op: 'listTranscriptEntries', agentId, sessionId: wireSessionId, limit: 40 })
           const reply = findTranscriptReply(history, replyAnchor) ??
             (replyAnchor === messageId ? undefined : findTranscriptReply(history, messageId))
           if (reply) bubbles = [{
@@ -686,12 +717,17 @@ export class GrokBotAdapter implements PlatformAdapter {
             ...bubble,
             id: replyId ? (replyId.startsWith('grok_') ? replyId : `grok_${replyId}`) : createId('msg'),
             conversationId: message.conversationId, accountId: message.accountId, agentId,
-            sessionId: sessionId || undefined, createdAt: Date.now()
+            sessionId: realSessionId, createdAt: Date.now()
           }
         })
       }
       this.setStatus(message.accountId, 'online')
-      return { messageId, acceptedAt, ...(bubbles.length ? {} : { noReply: true }) }
+      return {
+        messageId,
+        acceptedAt,
+        ...(receiptSessionId ? { sessionId: receiptSessionId } : {}),
+        ...(bubbles.length ? {} : { noReply: true })
+      }
     } catch (error) {
       if (message.signal?.aborted) {
         if (getGrokAuth(message.accountId)?.signedIn) this.setStatus(message.accountId, 'online')
@@ -748,7 +784,7 @@ export class GrokBotAdapter implements PlatformAdapter {
       agentId,
       entryId,
       value,
-      sessionId: args.sessionId ?? ''
+      sessionId: toGrokWireSessionId(args.sessionId)
     })
   }
 
@@ -800,7 +836,7 @@ export class GrokBotAdapter implements PlatformAdapter {
     const requestId = String(raw['requestId'] ?? raw['request_id'] ?? approvalId)
     const entryId = typeof raw['entryId'] === 'string' ? raw['entryId'] : undefined
     const cardVersion = typeof raw['cardVersion'] === 'number' ? raw['cardVersion'] : undefined
-    const sessionId = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : ''
+    const sessionId = toGrokWireSessionId(typeof raw['sessionId'] === 'string' ? raw['sessionId'] : '')
 
     if (!agentId && kind !== 'messaging-card') {
       throw new AdapterError('unknown-account', 'No agent for approval.')
