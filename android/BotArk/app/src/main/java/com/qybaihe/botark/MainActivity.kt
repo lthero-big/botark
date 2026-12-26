@@ -407,7 +407,7 @@ private fun BotArkRoot(
         } else {
             when (currentTab) {
                 MainTab.CHATS -> BotListScreen(
-                    hasHub = hasSavedHub(),
+                    hasHub = if (state.snapshot.bots.isEmpty()) hasSavedHub() else null,
                     onEntry = { entry ->
                         expandHub = entry.expandHub
                         showScanner = entry.showScanner

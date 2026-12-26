@@ -23,6 +23,13 @@ object UiText {
     val isEnglish: Boolean get() = language == AppLanguage.EN
 
     internal val plain: Map<String, String> = mapOf(
+        "连接你的独立 Hub" to "独立 Hub に接続",
+        "暂无本地 Bot" to "ローカル Bot はありません",
+        "在自选 Hub 与多位 Bot 好友私聊、群聊，无需电脑。" to "お好きな Hub で複数の Bot と個別・グループチャット。PC は不要です。",
+        "连接独立 Hub" to "独立 Hub に接続する",
+        "打开 Hub 会话与连接" to "Hub の会話と接続を開く",
+        "扫码同步旧桌面（兼容模式）" to "旧デスクトップと QR 同期（互換モード）",
+        "或直接添加独立智能体" to "または単独のエージェントを追加",
         "AES-256 密钥长度应为 32 字节" to "AES-256 の鍵長は 32 バイトである必要があります",
         "API Key 无效" to "API Key が無効です",
         "API Key（可选）" to "API Key（任意）",
@@ -376,6 +383,13 @@ object UiText {
 
 
     internal val koreanPlain: Map<String, String> = mapOf(
+        "连接你的独立 Hub" to "독립 Hub 연결",
+        "暂无本地 Bot" to "로컬 Bot이 없습니다",
+        "在自选 Hub 与多位 Bot 好友私聊、群聊，无需电脑。" to "선택한 Hub에서 여러 Bot과 개인 및 그룹 채팅을 시작하세요. PC가 필요 없습니다.",
+        "连接独立 Hub" to "독립 Hub에 연결",
+        "打开 Hub 会话与连接" to "Hub 채팅 및 연결 열기",
+        "扫码同步旧桌面（兼容模式）" to "이전 데스크톱 QR 동기화(호환 모드)",
+        "或直接添加独立智能体" to "또는 독립 에이전트 추가",
         "AES-256 密钥长度应为 32 字节" to "AES-256 키 길이는 32바이트여야 해요",
         "API Key 无效" to "API 키가 올바르지 않아요",
         "API Key（可选）" to "API 키(선택 사항)",
@@ -725,6 +739,13 @@ object UiText {
     )
 
     internal val englishPlain: Map<String, String> = mapOf(
+        "连接你的独立 Hub" to "Connect to your Hub",
+        "暂无本地 Bot" to "No local bots yet",
+        "在自选 Hub 与多位 Bot 好友私聊、群聊，无需电脑。" to "Chat with bots individually or in groups on your chosen Hub. No desktop required.",
+        "连接独立 Hub" to "Connect to an independent Hub",
+        "打开 Hub 会话与连接" to "Open Hub chats and connections",
+        "扫码同步旧桌面（兼容模式）" to "Scan to sync with a legacy desktop",
+        "或直接添加独立智能体" to "Or add a standalone agent",
         "AES-256 密钥长度应为 32 字节" to "AES-256 key must be 32 bytes",
         "API Key 无效" to "Invalid API key",
         "API Key（可选）" to "API Key (optional)",

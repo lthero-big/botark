@@ -70,7 +70,10 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
     val context = LocalContext.current.applicationContext
     val vault = remember { SecureVault(context) }
     var expanded by remember { mutableStateOf(initiallyExpanded) }
-    var clients by remember { mutableStateOf(if (initiallyExpanded) HubDirectory.load(vault) else emptyList()) }
+    var clients by remember { mutableStateOf(emptyList<HubClient>()) }
+    LaunchedEffect(expanded) {
+        if (expanded) clients = withContext(Dispatchers.IO) { HubDirectory.load(vault) }
+    }
     var selected by remember { mutableStateOf<HubClient?>(null) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
@@ -110,7 +113,6 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         OutlinedButton(enabled = !busy, onClick = {
-            clients = HubDirectory.load(vault)
             expanded = !expanded
             if (!expanded) select(null)
         }) { Text(if (expanded) "收起 Hub" else "独立 Hub · 会话与连接") }
