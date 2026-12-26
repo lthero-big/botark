@@ -78,6 +78,8 @@ import com.qybaihe.botark.ui.screens.SyncSettingsScreen
 import com.qybaihe.botark.ui.theme.ArkColors
 import com.qybaihe.botark.ui.theme.ArkMonoFamily
 import com.qybaihe.botark.ui.theme.ArkSansFamily
+import androidx.compose.ui.tooling.preview.Preview
+import com.qybaihe.botark.viewmodel.BotArkUiState
 import com.qybaihe.botark.ui.theme.BotArkTheme
 import com.qybaihe.botark.viewmodel.BotArkViewModel
 
@@ -86,6 +88,11 @@ enum class MainTab(val label: String, val icon: ImageVector) {
     ROOMS(tr("协作群"), Icons.Rounded.Groups),
     APPROVALS(tr("审批"), Icons.Rounded.VerifiedUser),
     SYNC(tr("同步"), Icons.Rounded.Sensors)
+}
+
+enum class ChatEntry(val tab: MainTab, val expandHub: Boolean, val showScanner: Boolean) {
+    HUB(MainTab.SYNC, expandHub = true, showScanner = false),
+    LEGACY_SCAN(MainTab.CHATS, expandHub = false, showScanner = true)
 }
 
 class MainActivity : ComponentActivity() {
@@ -309,6 +316,7 @@ private fun BotArkRoot(
             } }
         )
     }
+    var expandHub by remember { mutableStateOf(false) }
     var currentTab by remember { mutableStateOf(MainTab.CHATS) }
     var activeBotId by remember { mutableStateOf<String?>(null) }
     var activeRoomId by remember { mutableStateOf<String?>(null) }
@@ -399,6 +407,12 @@ private fun BotArkRoot(
         } else {
             when (currentTab) {
                 MainTab.CHATS -> BotListScreen(
+                    hasHub = if (state.snapshot.bots.isEmpty()) hasSavedHub() else null,
+                    onEntry = { entry ->
+                        expandHub = entry.expandHub
+                        showScanner = entry.showScanner
+                        currentTab = entry.tab
+                    },
                     state = state,
                     onOpenBot = { activeBotId = it },
                     onOpenScanner = { showScanner = true },
@@ -432,6 +446,7 @@ private fun BotArkRoot(
                     onSubmitSecret = { decision, option, value, scope -> viewModel.decideDecision(decision, option, value, scope) }
                 )
                 MainTab.SYNC -> SyncSettingsScreen(
+                    expandHub = expandHub,
                     state = state,
                     onOpenScanner = { showScanner = true },
                     onReconnect = { viewModel.reconnectDesktop() },
@@ -458,6 +473,7 @@ private fun BotArkRoot(
                 onSelect = { tab ->
                     activeBotId = null
                     activeRoomId = null
+                    expandHub = false
                     currentTab = tab
                 }
             )
@@ -601,6 +617,33 @@ private fun FloatingObsidianDock(
                         maxLines = 1
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun hasSavedHub(): Boolean? {
+    val context = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    return androidx.compose.runtime.produceState<Boolean?>(null, context) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.qybaihe.botark.service.SecureVault(context).prefs.all.keys.any { it.startsWith("hub:") }
+        }
+    }.value
+}
+
+@Preview(widthDp = 375, heightDp = 812, locale = "zh")
+@Preview(widthDp = 390, heightDp = 844, locale = "zh")
+@Composable
+private fun FirstLaunchPreview() {
+    BotArkTheme(darkTheme = false) {
+        Box(Modifier.fillMaxSize()) {
+            BotListScreen(
+                hasHub = false, onEntry = {}, state = BotArkUiState(), onOpenBot = {},
+                onOpenScanner = {}, onOpenAddPicker = {}, onPickPlatform = {}, onReconnect = {}
+            )
+            Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)) {
+                FloatingObsidianDock(MainTab.CHATS, 0) {}
             }
         }
     }
