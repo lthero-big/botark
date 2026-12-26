@@ -87,7 +87,7 @@ internal fun HubPanel() {
         scope.launch {
             try {
                 notice = withContext(Dispatchers.IO) { work() }
-                online = !probeOnly && client.state.grant != null && !client.state.blocked
+                online = (!probeOnly || online) && client.state.grant != null && !client.state.blocked
             } catch (_: Revoked) {
                 online = false
                 notice = "设备授权已撤销，已清除该 Hub 的本机数据。"
@@ -114,7 +114,7 @@ internal fun HubPanel() {
             val p = target.state.profile
             TextButton(enabled = !busy, onClick = {
                 if (selected == null) select(target) else confirm = { select(target) }
-            }) { Text("${p.displayName} · ${p.accountId} · 待发 ${target.state.queue.size}") }
+            }) { Text("${p.displayName} · ${p.hubId} · ${p.accountId} · 待发 ${target.state.queue.size}") }
         }
         val current = selected
         if (current == null) {
@@ -124,7 +124,7 @@ internal fun HubPanel() {
             var id by remember { mutableStateOf("") }
             var account by remember { mutableStateOf("") }
             var url by remember { mutableStateOf("") }
-            OutlinedTextField(name, { name = it }, label = { Text("名称") })
+            OutlinedTextField(name, { name = it }, label = { Text("账号别名") })
             OutlinedTextField(id, { id = it }, label = { Text("Hub ID") })
             OutlinedTextField(account, { account = it }, label = { Text("账号 ID") })
             OutlinedTextField(url, { url = it }, label = { Text("HTTPS 地址") })
@@ -158,30 +158,23 @@ internal fun HubPanel() {
                     }
                 }) { Text("删除本机配置") }
             }
-            var workspace by remember { mutableStateOf(state.profile.workspace.orEmpty()) }
-            var changeSpace by remember { mutableStateOf(false) }
-            Text("本机通讯策略 · " + (state.profile.workspace ?: "隔离账号"))
-            Text("当前 Hub 原型没有跨账号授权接口。共享意愿只在本机保存，不会授予远端权限。")
-            OutlinedTextField(workspace, { workspace = it }, label = { Text("协作空间 ID（留空退出）") })
-            TextButton(enabled = !busy, onClick = { changeSpace = true }) { Text("更改通讯策略") }
-            if (changeSpace) AlertDialog(onDismissRequest = { changeSpace = false },
-                title = { Text("确认修改本机可见性？") },
-                text = { Text("退出会撤销本机共享意愿。已有服务端权限需在原平台撤销。不会迁移聊天记录。") },
-                confirmButton = { TextButton(onClick = {
-                    changeSpace = false
-                    run(current, probeOnly = true) {
-                        current.setWorkspace(workspace.trim().ifBlank { null })
-                        "本机策略已更新"
-                    }
-                }) { Text("确认") } },
-                dismissButton = { TextButton(onClick = { changeSpace = false }) { Text("取消") } })
+            WorkspacePanel(current, clients, state, busy) { work ->
+                run(current, probeOnly = true, work = work)
+            }
             if (state.grant == null) {
                 OutlinedTextField(ticket, { ticket = it }, singleLine = true,
                     visualTransformation = PasswordVisualTransformation(), label = { Text("一次性配对码") })
+                Text("配对将向支持协作的 Hub 提交已选通讯范围。请先核对账号和空间。")
                 Button(enabled = !busy && ticket.isNotBlank(), onClick = {
                     val code = ticket
                     ticket = ""
-                    run(current) { current.pair(code); current.sync(); "已配对" }
+                    run(current) {
+                        current.pair(code)
+                        val policy = current.state.profile
+                        val applied = current.setWorkspace(policy.workspace, policy.denied)
+                        current.sync()
+                        if (applied) "已配对，Hub 已确认通讯范围" else "已配对，跨账号通讯关闭"
+                    }
                 }) { Text("验证并配对") }
             } else {
                 fun sync() = run(current) {

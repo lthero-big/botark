@@ -17,7 +17,8 @@ internal fun versionNumber(value: String): Long {
 }
 
 @Serializable internal data class HubProfile(val hubId: String, val accountId: String,
-    val displayName: String, val endpointUrl: String, val workspace: String? = null) {
+    val displayName: String, val endpointUrl: String, val workspace: String? = null,
+    val denied: Set<ContactAction> = emptySet(), val revision: String = "") {
     init {
         require(listOf(hubId, accountId).all { it.matches(Regex("[a-zA-Z0-9_.@-]{1,128}")) })
         require(workspace == null || workspace.matches(Regex("[a-zA-Z0-9_.-]{1,128}")))
@@ -32,7 +33,7 @@ internal fun versionNumber(value: String): Long {
 @Serializable internal data class HubState(
     val profile: HubProfile, val grant: Grant? = null, val queue: List<Pending> = emptyList(),
     val previews: JsonArray = JsonArray(emptyList()), val history: Map<String, JsonObject> = emptyMap(),
-    val cachedAt: Long = 0, val blocked: Boolean = false
+    val cachedAt: Long = 0, val blocked: Boolean = false, val appliedRevision: String? = null
 )
 
 internal class Revoked : IOException()
@@ -71,6 +72,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     private val now: () -> Long = System::currentTimeMillis, private val persist: (HubState) -> Unit) {
     @Volatile var state = initial
         private set
+    @Volatile var supportsWorkspace = false
+        private set
     private val profile get() = state.profile
     private fun save(next: HubState) {
         persist(next)
@@ -87,11 +90,14 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     @Synchronized fun probe(): String {
         val start = now()
+        supportsWorkspace = false
         val hello = call("health")
         val protocol = hello["protocolVersion"]?.jsonPrimitive?.content
         val minimum = hello["minClientVersion"]?.jsonPrimitive?.content
         val compatible = protocol == PROTOCOL && hello["hubId"]?.jsonPrimitive?.content == profile.hubId &&
             minimum != null && runCatching { versionNumber(minimum) <= versionNumber(version) }.getOrDefault(false)
+        supportsWorkspace = compatible && (hello["capabilities"] as? JsonArray)
+            ?.contains(JsonPrimitive(WORKSPACE_CAPABILITY)) == true
         val blocked = !compatible
         if (state.blocked != blocked) save(state.copy(blocked = blocked))
         return "${protocol ?: "未知协议"} · ${now() - start} ms" +
@@ -113,8 +119,47 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         save(state.copy(profile = profile.copy(displayName = name)))
     }
 
-    @Synchronized fun setWorkspace(workspace: String?) {
-        save(state.copy(profile = state.profile.copy(workspace = workspace)))
+    // Apply restrictions locally before attempting a remote change. Expansions require an ACK.
+    @Synchronized fun setWorkspace(workspace: String?, denied: Set<ContactAction> = emptySet()): Boolean {
+        val updated = profile.copy(workspace = workspace, denied = denied,
+            revision = UUID.randomUUID().toString())
+        save(state.copy(profile = updated, appliedRevision = null))
+        if (state.grant == null) return false
+        probe()
+        if (!supportsWorkspace) return false
+        val response = call("workspace/membership", token(), buildJsonObject {
+            put("workspaceMode", if (workspace == null) "isolated_account" else "shared_workspace")
+            workspace?.let { put("workspaceId", it) }
+            put("revision", updated.revision)
+            put("denied", Json.encodeToJsonElement(denied))
+        }, updated.revision)
+        check(response.field("revision") == updated.revision && response.field("accountId") == profile.accountId)
+        save(state.copy(appliedRevision = updated.revision))
+        return true
+    }
+
+    @Synchronized fun contacts(peers: List<HubClient>): List<Contact> {
+        if (profile.workspace == null || state.appliedRevision != profile.revision ||
+            ContactAction.DIRECTORY in profile.denied) return emptyList()
+        probe()
+        if (!supportsWorkspace) return emptyList()
+        val grants = call("workspace/contacts", token()).getValue("grants").jsonArray
+        require(grants.size <= 1000)
+        val directory = state.directory(peers.map { it.state },
+            grants.map { Json.decodeFromJsonElement<ContactGrant>(it) }, now())
+        require(directory.distinctBy { it.grant.source to it.grant.target }.size == directory.size)
+        return directory
+    }
+
+    @Synchronized fun dispatch(peers: List<HubClient>, selected: Contact, action: ContactAction,
+        input: String, requestId: String): String {
+        require(requestId.isNotBlank())
+        val fresh = contacts(peers).singleOrNull { it == selected } ?: error("Authorization changed")
+        val body = fresh.command(action, input)
+        val reply = call("workspace/actions", token(), body, requestId)
+        check(reply.field("requestId") == requestId && reply["target"] == body["target"] &&
+            reply["source"] == body["source"] && reply.field("action") == action.name)
+        return reply.field("status").also { check(it in setOf("accepted", "completed")) }
     }
 
     @Synchronized fun pair(ticket: String) {

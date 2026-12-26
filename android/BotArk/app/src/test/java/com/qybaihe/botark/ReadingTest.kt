@@ -5,6 +5,7 @@ import com.qybaihe.botark.ui.components.renderMarkdown
 import com.qybaihe.botark.ui.screens.*
 import org.junit.Assert.*
 import org.junit.Test
+import com.qybaihe.botark.service.*
 
 class ReadingTest {
     @Test fun sameNameAcrossAccountsAndHubs() {
@@ -26,7 +27,7 @@ class ReadingTest {
         val second = first.copy(accountId = "b")
         val a = BotRoute("hub", "grok", "a", "news")
         val b = a.copy(account = "b")
-        val grant = ContactGrant(a, b, "team", ContactAction.entries.toSet())
+        val grant = ContactGrant(a, b, "team", ContactAction.entries.toSet(), "grant", Long.MAX_VALUE, "Daily", "Daily", first.revision, second.revision)
         for (action in ContactAction.entries) {
             assertTrue(mayContact(first, second, a, b, action, grant))
             assertFalse(mayContact(first, second, a, b, action, null))

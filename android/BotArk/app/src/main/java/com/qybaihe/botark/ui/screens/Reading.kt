@@ -6,13 +6,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import com.qybaihe.botark.model.*
 import com.qybaihe.botark.service.SecureVault
+import com.qybaihe.botark.service.BotRoute
 import com.qybaihe.botark.viewmodel.BotArkUiState
-
-internal data class BotRoute(val hub: String, val provider: String, val account: String, val bot: String) {
-    val key get() = listOf(hub, provider, account, bot).joinToString("") { "${it.length}:$it" }
-    fun accepts(message: SyncedMessage) = message.botId == bot &&
-        (message.accountId.isBlank() || message.accountId == account)
-}
 
 internal fun BotArkUiState.route(bot: SyncedBot) = BotRoute(
     if (bot.isStandaloneWeb || bot.id.startsWith("bot_and_")) "local" else pairedDesktop?.fingerprint ?: "offline",
@@ -67,19 +62,3 @@ internal fun expandedByDefault(length: Int, limit: Int, auto: Boolean, override:
         }) { Text("保存别名") }
     }
 }
-
-// This local policy can only narrow an authenticated Hub directory grant.
-internal enum class ContactAction { DIRECTORY, GROUP, DELEGATE }
-internal data class ContactGrant(val source: BotRoute, val target: BotRoute,
-    val workspace: String, val actions: Set<ContactAction>)
-
-internal fun mayContact(
-    source: com.qybaihe.botark.service.HubProfile,
-    target: com.qybaihe.botark.service.HubProfile,
-    from: BotRoute, to: BotRoute, action: ContactAction, grant: ContactGrant?
-): Boolean = source.workspace != null && source.workspace == target.workspace &&
-    source.hubId == target.hubId && source.endpointUrl == target.endpointUrl &&
-    from.hub == source.hubId && to.hub == target.hubId &&
-    from.account == source.accountId && to.account == target.accountId &&
-    grant != null && grant.source == from && grant.target == to &&
-    grant.workspace == source.workspace && action in grant.actions
