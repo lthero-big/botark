@@ -63,6 +63,7 @@ import com.qybaihe.botark.viewmodel.BotArkUiState
 
 @Composable
 fun SyncSettingsScreen(
+    expandHub: Boolean,
     state: BotArkUiState,
     onOpenScanner: () -> Unit,
     onReconnect: () -> Unit,
@@ -118,7 +119,7 @@ fun SyncSettingsScreen(
             )
             Spacer(Modifier.weight(1f))
             Text(
-                text = "ZERO-SERVER",
+                text = buildLabel(),
                 fontSize = 10.sp,
                 fontFamily = ArkMonoFamily,
                 color = palette.textSecondary,
@@ -137,7 +138,7 @@ fun SyncSettingsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 92.dp)
         ) {
-            HubPanel()
+            HubPanel(initiallyExpanded = expandHub)
             UpdatePanel()
             ReadingSettings(state)
             // Signature Obsidian Hardware Bridge Hero Card

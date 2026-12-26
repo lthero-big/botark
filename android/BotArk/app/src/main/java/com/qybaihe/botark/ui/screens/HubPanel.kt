@@ -66,11 +66,11 @@ internal object HubDirectory {
 }
 
 @Composable
-internal fun HubPanel() {
+internal fun HubPanel(initiallyExpanded: Boolean) {
     val context = LocalContext.current.applicationContext
     val vault = remember { SecureVault(context) }
-    var expanded by remember { mutableStateOf(false) }
-    var clients by remember { mutableStateOf(emptyList<HubClient>()) }
+    var expanded by remember { mutableStateOf(initiallyExpanded) }
+    var clients by remember { mutableStateOf(if (initiallyExpanded) HubDirectory.load(vault) else emptyList()) }
     var selected by remember { mutableStateOf<HubClient?>(null) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }

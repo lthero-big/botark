@@ -67,6 +67,15 @@ if (releaseTasksRequested && !hasUploadKeystore) {
     )
 }
 
+val repository = packageJsonFile.parentFile
+val gitSha = if (repository.resolve(".git").exists()) {
+    providers.exec {
+        workingDir(repository)
+        commandLine("git", "rev-parse", "--short", "HEAD")
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim().ifEmpty { "unknown" }
+} else "unknown"
+
 android {
     namespace = "com.qybaihe.botark"
     compileSdk = 35
@@ -81,6 +90,7 @@ android {
         targetSdk = 35
         versionCode = packageVersionCode
         versionName = packageVersionName
+        buildConfigField("String", "GIT_SHA", "\"$gitSha\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

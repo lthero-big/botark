@@ -31,6 +31,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.heightIn
+import com.qybaihe.botark.BuildConfig
+import com.qybaihe.botark.ChatEntry
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -74,6 +79,8 @@ import java.util.Locale
 
 @Composable
 fun BotListScreen(
+    hasHub: Boolean?,
+    onEntry: (ChatEntry) -> Unit,
     state: BotArkUiState,
     onOpenBot: (String) -> Unit,
     onOpenScanner: () -> Unit,
@@ -157,29 +164,34 @@ fun BotListScreen(
                         modifier = Modifier.size(16.dp)
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .shadow(6.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.18f))
-                        .clip(CircleShape)
-                        .background(palette.ink)
-                        .clickable(onClick = onOpenScanner)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.QrCodeScanner,
-                        contentDescription = tr("扫码配对"),
-                        tint = palette.onInk,
-                        modifier = Modifier.size(16.dp)
-                    )
+                if (state.snapshot.bots.isNotEmpty()) {
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .shadow(6.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.18f))
+                            .clip(CircleShape)
+                            .background(palette.ink)
+                            .clickable(onClick = onOpenScanner)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCodeScanner,
+                            contentDescription = tr("扫码配对"),
+                            tint = palette.onInk,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
 
             if (state.snapshot.bots.isEmpty()) {
+                if (hasHub == null) return@Column
                 SignatureOnboarding(
+                    firstLaunch = isFirstLaunch(state, hasHub),
+                    onConnectHub = { onEntry(ChatEntry.HUB) },
                     onPickPlatform = onPickPlatform,
-                    onOpenScanner = onOpenScanner
+                    onOpenScanner = { onEntry(ChatEntry.LEGACY_SCAN) }
                 )
             } else {
                 val filtered = state.snapshot.bots.filter { bot ->
@@ -341,6 +353,8 @@ private fun InlineConnectionChip(
 
 @Composable
 private fun SignatureOnboarding(
+    firstLaunch: Boolean,
+    onConnectHub: () -> Unit,
     onPickPlatform: (PlatformId) -> Unit,
     onOpenScanner: () -> Unit
 ) {
@@ -426,65 +440,46 @@ private fun SignatureOnboarding(
         }
 
         Text(
-            text = tr("你的随身 AI 方舟"),
+            text = if (firstLaunch) tr("连接你的独立 Hub") else tr("暂无本地 Bot"),
             fontSize = 21.sp,
             fontFamily = ArkSansFamily,
             fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.5).sp,
             color = palette.textPrimary
         )
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
-            text = tr("选一个平台直接开用 · 无需电脑"),
-            fontSize = 12.5.sp,
+            text = tr("在自选 Hub 与多位 Bot 好友私聊、群聊，无需电脑。"),
+            fontSize = 13.sp,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             color = palette.textSecondary
         )
-
-        // Instant 2x3 Interactive Platform Picker Grid right on Launch!
         Spacer(Modifier.height(18.dp))
-        PlatformPickerGrid(onPickPlatform = onPickPlatform)
-
-        Spacer(Modifier.height(16.dp))
-
-        // Tactile Obsidian capsule button for Zero-Server Desktop QR Sync
-        Row(
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(46.dp)
-                .shadow(12.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.2f))
-                .clip(CircleShape)
-                .background(palette.ink)
-                .clickable(onClick = onOpenScanner)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.QrCodeScanner,
-                contentDescription = null,
-                tint = palette.onInk,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = tr("扫码同步电脑端（零服务器）"),
-                fontSize = 13.5.sp,
-                fontFamily = ArkSansFamily,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.onInk
-            )
+        Button(onClick = onConnectHub, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            Text(if (firstLaunch) tr("连接独立 Hub") else tr("打开 Hub 会话与连接"))
         }
-
-        Spacer(Modifier.height(14.dp))
-
-        Text(
-            text = tr("独立直连 · 隔离会话 · 零服务器"),
-            fontSize = 10.sp,
-            fontFamily = ArkMonoFamily,
-            color = palette.textTertiary,
-            modifier = Modifier.padding(bottom = 92.dp)
-        )
+        TextButton(onClick = onOpenScanner, modifier = Modifier.heightIn(min = 48.dp)) {
+            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(tr("扫码同步旧桌面（兼容模式）"), color = palette.textSecondary)
+        }
+        Text(buildLabel(), fontFamily = ArkMonoFamily, fontSize = 11.sp, color = palette.textSecondary)
+        Spacer(Modifier.height(22.dp))
+        Text(tr("或直接添加独立智能体"), fontSize = 13.sp, color = palette.textSecondary)
+        Spacer(Modifier.height(10.dp))
+        PlatformPickerGrid(onPickPlatform = onPickPlatform)
+        Spacer(Modifier.height(92.dp))
     }
 }
+
+internal fun isFirstLaunch(state: BotArkUiState, hasHub: Boolean) =
+    !hasHub && state.snapshot.bots.isEmpty() && state.snapshot.accounts.isEmpty() &&
+        state.pairedDesktop == null && state.directHermesCredentials.isEmpty()
+
+internal fun buildLabel(
+    version: String = BuildConfig.VERSION_NAME,
+    type: String = BuildConfig.BUILD_TYPE,
+    sha: String = BuildConfig.GIT_SHA
+) = "$version ($type · $sha)"
 
 @Composable
 private fun PlatformFilterRow(
