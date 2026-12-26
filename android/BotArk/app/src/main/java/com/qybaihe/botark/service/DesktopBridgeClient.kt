@@ -88,7 +88,7 @@ private data class DesktopCommandResponse(val messageId: String? = null, val mes
 
 class DesktopBridgeClient internal constructor(private val client: OkHttpClient) {
     constructor() : this(
-        OkHttpClient.Builder()
+        secureClient(bridge = true)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
@@ -144,7 +144,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
     }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
-    private val probeClient = OkHttpClient.Builder()
+    private val probeClient = secureClient(bridge = true)
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(2500, TimeUnit.MILLISECONDS)
         .build()
@@ -167,7 +167,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         val deferred = candidates.map { host ->
             async(Dispatchers.IO) {
                 val req = Request.Builder()
-                    .url("http://$host:$port/api/mobile/v1/ping")
+                    .url("${bridgeScheme(host)}://$host:$port/api/mobile/v1/ping")
                     .get()
                     .build()
                 runCatching {
@@ -183,30 +183,26 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         deferred.awaitAll().firstOrNull { it != null }
     }
 
-    // NOTE: the bridge scheme is intentionally always plain http/ws here.
-    // Guessing TLS from the port number was removed at maintainer request;
-    // an explicit scheme from pairing will land in a dedicated PR.
-
     internal fun pairUrl(host: String, port: Int): String =
-        "http://$host:$port/api/mobile/v1/pair?$CAPS_QUERY"
+        "${bridgeScheme(host)}://$host:$port/api/mobile/v1/pair?$CAPS_QUERY"
 
     internal fun snapshotUrl(desktop: PairedDesktopInfo): String =
-        "http://${desktop.activeHost}:${desktop.port}/api/mobile/v1/snapshot?$CAPS_QUERY"
+        "${bridgeScheme(desktop.activeHost)}://${desktop.activeHost}:${desktop.port}/api/mobile/v1/snapshot?$CAPS_QUERY"
 
     internal fun webSocketUrl(desktop: PairedDesktopInfo): String =
-        "ws://${desktop.activeHost}:${desktop.port}/api/mobile/v1/ws?token=${desktop.deviceToken}&$CAPS_QUERY"
+        "${if (bridgeScheme(desktop.activeHost) == "http") "ws" else "wss"}://${desktop.activeHost}:${desktop.port}/api/mobile/v1/ws?$CAPS_QUERY"
 
     // `?caps=` is required on POST /rooms too: the desktop filters the 201 room echo
     // (extended-platform member platformIds, memory, promptBudget) by advertised caps.
     internal fun createRoomUrl(desktop: PairedDesktopInfo): String =
-        "http://${desktop.activeHost}:${desktop.port}/api/mobile/v1/rooms?$CAPS_QUERY"
+        "${bridgeScheme(desktop.activeHost)}://${desktop.activeHost}:${desktop.port}/api/mobile/v1/rooms?$CAPS_QUERY"
 
     internal fun helloFrame(): String =
         json.encodeToString(WsHelloFrame(type = "hello", capabilities = CLIENT_CAPABILITIES))
 
     internal fun decisionUrl(desktop: PairedDesktopInfo, decisionId: String): String =
         HttpUrl.Builder()
-            .scheme("http")
+            .scheme(bridgeScheme(desktop.activeHost))
             .host(desktop.activeHost)
             .port(desktop.port)
             .addPathSegments("api/mobile/v1/decisions")
@@ -217,7 +213,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
 
     internal fun stopLiveRunUrl(desktop: PairedDesktopInfo, runId: String): String =
         HttpUrl.Builder()
-            .scheme("http")
+            .scheme(bridgeScheme(desktop.activeHost))
             .host(desktop.activeHost)
             .port(desktop.port)
             .addPathSegments("api/mobile/v1/live-runs")
@@ -228,7 +224,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
 
     internal fun promptTemplatesUrl(desktop: PairedDesktopInfo): String =
         HttpUrl.Builder()
-            .scheme("http")
+            .scheme(bridgeScheme(desktop.activeHost))
             .host(desktop.activeHost)
             .port(desktop.port)
             .addPathSegments("api/mobile/v1/prompt-templates")
@@ -240,7 +236,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
     // Today / Gemini bots when the client does not advertise those platforms.
     internal fun exportBotUrl(desktop: PairedDesktopInfo, botId: String, format: String): String =
         HttpUrl.Builder()
-            .scheme("http")
+            .scheme(bridgeScheme(desktop.activeHost))
             .host(desktop.activeHost)
             .port(desktop.port)
             .addPathSegments("api/mobile/v1/bots")
@@ -253,7 +249,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
 
     internal fun exportRoomUrl(desktop: PairedDesktopInfo, roomId: String, format: String): String =
         HttpUrl.Builder()
-            .scheme("http")
+            .scheme(bridgeScheme(desktop.activeHost))
             .host(desktop.activeHost)
             .port(desktop.port)
             .addPathSegments("api/mobile/v1/rooms")
@@ -542,7 +538,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         body: RequestBody = ByteArray(0).toRequestBody()
     ) = withContext(Dispatchers.IO) {
         val url = HttpUrl.Builder()
-            .scheme("http")
+            .scheme(bridgeScheme(desktop.activeHost))
             .host(desktop.activeHost)
             .port(desktop.port)
             .addPathSegments("api/mobile/v1")
@@ -572,6 +568,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         disconnectWebSocket()
         val req = Request.Builder()
             .url(webSocketUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
             .build()
         activeSocket = wsClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
