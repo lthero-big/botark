@@ -139,9 +139,9 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
         OutlinedButton(enabled = loaded && !busy, onClick = {
             expanded = !expanded
             if (!expanded) online = false
-        }) { Text(if (expanded) "收起 Hub" else "独立 Hub · 会话与连接") }
+        }) { Text(if (expanded) "收起连接设置" else com.qybaihe.botark.tr("连接服务器")) }
         if (!expanded) return@Column
-        Text("独立 Hub 在本页前台同步。后台不保证提醒，请在桌面核对审批。")
+        Text("本页在前台时自动同步。后台不保证提醒，请在桌面核对审批。")
         Text(if (BuildConfig.LEGACY_LAN) "高风险：此构建允许局域网明文桥接" else "旧版明文 LAN 桥已关闭 · 仅受信 TLS 1.3")
         clients.forEach { target ->
             val p = target.state.profile
@@ -158,10 +158,10 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
             var account by remember { mutableStateOf("") }
             var url by remember { mutableStateOf("") }
             OutlinedTextField(name, { name = it }, label = { Text("账号别名") })
-            OutlinedTextField(id, { id = it }, label = { Text("Hub ID") })
+            OutlinedTextField(id, { id = it }, label = { Text("服务器 ID") })
             OutlinedTextField(account, { account = it }, label = { Text("账号 ID") })
             OutlinedTextField(url, { url = it }, label = { Text("HTTPS 地址") })
-            Text("选择通讯范围。共享仅限同一 Hub 已授权成员，不转移私聊、凭据或额度。")
+            Text("选择通讯范围。共享仅限同一服务器已授权成员，不转移私聊、凭据或额度。")
             Row {
                 TextButton(onClick = { sharing = false }) { Text(if (sharing == false) "✓ 隔离账号" else "隔离账号") }
                 TextButton(onClick = { sharing = true }) { Text(if (sharing == true) "✓ 共享协作空间" else "共享协作空间") }
@@ -197,7 +197,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
             if (state.grant == null) {
                 OutlinedTextField(ticket, { ticket = it }, singleLine = true,
                     visualTransformation = PasswordVisualTransformation(), label = { Text("一次性配对码") })
-                Text("配对将向支持协作的 Hub 提交已选通讯范围。请先核对账号和空间。")
+                Text("配对将向支持协作的服务器提交已选通讯范围。请先核对账号和空间。")
                 Button(enabled = !busy && ticket.isNotBlank(), onClick = {
                     val code = ticket
                     ticket = ""
@@ -207,7 +207,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                         val policy = current.state.profile
                         val applied = current.setWorkspace(policy.workspace, policy.denied)
                         // The grant starts the foreground sync effect below.
-                        if (applied) "已配对，Hub 已确认通讯范围" else "已配对，跨账号通讯关闭"
+                        if (applied) "已配对，服务器已确认通讯范围" else "已配对，跨账号通讯关闭"
                     }
                 }) { Text("验证并配对") }
             } else {
@@ -357,7 +357,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
         if (busy) LinearProgressIndicator()
         Text(notice)
         confirm?.let { action ->
-            AlertDialog(onDismissRequest = { confirm = null }, title = { Text("确认离开当前 Hub？") },
+            AlertDialog(onDismissRequest = { confirm = null }, title = { Text("确认离开当前服务器？") },
                 text = { Text("待发 ${selected?.state?.queue?.size} 条。不会转移消息或身份。删除配置将清除本机记录。") },
                 confirmButton = { TextButton(onClick = { confirm = null; action() }) { Text("确认") } },
                 dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })

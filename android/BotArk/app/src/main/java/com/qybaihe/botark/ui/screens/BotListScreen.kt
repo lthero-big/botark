@@ -30,12 +30,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material3.Button
-import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.heightIn
 import com.qybaihe.botark.BuildConfig
-import com.qybaihe.botark.ChatEntry
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -80,10 +77,9 @@ import java.util.Locale
 @Composable
 fun BotListScreen(
     hasHub: Boolean?,
-    onEntry: (ChatEntry) -> Unit,
     state: BotArkUiState,
     onOpenBot: (String) -> Unit,
-    onOpenScanner: () -> Unit,
+    onConnectServer: () -> Unit,
     onOpenAddPicker: () -> Unit,
     onPickPlatform: (PlatformId) -> Unit,
     onReconnect: () -> Unit,
@@ -141,7 +137,7 @@ fun BotListScreen(
                     InlineConnectionChip(
                         state = state,
                         onReconnect = onReconnect,
-                        onOpenScanner = onOpenScanner
+                        onConnectServer = onConnectServer
                     )
                 }
 
@@ -173,11 +169,11 @@ fun BotListScreen(
                             .shadow(6.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.18f))
                             .clip(CircleShape)
                             .background(palette.ink)
-                            .clickable(onClick = onOpenScanner)
+                            .clickable(onClick = onConnectServer)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.QrCodeScanner,
-                            contentDescription = tr("扫码配对"),
+                            imageVector = Icons.Rounded.Dns,
+                            contentDescription = tr("连接服务器"),
                             tint = palette.onInk,
                             modifier = Modifier.size(16.dp)
                         )
@@ -189,9 +185,8 @@ fun BotListScreen(
                 if (hasHub == null) return@Column
                 SignatureOnboarding(
                     firstLaunch = isFirstLaunch(state, hasHub),
-                    onConnectHub = { onEntry(ChatEntry.HUB) },
+                    onConnectServer = onConnectServer,
                     onPickPlatform = onPickPlatform,
-                    onOpenScanner = { onEntry(ChatEntry.LEGACY_SCAN) }
                 )
             } else {
                 val filtered = state.snapshot.bots.filter { bot ->
@@ -303,7 +298,7 @@ fun BotListScreen(
 private fun InlineConnectionChip(
     state: BotArkUiState,
     onReconnect: () -> Unit,
-    onOpenScanner: () -> Unit
+    onConnectServer: () -> Unit
 ) {
     val palette = ArkColors.current
     val dotColor = when (state.connectionState) {
@@ -330,7 +325,7 @@ private fun InlineConnectionChip(
                 if (state.pairedDesktop != null && !state.connectionState.isBridgeConnected) {
                     onReconnect()
                 } else if (state.pairedDesktop == null) {
-                    onOpenScanner()
+                    onConnectServer()
                 }
             }
             .padding(start = 6.dp, end = 9.dp, top = 4.dp, bottom = 4.dp)
@@ -354,9 +349,8 @@ private fun InlineConnectionChip(
 @Composable
 private fun SignatureOnboarding(
     firstLaunch: Boolean,
-    onConnectHub: () -> Unit,
+    onConnectServer: () -> Unit,
     onPickPlatform: (PlatformId) -> Unit,
-    onOpenScanner: () -> Unit
 ) {
     val palette = ArkColors.current
     val scrollState = rememberScrollState()
@@ -440,7 +434,7 @@ private fun SignatureOnboarding(
         }
 
         Text(
-            text = if (firstLaunch) tr("连接你的独立 Hub") else tr("暂无本地 Bot"),
+            text = if (firstLaunch) tr("欢迎使用 BotArk") else tr("暂无本地 Bot"),
             fontSize = 21.sp,
             fontFamily = ArkSansFamily,
             fontWeight = FontWeight.Bold,
@@ -448,20 +442,16 @@ private fun SignatureOnboarding(
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = tr("在自选 Hub 与多位 Bot 好友私聊、群聊，无需电脑。"),
+            text = tr("连接自己的服务器，与 Bot 好友私聊、群聊。"),
             fontSize = 13.sp,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             color = palette.textSecondary
         )
         Spacer(Modifier.height(18.dp))
-        Button(onClick = onConnectHub, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-            Text(if (firstLaunch) tr("连接独立 Hub") else tr("打开 Hub 会话与连接"))
+        Button(onClick = onConnectServer, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            Text(tr("连接服务器"))
         }
-        TextButton(onClick = onOpenScanner, modifier = Modifier.heightIn(min = 48.dp)) {
-            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(tr("扫码同步旧桌面（兼容模式）"), color = palette.textSecondary)
-        }
+        Spacer(Modifier.height(10.dp))
         Text(buildLabel(), fontFamily = ArkMonoFamily, fontSize = 11.sp, color = palette.textSecondary)
         Spacer(Modifier.height(22.dp))
         Text(tr("或直接添加独立智能体"), fontSize = 13.sp, color = palette.textSecondary)

@@ -18,7 +18,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -152,7 +151,6 @@ fun PlatformPickerGrid(
 @Composable
 fun AddBotPickerSheet(
     onPickPlatform: (PlatformId) -> Unit,
-    onOpenScanner: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = ArkColors.current
@@ -191,37 +189,6 @@ fun AddBotPickerSheet(
                     onPickPlatform(platform)
                 }
             )
-
-            Spacer(Modifier.height(14.dp))
-
-            Row(
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(46.dp)
-                    .clip(CircleShape)
-                    .background(palette.ink)
-                    .clickable {
-                        onDismiss()
-                        onOpenScanner()
-                    }
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.QrCodeScanner,
-                    contentDescription = null,
-                    tint = palette.onInk,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = tr("或扫码同步电脑端全部 Bot"),
-                    fontSize = 13.5.sp,
-                    fontFamily = ArkSansFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.onInk
-                )
-            }
         }
     }
 }
@@ -231,7 +198,6 @@ fun AddBotPickerSheet(
 fun AddStandaloneWebBotSheet(
     platform: PlatformId,
     onCreate: (name: String) -> Unit,
-    onSwitchToQR: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = ArkColors.current
@@ -330,22 +296,6 @@ fun AddStandaloneWebBotSheet(
                     color = palette.onInk
                 )
             }
-
-            Spacer(Modifier.height(10.dp))
-            Text(
-                text = tr("已有电脑端账号？扫码同步"),
-                fontSize = 12.5.sp,
-                fontFamily = ArkSansFamily,
-                fontWeight = FontWeight.Medium,
-                color = palette.textSecondary,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable {
-                        onDismiss()
-                        onSwitchToQR()
-                    }
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-            )
         }
     }
 }

@@ -14,15 +14,8 @@ class OnboardingTest {
 
     @Test fun freshInstallOpensHubWithoutScanner() {
         assertTrue(isFirstLaunch(empty, hasHub = false))
-        assertEquals(MainTab.SYNC, ChatEntry.HUB.tab)
-        assertTrue(ChatEntry.HUB.expandHub)
-        assertFalse(ChatEntry.HUB.showScanner)
-    }
-
-    @Test fun compatibilityScanStaysOnChats() {
-        assertEquals(MainTab.CHATS, ChatEntry.LEGACY_SCAN.tab)
-        assertTrue(ChatEntry.LEGACY_SCAN.showScanner)
-        assertFalse(ChatEntry.LEGACY_SCAN.expandHub)
+        assertEquals(MainTab.SYNC, ServerEntry.tab)
+        assertTrue(ServerEntry.expandPanel)
     }
 
     @Test fun savedHubAccountOrBotSuppressesFirstLaunch() {
