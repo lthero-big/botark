@@ -1,25 +1,41 @@
 /**
- * Pure-logic mobile Hub security state machine, strict TLS validator,
- * idempotency + replay-window guard, and offline/dual-locality outbox prototype.
+ * Pure-logic mobile Hub security state machine, strict TLS 1.3 validator,
+ * fail-closed secure storage policy, per-device sliding-window replay guard,
+ * single-flight refresh rotation with short idempotency grace window, and
+ * re-entrancy-safe dual-locality outbox prototype.
  *
- * Aligns with BotArk Project Overview (rev6) security contract and RHEA-614/615:
- * - Trusted device identity with short-lived access tokens, refresh rotation,
- *   and immediate revocation + local wipe directives.
- * - Strict HTTPS/WSS validation rejecting cleartext non-loopback endpoints,
- *   insecure TLS bypass flags, and query-string bearer tokens.
- * - Per-request idempotency key + nonce + timestamp replay protection.
- * - Dual-target offline queue routing: cloud Bots remain deliverable via Hub
- *   when the desktop node is offline; desktop-local nodes explicitly degrade
- *   or queue cleanly without silent drops or duplicate sends.
+ * Strictly aligned with RHEA-615 (PR #6 SSOT) & RHEA-622 (PR #5 security audit):
+ * - `ShortLivedSessionCredential`: bound to `(principalId, accountId, deviceId, publicKeyFingerprint)`,
+ *   short-lived TTL capped at 15 minutes (`900_000ms`), paired with 2D authorization
+ *   (`MobileCapabilityScope` action scope × `HubSessionScopes` resource ACL).
+ * - Error codes aligned directly with RHEA-615 `HubSyncSecurityDenyCode`
+ *   (`tls_required_for_non_loopback`, `device_not_registered`, `device_revoked`,
+ *   `credential_expired`, `credential_missing_or_invalid`, `device_credential_mismatch`,
+ *   `cross_account_access_denied`, `replay_nonce_reused`, `replay_timestamp_skew`,
+ *   `replay_seq_regression`, and resource `*_unauthorized`).
+ * - TLS 1.3 default enforcement on non-loopback endpoints (even when `minTlsVersion` is omitted).
+ *   Native client stacks MUST mirror this at transport init:
+ *   - Android OkHttp: `ConnectionSpec.Builder(ConnectionSpec.RESTRICTED_TLS).tlsVersions(TlsVersion.TLS_1_3).build()`
+ *   - iOS URLSession: `URLSessionConfiguration.tlsMinimumSupportedProtocolVersion = .TLSv13`
+ * - Per-device sliding-bitmap sequence window + ±60s timestamp + unique Nonce + Idempotency-Key
+ *   to tolerate mobile HTTP/2 + WSS weak-network concurrency while blocking true replays.
+ * - Single-flight refresh mutex + 10–15s same-device-key grace window so weak-network
+ *   packet loss during token rotation never triggers false self-destruct revocation.
  *
  * Pure ES2023 module (no Node-only imports) so it passes both tsconfig.node
  * and tsconfig.web cleanly.
  */
 
-import type { MobileCapabilityScope } from './capabilityMatrix'
+import {
+  evaluateResourceAcl,
+  type HubSessionScopes,
+  type MobileCapabilityScope,
+  type MobileResourceTarget,
+  type ResourceAclDenyCode
+} from './capabilityMatrix'
 
 /* -------------------------------------------------------------------------- */
-/* 1. Strict TLS & Hub Endpoint Validation                                    */
+/* 1. Strict TLS 1.3 & Hub Endpoint Validation                                */
 /* -------------------------------------------------------------------------- */
 
 export interface HubEndpointTlsOptions {
@@ -27,7 +43,12 @@ export interface HubEndpointTlsOptions {
   readonly allowInsecureTls?: boolean
   /** Must NEVER be false; rejects Node-style TLS verification bypass flags. */
   readonly rejectUnauthorized?: boolean
-  /** Minimum TLS protocol version for non-loopback endpoints. Defaults to 'TLSv1.3' (RHEA-615). */
+  /**
+   * Minimum TLS protocol version for non-loopback endpoints.
+   * Defaults explicitly to `'TLSv1.3'` when omitted (RHEA-615).
+   * Native stacks must enforce via OkHttp `ConnectionSpec` (`TlsVersion.TLS_1_3`)
+   * and iOS `URLSessionConfiguration.tlsMinimumSupportedProtocolVersion = .TLSv13`.
+   */
   readonly minTlsVersion?: 'TLSv1.2' | 'TLSv1.3' | string
   /** Explicit opt-in for isolated local loopback testing (127.0.0.1 / ::1 / localhost). Defaults to false. */
   readonly allowIsolatedLoopback?: boolean
@@ -40,11 +61,16 @@ export type HubEndpointErrorCode =
   | 'unsupported_scheme'
   | 'embedded_credentials_forbidden'
   | 'token_in_query_forbidden'
-  | 'cleartext_transport_forbidden'
+  | 'tls_required_for_non_loopback'
   | 'cleartext_loopback_not_opted_in'
 
 export type HubEndpointValidationResult =
-  | { readonly ok: true; readonly normalizedOrigin: string; readonly isLoopback: boolean }
+  | {
+      readonly ok: true
+      readonly normalizedOrigin: string
+      readonly isLoopback: boolean
+      readonly enforcedMinTlsVersion: 'TLSv1.3' | 'loopback_cleartext'
+    }
   | { readonly ok: false; readonly code: HubEndpointErrorCode; readonly message: string }
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
@@ -59,6 +85,8 @@ const FORBIDDEN_QUERY_TOKEN_KEYS: ReadonlySet<string> = new Set([
   'authorization',
   'secret'
 ])
+
+export const REQUIRED_NON_LOOPBACK_MIN_TLS = 'TLSv1.3' as const
 
 export function validateHubEndpoint(
   rawUrl: string,
@@ -118,7 +146,7 @@ export function validateHubEndpoint(
     if (!isLoopback) {
       return {
         ok: false,
-        code: 'cleartext_transport_forbidden',
+        code: 'tls_required_for_non_loopback',
         message: `Cleartext ${protocol}// is forbidden for non-loopback host "${host}". Use HTTPS/WSS with TLS 1.3.`
       }
     }
@@ -129,18 +157,29 @@ export function validateHubEndpoint(
         message: 'Cleartext loopback requires explicit allowIsolatedLoopback opt-in for isolated environments.'
       }
     }
-  } else if (!isLoopback && options.minTlsVersion !== undefined && options.minTlsVersion !== 'TLSv1.3') {
+    return {
+      ok: true,
+      normalizedOrigin: `${protocol}//${parsed.host}`,
+      isLoopback: true,
+      enforcedMinTlsVersion: 'loopback_cleartext'
+    }
+  }
+
+  // Explicitly default omitted `minTlsVersion` to TLSv1.3 (fail-closed, never downgrade to TLSv1.2).
+  const effectiveMinTls = options.minTlsVersion ?? REQUIRED_NON_LOOPBACK_MIN_TLS
+  if (!isLoopback && effectiveMinTls !== REQUIRED_NON_LOOPBACK_MIN_TLS) {
     return {
       ok: false,
       code: 'tls_version_too_low',
-      message: `Non-loopback Hub endpoints require TLSv1.3 (received "${options.minTlsVersion}").`
+      message: `Non-loopback Hub endpoints require ${REQUIRED_NON_LOOPBACK_MIN_TLS} (received "${effectiveMinTls}").`
     }
   }
 
   return {
     ok: true,
     normalizedOrigin: `${protocol}//${parsed.host}`,
-    isLoopback
+    isLoopback,
+    enforcedMinTlsVersion: REQUIRED_NON_LOOPBACK_MIN_TLS
   }
 }
 
@@ -156,13 +195,19 @@ export interface MobileSecureStorageConfig {
   readonly allowPlaintextFallback: boolean
   /** Local message cache / offline outbox must be encrypted at rest. */
   readonly encryptLocalCache: boolean
+  /** True when native write APIs surface errors (`throws`) instead of silently ignoring OSStatus/IO failure. */
+  readonly verifyPersistErrors?: boolean
 }
 
 export type SecureStoragePolicyResult =
   | { readonly ok: true }
   | {
       readonly ok: false
-      readonly code: 'plaintext_fallback_forbidden' | 'hardware_vault_unavailable' | 'unencrypted_cache_forbidden'
+      readonly code:
+        | 'plaintext_fallback_forbidden'
+        | 'hardware_vault_unavailable'
+        | 'unencrypted_cache_forbidden'
+        | 'unverified_persist_forbidden'
       readonly message: string
     }
 
@@ -188,29 +233,43 @@ export function validateSecureStorageConfig(config: MobileSecureStorageConfig): 
       message: `Local conversation cache and offline outbox must be encrypted at rest on ${config.platform}.`
     }
   }
+  if (config.verifyPersistErrors === false) {
+    return {
+      ok: false,
+      code: 'unverified_persist_forbidden',
+      message: `Secure storage on ${config.platform} must propagate write failures (e.g. iOS Keychain OSStatus throws) before retiring old credentials.`
+    }
+  }
   return { ok: true }
 }
 
 /* -------------------------------------------------------------------------- */
-/* 2. Trusted Device Session State Machine (Short-lived Token + Revocation)   */
+/* 2. Trusted Device Session State Machine (RHEA-615 SSOT Aligned)            */
 /* -------------------------------------------------------------------------- */
 
 export type DeviceSessionStatus = 'unregistered' | 'active' | 'expired' | 'revoked'
 
 /**
- * Aligns with RHEA-615 `ShortLivedSessionCredential`: every mobile device session
- * is strictly bound to `(principalId, accountId, deviceId)` with short-lived TTL.
+ * Aligns with RHEA-615 (PR #6) `ShortLivedSessionCredential`:
+ * - Bound to `(principalId, accountId, deviceId, publicKeyFingerprint)`.
+ * - Short-lived TTL strictly capped at 15 minutes (`900_000ms`).
+ * - Two-dimensional authorization: Action Scope (`actionScopes`) × Resource ACL (`resourceScopes`).
  */
 export interface TrustedDeviceRegistration {
+  readonly sessionTokenId: string
   readonly principalId: string
   readonly accountId: string
   readonly deviceId: string
-  readonly publicKeyThumbprint: string
+  readonly publicKeyFingerprint: string
   readonly accessToken: string
   readonly refreshTokenId: string
   readonly issuedAtMs: number
   readonly expiresAtMs: number
-  readonly scopes: readonly MobileCapabilityScope[]
+  readonly rotatedFromTokenId?: string
+  /** Dimension 1: Action scopes (`MobileCapabilityScope`). */
+  readonly actionScopes: readonly MobileCapabilityScope[]
+  /** Dimension 2: Resource ACL (`HubSessionScopes`, aligned with RHEA-615). */
+  readonly resourceScopes: HubSessionScopes
   readonly secureStorage?: MobileSecureStorageConfig
 }
 
@@ -225,11 +284,13 @@ export interface LocalCleanupDirective {
 }
 
 export type SessionAuthErrorCode =
-  | 'unregistered_device'
-  | 'credential_binding_mismatch'
+  | 'device_not_registered'
   | 'device_revoked'
-  | 'token_expired'
-  | 'token_mismatch'
+  | 'credential_revoked'
+  | 'credential_expired'
+  | 'credential_missing_or_invalid'
+  | 'device_credential_mismatch'
+  | 'cross_account_access_denied'
   | 'insufficient_scope'
   | 'invalid_token_ttl'
   | 'refresh_token_mismatch'
@@ -237,10 +298,19 @@ export type SessionAuthErrorCode =
   | 'plaintext_fallback_forbidden'
   | 'hardware_vault_unavailable'
   | 'unencrypted_cache_forbidden'
+  | 'unverified_persist_forbidden'
+  | ResourceAclDenyCode
   | HubEndpointErrorCode
 
 export type SessionAuthResult =
-  | { readonly ok: true; readonly principalId: string; readonly accountId: string; readonly deviceId: string }
+  | {
+      readonly ok: true
+      readonly sessionTokenId: string
+      readonly principalId: string
+      readonly accountId: string
+      readonly deviceId: string
+      readonly idempotentGraceRetry?: boolean
+    }
   | {
       readonly ok: false
       readonly code: SessionAuthErrorCode
@@ -249,33 +319,68 @@ export type SessionAuthResult =
     }
 
 export interface SessionGuardOptions {
-  /** Maximum allowed lifetime for short-lived access tokens. Defaults to 60 minutes. */
+  /** Maximum allowed lifetime for short-lived access tokens. Aligned to RHEA-615: 15 minutes (`900_000ms`). */
   readonly maxAccessTokenTtlMs?: number
   /** Clock skew leeway when checking expiry. Defaults to 5 seconds. */
   readonly clockSkewToleranceMs?: number
+  /**
+   * Short idempotency grace window (10–15s, default 12s) for weak-network retries of
+   * the immediately preceding refresh token under the same verified `publicKeyFingerprint`.
+   */
+  readonly refreshGraceWindowMs?: number
 }
 
-export const DEFAULT_MAX_ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000
-export const DEFAULT_CLOCK_SKEW_TOLERANCE_MS = 5 * 1000
+/** RHEA-615 SSOT cap: 15 minutes (`900_000ms`). */
+export const DEFAULT_MAX_ACCESS_TOKEN_TTL_MS = 15 * 60 * 1_000
+export const DEFAULT_CLOCK_SKEW_TOLERANCE_MS = 5 * 1_000
+export const DEFAULT_REFRESH_GRACE_WINDOW_MS = 12 * 1_000
+
+interface GraceRotationRecord {
+  readonly retiredRefreshTokenId: string
+  readonly replacementSessionTokenId: string
+  readonly replacementAccessToken: string
+  readonly replacementRefreshTokenId: string
+  readonly replacementExpiresAtMs: number
+  readonly graceExpiresAtMs: number
+  readonly boundPublicKeyFingerprint: string
+}
+
+export interface RotateAccessTokenParams {
+  readonly presentedRefreshTokenId: string
+  /** Device proof binding the retry to the same hardware key. Defaults to active device fingerprint when caller is local single-device client. */
+  readonly presentedPublicKeyFingerprint?: string
+  readonly nextSessionTokenId: string
+  readonly nextAccessToken: string
+  readonly nextRefreshTokenId: string
+  readonly issuedAtMs: number
+  readonly expiresAtMs: number
+  readonly nowMs?: number
+}
 
 export class MobileHubSessionGuard {
   private status: DeviceSessionStatus = 'unregistered'
+  private sessionTokenId: string | null = null
   private principalId: string | null = null
   private accountId: string | null = null
   private deviceId: string | null = null
-  private publicKeyThumbprint: string | null = null
+  private publicKeyFingerprint: string | null = null
   private accessToken: string | null = null
   private activeRefreshTokenId: string | null = null
   private readonly retiredRefreshTokenIds = new Set<string>()
+  private recentGraceRotation: GraceRotationRecord | null = null
+  private inFlightRefreshPromise: Promise<SessionAuthResult> | null = null
   private expiresAtMs = 0
-  private scopes = new Set<MobileCapabilityScope>()
+  private actionScopes = new Set<MobileCapabilityScope>()
+  private resourceScopes: HubSessionScopes | null = null
   private lastCleanupDirective: LocalCleanupDirective | null = null
   private readonly maxAccessTokenTtlMs: number
   private readonly clockSkewToleranceMs: number
+  private readonly refreshGraceWindowMs: number
 
   constructor(options: SessionGuardOptions = {}) {
     this.maxAccessTokenTtlMs = options.maxAccessTokenTtlMs ?? DEFAULT_MAX_ACCESS_TOKEN_TTL_MS
     this.clockSkewToleranceMs = options.clockSkewToleranceMs ?? DEFAULT_CLOCK_SKEW_TOLERANCE_MS
+    this.refreshGraceWindowMs = options.refreshGraceWindowMs ?? DEFAULT_REFRESH_GRACE_WINDOW_MS
   }
 
   getStatus(nowMs: number = Date.now()): DeviceSessionStatus {
@@ -289,8 +394,12 @@ export class MobileHubSessionGuard {
     return this.deviceId
   }
 
-  getPublicKeyThumbprint(): string | null {
-    return this.publicKeyThumbprint
+  getPublicKeyFingerprint(): string | null {
+    return this.publicKeyFingerprint
+  }
+
+  getActiveSessionTokenId(): string | null {
+    return this.sessionTokenId
   }
 
   getLastCleanupDirective(): LocalCleanupDirective | null {
@@ -306,17 +415,19 @@ export class MobileHubSessionGuard {
     }
 
     if (
+      !registration.sessionTokenId.trim() ||
       !registration.principalId.trim() ||
       !registration.accountId.trim() ||
       !registration.deviceId.trim() ||
-      !registration.publicKeyThumbprint.trim() ||
+      !registration.publicKeyFingerprint.trim() ||
       !registration.accessToken.trim() ||
       !registration.refreshTokenId.trim()
     ) {
       return {
         ok: false,
-        code: 'unregistered_device',
-        message: 'ShortLivedSessionCredential requires principalId, accountId, deviceId, publicKeyThumbprint, accessToken, and refreshTokenId.'
+        code: 'credential_missing_or_invalid',
+        message:
+          'ShortLivedSessionCredential requires sessionTokenId, principalId, accountId, deviceId, publicKeyFingerprint, accessToken, and refreshTokenId.'
       }
     }
 
@@ -325,47 +436,99 @@ export class MobileHubSessionGuard {
       return {
         ok: false,
         code: 'invalid_token_ttl',
-        message: `Access token TTL must be short-lived (1ms to ${this.maxAccessTokenTtlMs}ms).`
+        message: `Access token TTL must be short-lived (1ms to ${this.maxAccessTokenTtlMs}ms, max 15 minutes).`
       }
     }
 
     if (nowMs >= registration.expiresAtMs) {
       return {
         ok: false,
-        code: 'token_expired',
+        code: 'credential_expired',
         message: 'Cannot register a device with an already-expired access token.'
       }
     }
 
     this.status = 'active'
+    this.sessionTokenId = registration.sessionTokenId.trim()
     this.principalId = registration.principalId.trim()
     this.accountId = registration.accountId.trim()
     this.deviceId = registration.deviceId.trim()
-    this.publicKeyThumbprint = registration.publicKeyThumbprint.trim()
+    this.publicKeyFingerprint = registration.publicKeyFingerprint.trim()
     this.accessToken = registration.accessToken
     this.activeRefreshTokenId = registration.refreshTokenId
     this.retiredRefreshTokenIds.clear()
+    this.recentGraceRotation = null
+    this.inFlightRefreshPromise = null
     this.expiresAtMs = registration.expiresAtMs
-    this.scopes = new Set(registration.scopes)
+    this.actionScopes = new Set(registration.actionScopes)
+    this.resourceScopes = registration.resourceScopes
     this.lastCleanupDirective = null
 
-    return { ok: true, principalId: this.principalId, accountId: this.accountId, deviceId: this.deviceId }
+    return {
+      ok: true,
+      sessionTokenId: this.sessionTokenId,
+      principalId: this.principalId,
+      accountId: this.accountId,
+      deviceId: this.deviceId
+    }
+  }
+
+  /**
+   * Single-flight refresh mutex for concurrent mobile callers (e.g. parallel API calls
+   * hitting 401 simultaneously on weak networks). Only one network rotation executes at
+   * a time; concurrent callers await the same in-flight promise instead of triggering
+   * duplicate rotations or false `refresh_token_reused` self-destruction.
+   */
+  refreshWithSingleFlight(
+    fetcher: (activeRefreshTokenId: string, publicKeyFingerprint: string) => Promise<RotateAccessTokenParams>
+  ): Promise<SessionAuthResult> {
+    if (this.inFlightRefreshPromise) {
+      return this.inFlightRefreshPromise
+    }
+
+    if (this.status === 'unregistered') {
+      return Promise.resolve({
+        ok: false,
+        code: 'device_not_registered',
+        message: 'Device is not registered.'
+      })
+    }
+    if (this.status === 'revoked') {
+      return Promise.resolve({
+        ok: false,
+        code: 'device_revoked',
+        message: 'Device has been revoked and cannot rotate tokens.',
+        cleanupDirective: this.lastCleanupDirective ?? undefined
+      })
+    }
+
+    const activeRefresh = this.activeRefreshTokenId!
+    const fingerprint = this.publicKeyFingerprint!
+
+    const run = fetcher(activeRefresh, fingerprint).then((nextParams) => this.rotateAccessToken(nextParams))
+    const tracked = run.finally(() => {
+      if (this.inFlightRefreshPromise === tracked) {
+        this.inFlightRefreshPromise = null
+      }
+    })
+
+    this.inFlightRefreshPromise = tracked
+    return tracked
   }
 
   /**
    * Rotates a short-lived access token using the single-use refresh token ID.
-   * Reusing a previously retired refresh token indicates token theft and
-   * immediately revokes the entire device session.
+   *
+   * Weak-network safety (RHEA-624 review fix):
+   * - If the immediately retired refresh token is re-presented within `refreshGraceWindowMs`
+   *   (10–15s) WITH the matching `publicKeyFingerprint`, returns an idempotent retry success
+   *   with the replacement credential instead of revoking the device.
+   * - Outside the grace window OR with a mismatched device fingerprint, reuse immediately
+   *   triggers `refresh_token_reused` revocation and local wipe directive.
    */
-  rotateAccessToken(params: {
-    readonly presentedRefreshTokenId: string
-    readonly nextAccessToken: string
-    readonly nextRefreshTokenId: string
-    readonly issuedAtMs: number
-    readonly expiresAtMs: number
-  }): SessionAuthResult {
+  rotateAccessToken(params: RotateAccessTokenParams): SessionAuthResult {
     if (this.status === 'unregistered') {
-      return { ok: false, code: 'unregistered_device', message: 'Device is not registered.' }
+      return { ok: false, code: 'device_not_registered', message: 'Device is not registered.' }
     }
     if (this.status === 'revoked') {
       return {
@@ -376,12 +539,32 @@ export class MobileHubSessionGuard {
       }
     }
 
+    const nowMs = params.nowMs ?? params.issuedAtMs
+    const presentedFingerprint = params.presentedPublicKeyFingerprint ?? this.publicKeyFingerprint
+
     if (this.retiredRefreshTokenIds.has(params.presentedRefreshTokenId)) {
+      const grace = this.recentGraceRotation
+      if (
+        grace &&
+        grace.retiredRefreshTokenId === params.presentedRefreshTokenId &&
+        nowMs <= grace.graceExpiresAtMs &&
+        presentedFingerprint === grace.boundPublicKeyFingerprint
+      ) {
+        return {
+          ok: true,
+          sessionTokenId: grace.replacementSessionTokenId,
+          principalId: this.principalId!,
+          accountId: this.accountId!,
+          deviceId: this.deviceId!,
+          idempotentGraceRetry: true
+        }
+      }
+
       const cleanup = this.revoke('refresh_token_reuse_detected')
       return {
         ok: false,
         code: 'refresh_token_reused',
-        message: 'Refresh token reuse detected; device session has been revoked immediately.',
+        message: 'Refresh token reuse detected outside grace window or with mismatched device key; device revoked immediately.',
         cleanupDirective: cleanup
       }
     }
@@ -394,8 +577,17 @@ export class MobileHubSessionGuard {
       }
     }
 
+    if (presentedFingerprint !== this.publicKeyFingerprint) {
+      return {
+        ok: false,
+        code: 'device_credential_mismatch',
+        message: 'Device publicKeyFingerprint proof mismatch during token rotation.'
+      }
+    }
+
     const ttl = params.expiresAtMs - params.issuedAtMs
     if (
+      !params.nextSessionTokenId.trim() ||
       !params.nextAccessToken.trim() ||
       !params.nextRefreshTokenId.trim() ||
       params.nextRefreshTokenId === this.activeRefreshTokenId ||
@@ -406,17 +598,34 @@ export class MobileHubSessionGuard {
       return {
         ok: false,
         code: 'invalid_token_ttl',
-        message: 'Rotated token must be short-lived and use a fresh refreshTokenId.'
+        message: `Rotated token must be short-lived (max ${this.maxAccessTokenTtlMs}ms) and use a fresh refreshTokenId.`
       }
     }
 
-    this.retiredRefreshTokenIds.add(this.activeRefreshTokenId)
+    const previousRefresh = this.activeRefreshTokenId
+    this.retiredRefreshTokenIds.add(previousRefresh)
+    this.sessionTokenId = params.nextSessionTokenId.trim()
     this.accessToken = params.nextAccessToken
     this.activeRefreshTokenId = params.nextRefreshTokenId
     this.expiresAtMs = params.expiresAtMs
     this.status = 'active'
+    this.recentGraceRotation = {
+      retiredRefreshTokenId: previousRefresh,
+      replacementSessionTokenId: this.sessionTokenId,
+      replacementAccessToken: this.accessToken,
+      replacementRefreshTokenId: this.activeRefreshTokenId,
+      replacementExpiresAtMs: this.expiresAtMs,
+      graceExpiresAtMs: nowMs + this.refreshGraceWindowMs,
+      boundPublicKeyFingerprint: this.publicKeyFingerprint!
+    }
 
-    return { ok: true, principalId: this.principalId!, accountId: this.accountId!, deviceId: this.deviceId! }
+    return {
+      ok: true,
+      sessionTokenId: this.sessionTokenId,
+      principalId: this.principalId!,
+      accountId: this.accountId!,
+      deviceId: this.deviceId!
+    }
   }
 
   /**
@@ -425,11 +634,15 @@ export class MobileHubSessionGuard {
    */
   revoke(reason: LocalCleanupDirective['reason'] = 'server_revoked'): LocalCleanupDirective {
     this.status = 'revoked'
+    this.sessionTokenId = null
     this.accessToken = null
     this.activeRefreshTokenId = null
-    this.publicKeyThumbprint = null
+    this.publicKeyFingerprint = null
+    this.recentGraceRotation = null
+    this.inFlightRefreshPromise = null
     this.expiresAtMs = 0
-    this.scopes.clear()
+    this.actionScopes.clear()
+    this.resourceScopes = null
 
     const directive: LocalCleanupDirective = {
       reason,
@@ -444,6 +657,11 @@ export class MobileHubSessionGuard {
     return directive
   }
 
+  /**
+   * Authorizes an outbound mobile request with full 2D joint validation:
+   * TLS 1.3 endpoint check + device/account/key binding + short-lived expiry +
+   * Dimension 1 (`requiredScopes` action scopes) × Dimension 2 (`resourceTarget` against `HubSessionScopes`).
+   */
   authorizeRequest(params: {
     readonly endpointUrl: string
     readonly tlsOptions?: HubEndpointTlsOptions
@@ -451,8 +669,9 @@ export class MobileHubSessionGuard {
     readonly expectedPrincipalId?: string
     readonly expectedAccountId?: string
     readonly expectedDeviceId?: string
-    readonly expectedPublicKeyThumbprint?: string
+    readonly expectedPublicKeyFingerprint?: string
     readonly requiredScopes?: readonly MobileCapabilityScope[]
+    readonly resourceTarget?: MobileResourceTarget
     readonly nowMs?: number
   }): SessionAuthResult {
     const tls = validateHubEndpoint(params.endpointUrl, params.tlsOptions)
@@ -465,7 +684,7 @@ export class MobileHubSessionGuard {
     if (this.status === 'unregistered') {
       return {
         ok: false,
-        code: 'unregistered_device',
+        code: 'device_not_registered',
         message: 'Mobile device is not registered with Hub.'
       }
     }
@@ -483,56 +702,80 @@ export class MobileHubSessionGuard {
       this.status = 'expired'
       return {
         ok: false,
-        code: 'token_expired',
-        message: 'Short-lived access token has expired; rotate token before retrying.'
+        code: 'credential_expired',
+        message: 'Short-lived session credential has expired; rotate token before retrying.'
       }
     }
 
     if (params.presentedAccessToken !== undefined && params.presentedAccessToken !== this.accessToken) {
       return {
         ok: false,
-        code: 'token_mismatch',
+        code: 'credential_missing_or_invalid',
         message: 'Presented access token is invalid for this device session.'
+      }
+    }
+
+    if (params.expectedAccountId !== undefined && params.expectedAccountId !== this.accountId) {
+      return {
+        ok: false,
+        code: 'cross_account_access_denied',
+        message: 'Cross-account access denied: credential accountId does not match target account.'
       }
     }
 
     if (
       (params.expectedPrincipalId !== undefined && params.expectedPrincipalId !== this.principalId) ||
-      (params.expectedAccountId !== undefined && params.expectedAccountId !== this.accountId) ||
       (params.expectedDeviceId !== undefined && params.expectedDeviceId !== this.deviceId) ||
-      (params.expectedPublicKeyThumbprint !== undefined &&
-        params.expectedPublicKeyThumbprint !== this.publicKeyThumbprint)
+      (params.expectedPublicKeyFingerprint !== undefined &&
+        params.expectedPublicKeyFingerprint !== this.publicKeyFingerprint)
     ) {
       return {
         ok: false,
-        code: 'credential_binding_mismatch',
-        message: 'Credential binding mismatch against (principalId, accountId, deviceId, publicKeyThumbprint).'
+        code: 'device_credential_mismatch',
+        message: 'Credential binding mismatch against (principalId, deviceId, publicKeyFingerprint).'
       }
     }
 
+    // Dimension 1: Action scope check.
     for (const scope of params.requiredScopes ?? []) {
-      if (!this.scopes.has(scope)) {
+      if (!this.actionScopes.has(scope)) {
         return {
           ok: false,
           code: 'insufficient_scope',
-          message: `Device session lacks required scope "${scope}".`
+          message: `Device session lacks required action scope "${scope}".`
         }
       }
     }
 
-    return { ok: true, principalId: this.principalId!, accountId: this.accountId!, deviceId: this.deviceId! }
+    // Dimension 2: Resource ACL check (joint with action scopes; no single-sided bypass).
+    if (params.resourceTarget) {
+      const acl = evaluateResourceAcl(params.resourceTarget, this.resourceScopes ?? undefined)
+      if (!acl.ok) {
+        return { ok: false, code: acl.code, message: acl.message }
+      }
+    }
+
+    return {
+      ok: true,
+      sessionTokenId: this.sessionTokenId!,
+      principalId: this.principalId!,
+      accountId: this.accountId!,
+      deviceId: this.deviceId!
+    }
   }
 }
 
 /* -------------------------------------------------------------------------- */
-/* 3. Request Idempotency + Triple Anti-Replay (Nonce + 60s Window + clientSeq) */
+/* 3. Per-Device Sliding-Bitmap Replay Guard (±60s + Nonce + Idempotency)     */
 /* -------------------------------------------------------------------------- */
 
 export interface ReplayCheckRequest {
+  /** Device bucket key so multiple devices never contend on sequence numbers. */
+  readonly deviceId: string
   readonly idempotencyKey: string
   readonly nonce: string
   readonly timestampMs: number
-  /** Strictly monotonic per-device sequence number (RHEA-615 triple anti-replay). */
+  /** Per-device positive integer sequence number checked via sliding bitmap window. */
   readonly clientSeq: number
   readonly payloadFingerprint: string
   readonly nowMs?: number
@@ -540,9 +783,9 @@ export interface ReplayCheckRequest {
 
 export type ReplayErrorCode =
   | 'invalid_replay_headers'
-  | 'timestamp_out_of_window'
-  | 'replay_detected'
-  | 'client_seq_out_of_order'
+  | 'replay_timestamp_skew'
+  | 'replay_nonce_reused'
+  | 'replay_seq_regression'
   | 'idempotency_conflict'
 
 export type ReplayCheckResult<TResult = unknown> =
@@ -556,30 +799,94 @@ interface IdempotencyRecord<TResult> {
   cachedResult?: TResult
 }
 
+interface DeviceSeqWindowState {
+  highestSeq: number
+  /** Bit i (0 <= i < seqWindowSize) indicates whether `highestSeq - i` has been accepted. */
+  bitmap: bigint
+}
+
 /** Matches RHEA-615 60-second anti-replay window. */
-export const DEFAULT_REPLAY_WINDOW_MS = 60 * 1000
-export const DEFAULT_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000
+export const DEFAULT_REPLAY_WINDOW_MS = 60 * 1_000
+export const DEFAULT_IDEMPOTENCY_TTL_MS = 10 * 60 * 1_000
+/** Tolerates up to 64 concurrent in-flight out-of-order frames per device over HTTP/2 + WSS. */
+export const DEFAULT_SEQ_WINDOW_SIZE = 64
 
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._:-]{8,128}$/
+const SAFE_DEVICE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
 
 export class ReplayWindowGuard<TResult = unknown> {
-  private readonly seenNonces = new Map<string, number>()
+  private readonly seenNoncesByDevice = new Map<string, Map<string, number>>()
+  private readonly seqWindowByDevice = new Map<string, DeviceSeqWindowState>()
   private readonly idempotencyRecords = new Map<string, IdempotencyRecord<TResult>>()
-  private lastAcceptedSeq = 0
   private readonly replayWindowMs: number
   private readonly idempotencyTtlMs: number
+  private readonly seqWindowSize: number
+  private readonly seqWindowMask: bigint
 
-  constructor(options?: { readonly replayWindowMs?: number; readonly idempotencyTtlMs?: number }) {
+  constructor(options?: {
+    readonly replayWindowMs?: number
+    readonly idempotencyTtlMs?: number
+    readonly seqWindowSize?: number
+  }) {
     this.replayWindowMs = options?.replayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS
     this.idempotencyTtlMs = options?.idempotencyTtlMs ?? DEFAULT_IDEMPOTENCY_TTL_MS
+    this.seqWindowSize = Math.max(1, Math.min(256, Math.floor(options?.seqWindowSize ?? DEFAULT_SEQ_WINDOW_SIZE)))
+    this.seqWindowMask = (1n << BigInt(this.seqWindowSize)) - 1n
   }
 
   private prune(nowMs: number): void {
-    for (const [nonce, expiresAt] of this.seenNonces) {
-      if (expiresAt <= nowMs) this.seenNonces.delete(nonce)
+    for (const [deviceId, nonceMap] of this.seenNoncesByDevice) {
+      for (const [nonce, expiresAt] of nonceMap) {
+        if (expiresAt <= nowMs) nonceMap.delete(nonce)
+      }
+      if (nonceMap.size === 0) this.seenNoncesByDevice.delete(deviceId)
     }
     for (const [key, record] of this.idempotencyRecords) {
       if (record.expiresAtMs <= nowMs) this.idempotencyRecords.delete(key)
+    }
+  }
+
+  private checkSeqWindow(deviceId: string, clientSeq: number): { ok: true; commit: () => void } | { ok: false } {
+    const state = this.seqWindowByDevice.get(deviceId)
+    if (!state) {
+      return {
+        ok: true,
+        commit: () => {
+          this.seqWindowByDevice.set(deviceId, { highestSeq: clientSeq, bitmap: 1n })
+        }
+      }
+    }
+
+    if (clientSeq > state.highestSeq) {
+      const shift = clientSeq - state.highestSeq
+      return {
+        ok: true,
+        commit: () => {
+          if (shift >= this.seqWindowSize) {
+            state.bitmap = 1n
+          } else {
+            state.bitmap = ((state.bitmap << BigInt(shift)) | 1n) & this.seqWindowMask
+          }
+          state.highestSeq = clientSeq
+        }
+      }
+    }
+
+    const offset = state.highestSeq - clientSeq
+    if (offset >= this.seqWindowSize) {
+      return { ok: false }
+    }
+
+    const bit = 1n << BigInt(offset)
+    if ((state.bitmap & bit) !== 0n) {
+      return { ok: false }
+    }
+
+    return {
+      ok: true,
+      commit: () => {
+        state.bitmap |= bit
+      }
     }
   }
 
@@ -588,6 +895,7 @@ export class ReplayWindowGuard<TResult = unknown> {
     this.prune(nowMs)
 
     if (
+      !SAFE_DEVICE_ID_RE.test(req.deviceId) ||
       !SAFE_TOKEN_RE.test(req.idempotencyKey) ||
       !SAFE_TOKEN_RE.test(req.nonce) ||
       !req.payloadFingerprint.trim() ||
@@ -598,36 +906,39 @@ export class ReplayWindowGuard<TResult = unknown> {
       return {
         ok: false,
         code: 'invalid_replay_headers',
-        message: 'Request must include valid idempotencyKey, nonce (8-128 safe chars), positive integer clientSeq, timestampMs, and payloadFingerprint.'
+        message:
+          'Request must include valid deviceId, idempotencyKey, nonce (8-128 safe chars), positive integer clientSeq, timestampMs, and payloadFingerprint.'
       }
     }
 
     if (Math.abs(nowMs - req.timestampMs) > this.replayWindowMs) {
       return {
         ok: false,
-        code: 'timestamp_out_of_window',
+        code: 'replay_timestamp_skew',
         message: `Request timestamp is outside the allowed ±${this.replayWindowMs}ms replay window.`
       }
     }
 
-    // Nonce must strictly be single-use, even for retries (retries MUST mint a fresh nonce & next clientSeq while reusing idempotencyKey).
-    if (this.seenNonces.has(req.nonce)) {
+    let deviceNonces = this.seenNoncesByDevice.get(req.deviceId)
+    if (deviceNonces?.has(req.nonce)) {
       return {
         ok: false,
-        code: 'replay_detected',
-        message: 'Duplicate request nonce detected; possible replay attack.'
+        code: 'replay_nonce_reused',
+        message: 'Replay detected: duplicate request nonce for this device.'
       }
     }
 
-    if (req.clientSeq <= this.lastAcceptedSeq) {
+    const seqCheck = this.checkSeqWindow(req.deviceId, req.clientSeq)
+    if (!seqCheck.ok) {
       return {
         ok: false,
-        code: 'client_seq_out_of_order',
-        message: `Monotonic clientSeq required (received ${req.clientSeq}, last accepted ${this.lastAcceptedSeq}).`
+        code: 'replay_seq_regression',
+        message: `Sequence number ${req.clientSeq} for device "${req.deviceId}" was already seen or fell behind the ${this.seqWindowSize}-frame sliding window.`
       }
     }
 
-    const existing = this.idempotencyRecords.get(req.idempotencyKey)
+    const idempotencyBucketKey = `${req.deviceId}\u001F${req.idempotencyKey}`
+    const existing = this.idempotencyRecords.get(idempotencyBucketKey)
     if (existing) {
       if (existing.payloadFingerprint !== req.payloadFingerprint) {
         return {
@@ -636,8 +947,12 @@ export class ReplayWindowGuard<TResult = unknown> {
           message: 'Idempotency key was already used for a different payload.'
         }
       }
-      this.seenNonces.set(req.nonce, nowMs + this.replayWindowMs)
-      this.lastAcceptedSeq = req.clientSeq
+      if (!deviceNonces) {
+        deviceNonces = new Map()
+        this.seenNoncesByDevice.set(req.deviceId, deviceNonces)
+      }
+      deviceNonces.set(req.nonce, nowMs + this.replayWindowMs)
+      seqCheck.commit()
       return {
         ok: true,
         deduplicated: true,
@@ -645,9 +960,13 @@ export class ReplayWindowGuard<TResult = unknown> {
       }
     }
 
-    this.seenNonces.set(req.nonce, nowMs + this.replayWindowMs)
-    this.lastAcceptedSeq = req.clientSeq
-    this.idempotencyRecords.set(req.idempotencyKey, {
+    if (!deviceNonces) {
+      deviceNonces = new Map()
+      this.seenNoncesByDevice.set(req.deviceId, deviceNonces)
+    }
+    deviceNonces.set(req.nonce, nowMs + this.replayWindowMs)
+    seqCheck.commit()
+    this.idempotencyRecords.set(idempotencyBucketKey, {
       payloadFingerprint: req.payloadFingerprint,
       expiresAtMs: nowMs + this.idempotencyTtlMs
     })
@@ -655,8 +974,8 @@ export class ReplayWindowGuard<TResult = unknown> {
     return { ok: true, deduplicated: false }
   }
 
-  recordOutcome(idempotencyKey: string, result: TResult): void {
-    const entry = this.idempotencyRecords.get(idempotencyKey)
+  recordOutcome(deviceId: string, idempotencyKey: string, result: TResult): void {
+    const entry = this.idempotencyRecords.get(`${deviceId}\u001F${idempotencyKey}`)
     if (entry) {
       entry.cachedResult = result
     }
@@ -664,12 +983,14 @@ export class ReplayWindowGuard<TResult = unknown> {
 }
 
 /* -------------------------------------------------------------------------- */
-/* 4. Offline Queue & Dual-Locality Routing (Cloud Bot vs Desktop Local Node) */
+/* 4. Offline Queue & Dual-Locality Routing (Re-entrancy & Revoke Safe)       */
 /* -------------------------------------------------------------------------- */
 
 export type OutboundTargetLocality = 'cloud_bot' | 'desktop_local_node'
 
 export type OutboxEntryState =
+  | 'ready_to_send'
+  | 'in_flight'
   | 'queued_offline'
   | 'queued_waiting_desktop'
   | 'delivered'
@@ -677,6 +998,7 @@ export type OutboxEntryState =
 
 export interface MobileOutboundIntent {
   readonly idempotencyKey: string
+  /** Unified conversation identifier (DM or Room, aligned with RHEA-615). */
   readonly conversationId: string
   readonly targetBotId: string
   readonly targetLocality: OutboundTargetLocality
@@ -720,7 +1042,7 @@ export type OutboxSubmitResult =
     }
   | { readonly status: 'already_delivered'; readonly idempotencyKey: string; readonly serverMessageId?: string }
   | { readonly status: 'already_queued'; readonly idempotencyKey: string }
-  | { readonly status: 'rejected'; readonly errorCode: 'session_unauthorized' | 'idempotency_conflict'; readonly message: string }
+  | { readonly status: 'rejected'; readonly errorCode: 'device_not_registered' | 'device_revoked' | 'idempotency_conflict'; readonly message: string }
 
 export type OutboxTransportDispatchResult =
   | { readonly ok: true; readonly serverMessageId: string }
@@ -731,14 +1053,23 @@ export interface OutboxFlushSummary {
   readonly skippedDesktopOfflineKeys: string[]
   readonly failedRetryableKeys: string[]
   readonly failedPermanentKeys: string[]
+  /** True when the server reported `device_revoked` / `credential_revoked`, aborting the loop and purging local queue. */
+  readonly abortedByRevocation: boolean
+  /** True when this flush call was coalesced into an already-running flush mutex. */
+  readonly coalesced?: boolean
 }
 
 export class MobileOfflineOutbox {
   private readonly records = new Map<string, QueuedOutboxRecord>()
+  private activeFlushPromise: Promise<OutboxFlushSummary> | null = null
 
   listPending(): readonly QueuedOutboxRecord[] {
     return [...this.records.values()].filter(
-      (r) => r.state === 'queued_offline' || r.state === 'queued_waiting_desktop'
+      (r) =>
+        r.state === 'ready_to_send' ||
+        r.state === 'in_flight' ||
+        r.state === 'queued_offline' ||
+        r.state === 'queued_waiting_desktop'
     )
   }
 
@@ -751,11 +1082,19 @@ export class MobileOfflineOutbox {
   }
 
   submit(intent: MobileOutboundIntent, env: MobileRoutingEnvironment): OutboxSubmitResult {
-    if (env.sessionStatus === 'unregistered' || env.sessionStatus === 'revoked') {
+    if (env.sessionStatus === 'unregistered') {
       return {
         status: 'rejected',
-        errorCode: 'session_unauthorized',
-        message: 'Cannot send or queue messages while device session is unregistered or revoked.'
+        errorCode: 'device_not_registered',
+        message: 'Cannot send or queue messages while device is unregistered.'
+      }
+    }
+    if (env.sessionStatus === 'revoked') {
+      this.purgeAll()
+      return {
+        status: 'rejected',
+        errorCode: 'device_revoked',
+        message: 'Device is revoked; local queue purged and outbound messages rejected.'
       }
     }
 
@@ -775,7 +1114,12 @@ export class MobileOfflineOutbox {
           serverMessageId: existing.serverMessageId
         }
       }
-      if (existing.state === 'queued_offline' || existing.state === 'queued_waiting_desktop') {
+      if (
+        existing.state === 'ready_to_send' ||
+        existing.state === 'in_flight' ||
+        existing.state === 'queued_offline' ||
+        existing.state === 'queued_waiting_desktop'
+      ) {
         return {
           status: 'already_queued',
           idempotencyKey: intent.idempotencyKey
@@ -802,7 +1146,7 @@ export class MobileOfflineOutbox {
     if (intent.targetLocality === 'cloud_bot') {
       this.records.set(intent.idempotencyKey, {
         intent,
-        state: 'queued_offline',
+        state: 'ready_to_send',
         attemptCount: 0
       })
       return {
@@ -840,7 +1184,7 @@ export class MobileOfflineOutbox {
 
     this.records.set(intent.idempotencyKey, {
       intent,
-      state: 'queued_offline',
+      state: 'ready_to_send',
       attemptCount: 0
     })
     return {
@@ -851,10 +1195,29 @@ export class MobileOfflineOutbox {
   }
 
   /**
-   * Flushes eligible queued messages in FIFO order after reconnection, preserving
-   * each message's original idempotencyKey so retries never create duplicates.
+   * Flushes eligible outbound messages in FIFO order with a re-entrancy mutex:
+   * - Concurrent `flush()` calls coalesce onto the active flush instead of double-sending.
+   * - Each record transitions to `'in_flight'` before awaiting transport dispatch.
+   * - On `device_revoked` / `credential_revoked`, immediately breaks the loop and calls `purgeAll()`.
    */
-  async flush(
+  flush(
+    env: MobileRoutingEnvironment,
+    dispatch: (intent: MobileOutboundIntent) => Promise<OutboxTransportDispatchResult>
+  ): Promise<OutboxFlushSummary> {
+    if (this.activeFlushPromise) {
+      return this.activeFlushPromise.then((res) => ({ ...res, coalesced: true }))
+    }
+
+    const run = this.executeFlush(env, dispatch)
+    this.activeFlushPromise = run
+    return run.finally(() => {
+      if (this.activeFlushPromise === run) {
+        this.activeFlushPromise = null
+      }
+    })
+  }
+
+  private async executeFlush(
     env: MobileRoutingEnvironment,
     dispatch: (intent: MobileOutboundIntent) => Promise<OutboxTransportDispatchResult>
   ): Promise<OutboxFlushSummary> {
@@ -862,15 +1225,27 @@ export class MobileOfflineOutbox {
       deliveredKeys: [],
       skippedDesktopOfflineKeys: [],
       failedRetryableKeys: [],
-      failedPermanentKeys: []
+      failedPermanentKeys: [],
+      abortedByRevocation: false
+    }
+
+    if (env.sessionStatus === 'revoked') {
+      this.purgeAll()
+      return { ...summary, abortedByRevocation: true }
     }
 
     if (!env.hubOnline || env.sessionStatus !== 'active') {
       return summary
     }
 
-    for (const record of this.records.values()) {
-      if (record.state !== 'queued_offline' && record.state !== 'queued_waiting_desktop') {
+    const snapshotRecords = [...this.records.values()]
+    for (const record of snapshotRecords) {
+      // Skip items already dispatched or actively in_flight.
+      if (
+        record.state !== 'ready_to_send' &&
+        record.state !== 'queued_offline' &&
+        record.state !== 'queued_waiting_desktop'
+      ) {
         continue
       }
 
@@ -881,13 +1256,38 @@ export class MobileOfflineOutbox {
         continue
       }
 
+      record.state = 'in_flight'
       record.attemptCount += 1
-      const outcome = await dispatch(record.intent)
+
+      let outcome: OutboxTransportDispatchResult
+      try {
+        outcome = await dispatch(record.intent)
+      } catch (err) {
+        outcome = {
+          ok: false,
+          retryable: true,
+          errorCode: 'transport_exception',
+          message: err instanceof Error ? err.message : String(err)
+        }
+      }
+
+      // Guard if `purgeAll()` ran concurrently while dispatch was awaiting.
+      if (!this.records.has(record.intent.idempotencyKey)) {
+        continue
+      }
+
       if (outcome.ok) {
         record.state = 'delivered'
         record.serverMessageId = outcome.serverMessageId
         record.lastError = undefined
         summary.deliveredKeys.push(record.intent.idempotencyKey)
+      } else if (outcome.errorCode === 'device_revoked' || outcome.errorCode === 'credential_revoked') {
+        this.purgeAll()
+        return {
+          ...summary,
+          failedPermanentKeys: [...summary.failedPermanentKeys, record.intent.idempotencyKey],
+          abortedByRevocation: true
+        }
       } else if (outcome.retryable) {
         record.state =
           outcome.errorCode === 'desktop_node_offline' ? 'queued_waiting_desktop' : 'queued_offline'

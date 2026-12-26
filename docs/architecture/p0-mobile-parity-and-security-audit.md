@@ -92,23 +92,23 @@
 | | `ui/screens/ApprovalsScreen.kt`、`ui/components/LiveRunsSection.kt`、`PromptTemplateSlashPopup.kt`、`TranscriptExportMenu.kt` | 原生 Compose 组件已完整覆盖决策卡片、掩码密钥输入、Mini App 预览、Live Runs 与模板补全，**复用 UI 层，仅替换数据契约绑定**。 |
 | | `ui/screens/BotListScreen.kt`、`ChatScreen.kt`、`RoomsScreen.kt` | 视觉体系（`ArkTheme.kt`）与基础对话交互成熟，**渐进增强**（补充搜索栏、未读红点、引用气泡、失败重试、节点离线提示条），不推倒重写。 |
 | **必须重构（阻断项）** | `service/DesktopBridgeClient.kt` | 当前硬编码 `http://` / `ws://` 与 `?token=` Query 认证（`:190-204`）。**必须抽象 `MobileTransportClient` 接口**：新增 `HubApiClient`（强制 HTTPS/WSS + `Authorization` Header / 首帧鉴权 + 短期 Token 刷新 + 幂等键与防重放头），将旧 LAN Bridge 降级为受控本地配对/局域网兼容模式。 |
-| | `service/SecureVault.kt` | 存在**致命降级**：Keystore 异常时静默回退明文 `botark_vault_fallback`（`:33-37`），且 `workspace-cache.json` 明文落盘（`:40-41,69-74`）。**必须移除明文回退**（失败时显式报错引导重登），并用 Keystore 主密钥加密本地会话缓存与离线发件箱。 |
-| | `AndroidManifest.xml` | 移去全局 `android:usesCleartextTraffic="true"`（`:19`），改为 `network_security_config.xml` 默认强制 HTTPS（仅隔离开发/本机环回按需显式配置）。 |
-| | `viewmodel/BotArkViewModel.kt` | 当前把 `isDesktopReachable` 设为除 Hermes 外所有能力的发送前提（`:173-177,735-798`），且无持久化离线队列。**必须解耦为双在线态**：`hubConnectionState`（云端 Bot/群聊/同步）与 `desktopNodeState`（本地执行节点能力），接入持久化 Outbox。 |
-| | `ui/screens/StandaloneWebScreen.kt` | 移除全局共享 Cookie 风险与 `MIXED_CONTENT_COMPATIBILITY_MODE`（`:283-294`），并在移除独立 Bot 或整机清理时显式清除 WebView Cookie 与 DOM Storage。 |
+| | `service/SecureVault.kt` | 存在**致命降级**：Keystore 异常时静默回退明文 `botark_vault_fallback`（`:37-39`），且 `workspace-cache.json` 明文落盘（`:40-41,69-74`）。**必须移除明文回退**（fail-closed）并补齐存量迁移与自救流：1）升级冷启一次性清理存量 `deleteSharedPreferences("botark_vault_fallback")` 与明文 `workspace-cache.json`；2）针对 `androidx.security:security-crypto:1.1.0-alpha06` 已知的 `AEADBadTagException` 损坏场景提供“重置密钥库并重新配对”自救流；3）中长期评估迁移至 Android Keystore + Google Tink / 原生 AES-GCM，并用主密钥加密本地会话缓存与离线发件箱。 |
+| | `AndroidManifest.xml` | 移去全局 `android:usesCleartextTraffic="true"`（`:19`），改为 `network_security_config.xml` 默认强制 HTTPS，并在 OkHttp 层显式配置 `ConnectionSpec.Builder(ConnectionSpec.RESTRICTED_TLS).tlsVersions(TlsVersion.TLS_1_3).build()`（仅隔离开发/本机环回按需显式配置）。 |
+| | `viewmodel/BotArkViewModel.kt` | 当前把 `isDesktopReachable` 设为除 Hermes 外所有能力的发送前提（`:173-177,735-798`），且无持久化离线队列。**必须解耦为双在线态**：`hubConnectionState`（云端 Bot/群聊/同步）与 `desktopNodeState`（本地执行节点能力），接入持久化 Outbox（含 `in_flight` 防并发双发与 `device_revoked` 即时中断清空）。 |
+| | `ui/screens/StandaloneWebScreen.kt` | 移除全局共享 Cookie 风险与 `MIXED_CONTENT_COMPATIBILITY_MODE`（`:283-294`）：引入 `androidx.webkit` `ProfileStore`（兼容 Android WebView 119+）实现按 `botId` 独立 Profile 隔离；**低于 WebView 119 的设备必须显式提示“共享容器 / 仅支持全清”，严禁虚假宣称已按 `botId` 隔离**，并在移除独立 Bot 或整机清理时显式清理 Cookie 与 DOM Storage。 |
 
 ### 3.2 iOS（`ios/BotArk/`，SwiftUI + Swift Concurrency）
 
 | 分类 | 模块 / 文件 | 评估与复用/重构策略 |
 |---|---|---|
-| **高价值可复用** | `Services/KeychainStore.swift` | 已采用硬件级 Keychain `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（`:27`），无真机明文回退（仅 `#if targetEnvironment(simulator)` 兜底），**直接复用**，扩展存储短期 Access Token / Refresh Token 与设备私钥引用。 |
-| | `Services/SyncCrypto.swift` | 基于 Apple `CryptoKit` 的 AES-256-GCM 与 SHA-256 指纹实现，**直接复用**。 |
+| **高价值可复用** | `Services/SyncCrypto.swift` | 基于 Apple `CryptoKit` 的 AES-256-GCM 与 SHA-256 指纹实现，**直接复用**。 |
 | | `Views/StandaloneBotWebView.swift` | 已实现 iOS 17+ 按 `botId` 隔离 `WKWebsiteDataStore(forIdentifier:)` 及删除时清理（`:99,243`），**直接复用**（仅需在 `wipeAllLocalData` 中补齐清理全部独立 Bot 的 data store）。 |
 | | `Services/BotArkStore.swift` 内 `ReconnectBackoffPolicy`、`Models/PromptTemplateEngine.swift` | 退避策略与模板引擎逻辑干净且已有单元测试基础，**直接复用**。 |
 | | `Views/ApprovalsView.swift`、`LiveRunsSection.swift`、`PromptTemplateViews.swift`、`RoomsView.swift`、`ChatView.swift` | 原生 SwiftUI 交互与动画完整，**复用并渐进增强**（补搜索、未读、引用、失败重试、前台通知抑制）。 |
-| **必须重构（阻断项）** | `Services/DesktopBridgeClient.swift` | 硬编码 `http://` / `ws://` 与 `?token=`（`:322-785`）。**必须新增基于 `DesktopBridgeServing` 协议的 `HubApiClient`**，强制 HTTPS/WSS、标准 TLS 校验、短期 Token 刷新与 `Idempotency-Key` / 防重放头。 |
+| **必须重构（阻断项）** | `Services/KeychainStore.swift` | **不可直接复用（必须重构）**：尽管真机使用了 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（`:27`），但 `save(...)` 在真机分支 `_ = status` **静默吞掉 `SecItemAdd` 返回的 `OSStatus` 错误且返回 `Void`**（`:28-35`）。在短期凭证 + 单次 Refresh Token 轮换模式下，静默写盘失败会导致客户端丢弃新 Refresh Token 并重试旧 Token，从而误触发服务端防重用吊销。**必须重构为 `throws` 接口并校验 `errSecSuccess`**，确保新 Refresh Token 确认落盘成功后再消费/替换内存态旧 Token。 |
+| | `Services/DesktopBridgeClient.swift` | 硬编码 `http://` / `ws://` 与 `?token=`（`:322-785`）。**必须新增基于 `DesktopBridgeServing` 协议的 `HubApiClient`**，配置 `URLSessionConfiguration.tlsMinimumSupportedProtocolVersion = .TLSv13`，强制 HTTPS/WSS、标准 TLS 校验、单飞 Refresh 轮换与 `Idempotency-Key` / 防重放头。 |
 | | `Resources/Info.plist` & `project.yml` | 存在 `NSAllowsArbitraryLoads = true`（`Info.plist:33`、`project.yml:47`），彻底关闭了 iOS ATS 保护。**必须删除 `NSAllowsArbitraryLoads`**，仅在确需局域网兼容模式时保留受控 `NSAllowsLocalNetworking`。 |
-| | `Services/BotArkStore.swift` | 1）解耦 `connectionState` 为 Hub 连接态 + 桌面节点态，引入持久化离线发件箱；2）补齐类似 Android `LocalNotificationPlanner` 的前台界面抑制；3）`wipeAllLocalData()`（`:577-586`）同步清除 `WKWebsiteDataStore` 中所有独立 Bot Cookie；4）在 `unpairDesktop()` / 设备撤销时支持服务端吊销调用。 |
+| | `Services/BotArkStore.swift` | 1）解耦 `connectionState` 为 Hub 连接态 + 桌面节点态，引入持久化离线发件箱；2）补齐类似 Android `LocalNotificationPlanner` 的前台界面抑制；3）`wipeAllLocalData()`（`:544-553`）同步清除 `WKWebsiteDataStore` 中所有独立 Bot Cookie；4）在 `unpairDesktop()`（`:515-542`）/ 设备撤销时支持服务端吊销调用。 |
 
 ### 3.3 迁移与架构风险
 
@@ -125,22 +125,41 @@
 |---|---|---|---|
 | **1. 传输层 TLS/HTTPS** | `mobileSyncServer.ts:363-366,429`（明文 `node:http` 监听 `0.0.0.0`）；`DesktopBridgeClient.kt:190-204`、`DesktopBridgeClient.swift:322,785`（硬编码 `http://` / `ws://`）；`AndroidManifest.xml:19`（`usesCleartextTraffic="true"`）；`Info.plist:33`（`NSAllowsArbitraryLoads=true`）；`DirectHermesClient.kt:85` / `.swift:64`（无协议头默认补 `http://`） | **严重（Blocker）** | 除 `directCredentialsEnc` 与离线包外，所有实时聊天内容、附件、`deviceToken`、审批与 **DS Bot `secretValue`**（`mobileSyncServer.ts:956-988`）均在局域网/Tailscale 上明文 HTTP/WS 传输。在公共 Wi-Fi 或被 ARP/MITM 劫持的网络中，攻击者可直接窃取永久 `deviceToken` 与用户提交的密钥。桌面 UI 中文标签 `MobileSyncSettingsPanel.tsx:206` 仍写“AES-256-GCM 零云端中转”，易误导用户以为实时流量已加密。 |
 | **2. 配对与 QR 机制** | `mobileSyncServer.ts:132,331-351,1625-1713`；`mobileSync.ts:1512-1551` | **中-高** | 优点：24 字节随机 `pairToken`、10 分钟 TTL、常量时间比较（`safeEqualText`）、成功配对后立即轮换（`:1669`）。缺口：`botark://pair` URI 同时明文包含 `token` 与 `key`，通过剪贴板/深链（`MainActivity.kt:142`）暴露风险大；`/pair` 接口**无速率限制与失败锁定**，局域网内可暴力探测或并发抢注；无设备公钥绑定（仅服务端发对称 Bearer Token）。 |
-| **3. 加密原语与 KDF** | `mobileSyncCrypto.ts:24-28,48-72`；`SyncCrypto.kt`；`SyncCrypto.swift` | **高** | AES-256-GCM（12B 随机 IV + 16B Tag）跨端实现一致且正确；但 `mobileSyncCrypto.ts:24-28` 中 `deriveKeyFromPassphrase` 注释写着 PBKDF2-SHA256，实际代码却只做了**单次 `SHA-256(salt \|\| passphrase)`**（无拉伸迭代，若被口令派生调用极易离线暴力破解）。当前实时桥未启用端到端加密。 |
-| **4. 凭据传递与本地存储** | `mobileSyncServer.ts:381`（WS `?token=`）；`SecureVault.kt:33-37,40-41`；`KeychainStore.swift:27`；`mobileSyncServer.ts:249`（`includeDirectCredentials = true`） | **严重（Blocker）** | 1）WebSocket 将永久 `deviceToken` 放在 URL Query（`?token=`），极易进入代理、网关、崩溃转储或系统日志；2）Android `SecureVault` 在 Keystore 异常时**静默降级为明文 `SharedPreferences`**（`botark_vault_fallback`），违反 fail-closed 原则，且对话缓存 `workspace-cache.json` 未加密；3）`includeDirectCredentials` 默认为 `true`，配对时默认把桌面 Hermes API Key 同步给手机，违背“密钥不默认外传/最小权限”原则。 |
-| **5. 会话生命周期与撤销** | `mobileSyncServer.ts:294-309,466-483`；`BotArkViewModel.kt:552`；`BotArkStore.swift:542` | **高** | 1）`deviceToken` **永不过期**、设备令牌匹配缺有效期检查，也无刷新/轮换机制；2）服务端仅在桌面本地 `mobile-sync-devices.json` 存哈希，桌面离线时无法远程吊销；3）手机端“解绑”仅删除本地配置，**不通知服务端吊销旧 Token**，若旧 Token 已泄露仍长期有效；4）设备被吊销后，手机端 `reconnectDesktop` 收到 `401` 仅切为 `Offline` 并报错（`BotArkViewModel.kt:489`、`BotArkStore.swift:531`），**不会自动清空敏感缓存与失效凭证**。 |
-| **6. 重放保护与幂等性** | `mobileSyncServer.ts:135-140,2260-2416` | **中-高** | 优点：发送消息、建群、决策、发送结论均支持 `clientMessageId` / `clientRequestId` + SHA-256 载荷指纹防冲突（409）。缺口：1）仅存于内存 `Map`（2 分钟 TTL），服务重启即失效；2）**无三重防重放校验（Nonce + 60s 时间窗 + 单调递增 `clientSeq`）**（攻击者重放过期外或未带 `clientRequestId` 的 `stop`/`newSession`/`decideApproval` 请求可重复生效）；3）全站**无速率限制**（DoS 或刷屏风险）。 |
+| **3. 加密原语与 KDF** | `mobileSyncCrypto.ts:25-29,48-72`；`SyncCrypto.kt`；`SyncCrypto.swift` | **高** | AES-256-GCM（12B 随机 IV + 16B Tag）跨端实现一致且正确；但 `mobileSyncCrypto.ts:25-29` 中 `deriveKeyFromPassphrase` 注释写着 PBKDF2-SHA256，实际代码却只做了**单次 `SHA-256(salt \|\| passphrase)`**（无拉伸迭代，若被口令派生调用极易离线暴力破解）。当前实时桥未启用端到端加密。 |
+| **4. 凭据传递与本地存储** | `mobileSyncServer.ts:381`（WS `?token=`）；`SecureVault.kt:37-39,40-41`；`KeychainStore.swift:27-35`；`mobileSyncServer.ts:349`（`includeDirectCredentials = true`） | **严重（Blocker）** | 1）WebSocket 将永久 `deviceToken` 放在 URL Query（`?token=`），极易进入代理、网关、崩溃转储或系统日志；2）Android `SecureVault` 在 Keystore 异常时**静默降级为明文 `SharedPreferences`**（`botark_vault_fallback`，`:37-39`），违反 fail-closed 原则，且对话缓存 `workspace-cache.json` 未加密；3）iOS `KeychainStore.save` 在真机静默忽略 `OSStatus`（`_ = status`，`:28-35`），写盘失败无异常抛出；4）`includeDirectCredentials` 默认为 `true`（`mobileSyncServer.ts:349`），配对时默认把桌面 Hermes API Key 同步给手机，违背“密钥不默认外传/最小权限”原则。 |
+| **5. 会话生命周期与撤销** | `mobileSyncServer.ts:294-309,466-483`；`BotArkViewModel.kt:552`；`BotArkStore.swift:515-553` | **高** | 1）`deviceToken` **永不过期**、设备令牌匹配缺有效期检查，也无刷新/轮换机制；2）服务端仅在桌面本地 `mobile-sync-devices.json` 存哈希，桌面离线时无法远程吊销；3）手机端“解绑”仅删除本地配置，**不通知服务端吊销旧 Token**，若旧 Token 已泄露仍长期有效；4）设备被吊销后，手机端 `reconnectDesktop` 收到 `401` 仅切为 `Offline` 并报错（`BotArkViewModel.kt:489`、`BotArkStore.swift:531`），**不会自动清空敏感缓存与失效凭证**。 |
+| **6. 重放保护与幂等性** | `mobileSyncServer.ts:135-140,2260-2416` | **中-高** | 优点：发送消息、建群、决策、发送结论均支持 `clientMessageId` / `clientRequestId` + SHA-256 载荷指纹防冲突（409）。缺口：1）仅存于内存 `Map`（2 分钟 TTL），服务重启即失效；2）**无“±60s 时间窗 + 按设备唯一 Nonce + 按设备滑动位图 `clientSeq`”防重放校验**（攻击者重放过期外或未带 `clientRequestId` 的 `stop`/`newSession`/`decideApproval` 请求可重复生效）；3）全站**无速率限制**（DoS 或刷屏风险）。 |
 | **7. 服务端细粒度鉴权与能力协商误区** | `mobileSyncServer.ts:1066-1097,1716-2145` | **严重（公网场景 Blocker）** | 当前是单桌面信任模型：**只要通过 `authenticateRequest`（任一已配对设备 Token），即可读写全部 Bot、全部 Room、全部 Account、全部 Approvals/Decisions、全部 Export 与 LiveRuns**。现有按 `?caps=` / `hello` 能力协商对快照做字段裁剪仅用于向后兼容解码，**绝不能替代服务端访问控制或授予任何资源访问权**；当前缺乏用户/账号/设备/房间/Bot/工具/附件维度的 RBAC/ACL 鉴权，也无持久化安全审计日志。现有 `MobileSyncServer` **绝对不可直接暴露到公网**。 |
 
 > **与独立安全审计 [RHEA-622](mention://issue/01a2b0e5-6433-796f-a43b-04f697534f63)（PR #5）5 项阻断发现的逐项核验承接**：
-> 1. **(a) 现状移动同步使用 HTTP/WS 与 URL 令牌** → 已在 `mobileSyncServer.ts:363,381`、`DesktopBridgeClient.kt:190-204`、`DesktopBridgeClient.swift:322,785` 核实；新客户端契约强制 TLS 1.3 + 禁用 URL Query Token（`sessionGuard.ts`）。
-> 2. **(b) 设备令牌匹配缺有效期检查** → 已在 `mobileSyncServer.ts:294-309` 核实；新会话状态机强制短期 `ShortLivedSessionCredential` TTL 校验、轮换与吊销（`sessionGuard.ts`）。
-> 3. **(c) 快照按能力协商裁剪，能力协商绝不能授予访问权** → 已在 `mobileSyncServer.ts:1066-1097` 核实；`capabilityMatrix.ts` 显式实现“客户端声明的 `advertisedClientCapabilities` 永不覆盖或扩大服务端授权 `grantedScopes`”。
-> 4. **(d) Hermes 加密凭据转移默认开启** → 已在 `mobileSyncServer.ts:249`（`includeDirectCredentials = true`）核实；列入第 5 节高风险决策项，建议改为默认 `false`。
-> 5. **(e) Android 加密初始化失败会回退到普通明文 SharedPreferences** → 已在 `SecureVault.kt:33-37`（`botark_vault_fallback`）核实；`sessionGuard.ts` 新增 `validateSecureStorageConfig` fail-closed 校验，严禁任何明文回退。
+> 1. **(a) 现状移动同步使用 HTTP/WS 与 URL 令牌** → 已在 `mobileSyncServer.ts:363,381`、`DesktopBridgeClient.kt:190-204`、`DesktopBridgeClient.swift:322,785` 核实；新客户端契约默认强制 TLS 1.3 + 禁用 URL Query Token（`sessionGuard.ts`）。
+> 2. **(b) 设备令牌匹配缺有效期检查** → 已在 `mobileSyncServer.ts:294-309` 核实；新会话状态机强制短期 `ShortLivedSessionCredential`（上限 15 分钟 `900_000ms`）TTL 校验、单飞轮换与吊销（`sessionGuard.ts`）。
+> 3. **(c) 快照按能力协商裁剪，能力协商绝不能授予访问权** → 已在 `mobileSyncServer.ts:1066-1097` 核实；`capabilityMatrix.ts` 显式实现“客户端声明的 `advertisedClientCapabilities` 永不覆盖或扩大二维服务端授权（Action Scope × Resource ACL）”。
+> 4. **(d) Hermes 加密凭据转移默认开启** → 已在 `mobileSyncServer.ts:349`（`includeDirectCredentials = true`）核实；建议先拆独立轻量 Hotfix 改为默认 `false`，并列入第 5 节高风险决策项。
+> 5. **(e) Android 加密初始化失败会回退到普通明文 SharedPreferences** → 已在 `SecureVault.kt:37-39`（`botark_vault_fallback`）核实；`sessionGuard.ts` 新增 `validateSecureStorageConfig` fail-closed 校验，严禁任何明文回退并要求原生持久化错误显式抛出。
+
+> **独立现网止血 Hotfix 建议（无需等待独立 Hub 上线即可先行合入）**：
+> 以下 3 项现状高危/误导缺陷改动极小、不依赖新 Hub 架构，建议作为独立轻量 Hotfix PR 优先止血：
+> 1. `src/main/mobileSync/mobileSyncCrypto.ts:25-29`：将 `deriveKeyFromPassphrase` 从单次 `SHA-256(salt || passphrase)` 修复为标准 `pbkdf2Sync(..., 210_000, 32, 'sha256')` 或 `scryptSync`；
+> 2. `src/main/mobileSync/mobileSyncServer.ts:349`：将 `includeDirectCredentials` 默认值改为 `false`（强制用户显式勾选后才下发 Hermes 密钥）；
+> 3. `src/renderer/src/components/mobile-sync/MobileSyncSettingsPanel.tsx:206`：修正中文徽标“AES-256-GCM 零云端中转”为“局域网本地同步（实时通道未端到端加密）”，消除与英文文案的语义矛盾。
 
 ---
 
-### 4.2 与独立 Hub（RHEA-614 / RHEA-615 PR #6）对齐的客户端安全契约清单
+### 4.2 与独立 Hub（RHEA-614 / RHEA-615 PR #6 唯一权威 SSOT）对齐的客户端安全契约清单
+
+#### PR #8（`src/shared/mobileClient/`）↔ PR #6（`RHEA-615` SSOT）完整字段与错误码对齐表
+
+| 维度 | PR #6（RHEA-615 SSOT）权威定义 | PR #8（`src/shared/mobileClient/`）对齐实现 | 说明 |
+|---|---|---|---|
+| **短期凭证标识与绑定** | `ShortLivedSessionCredential`: `sessionTokenId`, `principalId`, `accountId`, `deviceId`, `publicKeyFingerprint`, `issuedAtMs`, `expiresAtMs`, `rotatedFromTokenId`, `scopes: HubSessionScopes` | `TrustedDeviceRegistration`（`sessionGuard.ts`）使用完全一致的 `sessionTokenId`、`principalId`、`accountId`、`deviceId`、`publicKeyFingerprint`、`resourceScopes: HubSessionScopes` | 废弃早期 `publicKeyThumbprint`，全仓统一为 `publicKeyFingerprint` |
+| **短期凭证 TTL 上限** | `DEFAULT_MAX_CREDENTIAL_TTL_MS = 15 * 60 * 1_000`（15 分钟） | `DEFAULT_MAX_ACCESS_TOKEN_TTL_MS = 15 * 60 * 1_000`（`900_000ms`） | 超过 15 分钟的令牌在注册和轮换入口均直接拒绝（`invalid_token_ttl`） |
+| **授权二维模型** | `HubSessionScopes`（`allowedConversationIds` / `allowedAccountIds` / `allowedDeviceIds` / `allowedToolNames` / `allowedArtifactIds`）+ `HubAuthAction` | **二维联合校验**：动作 Scope（`MobileCapabilityScope`）× 资源 ACL（`HubSessionScopes`），缺任一维均 fail-closed 拒绝 | 杜绝仅有动作权限却越权访问他人房间/账号/附件，也杜绝客户端 `?caps=` 伪造权限 |
+| **会话与游标映射** | `room` 统一映射为 `conversationId`；移动端采用 `SyncCursorRequest` / `LightweightConversationPreview` / `ConversationReadWatermark` | `MobileOutboundIntent.conversationId` 与 `HubSessionScopes.allowedConversationIds` 统一收口 | 替代 60 条硬截断全量快照 |
+| **TLS 传输错误码** | `tls_required_for_non_loopback` | `validateHubEndpoint` 默认 `minTlsVersion = 'TLSv1.3'`，非 loopback 明文返回 `tls_required_for_non_loopback`，低版本返回 `tls_version_too_low`，绕过标记返回 `insecure_tls_forbidden`，Query 令牌返回 `token_in_query_forbidden` | 原生端同步强制 OkHttp `TlsVersion.TLS_1_3` 与 iOS `tlsMinimumSupportedProtocolVersion = .TLSv13` |
+| **会话与绑定错误码** | `device_not_registered`、`device_revoked`、`credential_revoked`、`credential_expired`、`credential_missing_or_invalid`、`device_credential_mismatch`、`cross_account_access_denied` | `SessionAuthErrorCode` 逐字对齐上述全部 7 个权威错误码 | 另补充客户端侧 `invalid_token_ttl`、`refresh_token_reused` 与安全存储错误码 |
+| **资源 ACL 错误码** | `room_unauthorized`、`account_unauthorized`、`device_unauthorized`、`tool_unauthorized`、`attachment_unauthorized` | `ResourceAclDenyCode` 逐字对齐并透传至 `MobileCapabilityReasonCode` 与 `SessionAuthErrorCode` | `evaluateResourceAcl` 统一执行 |
+| **防重放错误码与窗口** | `replay_timestamp_skew`（`±60s`）、`replay_nonce_reused`、`replay_seq_regression` | `ReplayErrorCode` 逐字对齐；序列号采用**按 `deviceId` 分桶的 64 位滑动位图窗口**（容忍弱网 HTTP/2+WSS 并发乱序，拒绝窗口内重复序号与落后窗口的旧序号） | 兼顾防重放与移动端真实弱网可用性 |
 
 对照项目 Overview（rev6）要求，移动端接入独立 Hub 前必须全部满足以下契约（对应最小逻辑原型已实现于 `src/shared/mobileClient/sessionGuard.ts` 与 `src/shared/mobileClient/capabilityMatrix.ts`）：
 
@@ -165,33 +184,39 @@ flowchart LR
 #### B. 必须落地的客户端安全契约项
 
 1. **严格 TLS 1.3 / 传输安全**：
-   - 生产与跨网环境强制 `https://` / `wss://` 与 TLS 1.3，使用系统受信任 CA 证书链校验；**禁止任何 `allowInsecureTls` / `rejectUnauthorized: false` / 证书校验绕过开关**。
+   - 生产与跨网环境默认强制 `https://` / `wss://` 与 `TLSv1.3`（省略 `minTlsVersion` 时显式默认校验 `TLSv1.3`），使用系统受信任 CA 证书链校验；**禁止任何 `allowInsecureTls` / `rejectUnauthorized: false` / 证书校验绕过开关**。
+   - 原生网络栈强制配置：Android OkHttp 启用 `ConnectionSpec.Builder(ConnectionSpec.RESTRICTED_TLS).tlsVersions(TlsVersion.TLS_1_3).build()`；iOS 配置 `URLSessionConfiguration.tlsMinimumSupportedProtocolVersion = .TLSv13`。
    - 禁止明文 `http://` / `ws://` 连接非本机地址；仅在隔离开发/单测环回（`127.0.0.1` / `::1` / `localhost`）且显式声明 `allowIsolatedLoopback: true` 时允许。
    - **禁止在 URL Query 中传递任何 Token**（移除 `?token=`）；HTTP 使用 `Authorization: Bearer <short_lived_token>`，WS 使用升级头或握手后首帧鉴权。
    - 移除 Android `usesCleartextTraffic="true"` 与 iOS `NSAllowsArbitraryLoads=true`。
-2. **受信设备身份、短期凭证绑定与撤销（对齐 RHEA-615 `ShortLivedSessionCredential`）**：
-   - `ShortLivedSessionCredential` 强制三元绑定 `principalId` + `accountId` + `deviceId`，辅以设备硬件托管公钥指纹（Android Keystore / iOS Secure Enclave 或 Keychain）；缺失任一绑定字段或声明超长 TTL 直接拒绝。
-   - 移动端本地安全存储强制 **fail-closed**：Android Keystore / iOS Keychain 初始化失败时**严禁回退到普通明文 SharedPreferences/文件**，必须阻断会话写入并提示重新认证。
-   - Access Token 严格短期（建议 ≤ 15–60 分钟），通过单次有效的 Refresh Token 轮换；**Refresh Token 重用立即触发全设备会话吊销**。
-   - 服务端吊销设备（HTTP `401`/`403` + `device_revoked` 或 WS `4001`）后，客户端必须立即进入 `revoked` 终态，停止自动重连。
+2. **受信设备身份、短期凭证绑定与弱网安全轮换（对齐 RHEA-615 `ShortLivedSessionCredential`）**：
+   - `ShortLivedSessionCredential` 强制绑定 `sessionTokenId` + `principalId` + `accountId` + `deviceId` + `publicKeyFingerprint`；短期 Access Token 上限统一收口为 **15 分钟（`900_000ms`）**，缺失任一绑定字段或超长 TTL 直接拒绝。
+   - 移动端本地安全存储强制 **fail-closed**：Android Keystore / iOS Keychain 初始化失败时**严禁回退到普通明文 SharedPreferences/文件**，且 iOS `KeychainStore` 必须改为 `throws`（先确认新 Refresh Token 落盘成功再消费旧 Token）。
+   - Refresh 轮换引入**客户端单飞互斥锁（Single-Flight Refresh Mutex）** + **服务端同设备公钥指纹短宽限窗（10–15s，默认 12s）**：弱网丢包或并发 401 重试在宽限窗内携带相同 `publicKeyFingerprint` 时幂等返回新凭证，不误触发自毁；超出宽限窗或设备公钥指纹不匹配则立即判定 `refresh_token_reused` 并触发全设备吊销。
+   - 服务端吊销设备（HTTP `401`/`403` + `device_revoked` 或 WS `4001`）后，客户端必须立即进入 `revoked` 终态，停止自动重连并立即中断 `MobileOfflineOutbox` 刷新循环且调用 `purgeAll()`。
 3. **统一会话模型与移动端增量游标（对齐 RHEA-615 PR #6）**：
    - 桌面 `room` 与私聊在 Hub 侧统一映射为 `conversationId`（消除群聊与私聊割裂链路）。
    - 移动端会话列表、消息拉取与未读同步对接 Hub 契约 `SyncCursorRequest`、`LightweightConversationPreview` 与 `ConversationReadWatermark`，彻底替代 60 条硬截断全量快照。
-4. **请求幂等与三重防重放（对齐 RHEA-615 PR #6）**：
-   - 所有写操作携带 `Idempotency-Key` + **三重防重放校验**：一次性 `nonce` + **60s 时间窗**（`±60_000ms`） + 按设备单调递增的 `clientSeq`。
-   - 同 `Idempotency-Key` + 同载荷指纹重试时需生成新 `nonce` 与递增 `clientSeq`，服务端安全合并、不重复发送；同 Key 不同载荷返回 `409 Conflict`；重复 Nonce、超 60s 时间窗或 `clientSeq` 倒退/重放直接拒绝。
-5. **能力协商边界（对齐 RHEA-622 PR #5）**：
-   - 客户端上报的 `capabilities`（如 `decisions-v1`、`live-runs-v1`）仅用于渲染/解码裁剪，**永不授予任何读写权限**；所有读写与审批操作必须以服务端绑定的 `grantedScopes` 与资源 ACL 为唯一权威。
-4. **设备丢失 / 退出 / 撤销本地清理流程**：
+4. **请求幂等与按设备滑动窗口防重放（对齐 RHEA-615 PR #6）**：
+   - 所有写操作携带 `Idempotency-Key` + **按 `deviceId` 分桶的防重放校验**：一次性 `nonce`（`replay_nonce_reused`）+ **±60s 时间窗**（`replay_timestamp_skew`）+ **64 位滑动位图 `clientSeq`**（`replay_seq_regression`）。
+   - 滑动位图窗口容忍移动弱网 HTTP/2 + WSS 并发乱序（如 `seq=12` 先于 `seq=11` 到达不误杀），同时拦截同序号重放与落后窗口的旧序号；同 `Idempotency-Key` + 同载荷指纹重试时生成新 `nonce` 与新 `clientSeq` 安全合并，同 Key 不同载荷返回 `409 Conflict`。
+5. **二维授权模型与能力协商边界（对齐 RHEA-615 & RHEA-622）**：
+   - 授权采用「动作 Scope（`MobileCapabilityScope`）× 资源 ACL（`HubSessionScopes`）」二维联合校验，任一维度不满足即拒绝。
+   - 客户端上报的 `capabilities`（如 `decisions-v1`、`live-runs-v1`）仅用于渲染/解码裁剪，**永不授予任何读写权限**。
+6. **设备丢失 / 退出 / 撤销本地清理与边缘场景防护**：
    - 触发场景：用户点击退出/解绑、收到服务端 `device_revoked`、或用户在另一台设备发起远程吊销。
    - 强制清理清单：
-     1. 立即断开所有 WSS/SSE 长连接并取消后台重连定时器；
+     1. 立即断开所有 WSS/SSE 长连接、取消后台重连定时器并中止进行中的 Outbox 刷新循环；
      2. 清除硬件安全库中的 Access Token、Refresh Token、设备会话元数据与可选直连凭据；
-     3. 清除加密的本地消息缓存与离线待发队列（防止敏感私聊残留在丢失设备上）；
-     4. 清除所有 Standalone WebView Cookie 与网站存储（iOS 遍历 `WKWebsiteDataStore.remove(forIdentifier:)`；Android 清理 `CookieManager` + `WebStorage`）；
+     3. 清除加密的本地消息缓存与离线待发队列（`purgeAll()`）；
+     4. 清除所有 Standalone WebView Cookie 与网站存储（iOS 遍历 `WKWebsiteDataStore.remove(forIdentifier:)`；Android WebView 119+ 清理对应 `ProfileStore`，低版本全清 `CookieManager` + `WebStorage`）；
      5. 清除本地通知栏残留并注销推送设备 Token；
      6. 主动退出时向 Hub 发送 `POST /v1/devices/{deviceId}/revoke` 使服务端立即失效旧凭证。
-5. **不泄露密钥、不虚构额度**：
+   - **设备丢失边缘条件防护**：
+     - **离线/飞行模式拾取防护**：远端吊销指令无法立即触达断网手机，必须叠加**本地生物识别/系统锁屏应用锁**与**本地加密缓存 TTL 自动失效**（超时未连 Hub 自动锁定/要求重新验证）；
+     - **历史直连凭据轮换提醒**：若该设备曾开启 `includeDirectCredentials` 接收过 Hermes API Key，吊销设备时 UI 必须显式提醒用户**前往 Hermes 网关轮换对应 API Key**（仅吊销 Hub 会话无法失效独立的 Hermes Key）；
+     - **遗留局域网桥协同吊销**：Hub 在吊销某台手机时，同步向该账号下所有在线桌面节点下发撤销事件，联动清理旧 `mobile-sync-devices.json` 中的对应设备记录。
+7. **不泄露密钥、不虚构额度**：
    - 管理视图与能力矩阵输出统一经过敏感字段脱敏过滤（剔除 `apiKey`、`token`、`cookie`、`secretValue`、`authorization` 等字段）。
    - 配额接口在无公开 API、网络失败或未授权时必须返回 `status: 'unknown' | 'unsupported'`，UI 显示真实状态提示，绝不编造数字。
 
@@ -219,11 +244,15 @@ flowchart LR
 1. **旧版局域网明文桥接（`MobileSyncServer` HTTP/WS）的处置策略**：
    - 选项 A（推荐）：在新 Hub 上线前仅允许局域网内显式本地环回/可信内网使用，并修正桌面 UI 误导性“AES-256-GCM”文案；接入 Hub 后默认关闭明文 HTTP 桥接。
    - 选项 B：在旧桥接上引入自签名/本地 CA TLS 证书固定（Pinning），保留零服务器纯局域网模式作为长期备选。
-2. **Hermes 脱机直连凭据（`includeDirectCredentials`）默认开关**：
-   - 当前默认 `true`（`mobileSyncServer.ts:249`）。建议改为默认 `false`（严格遵循“密钥不默认同步”），仅在用户手动勾选并确认后才加密下发给指定受信手机。
+2. **Hermes 脱机直连凭据（`includeDirectCredentials`）默认开关与独立 Hotfix**：
+   - 当前默认 `true`（`mobileSyncServer.ts:349`）。建议立即作为独立轻量 Hotfix 改为默认 `false`（严格遵循“密钥不默认同步”），并一并修复 `mobileSyncCrypto.ts:25-29` 假 PBKDF2 与 `MobileSyncSettingsPanel.tsx:206` 中文误导文案。
 3. **Standalone WebView 在“独立 Hub”终局中的定位**：
-   - 保留作为无官方 API 平台的临时兜底通道（但强制补齐 Android Cookie 隔离与退出清理），还是在 Hub 适配完成后逐步收口为仅走合规连接器/明确标注平台限制？
-4. **移动推送通道选型（APNs / FCM / 自建统一推送）**：
-   - 后台静默通知与审批强提醒涉及第三方推送通道（Apple APNs / Google FCM）；推送载荷必须仅含脱敏事件 ID（不传明文消息内容），具体通道选型与部署区域需人类确认。
-5. **移动端管理能力的写入授权边界**：
-   - 定时调度启停/立即运行、远程吊销其他设备、审批高风险工具等操作，在手机端是否默认要求生物识别/系统解锁二次确认（Face ID / 指纹）？
+   - 保留作为无官方 API 平台的临时兜底通道（Android 引入 `androidx.webkit` `ProfileStore` 隔离并在 WebView < 119 显式提示共享容器），还是在 Hub 适配完成后逐步收口为仅走合规连接器/明确标注平台限制？
+4. **自部署 Hub 与官方签名 App 的后台推送（APNs / FCM）证书归属选型**：
+   - **核心矛盾**：Apple APNs 推送密钥（`.p8`）与 Google FCM 服务账号严格绑定官方签名的 App Bundle ID / 包名，自部署 Hub 的用户无法持有官方推送私钥，也不能把私钥内置到开源仓库。
+   - **候选方案（需人类拍板）**：
+     - **选项 A（官方无状态零知识 Push Relay）**：官方托管极简无状态中继，仅转发不含明文的唤醒信号（`conversationId` 哈希 + 事件类型），手机唤醒后再直连用户自部署 Hub 拉取加密内容；
+     - **选项 B（用户自签编译）**：高级自托管用户使用自有 Apple Developer / Firebase 凭据重新签名并编译客户端；
+     - **选项 C（首版前台 WSS 兜底）**：P0/P1 首版不引入任何第三方推送通道，依靠前台 WSS + 断线重连拉取，待 Hub 安全验收通过后再按需开启选项 A。
+5. **移动端管理能力的写入授权与离线设备锁边界**：
+   - 定时调度启停/立即运行、远程吊销其他设备、审批高风险工具等操作，以及离线/飞行模式本地缓存解锁，是否默认强制生物识别/系统解锁二次确认（Face ID / 指纹）？

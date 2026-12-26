@@ -1,6 +1,7 @@
 /**
- * Declarative mobile capability tiers (P0 / P1 / P2), permission & offline
- * degradation evaluator, truthful quota view guard, and credential-redaction
+ * Declarative mobile capability tiers (P0 / P1 / P2), two-dimensional
+ * authorization evaluator (Action Scope × Resource ACL aligned with RHEA-615
+ * `HubSessionScopes`), truthful quota view guard, and credential-redaction
  * utilities for BotArk mobile clients connecting to an independent Hub.
  *
  * Pure ES2023 module (no Node-only or Electron APIs) so it can be shared
@@ -20,6 +21,7 @@ export type MobileCapabilityDomain =
   | 'devices_sync'
   | 'settings_export'
 
+/** Action-level capability scopes (Dimension 1 of 2D authorization). */
 export type MobileCapabilityScope =
   | 'chat:read'
   | 'chat:write'
@@ -39,6 +41,27 @@ export type MobileCapabilityScope =
   | 'export:read'
   | 'settings:admin'
 
+/**
+ * Resource-level ACL scopes mirroring RHEA-615 (PR #6) `HubSessionScopes`
+ * (Dimension 2 of 2D authorization). Every sensitive operation must satisfy
+ * BOTH `MobileCapabilityScope` (action) AND `HubSessionScopes` (resource).
+ */
+export interface HubSessionScopes {
+  readonly allowedConversationIds: readonly string[]
+  readonly allowedAccountIds: readonly string[]
+  readonly allowedDeviceIds: readonly string[]
+  readonly allowedToolNames: readonly string[]
+  readonly allowedArtifactIds: readonly string[]
+}
+
+export type HubAuthResourceType = 'room' | 'account' | 'device' | 'tool' | 'attachment'
+
+export interface MobileResourceTarget {
+  readonly resourceType: HubAuthResourceType
+  /** For `room`, maps directly to unified `conversationId` (RHEA-615). */
+  readonly resourceId: string
+}
+
 export type MobileCapabilityPresentation =
   | 'available'
   | 'read_only'
@@ -54,6 +77,11 @@ export type MobileCapabilityReasonCode =
   | 'desktop_node_offline'
   | 'read_only_scope'
   | 'missing_scope'
+  | 'room_unauthorized'
+  | 'account_unauthorized'
+  | 'device_unauthorized'
+  | 'tool_unauthorized'
+  | 'attachment_unauthorized'
   | 'approval_required'
   | 'unsupported_on_mobile'
 
@@ -79,12 +107,20 @@ export interface MobileCapabilitySpec {
 export interface MobileCapabilityEvalContext {
   readonly hubOnline: boolean
   readonly desktopNodeOnline: boolean
-  /** Server-authorized scopes for this session. Authoritative for access control. */
+  /** Server-authorized action scopes (Dimension 1). Authoritative for action permission. */
   readonly grantedScopes: ReadonlySet<MobileCapabilityScope> | readonly MobileCapabilityScope[]
+  /**
+   * Optional server-authorized resource ACL (`HubSessionScopes`, Dimension 2).
+   * When `resourceTarget` is supplied, `resourceScopes` MUST contain `resourceTarget.resourceId`
+   * (no single-sided action-only bypass).
+   */
+  readonly resourceScopes?: HubSessionScopes
+  /** Specific resource being accessed; evaluated jointly with `resourceScopes`. */
+  readonly resourceTarget?: MobileResourceTarget
   /**
    * Optional wire capabilities advertised by the client (e.g. `decisions-v1`, `live-runs-v1`).
    * Strictly non-authoritative: advertising a client capability can ONLY shape decoding/rendering
-   * and MUST NEVER grant access when `grantedScopes` lacks the required permission (RHEA-622).
+   * and MUST NEVER grant access when `grantedScopes` or `resourceScopes` lacks permission (RHEA-622).
    */
   readonly advertisedClientCapabilities?: readonly string[]
   /** Override when a specific provider or Hub build lacks the backing API. Defaults to spec.publicApiSupported. */
@@ -309,14 +345,80 @@ function hasAllScopes(
   return true
 }
 
+export type ResourceAclDenyCode =
+  | 'room_unauthorized'
+  | 'account_unauthorized'
+  | 'device_unauthorized'
+  | 'tool_unauthorized'
+  | 'attachment_unauthorized'
+
+/**
+ * Checks Dimension 2 (Resource ACL) against RHEA-615 `HubSessionScopes`.
+ * Fails closed when `resourceScopes` is absent or does not explicitly list `resourceId`.
+ */
+export function evaluateResourceAcl(
+  target: MobileResourceTarget,
+  scopes: HubSessionScopes | undefined
+): { readonly ok: true } | { readonly ok: false; readonly code: ResourceAclDenyCode; readonly message: string } {
+  const id = target.resourceId.trim()
+  switch (target.resourceType) {
+    case 'room':
+      if (!scopes || !id || !scopes.allowedConversationIds.includes(id)) {
+        return {
+          ok: false,
+          code: 'room_unauthorized',
+          message: `Session resource ACL does not authorize conversation/room "${id}".`
+        }
+      }
+      return { ok: true }
+    case 'account':
+      if (!scopes || !id || !scopes.allowedAccountIds.includes(id)) {
+        return {
+          ok: false,
+          code: 'account_unauthorized',
+          message: `Session resource ACL does not authorize account "${id}".`
+        }
+      }
+      return { ok: true }
+    case 'device':
+      if (!scopes || !id || !scopes.allowedDeviceIds.includes(id)) {
+        return {
+          ok: false,
+          code: 'device_unauthorized',
+          message: `Session resource ACL does not authorize device "${id}".`
+        }
+      }
+      return { ok: true }
+    case 'tool':
+      if (!scopes || !id || !scopes.allowedToolNames.includes(id)) {
+        return {
+          ok: false,
+          code: 'tool_unauthorized',
+          message: `Session resource ACL does not authorize tool "${id}".`
+        }
+      }
+      return { ok: true }
+    case 'attachment':
+      if (!scopes || !id || !scopes.allowedArtifactIds.includes(id)) {
+        return {
+          ok: false,
+          code: 'attachment_unauthorized',
+          message: `Session resource ACL does not authorize attachment/artifact "${id}".`
+        }
+      }
+      return { ok: true }
+  }
+}
+
 export function getMobileCapabilitySpec(capabilityId: string): MobileCapabilitySpec | undefined {
   return CAPABILITY_BY_ID.get(capabilityId)
 }
 
 /**
- * Evaluates how a mobile screen should present a given capability based on
- * Hub reachability, desktop execution node reachability, API availability,
- * granted scopes, and explicit approval state.
+ * Evaluates how a mobile screen should present a given capability based on:
+ * - Action Scope (`grantedScopes`) × Resource ACL (`resourceScopes` + `resourceTarget`)
+ * - Hub reachability, desktop execution node reachability, API availability,
+ *   and explicit approval state.
  */
 export function evaluateMobileCapability(
   capabilityId: string,
@@ -341,6 +443,23 @@ export function evaluateMobileCapability(
   const apiAvailable = context.providerApiAvailable ?? spec.publicApiSupported
   const canReadByScope = hasAllScopes(granted, spec.readScopes)
   const canWriteByScope = spec.writeScopes.length > 0 && hasAllScopes(granted, spec.writeScopes)
+
+  // Dimension 2: Resource ACL check (joint with Action Scope; fails closed if target is unauthorized).
+  if (context.resourceTarget) {
+    const acl = evaluateResourceAcl(context.resourceTarget, context.resourceScopes)
+    if (!acl.ok) {
+      return {
+        capabilityId: spec.id,
+        tier: spec.tier,
+        presentation: 'unsupported',
+        reasonCode: acl.code,
+        userMessage: acl.message,
+        canRead: false,
+        canWrite: false,
+        requiresApproval: false
+      }
+    }
+  }
 
   // Desktop-only management features or missing public APIs degrade explicitly.
   if (spec.desktopOnly || !apiAvailable) {
