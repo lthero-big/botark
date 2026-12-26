@@ -46,7 +46,9 @@ fn aes_gcm_envelope_and_hkdf_tz2b_roundtrip_and_tamper_detection() {
     // Tampered envelope must fail
     let mut parsed: serde_json::Value = serde_json::from_str(&encrypted).unwrap();
     let orig_payload = parsed["payload"].as_str().unwrap().to_string();
-    let tampered_payload = format!("A{}", &orig_payload[1..]);
+    let flipped = if orig_payload.starts_with('A') { 'B' } else { 'A' };
+    let tampered_payload = format!("{flipped}{}", &orig_payload[1..]);
+    assert_ne!(tampered_payload, orig_payload);
     parsed["payload"] = serde_json::Value::String(tampered_payload);
     assert!(decrypt_at_rest(&parsed.to_string(), &master).is_err());
 
