@@ -21,6 +21,8 @@ class HubClientTest {
         var revoked = false
         var offline = false
         var refreshes = 0
+        var rejectOnce = false
+        var timeoutMs = 1000L
         var timeout = false
         val sent = mutableMapOf<String, String>()
         fun connect(account: String = "alice"): HubClient {
@@ -32,6 +34,10 @@ class HubClientTest {
             val key = profile.key
             if (offline) throw IOException()
             if (revoked) throw Revoked()
+            if (bearer != null && rejectOnce) {
+                rejectOnce = false
+                throw Unauthorized()
+            }
             if (bearer != null) assertEquals(key, bearer)
             return buildJsonObject {
                 when (path) {
@@ -45,7 +51,7 @@ class HubClientTest {
                             assertEquals(key, body!!.field("deviceId"))
                             assertEquals("refresh$key", body.field("refreshToken"))
                             refreshes++
-                            if (timeout) { timeout = false; now += 1000; throw SocketTimeoutException() }
+                            if (timeout) { timeout = false; now += timeoutMs; throw SocketTimeoutException() }
                         }
                         put("accessToken", key)
                         put("refreshToken", "refresh$key")
@@ -121,6 +127,26 @@ class HubClientTest {
         assertEquals(2, hub.refreshes)
     }
 
+    @Test fun concurrent401RefreshAndGraceDeadline() {
+        val hub = MockHub("a")
+        val client = hub.connect()
+        client.pair("ticket")
+        hub.rejectOnce = true
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            (1..3).map { pool.submit { client.sync() } }.forEach { it.get() }
+        } finally { pool.shutdownNow() }
+        assertEquals(1, hub.refreshes)
+        client.enqueue("room", "pending")
+        hub.rejectOnce = true
+        hub.timeout = true
+        hub.timeoutMs = 15001
+        assertThrows(SocketTimeoutException::class.java) { client.sync() }
+        assertEquals(2, hub.refreshes)
+        assertEquals("pending", client.state.queue.single().text)
+        assertNotNull(client.state.grant)
+    }
+
     @Test fun transportRetriesUseFreshNonceAndStableIdWithoutUrlCredentials() {
         val requests = mutableListOf<okhttp3.Request>()
         val client = secureClient().addInterceptor { chain ->
@@ -149,6 +175,7 @@ class HubClientTest {
     @Test fun transportPolicy() {
         assertEquals(listOf(TlsVersion.TLS_1_3), tls13.tlsVersions)
         assertFalse(safeUrl("https://a.example/?%74oken=x".toHttpUrl()))
+        assertFalse(safeUrl("https://a.example/?%74icket=x".toHttpUrl()))
         assertFalse(safeUrl("http://a.example".toHttpUrl()))
         assertEquals("https", bridgeScheme("hub.example"))
         assertThrows(IllegalArgumentException::class.java) { bridgeScheme("ok@elsewhere") }

@@ -10,6 +10,8 @@ import androidx.compose.ui.unit.dp
 import com.qybaihe.botark.BuildConfig
 import com.qybaihe.botark.service.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 
@@ -88,9 +90,14 @@ internal fun HubPanel() {
             try {
                 notice = withContext(Dispatchers.IO) { work() }
                 online = (!probeOnly || online) && client.state.grant != null && !client.state.blocked
+            } catch (e: NodeOffline) {
+                notice = NODE_NOTICE + if (e.queueable) "本地任务可排队，尚未提交。" else "请在桌面上线后重试。"
             } catch (_: Revoked) {
                 online = false
                 notice = "设备授权已撤销，已清除该 Hub 的本机数据。"
+            } catch (_: java.io.IOException) {
+                online = false
+                notice = "Hub 不可达或请求失败，已保留待发队列。请检查网络与权限后重连。"
             } catch (_: Exception) {
                 online = false
                 notice = "连接或授权失败。检查地址、权限和网络后重试。"
@@ -182,10 +189,62 @@ internal fun HubPanel() {
                     if (current.state.blocked) "版本或身份不兼容，已停止收发并保留队列" else "已同步"
                 }
                 val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-                LaunchedEffect(online) {
-                    while (online) {
-                        delay(15000)
-                        if (!busy && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) sync()
+                var streaming by remember(room, online) { mutableStateOf(false) }
+                if (online) Text(if (streaming) "实时推送" else "正在连接推送 · HTTP 同步可用")
+                current.nodeNotice?.let { Text(it) }
+                LaunchedEffect(current, lifecycle, online, room, state.grant.deviceId) {
+                    if (!online) return@LaunchedEffect
+                    lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                        while (isActive && online) {
+                            // Bursts need only one snapshot. Terminal signals always arrive last.
+                            val signals = Channel<StreamSignal>(Channel.CONFLATED)
+                            var handle: HubStream? = null
+                            try {
+                                while (busy) delay(100)
+                                withContext(Dispatchers.IO) {
+                                    handle = current.listen(room) {
+                                        if (it != StreamSignal.PONG) signals.trySend(it)
+                                    }
+                                }
+                                while (isActive && online) {
+                                    when (val signal = withTimeoutOrNull(15000) { signals.receive() }) {
+                                        StreamSignal.READY -> streaming = true
+                                        StreamSignal.PONG -> Unit
+                                        StreamSignal.DISCONNECTED -> break
+                                        StreamSignal.DEVICE_REVOKED, StreamSignal.MEMBERSHIP_REVOKED -> {
+                                            online = false
+                                            room = null
+                                            revision++
+                                            notice = if (signal == StreamSignal.DEVICE_REVOKED)
+                                                "设备授权已撤销，已清除该账号本机数据。"
+                                            else "成员授权已撤销，已移除会话并暂停协作。"
+                                            return@repeatOnLifecycle
+                                        }
+                                        StreamSignal.EVENT, null -> {
+                                            streaming = true
+                                            while (busy) delay(100)
+                                            if (online) sync()
+                                        }
+                                    }
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Revoked) {
+                                online = false
+                                revision++
+                                notice = "会话已失效，已清除该账号本机数据。"
+                                return@repeatOnLifecycle
+                            } catch (_: Exception) {
+                                // Ticket or upgrade unavailable. Fall back to the authenticated snapshot.
+                            } finally {
+                                streaming = false
+                                handle?.close()
+                                signals.close()
+                            }
+                            delay(3000)
+                            if (online && !busy) sync()
+                            delay(12000)
+                        }
                     }
                 }
                 Button(enabled = !busy, onClick = { sync() }) { Text("重连并重试 · 待发 ${state.queue.size}") }
@@ -204,13 +263,37 @@ internal fun HubPanel() {
                         if ("richMessage" in message || "interactiveAction" in message) RichFallback(null)
                     }
                     state.queue.filter { it.room == target }.forEach { Text("待发 · " + it.text) }
+                    val participants = (state.history[target]?.get("conversation") as? JsonObject)
+                        ?.get("participants") as? JsonArray
+                    val choices = remember(participants) {
+                        participants.orEmpty().mapNotNull { item ->
+                            val member = item as? JsonObject ?: return@mapNotNull null
+                            if ("leftAtMs" in member) return@mapNotNull null
+                            val route = runCatching { Json.decodeFromJsonElement<BotRoute>(member.getValue("route")) }
+                                .getOrNull() ?: return@mapNotNull null
+                            if (route.hub != state.profile.hubId) return@mapNotNull null
+                            route to (member["displayName"] as? JsonPrimitive)?.content.orEmpty()
+                        }.toMap()
+                    }
+                    var mentions by remember(target, choices) { mutableStateOf(emptyList<BotRoute>()) }
+                    choices.forEach { (route, name) ->
+                        val alias = clients.firstOrNull { it.state.profile.key == "${route.hub}::${route.account}" }
+                            ?.state?.profile?.displayName.orEmpty()
+                        TextButton(enabled = !busy, onClick = {
+                            mentions = if (route in mentions) mentions - route else mentions + route
+                        }) {
+                            Text((if (route in mentions) "✓ " else "") +
+                                "@$name · $alias (${route.account}) · ${route.provider} · ${route.hub} · ${route.bot}")
+                        }
+                    }
                     OutlinedTextField(draft, { draft = it.take(16000) }, enabled = !busy, label = { Text("消息") })
                     Button(enabled = !busy && draft.isNotBlank() && !state.blocked, onClick = {
                         val text = draft
                         run(current) {
-                            current.enqueue(target, text)
+                            current.enqueue(target, text, mentions)
                             androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
                                 if (draft == text) draft = ""
+                                mentions = emptyList()
                             }
                             current.sync(target)
                             if (current.state.blocked) "需升级，保留待发" else "已同步"

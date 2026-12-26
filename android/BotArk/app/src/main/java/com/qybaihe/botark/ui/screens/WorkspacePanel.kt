@@ -17,8 +17,8 @@ internal fun WorkspacePanel(
     var space by remember(profile) { mutableStateOf(profile.workspace.orEmpty()) }
     var denied by remember(profile) { mutableStateOf(profile.denied) }
     var confirm by remember { mutableStateOf(false) }
-    var selected by remember(profile) { mutableStateOf<Contact?>(null) }
-    var contacts by remember(profile, state.grant, state.blocked) { mutableStateOf(emptyList<Contact>()) }
+    var selected by remember(profile, state.appliedRevision, state.grant) { mutableStateOf<Contact?>(null) }
+    var contacts by remember(profile, state.grant, state.blocked, state.appliedRevision) { mutableStateOf(emptyList<Contact>()) }
     val applied = state.appliedRevision == profile.revision && profile.revision.isNotBlank()
     Text("通讯范围 · " + (profile.workspace?.let { "共享协作空间 · $it" } ?: "隔离账号"))
     Text(when {

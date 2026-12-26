@@ -1,6 +1,7 @@
 package com.qybaihe.botark.service
 
 import java.io.IOException
+import com.qybaihe.botark.BuildConfig
 import java.util.UUID
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -23,19 +24,24 @@ internal fun versionNumber(value: String): Long {
         require(listOf(hubId, accountId).all { it.matches(Regex("[a-zA-Z0-9_.@-]{1,128}")) })
         require(workspace == null || workspace.matches(Regex("[a-zA-Z0-9_.-]{1,128}")))
         val url = endpointUrl.toHttpUrl()
-        require(displayName.isNotBlank() && safeUrl(url) && url.encodedPath == "/" && url.query == null)
+        require(displayName.isNotBlank() && safeUrl(url, BuildConfig.DEBUG && url.host == "127.0.0.1") && url.encodedPath == "/" && url.query == null)
     }
     val key get() = "$hubId::$accountId"
 }
 @Serializable internal data class Grant(val deviceId: String, val fingerprint: String, val token: String,
     val refresh: String, val expires: Long)
-@Serializable internal data class Pending(val room: String, val text: String, val id: String = UUID.randomUUID().toString())
+@Serializable internal data class Pending(val room: String, val text: String, val id: String = UUID.randomUUID().toString(),
+    val mentions: List<BotRoute> = emptyList())
 @Serializable internal data class HubState(
     val profile: HubProfile, val grant: Grant? = null, val queue: List<Pending> = emptyList(),
     val previews: JsonArray = JsonArray(emptyList()), val history: Map<String, JsonObject> = emptyMap(),
     val cachedAt: Long = 0, val blocked: Boolean = false, val appliedRevision: String? = null
 )
 
+internal class HubRejected(val status: Int) : IOException()
+internal class Unauthorized : IOException()
+internal class NodeOffline(val queueable: Boolean) : IOException()
+internal const val NODE_NOTICE = "桌面本地执行节点离线，云端 Bot 可继续使用。"
 internal class Revoked : IOException()
 internal fun JsonObject.field(name: String) = getValue(name).jsonPrimitive.content
 internal fun interface HubPort {
@@ -43,7 +49,7 @@ internal fun interface HubPort {
 }
 
 internal class HttpsHub(
-    private val http: okhttp3.OkHttpClient = secureClient().retryOnConnectionFailure(false).build()
+    internal val http: okhttp3.OkHttpClient = secureClient(loopback = BuildConfig.DEBUG).retryOnConnectionFailure(false).build()
 ) : HubPort {
     override fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject {
         val url = profile.endpointUrl.toHttpUrl().newBuilder().addPathSegments("api/hub/v1")
@@ -59,9 +65,14 @@ internal class HttpsHub(
         return http.newCall(builder.build()).execute().use { response ->
             val source = response.body!!.source()
             require(!source.request(4L * 1024 * 1024 + 1))
-            val data = Json.parseToJsonElement(source.readUtf8()).jsonObject
-            if (data["code"]?.jsonPrimitive?.content?.lowercase() in setOf("device_revoked", "credential_revoked")) throw Revoked()
-            if (!response.isSuccessful || data["ok"]?.jsonPrimitive?.booleanOrNull != true) throw IOException()
+            val data = runCatching { Json.parseToJsonElement(source.readUtf8()).jsonObject }.getOrNull()
+            if (data?.get("code")?.jsonPrimitive?.content?.lowercase() in setOf("device_revoked", "credential_revoked")) throw Revoked()
+            if (response.code == 401) throw Unauthorized()
+            if (data == null) throw IOException()
+            if (response.code == 503 && data["code"] == JsonPrimitive("EXECUTION_NODE_OFFLINE")) {
+                throw NodeOffline(data["details"]?.jsonObject?.get("queueable") == JsonPrimitive(true))
+            }
+            if (!response.isSuccessful || data["ok"]?.jsonPrimitive?.booleanOrNull != true) throw HubRejected(response.code)
             data
         }
     }
@@ -80,13 +91,59 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         state = next
     }
 
-    private fun call(path: String, token: String? = null, body: JsonObject? = null, id: String? = null) =
-        try { port.request(profile, path, token, body, id) }
-        catch (e: Revoked) {
-            state = HubState(profile)
-            persist(state)
+    @Volatile var nodeNotice: String? = null
+        private set
+    private var stream: HubStream? = null
+
+    private fun invalidate(room: String? = null, membership: Boolean = false) {
+        stream?.close()
+        stream = null
+        nodeNotice = null
+        state = if (!membership) HubState(profile) else state.copy(
+            appliedRevision = null,
+            previews = JsonArray(state.previews.filterNot { it.jsonObject.field("conversationId") == room }),
+            history = state.history.filterKeys { it != room },
+            queue = state.queue.filterNot { it.room == room })
+        persist(state)
+    }
+
+    @Synchronized fun listen(room: String?, notify: (StreamSignal) -> Unit): HubStream {
+        check(!state.blocked && state.grant != null)
+        stream?.close()
+        val ticket = call("ws/tickets", token(), buildJsonObject { put("ttlMs", 15000) }).field("ticket")
+        val device = state.grant!!.deviceId
+        lateinit var handle: HubStream
+        handle = HubStream(profile, device, room) { signal ->
+            synchronized(this) {
+                if (stream !== handle || state.grant?.deviceId != device) return@synchronized
+                when (signal) {
+                    StreamSignal.DEVICE_REVOKED -> invalidate()
+                    StreamSignal.MEMBERSHIP_REVOKED -> invalidate(room, true)
+                    else -> Unit
+                }
+                notify(signal)
+            }
+        }
+        stream = handle
+        return handle.start((port as HttpsHub).http, ticket,
+            state.history[room]?.get("resumeCursor")?.jsonPrimitive?.content)
+    }
+
+    // Public entry points are serialized per client. Replay at most once with the same id.
+    private fun call(path: String, token: String? = null, body: JsonObject? = null, id: String? = null): JsonObject {
+        try {
+            return try {
+                port.request(profile, path, token, body, id)
+            } catch (e: Unauthorized) {
+                if (path == "sessions/refresh") throw Revoked()
+                if (token == null) throw e
+                port.request(profile, path, token(force = true), body, id)
+            }
+        } catch (e: Revoked) {
+            if (state.grant != null) invalidate()
             throw e
         }
+    }
 
     @Synchronized fun probe(): String {
         val start = now()
@@ -174,9 +231,9 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         }), null)
     }
 
-    private fun token(): String {
+    private fun token(force: Boolean = false): String {
         val grant = checkNotNull(state.grant)
-        if (grant.expires - now() !in 5_001..900_000) {
+        if (force || grant.expires - now() !in 5_001..900_000) {
             val start = now()
             val body = buildJsonObject {
                 put("refreshToken", grant.refresh)
@@ -193,10 +250,12 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         return state.grant!!.token
     }
 
-    @Synchronized fun enqueue(room: String, text: String) {
+    @Synchronized fun enqueue(room: String, text: String, mentions: List<BotRoute> = emptyList()) {
         check(state.grant != null && !state.blocked && text.isNotBlank() && text.length <= 16000)
         require(state.previews.any { it.jsonObject.field("conversationId") == room })
-        save(state.copy(queue = state.queue + Pending(room, text)))
+        require(mentions.all { it.hub == profile.hubId })
+        save(state.copy(queue = state.queue + Pending(room, text, mentions = mentions.distinct())))
+        nodeNotice = null
     }
 
     @Synchronized fun sync(room: String? = null) {
@@ -215,9 +274,26 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         }
         save(state.copy(previews = previews, history = history, cachedAt = now()))
         for (msg in state.queue) {
-            check(msg.room in ids && msg.room.matches(Regex("[A-Za-z0-9_:-]+")))
-            call("conversations/${msg.room}/messages", token(), buildJsonObject { put("text", msg.text) }, msg.id)
-            save(state.copy(queue = state.queue.drop(1)))
+            // A room may disappear while offline. Never block unrelated cloud sends.
+            if (msg.room !in ids) {
+                save(state.copy(queue = state.queue.filterNot { it.room == msg.room }, appliedRevision = null))
+                nodeNotice = "会话已不可用，已移除该会话的待发消息并暂停协作。"
+                continue
+            }
+            check(msg.room.matches(Regex("[A-Za-z0-9_:-]+")))
+            val result = try {
+                call("conversations/${msg.room}/messages", token(), buildJsonObject {
+                    put("text", msg.text)
+                    if (msg.mentions.isNotEmpty()) put("mentions", Json.encodeToJsonElement(msg.mentions))
+                }, msg.id)
+            } catch (e: NodeOffline) {
+                nodeNotice = NODE_NOTICE + "消息仍在本机待发。"
+                continue
+            }
+            if (result["routingReceipts"]?.jsonArray?.any {
+                it.jsonObject["deliveryStatus"] == JsonPrimitive("node_offline_queueable")
+            } == true) nodeNotice = NODE_NOTICE + "群消息已提交，本地任务可排队，请勿重复发送。"
+            save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
         }
         if (room != null && room in ids) {
             require(room.matches(Regex("[A-Za-z0-9_:-]+")))

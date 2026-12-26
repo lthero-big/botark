@@ -22,7 +22,7 @@ internal fun bridgeScheme(host: String): String {
 internal fun safeUrl(url: HttpUrl, bridge: Boolean = false): Boolean =
     (url.isHttps || (bridge && bridgeScheme(url.host) == "http")) &&
         url.username.isEmpty() && url.password.isEmpty() && url.fragment == null &&
-        url.queryParameterNames.none { it.contains("token", ignoreCase = true) }
+        url.queryParameterNames.none { it.contains("token", ignoreCase = true) || it.contains("ticket", ignoreCase = true) }
 
 internal fun secureClient(bridge: Boolean = false, loopback: Boolean = false) = OkHttpClient.Builder()
     .connectionSpecs(if (bridge || loopback) listOf(tls13, ConnectionSpec.CLEARTEXT) else listOf(tls13))

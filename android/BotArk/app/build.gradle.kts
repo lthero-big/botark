@@ -173,3 +173,9 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
+
+tasks.withType<Test>().configureEach {
+    val fixture = providers.environmentVariable("BOTARK_HUB_FIXTURE")
+    inputs.property("loopbackHub", fixture.orElse(""))
+    if (fixture.isPresent) inputs.dir(fixture.get())
+}
