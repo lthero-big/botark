@@ -1374,12 +1374,30 @@ impl DelegationEngine {
                 || !bot.enabled
                 || !bot.accepts_delegation
                 || bot.collaboration_mode == "isolated_account";
-            let closed_cap = crate::availability::capability(
+            let matched_node = bot
+                .execution_node_id
+                .as_deref()
+                .and_then(|nid| {
+                    nodes.iter().find(|n| {
+                        n.node_id == nid
+                            && n.account_id == bot.route.account_id
+                            && n.exposed_bot_keys.contains(&bot.route_key)
+                    })
+                })
+                .or_else(|| {
+                    nodes.iter().find(|n| {
+                        n.account_id == bot.route.account_id
+                            && n.exposed_bot_keys.contains(&bot.route_key)
+                    })
+                });
+            let closed_cap = crate::availability::capability_with_node_media(
                 &bot.provider_id,
                 &av.tier,
                 &av.effective_locality,
                 ready,
                 is_isolated_cap,
+                matched_node,
+                Some(&bot.route_key),
             );
             friends.push(json!({
                 "route": bot.route,
@@ -1390,7 +1408,10 @@ impl DelegationEngine {
                 "capabilities": bot.capabilities,
                 "onlineStatus": bot.online_status,
                 "locality": bot.locality,
+                "effectiveLocality": av.effective_locality,
                 "executionNodeId": bot.execution_node_id,
+                "nodeDisplayName": bot.node_display_name.clone().or_else(|| av.node_display_name.clone()),
+                "authorizationScope": bot.authorization_scope,
                 "collaborationMode": bot.collaboration_mode,
                 "workspaceId": bot.workspace_id,
                 "acceptsDelegation": bot.accepts_delegation,

@@ -1,0 +1,452 @@
+{
+  "schemaVersion": "rhea-745-test-vectors/v1",
+  "contractId": "rhea-745-local-bot-directory-relay/v1",
+  "architectureMode": "rust_first",
+  "contractDoc": "docs/architecture/rhea-745-local-bot-directory-relay-contract.md",
+  "parentIssue": "RHEA-745",
+  "stageIssue": "RHEA-750",
+  "unblocks": [
+    "RHEA-751"
+  ],
+  "reusedFoundations": [
+    "RHEA-645",
+    "RHEA-680",
+    "RHEA-689",
+    "RHEA-731",
+    "RHEA-735",
+    "RHEA-747"
+  ],
+  "privacyAttestation": {
+    "syntheticOnly": true,
+    "containsRealUserData": false,
+    "containsRealSecrets": false,
+    "containsUserScreenshots": false,
+    "containsRealPrivateHistory": false
+  },
+  "canonicalRules": {
+    "routeKeyPattern": "^[^:]+::[^:]+::[^:]+::[^:]+$",
+    "nodeHeartbeatTimeoutMs": 90000,
+    "leaseDurationMs": 35000,
+    "closedPlatformsWithoutIsolatedSession": [
+      "dot",
+      "orca",
+      "today",
+      "cue",
+      "ds-bot"
+    ],
+    "allowedAuthorizationScopes": [
+      "owner_only",
+      "shared_workspace"
+    ],
+    "reservedInternalMetadataKinds": [
+      "friend_collab_request",
+      "friend_collab_reply",
+      "friend_dm_request",
+      "friend_dm_reply",
+      "group_local_relay_reply"
+    ],
+    "forbiddenMetadataUploadKeys": [
+      "cookie",
+      "cookies",
+      "storageState",
+      "electronPartition",
+      "localCliCredentials",
+      "refreshToken",
+      "notary",
+      "noisePrivateKey",
+      "osid",
+      "__Secure-1PSID",
+      "apiKey",
+      "api_key",
+      "secret",
+      "secrets",
+      "password",
+      "accessToken",
+      "access_token",
+      "authorization",
+      "privateKey",
+      "private_key",
+      "sessionToken",
+      "session_token",
+      "rawPrivateHistory",
+      "privateChatHistory",
+      "fullChatHistory",
+      "dmHistory",
+      "unauthorizedDirectory",
+      "unauthorizedBots",
+      "localDirectoryDump"
+    ],
+    "mandatoryLeaseFields": [
+      "jobKind",
+      "jobId",
+      "runId",
+      "leaseId",
+      "leaseExpiresAtMs",
+      "conversationId",
+      "targetRoute",
+      "targetRouteKey",
+      "nodeId",
+      "deviceId",
+      "isolatedSessionMode",
+      "includesFullHistory",
+      "prompt",
+      "authorizedExcerpts"
+    ],
+    "forbiddenLeaseKeys": [
+      "cookie",
+      "cookies",
+      "storageState",
+      "electronPartition",
+      "refreshToken",
+      "fullHistory",
+      "dmHistory",
+      "apiKey"
+    ]
+  },
+  "syntheticActors": {
+    "hubId": "hub-rhea750-synth",
+    "tenantDefault": "default",
+    "tenantOther": "tenant-other-synth",
+    "workspaceShared": "ws-hybrid-synth-1",
+    "workspaceOther": "ws-other-synth-2",
+    "ownerAccount": {
+      "username": "synth_owner",
+      "accountId": "acct_synth_owner",
+      "accountAlias": "OwnerLab",
+      "nodeId": "node-mac-owner-1",
+      "nodeDisplayName": "Synth Mac Studio A"
+    },
+    "peerAccount": {
+      "username": "synth_peer",
+      "accountId": "acct_synth_peer",
+      "accountAlias": "PeerLab",
+      "nodeId": "node-mac-peer-1",
+      "nodeDisplayName": "Synth MacBook Peer"
+    },
+    "isolatedAccount": {
+      "username": "synth_iso",
+      "accountId": "acct_synth_iso",
+      "accountAlias": "IsolatedLab",
+      "nodeId": "node-mac-iso-1",
+      "nodeDisplayName": "Synth Isolated Mac"
+    },
+    "crossTenantAccount": {
+      "username": "synth_other_tenant",
+      "accountId": "acct_synth_other_tenant",
+      "accountAlias": "OtherTenantLab"
+    }
+  },
+  "positiveVectors": [
+    {
+      "id": "pos_01_hybrid_group_dispatch_and_relay_writeback",
+      "description": "Same-workspace hybrid group (Cloud A gemini + Cloud B qwen + authorized Local Bot meta-muse on owner desktop node) dispatches via pull-only Local Relay and writes back a real group message with full provenance metadata and WS broadcasts.",
+      "setup": {
+        "workspaceId": "ws-hybrid-synth-1",
+        "cloudBots": [
+          {
+            "providerId": "gemini",
+            "accountId": "acct_synth_owner",
+            "botId": "cloud-gemini-a",
+            "displayName": "Cloud Gemini A",
+            "locality": "cloud_bot"
+          },
+          {
+            "providerId": "qwen",
+            "accountId": "acct_synth_peer",
+            "botId": "cloud-qwen-b",
+            "displayName": "Cloud Qwen B",
+            "locality": "cloud_bot"
+          }
+        ],
+        "localBot": {
+          "providerId": "meta-muse",
+          "accountId": "acct_synth_owner",
+          "botId": "local-muse-1",
+          "displayName": "Local Muse",
+          "locality": "desktop_local_node",
+          "executionNodeId": "node-mac-owner-1",
+          "authorizationScope": "shared_workspace"
+        }
+      },
+      "expected": {
+        "dispatchHttpStatus": 200,
+        "cloudReceiptDeliveryStatus": "routed_cloud",
+        "localReceiptDeliveryStatus": "routed_local_node",
+        "relayJobKind": "group_chat_relay",
+        "isolatedSessionMode": "fresh_session",
+        "includesFullHistory": false,
+        "completeHttpStatus": 200,
+        "writtenMessageAuthorKind": "bot",
+        "writtenMessageMetaKind": "group_local_relay_reply",
+        "writtenMessageExecutionLocality": "desktop_local_node",
+        "writtenMessageExecutionNodeId": "node-mac-owner-1",
+        "wsEventTypes": [
+          "group_relay.job_updated",
+          "message.created"
+        ]
+      }
+    },
+    {
+      "id": "pos_02_hybrid_group_mention_auto_enqueues_relay",
+      "description": "Posting a group chat message with @mentions targeting Cloud B and authorized Local Bot atomically enqueues a Local Relay job anchored to sourceMessageId and populates routingReceipts[].relayJobId.",
+      "expected": {
+        "postMessageHttpStatus": 201,
+        "localReceiptDeliveryStatus": "routed_local_node",
+        "localReceiptRelayState": "queued",
+        "relayJobAnchoredToSourceMessageId": true
+      }
+    },
+    {
+      "id": "pos_03_same_name_disambiguation_and_4tuple_dedup",
+      "description": "Same displayName ('Architect') across cloud vs local locality, different accounts, different execution nodes, and different botIds yields distinct disambiguationLabel values; re-registering an identical 4-tuple deduplicates cleanly.",
+      "displayName": "Architect",
+      "bots": [
+        {
+          "providerId": "gemini",
+          "accountId": "acct_synth_owner",
+          "botId": "arch-cloud-1",
+          "locality": "cloud_bot"
+        },
+        {
+          "providerId": "meta-muse",
+          "accountId": "acct_synth_owner",
+          "botId": "arch-local-1",
+          "locality": "desktop_local_node",
+          "executionNodeId": "node-mac-owner-1"
+        },
+        {
+          "providerId": "meta-muse",
+          "accountId": "acct_synth_peer",
+          "botId": "arch-local-peer",
+          "locality": "desktop_local_node",
+          "executionNodeId": "node-mac-peer-1"
+        }
+      ],
+      "expected": {
+        "distinctDisambiguationLabelCount": 3,
+        "duplicateAfterReregisterCount": 0
+      }
+    },
+    {
+      "id": "pos_04_four_entry_directory_source_consistency",
+      "description": "All four directory surfaces (/directory/bots, /directory/bots/availability, /workspace/contacts, /friends/discover) reflect identical 4-tuple identity, nodeDisplayName, effectiveLocality, onlineStatus, and closedPlatformCollabCapability.",
+      "expected": {
+        "directoryBotsContainsLocal": true,
+        "availabilityContainsLocalWithLocalOnline": true,
+        "workspaceContactsContainsLocalGrant": true,
+        "friendsDiscoverContainsLocalWithNodeMetadata": true
+      }
+    },
+    {
+      "id": "pos_05_explicit_revoke_atomic_and_idempotent",
+      "description": "DELETE /directory/bots/{routeKey} (and idempotent POST .../revoke) removes shared visibility, prunes exposedBotKeys on the execution node, broadcasts bot.revoked + node config.changed, and preserves owner private DM history.",
+      "expected": {
+        "firstRevokeHttpStatus": 200,
+        "firstRevokeAlreadyRevoked": false,
+        "secondRevokeHttpStatus": 200,
+        "secondRevokeAlreadyRevoked": true,
+        "dmHistoryPreserved": true,
+        "credentialsIsolated": true,
+        "visibleAfterRevoke": false,
+        "nodeExposedKeysContainsRouteAfterRevoke": false
+      }
+    },
+    {
+      "id": "pos_06_owner_only_local_bot_zero_leakage",
+      "description": "Local bot registered with authorizationScope='owner_only' is visible to owner in personal directory view, excluded from ?scope=shared, and completely invisible to shared-workspace peer across all 4 endpoints, nodes/status, and WS broadcasts.",
+      "expected": {
+        "ownerSeesPrivateBot": true,
+        "ownerSharedScopeExcludesPrivateBot": true,
+        "peerSeesPrivateBotInDirectory": false,
+        "peerSeesPrivateBotInAvailability": false,
+        "peerSeesPrivateBotInContacts": false,
+        "peerSeesPrivateBotInFriendsDiscover": false,
+        "peerSeesPrivateBotInNodeExposedKeys": false
+      }
+    },
+    {
+      "id": "pos_07_user_cancel_group_relay_job",
+      "description": "Caller cancels an active group relay job via POST /conversations/{id}/relay-jobs/{jobId}/cancel; worker heartbeat receives cancelRequested=true and late completed outcome is rejected with 409 RUN_ALREADY_TERMINAL.",
+      "expected": {
+        "cancelHttpStatus": 200,
+        "heartbeatCancelRequested": true,
+        "heartbeatRevoked": false,
+        "lateCompleteHttpStatus": 409,
+        "lateCompleteErrorCode": "RUN_ALREADY_TERMINAL"
+      }
+    },
+    {
+      "id": "pos_08_isolated_session_binding_per_group_conversation",
+      "description": "Completed group relay job binds isolated providerSessionId to the group conversation cursor and supports follow-up turns in the same group while blocking session reuse from another conversation.",
+      "expected": {
+        "turn1CompleteHttpStatus": 200,
+        "turn2SameGroupSessionReuseAllowed": true,
+        "otherConversationSessionCollisionStatus": 403,
+        "otherConversationSessionCollisionCode": "NODE_LEASE_MISMATCH"
+      }
+    }
+  ],
+  "negativeVectors": [
+    {
+      "id": "neg_01_unauthorized_owner_only_dispatch_denied",
+      "description": "Shared-workspace peer attempting to dispatch or mention owner's owner_only local bot fails closed with 403 ISOLATED_ACCOUNT_DENIED.",
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "ISOLATED_ACCOUNT_DENIED"
+    },
+    {
+      "id": "neg_02_cross_tenant_and_isolated_account_fail_closed",
+      "description": "Cross-tenant directory/dispatch returns 404 NOT_FOUND (anti-enumeration); isolated_account cross-account dispatch or shared_workspace bot registration fails closed with 403 ISOLATED_ACCOUNT_DENIED.",
+      "expectedCrossTenantStatus": 404,
+      "expectedIsolatedStatus": 403,
+      "expectedIsolatedCode": "ISOLATED_ACCOUNT_DENIED"
+    },
+    {
+      "id": "neg_03_midflight_revoke_aborts_relay_lease",
+      "description": "Revoking a local bot while a Local Relay lease is claimed/running immediately sets the job to revoked_cancelled; heartbeat receives revoked=true + COLLAB_PERMISSION_REVOKED and complete fails with 403 COLLAB_PERMISSION_REVOKED.",
+      "expectedHeartbeatRunState": "revoked_cancelled",
+      "expectedHeartbeatCancelReason": "COLLAB_PERMISSION_REVOKED",
+      "expectedCompleteStatus": 403,
+      "expectedCompleteErrorCode": "COLLAB_PERMISSION_REVOKED"
+    },
+    {
+      "id": "neg_04_switch_isolated_account_aborts_cross_account_relay",
+      "description": "Switching owner account back to isolated_account while a peer-triggered hybrid group relay lease is active immediately cancels the lease (COLLAB_PERMISSION_REVOKED), broadcasts directory removal to former peers, and preserves private DM history.",
+      "expectedCompleteStatus": 403,
+      "expectedCompleteErrorCode": "COLLAB_PERMISSION_REVOKED",
+      "expectedDmHistoryPreserved": true
+    },
+    {
+      "id": "neg_05_node_drops_exposed_bot_key_aborts_lease",
+      "description": "Removing a bot routeKey from exposedBotKeys via POST /nodes/status immediately transitions active group relay leases for that bot on that node to revoked_cancelled (COLLAB_PERMISSION_REVOKED).",
+      "expectedCompleteStatus": 403,
+      "expectedCompleteErrorCode": "COLLAB_PERMISSION_REVOKED"
+    },
+    {
+      "id": "neg_06_node_offline_and_heartbeat_timeout_never_pretends_cloud",
+      "description": "When execution node is offline or heartbeat exceeds 90_000 ms TTL, directory reports onlineStatus='offline', availability reports waiting_local_node (isAvailable=false), and hybrid group dispatch fails closed with EXECUTION_NODE_OFFLINE / NODE_HEARTBEAT_TIMEOUT with zero relay jobs enqueued.",
+      "expectedOfflineErrorCode": "EXECUTION_NODE_OFFLINE",
+      "expectedTimeoutErrorCode": "NODE_HEARTBEAT_TIMEOUT",
+      "expectedFailAllStatus": 503,
+      "expectedRelayJobsEnqueued": 0
+    },
+    {
+      "id": "neg_07_closed_platform_dot_no_isolated_session_gate",
+      "description": "Closed platforms without isolated session (dot/Calpico, orca, today, cue, ds-bot) NEVER enqueue a Local Relay job and NEVER pollute the user main thread; dispatch returns capability_restricted + TARGET_NO_ISOLATED_SESSION (or 403 when failOnAllOffline=true).",
+      "providers": [
+        "dot",
+        "orca",
+        "today",
+        "cue",
+        "ds-bot"
+      ],
+      "expectedDeliveryStatus": "capability_restricted",
+      "expectedErrorCode": "TARGET_NO_ISOLATED_SESSION",
+      "expectedStrictStatus": 403,
+      "expectedRelayJobsEnqueued": 0
+    },
+    {
+      "id": "neg_08_secret_cookie_and_private_history_upload_rejected",
+      "description": "Uploading cookies, browser partition, API keys, secrets, raw private chat history, or unauthorized directory dumps on /directory/bots or /nodes/status is strictly rejected with 403 LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN or SECRET_REJECTED.",
+      "syntheticCases": [
+        {
+          "name": "cookie_field_on_register_bot",
+          "endpoint": "POST /api/hub/v1/directory/bots",
+          "forbiddenPayload": {
+            "providerId": "meta-muse",
+            "botId": "bad-cookie-bot",
+            "displayName": "BadCookieBot",
+            "locality": "desktop_local_node",
+            "executionNodeId": "node-mac-owner-1",
+            "cookie": "SYNTH_COOKIE_NEVER_UPLOAD"
+          },
+          "expectedStatus": 403,
+          "expectedCode": "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN"
+        },
+        {
+          "name": "electron_partition_in_value",
+          "endpoint": "POST /api/hub/v1/directory/bots",
+          "forbiddenPayload": {
+            "providerId": "meta-muse",
+            "botId": "bad-part-bot",
+            "displayName": "persist:synth_partition_1",
+            "locality": "desktop_local_node",
+            "executionNodeId": "node-mac-owner-1"
+          },
+          "expectedStatus": 403,
+          "expectedCode": "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN"
+        },
+        {
+          "name": "raw_private_history_on_register_bot",
+          "endpoint": "POST /api/hub/v1/directory/bots",
+          "forbiddenPayload": {
+            "providerId": "meta-muse",
+            "botId": "bad-history-bot",
+            "displayName": "BadHistoryBot",
+            "locality": "desktop_local_node",
+            "executionNodeId": "node-mac-owner-1",
+            "rawPrivateHistory": "SYNTH_PRIVATE_DM_TRANSCRIPT"
+          },
+          "expectedStatus": 403,
+          "expectedCode": "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN"
+        },
+        {
+          "name": "unauthorized_directory_dump_on_nodes_status",
+          "endpoint": "POST /api/hub/v1/nodes/status",
+          "forbiddenPayload": {
+            "nodeId": "node-mac-owner-1",
+            "displayName": "Synth Node",
+            "platform": "mac",
+            "status": "online",
+            "exposedBotKeys": [],
+            "unauthorizedDirectory": [
+              "unauth-bot-1"
+            ]
+          },
+          "expectedStatus": 403,
+          "expectedCode": "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN"
+        },
+        {
+          "name": "secret_token_in_display_name",
+          "endpoint": "POST /api/hub/v1/directory/bots",
+          "forbiddenPayload": {
+            "providerId": "meta-muse",
+            "botId": "bad-secret-bot",
+            "displayName": "sk-proj-SYNTHETICTESTKEY1234567890ABCDEF",
+            "locality": "desktop_local_node",
+            "executionNodeId": "node-mac-owner-1"
+          },
+          "expectedStatus": 403,
+          "expectedCode": "SECRET_REJECTED"
+        }
+      ]
+    },
+    {
+      "id": "neg_09_wrong_device_or_node_lease_hijack_denied",
+      "description": "Another device of the same user, another nodeId, or another account attempting to claim, heartbeat, or complete a group relay lease is rejected with 403 NODE_LEASE_MISMATCH.",
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "NODE_LEASE_MISMATCH"
+    },
+    {
+      "id": "neg_10_worker_secret_reply_or_dm_session_collision_rejected",
+      "description": "Worker returning a synthetic secret in replyText is rejected with 403 SECRET_REJECTED; returning a providerSessionId already bound to the user's private DM cursor is rejected with 403 NODE_LEASE_MISMATCH, writing zero group messages.",
+      "expectedSecretReplyStatus": 403,
+      "expectedSecretReplyCode": "SECRET_REJECTED",
+      "expectedSessionCollisionStatus": 403,
+      "expectedSessionCollisionCode": "NODE_LEASE_MISMATCH"
+    },
+    {
+      "id": "neg_11_external_forge_group_local_relay_reply_forbidden",
+      "description": "External client attempting to post metadata.kind='group_local_relay_reply' directly via POST /conversations/{id}/messages is rejected with 403 FORBIDDEN.",
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "FORBIDDEN"
+    },
+    {
+      "id": "neg_12_cross_account_node_bind_revoke_and_workspace_spoof_denied",
+      "description": "Binding a bot to another account's executionNodeId, revoking another account's bot, or spoofing a non-matching workspaceId on register_bot fails closed with 403.",
+      "expectedCrossAccountBindStatus": 403,
+      "expectedCrossAccountRevokeStatus": 403,
+      "expectedWorkspaceSpoofStatus": 403,
+      "expectedWorkspaceSpoofCode": "WORKSPACE_MISMATCH"
+    }
+  ]
+}

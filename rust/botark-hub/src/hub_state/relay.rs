@@ -487,6 +487,12 @@ impl HubEngine {
                 break;
             }
         }
+        drop(jobs);
+
+        if leases.len() < limit {
+            let group_leases = self.claim_group_relay_jobs(ctx, nid, &node, keys, body, limit - leases.len())?;
+            leases.extend(group_leases);
+        }
         Ok(leases)
     }
 
@@ -839,6 +845,16 @@ impl HubEngine {
         let mut jobs = self.relay.lock().unwrap();
         self.relay_node(ctx, nid)?;
         let Some((id, j)) = jobs.iter_mut().find(|(_, j)| j.payload["leaseId"] == lease) else {
+            let is_group_lease = {
+                let inner = self.inner.read().unwrap();
+                inner.event_log.group_relay_jobs.iter().any(|g| {
+                    g.tenant_id == ctx.tenant_id && g.lease_id.as_deref() == Some(lease)
+                })
+            };
+            if is_group_lease {
+                drop(jobs);
+                return self.update_group_relay_job(ctx, nid, lease, body, complete);
+            }
             let inner = self.inner.read().unwrap();
             let binding = sha256_hex(&format!("{}:{nid}:{lease}", ctx.device_id));
             if inner.event_log.collab_run_internals.iter().any(|(id, m)| {
@@ -881,7 +897,12 @@ impl HubEngine {
             .ok_or_else(terminal)?;
         let r = inner.event_log.collab_runs[idx].clone();
         let revoked = r.state == S::RevokedCancelled;
-        if revoked && complete {
+        if revoked {
+            if !complete {
+                return Ok(
+                    json!({"ok":true,"runState":"revoked_cancelled","leaseExpiresAtMs":j.payload["leaseExpiresAtMs"],"cancelRequested":true,"revoked":true,"cancelReason":"COLLAB_PERMISSION_REVOKED"}),
+                );
+            }
             return Err(denied("COLLAB_PERMISSION_REVOKED"));
         }
         if r.state.is_terminal() && !revoked && r.state != S::Cancelled {
@@ -1219,5 +1240,1101 @@ impl HubEngine {
         Ok(
             json!({"ok":true,"runId":id,"state":next,"cursorAdvanced":false,"cancellationOutcome":body["cancellationOutcome"]}),
         )
+    }
+
+    // -----------------------------------------------------------------------
+    // RHEA-745 / RHEA-750 Gap #6: Hybrid Group-Chat Pull-Only Local Relay
+    // -----------------------------------------------------------------------
+
+    pub fn reconcile_group_relay_jobs_on_startup_locked(
+        event_log: &mut EventLogSnapshot,
+        at_ms: i64,
+    ) -> usize {
+        let mut interrupted: Vec<(String, String, String, serde_json::Map<String, Value>)> =
+            Vec::new();
+        for job in &mut event_log.group_relay_jobs {
+            if job.state.is_active() {
+                job.state = GroupRelayJobState::Failed;
+                job.error_code = Some("HUB_RESTART_INTERRUPTED".to_string());
+                job.error_message = Some(
+                    "Group Local Relay job interrupted by Hub restart; explicit retry required."
+                        .to_string(),
+                );
+                job.completed_at_ms = Some(at_ms);
+                job.updated_at_ms = at_ms;
+                let payload = Self::build_group_relay_job_ws_payload(job);
+                interrupted.push((
+                    job.tenant_id.clone(),
+                    job.conversation_id.clone(),
+                    job.source_actor_id.clone(),
+                    payload,
+                ));
+            }
+        }
+        let count = interrupted.len();
+        for (tenant_id, conv_id, actor_id, payload) in interrupted {
+            event_log.latest_log_seq += 1;
+            let conv_seq = event_log
+                .conversations
+                .iter()
+                .find(|c| c.tenant_id == tenant_id && c.conversation_id == conv_id)
+                .map(|c| c.latest_seq)
+                .unwrap_or(0);
+            event_log.events.push(HubEvent {
+                event_id: format!("evt_{}", generate_uuid_v7(at_ms)),
+                tenant_id,
+                log_seq: event_log.latest_log_seq,
+                conversation_id: conv_id,
+                conversation_seq: conv_seq,
+                event_type: "group_relay.job_updated".to_string(),
+                actor_id,
+                device_id: "hub-startup-recovery".to_string(),
+                occurred_at_ms: at_ms,
+                idempotency_key: None,
+                visibility: MessageVisibility::All,
+                content_slot_id: None,
+                payload,
+            });
+        }
+        count
+    }
+
+    pub(crate) fn build_group_relay_job_ws_payload(
+        job: &GroupRelayJobRecord,
+    ) -> serde_json::Map<String, Value> {
+        let mut m = serde_json::Map::new();
+        m.insert("jobKind".into(), json!("group_chat_relay"));
+        m.insert("jobId".into(), json!(job.job_id));
+        m.insert("runId".into(), json!(job.job_id));
+        m.insert("conversationId".into(), json!(job.conversation_id));
+        if let Some(ref sm) = job.source_message_id {
+            m.insert("sourceMessageId".into(), json!(sm));
+        }
+        m.insert("targetRoute".into(), json!(job.target_route));
+        m.insert("targetRouteKey".into(), json!(job.target_route_key));
+        m.insert("targetDisplayName".into(), json!(job.target_display_name));
+        m.insert("executionNodeId".into(), json!(job.execution_node_id));
+        if let Some(ref ndn) = job.node_display_name {
+            m.insert("nodeDisplayName".into(), json!(ndn));
+        }
+        m.insert("isolatedSessionMode".into(), json!(job.isolated_session_mode));
+        m.insert("includesFullHistory".into(), json!(job.includes_full_history));
+        m.insert("state".into(), json!(job.state.as_str()));
+        m.insert("isActive".into(), json!(job.state.is_active()));
+        if let Some(ref lid) = job.lease_id {
+            m.insert("leaseId".into(), json!(lid));
+        }
+        if let Some(ref rmid) = job.reply_message_id {
+            m.insert("replyMessageId".into(), json!(rmid));
+        }
+        if let Some(ref ec) = job.error_code {
+            m.insert("errorCode".into(), json!(ec));
+        }
+        if let Some(ref em) = job.error_message {
+            m.insert("errorMessage".into(), json!(em));
+        }
+        m.insert("createdAtMs".into(), json!(job.created_at_ms));
+        m.insert("updatedAtMs".into(), json!(job.updated_at_ms));
+        if let Some(c) = job.completed_at_ms {
+            m.insert("completedAtMs".into(), json!(c));
+        }
+        m
+    }
+
+    pub(crate) fn append_group_relay_job_event_locked(
+        inner: &mut HubInner,
+        job: &GroupRelayJobRecord,
+        device_id: &str,
+        occurred_at_ms: i64,
+    ) -> HubEvent {
+        let conv_seq = inner
+            .event_log
+            .conversations
+            .iter()
+            .find(|c| c.tenant_id == job.tenant_id && c.conversation_id == job.conversation_id)
+            .map(|c| c.latest_seq)
+            .unwrap_or(0);
+        let payload = Self::build_group_relay_job_ws_payload(job);
+        Self::append_event_locked(
+            inner,
+            &job.tenant_id,
+            &job.conversation_id,
+            conv_seq,
+            "group_relay.job_updated",
+            &job.source_actor_id,
+            device_id,
+            occurred_at_ms,
+            None,
+            MessageVisibility::All,
+            None,
+            payload,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_group_relay_job_locked(
+        &self,
+        inner: &mut HubInner,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        bot: &HubBotDirectoryItem,
+        prompt: &str,
+        source_message_id: Option<&str>,
+        reply_to_message_id: Option<&str>,
+        timeout_ms: u64,
+        now: i64,
+    ) -> HubResult<(GroupRelayJobRecord, Option<HubEvent>)> {
+        let clean_prompt = prompt.trim();
+        if clean_prompt.is_empty() {
+            return Err(HubError::invalid_input("Group relay prompt cannot be empty"));
+        }
+        assert_no_secrets(clean_prompt, None)?;
+        crate::availability::require_isolation(&bot.provider_id)?;
+        Self::authorize_bot_target_locked(inner, ctx, bot)?;
+
+        let node = Self::find_matching_node_for_bot_locked(inner, &ctx.tenant_id, bot)
+            .filter(|n| {
+                n.status == "online"
+                    && now - n.last_heartbeat_at_ms <= DEFAULT_DESKTOP_NODE_TTL_MS
+                    && (n.device_id.is_empty()
+                        || Self::ensure_device_active_locked(inner, &ctx.tenant_id, &n.device_id, true)
+                            .is_ok())
+            })
+            .cloned()
+            .ok_or_else(|| {
+                HubError::new(
+                    "EXECUTION_NODE_OFFLINE",
+                    "Target desktop execution node is offline or heartbeat expired",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+            })?;
+
+        let dedup_anchor = source_message_id.unwrap_or(clean_prompt);
+        let dedup_key = sha256_hex(&format!(
+            "group_relay:{}:{}:{}:{}",
+            ctx.tenant_id, conversation_id, dedup_anchor, bot.route_key
+        ));
+        if source_message_id.is_some() {
+            if let Some(existing) = inner.event_log.group_relay_jobs.iter().find(|j| {
+                j.tenant_id == ctx.tenant_id
+                    && j.conversation_id == conversation_id
+                    && j.dedup_key == dedup_key
+                    && (j.state.is_active() || j.state == GroupRelayJobState::Completed)
+            }) {
+                return Ok((existing.clone(), None));
+            }
+        }
+
+        // Minimal bounded excerpt: ONLY optional quoted reply inside THIS conversation (never full history!)
+        let mut excerpts: Vec<String> = Vec::new();
+        if let Some(rid) = reply_to_message_id {
+            let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+            if let Some(quoted_rec) = inner
+                .event_log
+                .messages_by_conversation
+                .get(&key)
+                .and_then(|list| list.iter().find(|m| m.message_id == rid && m.status == "active"))
+                .filter(|m| m.visibility.can_see(&ctx.actor_id))
+            {
+                let hydrated = Self::hydrate_message(inner, quoted_rec);
+                let excerpt: String = hydrated.text.chars().take(400).collect();
+                if assert_no_secrets(&excerpt, None).is_ok() && !excerpt.is_empty() {
+                    let author_label = hydrated
+                        .author_display_name
+                        .as_deref()
+                        .unwrap_or(&hydrated.author_id);
+                    excerpts.push(format!("[Reply #{} {}]: {}", hydrated.seq, author_label, excerpt));
+                }
+            }
+        }
+
+        let conv_title = inner
+            .event_log
+            .conversations
+            .iter()
+            .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| "Group".to_string());
+        let system_prefix = format!(
+            "You are {} ({}) replying inside hybrid group conversation \"{}\". Operate strictly inside an isolated fresh session; do not reference or pollute private DM threads.",
+            bot.display_name, bot.provider_id, conv_title
+        );
+
+        let existing_group_cursor_sid = {
+            let ck = format!("{}::{}::{}", ctx.tenant_id, conversation_id, bot.route_key);
+            inner
+                .event_log
+                .bot_cursors
+                .get(&ck)
+                .and_then(|c| c.provider_session_id.clone())
+        };
+
+        let job = GroupRelayJobRecord {
+            job_id: format!("grj_{}", generate_uuid_v7(now)),
+            tenant_id: ctx.tenant_id.clone(),
+            conversation_id: conversation_id.to_string(),
+            source_message_id: source_message_id.map(String::from),
+            source_actor_id: ctx.actor_id.clone(),
+            source_account_id: ctx.account_id.clone(),
+            source_device_id: ctx.device_id.clone(),
+            target_route: bot.route.clone(),
+            target_route_key: bot.route_key.clone(),
+            target_display_name: bot.display_name.clone(),
+            target_account_alias: bot.account_alias.clone(),
+            execution_node_id: node.node_id.clone(),
+            node_display_name: Some(node.display_name.clone()),
+            isolated_session_mode: "fresh_session".to_string(),
+            includes_full_history: false,
+            prompt: clean_prompt.to_string(),
+            authorized_excerpts: excerpts,
+            system_prefix: Some(system_prefix),
+            dedup_key,
+            state: GroupRelayJobState::Queued,
+            lease_id: None,
+            lease_binding: None,
+            lease_expires_at_ms: None,
+            claimed_node_id: None,
+            claimed_device_id: None,
+            claimed_at_ms: None,
+            accepted_at_ms: None,
+            platform_approval_ref: None,
+            resume_state: None,
+            provider_session_id: existing_group_cursor_sid,
+            reply_message_id: None,
+            error_code: None,
+            error_message: None,
+            cancellation_outcome: None,
+            timeout_ms,
+            deadline_at_ms: now + timeout_ms as i64,
+            created_at_ms: now,
+            updated_at_ms: now,
+            completed_at_ms: None,
+        };
+        inner.event_log.group_relay_jobs.push(job.clone());
+        let ev = Self::append_group_relay_job_event_locked(inner, &job, &ctx.device_id, now);
+        Ok((job, Some(ev)))
+    }
+
+    pub(crate) fn revoke_group_relay_jobs_matching_locked<F>(
+        inner: &mut HubInner,
+        tenant_id: &str,
+        now: i64,
+        error_code: &str,
+        error_message: &str,
+        pred: F,
+    ) -> Vec<HubEvent>
+    where
+        F: Fn(&GroupRelayJobRecord) -> bool,
+    {
+        let mut updated_jobs: Vec<GroupRelayJobRecord> = Vec::new();
+        for job in &mut inner.event_log.group_relay_jobs {
+            if job.tenant_id != tenant_id || !job.state.is_active() {
+                continue;
+            }
+            if pred(job) {
+                job.state = GroupRelayJobState::RevokedCancelled;
+                job.error_code = Some(error_code.to_string());
+                job.error_message = Some(error_message.to_string());
+                job.completed_at_ms = Some(now);
+                job.updated_at_ms = now;
+                updated_jobs.push(job.clone());
+            }
+        }
+        let mut events = Vec::with_capacity(updated_jobs.len());
+        for job in &updated_jobs {
+            events.push(Self::append_group_relay_job_event_locked(
+                inner,
+                job,
+                "hub-revocation",
+                now,
+            ));
+        }
+        events
+    }
+
+    pub(crate) fn fail_group_relay_jobs_node_offline_locked(
+        inner: &mut HubInner,
+        tenant_id: &str,
+        node_id: &str,
+        now: i64,
+    ) -> Vec<HubEvent> {
+        let mut updated_jobs: Vec<GroupRelayJobRecord> = Vec::new();
+        let active_indices: Vec<usize> = inner
+            .event_log
+            .group_relay_jobs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, job)| {
+                if job.tenant_id == tenant_id
+                    && job.state.is_active()
+                    && (job.claimed_node_id.as_deref() == Some(node_id)
+                        || (job.claimed_node_id.is_none() && job.execution_node_id == node_id))
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for idx in active_indices {
+            let job = &mut inner.event_log.group_relay_jobs[idx];
+            let was_claimed = job.claimed_at_ms.is_some();
+            job.state = GroupRelayJobState::NodeOffline;
+            job.error_code = Some(
+                if was_claimed {
+                    "NODE_DISCONNECTED_AFTER_ACCEPT"
+                } else {
+                    "EXECUTION_NODE_OFFLINE"
+                }
+                .to_string(),
+            );
+            job.error_message = Some("Desktop execution node went offline".to_string());
+            job.completed_at_ms = Some(now);
+            job.updated_at_ms = now;
+            updated_jobs.push(job.clone());
+        }
+        let mut events = Vec::with_capacity(updated_jobs.len());
+        for job in &updated_jobs {
+            events.push(Self::append_group_relay_job_event_locked(
+                inner,
+                job,
+                "hub-node-offline",
+                now,
+            ));
+        }
+        events
+    }
+
+    fn verify_group_relay_job_live_acl_locked(
+        inner: &HubInner,
+        job: &GroupRelayJobRecord,
+    ) -> Result<HubBotDirectoryItem, &'static str> {
+        let Some(bot) = inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.tenant_id == job.tenant_id && b.route_key == job.target_route_key)
+        else {
+            return Err("COLLAB_PERMISSION_REVOKED");
+        };
+        if !bot.enabled || crate::availability::no_isolated_session(&bot.provider_id) {
+            return Err("COLLAB_PERMISSION_REVOKED");
+        }
+        if job.source_account_id != job.target_route.account_id {
+            if bot.authorization_scope.as_deref() == Some("owner_only") {
+                return Err("COLLAB_PERMISSION_REVOKED");
+            }
+            if !Self::can_accounts_collaborate_locked(
+                inner,
+                &job.tenant_id,
+                &job.source_account_id,
+                &job.target_route.account_id,
+            ) {
+                return Err("COLLAB_PERMISSION_REVOKED");
+            }
+            if let Some(sp) =
+                Self::find_account_policy(inner, &job.tenant_id, &job.source_account_id)
+            {
+                if sp.denied.iter().any(|d| d == "DIRECTORY" || d == "DELEGATE") {
+                    return Err("COLLAB_PERMISSION_REVOKED");
+                }
+            }
+            if let Some(tp) =
+                Self::find_account_policy(inner, &job.tenant_id, &job.target_route.account_id)
+            {
+                if tp.denied.iter().any(|d| d == "DIRECTORY" || d == "DELEGATE") {
+                    return Err("COLLAB_PERMISSION_REVOKED");
+                }
+            }
+        }
+        if Self::require_active_participant(
+            inner,
+            &job.tenant_id,
+            &job.conversation_id,
+            &job.source_actor_id,
+            &job.source_account_id,
+        )
+        .is_err()
+        {
+            return Err("COLLAB_PERMISSION_REVOKED");
+        }
+        Ok(bot.clone())
+    }
+
+    fn claim_group_relay_jobs(
+        &self,
+        ctx: &RequestContext,
+        nid: &str,
+        node: &HubExecutionNodeStatus,
+        keys: &[Value],
+        body: &Value,
+        limit: usize,
+    ) -> HubResult<Vec<Value>> {
+        let now = now_ms();
+        if node.status != "online" || now - node.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
+
+        let mut leases: Vec<Value> = Vec::new();
+        let mut pending_events: Vec<HubEvent> = Vec::new();
+        let mut dirty = false;
+
+        let job_count = inner.event_log.group_relay_jobs.len();
+        for idx in 0..job_count {
+            if leases.len() >= limit {
+                break;
+            }
+            let snap = inner.event_log.group_relay_jobs[idx].clone();
+            if snap.tenant_id != ctx.tenant_id || snap.state != GroupRelayJobState::Queued {
+                continue;
+            }
+            if snap.deadline_at_ms <= now {
+                let job = &mut inner.event_log.group_relay_jobs[idx];
+                job.state = GroupRelayJobState::Timeout;
+                job.error_code = Some("UPSTREAM_TIMEOUT".to_string());
+                job.completed_at_ms = Some(now);
+                job.updated_at_ms = now;
+                let updated = job.clone();
+                pending_events.push(Self::append_group_relay_job_event_locked(
+                    &mut inner,
+                    &updated,
+                    "hub-timeout",
+                    now,
+                ));
+                dirty = true;
+                continue;
+            }
+            if snap.target_route.account_id != ctx.account_id
+                || snap.execution_node_id != nid
+                || !keys.contains(&json!(snap.target_route_key))
+                || !node.exposed_bot_keys.contains(&snap.target_route_key)
+                || body["supportedProviders"]
+                    .as_array()
+                    .is_some_and(|a| !a.contains(&json!(snap.target_route.provider_id)))
+            {
+                continue;
+            }
+            if Self::verify_group_relay_job_live_acl_locked(&inner, &snap).is_err() {
+                let job = &mut inner.event_log.group_relay_jobs[idx];
+                job.state = GroupRelayJobState::RevokedCancelled;
+                job.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
+                job.error_message =
+                    Some("Permission revoked before execution node claimed job".to_string());
+                job.completed_at_ms = Some(now);
+                job.updated_at_ms = now;
+                let updated = job.clone();
+                pending_events.push(Self::append_group_relay_job_event_locked(
+                    &mut inner,
+                    &updated,
+                    "hub-revocation",
+                    now,
+                ));
+                dirty = true;
+                continue;
+            }
+
+            let lease_id = format!("njl_{}", generate_uuid_v7(now));
+            let lease_expires_at_ms = now + LEASE_MS;
+            let lease_binding = sha256_hex(&format!(
+                "{}:{}:{}:{}",
+                ctx.device_id, nid, lease_id, snap.target_route_key
+            ));
+
+            let lease_payload = json!({
+                "jobKind": "group_chat_relay",
+                "jobId": snap.job_id,
+                "runId": snap.job_id,
+                "leaseId": lease_id,
+                "leaseExpiresAtMs": lease_expires_at_ms,
+                "conversationId": snap.conversation_id,
+                "sourceMessageId": snap.source_message_id,
+                "targetRoute": snap.target_route,
+                "targetRouteKey": snap.target_route_key,
+                "targetDisplayName": snap.target_display_name,
+                "nodeId": nid,
+                "deviceId": ctx.device_id,
+                "isolatedSessionMode": "fresh_session",
+                "includesFullHistory": false,
+                "prompt": snap.prompt,
+                "authorizedExcerpts": snap.authorized_excerpts,
+                "systemPrefix": snap.system_prefix.clone().unwrap_or_default(),
+                "providerSessionId": snap.provider_session_id,
+                "dedupKey": snap.dedup_key,
+                "timeoutMs": snap.timeout_ms
+            });
+            if check_payload(&lease_payload).is_err() {
+                let job = &mut inner.event_log.group_relay_jobs[idx];
+                job.state = GroupRelayJobState::Failed;
+                job.error_code = Some("SECRET_REJECTED".to_string());
+                job.completed_at_ms = Some(now);
+                job.updated_at_ms = now;
+                let updated = job.clone();
+                pending_events.push(Self::append_group_relay_job_event_locked(
+                    &mut inner,
+                    &updated,
+                    "hub-secret-guard",
+                    now,
+                ));
+                dirty = true;
+                continue;
+            }
+
+            let updated_job = {
+                let job = &mut inner.event_log.group_relay_jobs[idx];
+                job.state = GroupRelayJobState::Claimed;
+                job.lease_id = Some(lease_id);
+                job.lease_binding = Some(lease_binding);
+                job.lease_expires_at_ms = Some(lease_expires_at_ms);
+                job.claimed_node_id = Some(nid.to_string());
+                job.claimed_device_id = Some(ctx.device_id.clone());
+                job.claimed_at_ms = Some(now);
+                job.updated_at_ms = now;
+                job.clone()
+            };
+            pending_events.push(Self::append_group_relay_job_event_locked(
+                &mut inner,
+                &updated_job,
+                &ctx.device_id,
+                now,
+            ));
+            dirty = true;
+            leases.push(lease_payload);
+        }
+
+        if dirty {
+            self.persist_event_log(&inner)?;
+            for ev in &pending_events {
+                self.broadcast_event_locked(&inner, ev);
+            }
+        }
+        Ok(leases)
+    }
+
+    fn update_group_relay_job(
+        &self,
+        ctx: &RequestContext,
+        nid: &str,
+        lease: &str,
+        body: &Value,
+        complete: bool,
+    ) -> HubResult<Value> {
+        let node = self.relay_node(ctx, nid)?;
+        check_payload(body)?;
+        assert_no_local_credential_upload(body)?;
+
+        let now = now_ms();
+        let writeback_plan: Option<(
+            RequestContext,
+            String,
+            String,
+            String,
+            Value,
+            InternalBotAuthor,
+            String,
+        )> = {
+            let mut inner = self.inner.write().unwrap();
+            let idx = inner
+                .event_log
+                .group_relay_jobs
+                .iter()
+                .position(|j| j.tenant_id == ctx.tenant_id && j.lease_id.as_deref() == Some(lease))
+                .ok_or_else(|| denied("NODE_LEASE_MISMATCH"))?;
+            let snap = inner.event_log.group_relay_jobs[idx].clone();
+            let expected_binding = sha256_hex(&format!(
+                "{}:{}:{}:{}",
+                ctx.device_id, nid, lease, snap.target_route_key
+            ));
+            if snap.lease_binding.as_deref() != Some(expected_binding.as_str())
+                || snap.claimed_node_id.as_deref() != Some(nid)
+                || snap.claimed_device_id.as_deref() != Some(ctx.device_id.as_str())
+                || snap.target_route.account_id != ctx.account_id
+            {
+                return Err(denied("NODE_LEASE_MISMATCH"));
+            }
+
+            if snap.state == GroupRelayJobState::RevokedCancelled {
+                if !complete {
+                    return Ok(json!({
+                        "ok": true,
+                        "jobKind": "group_chat_relay",
+                        "jobId": snap.job_id,
+                        "runId": snap.job_id,
+                        "runState": "revoked_cancelled",
+                        "cancelRequested": true,
+                        "revoked": true,
+                        "cancelReason": "COLLAB_PERMISSION_REVOKED"
+                    }));
+                }
+                return Err(denied("COLLAB_PERMISSION_REVOKED"));
+            }
+            if snap.state == GroupRelayJobState::Cancelled {
+                if !complete {
+                    return Ok(json!({
+                        "ok": true,
+                        "jobKind": "group_chat_relay",
+                        "jobId": snap.job_id,
+                        "runId": snap.job_id,
+                        "runState": "cancelled",
+                        "cancelRequested": true,
+                        "revoked": false,
+                        "cancelReason": "USER_CANCELLED"
+                    }));
+                }
+                if body["outcome"] != "cancelled" {
+                    return Err(terminal());
+                }
+            } else if snap.state.is_terminal() {
+                return Err(terminal());
+            }
+
+            if snap.deadline_at_ms <= now
+                || snap.lease_expires_at_ms.is_none_or(|exp| exp <= now)
+            {
+                return Err(HubError::conflict("NODE_LEASE_EXPIRED", "Lease expired"));
+            }
+
+            // Anti-TOCTOU live permission re-check BEFORE node status check so revocations always report COLLAB_PERMISSION_REVOKED
+            let bot = match Self::verify_group_relay_job_live_acl_locked(&inner, &snap) {
+                Ok(b) => b,
+                Err(_) => {
+                    let updated = {
+                        let job = &mut inner.event_log.group_relay_jobs[idx];
+                        job.state = GroupRelayJobState::RevokedCancelled;
+                        job.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
+                        job.error_message =
+                            Some("Bot or workspace collaboration permission revoked".to_string());
+                        job.completed_at_ms = Some(now);
+                        job.updated_at_ms = now;
+                        job.clone()
+                    };
+                    let ev = Self::append_group_relay_job_event_locked(
+                        &mut inner,
+                        &updated,
+                        "hub-revocation",
+                        now,
+                    );
+                    self.persist_event_log(&inner)?;
+                    self.broadcast_event_locked(&inner, &ev);
+                    if !complete {
+                        return Ok(json!({
+                            "ok": true,
+                            "jobKind": "group_chat_relay",
+                            "jobId": snap.job_id,
+                            "runId": snap.job_id,
+                            "runState": "revoked_cancelled",
+                            "cancelRequested": true,
+                            "revoked": true,
+                            "cancelReason": "COLLAB_PERMISSION_REVOKED"
+                        }));
+                    }
+                    return Err(denied("COLLAB_PERMISSION_REVOKED"));
+                }
+            };
+
+            if node.status != "online"
+                || now - node.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS
+                || !node.exposed_bot_keys.contains(&snap.target_route_key)
+            {
+                return Err(denied("NODE_LEASE_MISMATCH"));
+            }
+
+            if !complete {
+                let accepted = body["acceptedAtMs"].as_i64().filter(|n| *n > 0);
+                let (next_state, approval_ref) = match body["phase"].as_str() {
+                    Some("dispatching") => {
+                        if snap.state == GroupRelayJobState::Running {
+                            return Err(HubError::conflict(
+                                "INVALID_STATE_TRANSITION",
+                                "Invalid relay resume",
+                            ));
+                        }
+                        (GroupRelayJobState::Claimed, None)
+                    }
+                    Some("accepted_by_platform" | "streaming") => {
+                        (GroupRelayJobState::Running, None)
+                    }
+                    Some("waiting_platform_approval") => {
+                        let r = body["platformApprovalRef"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                HubError::invalid_input("platformApprovalRef required")
+                            })?;
+                        (GroupRelayJobState::WaitingApproval, Some(r.to_string()))
+                    }
+                    _ => return Err(HubError::invalid_input("Unknown phase")),
+                };
+                if next_state != GroupRelayJobState::WaitingApproval
+                    && snap.state == GroupRelayJobState::WaitingApproval
+                    && snap.resume_state.is_some()
+                    && snap.resume_state != Some(next_state)
+                {
+                    return Err(HubError::conflict(
+                        "INVALID_STATE_TRANSITION",
+                        "Invalid relay resume",
+                    ));
+                }
+                let updated = {
+                    let job = &mut inner.event_log.group_relay_jobs[idx];
+                    if next_state == GroupRelayJobState::WaitingApproval
+                        && snap.state != GroupRelayJobState::WaitingApproval
+                    {
+                        job.resume_state = Some(snap.state);
+                    }
+                    job.state = next_state;
+                    job.platform_approval_ref = approval_ref;
+                    job.accepted_at_ms = job
+                        .accepted_at_ms
+                        .or(accepted)
+                        .or_else(|| (next_state == GroupRelayJobState::Running).then_some(now));
+                    job.lease_expires_at_ms = Some(now + LEASE_MS);
+                    job.updated_at_ms = now;
+                    job.clone()
+                };
+                let ev = Self::append_group_relay_job_event_locked(
+                    &mut inner,
+                    &updated,
+                    &ctx.device_id,
+                    now,
+                );
+                self.persist_event_log(&inner)?;
+                self.broadcast_event_locked(&inner, &ev);
+                return Ok(json!({
+                    "ok": true,
+                    "jobKind": "group_chat_relay",
+                    "jobId": updated.job_id,
+                    "runId": updated.job_id,
+                    "leaseExpiresAtMs": now + LEASE_MS,
+                    "runState": updated.state.as_str(),
+                    "waitingOn": if updated.state == GroupRelayJobState::WaitingApproval { "approval" } else { "running" },
+                    "cancelRequested": false,
+                    "revoked": false
+                }));
+            }
+
+            // Completion handling
+            match body["outcome"].as_str() {
+                Some("completed") => {
+                    if snap.state == GroupRelayJobState::WaitingApproval {
+                        return Err(HubError::conflict(
+                            "APPROVAL_REQUIRED",
+                            "Resume approval first",
+                        ));
+                    }
+                    let reply = body["replyText"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| HubError::invalid_input("replyText required"))?;
+                    let sid = body["providerSessionId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            HubError::invalid_input("Isolated providerSessionId required")
+                        })?;
+                    // Prevent main-thread DM / cross-conversation session pollution!
+                    if inner.event_log.bot_cursors.values().any(|cursor| {
+                        cursor.bot_id == snap.target_route_key
+                            && cursor.conversation_id != snap.conversation_id
+                            && cursor.provider_session_id.as_deref() == Some(sid)
+                    }) || inner.event_log.collab_threads.iter().any(|t| {
+                        t.tenant_id == ctx.tenant_id
+                            && t.collab_provider_session_id.as_deref() == Some(sid)
+                    }) {
+                        return Err(denied("NODE_LEASE_MISMATCH"));
+                    }
+                    let (safe_reply, _) = redact_secrets_in_text(reply);
+                    let source_ctx = RequestContext {
+                        tenant_id: snap.tenant_id.clone(),
+                        actor_id: snap.source_actor_id.clone(),
+                        account_id: snap.source_account_id.clone(),
+                        device_id: snap.source_device_id.clone(),
+                        scopes: vec!["sync:write".to_string()],
+                    };
+                    let bot_author = InternalBotAuthor {
+                        author_id: snap.target_route_key.clone(),
+                        author_display_name: bot.display_name.clone(),
+                        author_route: snap.target_route.clone(),
+                    };
+                    let completion_meta = json!({
+                        "kind": "group_local_relay_reply",
+                        "executionLocality": "desktop_local_node",
+                        "executionNodeId": nid,
+                        "nodeDisplayName": node.display_name,
+                        "route": snap.target_route,
+                        "routeKey": snap.target_route_key,
+                        "relayJobId": snap.job_id,
+                        "leaseId": lease,
+                        "sourceMessageId": snap.source_message_id,
+                        "isolatedSessionMode": "fresh_session",
+                        "includesFullHistory": false,
+                        "providerSessionId": sid
+                    });
+                    Some((
+                        source_ctx,
+                        snap.job_id.clone(),
+                        snap.conversation_id.clone(),
+                        safe_reply,
+                        completion_meta,
+                        bot_author,
+                        sid.to_string(),
+                    ))
+                }
+                Some("cancelled") => {
+                    let outcome = body["cancellationOutcome"]
+                        .as_str()
+                        .unwrap_or("local_wait_aborted")
+                        .to_string();
+                    let updated = {
+                        let job = &mut inner.event_log.group_relay_jobs[idx];
+                        job.state = GroupRelayJobState::Cancelled;
+                        job.cancellation_outcome = Some(outcome.clone());
+                        job.completed_at_ms = Some(now);
+                        job.updated_at_ms = now;
+                        job.clone()
+                    };
+                    let ev = Self::append_group_relay_job_event_locked(
+                        &mut inner,
+                        &updated,
+                        &ctx.device_id,
+                        now,
+                    );
+                    self.persist_event_log(&inner)?;
+                    self.broadcast_event_locked(&inner, &ev);
+                    return Ok(json!({
+                        "ok": true,
+                        "jobKind": "group_chat_relay",
+                        "jobId": updated.job_id,
+                        "runId": updated.job_id,
+                        "state": "cancelled",
+                        "cancellationOutcome": outcome
+                    }));
+                }
+                Some("failed") | Some("auth_expired") | Some("timeout") => {
+                    let is_timeout = body["outcome"].as_str() == Some("timeout");
+                    let is_auth = body["outcome"].as_str() == Some("auth_expired");
+                    let err_code = if is_timeout {
+                        "UPSTREAM_TIMEOUT"
+                    } else if is_auth {
+                        "PROVIDER_AUTH_EXPIRED"
+                    } else {
+                        "NODE_EXECUTION_FAILED"
+                    };
+                    let updated = {
+                        let job = &mut inner.event_log.group_relay_jobs[idx];
+                        job.state = if is_timeout {
+                            GroupRelayJobState::Timeout
+                        } else {
+                            GroupRelayJobState::Failed
+                        };
+                        job.error_code = Some(err_code.to_string());
+                        job.error_message = body
+                            .get("errorMessage")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.chars().take(240).collect());
+                        job.completed_at_ms = Some(now);
+                        job.updated_at_ms = now;
+                        job.clone()
+                    };
+                    let ev = Self::append_group_relay_job_event_locked(
+                        &mut inner,
+                        &updated,
+                        &ctx.device_id,
+                        now,
+                    );
+                    self.persist_event_log(&inner)?;
+                    self.broadcast_event_locked(&inner, &ev);
+                    return Ok(json!({
+                        "ok": true,
+                        "jobKind": "group_chat_relay",
+                        "jobId": updated.job_id,
+                        "runId": updated.job_id,
+                        "state": updated.state.as_str(),
+                        "errorCode": err_code
+                    }));
+                }
+                _ => return Err(HubError::invalid_input("Unknown outcome")),
+            }
+        };
+
+        // Write back the real group message OUTSIDE inner write lock (preserves lock order!)
+        let Some((source_ctx, job_id, conv_id, safe_reply, completion_meta, bot_author, sid)) =
+            writeback_plan
+        else {
+            return Err(HubError::internal("Missing writeback plan"));
+        };
+        let (msg, _, _) = self.post_bot_message_with_attachments(
+            &source_ctx,
+            &conv_id,
+            &safe_reply,
+            None,
+            Some(&completion_meta),
+            None,
+            &bot_author,
+        )?;
+
+        let (target_route, target_route_key) = {
+            let mut inner = self.inner.write().unwrap();
+            let idx = inner
+                .event_log
+                .group_relay_jobs
+                .iter()
+                .position(|j| j.tenant_id == ctx.tenant_id && j.job_id == job_id)
+                .ok_or_else(terminal)?;
+            let updated = {
+                let job = &mut inner.event_log.group_relay_jobs[idx];
+                job.state = GroupRelayJobState::Completed;
+                job.reply_message_id = Some(msg.message_id.clone());
+                job.provider_session_id = Some(sid.clone());
+                job.completed_at_ms = Some(now);
+                job.updated_at_ms = now;
+                job.clone()
+            };
+
+            let cursor_key = format!(
+                "{}::{}::{}",
+                ctx.tenant_id, conv_id, updated.target_route_key
+            );
+            let existing_gen = inner
+                .event_log
+                .bot_cursors
+                .get(&cursor_key)
+                .map(|c| c.provider_session_generation)
+                .unwrap_or(1);
+            inner.event_log.bot_cursors.insert(
+                cursor_key,
+                BotConversationCursor {
+                    conversation_id: conv_id.clone(),
+                    bot_id: updated.target_route_key.clone(),
+                    last_processed_seq: msg.seq,
+                    last_processed_message_id: Some(msg.message_id.clone()),
+                    thread_cursors: None,
+                    provider_session_id: Some(sid.clone()),
+                    provider_session_scope: Some("group_local_relay".to_string()),
+                    provider_session_generation: existing_gen,
+                    session_mode: "stateful".to_string(),
+                    brief_version_seen: None,
+                    last_compiled_at_ms: Some(now),
+                    delivered_versions: None,
+                    delivered_memory_ids: None,
+                },
+            );
+
+            let ev = Self::append_group_relay_job_event_locked(
+                &mut inner,
+                &updated,
+                &ctx.device_id,
+                now,
+            );
+            self.persist_event_log(&inner)?;
+            self.broadcast_event_locked(&inner, &ev);
+            (updated.target_route, updated.target_route_key)
+        };
+
+        Ok(json!({
+            "ok": true,
+            "jobKind": "group_chat_relay",
+            "jobId": job_id,
+            "runId": job_id,
+            "conversationId": conv_id,
+            "state": "completed",
+            "replyMessageId": msg.message_id,
+            "replyMessage": msg,
+            "targetRoute": target_route,
+            "targetRouteKey": target_route_key,
+            "executionNodeId": nid,
+            "nodeDisplayName": node.display_name,
+            "providerSessionIdBound": sid
+        }))
+    }
+
+    pub fn list_group_relay_jobs(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+    ) -> HubResult<Vec<GroupRelayJobRecord>> {
+        let inner = self.inner.read().unwrap();
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        Ok(inner
+            .event_log
+            .group_relay_jobs
+            .iter()
+            .filter(|j| j.tenant_id == ctx.tenant_id && j.conversation_id == conversation_id)
+            .cloned()
+            .collect())
+    }
+
+    pub fn cancel_group_relay_job(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        job_id: &str,
+    ) -> HubResult<GroupRelayJobRecord> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+        let (_, caller) = Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        let idx = inner
+            .event_log
+            .group_relay_jobs
+            .iter()
+            .position(|j| {
+                j.tenant_id == ctx.tenant_id
+                    && j.conversation_id == conversation_id
+                    && j.job_id == job_id
+            })
+            .ok_or_else(|| HubError::not_found(format!("Group relay job not found: {}", job_id)))?;
+        let snap = inner.event_log.group_relay_jobs[idx].clone();
+        if snap.source_actor_id != ctx.actor_id
+            && snap.target_route.account_id != ctx.account_id
+            && caller.role != "owner"
+            && caller.role != "admin"
+        {
+            return Err(HubError::forbidden(
+                "Only the caller, bot owner, or room admin may cancel this relay job",
+            ));
+        }
+        if snap.state.is_terminal() {
+            return Ok(snap);
+        }
+        let updated = {
+            let job = &mut inner.event_log.group_relay_jobs[idx];
+            let was_claimed = job.claimed_at_ms.is_some();
+            job.state = GroupRelayJobState::Cancelled;
+            job.cancellation_outcome = Some(
+                if was_claimed {
+                    "local_wait_aborted"
+                } else {
+                    "queued_cancelled"
+                }
+                .to_string(),
+            );
+            job.completed_at_ms = Some(now);
+            job.updated_at_ms = now;
+            job.clone()
+        };
+        let ev = Self::append_group_relay_job_event_locked(&mut inner, &updated, &ctx.device_id, now);
+        self.persist_event_log(&inner)?;
+        self.broadcast_event_locked(&inner, &ev);
+        Ok(updated)
     }
 }
