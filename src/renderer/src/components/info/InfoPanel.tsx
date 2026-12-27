@@ -213,6 +213,43 @@ function BotHero({ bot, account }: { bot: Bot; account?: BotAccount }) {
           />
           <span className="truncate text-ink-muted">· {inspector.displayName}</span>
         </div>
+        {hubScope && (() => {
+          const matched = hubScope.bots.find(
+            (entry) =>
+              entry.routeKey === bot.id ||
+              entry.route.botId === bot.id ||
+              (entry.providerId === bot.platformId && entry.route.accountId === bot.activeAccountId)
+          )
+          const route = matched?.route ?? {
+            hubId: hubScope.hubId,
+            providerId: bot.platformId,
+            accountId: bot.activeAccountId,
+            botId: bot.id
+          }
+          return (
+            <dl
+              data-testid="info-panel-bot-tuple"
+              className="mt-2 space-y-0.5 rounded-lg bg-sunken/70 px-2.5 py-1.5 font-mono text-[10.5px] leading-4 text-ink-muted"
+            >
+              <div className="truncate" title={`hubId: ${route.hubId}`}>
+                <dt className="inline text-ink-faint">hubId: </dt>
+                <dd className="inline text-ink-secondary">{route.hubId}</dd>
+              </div>
+              <div className="truncate" title={`providerId: ${route.providerId}`}>
+                <dt className="inline text-ink-faint">providerId: </dt>
+                <dd className="inline text-ink-secondary">{route.providerId}</dd>
+              </div>
+              <div className="truncate" title={`accountId: ${route.accountId}`}>
+                <dt className="inline text-ink-faint">accountId: </dt>
+                <dd className="inline text-ink-secondary">{route.accountId}</dd>
+              </div>
+              <div className="truncate" title={`botId: ${route.botId}`}>
+                <dt className="inline text-ink-faint">botId: </dt>
+                <dd className="inline text-ink-secondary">{route.botId}</dd>
+              </div>
+            </dl>
+          )
+        })()}
       </div>
       <div className="flex shrink-0 items-center gap-0.5">
         <IconButton

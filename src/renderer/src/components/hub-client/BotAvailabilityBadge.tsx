@@ -64,11 +64,21 @@ export function BotAvailabilityBadge({
     const isUnconnected = resolution.state === 'unconnected'
     const isWaitingNode = resolution.state === 'waiting_local_node'
     const isDanger = resolution.state === 'degraded_error' || resolution.state === 'revoked'
+    const dotTone = resolution.dotTone
+    const dotColorClass =
+      dotTone === 'online'
+        ? 'bg-status-online'
+        : dotTone === 'attention'
+          ? 'bg-status-attention'
+          : dotTone === 'error'
+            ? 'bg-status-error'
+            : 'bg-status-offline'
 
     return (
       <span
         data-testid={testId ?? `bot-availability-badge-${resolution.providerId}`}
         data-availability-state={resolution.state}
+        data-dot-tone={dotTone}
         data-effective-locality={resolution.effectiveLocality}
         title={resolution.detail}
         className={cn(
@@ -77,30 +87,26 @@ export function BotAvailabilityBadge({
           isHealthy && 'font-normal text-ink-secondary',
           isUnconnected && 'font-normal text-ink-muted',
           isWaitingNode &&
-            'rounded-md bg-status-attention/12 px-2 py-0.5 font-medium text-status-attention-ink',
+            'rounded-md bg-status-attention/12 px-1.5 py-0.5 font-medium text-status-attention-ink',
           isDanger &&
-            'rounded-md bg-status-error/10 px-2 py-0.5 font-medium text-status-error-ink',
+            'rounded-md bg-status-error/10 px-1.5 py-0.5 font-medium text-status-error-ink',
           className
         )}
       >
-        {isHealthy && (
-          <span
-            aria-hidden
-            className="size-1.5 shrink-0 rounded-full bg-ink-muted"
-          />
+        <span
+          aria-hidden
+          data-testid="availability-status-dot"
+          data-dot-tone={dotTone}
+          className={cn('size-1.5 shrink-0 rounded-full', dotColorClass)}
+        />
+        {isWaitingNode && variant === 'inline' && (
+          <MonitorOff className="size-3 shrink-0 opacity-85" aria-hidden />
         )}
-        {isUnconnected && (
-          <span
-            aria-hidden
-            className="size-1.5 shrink-0 rounded-full border border-ink-muted"
-          />
+        {resolution.state === 'degraded_error' && variant === 'inline' && (
+          <AlertTriangle className="size-3 shrink-0 opacity-85" aria-hidden />
         )}
-        {isWaitingNode && <MonitorOff className="size-3.5 shrink-0" aria-hidden />}
-        {resolution.state === 'degraded_error' && (
-          <AlertTriangle className="size-3.5 shrink-0" aria-hidden />
-        )}
-        {resolution.state === 'revoked' && (
-          <ShieldAlert className="size-3.5 shrink-0" aria-hidden />
+        {resolution.state === 'revoked' && variant === 'inline' && (
+          <ShieldAlert className="size-3 shrink-0 opacity-85" aria-hidden />
         )}
         <span>{variant === 'compact' ? resolution.compactLabel : resolution.label}</span>
       </span>

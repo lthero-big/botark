@@ -54,6 +54,7 @@ import {
   refreshHubSession,
   revokeHubAuthDevice,
   revokeHubDevice,
+  updateHubCloudConnectorConfig,
   updateWorkspaceMembership,
   type HubAuthDevicesQuery,
   type HubAuthMeResult,
@@ -72,6 +73,11 @@ import {
   type HubUserProfile,
   type LiveHubWsHandle
 } from '@/services/hubClient'
+import {
+  projectBotRenameIntoActiveRuns,
+  projectBotRenameIntoScopedData,
+  reprojectScopedDataFromDirectory
+} from '@/lib/botDisplayName'
 import {
   buildRichReceiptSummary,
   formatRichReceiptMessage,
@@ -114,7 +120,9 @@ export interface HubServerProfile {
   readonly wsUrl: string
   readonly hubId: string | null
   readonly hubVersion: string | null
+  readonly hubRuntime?: 'ts' | 'rust' | string | null
   readonly buildCommit?: string | null
+  readonly hubUpdatedAt?: string | null
   readonly protocolVersion: string | null
   readonly minClientVersion: string | null
   readonly compatibility: HubHealthCompatibility | null
@@ -338,6 +346,9 @@ export function deduplicateServerProfiles(
       wsUrl: mergedWsUrl,
       hubId: primary.hubId ?? secondary.hubId,
       hubVersion: primary.hubVersion ?? secondary.hubVersion,
+      hubRuntime: primary.hubRuntime ?? secondary.hubRuntime ?? null,
+      buildCommit: primary.buildCommit ?? secondary.buildCommit ?? null,
+      hubUpdatedAt: primary.hubUpdatedAt ?? secondary.hubUpdatedAt ?? null,
       protocolVersion: primary.protocolVersion ?? secondary.protocolVersion,
       minClientVersion: primary.minClientVersion ?? secondary.minClientVersion,
       compatibility: primary.compatibility ?? secondary.compatibility,
@@ -543,6 +554,12 @@ export interface HubConnectionStoreState {
     targetRoute: BotRouteTuple,
     text: string
   ) => Promise<{ ok: true; receipts: readonly HubBotRouteReceipt[] } | { ok: false; error: string; code?: string }>
+  readonly renameHubBotConnector: (input: {
+    readonly connectorId: string
+    readonly route: BotRouteTuple
+    readonly nextDisplayName: string
+    readonly patch?: Omit<Parameters<typeof updateHubCloudConnectorConfig>[2], 'displayName' | 'alias'>
+  }) => Promise<{ ok: true; connector: HubCloudConnectorView } | { ok: false; error: string }>
   readonly dismissOfflineNodeAlert: () => void
   readonly clearNotice: () => void
 }
@@ -779,6 +796,93 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     }
   ) => {
     const ev = frame.event
+
+    // Real-time Bot rename projection (`bot.updated`) across all scoped UI surfaces
+    if (ev.type === 'bot.updated') {
+      const route =
+        ev.payload['route'] && typeof ev.payload['route'] === 'object'
+          ? (ev.payload['route'] as BotRouteTuple)
+          : null
+      const displayName =
+        typeof ev.payload['displayName'] === 'string' ? ev.payload['displayName'].trim() : ''
+      const previousDisplayName =
+        typeof ev.payload['previousDisplayName'] === 'string'
+          ? ev.payload['previousDisplayName']
+          : undefined
+      if (route && displayName) {
+        updateScopeData(hubId, accountId, (prev) =>
+          projectBotRenameIntoScopedData(prev, route, displayName, { previousDisplayName })
+        )
+        set((st) => ({
+          activeBotRunsByConversationId: projectBotRenameIntoActiveRuns(
+            st.activeBotRunsByConversationId,
+            route,
+            displayName
+          )
+        }))
+      }
+      return
+    }
+
+    // Real-time conversation metadata / title / participant sync (`conversation.updated`)
+    if (ev.type === 'conversation.updated') {
+      const convId =
+        typeof ev.payload['conversationId'] === 'string'
+          ? ev.payload['conversationId']
+          : frame.conversationId
+      const nextTitle = typeof ev.payload['title'] === 'string' ? ev.payload['title'].trim() : ''
+      const titleCustomized =
+        typeof ev.payload['titleCustomized'] === 'boolean'
+          ? ev.payload['titleCustomized']
+          : undefined
+      const pinned =
+        typeof ev.payload['pinned'] === 'boolean' ? ev.payload['pinned'] : undefined
+      const updatedBotRoute =
+        ev.payload['updatedBotRoute'] && typeof ev.payload['updatedBotRoute'] === 'object'
+          ? (ev.payload['updatedBotRoute'] as BotRouteTuple)
+          : null
+      const updatedBotDisplayName =
+        typeof ev.payload['updatedBotDisplayName'] === 'string'
+          ? ev.payload['updatedBotDisplayName'].trim()
+          : ''
+
+      updateScopeData(hubId, accountId, (prev) => {
+        let next = prev
+        if (updatedBotRoute && updatedBotDisplayName) {
+          next = projectBotRenameIntoScopedData(next, updatedBotRoute, updatedBotDisplayName)
+        }
+        const existingConv = next.conversationsById[convId]
+        const nextConversationsById = existingConv
+          ? {
+              ...next.conversationsById,
+              [convId]: {
+                ...existingConv,
+                ...(nextTitle ? { title: nextTitle } : {}),
+                ...(titleCustomized !== undefined ? { titleCustomized } : {}),
+                ...(pinned !== undefined ? { pinned } : {}),
+                updatedAtMs: ev.occurredAtMs
+              }
+            }
+          : next.conversationsById
+        const nextPreviews = next.previews.map((p) =>
+          p.conversationId === convId
+            ? {
+                ...p,
+                ...(nextTitle ? { title: nextTitle } : {}),
+                ...(titleCustomized !== undefined ? { titleCustomized } : {}),
+                ...(pinned !== undefined ? { pinned } : {})
+              }
+            : p
+        )
+        return {
+          ...next,
+          conversationsById: nextConversationsById,
+          previews: nextPreviews
+        }
+      })
+      return
+    }
+
     updateScopeData(hubId, accountId, (prev) => {
       const nextCursors = {
         ...prev.cursorsByConversationId,
@@ -1149,7 +1253,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   wsUrl: result.wsUrl,
                   hubId: result.hubId,
                   hubVersion: result.hubVersion,
+                  hubRuntime: result.hubRuntime ?? p.hubRuntime ?? null,
                   buildCommit: result.buildCommit ?? p.buildCommit ?? null,
+                  hubUpdatedAt: result.hubUpdatedAt ?? p.hubUpdatedAt ?? null,
                   protocolVersion: result.protocolVersion,
                   minClientVersion: result.minClientVersion,
                   compatibility: result.compatibility,
@@ -1484,12 +1590,15 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
 
       teardownActiveWs(true)
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
       updateAndPersist((st) => {
         const nextScoped = { ...st.scopedData }
         delete nextScoped[key]
         return {
           wsStatus: 'disconnected',
           wsLastRevokeReason: null,
+          activeBotRunsByConversationId: {},
           scopedData: nextScoped,
           profiles: st.profiles.map((p) => {
             if (p.id !== profile.id) return p
@@ -1541,11 +1650,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
 
       teardownActiveWs(true)
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
       updateAndPersist(() => ({
         activeProfileId: targetProfileId,
         activeAccountId: resolvedAccountId,
         wsStatus: 'disconnected',
         wsLastRevokeReason: null,
+        activeBotRunsByConversationId: {},
         pendingSwitch: null
       }))
       if (resolvedAccountId) {
@@ -1562,11 +1674,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const pending = get().pendingSwitch
       if (!pending) return
       teardownActiveWs(true)
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
       updateAndPersist(() => ({
         activeProfileId: pending.targetProfileId,
         activeAccountId: pending.targetAccountId,
         wsStatus: 'disconnected',
         wsLastRevokeReason: null,
+        activeBotRunsByConversationId: {},
         pendingSwitch: null
       }))
       if (pending.targetAccountId) {
@@ -1739,27 +1854,29 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ? existingConvId
             : (previews[0]?.conversationId ?? null)
 
-        updateScopeData(hubId, accountId, (prev) => ({
-          ...prev,
-          previews,
-          bots,
-          nodes,
-          connectors,
-          policy,
-          workspaceContacts,
-          delegations,
-          ...(authMe ? { authMe } : {}),
-          ...(authDevicesRes
-            ? {
-                authDevices: authDevicesRes.devices,
-                authDeviceTotalCount: authDevicesRes.totalCount,
-                authDeviceCounts: authDevicesRes.counts,
-                authDeviceAuditCount: authDevicesRes.auditEntryCount
-              }
-            : {}),
-          activeConversationId: nextActiveConvId,
-          lastSyncedAtMs: Date.now()
-        }))
+        updateScopeData(hubId, accountId, (prev) =>
+          reprojectScopedDataFromDirectory({
+            ...prev,
+            previews,
+            bots,
+            nodes,
+            connectors,
+            policy,
+            workspaceContacts,
+            delegations,
+            ...(authMe ? { authMe } : {}),
+            ...(authDevicesRes
+              ? {
+                  authDevices: authDevicesRes.devices,
+                  authDeviceTotalCount: authDevicesRes.totalCount,
+                  authDeviceCounts: authDevicesRes.counts,
+                  authDeviceAuditCount: authDevicesRes.auditEntryCount
+                }
+              : {}),
+            activeConversationId: nextActiveConvId,
+            lastSyncedAtMs: Date.now()
+          })
+        )
 
         if (authMe?.user) {
           updateAndPersist((st) => ({
@@ -2227,6 +2344,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   })
                 )
                 await get().selectConversation(conversationId)
+                // Also refresh conversation delegations so natural-language DM friend consultations
+                // surface immediately in timeline & Inspector without requiring a full manual sync.
+                void runAuthed((auth) => fetchHubDelegations(auth))
+                  .then((delegations) => {
+                    updateScopeData(hubId, accountId, (prev) => ({ ...prev, delegations }))
+                  })
+                  .catch(() => undefined)
                 return { route, finalText: runRes.finalText ?? '' }
               } finally {
                 get().clearConversationActiveRun(conversationId, reqId)
@@ -2649,6 +2773,88 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const msg = err instanceof HubClientError ? err.friendlyMessage : '派发测试失败'
         pushNotice('error', msg)
         return { ok: false, error: msg, code: err instanceof HubClientError ? err.code : undefined }
+      }
+    },
+
+    renameHubBotConnector: async ({ connectorId, route, nextDisplayName, patch }) => {
+      const cleanName = nextDisplayName.trim()
+      if (!cleanName) {
+        return { ok: false, error: 'Bot 名称不能为空' }
+      }
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+
+      // Capture exact pre-update snapshot for deterministic rollback on failure
+      const prevScoped = get().scopedData[scopeKey]
+      const prevRuns = get().activeBotRunsByConversationId
+      const routeKey = buildBotRouteKey(route)
+      const previousDisplayName =
+        prevScoped?.bots.find((b) => buildBotRouteKey(b.route) === routeKey)?.displayName ??
+        prevScoped?.connectors?.find((c) => c.connectorId === connectorId)?.alias
+
+      // Optimistic live projection across all surfaces (no reload required)
+      if (prevScoped) {
+        updateScopeData(hubId, accountId, (cur) =>
+          projectBotRenameIntoScopedData(cur, route, cleanName, { previousDisplayName })
+        )
+        set((st) => ({
+          activeBotRunsByConversationId: projectBotRenameIntoActiveRuns(
+            st.activeBotRunsByConversationId,
+            route,
+            cleanName
+          )
+        }))
+      }
+
+      try {
+        const updated = await runAuthed((auth) =>
+          updateHubCloudConnectorConfig(auth, connectorId, {
+            displayName: cleanName,
+            alias: cleanName,
+            ...(patch ?? {})
+          })
+        )
+        const canonicalName = updated.alias?.trim() || cleanName
+        updateScopeData(hubId, accountId, (cur) => {
+          const withConnector = {
+            ...cur,
+            connectors: (cur.connectors ?? []).some((c) => c.connectorId === updated.connectorId)
+              ? (cur.connectors ?? []).map((c) => (c.connectorId === updated.connectorId ? updated : c))
+              : [updated, ...(cur.connectors ?? [])]
+          }
+          return projectBotRenameIntoScopedData(withConnector, route, canonicalName, {
+            previousDisplayName
+          })
+        })
+        set((st) => ({
+          activeBotRunsByConversationId: projectBotRenameIntoActiveRuns(
+            st.activeBotRunsByConversationId,
+            route,
+            canonicalName
+          )
+        }))
+        void get().syncActiveHub()
+        return { ok: true, connector: updated }
+      } catch (err) {
+        // Exact rollback to pre-update snapshot on 4xx/5xx/network failure
+        if (prevScoped) {
+          updateAndPersist((st) => ({
+            scopedData: {
+              ...st.scopedData,
+              [scopeKey]: prevScoped
+            },
+            activeBotRunsByConversationId: prevRuns
+          }))
+        }
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '修改 Bot 名称失败，已回滚'
+        pushNotice('error', msg)
+        return { ok: false, error: msg }
       }
     },
 

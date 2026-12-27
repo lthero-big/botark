@@ -1,7 +1,18 @@
 import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
 import { rendererAlias, rendererPlugins, rendererRoot } from './vite.shared.mts'
+
+function resolveWebAppVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as { version?: string }
+    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim()
+  } catch {
+    /* ignore */
+  }
+  return '0.27.0'
+}
 
 function resolveWebBuildCommit(): string {
   const fromEnv = (process.env.BOTARK_BUILD_COMMIT || '').trim()
@@ -16,6 +27,63 @@ function resolveWebBuildCommit(): string {
     /* ignore if outside git repo */
   }
   return 'dev'
+}
+
+function resolveWebBuiltAt(): string {
+  const fromEnv = (process.env.BOTARK_BUILT_AT || '').trim()
+  if (fromEnv) return fromEnv
+  return new Date().toISOString()
+}
+
+const WEB_APP_VERSION = resolveWebAppVersion()
+const WEB_BUILD_COMMIT = resolveWebBuildCommit()
+const WEB_BUILT_AT = resolveWebBuiltAt()
+
+/**
+ * Emits same-origin, unauthenticated, read-only static `dist/web/build-info.json`
+ * and serves `/build-info.json` with `Cache-Control: no-store` during dev/preview
+ * so Web clients can accurately verify deployed SHA updates.
+ */
+function webBuildInfoPlugin(): Plugin {
+  const payload = JSON.stringify(
+    {
+      appVersion: WEB_APP_VERSION,
+      buildCommit: WEB_BUILD_COMMIT,
+      builtAt: WEB_BUILT_AT
+    },
+    null,
+    2
+  )
+  const serveBuildInfo = (
+    req: { url?: string },
+    res: { setHeader: (k: string, v: string) => void; end: (body: string) => void },
+    next: () => void
+  ) => {
+    const path = (req.url || '').split('?')[0]
+    if (path === '/build-info.json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8')
+      res.setHeader('Cache-Control', 'no-store')
+      res.end(payload)
+      return
+    }
+    next()
+  }
+  return {
+    name: 'botark-web-build-info',
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'build-info.json',
+        source: payload
+      })
+    },
+    configureServer(server) {
+      server.middlewares.use(serveBuildInfo)
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(serveBuildInfo)
+    }
+  }
 }
 
 /**
@@ -51,9 +119,11 @@ export default defineConfig({
   root: rendererRoot,
   resolve: { alias: rendererAlias },
   define: {
-    __BOTARK_BUILD_COMMIT__: JSON.stringify(resolveWebBuildCommit())
+    __BOTARK_APP_VERSION__: JSON.stringify(WEB_APP_VERSION),
+    __BOTARK_BUILD_COMMIT__: JSON.stringify(WEB_BUILD_COMMIT),
+    __BOTARK_BUILT_AT__: JSON.stringify(WEB_BUILT_AT)
   },
-  plugins: [...rendererPlugins(), webHubConnectCspPlugin()],
+  plugins: [...rendererPlugins(), webHubConnectCspPlugin(), webBuildInfoPlugin()],
   server: {
     host: '127.0.0.1',
     port: 5174,

@@ -95,6 +95,10 @@ export interface HubConversation {
   conversationId: string
   kind: ConversationKind
   title: string
+  /** `true` once a human explicitly renames this conversation; prevents auto-sync bot renames from overwriting it. */
+  titleCustomized?: boolean
+  /** Canonical 4-tuple of the primary bot participant in a 1:1 DM conversation. */
+  primaryBotRoute?: BotRouteTuple
   createdBy: string
   createdAtMs: number
   updatedAtMs: number
@@ -237,6 +241,8 @@ export interface HubMessage {
 
 export type HubEventType =
   | 'conversation.created'
+  | 'conversation.updated'
+  | 'bot.updated'
   | 'participant.added'
   | 'participant.updated'
   | 'participant.removed'
@@ -422,6 +428,8 @@ export interface LightweightConversationPreview {
   conversationId: string
   kind: ConversationKind
   title: string
+  titleCustomized?: boolean
+  primaryBotRoute?: BotRouteTuple
   lastVisibleSeq: number
   lastMessagePreview?: string
   lastMessageAuthor?: string

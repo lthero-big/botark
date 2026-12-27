@@ -440,21 +440,22 @@ describe('RHEA-674 Live QA Batch — Full Verification (Defects 2, 3, 4)', () =>
     expect(findByTestId(humanRow, 'msg-bubble-user')).toBeDefined()
     expect(findByTestId(humanRow, 'msg-bubble-bot')).toBeUndefined()
 
-    // Legacy metadata Bot message renders as left Bot bubble with rendered Markdown
+    // Legacy metadata Bot message renders as left Bot bubble with rendered Markdown (and DM header denoised per RHEA-677)
     const legacyRow = findByTestId(container, 'msg-m-legacy-bot-2')!
     const legacyBotBubble = findByTestId(legacyRow, 'msg-bubble-bot')
     expect(legacyBotBubble).toBeDefined()
     expect(findByTestId(legacyRow, 'msg-bubble-user')).toBeUndefined()
     expect(findByTestId(legacyRow, 'msg-bot-avatar')).toBeDefined()
-    expect(findByTestId(legacyRow, 'msg-author-name')?.textContent).toContain('Gemini Alpha')
+    expect(findByTestId(legacyRow, 'msg-author-name')).toBeUndefined()
     expect(findAll(legacyBotBubble!, (n) => n.tagName === 'STRONG').length).toBeGreaterThan(0)
 
-    // New Bot 4-tuple message renders as left Bot bubble with identity tag & full Markdown (bold, list, inline code, code block) + XSS safety
+    // New Bot 4-tuple message renders as left Bot bubble with full Markdown (bold, list, inline code, code block) + XSS safety + zero noisy DM pill
     const tupleRow = findByTestId(container, 'msg-m-tuple-bot-3')!
     const tupleBotBubble = findByTestId(tupleRow, 'msg-bubble-bot')
     expect(tupleBotBubble).toBeDefined()
     expect(findByTestId(tupleRow, 'msg-bubble-user')).toBeUndefined()
-    expect(findByTestId(tupleRow, 'msg-bot-identity-tag')?.textContent).toContain('Gemini')
+    expect(findByTestId(tupleRow, 'msg-bot-identity-tag')).toBeUndefined()
+    expect(tupleRow.getAttribute('data-bot-route-key')).toContain('gemini-alpha')
     expect(findAll(tupleBotBubble!, (n) => n.tagName === 'STRONG').length).toBeGreaterThan(0)
     expect(findAll(tupleBotBubble!, (n) => n.tagName === 'LI').length).toBe(2)
     expect(findAll(tupleBotBubble!, (n) => n.tagName === 'CODE').length).toBeGreaterThanOrEqual(2)

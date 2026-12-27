@@ -41,6 +41,24 @@ export type BotAvailabilityState =
   | 'degraded_error'
   | 'revoked'
 
+export type BotAvailabilityDotTone = 'online' | 'offline' | 'attention' | 'error'
+
+export function resolveAvailabilityDotTone(state: BotAvailabilityState): BotAvailabilityDotTone {
+  switch (state) {
+    case 'cloud_ready':
+    case 'local_online':
+      return 'online'
+    case 'waiting_local_node':
+      return 'attention'
+    case 'degraded_error':
+    case 'revoked':
+      return 'error'
+    case 'unconnected':
+    default:
+      return 'offline'
+  }
+}
+
 export type BotRecoveryAction =
   | 'none'
   | 'configure'
@@ -86,8 +104,10 @@ export interface BotAvailabilityResolution {
   readonly localNodeIndependent: boolean
   /** `true` ONLY when the bot can actually execute requests right now (`cloud_ready` | `local_online`). */
   readonly isAvailable: boolean
-  /** `true` for quiet healthy normal states (`cloud_ready` | `local_online`) — no colored badge noise. */
+  /** `true` for quiet healthy normal states (`cloud_ready` | `local_online`) — no colored pill clutter. */
   readonly isHealthyNormal: boolean
+  /** Semantic health dot color decoupled from runtime activity (`online`=green, `offline`=gray, `attention`=amber, `error`=red). */
+  readonly dotTone: BotAvailabilityDotTone
   readonly label: string
   readonly compactLabel: string
   readonly detail: string
@@ -213,6 +233,7 @@ export function resolveBotAvailability(input: BotAvailabilityInput): BotAvailabi
     return {
       ...base,
       state: 'revoked',
+      dotTone: 'error',
       isAvailable: false,
       isHealthyNormal: false,
       label: '已撤销',
@@ -237,6 +258,7 @@ export function resolveBotAvailability(input: BotAvailabilityInput): BotAvailabi
     return {
       ...base,
       state: 'degraded_error',
+      dotTone: 'error',
       isAvailable: false,
       isHealthyNormal: false,
       label: isExpired ? '授权已过期' : '连接异常',
@@ -260,6 +282,7 @@ export function resolveBotAvailability(input: BotAvailabilityInput): BotAvailabi
     return {
       ...base,
       state: 'unconnected',
+      dotTone: 'offline',
       isAvailable: false,
       isHealthyNormal: false,
       label: '未连接',
@@ -282,6 +305,7 @@ export function resolveBotAvailability(input: BotAvailabilityInput): BotAvailabi
     return {
       ...base,
       state: 'cloud_ready',
+      dotTone: 'online',
       isAvailable: true,
       isHealthyNormal: true,
       label: '云端可用',
@@ -298,6 +322,7 @@ export function resolveBotAvailability(input: BotAvailabilityInput): BotAvailabi
     return {
       ...base,
       state: 'degraded_error',
+      dotTone: 'error',
       isAvailable: false,
       isHealthyNormal: false,
       label: '节点异常',
@@ -317,6 +342,7 @@ export function resolveBotAvailability(input: BotAvailabilityInput): BotAvailabi
     return {
       ...base,
       state: 'local_online',
+      dotTone: 'online',
       isAvailable: true,
       isHealthyNormal: true,
       label: '本机在线',
@@ -333,6 +359,7 @@ export function resolveBotAvailability(input: BotAvailabilityInput): BotAvailabi
   return {
     ...base,
     state: 'waiting_local_node',
+    dotTone: 'attention',
     isAvailable: false,
     isHealthyNormal: false,
     label: '等待本地节点',

@@ -20,7 +20,9 @@ import {
   WifiOff
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
+import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
+import { formatBuildTimestamp, getClientWebBuildInfo } from '@/lib/webBuildUpdate'
 import { detectSameOriginServerUrl, normalizeServerUrl } from '@/services/hubClient'
 import {
   makeHubScopeKey,
@@ -139,10 +141,7 @@ export function ServerConnectionPanel({
   const [pairingError, setPairingError] = useState<string | null>(null)
   const [pairingBusy, setPairingBusy] = useState(false)
   const autoProbedSameOriginRef = useRef(false)
-  const webBuildCommit =
-    typeof __BOTARK_BUILD_COMMIT__ === 'string' && __BOTARK_BUILD_COMMIT__.trim()
-      ? __BOTARK_BUILD_COMMIT__.trim()
-      : null
+  const clientBuild = getClientWebBuildInfo()
 
   // When served by a same-origin Hub proxy (e.g. http://127.0.0.1:18842 or HTTPS),
   // auto-detect and probe it once when no profile exists yet, without blocking manual servers.
@@ -424,22 +423,56 @@ export function ServerConnectionPanel({
               const badge = statusBadgeMeta(profile.connectionState)
               const isPairingOpen = pairingProfileId === profile.id
               const isProbing = busyProfileId === profile.id || profile.connectionState === 'probing'
+              const profileOutboxCount = profile.hubId
+                ? profile.accounts.reduce(
+                    (sum, acc) =>
+                      sum + (scopedData[makeHubScopeKey(profile.hubId!, acc.accountId)]?.offlineOutbox.length ?? 0),
+                    0
+                  )
+                : 0
+              const hasProfileException =
+                badge.isException || Boolean(profile.lastError) || profileOutboxCount > 0
+              const hubRuntimeLabel =
+                profile.hubRuntime === 'rust'
+                  ? 'Rust Hub'
+                  : profile.hubRuntime === 'ts'
+                    ? 'TS Hub'
+                    : profile.hubRuntime
+                      ? `${profile.hubRuntime} Hub`
+                      : '未上报'
 
               return (
-                <article
+                <CollapsibleSection
                   key={profile.id}
-                  data-testid={`server-card-${profile.hubId ?? profile.id}`}
-                  className={cn(
-                    'rounded-2xl border bg-main p-4 shadow-soft transition-colors',
-                    isActiveProfile ? 'border-accent-400 ring-1 ring-accent-200' : 'border-line'
-                  )}
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h4 className="truncate text-[14px] font-semibold text-ink">
-                          {profile.displayName}
-                        </h4>
+                  id={`hub-server:${profile.hubId ?? profile.id}`}
+                  testId={`server-card-${profile.hubId ?? profile.id}`}
+                  highlighted={isActiveProfile}
+                  defaultOpen={isActiveProfile || hasProfileException || isPairingOpen}
+                  keepMounted
+                  dataAttributes={{
+                    'data-active-hub': isActiveProfile ? 'true' : 'false',
+                    'data-hub-connection-state': profile.connectionState
+                  }}
+                  leading={
+                    <span
+                      aria-hidden
+                      className={cn(
+                        'size-2 shrink-0 rounded-full',
+                        profile.connectionState === 'connected'
+                          ? 'bg-status-online'
+                          : profile.connectionState === 'offline'
+                            ? 'bg-status-attention'
+                            : profile.connectionState === 'error' || profile.connectionState === 'revoked'
+                              ? 'bg-status-error'
+                              : 'bg-status-offline'
+                      )}
+                    />
+                  }
+                  title={profile.displayName}
+                  subtitle={profile.endpointUrl}
+                  badge={
+                    <>
+                      {!badge.isException && (
                         <span
                           className={cn(
                             'inline-flex items-center gap-1 text-[11.5px] font-medium',
@@ -453,17 +486,40 @@ export function ServerConnectionPanel({
                           )}
                           {badge.label}
                         </span>
-                        {isActiveProfile && (
-                          <span className="text-[11px] font-medium text-ink-secondary">
-                            · 当前使用
+                      )}
+                      {isActiveProfile && (
+                        <span
+                          data-testid={`active-hub-badge-${profile.hubId ?? profile.id}`}
+                          className="rounded-full bg-accent-600/12 px-2 py-0.5 text-[10.5px] font-semibold text-accent-600"
+                        >
+                          当前激活 Hub
+                        </span>
+                      )}
+                    </>
+                  }
+                  exceptionSummary={
+                    hasProfileException ? (
+                      <span className="inline-flex flex-wrap items-center gap-1">
+                        {badge.isException && (
+                          <span
+                            className={cn(
+                              'inline-flex items-center gap-1 text-[11px] font-medium',
+                              badge.cls
+                            )}
+                          >
+                            <WifiOff className="size-3" aria-hidden />
+                            {badge.label}
                           </span>
                         )}
-                      </div>
-                      <p className="mt-0.5 truncate font-mono text-[12px] text-ink-secondary">
-                        {profile.endpointUrl}
-                      </p>
-                    </div>
-
+                        {profileOutboxCount > 0 && (
+                          <span className="rounded-full bg-status-attention/15 px-1.5 py-0.5 text-[10.5px] font-medium text-status-attention-ink">
+                            待发 {profileOutboxCount}
+                          </span>
+                        )}
+                      </span>
+                    ) : undefined
+                  }
+                  headerActions={
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                       <Button
                         size="sm"
@@ -475,7 +531,7 @@ export function ServerConnectionPanel({
                           void probeProfile(profile.id).finally(() => setBusyProfileId(null))
                         }}
                       >
-                        <RefreshCw className={cn('size-3.5', isProbing && 'animate-spin')} aria-hidden />
+                        <RefreshCw className={cn('size-3.5', isProbing && 'animate-spin motion-reduce:animate-none')} aria-hidden />
                         测连
                       </Button>
                       <Button
@@ -505,11 +561,13 @@ export function ServerConnectionPanel({
                         <Trash2 className="size-3.5" aria-hidden />
                       </button>
                     </div>
-                  </div>
-
-                  {/* Health & Handshake Metadata */}
+                  }
+                  className="bg-main"
+                  bodyClassName="p-4 pt-3"
+                >
+                  {/* Health & Handshake Metadata (clearly separates Hub Engine/Version/SHA/UpdatedAt vs Frontend Build) */}
                   {profile.hubId && (
-                    <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl bg-sunken px-3 py-2 text-[11.5px] sm:grid-cols-5">
+                    <div className="grid grid-cols-2 gap-2 rounded-xl bg-sunken px-3 py-2 text-[11.5px] sm:grid-cols-3 lg:grid-cols-6">
                       <div>
                         <span className="block text-[10.5px] text-ink-muted">Hub 标识</span>
                         <span className="font-mono font-medium text-ink">{profile.hubId}</span>
@@ -546,15 +604,28 @@ export function ServerConnectionPanel({
                         </span>
                       </div>
                       <div>
-                        <span className="block text-[10.5px] text-ink-muted">构建版本</span>
+                        <span className="block text-[10.5px] text-ink-muted">Hub 引擎 / 版本</span>
                         <span
                           data-testid="hub-build-commit"
-                          className="font-mono font-medium text-ink"
+                          className="block font-mono font-medium text-ink"
                         >
-                          {profile.hubVersion ?? '0.27.0'}
-                          {(profile.buildCommit || webBuildCommit)
-                            ? ` · ${profile.buildCommit || webBuildCommit}`
-                            : ''}
+                          {hubRuntimeLabel} · v{profile.hubVersion ?? '未上报'}
+                          {profile.buildCommit ? ` · ${profile.buildCommit}` : ''}
+                        </span>
+                        <span className="block text-[10px] tabular-nums text-ink-muted">
+                          更新：{formatBuildTimestamp(profile.hubUpdatedAt)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[10.5px] text-ink-muted">前端构建（Web）</span>
+                        <span
+                          data-testid="server-panel-web-build"
+                          className="block font-mono font-medium text-ink"
+                        >
+                          v{clientBuild.appVersion} · {clientBuild.buildCommit}
+                        </span>
+                        <span className="block text-[10px] tabular-nums text-ink-muted">
+                          构建：{formatBuildTimestamp(clientBuild.builtAt)}
                         </span>
                       </div>
                     </div>
@@ -873,7 +944,7 @@ export function ServerConnectionPanel({
                       })}
                     </div>
                   )}
-                </article>
+                </CollapsibleSection>
               )
             })}
           </div>

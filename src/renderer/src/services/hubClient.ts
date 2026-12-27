@@ -29,7 +29,9 @@ export interface HubHealthProbeResult {
   readonly wsUrl: string
   readonly hubId: string
   readonly hubVersion: string
+  readonly hubRuntime?: 'ts' | 'rust' | string
   readonly buildCommit?: string
+  readonly hubUpdatedAt?: string
   readonly protocolVersion: string
   readonly minClientVersion: string
   readonly capabilities: readonly string[]
@@ -166,6 +168,8 @@ export interface HubConversationPreview {
   readonly conversationId: string
   readonly kind: ConversationKind
   readonly title: string
+  readonly titleCustomized?: boolean
+  readonly primaryBotRoute?: BotRouteTuple
   readonly lastVisibleSeq: number
   readonly lastMessagePreview?: string
   readonly lastMessageAuthor?: string
@@ -194,6 +198,8 @@ export interface HubConversationView {
   readonly conversationId: string
   readonly kind: ConversationKind
   readonly title: string
+  readonly titleCustomized?: boolean
+  readonly primaryBotRoute?: BotRouteTuple
   readonly createdBy: string
   readonly createdAtMs: number
   readonly updatedAtMs: number
@@ -532,13 +538,25 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
     typeof raw['buildCommit'] === 'string' && raw['buildCommit'].trim()
       ? raw['buildCommit'].trim()
       : undefined
+  const hubRuntime =
+    typeof raw['runtime'] === 'string' && raw['runtime'].trim()
+      ? raw['runtime'].trim()
+      : undefined
+  const hubUpdatedAt =
+    typeof raw['updatedAt'] === 'string' && raw['updatedAt'].trim()
+      ? raw['updatedAt'].trim()
+      : typeof raw['builtAt'] === 'string' && raw['builtAt'].trim()
+        ? raw['builtAt'].trim()
+        : undefined
 
   return {
     endpointUrl: normalized.endpointUrl,
     wsUrl,
     hubId: handshake.hubId,
     hubVersion: handshake.hubVersion,
+    ...(hubRuntime ? { hubRuntime } : {}),
     ...(buildCommit ? { buildCommit } : {}),
+    ...(hubUpdatedAt ? { hubUpdatedAt } : {}),
     protocolVersion: handshake.protocolVersion,
     minClientVersion: handshake.minClientVersion,
     capabilities: handshake.capabilities ?? [],

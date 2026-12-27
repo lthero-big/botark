@@ -18,7 +18,10 @@
  *   `workspace/contacts`, `workspace/actions`, 4-tuple `(hubId, providerId, accountId, botId)`
  *   directory/group `@`/delegation routing, and cloud vs offline desktop execution node routing.
  */
+import { execFileSync } from 'node:child_process'
 import { timingSafeEqual } from 'node:crypto'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
 import type { Duplex } from 'node:stream'
@@ -117,6 +120,8 @@ export interface StandaloneHubServerOptions {
   bootstrapToken: string
   hubId?: string
   hubVersion?: string
+  buildCommit?: string
+  updatedAt?: string
   protocolVersion?: string
   supportedProtocolVersions?: readonly string[]
   minClientVersion?: string
@@ -242,11 +247,32 @@ function decodeSegment(raw: string): string {
   }
 }
 
+function resolveTsHubBuildCommit(explicit?: string): string {
+  const fromOpt = (explicit ?? '').trim()
+  if (fromOpt) return fromOpt
+  const fromEnv = (process.env.BOTARK_BUILD_COMMIT ?? '').trim()
+  if (fromEnv) return fromEnv
+  try {
+    const repoDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+    const sha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim()
+    if (sha) return sha
+  } catch {
+    /* ignore if outside git repo */
+  }
+  return 'dev'
+}
+
 export class StandaloneHubServer {
   readonly hubId: string
   private readonly store: HubStore
   private readonly bootstrapToken: string
   private readonly hubVersion: string
+  private readonly buildCommit: string
+  private readonly updatedAt: string
   private readonly protocolVersion: string
   private readonly supportedProtocolVersions: readonly string[]
   private readonly minClientVersion: string
@@ -265,6 +291,7 @@ export class StandaloneHubServer {
   private readonly wsClients = new Set<ActiveWsClient>()
   private wsSeq = 0
   private unsubscribeRevocation: (() => void) | null = null
+  private unsubscribeWorkspaceEvents: (() => void) | null = null
   private server: HttpServer | HttpsServer | null = null
   private listeningPort: number | null = null
 
@@ -275,6 +302,11 @@ export class StandaloneHubServer {
     this.hubId = options.hubId?.trim() || options.store.hubId
     this.bootstrapToken = options.bootstrapToken
     this.hubVersion = options.hubVersion ?? DEFAULT_HUB_VERSION
+    this.buildCommit = resolveTsHubBuildCommit(options.buildCommit)
+    this.updatedAt =
+      options.updatedAt?.trim() ||
+      (process.env.BOTARK_BUILT_AT ?? '').trim() ||
+      new Date(options.now ? options.now() : Date.now()).toISOString()
     this.protocolVersion = options.protocolVersion ?? DEFAULT_PROTOCOL_VERSION
     this.supportedProtocolVersions = options.supportedProtocolVersions ?? [this.protocolVersion]
     this.minClientVersion = options.minClientVersion ?? DEFAULT_MIN_CLIENT_VERSION
@@ -375,6 +407,30 @@ export class StandaloneHubServer {
       this.unsubscribeRevocation = this.store.onDeviceRevoked((info) => {
         this.disconnectRevokedDeviceWs(info.tenantId, info.deviceId, info.reason, info.occurredAtMs)
       })
+      this.unsubscribeWorkspaceEvents = this.store.onWorkspaceEvent((ev) => {
+        for (const client of [...this.wsClients]) {
+          if (client.ctx.tenantId !== ev.tenantId) continue
+          const clientAccount = client.ctx.accountId?.trim() || client.ctx.actorId
+          if (ev.allowedActorIds) {
+            if (!ev.allowedActorIds.has(client.ctx.actorId)) continue
+          } else if (
+            clientAccount !== ev.accountId &&
+            !this.store.canAccountsCollaboratePublic(ev.tenantId, clientAccount, ev.accountId)
+          ) {
+            continue
+          }
+          try {
+            client.conn.sendJson({
+              type: 'event',
+              conversationId: ev.conversationId,
+              opaqueCursor: '',
+              event: ev.event
+            })
+          } catch {
+            /* ignore closed socket during broadcast */
+          }
+        }
+      })
 
       server.once('error', reject)
       server.listen(this.requestedPort, this.host, () => {
@@ -391,6 +447,10 @@ export class StandaloneHubServer {
     if (this.unsubscribeRevocation) {
       this.unsubscribeRevocation()
       this.unsubscribeRevocation = null
+    }
+    if (this.unsubscribeWorkspaceEvents) {
+      this.unsubscribeWorkspaceEvents()
+      this.unsubscribeWorkspaceEvents = null
     }
     for (const client of [...this.wsClients]) {
       for (const stream of client.streams.values()) {
@@ -893,6 +953,9 @@ export class StandaloneHubServer {
 
     return {
       ok: true,
+      runtime: 'ts',
+      buildCommit: this.buildCommit,
+      updatedAt: this.updatedAt,
       protocol: 'hub-prototype-v1',
       ...handshake,
       handshake,
@@ -1288,6 +1351,22 @@ export class StandaloneHubServer {
           idempotencyKey
         })
         sendJson(res, result.deduplicated ? 200 : 201, { ok: true, ...result })
+        return
+      }
+
+      const convItemMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)$/.exec(pathname)
+      if (convItemMatch && method === 'PATCH') {
+        const { ctx } = this.authenticate(req, 'sync:write')
+        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
+        const conversationId = decodeSegment(convItemMatch[1]!)
+        const body = await readJsonBody(req)
+        const idempotencyKey = headerIdempotencyKey(req, body)
+        const updated = this.store.updateConversation(ctx, conversationId, {
+          title: typeof body['title'] === 'string' ? body['title'] : undefined,
+          pinned: typeof body['pinned'] === 'boolean' ? body['pinned'] : undefined,
+          idempotencyKey
+        })
+        sendJson(res, 200, { ok: true, data: updated })
         return
       }
 
