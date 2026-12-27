@@ -110,6 +110,12 @@ const ALLOWED_WORKSPACE_ACTIONS: &[&str] = &["DIRECTORY", "MESSAGE", "GROUP", "D
 const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "user.created",
     "user.updated",
+    "user.disabled",
+    "user.enabled",
+    "user.role_changed",
+    "user.password_reset",
+    "invite.rejected",
+    "admin.bootstrap_completed",
     "user.promoted",
     "user.password_changed",
     "user.force_logout",
@@ -486,6 +492,7 @@ pub struct HubInner {
     pub vault: ConnectorVaultState,
     pub replay_guard: ReplayGuard,
     pub auth_replay_guard: ReplayGuard,
+    pub bootstrap_limiter: RateLimiter,
     pub pre_auth_limiter: RateLimiter,
     pub device_limiter: RateLimiter,
     pub login_failures: LoginFailureTracker,
@@ -640,6 +647,7 @@ impl HubEngine {
                 vault,
                 replay_guard,
                 auth_replay_guard,
+                bootstrap_limiter: RateLimiter::new(5, 60000),
                 pre_auth_limiter,
                 device_limiter,
                 login_failures,
@@ -2154,6 +2162,21 @@ impl HubEngine {
         ))
     }
 
+    fn visible_audit_count(inner: &HubInner, current: &DeviceGrantView) -> usize {
+        let admin = inner.users_state.users.iter().any(|u| {
+            u.tenant_id == current.tenant_id && u.user_id == current.owner_id && u.role == "admin"
+        });
+        inner
+            .security_state
+            .audit_log
+            .iter()
+            .filter(|e| {
+                e.tenant_id.as_deref() == Some(&current.tenant_id)
+                    && (admin || e.actor_id.as_ref() == Some(&current.owner_id))
+            })
+            .count()
+    }
+
     pub fn list_managed_devices(
         &self,
         current: &DeviceGrantView,
@@ -2223,12 +2246,7 @@ impl HubEngine {
             .take(limit)
             .collect();
         let has_more = offset + page.len() < total;
-        let audit_count = inner
-            .security_state
-            .audit_log
-            .iter()
-            .filter(|e| e.tenant_id.as_deref() == Some(current.tenant_id.as_str()))
-            .count();
+        let audit_count = Self::visible_audit_count(&inner, current);
 
         Ok(json!({
             "ok": true,
@@ -2498,12 +2516,7 @@ impl HubEngine {
 
         let dev_view = DeviceGrantView::from(&inner.security_state.devices[idx]);
         let (_, counts) = self.classify_owner_devices_locked(&inner, current, now, false);
-        let audit_count = inner
-            .security_state
-            .audit_log
-            .iter()
-            .filter(|e| e.tenant_id.as_deref() == Some(current.tenant_id.as_str()))
-            .count();
+        let audit_count = Self::visible_audit_count(&inner, current);
         Ok(json!({
             "ok": true,
             "device": dev_view,
@@ -2543,12 +2556,7 @@ impl HubEngine {
             self.persist_security_state(&mut inner)?;
         }
         let (_, counts) = self.classify_owner_devices_locked(&inner, current, now, false);
-        let audit_count = inner
-            .security_state
-            .audit_log
-            .iter()
-            .filter(|e| e.tenant_id.as_deref() == Some(current.tenant_id.as_str()))
-            .count();
+        let audit_count = Self::visible_audit_count(&inner, current);
         Ok(json!({
             "ok": true,
             "archivedCount": archived_ids.len(),
@@ -3224,7 +3232,6 @@ impl HubEngine {
                     is_used_rt,
                     is_current_rt,
                 ) = {
-                    upgrade_device(&mut inner, idx).map_err(err_no_clear)?;
                     let d = &inner.security_state.devices[idx];
                     (
                         d.tenant_id.clone(),
@@ -3285,6 +3292,10 @@ impl HubEngine {
                     )));
                 }
 
+                if let Err(err) = upgrade_device(&mut inner, idx) {
+                    inner.pending_cookie_receipts.remove(&device_id);
+                    return Err(err_with_clear(err));
+                }
                 // Already in Cookie track? Only `UpgradeJsonToCookie` <=15s single-use receipt can match.
                 if transport == RefreshTransport::Cookie {
                     if let Some(receipt) = inner.pending_cookie_receipts.get(&device_id) {
@@ -3863,7 +3874,6 @@ impl HubEngine {
             is_expired,
             csrf_binding_id_opt,
         ) = {
-            upgrade_device(&mut inner, idx).map_err(err_no_clear)?;
             let d = &inner.security_state.devices[idx];
             let valid = d.refresh_transport == RefreshTransport::Cookie
                 && d.account_id == account_id
@@ -3941,6 +3951,10 @@ impl HubEngine {
         }
 
         // -----------------------------------------------------------------
+        if let Err(err) = upgrade_device(&mut inner, idx) {
+            inner.pending_cookie_receipts.remove(device_id);
+            return Err(err_with_clear(err));
+        }
         // Step 9: Capability Switch Circuit-Breaker Gate (active devices only)
         // -----------------------------------------------------------------
         if self.config.cookie_refresh_mode == CookieRefreshMode::Disabled {

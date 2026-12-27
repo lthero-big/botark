@@ -224,6 +224,7 @@ async fn nv_auth_06_07_17_18_admin_role_audit_isolation_and_password_gate() {
     )
     .await;
     let pw = v["temporaryPassword"].as_str().unwrap();
+    let other = login(&h, "second", pw);
     let m = login(&h, "second", pw);
     assert_eq!(
         api(&h, "GET", "auth/me", &m.access_token, json!({}), 403).await["code"],
@@ -238,7 +239,10 @@ async fn nv_auth_06_07_17_18_admin_role_audit_isolation_and_password_gate() {
         200,
     )
     .await;
-    assert!(h.authenticate_device_token(&m.access_token, None).is_err());
+    assert!(h.authenticate_device_token(&m.access_token, None).is_ok());
+    assert!(h
+        .authenticate_device_token(&other.access_token, None)
+        .is_err());
     let m = login(&h, "second", PW);
     api(
         &h,
@@ -249,6 +253,13 @@ async fn nv_auth_06_07_17_18_admin_role_audit_isolation_and_password_gate() {
         200,
     )
     .await;
+    let devices = api(&h, "GET", "auth/devices", a, json!({}), 200).await;
+    let count = h
+        .list_audit_entries(Some("default"))
+        .iter()
+        .filter(|e| e.actor_id.as_ref() == Some(&c.actor_id))
+        .count();
+    assert_eq!(devices["auditEntryCount"], count);
     for p in [
         "admin/users",
         "admin/auth-policy",
@@ -566,6 +577,15 @@ async fn nv_auth_03_05_http_bootstrap_and_last_invite_use_race() {
     );
     let admin = login(&h, "root@example.org", PW);
     let a = &admin.access_token;
+    api(
+        &h,
+        "POST",
+        "auth/password/change",
+        a,
+        json!({"currentPassword":PW,"newPassword":"Updated-synthetic-123!"}),
+        200,
+    )
+    .await;
     for bad in [0, 51] {
         api(&h, "POST", "admin/invites", a, json!({"maxUses":bad}), 400).await;
     }
@@ -627,4 +647,209 @@ async fn nv_auth_17_self_pairing_scopes_and_wrong_owner() {
     assert!(h
         .issue_pairing_challenge(None, Some("other"), &c.actor_id, None, None, None)
         .is_err());
+}
+
+#[test]
+fn sqlite_v1_encrypted_backup_offline_admin_and_device_restart() {
+    use botark_hub::{crypto::decrypt_at_rest, storage::SqliteStorageBackend};
+    use std::{fs, process::Command};
+    let dir = std::env::temp_dir().join(format!("synthetic723-{}", random_hex(16)));
+    let key = generate_master_key_base64url();
+    let cfg = HubConfig {
+        master_key_base64url: key.clone(),
+        ..Default::default()
+    };
+    let open = || Arc::new(SqliteStorageBackend::new(&dir, &key, &cfg.hub_id).unwrap());
+    let store = open();
+    let h = HubEngine::new(cfg.clone(), store.clone()).unwrap();
+    let u = h
+        .create_user("legacy", PW, None, None, None, None, None)
+        .unwrap();
+    let d = login(&h, "legacy", PW);
+    drop(h);
+    let mut users = store.load_users_state().unwrap().unwrap();
+    users.schema_version = 1;
+    users.users[0].role = "user".into();
+    store.save_users_state(&users).unwrap();
+    let mut security = store.load_security_state().unwrap().unwrap();
+    security.devices[0].user_token_version = 0;
+    store.save_security_state(&security).unwrap();
+    drop(store);
+    let cli = |op: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_botark-hub"))
+            .env_clear()
+            .env("BOTARK_HUB_MASTER_KEY", &key)
+            .args([
+                "admin",
+                op,
+                "--storage-backend",
+                "sqlite",
+                "--hub-id",
+                &cfg.hub_id,
+                "--user-id",
+                &u.user_id,
+                "--data-dir",
+            ])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(cli("list-users")[0]["role"], "member");
+    let backup = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|s| s == "bak"))
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let old: Value =
+        serde_json::from_str(&decrypt_at_rest(&fs::read_to_string(backup).unwrap(), &key).unwrap())
+            .unwrap();
+    assert_eq!(old["schemaVersion"], 1);
+    assert_eq!(old["users"][0]["accountId"], u.account_id);
+    assert_eq!(
+        open().load_users_state().unwrap().unwrap().schema_version,
+        2
+    );
+    assert_eq!(cli("promote")["user"]["role"], "admin");
+    let h = HubEngine::new(cfg.clone(), open()).unwrap();
+    assert!(h.authenticate_device_token(&d.access_token, None).is_ok());
+    let (_, other) = admin(&h);
+    h.admin_request(
+        &other,
+        "PATCH",
+        &format!("users/{}", u.user_id),
+        &json!({"status":"disabled"}),
+        0,
+        1,
+    )
+    .unwrap();
+    drop(h);
+    let h = HubEngine::new(cfg.clone(), open()).unwrap();
+    assert!(h.authenticate_device_token(&d.access_token, None).is_err());
+    assert!(h
+        .refresh_device_session(&d.refresh_token, None, None)
+        .is_err());
+    drop(h);
+    let reset = cli("reset-password");
+    assert_eq!(reset["user"]["mustChangePassword"], true);
+    assert_eq!(reset["user"]["disabled"], true);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn tenant_admin_isolation_over_tcp() {
+    let h = fixture();
+    let setup = |tenant: &str| {
+        let user = h
+            .create_user("root", PW, None, Some(tenant), None, None, Some("admin"))
+            .unwrap();
+        let (_, d) = h
+            .authenticate_password_and_login(
+                "127.0.0.1",
+                "root",
+                PW,
+                Some(tenant),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        (user, d.access_token)
+    };
+    let (a, ta) = setup("tenant_a");
+    let (_, tb) = setup("tenant_b");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/hub/v1/admin", listener.local_addr().unwrap());
+    let app = build_router(AppState {
+        hub: h,
+        delegation: DelegationEngine::new(),
+    });
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = |method: &str, path: &str, token: &str| {
+        client
+            .request(method.parse().unwrap(), format!("{base}/{path}"))
+            .bearer_auth(token)
+            .header("x-hub-timestamp", now_ms())
+            .header("x-hub-nonce", random_hex(16))
+    };
+    let inv: Value = request("POST", "invites", &ta)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = inv["invite"]["inviteId"].as_str().unwrap();
+    for path in ["users", "invites", "audit"] {
+        let body = request("GET", path, &tb)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!body.contains("tenant_a") && !body.contains(&a.user_id) && !body.contains(id));
+    }
+    for (method, path) in [
+        ("PATCH", format!("users/{}", a.user_id)),
+        ("POST", format!("users/{}/force-logout", a.user_id)),
+        ("POST", format!("users/{}/reset-password", a.user_id)),
+        ("DELETE", format!("invites/{id}")),
+        ("PATCH", "auth-policy".into()),
+    ] {
+        let result = request(method, &path, &tb)
+            .json(&json!({"status":"disabled","registrationPolicy":"closed"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.status().as_u16(), 403 | 404),
+            "{path} {}",
+            result.status()
+        );
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn no_challenge_bootstrap_is_rate_limited_and_audited() {
+    let h = fixture();
+    for _ in 0..5 {
+        api(&h, "POST", "auth/bootstrap", "", json!({}), 403).await;
+    }
+    api(&h, "POST", "auth/bootstrap", "", json!({}), 429).await;
+    let entries = h.list_audit_entries(Some("default"));
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.action == "bootstrap.failed")
+            .count(),
+        5
+    );
+    assert!(entries.iter().any(|e| e.action == "rate_limited"));
+    api(&h, "POST", "auth/register", "", json!({}), 403).await;
 }

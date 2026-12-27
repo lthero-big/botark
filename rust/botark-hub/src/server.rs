@@ -10,7 +10,7 @@ use crate::connectors::{
     EnrollConnectorInput, FetchProviderModelsInput, UpdateConnectorConfigInput,
 };
 use crate::context_governance::{build_bidirectional_contracts_payload, CorrectRoomMemoryInput};
-use crate::crypto::{now_ms, random_hex, safe_equal_str, sha256_hex};
+use crate::crypto::{now_ms, random_hex, sha256_hex};
 use crate::delegation::{
     build_controlled_friend_directory_prompt_for_kind, build_group_speaker_role_boundary_prompt,
     has_group_delegation_intent, is_negated_friend_delegation, is_parallel_group_peer_mention,
@@ -74,6 +74,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hub/v1/stats", get(handle_auth_stats))
         .route("/api/hub/v1/config/events", get(handle_pull_config_events))
         // User Auth & Device Governance
+        .route("/api/hub/v1/auth/invites/{token}", get(handle_preview))
+        .route(
+            "/api/hub/v1/auth/invites/{token}/activate",
+            post(handle_activation),
+        )
         .route("/api/hub/v1/auth/register", post(handle_registration))
         .route("/api/hub/v1/auth/bootstrap", post(handle_registration))
         .route("/api/hub/v1/auth/methods", get(handle_methods))
@@ -463,7 +468,7 @@ async fn security_and_cors_middleware(
                 None,
                 None,
                 Some("http"),
-                Some(req.uri().path()),
+                Some("request"),
                 Some("ORIGIN_REQUIRED"),
             );
             return HubError::new(
@@ -537,7 +542,7 @@ async fn security_and_cors_middleware(
                     None,
                     None,
                     Some("http"),
-                    Some(&req_path),
+                    Some("request"),
                     Some("COOKIE_NOT_ALLOWED_ON_ROUTE"),
                 );
                 return attach_cors_headers(
@@ -977,12 +982,38 @@ fn replay(hub: &HubEngine, headers: &HeaderMap, key: &str) -> HubResult<()> {
         header_str(headers, "x-hub-nonce"),
     )
 }
+async fn handle_preview(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> HubResult<Response> {
+    Ok(json_ok(StatusCode::OK, state.hub.preview_invite(&token)?))
+}
+async fn handle_activation(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    replay(&state.hub, &headers, "auth:register")?;
+    let mut obj = parse_json_object(body)?;
+    assert_no_auth_payload_secrets(&obj, false)?;
+    obj["inviteToken"] = json!(token);
+    let user = state.hub.register_governed(&obj, false)?;
+    obj["username"] = json!(user.username);
+    obj["tenantId"] = json!(user.tenant_id);
+    json_login(&state, &headers, &ip, &obj, None)
+}
 async fn handle_registration(
+    axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
     State(state): State<AppState>,
     uri: axum::http::Uri,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
+    if uri.path().ends_with("/bootstrap") {
+        state.hub.limit_bootstrap(&ip)?;
+    }
     replay(&state.hub, &headers, "auth:register")?;
     let b = parse_json_object(body)?;
     assert_no_auth_payload_secrets(&b, false)?;
@@ -1008,7 +1039,11 @@ async fn handle_admin(
             .require_admin(&mut state.hub.inner.write().unwrap(), &c)?;
         replay(&state.hub, &headers, &format!("admin:{}", c.device_id))?;
     }
-    let b = parse_json_object(body)?;
+    let b = if method == Method::GET && path == "audit" {
+        json!(q)
+    } else {
+        parse_json_object(body)?
+    };
     let out = state.hub.admin_request(
         &c,
         method.as_str(),
@@ -1110,6 +1145,7 @@ async fn handle_auth_login(
                 &client_ip,
                 obj.get("username")
                     .or_else(|| obj.get("email"))
+                    .or_else(|| obj.get("identifier"))
                     .and_then(|v| v.as_str())
                     .unwrap_or(""),
                 obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1125,6 +1161,7 @@ async fn handle_auth_login(
                 "ok": true,
                 "cookieRefreshActive": true,
                 "csrfToken": session.csrf_token,
+                "mustChangePassword": session.user.as_ref().is_some_and(|u| u.must_change_password),
                 "user": session.user,
                 "device": session.issued.device,
                 "accessToken": session.issued.access_token,
@@ -1150,37 +1187,7 @@ async fn handle_auth_login(
                 header_str(&headers, "x-hub-timestamp"),
                 header_str(&headers, "x-hub-nonce"),
             )?;
-            let (user, issued) = state.hub.authenticate_password_and_login(
-                &client_ip,
-                obj.get("username")
-                    .or_else(|| obj.get("email"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-                obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
-                obj.get("tenantId").and_then(|v| v.as_str()),
-                obj.get("deviceName").and_then(|v| v.as_str()),
-                obj.get("platform").and_then(|v| v.as_str()),
-                obj.get("peerId").and_then(|v| v.as_str()),
-                scopes,
-            )?;
-            let hs = state.hub.handshake_info();
-            let mut resp = json!({
-                "ok": true,
-                "user": user,
-                "device": issued.device,
-                "accessToken": issued.access_token,
-                "refreshToken": issued.refresh_token,
-                "signingKeyBase64Url": issued.signing_key_base64_url,
-                "credential": issued.credential,
-                "hubId": hs.hub_id,
-                "protocolVersion": hs.protocol_version,
-                "minClientVersion": hs.min_client_version,
-                "serverTimeMs": hs.server_time_ms,
-                "wsPath": hs.ws_path,
-                "handshake": hs
-            });
-            filter_signing_key(&headers, &issued.device.scopes, &mut resp);
-            Ok(json_ok(StatusCode::OK, resp))
+            json_login(&state, &headers, &client_ip, &obj, scopes)
         }
         Some(_) => Err(HubError::invalid_input(
             "Unsupported refreshTransport (expected json | cookie)",
@@ -1188,6 +1195,47 @@ async fn handle_auth_login(
     }
 }
 
+fn json_login(
+    state: &AppState,
+    headers: &HeaderMap,
+    client_ip: &str,
+    obj: &Value,
+    scopes: Option<Vec<String>>,
+) -> HubResult<Response> {
+    let (user, issued) = state.hub.authenticate_password_and_login(
+        client_ip,
+        obj.get("username")
+            .or_else(|| obj.get("email"))
+            .or_else(|| obj.get("identifier"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
+        obj.get("tenantId").and_then(|v| v.as_str()),
+        obj.get("deviceName").and_then(|v| v.as_str()),
+        obj.get("platform").and_then(|v| v.as_str()),
+        obj.get("peerId").and_then(|v| v.as_str()),
+        scopes,
+    )?;
+    let hs = state.hub.handshake_info();
+    let mut resp = json!({
+        "ok": true,
+        "mustChangePassword": user.must_change_password,
+        "user": user,
+        "device": issued.device,
+        "accessToken": issued.access_token,
+        "refreshToken": issued.refresh_token,
+        "signingKeyBase64Url": issued.signing_key_base64_url,
+        "credential": issued.credential,
+        "hubId": hs.hub_id,
+        "protocolVersion": hs.protocol_version,
+        "minClientVersion": hs.min_client_version,
+        "serverTimeMs": hs.server_time_ms,
+        "wsPath": hs.ws_path,
+        "handshake": hs
+    });
+    filter_signing_key(headers, &issued.device.scopes, &mut resp);
+    Ok(json_ok(StatusCode::OK, resp))
+}
 // Opt-in declares that this client does not consume signed envelopes.
 // Fail closed on ambiguous headers, conflicting capabilities or write grants.
 fn filter_signing_key(headers: &HeaderMap, scopes: &[String], response: &mut Value) {
@@ -1658,32 +1706,23 @@ async fn handle_pairing_issue(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
-    let bearer = parse_bearer_token(&headers)?;
-    if !safe_equal_str(&bearer, &state.hub.config.bootstrap_token) {
-        return Err(HubError::unauthorized("Authentication failed"));
+    // Legacy path is restricted to the administrator's own device domain.
+    let (_, c) = auth_device(&state.hub, &headers, "device:manage")?;
+    state
+        .hub
+        .require_admin(&mut state.hub.inner.write().unwrap(), &c)?;
+    if let Some(Json(b)) = &body {
+        for (key, value) in [
+            ("tenantId", &c.tenant_id),
+            ("ownerId", &c.actor_id),
+            ("accountId", &c.account_id),
+        ] {
+            if b.get(key).is_some_and(|v| v.as_str() != Some(value)) {
+                return Err(HubError::forbidden("Pairing target mismatch"));
+            }
+        }
     }
-    state.hub.verify_auth_replay(
-        "pairing:issue",
-        header_str(&headers, "x-hub-timestamp"),
-        header_str(&headers, "x-hub-nonce"),
-    )?;
-    let obj = parse_json_object(body)?;
-    let allowed = obj
-        .get("allowedScopes")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
-    let ch = state.hub.issue_pairing_challenge(
-        obj.get("tenantId").and_then(|v| v.as_str()),
-        obj.get("accountId").and_then(|v| v.as_str()),
-        obj.get("ownerId").and_then(|v| v.as_str()).unwrap_or(""),
-        obj.get("boundPeerId").and_then(|v| v.as_str()),
-        allowed,
-        obj.get("ttlMs").and_then(|v| v.as_i64()),
-    )?;
-    Ok(json_ok(
-        StatusCode::CREATED,
-        json!({ "ok": true, "challenge": ch }),
-    ))
+    handle_self_pairing(State(state), headers, body).await
 }
 
 async fn handle_pairing_complete(

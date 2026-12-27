@@ -335,9 +335,10 @@ async function registerBobUser(hub) {
 }
 
 async function issuePairingToken(hub, { accountId = ALICE_ACCOUNT_ID, ownerId = ALICE_USER_ID } = {}) {
-  const res = await apiJson(`${hub.baseUrl}/api/hub/v1/pairing/challenges`, {
+  const owner = await jsonLoginDirect(hub, ALICE_USER, ALICE_PASS)
+  const res = await apiJson(`${hub.baseUrl}/api/hub/v1/auth/pairing/challenges`, {
     method: 'POST',
-    headers: replayHeaders({ Authorization: `Bearer ${hub.bootstrapToken}` }),
+    headers: replayHeaders({ Authorization: `Bearer ${owner.accessToken}` }),
     body: {
       tenantId: 'default',
       accountId,

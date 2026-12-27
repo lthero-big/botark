@@ -250,7 +250,7 @@ fn public_invite(inv: &InviteRecord) -> Value {
     v.as_object_mut().unwrap().remove("tokenHash");
     v
 }
-fn invite_index(s: &UserAuthStateSnapshot, b: &Value, now: i64) -> HubResult<usize> {
+fn invite_index(s: &UserAuthStateSnapshot, b: &Value, now: i64, preview: bool) -> HubResult<usize> {
     if s.registration_policy == RegistrationPolicy::Closed {
         return Err(denied("INVITATION_REQUIRED"));
     }
@@ -270,7 +270,7 @@ fn invite_index(s: &UserAuthStateSnapshot, b: &Value, now: i64) -> HubResult<usi
     if v.uses >= v.max_uses {
         return Err(denied("INVITE_EXHAUSTED"));
     }
-    if (v.target_email.is_some() && v.target_email != email(field(b, "email"))?)
+    if (!preview && v.target_email.is_some() && v.target_email != email(field(b, "email"))?)
         || !s
             .users
             .iter()
@@ -316,8 +316,33 @@ impl HubEngine {
         self.commit_users(&mut i, before)?;
         Ok(token)
     }
+    pub fn limit_bootstrap(&self, ip: &str) -> HubResult<()> {
+        let mut i = self.inner.write().unwrap();
+        if let Err(e) = i.bootstrap_limiter.consume(ip, now_ms()) {
+            audit(
+                &mut i,
+                "rate_limited",
+                DEFAULT_TENANT_ID,
+                None,
+                None,
+                Some("RATE_LIMITED"),
+            );
+            self.persist_security_state(&mut i)?;
+            return Err(e);
+        }
+        Ok(())
+    }
     fn verify_bootstrap(&self, i: &mut HubInner, b: &Value) -> HubResult<()> {
         if has_admin(&i.users_state) {
+            audit(
+                i,
+                "bootstrap.failed",
+                DEFAULT_TENANT_ID,
+                None,
+                None,
+                Some("BOOTSTRAP_ALREADY_DONE"),
+            );
+            self.persist_security_state(i)?;
             return Err(conflict("BOOTSTRAP_ALREADY_DONE"));
         }
         let hash = sha256_hex(field(b, "bootstrapToken").unwrap_or_default());
@@ -332,18 +357,44 @@ impl HubEngine {
             if ch.failures >= 5 || ch.expires_at_ms <= now_ms() {
                 i.users_state.bootstrap = None
             }
-            audit(
-                i,
-                "bootstrap.failed",
-                DEFAULT_TENANT_ID,
-                None,
-                None,
-                Some("BOOTSTRAP_INVALID"),
-            );
             self.persist_users_state(i)?;
-            self.persist_security_state(i)?;
         }
+        audit(
+            i,
+            "bootstrap.failed",
+            DEFAULT_TENANT_ID,
+            None,
+            None,
+            Some("BOOTSTRAP_INVALID"),
+        );
+        self.persist_security_state(i)?;
         Err(denied("BOOTSTRAP_INVALID"))
+    }
+    fn checked_invite(&self, i: &mut HubInner, b: &Value, preview: bool) -> HubResult<usize> {
+        match invite_index(&i.users_state, b, now_ms(), preview) {
+            Ok(idx) => Ok(idx),
+            Err(e) => {
+                let hash = sha256_hex(field(b, "inviteToken").unwrap_or_default());
+                let tenant = i
+                    .users_state
+                    .invites
+                    .iter()
+                    .find(|v| safe_equal_str(&v.token_hash, &hash))
+                    .map(|v| v.tenant_id.clone())
+                    .unwrap_or_else(|| DEFAULT_TENANT_ID.into());
+                audit(i, "invite.rejected", &tenant, None, None, Some(&e.code));
+                self.persist_security_state(i)?;
+                Err(e)
+            }
+        }
+    }
+    pub fn preview_invite(&self, token: &str) -> HubResult<Value> {
+        let mut i = self.inner.write().unwrap();
+        let idx = self.checked_invite(&mut i, &json!({"inviteToken":token}), true)?;
+        let v = &i.users_state.invites[idx];
+        Ok(
+            json!({"ok":true,"valid":true,"status":"valid","role":v.role,"uses":v.uses,"maxUses":v.max_uses,"expiresAtMs":v.expires_at_ms,"oauthProviders":[]}),
+        )
     }
     pub fn register_governed(&self, b: &Value, bootstrap: bool) -> HubResult<HubUserView> {
         {
@@ -351,7 +402,7 @@ impl HubEngine {
             if bootstrap {
                 self.verify_bootstrap(&mut i, b)?;
             } else {
-                invite_index(&i.users_state, b, now_ms())?;
+                self.checked_invite(&mut i, b, false)?;
             }
         }
         let mut u = prepare_user(
@@ -369,8 +420,9 @@ impl HubEngine {
         if bootstrap {
             self.verify_bootstrap(&mut i, b)?;
             u.role = "admin".into();
+            u.must_change_password = true;
         } else {
-            let idx = invite_index(&i.users_state, b, now_ms())?;
+            let idx = self.checked_invite(&mut i, b, false)?;
             let v = &i.users_state.invites[idx];
             u.tenant_id = v.tenant_id.clone();
             u.role = v.role.clone();
@@ -389,6 +441,14 @@ impl HubEngine {
         }
         let view = insert_user(&mut i, u, None)?;
         i.users_state.bootstrap = None;
+        audit(
+            &mut i,
+            "admin.bootstrap_completed",
+            &view.tenant_id,
+            Some(&view.user_id),
+            Some(&view.user_id),
+            None,
+        );
         self.commit_users(&mut i, before)?;
         Ok(view)
     }
@@ -419,11 +479,23 @@ impl HubEngine {
         }
         Ok(())
     }
-    fn invalidate(&self, i: &mut HubInner, t: &str, id: &str, account: &str, reason: &str) {
+    fn invalidate(
+        &self,
+        i: &mut HubInner,
+        t: &str,
+        id: &str,
+        account: &str,
+        reason: &str,
+        keep: Option<(&str, u64)>,
+    ) {
         let ts = now_ms();
         let mut ids = Vec::new();
         for d in &mut i.security_state.devices {
             if d.tenant_id == t && d.owner_id == id {
+                if let Some((_, version)) = keep.filter(|(device, _)| *device == d.device_id) {
+                    d.user_token_version = version;
+                    continue;
+                }
                 d.revoked_at_ms.get_or_insert(ts);
                 ids.push(d.device_id.clone());
             }
@@ -466,6 +538,7 @@ impl HubEngine {
         b: &Value,
         password: Option<String>,
         force: bool,
+        keep: Option<&str>,
     ) -> HubResult<Value> {
         let before = i.users_state.clone();
         let u = i
@@ -489,6 +562,8 @@ impl HubEngine {
         }
         let ts = now_ms();
         let kick = force || password.is_some() || status != "active";
+        let role_changed = u.role != new_role;
+        let status_changed = u.status != status;
         u.role = new_role;
         u.status = status;
         if u.disabled != (u.status == "disabled") {
@@ -500,8 +575,12 @@ impl HubEngine {
         let action = if let Some(hash) = password {
             u.password_hash = Some(hash);
             u.password_updated_at_ms = Some(ts);
-            u.must_change_password = actor == "offline";
-            "user.password_changed"
+            u.must_change_password = keep.is_none();
+            if u.must_change_password {
+                "user.password_reset"
+            } else {
+                "user.password_changed"
+            }
         } else if force {
             "user.force_logout"
         } else {
@@ -510,6 +589,7 @@ impl HubEngine {
         if kick {
             u.token_version += 1
         }
+        let version = u.token_version;
         let view = HubUserView::from(&*u);
         if was_admin
             && !i
@@ -532,7 +612,26 @@ impl HubEngine {
                 v.revoked_by = Some(actor.into());
             }
         }
-        audit(i, action, t, Some(actor), Some(id), None);
+        if role_changed {
+            audit(i, "user.role_changed", t, Some(actor), Some(id), None);
+        }
+        if status_changed {
+            audit(
+                i,
+                match view.status.as_str() {
+                    "disabled" => "user.disabled",
+                    "active" => "user.enabled",
+                    _ => "user.updated",
+                },
+                t,
+                Some(actor),
+                Some(id),
+                None,
+            );
+        }
+        if !role_changed && !status_changed {
+            audit(i, action, t, Some(actor), Some(id), None);
+        }
         if let Err(e) = self.persist_users_state(i) {
             i.users_state = before;
             return Err(e);
@@ -548,6 +647,7 @@ impl HubEngine {
                 } else {
                     "force_logout"
                 },
+                keep.map(|device| (device, version)),
             )
         }
         self.persist_security_state(i)?;
@@ -591,6 +691,7 @@ impl HubEngine {
             &Value::Null,
             Some(hash),
             false,
+            Some(&c.device_id),
         )
     }
     pub fn offline_admin(&self, op: &str, t: &str, id: &str) -> HubResult<Value> {
@@ -611,6 +712,7 @@ impl HubEngine {
                 &json!({"role":"admin","status":"active"}),
                 None,
                 false,
+                None,
             ),
             "reset-password" => {
                 let temp = random_base64url(24);
@@ -622,6 +724,7 @@ impl HubEngine {
                     &Value::Null,
                     Some(hash_password_scrypt(&temp)?),
                     false,
+                    None,
                 )?;
                 v["temporaryPassword"] = json!(temp);
                 Ok(v)
@@ -670,16 +773,27 @@ impl HubEngine {
                     field(b, "role"),
                     field(b, "email"),
                 )?;
-                u.must_change_password = true;
+                let generate = b
+                    .get("generateTemporaryPassword")
+                    .map_or(Some(true), Value::as_bool)
+                    .ok_or_else(|| HubError::invalid_input("Invalid generateTemporaryPassword"))?;
+                u.must_change_password = generate;
+                if !generate {
+                    u.status = "pending".into();
+                    u.password_hash = None;
+                    u.password_updated_at_ms = None;
+                }
                 let mut i = self.inner.write().unwrap();
                 self.require_admin(&mut i, c)?;
                 let before = i.users_state.clone();
                 let view = insert_user(&mut i, u, Some(actor))?;
                 self.commit_users(&mut i, before)?;
-                return Ok(json!({"ok":true,"user":view,"temporaryPassword":temp}));
+                return Ok(
+                    json!({"ok":true,"user":view,"temporaryPassword":generate.then_some(temp)}),
+                );
             }
             ("PATCH", ["users", id]) => {
-                return self.update_user(&mut i, t, actor, id, b, None, false)
+                return self.update_user(&mut i, t, actor, id, b, None, false, None)
             }
             ("PATCH", ["users"]) => {
                 return self.update_user(
@@ -690,10 +804,23 @@ impl HubEngine {
                     b,
                     None,
                     false,
+                    None,
                 )
             }
+            ("POST", ["users", id, "reset-password"]) => {
+                drop(i);
+                let temp = random_base64url(24);
+                let hash = hash_password_scrypt(&temp)?;
+                let mut i = self.inner.write().unwrap();
+                self.require_admin(&mut i, c)?;
+                let mut out =
+                    self.update_user(&mut i, t, actor, id, &Value::Null, Some(hash), false, None)?;
+                out["temporaryPassword"] = json!(temp);
+                out["mustChangePassword"] = json!(true);
+                return Ok(out);
+            }
             ("POST", ["users", id, "force-logout"]) => {
-                return self.update_user(&mut i, t, actor, id, &Value::Null, None, true)
+                return self.update_user(&mut i, t, actor, id, &Value::Null, None, true, None)
             }
             ("GET", ["invites"]) => {
                 out["invites"] = json!(i
@@ -713,7 +840,15 @@ impl HubEngine {
                     .ok_or_else(|| HubError::invalid_input("Invalid maxUses"))?;
                 let expiry = b
                     .get("expiresAtMs")
-                    .map_or(Some(now + 86400000), Value::as_i64)
+                    .map_or_else(
+                        || {
+                            b.get("expiresInHours")
+                                .map_or(Some(24), Value::as_i64)
+                                .and_then(|h| h.checked_mul(3600000))
+                                .and_then(|ms| now.checked_add(ms))
+                        },
+                        Value::as_i64,
+                    )
                     .filter(|e| *e > now)
                     .ok_or_else(|| HubError::invalid_input("Invalid expiry"))?;
                 let token = format!("hubinv_{}", random_base64url(32));
@@ -745,6 +880,7 @@ impl HubEngine {
                     note: note.map(String::from),
                 };
                 out["invite"] = public_invite(&inv);
+                out["token"] = json!(token);
                 out["inviteToken"] = json!(token);
                 i.users_state.invites.push(inv);
                 "invite.created"
@@ -784,14 +920,54 @@ impl HubEngine {
                 }
             }
             ("GET", ["audit"]) => {
-                out["entries"] = json!(i
+                let category = field(b, "category").unwrap_or("all");
+                let action = field(b, "action");
+                let actor_id = field(b, "actorId");
+                let outcome = field(b, "outcome");
+                if !matches!(
+                    category,
+                    "all" | "auth" | "invite" | "admin" | "oauth" | "revocation"
+                ) || action.is_some_and(|s| !ALLOWED_AUDIT_ACTIONS.contains(&s))
+                    || actor_id.is_some_and(|s| !is_valid_entity_id(s))
+                    || outcome.is_some_and(|s| !matches!(s, "allow" | "deny" | "error"))
+                {
+                    return Err(HubError::invalid_input("Invalid audit filter"));
+                }
+                let mut entries = Vec::new();
+                let mut total = 0usize;
+                for e in i
                     .security_state
                     .audit_log
                     .iter()
+                    .rev()
                     .filter(|e| e.tenant_id.as_ref() == Some(t))
-                    .skip(offset)
-                    .take(limit.clamp(1, 200))
-                    .collect::<Vec<_>>());
+                {
+                    let cat = match e.action.split('.').next() {
+                        Some("invite") => "invite",
+                        Some("oauth") => "oauth",
+                        _ if e.action.contains("revok") || e.action == "user.force_logout" => {
+                            "revocation"
+                        }
+                        Some("user" | "admin" | "policy" | "bootstrap") => "admin",
+                        _ => "auth",
+                    };
+                    if (category != "all" && category != cat)
+                        || action.is_some_and(|s| s != e.action)
+                        || actor_id.is_some_and(|s| Some(s) != e.actor_id.as_deref())
+                        || outcome.is_some_and(|s| s != e.outcome)
+                    {
+                        continue;
+                    }
+                    if total >= offset && entries.len() < limit.clamp(1, 200) {
+                        let mut v = json!(e);
+                        v["category"] = json!(cat);
+                        entries.push(v);
+                    }
+                    total += 1;
+                }
+                out["total"] = json!(total);
+                out["hasMore"] = json!(offset.saturating_add(entries.len()) < total);
+                out["entries"] = Value::Array(entries);
                 "admin.read"
             }
             _ => return Err(HubError::not_found("Unknown admin route")),

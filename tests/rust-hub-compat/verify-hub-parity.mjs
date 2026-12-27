@@ -1409,7 +1409,8 @@ async function main() {
             ...ALLOWED_AUDIT_ACTIONS,
             'user.created', 'user.updated', 'user.force_logout', 'user.password_changed',
             'admin.read', 'admin.access_denied', 'invite.created', 'invite.consumed',
-            'invite.revoked', 'bootstrap.issued', 'bootstrap.failed', 'policy.updated',
+            'invite.rejected', 'admin.bootstrap_completed', 'user.disabled', 'user.enabled',
+            'user.role_changed', 'user.password_reset', 'invite.revoked', 'bootstrap.issued', 'bootstrap.failed', 'policy.updated',
             // Rust-First Stage 2/3 strictly allowlisted audit actions (RHEA-678 / RHEA-679 / RHEA-685 / RHEA-700)
             'attachment.uploaded',
             'attachment.read',

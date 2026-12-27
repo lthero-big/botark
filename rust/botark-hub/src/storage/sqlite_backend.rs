@@ -293,6 +293,23 @@ impl StorageBackend for SqliteStorageBackend {
         self.load_domain("users-state", self.master_key.as_str())
     }
 
+    fn backup_users_v1(&self) -> HubResult<()> {
+        let envelope: String = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT envelope_json FROM encrypted_domains WHERE domain='users-state'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| HubError::internal(e.to_string()))?;
+        let path = self
+            .db_path
+            .with_file_name(format!("users-state.v1.{}.bak", now_ms()));
+        crate::storage::encrypted_files::write_atomic_0600(&path, envelope.as_bytes())
+    }
+
     fn save_users_state(&self, snapshot: &UserAuthStateSnapshot) -> HubResult<()> {
         snapshot.validate_ownership()?;
         let plaintext = serde_json::to_string_pretty(snapshot)

@@ -1102,53 +1102,12 @@ impl GrokRoutineBridge {
     }
 
     pub fn register_callback_credential(&self, cred: McpCallbackCredentialInput) -> HubResult<()> {
-        let token_id = assert_safe_identifier(&cred.token_id, "tokenId")?;
-        let tenant_id = assert_safe_identifier(&cred.tenant_id, "tenantId")?;
-        let tok = cred.bearer_token.trim();
-        if tok.len() < 12 {
-            return Err(HubError::with_details(
-                "INVALID_INPUT",
-                "Callback bearer token must be at least 12 characters",
-                StatusCode::BAD_REQUEST,
-                json!({ "bridgeCode": "INVALID_INPUT" }),
-            ));
-        }
-        let tok_hash = sha256_hex(tok);
-        let mut inner = self.inner.write().unwrap();
-        if inner
-            .credentials
-            .iter()
-            .any(|c| c.token_id == token_id || constant_time_eq_str(&c.token_sha256_hex, &tok_hash))
-        {
-            return Err(HubError::with_details(
-                "FORBIDDEN",
-                "Callback credential identifier or token is unavailable",
-                StatusCode::FORBIDDEN,
-                json!({ "bridgeCode": "FORBIDDEN" }),
-            ));
-        }
-        if !inner
-            .known_secrets_for_redaction
-            .iter()
-            .any(|s| s == tok)
-        {
-            inner.known_secrets_for_redaction.push(tok.to_string());
-        }
-        inner.credentials.push(InternalCredential {
-            token_id,
-            tenant_id,
-            owner_account_id: None,
-            token_sha256_hex: tok_hash,
-            allowed_account_ids: cred
-                .allowed_account_ids
-                .map(|v| v.into_iter().collect()),
-            allowed_routine_ids: cred
-                .allowed_routine_ids
-                .map(|v| v.into_iter().collect()),
-            signing_secrets: Vec::new(),
-            revoked: false,
-        });
-        Ok(())
+        // A legacy standalone bridge can infer ownership only from a single account.
+        let Some([owner]) = cred.allowed_account_ids.as_deref() else {
+            return Err(HubError::invalid_input("A single callback owner is required"));
+        };
+        let owner = owner.clone();
+        self.register_callback_credential_owned(cred, &owner, None)
     }
 
     /// Registers an account-owned callback credential with optional scoped HMAC signing secret.
@@ -2253,7 +2212,9 @@ impl GrokRoutineBridge {
             }
         };
 
-        if let (Some(i), Some(account)) = (principals.as_ref(), cred.owner_account_id.as_ref()) {
+        let account = cred.owner_account_id.as_ref()
+            .ok_or_else(|| HubError::unauthorized("Missing callback owner"))?;
+        if let Some(i) = principals.as_ref() {
             let user = i
                 .users_state
                 .users
@@ -2265,14 +2226,13 @@ impl GrokRoutineBridge {
         // 3. Standard Webhooks HMAC signature & replay check (strictly scoped per credential / tenant+account)
         let scoped_secrets: Vec<String> = if !cred.signing_secrets.is_empty() {
             cred.signing_secrets.clone()
-        } else if let Some(ref owner_acc) = cred.owner_account_id {
-            inner
-                .scoped_signing_secrets
-                .get(&(cred.tenant_id.clone(), owner_acc.clone()))
+        } else if principals.is_none() {
+            inner.callback_signing_secrets.clone()
+        } else {
+            inner.scoped_signing_secrets
+                .get(&(cred.tenant_id.clone(), account.clone()))
                 .cloned()
                 .unwrap_or_default()
-        } else {
-            inner.callback_signing_secrets.clone()
         };
         let has_sig_headers = auth.webhook_id.is_some()
             || auth.webhook_timestamp.is_some()

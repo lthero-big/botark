@@ -200,6 +200,7 @@ fn build_backend(
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -242,6 +243,11 @@ async fn main() {
                         serde_json::json!({"bootstrapToken":hub.issue_bootstrap().map_err(|e|e.to_string())?}),
                     ),
                     "bootstrap" => {
+                        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                            return Err(
+                                "Use a protected stdin pipe for the initial password".to_string()
+                            );
+                        }
                         let mut pw = zeroize::Zeroizing::new(String::new());
                         std::io::stdin()
                             .read_line(&mut pw)
@@ -431,14 +437,6 @@ async fn run_serve(
             std::process::exit(1);
         }
     };
-    let bootstrap_token = match env_or(&file_env, "BOTARK_HUB_BOOTSTRAP_TOKEN") {
-        Some(t) if t.len() >= 16 => t,
-        _ => {
-            eprintln!("[botark-hub] FATAL: BOTARK_HUB_BOOTSTRAP_TOKEN must be set (>= 16 chars)");
-            std::process::exit(1);
-        }
-    };
-
     let hub_id = env_or(&file_env, "BOTARK_HUB_ID").unwrap_or_else(|| "hub-rust-lab".to_string());
     let data_dir = data_dir_arg
         .or_else(|| env_or(&file_env, "BOTARK_HUB_DATA_DIR").map(PathBuf::from))
@@ -511,7 +509,6 @@ async fn run_serve(
         trust_proxy,
         cookie_refresh_mode,
         hub_id: hub_id.clone(),
-        bootstrap_token,
         master_key_base64url: master_key,
         build_commit: build_commit.clone(),
         built_at,
