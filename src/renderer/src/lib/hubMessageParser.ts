@@ -1,3 +1,7 @@
+import {
+  COLLAB_MEDIA_DELIVERY_STATUSES,
+  type CollabMediaDeliveryStatus
+} from '@shared/hub/friendCollab'
 import type {
   InteractiveActionRequest,
   RichMessageEnvelope
@@ -48,6 +52,10 @@ export interface HubCollaborationEventData {
   readonly requestId?: string
   readonly correlationId?: string
   readonly auditId?: string
+  readonly forwardedAttachmentCount?: number
+  readonly outputArtifactCount?: number
+  readonly mediaDeliveryStatus?: CollabMediaDeliveryStatus
+  readonly unsupportedMediaReason?: string
 }
 
 export type ParsedHubMessageContent =
@@ -104,6 +112,16 @@ function readNum(meta: Record<string, unknown> | undefined, key: string): number
 function readStr(meta: Record<string, unknown> | undefined, key: string): string | undefined {
   const val = meta?.[key]
   return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined
+}
+
+function readMediaDeliveryStatus(
+  meta: Record<string, unknown> | undefined
+): CollabMediaDeliveryStatus | undefined {
+  const raw = readStr(meta, 'mediaDeliveryStatus')
+  if (!raw) return undefined
+  return (COLLAB_MEDIA_DELIVERY_STATUSES as readonly string[]).includes(raw)
+    ? (raw as CollabMediaDeliveryStatus)
+    : undefined
 }
 
 function normalizeCollabStatus(raw: string | undefined, fallback: HubCollaborationEventStatus): HubCollaborationEventStatus {
@@ -175,7 +193,11 @@ export function parseCollaborationProtocolMessage(
       turnIndex: readNum(metadata, 'turnIndex'),
       requestId: readStr(metadata, 'requestId'),
       correlationId: readStr(metadata, 'correlationId'),
-      auditId: readStr(metadata, 'auditId')
+      auditId: readStr(metadata, 'auditId'),
+      forwardedAttachmentCount: readNum(metadata, 'forwardedAttachmentCount'),
+      outputArtifactCount: readNum(metadata, 'outputArtifactCount'),
+      mediaDeliveryStatus: readMediaDeliveryStatus(metadata),
+      unsupportedMediaReason: readStr(metadata, 'unsupportedMediaReason')
     }
   }
 
@@ -230,7 +252,11 @@ export function parseCollaborationProtocolMessage(
       turnIndex: readNum(metadata, 'turnIndex'),
       requestId: readStr(metadata, 'requestId'),
       correlationId: readStr(metadata, 'correlationId'),
-      auditId: readStr(metadata, 'auditId')
+      auditId: readStr(metadata, 'auditId'),
+      forwardedAttachmentCount: readNum(metadata, 'forwardedAttachmentCount'),
+      outputArtifactCount: readNum(metadata, 'outputArtifactCount'),
+      mediaDeliveryStatus: readMediaDeliveryStatus(metadata),
+      unsupportedMediaReason: readStr(metadata, 'unsupportedMediaReason')
     }
   }
 

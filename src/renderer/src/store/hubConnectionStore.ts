@@ -716,6 +716,30 @@ export function mergeCollabRunUpdate(
     ...(prev?.outboundMessageId ? { outboundMessageId: prev.outboundMessageId } : {}),
     ...(prev?.inboundMessageId ? { inboundMessageId: prev.inboundMessageId } : {}),
     ...(prev?.contextAudit ? { contextAudit: prev.contextAudit } : {}),
+    ...(payload.forwardedAttachmentCount !== undefined
+      ? { forwardedAttachmentCount: payload.forwardedAttachmentCount }
+      : prev?.forwardedAttachmentCount !== undefined
+        ? { forwardedAttachmentCount: prev.forwardedAttachmentCount }
+        : {}),
+    ...(prev?.forwardedAttachments !== undefined
+      ? { forwardedAttachments: prev.forwardedAttachments }
+      : {}),
+    ...(payload.outputArtifactCount !== undefined
+      ? { outputArtifactCount: payload.outputArtifactCount }
+      : prev?.outputArtifactCount !== undefined
+        ? { outputArtifactCount: prev.outputArtifactCount }
+        : {}),
+    ...(prev?.outputArtifacts !== undefined ? { outputArtifacts: prev.outputArtifacts } : {}),
+    ...(payload.mediaDeliveryStatus !== undefined
+      ? { mediaDeliveryStatus: payload.mediaDeliveryStatus }
+      : prev?.mediaDeliveryStatus !== undefined
+        ? { mediaDeliveryStatus: prev.mediaDeliveryStatus }
+        : {}),
+    ...(payload.unsupportedMediaReason !== undefined
+      ? { unsupportedMediaReason: payload.unsupportedMediaReason }
+      : prev?.unsupportedMediaReason !== undefined
+        ? { unsupportedMediaReason: prev.unsupportedMediaReason }
+        : {}),
     createdAtMs: prev?.createdAtMs ?? payload.startedAtMs ?? payload.updatedAtMs,
     ...(payload.startedAtMs !== undefined
       ? { startedAtMs: payload.startedAtMs }
@@ -927,6 +951,13 @@ export interface HubConnectionStoreState {
     readonly replyToMessageId?: string
     readonly mentions?: readonly BotRouteTuple[]
     readonly attachmentIds?: readonly string[]
+    /**
+     * Explicit subset of current-turn attachmentIds authorized for Bot/collab execution
+     * (`RHEA-731` / `RHEA-734`). When omitted, defaults to `attachmentIds`.
+     * When passed explicitly (including `[]`), Rust `resolve_attachments_for_connector_run`
+     * honors the exact subset without falling back to all message attachments.
+     */
+    readonly authorizedAttachmentIds?: readonly string[]
   }) => Promise<{ ok: true; queued?: boolean } | { ok: false; error: string; code?: string }>
   readonly uploadAttachment: (
     conversationId: string,
@@ -4530,9 +4561,27 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
-    sendMessage: async ({ conversationId, text, replyToMessageId, mentions, attachmentIds }) => {
+    sendMessage: async ({
+      conversationId,
+      text,
+      replyToMessageId,
+      mentions,
+      attachmentIds,
+      authorizedAttachmentIds
+    }) => {
       const cleanText = text.trim()
-      const cleanAttachmentIds = (attachmentIds ?? []).filter((id) => typeof id === 'string' && id.trim().length > 0)
+      const cleanAttachmentIds = (attachmentIds ?? []).filter(
+        (id) => typeof id === 'string' && id.trim().length > 0
+      )
+      const explicitAuthorizedAttachmentIds =
+        authorizedAttachmentIds !== undefined
+          ? authorizedAttachmentIds.filter(
+              (id) =>
+                typeof id === 'string' &&
+                id.trim().length > 0 &&
+                cleanAttachmentIds.includes(id)
+            )
+          : undefined
       if (!cleanText && cleanAttachmentIds.length === 0) {
         return { ok: false, error: '消息内容或附件不能为空' }
       }
@@ -4774,7 +4823,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                     requestId: reqId,
                     ...(waveMessageId ? { messageId: waveMessageId } : {}),
                     ...(waveReplyToId ? { replyToMessageId: waveReplyToId } : {}),
-                    ...(waveAttachmentIds && waveAttachmentIds.length > 0
+                    ...(waveAttachmentIds !== undefined
                       ? { attachmentIds: waveAttachmentIds }
                       : {}),
                     ...(activeTopic?.topicKey ? { topicKey: activeTopic.topicKey } : {}),
@@ -4846,12 +4895,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const initialMatchingTargets = targetRoutes.filter((r) => Boolean(findConnectorForRoute(r)))
         if (initialMatchingTargets.length > 0) {
           void (async () => {
+            const firstWaveAttachmentIds =
+              explicitAuthorizedAttachmentIds !== undefined
+                ? explicitAuthorizedAttachmentIds
+                : cleanAttachmentIds.length > 0
+                  ? cleanAttachmentIds
+                  : undefined
             const firstWaveRes = await executeTargetWave(
               initialMatchingTargets,
               cleanText,
               posted.data.messageId,
               replyToMessageId,
-              cleanAttachmentIds.length > 0 ? cleanAttachmentIds : undefined
+              firstWaveAttachmentIds
             )
 
             // Bounded autonomous group relay (`auto` mode only, enforced authoritatively by Rust Hub relay caps)
