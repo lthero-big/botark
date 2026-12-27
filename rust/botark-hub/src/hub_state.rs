@@ -2483,10 +2483,30 @@ impl HubEngine {
                 if Self::require_active_participant(inner, tenant_id, cid, actor_id, account_id)
                     .is_ok()
                 {
-                    Some(&rec.payload)
-                } else {
-                    None
+                    return Some(&rec.payload);
                 }
+                // Offline reconnect catch-up for deleted conversations: if the conversation has been
+                // physically removed from `event_log.conversations`, authorize against the pre-deletion
+                // active participant snapshot (`allowed_actor_ids`) and current account collaboration boundary.
+                let conv_still_exists = inner
+                    .event_log
+                    .conversations
+                    .iter()
+                    .any(|c| c.tenant_id == tenant_id && c.conversation_id == cid);
+                if !conv_still_exists
+                    && !rec.allowed_actor_ids.is_empty()
+                    && rec.allowed_actor_ids.iter().any(|id| id == actor_id)
+                    && (rec.owner_account_id == account_id
+                        || Self::can_accounts_collaborate_locked(
+                            inner,
+                            tenant_id,
+                            account_id,
+                            &rec.owner_account_id,
+                        ))
+                {
+                    return Some(&rec.payload);
+                }
+                None
             }
             _ => None,
         }
@@ -2525,6 +2545,45 @@ impl HubEngine {
             inject_meta(cp, &self.config.hub_id);
         }
 
+        let allowed_actor_ids: Vec<String> = if audience_scope == "conversation_participants"
+            && payload.get("deleted").and_then(|v| v.as_bool()) == Some(true)
+        {
+            conversation_id
+                .and_then(|cid| {
+                    inner
+                        .event_log
+                        .conversations
+                        .iter()
+                        .find(|c| c.tenant_id == tenant_id && c.conversation_id == cid)
+                })
+                .map(|conv| {
+                    let mut ids: Vec<String> = conv
+                        .participants
+                        .iter()
+                        .filter(|p| p.kind == "human" && p.left_at_ms.is_none())
+                        .filter(|p| {
+                            let p_acc = p.account_id.as_deref().unwrap_or(&conv.account_id);
+                            Self::require_active_participant(
+                                inner,
+                                tenant_id,
+                                &conv.conversation_id,
+                                &p.participant_id,
+                                p_acc,
+                            )
+                            .is_ok()
+                        })
+                        .map(|p| p.participant_id.clone())
+                        .collect();
+                    if !ids.iter().any(|id| id == actor_id) {
+                        ids.push(actor_id.to_string());
+                    }
+                    ids
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let record = ConfigSyncEventRecord {
             event_id: format!("cfgevt_{}", generate_uuid_v7(occurred_at_ms)),
             config_seq: seq,
@@ -2541,6 +2600,7 @@ impl HubEngine {
             occurred_at_ms,
             payload,
             collaborator_payload,
+            allowed_actor_ids,
         };
 
         inner.event_log.config_events.push(record.clone());
@@ -2677,6 +2737,11 @@ impl HubEngine {
         };
 
         for sess in inner.ws_sessions.values() {
+            if Self::ensure_device_active_locked(inner, &sess.tenant_id, &sess.device_id, true)
+                .is_err()
+            {
+                continue;
+            }
             if sess.tenant_id != event.tenant_id {
                 continue;
             }
@@ -7123,6 +7188,44 @@ impl HubEngine {
             None => format!("bgrp_{}", random_hex(6)),
         };
 
+        // Fail-closed ownership check BEFORE mutating state, advancing `config_seq`, or broadcasting
+        if inner.event_log.bot_groups.iter().any(|g| {
+            g.tenant_id == ctx.tenant_id && g.group_id == gid && g.account_id != ctx.account_id
+        }) {
+            return Err(HubError::forbidden(
+                "Cannot modify a bot group owned by another account",
+            ));
+        }
+
+        let target_idx = if let Some(idx) = inner.event_log.bot_groups.iter().position(|g| {
+            g.tenant_id == ctx.tenant_id && g.account_id == ctx.account_id && g.group_id == gid
+        }) {
+            let existing = &mut inner.event_log.bot_groups[idx];
+            existing.name = clean_name.to_string();
+            if let Some(so) = sort_order {
+                existing.sort_order = so;
+            }
+            if let Some(keys) = bot_route_keys {
+                existing.bot_route_keys = keys;
+            }
+            existing.updated_at_ms = now;
+            idx
+        } else {
+            let rec = BotGroupRecord {
+                group_id: gid.clone(),
+                tenant_id: ctx.tenant_id.clone(),
+                account_id: ctx.account_id.clone(),
+                name: clean_name.to_string(),
+                sort_order: sort_order.unwrap_or(0),
+                bot_route_keys: bot_route_keys.unwrap_or_default(),
+                config_version: 0,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            inner.event_log.bot_groups.push(rec);
+            inner.event_log.bot_groups.len() - 1
+        };
+
         let mut payload = serde_json::Map::new();
         payload.insert("groupId".into(), json!(gid));
         payload.insert("name".into(), json!(clean_name));
@@ -7141,45 +7244,8 @@ impl HubEngine {
             payload,
             None,
         );
-
-        let record = if let Some(existing) = inner.event_log.bot_groups.iter_mut().find(|g| {
-            g.tenant_id == ctx.tenant_id && g.account_id == ctx.account_id && g.group_id == gid
-        }) {
-            existing.name = clean_name.to_string();
-            if let Some(so) = sort_order {
-                existing.sort_order = so;
-            }
-            if let Some(keys) = bot_route_keys {
-                existing.bot_route_keys = keys;
-            }
-            existing.config_version = cfg_seq;
-            existing.updated_at_ms = now;
-            existing.clone()
-        } else {
-            if inner
-                .event_log
-                .bot_groups
-                .iter()
-                .any(|g| g.tenant_id == ctx.tenant_id && g.group_id == gid)
-            {
-                return Err(HubError::forbidden(
-                    "Cannot modify a bot group owned by another account",
-                ));
-            }
-            let rec = BotGroupRecord {
-                group_id: gid.clone(),
-                tenant_id: ctx.tenant_id.clone(),
-                account_id: ctx.account_id.clone(),
-                name: clean_name.to_string(),
-                sort_order: sort_order.unwrap_or(0),
-                bot_route_keys: bot_route_keys.unwrap_or_default(),
-                config_version: cfg_seq,
-                created_at_ms: now,
-                updated_at_ms: now,
-            };
-            inner.event_log.bot_groups.push(rec.clone());
-            rec
-        };
+        inner.event_log.bot_groups[target_idx].config_version = cfg_seq;
+        let record = inner.event_log.bot_groups[target_idx].clone();
 
         Self::push_audit(
             &mut inner,
@@ -9025,6 +9091,7 @@ impl HubEngine {
     ) -> HubResult<CloudConnectorPublicView> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         if let Some(fm) = fetched_models {
             let _ = inner.vault.save_models_cache(ctx, connector_id, fm);
         }

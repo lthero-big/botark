@@ -1149,6 +1149,9 @@ pub struct ConfigSyncEventRecord {
     /// Optional stripped payload for cross-account collaborators (no private config fields).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collaborator_payload: Option<serde_json::Map<String, Value>>,
+    /// Pre-deletion active participant actor IDs snapshot for offline catch-up after `DELETE /conversations/{id}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_actor_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

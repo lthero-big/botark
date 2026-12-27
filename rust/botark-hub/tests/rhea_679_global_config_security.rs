@@ -1392,7 +1392,7 @@ async fn neg_rs_08_reconnect_catchup_custom_title_author_route_persistence_and_a
         start_test_hub(storage1, master_key.clone(), None).await;
     let client = reqwest::Client::new();
 
-    let (tok_a1, _dev_a1, _uid_a) =
+    let (tok_a1, _dev_a1, uid_a) =
         register_and_login(&client, &base, "sync_user", "SynthPass!S123", "acct_s", "DevS1").await;
     let (tok_a2, _dev_a2, _) =
         login_device(&client, &base, "sync_user", "SynthPass!S123", "DevS2").await;
@@ -1520,6 +1520,83 @@ async fn neg_rs_08_reconnect_catchup_custom_title_author_route_persistence_and_a
         .await
         .unwrap();
     assert_eq!(grp_resp["ok"], true);
+    let grp_id = grp_resp["group"]["groupId"].as_str().unwrap().to_string();
+
+    // Finding 1 regression guard: cross-account PATCH /api/hub/v1/bot-groups/{otherId} MUST return 403
+    // with ZERO configSeq increment and ZERO bogus config_events written!
+    let (tok_outsider, _dev_out, _uid_out) =
+        register_and_login(&client, &base, "sync_outsider", "SynthPass!Out9", "acct_out", "DevOut")
+            .await;
+    let before_hijack_pull: Value = client
+        .get(format!("{}/api/hub/v1/config/events?afterConfigSeq=0", base))
+        .bearer_auth(&tok_a1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seq_before_hijack = before_hijack_pull["latestConfigSeq"].as_u64().unwrap();
+    let events_count_before_hijack = before_hijack_pull["events"].as_array().unwrap().len();
+
+    let hijack_grp = with_replay(client.patch(format!("{}/api/hub/v1/bot-groups/{}", base, grp_id)))
+        .bearer_auth(&tok_outsider)
+        .json(&json!({ "name": "Hijacked Group Name" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        hijack_grp.status(),
+        StatusCode::FORBIDDEN,
+        "cross-account PATCH /bot-groups/{{id}} must be rejected with 403"
+    );
+    let after_hijack_pull: Value = client
+        .get(format!("{}/api/hub/v1/config/events?afterConfigSeq=0", base))
+        .bearer_auth(&tok_a1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_hijack_pull["latestConfigSeq"].as_u64().unwrap(),
+        seq_before_hijack,
+        "failed cross-account PATCH /bot-groups must NOT increment configSeq"
+    );
+    assert_eq!(
+        after_hijack_pull["events"].as_array().unwrap().len(),
+        events_count_before_hijack,
+        "failed cross-account PATCH /bot-groups must NOT emit any config_events"
+    );
+
+    // Finding 3 regression guard: delete a conversation while Device A2 is offline; on reconnect via
+    // `config.sync` / `GET /config/events`, Device A2 MUST receive the redacted deletion event while
+    // outsider Account B does NOT receive it.
+    let temp_conv: Value = with_replay(client.post(format!("{}/api/hub/v1/conversations", base)))
+        .bearer_auth(&tok_a1)
+        .json(&json!({
+            "kind": "group",
+            "title": "Ephemeral Group To Delete Offline",
+            "participants": [
+                { "participantId": uid_a, "kind": "human", "role": "owner", "displayName": "Owner" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deleted_conv_id = temp_conv["data"]["conversationId"].as_str().unwrap().to_string();
+    let del_resp = with_replay(
+        client.delete(format!("{}/api/hub/v1/conversations/{}", base, deleted_conv_id)),
+    )
+    .bearer_auth(&tok_a1)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
 
     let iso_friend: Value = with_replay(
         client.patch(format!("{}/api/hub/v1/friends/relationships", base)),
@@ -1571,6 +1648,33 @@ async fn neg_rs_08_reconnect_catchup_custom_title_author_route_persistence_and_a
         bot_names,
         vec!["Alpha-1", "Alpha-2", "Alpha-3"],
         "expected strictly monotonic convergence to Alpha-3"
+    );
+    assert!(
+        replayed.iter().any(|f| {
+            f["type"] == "event"
+                && f["event"]["type"] == "config.changed"
+                && f["event"]["payload"]["conversationId"] == deleted_conv_id
+                && f["event"]["payload"]["deleted"] == true
+        }),
+        "offline Device A2 must receive deleted conversation event on config.sync catch-up: {:?}",
+        replayed
+    );
+    let outsider_events: Value = client
+        .get(format!("{}/api/hub/v1/config/events?afterConfigSeq={}", base, saved_seq))
+        .bearer_auth(&tok_outsider)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !outsider_events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["payload"]["conversationId"] == deleted_conv_id),
+        "outsider account must NEVER receive another account's deleted conversation event"
     );
 
     // Check previews & snapshots: DM1 updated to Alpha-3 with primaryBotRoute, DM2 kept custom title, historical authorRoute unchanged

@@ -1882,7 +1882,9 @@ export interface HubCloudConnectorView {
   readonly locality: string
   readonly state: string
   readonly hasCredential?: boolean
+  readonly keyVersion?: number
   readonly keyFingerprint?: string
+  readonly configVersion?: number
   readonly revoked?: boolean
   readonly lastTestedAtMs?: number
   readonly updatedAtMs?: number
@@ -1990,7 +1992,9 @@ function parseConnectorView(
     locality: String(nested['locality'] ?? raw['locality'] ?? fallback?.locality ?? 'hub_cloud_connector'),
     state: String(nested['state'] ?? raw['state'] ?? 'ready'),
     hasCredential: typeof nested['hasCredential'] === 'boolean' ? nested['hasCredential'] : undefined,
+    keyVersion: typeof nested['keyVersion'] === 'number' ? nested['keyVersion'] : undefined,
     keyFingerprint: typeof nested['keyFingerprint'] === 'string' ? nested['keyFingerprint'] : undefined,
+    configVersion: typeof nested['configVersion'] === 'number' ? nested['configVersion'] : undefined,
     revoked: typeof nested['revoked'] === 'boolean' ? nested['revoked'] : undefined,
     lastTestedAtMs:
       typeof nested['lastTestedAtMs'] === 'number' ? nested['lastTestedAtMs'] : undefined,

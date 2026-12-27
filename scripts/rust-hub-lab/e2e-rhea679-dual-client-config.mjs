@@ -488,7 +488,32 @@ async function main() {
       )
     }
 
-    // 4. Rename AlphaBot -> 星辰架构师 + update model/systemInstruction/temperature; verify Client B updates WITHOUT refresh!
+    // 3b. BEFORE Client A modifies config, ensure Client B's right inspector is ALREADY open
+    // and assert v1 values (`gemini-2.5-flash` / `0.2` / `SYS_E2E_V1`) are rendered!
+    await cdpB.eval(`(() => {
+      if (!document.querySelector('[data-testid="hub-conversation-inspector"]')) {
+        const toggleBtn = document.querySelector('button[aria-label="显示右侧详情"]')
+        if (toggleBtn) toggleBtn.click()
+      }
+    })()`)
+    await cdpB.waitFor(
+      `(() => {
+        const insp = document.querySelector(${JSON.stringify(`[data-testid="hub-gemini-inspector-${connAId}"]`)})
+        const temp = document.querySelector(${JSON.stringify(`[data-testid="inspector-provider-temperature-${connAId}"]`)})
+        const prompt = document.querySelector(${JSON.stringify(`[data-testid="inspector-gemini-system-prompt-${connAId}"]`)})
+        return Boolean(
+          insp &&
+          (insp.innerText || '').includes('gemini-2.5-flash') &&
+          temp && temp.value === '0.2' &&
+          prompt && prompt.value === 'SYS_E2E_V1'
+        )
+      })()`,
+      'Client B already-open inspector shows v1 config BEFORE Client A edits',
+      8000
+    )
+
+    // 4. Rename AlphaBot -> 星辰架构师 + update model/systemInstruction/temperature/toggles;
+    // verify Client B's ALREADY-OPEN inspector & sidebar/topbar update live WITHOUT refreshing or reopening!
     const t0 = Date.now()
     const patchBot = await fetch(`${hubUrl}/api/hub/v1/connectors/${connAId}/config`, {
       method: 'PATCH',
@@ -498,6 +523,9 @@ async function main() {
         config: {
           model: 'gemini-2.5-pro',
           temperature: 0.85,
+          thinkingLevel: 'high',
+          showThinking: true,
+          enableSearchGrounding: true,
           systemInstruction: 'SYS_E2E_V2_LIVE'
         }
       })
@@ -510,6 +538,33 @@ async function main() {
       5000
     )
     const syncLatencyMs = Date.now() - t0
+
+    // Hard RHEA-681 acceptance: already-open right inspector MUST converge to v2 WITHOUT refresh or reopen!
+    await cdpB.waitFor(
+      `(() => {
+        const insp = document.querySelector(${JSON.stringify(`[data-testid="hub-gemini-inspector-${connAId}"]`)})
+        const temp = document.querySelector(${JSON.stringify(`[data-testid="inspector-provider-temperature-${connAId}"]`)})
+        const prompt = document.querySelector(${JSON.stringify(`[data-testid="inspector-gemini-system-prompt-${connAId}"]`)})
+        const level = document.querySelector(${JSON.stringify(`[data-testid="inspector-gemini-thinking-level-${connAId}"]`)})
+        const showT = document.querySelector(${JSON.stringify(`[data-testid="inspector-gemini-thinking-${connAId}"]`)})
+        const searchG = document.querySelector(${JSON.stringify(`[data-testid="inspector-gemini-search-${connAId}"]`)})
+        const text = insp ? (insp.innerText || '') : ''
+        return Boolean(
+          insp &&
+          text.includes('星辰架构师') &&
+          text.includes('gemini-2.5-pro') &&
+          text.includes('0.85') &&
+          temp && Math.abs(Number(temp.value) - 0.85) <= 0.1 &&
+          prompt && prompt.value === 'SYS_E2E_V2_LIVE' &&
+          level && level.value === 'high' &&
+          showT && showT.checked === true &&
+          searchG && searchG.checked === true
+        )
+      })()`,
+      'Client B already-open inspector real-time v2 sync without refresh or reopen',
+      5000
+    )
+    const inspectorSyncLatencyMs = Date.now() - t0
 
     // 5. Rename group via PATCH /api/hub/v1/conversations/{groupId} -> verify Client B sidebar updates WITHOUT refresh!
     const patchGrp = await fetch(`${hubUrl}/api/hub/v1/conversations/${groupId}`, {
@@ -560,13 +615,35 @@ async function main() {
       'Expected updated systemInstruction SYS_E2E_V2_LIVE'
     )
 
+    // Wait briefly for bot reply bubble to appear before screenshots
+    await cdpB.waitFor(
+      `(document.body.innerText || '').includes('gemini-2.5-pro:streamGenerateContent')`,
+      'Client B receives live v2 bot reply',
+      5000
+    )
+
+    // 8a. Desktop light screenshot (with already-open live-synced inspector)
     await cdpB.screenshot(join(screenshotDir, '01-clientB-realtime-sync-desktop.png'))
 
-    // Mobile 390px viewport overflow check on Client B
+    // 8b. Real dark mode + prefers-reduced-motion screenshot (RHEA-678 Stage 2 carry-over note)
+    await cdpB.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }]
+    })
+    await cdpB.eval(`document.documentElement.setAttribute('data-theme', 'dark')`)
+    await sleep(300)
+    const darkBg = await cdpB.eval(`getComputedStyle(document.body).backgroundColor`)
+    assert.ok(darkBg && darkBg !== 'rgb(255, 255, 255)', `Expected dark theme background, got ${darkBg}`)
+    await cdpB.screenshot(join(screenshotDir, '02-clientB-realtime-sync-dark.png'))
+    await cdpB.eval(`document.documentElement.removeAttribute('data-theme')`)
+    await cdpB.send('Emulation.setEmulatedMedia', { features: [] })
+    await sleep(200)
+
+    // 8c. Mobile 390px viewport overflow check on Client B
     await cdpB.setViewport(390, 844, true)
+    await sleep(250)
     const overflowPx = await cdpB.eval('Math.max(0, document.documentElement.scrollWidth - window.innerWidth)')
     assert.equal(overflowPx, 0, `Mobile 390px horizontal overflow detected: ${overflowPx}px`)
-    await cdpB.screenshot(join(screenshotDir, '02-clientB-mobile-390px.png'))
+    await cdpB.screenshot(join(screenshotDir, '03-clientB-mobile-390px.png'))
 
     assert.deepEqual(urlTokenLeaks, [], `URL token leaks detected: ${urlTokenLeaks.join(', ')}`)
     assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`)
@@ -577,6 +654,9 @@ async function main() {
         {
           ok: true,
           syncLatencyMs,
+          inspectorSyncLatencyMs,
+          inspectorLiveSyncVerifiedWithoutRefresh: true,
+          darkThemeBackground: darkBg,
           healthRuntime: healthJson.runtime,
           healthBuildCommit: healthJson.buildCommit,
           healthBuiltAt: healthJson.builtAt,

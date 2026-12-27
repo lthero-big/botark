@@ -1662,6 +1662,14 @@ export interface HubBotDirectoryItem {
   readonly acceptsDelegation: boolean
   readonly enabled: boolean
   readonly disambiguationLabel: string
+  readonly avatar?: {
+    readonly kind: string
+    readonly value: string
+    readonly color?: string
+  }
+  readonly role?: string
+  readonly groupId?: string
+  readonly configVersion?: number
 }
 
 /**
