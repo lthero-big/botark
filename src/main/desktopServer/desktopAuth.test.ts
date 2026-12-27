@@ -293,8 +293,16 @@ it('rejects binary session responses and malformed public paths before network a
 
 it('invalidates only the requesting Hub on an authenticated USER_DISABLED error', async () => {
   await store.upsertProfile({ hubId: 'other', displayName: 'Other', endpointUrl: 'https://other.invalid' })
-  await proxy.submitDesktopAuth('other', login)
-  await proxy.submitDesktopAuth(hubId, login)
+  const otherDevice = { ...device, deviceId: 'dev_other', sessionId: 'other-session', deviceKeyFingerprint: 'fp-other' }
+  const otherTokens = { ...tokens, accessToken: 'mock-other-access' }
+  respond({ ok: true, device: otherDevice, ...otherTokens })
+  expect(await proxy.submitDesktopAuth('other', login)).toMatchObject({
+    ok: true, session: { hubId: 'other', deviceId: otherDevice.deviceId }
+  })
+  respond({ ok: true, device, ...tokens })
+  expect(await proxy.submitDesktopAuth(hubId, login)).toMatchObject({
+    ok: true, session: { hubId, deviceId: device.deviceId }
+  })
   respond({ ok: false, code: 'USER_DISABLED' }, 403)
   const result = await proxy.executeProxyRequest({ ...ref, method: 'GET', path: '/api/hub/v1/auth/me' })
   expect(result.errorCode).toBe('USER_DISABLED')
