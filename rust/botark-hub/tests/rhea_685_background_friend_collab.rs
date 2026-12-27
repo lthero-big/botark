@@ -717,6 +717,7 @@ fn t8_golden_vectors_hashes_surfaces_fsm_ws_whitelist_and_restart_convergence() 
                 },
             );
             snap.collab_runs.push(FriendCollabRun {
+                cancellation_outcome: None,
                 run_id: rid.clone(),
                 tenant_id: "tenant-default".into(),
                 hub_id: hub_id.into(),
@@ -2609,3 +2610,6 @@ async fn rhea_685_review_round1_fixes_fanout_dedup_persist_restart_and_connector
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+#[path = "relay/rhea_693.rs"]
+mod rhea_693;

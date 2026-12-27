@@ -10,7 +10,6 @@ use crate::crypto::{generate_uuid_v7, now_ms, random_hex, sha256_hex};
 use crate::error::{HubError, HubResult};
 use crate::hub_state::{
     ActiveCollabRunHandle, HubEngine, PreflightCollabSubmission, PreparedCollabRun,
-    DEFAULT_DESKTOP_NODE_TTL_MS,
 };
 use crate::models::{
     BotRouteTuple, DelegationTraceHop, FriendCollabRun, FriendCollabRunState, InternalBotAuthor,
@@ -113,6 +112,10 @@ pub struct ParallelTaskAttribution {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParallelTaskSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collab_thread_id: Option<String>,
     pub task_id: String,
     pub batch_id: String,
     pub request_id: String,
@@ -591,7 +594,7 @@ impl DelegationEngine {
     // -----------------------------------------------------------------------
 
     pub async fn execute_controlled_delegation(
-        &self,
+        self: &Arc<Self>,
         hub: &Arc<HubEngine>,
         ctx: &RequestContext,
         input: ControlledDelegationInput,
@@ -623,7 +626,7 @@ impl DelegationEngine {
             }
             if cr.route_key() == target_key {
                 return Err(HubError::new(
-                    "DELEGATION_DENIED",
+                    "DELEGATION_GUARD_BLOCKED",
                     "A bot cannot delegate to itself",
                     StatusCode::FORBIDDEN,
                 ));
@@ -721,7 +724,7 @@ impl DelegationEngine {
             request_id
         );
 
-        let (next_trace, next_hops) = {
+        let (mut next_trace, next_hops) = {
             let inner = hub.inner.read().unwrap();
             let gs = &inner.event_log.delegation_guard_state;
             if let Some(existing) = gs.idempotency_records.get(&scoped_idem_key) {
@@ -736,6 +739,14 @@ impl DelegationEngine {
                 }
                 if let Some(ref cached) = existing.cached_result {
                     let mut c = cached.clone();
+                    if let Some(run) = inner
+                        .event_log
+                        .collab_runs
+                        .iter()
+                        .find(|r| r.tenant_id == ctx.tenant_id && c["runId"] == r.run_id)
+                    {
+                        c["status"] = json!(run.state);
+                    }
                     c["deduplicated"] = json!(true);
                     return Ok(c);
                 }
@@ -751,42 +762,36 @@ impl DelegationEngine {
                     auth_trace = incoming.clone();
                 }
             }
-            let depth = auth_trace.len() + 1;
+            let depth = auth_trace
+                .iter()
+                .map(|hop| hop.depth)
+                .max()
+                .unwrap_or(0)
+                .max(auth_trace.len())
+                .saturating_add(1);
             let total_hops = gs
                 .hops_by_correlation
                 .get(&correlation_id)
                 .copied()
                 .unwrap_or(auth_trace.len())
                 + 1;
-            if depth > DEFAULT_MAX_DEPTH {
-                return Err(HubError::new(
-                    "DELEGATION_DENIED",
-                    format!("Delegation depth {} exceeds server ceiling ({})", depth, DEFAULT_MAX_DEPTH),
-                    StatusCode::FORBIDDEN,
-                ));
-            }
-            if total_hops > DEFAULT_MAX_TOTAL_HOPS {
-                return Err(HubError::new(
-                    "DELEGATION_DENIED",
-                    format!(
-                        "Total correlation hop count {} exceeds server ceiling ({})",
-                        total_hops, DEFAULT_MAX_TOTAL_HOPS
-                    ),
-                    StatusCode::FORBIDDEN,
-                ));
-            }
-            for hop in &auth_trace {
-                if hop.caller_bot_id == target_key || hop.target_bot_id == target_key {
-                    return Err(HubError::new(
-                        "DELEGATION_DENIED",
-                        format!(
-                            "Delegation cycle detected: target '{}' already participated in chain {}",
-                            target_key, correlation_id
-                        ),
-                        StatusCode::FORBIDDEN,
-                    ));
-                }
-            }
+            let visited = auth_trace
+                .iter()
+                .flat_map(|hop| [hop.caller_bot_id.clone(), hop.target_bot_id.clone()])
+                .collect();
+            let edges = auth_trace
+                .iter()
+                .map(|hop| (hop.caller_bot_id.clone(), hop.target_bot_id.clone()))
+                .collect();
+            Self::validate_collab_chain_hop_readonly(
+                &caller_id_str,
+                &target_key,
+                &visited,
+                &edges,
+                depth,
+                auth_trace.len() + 1,
+                total_hops,
+            )?;
             auth_trace.push(DelegationTraceHop {
                 request_id: request_id.clone(),
                 caller_bot_id: caller_id_str.clone(),
@@ -798,17 +803,26 @@ impl DelegationEngine {
             (auth_trace, total_hops)
         };
 
+        crate::availability::require_isolation(&input.target_route.provider_id)?;
         // Unconditional desktop node honesty check for T4 & unapproved T2
         let catalog = get_catalog_entry(&input.target_route.provider_id);
         let requires_desktop = catalog.is_none_or(|c| !c.can_enroll_in_hub)
             || target_bot.locality == "desktop_local_node";
         if requires_desktop {
+            if redacted_count > 0 {
+                return Err(HubError::new(
+                    "SECRET_REJECTED",
+                    "Secret in relay input",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            crate::hub_state::relay::check_payload(&json!(kept_excerpts))?;
             let check = hub.check_desktop_execution_node(
                 ctx,
                 &input.target_route.provider_id,
                 Some(&target_key),
             )?;
-            if check.get("online").and_then(|v| v.as_bool()) != Some(true) {
+            if !hub.relay_online(ctx, &input.target_route, None) {
                 let guidance = check
                     .get("guidance")
                     .and_then(|v| v.as_str())
@@ -898,30 +912,90 @@ impl DelegationEngine {
         }
 
         if requires_desktop {
-            let (delegation, receipt) = hub.create_delegation_record(
+            let caller = match input.caller_route {
+                Some(c) => c,
+                None => {
+                    let conv = hub
+                        .get_conversation_snapshot(ctx, &input.source_conversation_id)?
+                        .conversation;
+                    conv.primary_bot_route
+                        .or_else(|| {
+                            conv.participants
+                                .into_iter()
+                                .filter_map(|p| p.route)
+                                .find(|r| {
+                                    r.account_id == ctx.account_id && r.route_key() != target_key
+                                })
+                        })
+                        .ok_or_else(|| {
+                            HubError::invalid_input("Source bot route required for isolated relay")
+                        })?
+                }
+            };
+            // A user-triggered consultation still consumes the source bot's hop.
+            let caller_key = caller.route_key();
+            if next_trace
+                .iter()
+                .take(next_trace.len() - 1)
+                .any(|h| h.target_bot_id == caller_key && h.caller_bot_id == target_key)
+            {
+                return Err(HubError::new(
+                    "DELEGATION_GUARD_BLOCKED",
+                    "Delegation cycle",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            if let Some(hop) = next_trace.last_mut() {
+                hop.caller_bot_id = caller_key;
+            }
+            let prepared = hub.prepare_collab_run_submission(
                 ctx,
                 &input.source_conversation_id,
-                &input.target_route,
-                input.caller_route.as_ref(),
-                &minimal_prompt,
+                &request_id,
+                &caller,
                 None,
-                "queued",
+                &input.target_route,
+                None,
+                None,
+                None,
+                &correlation_id,
+                &request_id,
+                &clean_instr,
+                &minimal_prompt,
+                kept_excerpts.iter().map(|e| json!(e)).collect(),
+                allow_set.into_iter().collect(),
+                vec![],
+                None,
+                None,
             )?;
-            return Ok(json!({
-                "ok": true,
-                "delegation": delegation,
-                "routingReceipt": receipt,
-                "delegationId": delegation.delegation_id,
-                "requestId": request_id,
-                "correlationId": correlation_id,
-                "status": "desktop_node_dispatched",
-                "deduplicated": false,
-                "targetRoute": input.target_route,
-                "transmittedBytes": transmitted_bytes,
-                "droppedExcerptCount": dropped_excerpt_count,
-                "redactedSecretCount": redacted_count,
-                "auditId": audit_id
-            }));
+            let run = prepared.run.clone();
+            let result = json!({"ok":true,"runId":run.run_id,"collabThreadId":run.collab_thread_id,"requestId":request_id,"correlationId":correlation_id,"status":run.state,"deduplicated":prepared.deduplicated,"targetRoute":input.target_route,"auditId":audit_id});
+            if !prepared.deduplicated {
+                self.reserve_relay_slot(hub, ctx, &run)?;
+                {
+                    let mut inner = hub.inner.write().unwrap();
+                    let guard = &mut inner.event_log.delegation_guard_state;
+                    guard
+                        .trace_by_correlation
+                        .insert(correlation_id.clone(), next_trace);
+                    guard.hops_by_correlation.insert(correlation_id, next_hops);
+                    guard.idempotency_records.insert(
+                        scoped_idem_key,
+                        crate::models::PersistedDelegationIdempotencyEntry {
+                            request_id,
+                            payload_fingerprint: task_fp,
+                            response: json!({"status":"queued"}),
+                            cached_result: Some(result.clone()),
+                        },
+                    );
+                    hub.storage.save_event_log(&inner.event_log)?;
+                }
+                let (engine, hub, ctx) = (self.clone(), hub.clone(), ctx.clone());
+                tokio::spawn(async move {
+                    let _ = engine.execute_collab_run(&hub, &ctx, prepared, None).await;
+                });
+            }
+            return Ok(result);
         }
 
         // Resolve enrolled connector OR lab-only synthetic relay
@@ -1220,7 +1294,7 @@ impl DelegationEngine {
     // -----------------------------------------------------------------------
 
     pub async fn delegate_parallel(
-        &self,
+        self: &Arc<Self>,
         hub: &Arc<HubEngine>,
         ctx: &RequestContext,
         input: DelegateParallelInput,
@@ -1230,7 +1304,7 @@ impl DelegationEngine {
     }
 
     pub async fn delegate_parallel_with_opts(
-        &self,
+        self: &Arc<Self>,
         hub: &Arc<HubEngine>,
         ctx: &RequestContext,
         input: DelegateParallelInput,
@@ -1279,7 +1353,7 @@ impl DelegationEngine {
         {
             if !candidate.is_empty() && redact_secrets_in_text(candidate).1 > 0 {
                 return Err(HubError::with_details(
-                    "DELEGATION_DENIED",
+                    "SECRET_REJECTED",
                     "Blocked parallel delegation: detected secret/credential pattern in outgoing context",
                     StatusCode::FORBIDDEN,
                     json!({ "denyCode": "secret_detected_in_payload" }),
@@ -1287,6 +1361,22 @@ impl DelegationEngine {
             }
         }
 
+        if input.targets.len() == 1 {
+            let target = &input.targets[0].target_route;
+            let correlation = input.correlation_id.as_deref().unwrap_or_default();
+            let (_, visited, edges, depth, hops, round) =
+                Self::load_collab_batch_chain_snapshot(hub, correlation, input.trace.as_deref());
+            Self::validate_collab_chain_hop_readonly(
+                &input.caller_route.route_key(),
+                &target.route_key(),
+                &visited,
+                &edges,
+                depth,
+                round,
+                hops + 1,
+            )?;
+            crate::availability::require_isolation(&target.provider_id)?;
+        }
         // Concurrency cap <= 4
         let eff_max_conc = input
             .max_concurrency
@@ -1397,6 +1487,8 @@ impl DelegationEngine {
             let exec_node = vis.and_then(|b| b.execution_node_id.clone());
 
             let initial_task = ParallelTaskSnapshot {
+                run_id: None,
+                collab_thread_id: None,
                 task_id: task_id.clone(),
                 batch_id: batch_id.clone(),
                 request_id: req_id,
@@ -1461,8 +1553,12 @@ impl DelegationEngine {
             );
             let incoming_trace = input.trace.clone().unwrap_or_default();
             tasks.push(initial_task);
+            let chain = correlation_id.clone();
+            let source_message = input.source_message_id.clone();
             futures.push(async move {
-                Self::run_parallel_task_attempt(
+                self.run_parallel_task_attempt(
+                    &chain,
+                    source_message.as_deref(),
                     &hub_clone,
                     &ctx_clone,
                     &src_conv,
@@ -1557,6 +1653,9 @@ impl DelegationEngine {
 
     #[allow(clippy::too_many_arguments)]
     async fn run_parallel_task_attempt(
+        self: &Arc<Self>,
+        correlation: &str,
+        source_message: Option<&str>,
         hub: &Arc<HubEngine>,
         ctx: &RequestContext,
         source_conversation_id: &str,
@@ -1649,19 +1748,18 @@ impl DelegationEngine {
             return (task, None);
         };
 
+        if let Err(e) = crate::availability::require_isolation(&task.target_provider_id) {
+            task.status_code = Some(403);
+            task.error_code = Some(e.code);
+            finish(&mut task, "failed");
+            return (task, None);
+        }
         // 3. Honest desktop node check for T4 / unapproved T2
         let catalog = get_catalog_entry(&task.target_provider_id);
         let requires_desktop =
             catalog.is_none_or(|c| !c.can_enroll_in_hub) || bot.locality == "desktop_local_node";
         if requires_desktop {
-            let nodes = hub.list_execution_nodes(ctx);
-            let now = now_ms();
-            let online = nodes.iter().any(|n| {
-                n.status == "online"
-                    && (now - n.last_heartbeat_at_ms) <= DEFAULT_DESKTOP_NODE_TTL_MS
-                    && (n.exposed_bot_keys.is_empty()
-                        || n.exposed_bot_keys.iter().any(|k| k == &task.target_route_key))
-            });
+            let online = hub.relay_online(ctx, &task.target_route, None);
             if !online {
                 task.status_code = Some(503);
                 task.error_code = Some("EXECUTION_NODE_OFFLINE".into());
@@ -1703,6 +1801,93 @@ impl DelegationEngine {
             }
         }
 
+        if requires_desktop {
+            let result: HubResult<_> = async {
+                crate::hub_state::relay::check_payload(&json!(task.instruction))?;
+                let (_, visited, edges, depth, hops, round) =
+                    Self::load_collab_batch_chain_snapshot(hub, correlation, Some(&incoming_trace));
+                let caller = caller_route.route_key();
+                Self::validate_collab_chain_hop_readonly(
+                    &caller,
+                    &task.target_route_key,
+                    &visited,
+                    &edges,
+                    depth,
+                    round,
+                    hops + 1,
+                )?;
+                let prepared = hub.prepare_collab_run_submission(
+                    ctx,
+                    source_conversation_id,
+                    source_message.unwrap_or(&task.request_id),
+                    caller_route,
+                    None,
+                    &task.target_route,
+                    None,
+                    None,
+                    Some(task.batch_id.clone()),
+                    correlation,
+                    &task.idempotency_key,
+                    &task.instruction,
+                    &task.instruction,
+                    vec![],
+                    vec![],
+                    vec![],
+                    Some(task.timeout_ms),
+                    None,
+                )?;
+                if prepared.deduplicated {
+                    return Ok((prepared.run, None));
+                }
+                self.reserve_relay_slot(hub, ctx, &prepared.run)?;
+                Self::record_collab_chain_hops(
+                    hub,
+                    correlation,
+                    Some(&incoming_trace),
+                    depth,
+                    &[(
+                        caller,
+                        task.target_route_key.clone(),
+                        sha256_hex(&task.instruction),
+                    )],
+                );
+                let (engine, hub, ctx, timeout) =
+                    (self.clone(), hub.clone(), ctx.clone(), task.timeout_ms);
+                tokio::spawn(async move {
+                    engine
+                        .execute_collab_run(&hub, &ctx, prepared, Some(timeout))
+                        .await
+                })
+                .await
+                .map_err(|_| HubError::internal("Relay task interrupted"))?
+            }
+            .await;
+            match result {
+                Ok((run, reply)) => {
+                    task.run_id = Some(run.run_id);
+                    task.collab_thread_id = Some(run.collab_thread_id);
+                    task.error_code = run.error_code;
+                    task.status_code = Some(if run.state == FriendCollabRunState::Completed {
+                        200
+                    } else if run.state == FriendCollabRunState::NodeOffline {
+                        503
+                    } else {
+                        409
+                    });
+                    task.quoted_for_caller = reply
+                        .as_ref()
+                        .map(|text| Self::frame_untrusted_reply(&task.target_display_name, text));
+                    task.raw_response = reply;
+                    finish(&mut task, run.state.as_str());
+                }
+                Err(e) => {
+                    task.status_code = Some(e.status.as_u16());
+                    task.error_code = Some(e.code);
+                    finish(&mut task, "failed");
+                }
+            }
+            return (task, None);
+        }
         // 5. Execute via enrolled connector OR lab synthetic relay
         let active_conn = {
             let inner = hub.inner.read().unwrap();
@@ -1975,7 +2160,7 @@ impl DelegationEngine {
     }
 
     pub async fn retry_task(
-        &self,
+        self: &Arc<Self>,
         hub: &Arc<HubEngine>,
         ctx: &RequestContext,
         batch_id: &str,
@@ -2051,18 +2236,21 @@ impl DelegationEngine {
             &caller_route.route_key(),
             &task_to_run.target_route_key,
         );
-        let (updated_task, _) = Self::run_parallel_task_attempt(
-            hub,
-            ctx,
-            &src_conv,
-            &caller_route,
-            task_to_run,
-            approval_id,
-            pair_iso,
-            Vec::new(),
-            false,
-        )
-        .await;
+        let (updated_task, _) = self
+            .run_parallel_task_attempt(
+                &retry_key,
+                None,
+                hub,
+                ctx,
+                &src_conv,
+                &caller_route,
+                task_to_run,
+                approval_id,
+                pair_iso,
+                Vec::new(),
+                false,
+            )
+            .await;
 
         let mut batches = self.batches.write().unwrap();
         let stored = batches.get_mut(batch_id).unwrap();
@@ -2196,7 +2384,7 @@ impl DelegationEngine {
         let batch_depth = if combined_trace.is_empty() {
             1
         } else {
-            max_prev_depth + 1
+            max_prev_depth.saturating_add(1)
         };
         let prev_hops = guard_state
             .hops_by_correlation
@@ -2351,6 +2539,31 @@ impl DelegationEngine {
             .cloned()
     }
 
+    fn reserve_relay_slot(
+        &self,
+        hub: &HubEngine,
+        ctx: &RequestContext,
+        run: &FriendCollabRun,
+    ) -> HubResult<()> {
+        if let Err(e) = self.acquire_collab_thread_slot(&ctx.tenant_id, &run.collab_thread_id) {
+            hub.transition_collab_run_state(
+                &ctx.tenant_id,
+                &run.run_id,
+                &ctx.device_id,
+                FriendCollabRunState::Failed,
+                "并发上限",
+                Some(e.code.clone()),
+                None,
+                Some(true),
+                None,
+                None,
+                None,
+            )?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Executes a prepared `FriendCollabRun` through the complete 12-state FSM with:
     /// - per-thread FIFO serialization (`maxInFlightPerCollabThread = 1`),
     /// - real-time `watch::Receiver<bool>` cancellation/revocation abort,
@@ -2369,7 +2582,13 @@ impl DelegationEngine {
         let tenant_id = ctx.tenant_id.clone();
         let device_id = ctx.device_id.clone();
         let timeout_ms = timeout_ms_override
-            .unwrap_or(DEFAULT_TASK_TIMEOUT_MS)
+            .unwrap_or(
+                if prepared.permission.target_locality == "desktop_local_node" {
+                    60_000
+                } else {
+                    DEFAULT_TASK_TIMEOUT_MS
+                },
+            )
             .clamp(MIN_TASK_TIMEOUT_MS, HARD_MAX_TASK_TIMEOUT_MS);
 
         // Register cancellation channel BEFORE waiting on the thread FIFO queue
@@ -2520,16 +2739,7 @@ impl DelegationEngine {
         let requires_desktop = catalog.is_none_or(|c| !c.can_enroll_in_hub)
             || prepared.permission.target_locality == "desktop_local_node";
         if requires_desktop {
-            let nodes = hub.list_execution_nodes(ctx);
-            let now = now_ms();
-            let online = nodes.iter().any(|n| {
-                n.status == "online"
-                    && (now - n.last_heartbeat_at_ms) <= DEFAULT_DESKTOP_NODE_TTL_MS
-                    && (n.exposed_bot_keys.is_empty()
-                        || n.exposed_bot_keys
-                            .iter()
-                            .any(|k| k == &prepared.permission.target_route_key))
-            });
+            let online = hub.relay_online(ctx, &prepared.run.target_route, None);
             if !online {
                 // CompilingContext -> Dispatching -> NodeOffline
                 let _ = hub.transition_collab_run_state(
@@ -2565,6 +2775,14 @@ impl DelegationEngine {
                     .unwrap_or(prepared.run);
                 return Ok((updated, None));
             }
+            let authorized = excerpt_inputs
+                .into_iter()
+                .filter(|e| prepared.authorized_excerpt_ids.contains(&e.message_id))
+                .map(|e| e.text)
+                .collect();
+            return hub
+                .wait_relay(ctx, &prepared.run, compiled, authorized, timeout_ms)
+                .await;
         }
 
         // 4. Persist Dispatching + write `friend_collab_request` (real Bot A four-tuple) BEFORE upstream!
@@ -3064,6 +3282,9 @@ impl DelegationEngine {
                 None => format!("fdm_auto_{}_{}", generate_uuid_v7(now), idx),
             };
 
+            if single_target {
+                crate::availability::require_isolation(&target_route.provider_id)?;
+            }
             match hub.preflight_collab_run_submission(
                 ctx,
                 &input.source_conversation_id,
@@ -3521,6 +3742,8 @@ impl DelegationEngine {
                     raw_response: reply_text.clone(),
                 };
                 let t_snap = ParallelTaskSnapshot {
+                    run_id: Some(run_snap.run_id.clone()),
+                    collab_thread_id: Some(run_snap.collab_thread_id.clone()),
                     task_id,
                     batch_id: batch_id.clone(),
                     request_id: run_snap.run_id.clone(),
@@ -3609,6 +3832,8 @@ impl DelegationEngine {
                     raw_response: None,
                 };
                 let t_snap = ParallelTaskSnapshot {
+                    run_id: None,
+                    collab_thread_id: None,
                     task_id,
                     batch_id: batch_id.clone(),
                     request_id: format!("req_{}", generate_uuid_v7(now)),

@@ -1204,6 +1204,8 @@ pub struct HubBotDirectoryItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubExecutionNodeStatus {
+    #[serde(default)]
+    pub device_id: String,
     pub hub_id: String,
     pub tenant_id: String,
     pub node_id: String,
@@ -1955,6 +1957,8 @@ pub struct FriendCollabThread {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FriendCollabRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation_outcome: Option<String>,
     pub run_id: String,
     pub tenant_id: String,
     pub hub_id: String,
@@ -2069,6 +2073,18 @@ pub struct PersistedCollabDedupEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedCollabRunInternal {
+    #[serde(default)]
+    pub accepted_at_ms: Option<i64>,
+    #[serde(default)]
+    pub platform_approval_ref: Option<String>,
+    #[serde(default)]
+    pub lease_binding: Option<String>,
+    #[serde(default)]
+    pub relay_device_id: Option<String>,
+    #[serde(default)]
+    pub relay_node_id: Option<String>,
+    #[serde(default)]
+    pub cancel_requested: bool,
     pub initiated_device_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_connector_id: Option<String>,
@@ -2354,4 +2370,14 @@ pub struct RequestContext {
     pub actor_id: String,
     pub device_id: String,
     pub peer_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedPlatformCollabCapability<'a> {
+    pub provider_id: &'a str,
+    pub tier: &'a str,
+    pub ui_badge_mode: &'static str,
+    pub caller_support: Value,
+    pub target_support: Value,
 }

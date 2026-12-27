@@ -225,6 +225,18 @@ pub fn build_router(state: AppState) -> Router {
             "/api/hub/v1/execution-nodes/check",
             get(handle_check_execution_node),
         )
+        .route(
+            "/api/hub/v1/nodes/{node}/collab-jobs/claim",
+            post(handle_relay),
+        )
+        .route(
+            "/api/hub/v1/nodes/{node}/collab-jobs/{lease}/heartbeat",
+            post(handle_relay),
+        )
+        .route(
+            "/api/hub/v1/nodes/{node}/collab-jobs/{lease}/complete",
+            post(handle_relay),
+        )
         // Trust Zone 2B Cloud Connectors & Runs
         .route(
             "/api/hub/v1/connectors/catalog",
@@ -2301,6 +2313,7 @@ async fn handle_list_bots(
 
 async fn handle_bots_availability(
     State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
@@ -2321,10 +2334,32 @@ async fn handle_bots_availability(
                 })
                 .max_by_key(|c| (!c.revoked, c.updated_at_ms));
             let av = resolve_hub_bot_availability(b, &nodes, matched_conn, now);
-            json!({
-                "routeKey": b.route_key,
-                "bot": b,
-                "availability": av
+            let pair_isolated = query.get("callerRouteKey").is_some_and(|key| {
+                state
+                    .hub
+                    .is_friend_pair_isolated(&ctx.tenant_id, key, &b.route_key)
+            });
+            let ready = if av.effective_locality == "desktop_local_node" {
+                av.state == "local_online"
+                    && state
+                        .hub
+                        .relay_online(&ctx, &b.route, b.execution_node_id.as_deref())
+            } else {
+                av.state == "cloud_ready"
+            };
+            let mut view = json!(av);
+            view["closedPlatformCollabCapability"] = json!(crate::availability::capability(
+                &b.provider_id,
+                &av.tier,
+                &av.effective_locality,
+                ready,
+                pair_isolated
+                    || av.provider_auth_state == "revoked"
+                    || !b.enabled
+                    || !b.accepts_delegation
+                    || b.collaboration_mode == "isolated_account"
+            ));
+            json!({"routeKey":b.route_key,"bot":b,"availability":view
             })
         })
         .collect();
@@ -2496,6 +2531,42 @@ async fn handle_list_nodes(
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "nodes": nodes })))
 }
 
+async fn handle_relay(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(path): Path<std::collections::HashMap<String, String>>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let node = &path["node"];
+    if let Some(lease) = path.get("lease") {
+        let result =
+            state
+                .hub
+                .update_job(&ctx, node, lease, &body, uri.path().ends_with("/complete"))?;
+        return Ok(json_ok(StatusCode::OK, result));
+    }
+    let deadline = now_ms() + body["waitMs"].as_i64().unwrap_or(20000).clamp(0, 25000);
+    loop {
+        let leases = state.hub.claim(&ctx, node, &body)?;
+        if !leases.is_empty() || now_ms() >= deadline {
+            return Ok(json_ok(
+                StatusCode::OK,
+                json!({"ok":true,"serverTimeMs":now_ms(),"leases":leases}),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 async fn handle_report_node(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2586,7 +2657,7 @@ async fn handle_connectors_catalog(
         json!({
             "ok": true,
             "hubId": state.hub.config.hub_id,
-            "platforms": list_connector_catalog()
+            "platforms": crate::connectors::catalog_capabilities(list_connector_catalog())
         }),
     ))
 }

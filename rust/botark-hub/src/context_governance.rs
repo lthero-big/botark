@@ -1687,7 +1687,7 @@ pub const DEFAULT_COLLAB_MAX_CONTEXT_CHARS: usize = 8_000;
 pub fn is_stateful_collab_provider(provider_id: &str) -> bool {
     matches!(
         provider_id,
-        "meta-muse" | "hark" | "hermes" | "antigravity" | "gemini-web"
+        "grok" | "meta-muse" | "hark" | "hermes" | "antigravity" | "gemini-web"
     )
 }
 

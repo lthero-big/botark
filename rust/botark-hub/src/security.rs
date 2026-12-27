@@ -414,6 +414,14 @@ fn secret_text_patterns() -> &'static [SecretPattern] {
     PATS.get_or_init(|| {
         vec![
             SecretPattern {
+                rule: "standard-webhook-secret",
+                regex: Regex::new(r"\bwhsec_[A-Za-z0-9+/=_-]{12,}").unwrap(),
+            },
+            SecretPattern {
+                rule: "electron-partition",
+                regex: Regex::new(r"\bpersist:[a-zA-Z0-9._:-]{2,}").unwrap(),
+            },
+            SecretPattern {
                 rule: "pem-private-key",
                 regex: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
             },
