@@ -225,10 +225,10 @@ export function CollapsibleSection({
           />
           {leading && <span className="shrink-0">{leading}</span>}
           <span className="min-w-0 flex-1">
-            <span className="flex flex-wrap items-center gap-1.5">
+            <span className="flex min-w-0 flex-wrap items-center gap-1.5">
               <span
                 className={cn(
-                  'truncate',
+                  'min-w-0 max-w-full truncate',
                   variant === 'card'
                     ? 'text-[14px] font-semibold text-ink'
                     : variant === 'inline'
