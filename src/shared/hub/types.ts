@@ -1579,6 +1579,8 @@ export interface HubHandshakeInfo {
   readonly supportedTransports?: readonly HubTransportCapability[]
   readonly wsPath?: string
   readonly serverTimeMs?: number
+  /** Controlled public origin configured on Hub (`BOTARK_HUB_PUBLIC_ORIGIN`), or null when unset. */
+  readonly publicOrigin?: string | null
 }
 
 /**
@@ -1836,4 +1838,95 @@ export interface HubCompatibilityVerdict {
   readonly preserveOfflineOutbox: true
   readonly preservedOutboxCount: number
   readonly preservedCacheEntries: number
+}
+
+/* -------------------------------------------------------------------------- */
+/* RHEA-736: Message Permalink, Context Pagination & Cross-Conversation Refs  */
+/* Contract ID: rhea-736-message-permalink-and-cross-ref/v1                   */
+/* -------------------------------------------------------------------------- */
+
+export interface HubMessageReference {
+  readonly sourceHubId: string
+  readonly sourceConversationId: string
+  readonly sourceMessageId: string
+  readonly sourceAttachmentIds?: readonly string[]
+}
+
+export interface ResolvedReferenceAttachment {
+  readonly attachmentId: string
+  readonly name: string
+  readonly mimeType: string
+  readonly sniffedMimeType?: string
+  readonly sizeBytes: number
+  readonly sha256?: string
+  readonly width?: number
+  readonly height?: number
+  readonly status: 'bound' | string
+  readonly fetchPath: string
+}
+
+export interface ResolvedMessageReferencePreview {
+  readonly hubId: string
+  readonly conversationId: string
+  readonly conversationTitle: string
+  readonly conversationKind: ConversationKind | string
+  readonly messageId: string
+  readonly seq: number
+  readonly authorId: string
+  readonly authorKind: 'human' | 'bot' | string
+  readonly authorDisplayName?: string
+  readonly createdAtMs: number
+  readonly textPreview: string
+  readonly hasMoreText: boolean
+  readonly permalink?: string | null
+  readonly attachments: readonly ResolvedReferenceAttachment[]
+}
+
+export type ResolvedMessageReferenceItem =
+  | {
+      readonly ref: HubMessageReference
+      readonly status: 'resolved'
+      readonly reasonCode: 'OK' | string
+      readonly preview: ResolvedMessageReferencePreview
+    }
+  | {
+      readonly ref: HubMessageReference
+      readonly status: 'deleted'
+      readonly reasonCode: 'SOURCE_MESSAGE_DELETED' | string
+      readonly deletedAtMs?: number | null
+      readonly textPreview: null
+      readonly attachments: readonly []
+    }
+  | {
+      readonly ref: HubMessageReference
+      readonly status: 'unavailable'
+      readonly reasonCode: 'MESSAGE_UNAVAILABLE' | string
+    }
+  | {
+      readonly ref: HubMessageReference
+      readonly status: 'cross_hub'
+      readonly reasonCode: 'CROSS_HUB_UNRESOLVED' | string
+    }
+
+export interface MessageContextWindow {
+  readonly beforeRequested: number
+  readonly afterRequested: number
+  readonly firstSeq: number | null
+  readonly lastSeq: number | null
+  readonly hasBefore: boolean
+  readonly hasAfter: boolean
+  readonly beforeCursor: string | null
+  readonly afterCursor: string | null
+  readonly latestVisibleSeq: number
+}
+
+export interface ConversationMessagesPagination {
+  readonly limit: number
+  readonly firstSeq: number | null
+  readonly lastSeq: number | null
+  readonly hasBefore: boolean
+  readonly hasAfter: boolean
+  readonly beforeCursor: string | null
+  readonly afterCursor: string | null
+  readonly latestVisibleSeq: number
 }

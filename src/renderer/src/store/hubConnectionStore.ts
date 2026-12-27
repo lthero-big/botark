@@ -71,7 +71,9 @@ import {
   fetchExecutionNodes,
   fetchHubAuthDevices,
   fetchHubAuthMe,
+  fetchHubConversationMessagesPage,
   fetchHubDelegations,
+  fetchHubMessageContext,
   fetchHubPromptTemplates,
   fetchWorkspaceContacts,
   AUTH_COOKIE_REFRESH_CAPABILITY,
@@ -92,6 +94,7 @@ import {
   probeHubHealth,
   refreshHubSession,
   reopenCollabThread,
+  resolveHubMessageReferences,
   retryCollabRun,
   revokeHubAuthDevice,
   revokeHubDevice,
@@ -121,10 +124,21 @@ import {
   type HubMessageView,
   type HubProjectedEvent,
   type HubRefreshTransport,
+  type HubMessageReference,
+  type ResolvedMessageReferenceItem,
   type WorkspaceOriginMetadata,
   type HubUserProfile,
   type LiveHubWsHandle
 } from '@/services/hubClient'
+import {
+  buildMessageReferenceKey,
+  CONTEXT_DEFAULT_AFTER,
+  CONTEXT_DEFAULT_BEFORE,
+  HISTORY_PAGE_LIMIT_DEFAULT,
+  MAX_RESOLVE_BATCH_SIZE,
+  RETURN_STACK_MAX_DEPTH,
+  type ParsedMessagePermalink
+} from '@shared/hub/messagePermalink'
 import {
   projectBotRenameIntoActiveRuns,
   projectBotRenameIntoScopedData,
@@ -220,6 +234,8 @@ export interface HubServerProfile {
   readonly clockOffsetMs: number
   readonly tlsEnabled: boolean
   readonly userAuthEnabled?: boolean
+  /** Server-controlled canonical origin (`BOTARK_HUB_PUBLIC_ORIGIN`) from Hub `/health` or `/handshake`. */
+  readonly publicOrigin?: string | null
   readonly connectionState: ServerConnectionState
   readonly lastError: string | null
   readonly lastProbedAtMs: number | null
@@ -233,6 +249,7 @@ export interface OfflineOutboxItem {
   readonly text: string
   readonly replyToMessageId?: string
   readonly mentions?: readonly BotRouteTuple[]
+  readonly references?: readonly HubMessageReference[]
   readonly richEnvelopeId?: string
   readonly richActionSummary?: string
   readonly createdAtMs: number
@@ -302,6 +319,45 @@ export interface HubNotice {
   readonly id: number
   readonly kind: 'info' | 'success' | 'warning' | 'error'
   readonly text: string
+}
+
+/** RHEA-736: Cross-conversation / far-history navigation return stack entry (max depth 10). */
+export interface NavigationReturnEntry {
+  readonly hubId: string
+  readonly profileId: string
+  readonly conversationId: string
+  readonly conversationTitle: string
+  readonly anchorMessageId?: string
+  readonly scrollTop: number
+  readonly pushedAtMs: number
+}
+
+/** RHEA-736: Ephemeral per-conversation windowed context state when jumping to far history. */
+export interface MessageContextWindowState {
+  readonly conversationId: string
+  readonly targetMessageId: string
+  readonly targetSeq: number
+  readonly targetDeleted: boolean
+  readonly firstSeq: number | null
+  readonly lastSeq: number | null
+  readonly hasBefore: boolean
+  readonly hasAfter: boolean
+  readonly latestVisibleSeq: number
+  readonly loadingBefore?: boolean
+  readonly loadingAfter?: boolean
+}
+
+export interface PermalinkJumpRequest {
+  readonly hubId?: string | null
+  readonly conversationId: string
+  readonly messageId: string
+  readonly origin?: string | null
+  readonly nonce: number
+}
+
+export interface AmbiguousPermalinkPrompt {
+  readonly parsed: ParsedMessagePermalink
+  readonly candidateProfileIds: readonly string[]
 }
 
 export type ActiveHubBotRunPhase = 'thinking' | 'replying' | 'consulting_friends'
@@ -462,6 +518,8 @@ export function deduplicateServerProfiles(
       minClientVersion: primary.minClientVersion ?? secondary.minClientVersion,
       compatibility: primary.compatibility ?? secondary.compatibility,
       userAuthEnabled: Boolean(primary.userAuthEnabled || secondary.userAuthEnabled),
+      publicOrigin:
+        primary.publicOrigin !== undefined ? primary.publicOrigin : secondary.publicOrigin,
       accounts: mergedAccounts
     }
 
@@ -871,6 +929,54 @@ export interface HubConnectionStoreState {
   readonly activeBotRunsByConversationId: Record<string, readonly ActiveHubBotRun[]>
   readonly pendingSwitch: PendingSwitchRequest | null
   readonly notice: HubNotice | null
+  /** RHEA-736: In-memory cross-session / far-history return stack (never persisted). */
+  readonly navigationReturnStack: readonly NavigationReturnEntry[]
+  /** RHEA-736: Ephemeral per-scope message context windows (never persisted). */
+  readonly contextWindowsByScope: Record<string, Record<string, MessageContextWindowState>>
+  /** RHEA-736: Ephemeral per-scope resolved reference previews (never persisted; live ACL only). */
+  readonly resolvedReferencesByScope: Record<string, Record<string, ResolvedMessageReferenceItem>>
+  /** RHEA-736: Pending jump target for `LunaChatPane` to focus & highlight after routing/switch. */
+  readonly pendingPermalinkJump: PermalinkJumpRequest | null
+  /** RHEA-736: Multi-Hub origin disambiguation prompt (never auto-probes multiple hubs). */
+  readonly ambiguousPermalinkPrompt: AmbiguousPermalinkPrompt | null
+
+  // RHEA-736 Permalink, Context Pagination & Cross-Conversation Reference actions
+  readonly pushNavigationReturn: (entry: Omit<NavigationReturnEntry, 'pushedAtMs'>) => void
+  readonly popNavigationReturn: () => NavigationReturnEntry | null
+  readonly clearNavigationReturnStack: () => void
+  readonly setPendingPermalinkJump: (
+    target: Omit<PermalinkJumpRequest, 'nonce'> | null
+  ) => void
+  readonly setAmbiguousPermalinkPrompt: (prompt: AmbiguousPermalinkPrompt | null) => void
+  readonly loadMessageContext: (
+    conversationId: string,
+    messageId: string,
+    options?: { readonly before?: number; readonly after?: number }
+  ) => Promise<
+    | {
+        readonly ok: true
+        readonly conversationId: string
+        readonly targetMessageId: string
+        readonly targetSeq: number
+        readonly targetDeleted: boolean
+      }
+    | { readonly ok: false; readonly code?: string; readonly error: string }
+  >
+  readonly loadMoreContextHistory: (
+    conversationId: string,
+    direction: 'before' | 'after',
+    limit?: number
+  ) => Promise<{ readonly ok: boolean; readonly addedCount: number; readonly exitedWindow?: boolean }>
+  readonly exitContextWindowMode: (conversationId: string) => Promise<void>
+  readonly resolveMessageReferences: (
+    references: readonly HubMessageReference[],
+    maxPreviewChars?: number
+  ) => Promise<Record<string, ResolvedMessageReferenceItem>>
+  readonly invalidateResolvedReferencesForMessage: (
+    conversationId: string,
+    messageId: string
+  ) => void
+  readonly showNotice: (kind: HubNotice['kind'], text: string) => void
 
   // Active bot run lifecycle helpers
   readonly updateConversationActiveRun: (run: ActiveHubBotRun) => void
@@ -957,6 +1063,7 @@ export interface HubConnectionStoreState {
     readonly replyToMessageId?: string
     readonly mentions?: readonly BotRouteTuple[]
     readonly attachmentIds?: readonly string[]
+    readonly references?: readonly HubMessageReference[]
     /**
      * Explicit subset of current-turn attachmentIds authorized for Bot/collab execution
      * (`RHEA-731` / `RHEA-734`). When omitted, defaults to `attachmentIds`.
@@ -2557,6 +2664,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const attachments = Array.isArray(ev.payload['attachments'])
           ? (ev.payload['attachments'] as HubAttachmentSummary[])
           : undefined
+        const references = Array.isArray(ev.payload['references'])
+          ? (ev.payload['references'] as HubMessageReference[])
+          : undefined
         if (!existingMsgs.some((m) => m.messageId === messageId)) {
           nextMsgs = [
             ...existingMsgs,
@@ -2579,6 +2689,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               status: 'active',
               ...(metadata ? { metadata } : {}),
               ...(attachments && attachments.length > 0 ? { attachments } : {}),
+              ...(references && references.length > 0 ? { references } : {}),
               createdAtMs: ev.occurredAtMs,
               updatedAtMs: ev.occurredAtMs
             }
@@ -2607,9 +2718,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const messageId = String(ev.payload['messageId'] ?? '')
         nextMsgs = existingMsgs.map((m) =>
           m.messageId === messageId
-            ? { ...m, text: '', status: 'deleted', deletedAtMs: ev.occurredAtMs }
+            ? {
+                ...m,
+                text: '',
+                status: 'deleted',
+                attachments: [],
+                references: [],
+                deletedAtMs: ev.occurredAtMs
+              }
             : m
         )
+        // Immediately scrub any cached cross-conversation reference preview pointing to the deleted message
+        if (messageId) {
+          get().invalidateResolvedReferencesForMessage(frame.conversationId, messageId)
+        }
       }
 
       const nextPreviews = prev.previews.map((p) => {
@@ -2696,6 +2818,388 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     activeBotRunsByConversationId: {},
     pendingSwitch: null,
     notice: null,
+    navigationReturnStack: [],
+    contextWindowsByScope: {},
+    resolvedReferencesByScope: {},
+    pendingPermalinkJump: null,
+    ambiguousPermalinkPrompt: null,
+
+    pushNavigationReturn: (entry) => {
+      set((state) => {
+        const top = state.navigationReturnStack[state.navigationReturnStack.length - 1]
+        if (
+          top &&
+          top.hubId === entry.hubId &&
+          top.conversationId === entry.conversationId &&
+          Math.abs(top.scrollTop - entry.scrollTop) < 8
+        ) {
+          return state
+        }
+        const next: NavigationReturnEntry[] = [
+          ...state.navigationReturnStack,
+          { ...entry, pushedAtMs: Date.now() }
+        ]
+        if (next.length > RETURN_STACK_MAX_DEPTH) {
+          next.splice(0, next.length - RETURN_STACK_MAX_DEPTH)
+        }
+        return { navigationReturnStack: next }
+      })
+    },
+
+    popNavigationReturn: () => {
+      const stack = get().navigationReturnStack
+      if (stack.length === 0) return null
+      const popped = stack[stack.length - 1]!
+      set({ navigationReturnStack: stack.slice(0, -1) })
+      return popped
+    },
+
+    clearNavigationReturnStack: () => set({ navigationReturnStack: [] }),
+
+    setPendingPermalinkJump: (target) => {
+      set({
+        pendingPermalinkJump: target ? { ...target, nonce: ++noticeSeq } : null
+      })
+    },
+
+    setAmbiguousPermalinkPrompt: (prompt) => set({ ambiguousPermalinkPrompt: prompt }),
+
+    showNotice: (kind, text) => pushNotice(kind, text),
+
+    loadMessageContext: async (conversationId, messageId, options) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      if (session.mustChangePassword || session.user?.mustChangePassword) {
+        return { ok: false, error: '请先完成强制密码修改后再访问消息' }
+      }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+
+      try {
+        const resp = await runAuthed((auth) =>
+          fetchHubMessageContext(auth, conversationId, messageId, {
+            before: options?.before ?? CONTEXT_DEFAULT_BEFORE,
+            after: options?.after ?? CONTEXT_DEFAULT_AFTER
+          })
+        )
+        const sortedMessages = [...resp.messages].sort((a, b) => a.seq - b.seq)
+        updateScopeData(hubId, accountId, (prev) => {
+          const existingConv = prev.conversationsById[conversationId]
+          const existingPreview = prev.previews.find((p) => p.conversationId === conversationId)
+          const fallbackConv: HubConversationView = existingConv ?? {
+            tenantId: session.tenantId,
+            conversationId,
+            kind: resp.conversationKind === 'dm' ? 'dm' : 'group',
+            title: resp.conversationTitle || existingPreview?.title || conversationId,
+            participants: [],
+            latestSeq: resp.window.latestVisibleSeq,
+            createdAtMs: sortedMessages[0]?.createdAtMs ?? Date.now(),
+            updatedAtMs:
+              sortedMessages[sortedMessages.length - 1]?.updatedAtMs ?? Date.now()
+          }
+          return {
+            ...prev,
+            activeConversationId: conversationId,
+            conversationsById: {
+              ...prev.conversationsById,
+              [conversationId]: existingConv
+                ? {
+                    ...existingConv,
+                    title: resp.conversationTitle || existingConv.title,
+                    latestSeq: Math.max(existingConv.latestSeq, resp.window.latestVisibleSeq)
+                  }
+                : fallbackConv
+            },
+            messagesByConversationId: {
+              ...prev.messagesByConversationId,
+              [conversationId]: sortedMessages
+            }
+          }
+        })
+
+        set((st) => ({
+          contextWindowsByScope: {
+            ...st.contextWindowsByScope,
+            [scopeKey]: {
+              ...(st.contextWindowsByScope[scopeKey] ?? {}),
+              [conversationId]: {
+                conversationId,
+                targetMessageId: resp.targetMessageId,
+                targetSeq: resp.targetSeq,
+                targetDeleted: resp.targetDeleted,
+                firstSeq: resp.window.firstSeq,
+                lastSeq: resp.window.lastSeq,
+                hasBefore: resp.window.hasBefore,
+                hasAfter: resp.window.hasAfter,
+                latestVisibleSeq: resp.window.latestVisibleSeq,
+                loadingBefore: false,
+                loadingAfter: false
+              }
+            }
+          }
+        }))
+
+        return {
+          ok: true,
+          conversationId,
+          targetMessageId: resp.targetMessageId,
+          targetSeq: resp.targetSeq,
+          targetDeleted: resp.targetDeleted
+        }
+      } catch (err) {
+        const code = err instanceof HubClientError ? err.code : undefined
+        const friendly =
+          err instanceof HubClientError
+            ? err.code === 'MESSAGE_UNAVAILABLE'
+              ? '消息不可用或无访问权限'
+              : err.friendlyMessage
+            : '消息不可用或无访问权限'
+        return { ok: false, code, error: friendly }
+      }
+    },
+
+    loadMoreContextHistory: async (conversationId, direction, limit = HISTORY_PAGE_LIMIT_DEFAULT) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return { ok: false, addedCount: 0 }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+      const currentWin = get().contextWindowsByScope[scopeKey]?.[conversationId]
+      const currentMsgs = get().scopedData[scopeKey]?.messagesByConversationId[conversationId] ?? []
+
+      const anchorSeq =
+        direction === 'before'
+          ? (currentWin?.firstSeq ?? currentMsgs[0]?.seq ?? null)
+          : (currentWin?.lastSeq ?? currentMsgs[currentMsgs.length - 1]?.seq ?? null)
+      if (anchorSeq === null) return { ok: false, addedCount: 0 }
+      if (direction === 'before' && currentWin?.loadingBefore) return { ok: false, addedCount: 0 }
+      if (direction === 'after' && currentWin?.loadingAfter) return { ok: false, addedCount: 0 }
+
+      if (currentWin) {
+        set((st) => ({
+          contextWindowsByScope: {
+            ...st.contextWindowsByScope,
+            [scopeKey]: {
+              ...(st.contextWindowsByScope[scopeKey] ?? {}),
+              [conversationId]: {
+                ...currentWin,
+                loadingBefore: direction === 'before' ? true : currentWin.loadingBefore,
+                loadingAfter: direction === 'after' ? true : currentWin.loadingAfter
+              }
+            }
+          }
+        }))
+      }
+
+      try {
+        const resp = await runAuthed((auth) =>
+          fetchHubConversationMessagesPage(auth, conversationId, {
+            ...(direction === 'before' ? { beforeSeq: anchorSeq } : { afterSeq: anchorSeq }),
+            limit
+          })
+        )
+        let addedCount = 0
+        let mergedFirstSeq: number | null = currentWin?.firstSeq ?? null
+        let mergedLastSeq: number | null = currentWin?.lastSeq ?? null
+
+        updateScopeData(hubId, accountId, (prev) => {
+          const existing = prev.messagesByConversationId[conversationId] ?? []
+          const byId = new Map<string, HubMessageView>()
+          for (const m of existing) byId.set(m.messageId, m)
+          for (const m of resp.messages) {
+            if (!byId.has(m.messageId)) addedCount += 1
+            byId.set(m.messageId, m)
+          }
+          const merged = [...byId.values()].sort((a, b) => a.seq - b.seq)
+          mergedFirstSeq = merged[0]?.seq ?? null
+          mergedLastSeq = merged[merged.length - 1]?.seq ?? null
+          return {
+            ...prev,
+            messagesByConversationId: {
+              ...prev.messagesByConversationId,
+              [conversationId]: merged
+            }
+          }
+        })
+
+        const nextHasBefore =
+          direction === 'before'
+            ? resp.pagination.hasBefore
+            : (currentWin?.hasBefore ?? resp.pagination.hasBefore)
+        const nextHasAfter =
+          direction === 'after'
+            ? resp.pagination.hasAfter
+            : (currentWin?.hasAfter ?? resp.pagination.hasAfter)
+
+        // When scrolling forward reaches the live tail (`hasAfter === false`), merge seamlessly back to live mode
+        if (direction === 'after' && !nextHasAfter) {
+          set((st) => {
+            const scopeWins = { ...(st.contextWindowsByScope[scopeKey] ?? {}) }
+            delete scopeWins[conversationId]
+            return {
+              contextWindowsByScope: {
+                ...st.contextWindowsByScope,
+                [scopeKey]: scopeWins
+              }
+            }
+          })
+          return { ok: true, addedCount, exitedWindow: true }
+        }
+
+        set((st) => {
+          const base = st.contextWindowsByScope[scopeKey]?.[conversationId]
+          return {
+            contextWindowsByScope: {
+              ...st.contextWindowsByScope,
+              [scopeKey]: {
+                ...(st.contextWindowsByScope[scopeKey] ?? {}),
+                [conversationId]: {
+                  conversationId,
+                  targetMessageId: base?.targetMessageId ?? '',
+                  targetSeq: base?.targetSeq ?? 0,
+                  targetDeleted: base?.targetDeleted ?? false,
+                  firstSeq: mergedFirstSeq,
+                  lastSeq: mergedLastSeq,
+                  hasBefore: nextHasBefore,
+                  hasAfter: nextHasAfter,
+                  latestVisibleSeq: Math.max(
+                    base?.latestVisibleSeq ?? 0,
+                    resp.pagination.latestVisibleSeq
+                  ),
+                  loadingBefore: false,
+                  loadingAfter: false
+                }
+              }
+            }
+          }
+        })
+
+        return { ok: true, addedCount }
+      } catch {
+        if (currentWin) {
+          set((st) => {
+            const latest = st.contextWindowsByScope[scopeKey]?.[conversationId]
+            if (!latest) return st
+            return {
+              contextWindowsByScope: {
+                ...st.contextWindowsByScope,
+                [scopeKey]: {
+                  ...(st.contextWindowsByScope[scopeKey] ?? {}),
+                  [conversationId]: {
+                    ...latest,
+                    loadingBefore: false,
+                    loadingAfter: false
+                  }
+                }
+              }
+            }
+          })
+        }
+        return { ok: false, addedCount: 0 }
+      }
+    },
+
+    exitContextWindowMode: async (conversationId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return
+      const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+      set((st) => {
+        const scopeWins = { ...(st.contextWindowsByScope[scopeKey] ?? {}) }
+        delete scopeWins[conversationId]
+        return {
+          contextWindowsByScope: {
+            ...st.contextWindowsByScope,
+            [scopeKey]: scopeWins
+          }
+        }
+      })
+      await get().selectConversation(conversationId)
+    },
+
+    resolveMessageReferences: async (references, maxPreviewChars = 240) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session || references.length === 0) return {}
+      const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+
+      const deduped: HubMessageReference[] = []
+      const seen = new Set<string>()
+      for (const ref of references) {
+        const key = buildMessageReferenceKey(ref)
+        if (seen.has(key)) continue
+        seen.add(key)
+        deduped.push(ref)
+      }
+
+      const resolvedMap: Record<string, ResolvedMessageReferenceItem> = {}
+      for (let i = 0; i < deduped.length; i += MAX_RESOLVE_BATCH_SIZE) {
+        const chunk = deduped.slice(i, i + MAX_RESOLVE_BATCH_SIZE)
+        try {
+          const resp = await runAuthed((auth) =>
+            resolveHubMessageReferences(auth, chunk, maxPreviewChars)
+          )
+          for (const item of resp.results) {
+            const key = buildMessageReferenceKey(item.ref)
+            resolvedMap[key] = item
+          }
+        } catch {
+          for (const ref of chunk) {
+            const key = buildMessageReferenceKey(ref)
+            if (!resolvedMap[key]) {
+              resolvedMap[key] = {
+                ref,
+                status: 'unavailable',
+                reasonCode: 'MESSAGE_UNAVAILABLE'
+              }
+            }
+          }
+        }
+      }
+
+      if (Object.keys(resolvedMap).length > 0) {
+        set((st) => ({
+          resolvedReferencesByScope: {
+            ...st.resolvedReferencesByScope,
+            [scopeKey]: {
+              ...(st.resolvedReferencesByScope[scopeKey] ?? {}),
+              ...resolvedMap
+            }
+          }
+        }))
+      }
+
+      return resolvedMap
+    },
+
+    invalidateResolvedReferencesForMessage: (conversationId, messageId) => {
+      set((st) => {
+        let changed = false
+        const nextScopes: Record<string, Record<string, ResolvedMessageReferenceItem>> = {}
+        for (const [scopeKey, entries] of Object.entries(st.resolvedReferencesByScope)) {
+          let scopeChanged = false
+          const nextEntries: Record<string, ResolvedMessageReferenceItem> = {}
+          for (const [k, item] of Object.entries(entries)) {
+            if (
+              item.ref.sourceConversationId === conversationId &&
+              item.ref.sourceMessageId === messageId
+            ) {
+              scopeChanged = true
+              changed = true
+            } else {
+              nextEntries[k] = item
+            }
+          }
+          nextScopes[scopeKey] = scopeChanged ? nextEntries : entries
+        }
+        return changed ? { resolvedReferencesByScope: nextScopes } : st
+      })
+    },
 
     updateConversationActiveRun: (run) => {
       set((state) => {
@@ -2943,6 +3447,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   clockOffsetMs: result.clockOffsetMs,
                   tlsEnabled: result.tlsEnabled,
                   userAuthEnabled: result.userAuthEnabled,
+                  ...(result.publicOrigin !== undefined
+                    ? { publicOrigin: result.publicOrigin }
+                    : {}),
                   connectionState: p.accounts.some((a) => a.authState === 'reauth_required')
                     ? ('reauth_required' as const)
                     : p.accounts.length > 0
@@ -3631,10 +4138,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       updateAndPersist((st) => {
         const nextScoped = { ...st.scopedData }
         delete nextScoped[key]
+        const nextRefs = { ...st.resolvedReferencesByScope }
+        delete nextRefs[key]
+        const nextWindows = { ...st.contextWindowsByScope }
+        delete nextWindows[key]
         return {
           wsStatus: 'disconnected',
           wsLastRevokeReason: null,
           activeBotRunsByConversationId: {},
+          resolvedReferencesByScope: nextRefs,
+          contextWindowsByScope: nextWindows,
+          navigationReturnStack: st.navigationReturnStack.filter((e) => e.hubId !== hubId),
           scopedData: nextScoped,
           profiles: st.profiles.map((p) => {
             if (p.id !== profile.id) return p
@@ -3976,6 +4490,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           wsManualDisconnected: false,
           wsLastRevokeReason: reason,
           activeBotRunsByConversationId: {},
+          resolvedReferencesByScope: Object.fromEntries(
+            Object.entries(st.resolvedReferencesByScope).filter(([k]) => k !== key)
+          ),
+          contextWindowsByScope: Object.fromEntries(
+            Object.entries(st.contextWindowsByScope).filter(([k]) => k !== key)
+          ),
+          navigationReturnStack: st.navigationReturnStack.filter((e) => e.hubId !== hubId),
           scopedData: nextScoped,
           profiles: st.profiles.map((p) =>
             p.hubId !== hubId
@@ -4074,8 +4595,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ? existingConvId
             : (previews[0]?.conversationId ?? null)
 
-        updateScopeData(hubId, accountId, (prev) =>
-          reprojectScopedDataFromDirectory({
+        const activeScopeKeyForSync = makeHubScopeKey(hubId, accountId)
+        updateScopeData(hubId, accountId, (prev) => {
+          const liveConvId = prev.activeConversationId
+          const resolvedActiveConvId =
+            liveConvId &&
+            (previews.some((p) => p.conversationId === liveConvId) ||
+              Boolean(get().contextWindowsByScope[activeScopeKeyForSync]?.[liveConvId]))
+              ? liveConvId
+              : nextActiveConvId
+          return reprojectScopedDataFromDirectory({
             ...prev,
             previews,
             bots,
@@ -4100,10 +4629,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   authDeviceAuditCount: authDevicesRes.auditEntryCount
                 }
               : {}),
-            activeConversationId: nextActiveConvId,
+            activeConversationId: resolvedActiveConvId,
             lastSyncedAtMs: Date.now()
           })
-        )
+        })
 
         if (authMe?.user) {
           updateAndPersist((st) => ({
@@ -4121,29 +4650,38 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           }))
         }
 
-        if (nextActiveConvId) {
+        const effectiveActiveConvId =
+          get().scopedData[activeScopeKeyForSync]?.activeConversationId ?? nextActiveConvId
+        if (effectiveActiveConvId) {
           const snapshot = await runAuthed((auth) =>
-            fetchConversationSnapshot(auth, nextActiveConvId)
+            fetchConversationSnapshot(auth, effectiveActiveConvId)
+          )
+          const inContextWindow = Boolean(
+            get().contextWindowsByScope[activeScopeKeyForSync]?.[effectiveActiveConvId]
           )
           updateScopeData(hubId, accountId, (prev) => ({
             ...prev,
             conversationsById: {
               ...prev.conversationsById,
-              [nextActiveConvId]: snapshot.conversation
+              [effectiveActiveConvId]: snapshot.conversation
             },
-            messagesByConversationId: {
-              ...prev.messagesByConversationId,
-              [nextActiveConvId]: snapshot.messages
-            },
+            ...(inContextWindow
+              ? {}
+              : {
+                  messagesByConversationId: {
+                    ...prev.messagesByConversationId,
+                    [effectiveActiveConvId]: snapshot.messages
+                  }
+                }),
             cursorsByConversationId: {
               ...prev.cursorsByConversationId,
-              [nextActiveConvId]: snapshot.resumeCursor
+              [effectiveActiveConvId]: snapshot.resumeCursor
             },
             ...(snapshot.relayState
               ? {
                   relayStateByConversationId: {
                     ...(prev.relayStateByConversationId ?? {}),
-                    [nextActiveConvId]: snapshot.relayState
+                    [effectiveActiveConvId]: snapshot.relayState
                   }
                 }
               : {})
@@ -4395,6 +4933,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (session.mustChangePassword || session.user?.mustChangePassword) return
       const hubId = profile.hubId
       const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+
+      set((st) => {
+        const existingWins = st.contextWindowsByScope[scopeKey]
+        if (!existingWins?.[conversationId]) return st
+        const nextWins = { ...existingWins }
+        delete nextWins[conversationId]
+        return {
+          contextWindowsByScope: {
+            ...st.contextWindowsByScope,
+            [scopeKey]: nextWins
+          }
+        }
+      })
 
       updateScopeData(hubId, accountId, (prev) => ({
         ...prev,
@@ -4591,12 +5143,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       replyToMessageId,
       mentions,
       attachmentIds,
+      references,
       authorizedAttachmentIds
     }) => {
       const cleanText = text.trim()
       const cleanAttachmentIds = (attachmentIds ?? []).filter(
         (id) => typeof id === 'string' && id.trim().length > 0
       )
+      const cleanReferences = (references ?? []).slice(0, 5)
       const explicitAuthorizedAttachmentIds =
         authorizedAttachmentIds !== undefined
           ? authorizedAttachmentIds.filter(
@@ -4730,6 +5284,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             replyToMessageId,
             mentions,
             ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
+            ...(cleanReferences.length > 0 ? { references: cleanReferences } : {}),
             idempotencyKey: idem
           })
         )
@@ -5084,6 +5639,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               text: item.text,
               replyToMessageId: item.replyToMessageId,
               mentions: item.mentions,
+              ...(item.references && item.references.length > 0
+                ? { references: item.references }
+                : {}),
               idempotencyKey: item.idempotencyKey
             })
           )
@@ -5152,6 +5710,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             )
           }
         }))
+        get().invalidateResolvedReferencesForMessage(conversationId, messageId)
         pushNotice('info', '消息已撤回并执行服务端物理擦除。')
         return true
       } catch (err) {

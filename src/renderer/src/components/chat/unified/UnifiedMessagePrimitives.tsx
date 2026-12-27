@@ -15,6 +15,7 @@ import {
   CornerUpLeft,
   Edit3,
   Info,
+  Link2,
   MoreHorizontal,
   Share2,
   Trash2,
@@ -27,6 +28,9 @@ import { readingFontSizeClass, type ReadingFontSize } from '@/lib/longMessageRea
 
 export interface MessageActionCapabilities {
   readonly canCopy?: boolean
+  readonly canCopyLink?: boolean
+  readonly copyLinkDisabled?: boolean
+  readonly copyLinkDisabledReason?: string
   readonly canQuote?: boolean
   readonly canEdit?: boolean
   readonly canDelete?: boolean
@@ -218,7 +222,7 @@ export function UnifiedMessageBubbleFrame({
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerCancel}
       className={cn(
-        'max-w-[85%] rounded-2xl px-3.5 py-2.5 text-[13.5px] leading-relaxed shadow-soft sm:max-w-[74%]',
+        'min-w-0 max-w-[85%] rounded-2xl px-3.5 py-2.5 text-[13.5px] leading-relaxed shadow-soft sm:max-w-[74%]',
         mine
           ? 'rounded-tr-sm border border-line/60 bg-[#f2f3f5] text-ink dark:border-white/10 dark:bg-[#2a2d35]'
           : 'rounded-tl-sm border border-line bg-surface text-ink',
@@ -292,6 +296,7 @@ export function MessageActionBar({
         capabilities.canShare ||
         capabilities.canInspect ||
         capabilities.canCopy ||
+        capabilities.canCopyLink ||
         capabilities.canQuote)
   )
 
@@ -415,6 +420,7 @@ export interface MessageContextMenuProps {
   readonly capabilities: MessageActionCapabilities
   readonly onClose: () => void
   readonly onCopy?: () => void
+  readonly onCopyLink?: () => void
   readonly onQuote?: () => void
   readonly onEdit?: () => void
   readonly onDelete?: () => void
@@ -434,6 +440,7 @@ export function MessageContextMenu({
   capabilities,
   onClose,
   onCopy,
+  onCopyLink,
   onQuote,
   onEdit,
   onDelete,
@@ -458,9 +465,10 @@ export function MessageContextMenu({
 
   if (!open) return null
 
-  const pos = clampContextMenuPosition(x, y)
+  const pos = clampContextMenuPosition(x, y, 212, 296)
   const hasPrimary = Boolean(
     (capabilities.canCopy && onCopy) ||
+      (capabilities.canCopyLink && onCopyLink) ||
       (capabilities.canQuote && onQuote) ||
       (capabilities.canEdit && onEdit) ||
       (capabilities.canDelete && onDelete) ||
@@ -487,10 +495,49 @@ export function MessageContextMenu({
             onCopy()
             onClose()
           }}
-          className="flex min-h-[36px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ink hover:bg-hover"
+          className="flex min-h-[44px] sm:min-h-[36px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ink hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
         >
           <Copy className="size-3.5 text-ink-muted" aria-hidden />
           {desktopCopy('复制消息', 'Copy message')}
+        </button>
+      )}
+      {capabilities.canCopyLink && onCopyLink && (
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="msg-ctx-copy-link"
+          disabled={Boolean(capabilities.copyLinkDisabled)}
+          aria-disabled={capabilities.copyLinkDisabled ? 'true' : undefined}
+          title={
+            capabilities.copyLinkDisabled
+              ? (capabilities.copyLinkDisabledReason ??
+                  desktopCopy(
+                    '消息尚未同步至 Hub，同步完成后可复制稳定链接',
+                    'Sync to Hub before copying a stable link'
+                  ))
+              : desktopCopy('复制此消息的稳定链接', 'Copy stable link to this message')
+          }
+          onClick={() => {
+            if (capabilities.copyLinkDisabled) return
+            onCopyLink()
+            onClose()
+          }}
+          className={cn(
+            'flex min-h-[44px] sm:min-h-[36px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40',
+            capabilities.copyLinkDisabled
+              ? 'cursor-not-allowed text-ink-faint opacity-60'
+              : 'text-ink hover:bg-hover'
+          )}
+        >
+          <span className="inline-flex items-center gap-2">
+            <Link2 className="size-3.5 text-ink-muted" aria-hidden />
+            <span>{desktopCopy('复制消息链接', 'Copy message link')}</span>
+          </span>
+          {capabilities.copyLinkDisabled && (
+            <span className="text-[10.5px] text-ink-faint">
+              {desktopCopy('待同步', 'Unsynced')}
+            </span>
+          )}
         </button>
       )}
       {capabilities.canQuote && onQuote && (
@@ -714,6 +761,7 @@ export function ScrollToBottomBar({
   unreadCount = 0,
   onScrollToBottom,
   showReturnToOrigin = false,
+  returnToOriginLabel,
   onReturnToOrigin,
   className
 }: {
@@ -721,16 +769,20 @@ export function ScrollToBottomBar({
   readonly unreadCount?: number
   readonly onScrollToBottom: () => void
   readonly showReturnToOrigin?: boolean
+  readonly returnToOriginLabel?: string
   readonly onReturnToOrigin?: () => void
   readonly className?: string
 }) {
   useDesktopLocale()
   if (!showScrollToBottom && !showReturnToOrigin) return null
 
+  const resolvedReturnLabel =
+    returnToOriginLabel?.trim() || desktopCopy('返回原位置', 'Back to position')
+
   return (
     <div
       className={cn(
-        'pointer-events-none absolute right-4 bottom-3 z-20 flex items-center gap-2',
+        'pointer-events-none absolute right-3 bottom-3 z-20 flex max-w-[calc(100%-1.5rem)] items-center justify-end gap-2 sm:right-4',
         className
       )}
     >
@@ -738,11 +790,12 @@ export function ScrollToBottomBar({
         <button
           type="button"
           data-testid="return-origin-scroll-btn"
+          title={resolvedReturnLabel}
           onClick={onReturnToOrigin}
-          className="pointer-events-auto press inline-flex h-9 items-center gap-1.5 rounded-full border border-line-strong bg-main/95 px-3 text-[12px] font-medium text-ink shadow-float backdrop-blur-sm transition-colors hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-500 motion-reduce:transition-none"
+          className="pointer-events-auto press inline-flex h-9 max-w-[min(240px,62vw)] items-center gap-1.5 rounded-full border border-line-strong bg-main/95 px-3 text-[12px] font-medium text-ink shadow-float backdrop-blur-sm transition-colors hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-500 motion-reduce:transition-none"
         >
-          <CornerUpLeft className="size-3.5 text-ink-secondary" aria-hidden />
-          <span>{desktopCopy('返回原位置', 'Back to position')}</span>
+          <CornerUpLeft className="size-3.5 shrink-0 text-ink-secondary" aria-hidden />
+          <span className="truncate">{resolvedReturnLabel}</span>
         </button>
       )}
       {showScrollToBottom && (
