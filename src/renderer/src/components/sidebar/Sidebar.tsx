@@ -1,3 +1,4 @@
+import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import { RoomDndNotice } from '@/rooms/RoomSidebarList'
 import { useMemo, useState, type KeyboardEvent } from 'react'
 import {
@@ -145,7 +146,7 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
                   data-testid="sidebar-ws-pill"
                   className="shrink-0 rounded-full bg-status-attention/15 px-1.5 py-0.2 text-[9.5px] font-medium text-status-attention-ink"
                 >
-                  重连中
+                  {hubRealtimeLabel(wsStatus)}
                 </span>
               )}
             </span>
@@ -184,7 +185,7 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
         <div className="mt-1.5 flex flex-wrap items-center gap-1 px-0.5" data-testid="sidebar-node-badges">
           <span className="inline-flex items-center gap-1 rounded-full bg-status-error/10 px-2 py-0.5 text-[10px] font-medium text-status-error-ink">
             <MonitorOff className="size-2.5" aria-hidden />
-            节点离线 {offlineNodes.length} · 云端可用
+            节点离线 {offlineNodes.length} · {hubRealtimeLabel(wsStatus)}
           </span>
         </div>
       )}

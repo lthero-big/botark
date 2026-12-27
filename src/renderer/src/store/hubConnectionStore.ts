@@ -794,7 +794,9 @@ export function mergeCollabThreadUpdate(
   return next.slice(0, 200)
 }
 
+let wsGeneration = 0
 function teardownActiveWs(manual = true): void {
+  wsGeneration++
   wsManualClosed = manual
   if (wsReconnectTimer !== null) {
     clearTimeout(wsReconnectTimer)
@@ -4002,10 +4004,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
       bindWsHealthListeners()
       teardownActiveWs(false)
+      const generation = wsGeneration
       set({ wsStatus: 'connecting', wsManualDisconnected: false })
 
       try {
         const ticketRes = await runAuthed((auth) => issueHubWsTicket(auth))
+        if (generation !== wsGeneration || get().getActiveScopeKey() !== scopeKey) return
         const scoped = get().scopedData[scopeKey]
         const targetConvId = conversationId ?? scoped?.activeConversationId ?? undefined
         const afterCursor = targetConvId ? scoped?.cursorsByConversationId[targetConvId] : undefined
@@ -4013,7 +4017,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         activeWsScope = scopeKey
         activeWs = connectHubWebSocket({
           wsUrl: profile.wsUrl,
-          ticket: ticketRes.ticket,
+          ...('desktopSocketId' in ticketRes
+            ? { desktopSocketId: ticketRes.desktopSocketId }
+            : { ticket: ticketRes.ticket }),
           conversationId: targetConvId,
           afterCursor,
           onReady: (frame) => {
@@ -4111,7 +4117,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             get().handleSessionRevoked(hubId, accountId, reason)
           },
           onClose: ({ code }) => {
-            if (wsManualClosed || code === 4401 || code === 4403 || activeWsScope !== scopeKey) {
+            if (generation !== wsGeneration || wsManualClosed || code === 4401 || code === 4403 || activeWsScope !== scopeKey) {
               return
             }
             set({ wsStatus: 'reconnecting' })
@@ -4121,7 +4127,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           }
         })
       } catch (err) {
-        if (wsManualClosed || get().wsStatus === 'revoked') {
+        if (generation !== wsGeneration || wsManualClosed || get().wsStatus === 'revoked') {
           return
         }
         if (err instanceof HubClientError && isReauthRequiredError(err)) {

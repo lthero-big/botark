@@ -15,6 +15,7 @@ import {
 } from '@shared/desktopServerBridge'
 import { assertMainWindowMainFrameSender } from '../ipcSecurityGuard'
 import { stopMobileSyncServer } from '../mobileSync/mobileSyncIpc'
+import { NativeHubSocket } from './nativeHubSocket'
 import { DesktopHubProxyService } from './hubProxyService'
 import { probeHubHealth } from './hubTransport'
 import { LocalExecutionNodeManager } from './localExecutionNode'
@@ -24,6 +25,7 @@ import { DesktopServerProfileStore } from './serverProfileStore'
 let storeSingleton: DesktopServerProfileStore | null = null
 let nodeManagerSingleton: LocalExecutionNodeManager | null = null
 let proxyServiceSingleton: DesktopHubProxyService | null = null
+const nativeSocket = new NativeHubSocket()
 let registered = false
 
 export function getDesktopServerProfileStore(): DesktopServerProfileStore {
@@ -59,6 +61,7 @@ export function shouldAutoStartLegacyLanSync(): boolean {
 }
 
 export async function stopDesktopExecutionNode(): Promise<void> {
+  nativeSocket.reset()
   proxyServiceSingleton?.abortScope()
   if (nodeManagerSingleton) {
     await nodeManagerSingleton.stop().catch(() => undefined)
@@ -66,6 +69,7 @@ export async function stopDesktopExecutionNode(): Promise<void> {
 }
 
 function broadcastProfilesChanged(getMainWindow: () => BrowserWindow | null): void {
+  nativeSocket.revalidate()
   const win = getMainWindow()
   if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return
   const store = getDesktopServerProfileStore()
@@ -88,6 +92,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
   const nodeManager = getLocalExecutionNodeManager()
   const proxyService = getDesktopHubProxyService()
 
+  let socketOwner: Electron.WebContents | undefined
   const assertMainWindowSender = (
     event: Parameters<typeof assertMainWindowMainFrameSender>[0]
   ) => assertMainWindowMainFrameSender(event, getMainWindow, 'desktop server bridge')
@@ -126,6 +131,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     assertMainWindowSender(event)
     if (typeof hubId !== 'string') throw new TypeError('hubId must be a string.')
     const cleanHubId = hubId.trim()
+    nativeSocket.reset({ hubId: cleanHubId })
     proxyService.abortScope({ hubId: cleanHubId })
     const activeNode = nodeManager.getStatus()
     if (activeNode.hubId === cleanHubId && activeNode.status !== 'offline') {
@@ -149,6 +155,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
         (nextInput.accountId !== undefined && prev.accountId !== nextInput.accountId))
 
     if (switching) {
+      nativeSocket.reset()
       proxyService.abortScope({
         hubId: prev.hubId,
         ...(prev.accountId ? { accountId: prev.accountId } : {})
@@ -205,6 +212,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
       throw new TypeError('Invalid session credential payload.')
     }
+    nativeSocket.reset(rawInput as DesktopServerSessionCredentialInput)
     const status = await store.saveSessionCredential(rawInput as DesktopServerSessionCredentialInput)
     broadcastProfilesChanged(getMainWindow)
     return status
@@ -224,6 +232,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       throw new TypeError('Invalid namespace reference.')
     }
     const ref = rawRef as DesktopServerNamespaceRef
+    nativeSocket.reset({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
     proxyService.abortScope({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
     const activeNode = nodeManager.getStatus()
     if (activeNode.hubId === ref.hubId.trim() && activeNode.accountId === ref.accountId.trim()) {
@@ -259,7 +268,33 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     if (!rawRef || typeof rawRef !== 'object' || Array.isArray(rawRef)) {
       throw new TypeError('Invalid issueWsTicket payload.')
     }
-    return proxyService.issueWsTicket(rawRef as DesktopServerNamespaceRef)
+    const owner = event.sender
+    if (owner !== socketOwner) {
+      socketOwner = owner
+      const closeOwned = () => {
+        if (owner === socketOwner) nativeSocket.reset()
+      }
+      owner.once('destroyed', closeOwned)
+      owner.on('render-process-gone', closeOwned)
+      owner.on('did-start-navigation', (details) => {
+        if (details.isMainFrame && !details.isSameDocument) closeOwned()
+      })
+    }
+    const frame = event.senderFrame
+    return nativeSocket.prepare(rawRef as DesktopServerNamespaceRef, store, proxyService, (payload) => {
+      if (!owner.isDestroyed() && owner === getMainWindow()?.webContents && owner.mainFrame === frame) {
+        try {
+          owner.send(DESKTOP_SERVER_PROFILE_CHANNELS.socketEvent, payload)
+        } catch {
+          nativeSocket.reset()
+        }
+      }
+    })
+  })
+
+  ipcMain.handle(DESKTOP_SERVER_PROFILE_CHANNELS.socket, (event, command) => {
+    assertMainWindowSender(event)
+    return nativeSocket.command(command)
   })
 
   ipcMain.handle(DESKTOP_SERVER_PROFILE_CHANNELS.abortScope, (event, rawInput: unknown) => {
@@ -268,6 +303,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
         ? (rawInput as DesktopServerAbortScopeInput)
         : {}
+    nativeSocket.reset(input)
     const abortedCount = proxyService.abortScope(input)
     return { ok: true as const, abortedCount }
   })

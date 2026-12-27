@@ -1,3 +1,4 @@
+import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import { useMemo, useState } from 'react'
 import {
   ChevronDown,
@@ -169,7 +170,7 @@ export function HubConversationInspector() {
               <span>{participants.length || 2} 位成员</span>
               <span>·</span>
               <span className={cn(wsStatus !== 'connected' && 'font-medium text-status-attention-ink')}>
-                {wsStatus === 'connected' ? '实时同步' : '重连中'}
+                {hubRealtimeLabel(wsStatus)}
               </span>
             </p>
           </div>

@@ -1,3 +1,4 @@
+import { desktopLiveSocket } from './desktopLiveSocket'
 import type { GeminiModel, GeminiUsage } from '@shared/gemini'
 import {
   ALLOWED_HUB_PROXY_HEADERS,
@@ -1698,13 +1699,13 @@ export async function revokeHubDevice(
 
 export async function issueHubWsTicket(
   auth: HubAuthParams
-): Promise<{ ticketId: string; ticket: string; expiresAtMs: number; wsPath: string }> {
+): Promise<{ desktopSocketId: string } | { ticketId: string; ticket: string; expiresAtMs: number; wsPath: string }> {
   const desktopBridge = getDesktopServerProfilesBridge()
-  if (desktopBridge && isDesktopVaultTokenSentinel(auth.accessToken)) {
+  if (desktopBridge) {
     const hubId = auth.hubId?.trim() || resolveDesktopProxyHubId(auth.endpointUrl)
     const accountId = auth.accountId?.trim() || (hubId ? resolveDesktopActiveAccountId(hubId) : null)
-    if (!hubId || !accountId) {
-      throw new HubClientError(401, 'UNAUTHORIZED', '桌面加密会话未绑定活跃服务器或账号')
+    if (!hubId || !accountId || !isDesktopVaultTokenSentinel(auth.accessToken)) {
+      throw new HubClientError(401, 'VAULT_SESSION_UNAVAILABLE', '桌面加密会话未绑定活跃服务器或账号')
     }
     const res = await desktopBridge.issueWsTicket({ hubId, accountId })
     if (!res.ok) {
@@ -1714,12 +1715,7 @@ export async function issueHubWsTicket(
         res.errorMessage
       )
     }
-    return {
-      ticketId: res.ticketId,
-      ticket: res.ticket,
-      expiresAtMs: res.expiresAtMs,
-      wsPath: res.wsPath
-    }
+    return { desktopSocketId: res.id }
   }
   return requestAuthedJson(auth, `${auth.endpointUrl}/api/hub/v1/ws/tickets`, {
     method: 'POST',
@@ -2653,7 +2649,8 @@ export interface LiveHubWsHandle {
 
 export function connectHubWebSocket(options: {
   readonly wsUrl: string
-  readonly ticket: string
+  readonly ticket?: string
+  readonly desktopSocketId?: string
   readonly conversationId?: string
   readonly afterCursor?: string
   readonly onReady?: (frame: Record<string, unknown>) => void
@@ -2671,19 +2668,21 @@ export function connectHubWebSocket(options: {
   readonly onClose?: (info: { readonly code: number; readonly reason: string }) => void
   readonly onError?: () => void
 }): LiveHubWsHandle {
-  const url = new URL(options.wsUrl)
-  if (options.conversationId) {
-    url.searchParams.set('conversationId', options.conversationId)
-  }
-  if (options.afterCursor) {
-    url.searchParams.set('afterCursor', options.afterCursor)
-  }
-
-  // Browser-native RFC 6455 handshake using one-time ticket subprotocol (NEVER ?token= in URL)
-  const ws = new WebSocket(url.toString(), ['botark-hub-v1', `botark-ticket.${options.ticket}`])
+  const bridge = getDesktopServerProfilesBridge()
+  const ws = (() => {
+    if (bridge) {
+      if (!options.desktopSocketId) throw new Error('Missing native socket handle')
+      return desktopLiveSocket(bridge, options.desktopSocketId, options.conversationId, options.afterCursor)
+    }
+    if (!options.ticket) throw new Error('Missing Hub ticket')
+    const url = new URL(options.wsUrl)
+    if (options.conversationId) url.searchParams.set('conversationId', options.conversationId)
+    if (options.afterCursor) url.searchParams.set('afterCursor', options.afterCursor)
+    return new WebSocket(url.toString(), ['botark-hub-v1', `botark-ticket.${options.ticket}`])
+  })()
   let revokedNotified = false
 
-  ws.onmessage = (ev) => {
+  ws.onmessage = (ev: { data: unknown }) => {
     if (typeof ev.data !== 'string') return
     let frame: Record<string, unknown>
     try {
@@ -2728,7 +2727,7 @@ export function connectHubWebSocket(options: {
     options.onError?.()
   }
 
-  ws.onclose = (ev) => {
+  ws.onclose = (ev: { code: number; reason: string }) => {
     if ((ev.code === 4401 || ev.code === 4403) && !revokedNotified) {
       revokedNotified = true
       options.onRevoked?.({
