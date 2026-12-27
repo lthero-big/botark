@@ -1,0 +1,102 @@
+{
+  "schemaVersion": "rhea-724-synthetic-github-idp/v1",
+  "privacyAttestation": {
+    "syntheticOnly": true,
+    "containsRealCredentials": false
+  },
+  "scenarios": {
+    "valid_primary_verified": {
+      "vectorRef": "POS-OAUTH-02",
+      "user": {
+        "id": 987654321,
+        "login": "octo-synth-alice",
+        "name": "Alice Octo Synthetic",
+        "email": "public-untrusted@example.test"
+      },
+      "emails": [
+        {
+          "email": "secondary.verified@example.test",
+          "primary": false,
+          "verified": true,
+          "visibility": null
+        },
+        {
+          "email": "Alice.Synth@Example.Test",
+          "primary": true,
+          "verified": true,
+          "visibility": "private"
+        }
+      ],
+      "expectedSubject": "987654321",
+      "expectedVerifiedEmail": "alice.synth@example.test",
+      "expectAllow": true
+    },
+    "unverified_primary_email": {
+      "vectorRef": "NV-AUTH-13a",
+      "user": {
+        "id": 987654322,
+        "login": "octo-synth-unverified",
+        "name": "Unverified Synthetic",
+        "email": "unverified.primary@example.test"
+      },
+      "emails": [
+        {
+          "email": "unverified.primary@example.test",
+          "primary": true,
+          "verified": false,
+          "visibility": "public"
+        },
+        {
+          "email": "backup.verified@example.test",
+          "primary": false,
+          "verified": true,
+          "visibility": null
+        }
+      ],
+      "expectAllow": false,
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "VERIFIED_EMAIL_REQUIRED"
+    },
+    "non_primary_verified_only": {
+      "vectorRef": "NV-AUTH-13b",
+      "user": {
+        "id": 987654323,
+        "login": "octo-synth-nonprimary",
+        "name": "NonPrimary Synthetic",
+        "email": null
+      },
+      "emails": [
+        {
+          "email": "secondary.only@example.test",
+          "primary": false,
+          "verified": true,
+          "visibility": null
+        }
+      ],
+      "expectAllow": false,
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "VERIFIED_EMAIL_REQUIRED"
+    },
+    "empty_emails": {
+      "vectorRef": "NV-AUTH-13c",
+      "user": {
+        "id": 987654324,
+        "login": "octo-synth-empty",
+        "name": "EmptyEmail Synthetic",
+        "email": "profile-only@example.test"
+      },
+      "emails": [],
+      "expectAllow": false,
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "VERIFIED_EMAIL_REQUIRED"
+    },
+    "token_endpoint_302_redirect_trap": {
+      "vectorRef": "NV-AUTH-11b",
+      "tokenResponseStatus": 302,
+      "locationHeader": "https://evil-collector.example.test/steal-secret",
+      "expectAllow": false,
+      "expectedErrorCode": "OAUTH_PROVIDER_ERROR",
+      "mustNotFollowRedirect": true
+    }
+  }
+}
