@@ -6,7 +6,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal enum class StreamSignal { READY, PONG, EVENT, DISCONNECTED, DEVICE_REVOKED, MEMBERSHIP_REVOKED }
+internal enum class StreamSignal { READY, PONG, EVENT, CONFIG_CHANGED, DISCONNECTED, DEVICE_REVOKED, MEMBERSHIP_REVOKED }
 
 // Lifecycle owner closes this handle on room change, background or account switch.
 // Only a committed snapshot cursor is resumable: replay batches can share a final cursor.
@@ -45,6 +45,7 @@ internal class HubStream(
         val signal = runCatching {
             require(text.length <= 4 * 1024 * 1024)
             val frame = Json.parseToJsonElement(text).jsonObject
+            if ("hubId" in frame) require(frame["hubId"] == JsonPrimitive(profile.hubId))
             when (frame.field("type")) {
                 "ws.ready" -> {
                     require(frame.field("hubId") == profile.hubId && frame.field("accountId") == profile.accountId &&
@@ -54,8 +55,25 @@ internal class HubStream(
                 }
                 "pong" -> StreamSignal.PONG
                 "event" -> {
-                    require(frame.field("hubId") == profile.hubId && frame.field("conversationId") == room)
-                    StreamSignal.EVENT
+                    require(frame["hubId"] == JsonPrimitive(profile.hubId))
+                    if ("accountId" in frame && frame["accountId"] != JsonPrimitive(profile.accountId)) return
+                    val id = frame["conversationId"] as? JsonPrimitive ?: return
+                    if (!id.isString || id.content.isBlank()) return
+                    val event = frame["event"] as? JsonObject ?: return
+                    if (event["conversationId"] != id) return
+                    // Rust ProjectedHubEvent serializes event_type as "type".
+                    if ("type" in event && "eventType" in event && event["type"] != event["eventType"]) return
+                    val type = (event["type"] ?: event["eventType"]) as? JsonPrimitive ?: return
+                    when (type.content) {
+                        // Only invalidate the authenticated list. Never consume a projected payload.
+                        "bot.updated", "conversation.updated", "config.changed" -> StreamSignal.CONFIG_CHANGED
+                        "message.created", "message.edited", "message.deleted", "attachment.attached",
+                        "conversation.created", "participant.added", "participant.updated", "participant.removed",
+                        "cursor.acked", "delegation.created", "delegation.revoked", "node.status_updated",
+                        "account.collaboration_updated", "device.registered", "device.revoked" ->
+                            if (id.content == room && room != "__hub__") StreamSignal.EVENT else return
+                        else -> return
+                    }
                 }
                 "session.revoked" -> {
                     require(frame["terminateStreams"] == JsonPrimitive(true))
@@ -74,7 +92,7 @@ internal class HubStream(
             }
         }.getOrDefault(StreamSignal.DISCONNECTED)
         when (signal) {
-            StreamSignal.READY, StreamSignal.EVENT, StreamSignal.PONG -> notify(signal)
+            StreamSignal.READY, StreamSignal.EVENT, StreamSignal.CONFIG_CHANGED, StreamSignal.PONG -> notify(signal)
             else -> end(webSocket, signal)
         }
     }

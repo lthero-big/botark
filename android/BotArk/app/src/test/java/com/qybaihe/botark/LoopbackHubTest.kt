@@ -15,9 +15,42 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LoopbackHubTest {
+    @Test fun rustConfigFramesOnlyTriggerScopedRefresh() = withServers { cmd ->
+        val client = pair(cmd, cmd("start a"), "a", "work")
+        client.create()
+        client.enqueue(room, "pending")
+        val before = client.state
+        for (target in listOf(null, room)) {
+            client.listen(target, events::offer).use {
+                await(StreamSignal.PONG)
+                cmd("frame a other,message.created")
+                cmd("frame a __hub__,message.created")
+                cmd("frame a other,config.changed,type,a,wrong")
+                for (id in listOf("__hub__", "other", room)) {
+                    for (type in listOf("bot.updated", "conversation.updated", "config.changed")) {
+                        cmd("frame a $id,$type")
+                        assertEquals(StreamSignal.CONFIG_CHANGED, events.poll(5, TimeUnit.SECONDS))
+                    }
+                }
+                cmd("frame a __hub__,config.changed,eventType")
+                assertEquals(StreamSignal.CONFIG_CHANGED, events.poll(5, TimeUnit.SECONDS))
+                client.refreshPreviews()
+                assertEquals(before.queue, client.state.queue)
+                assertEquals(before.history, client.state.history)
+                if (target != null) {
+                    cmd("frame a $room,message.created")
+                    assertEquals(StreamSignal.EVENT, events.poll(5, TimeUnit.SECONDS))
+                }
+                cmd("frame a __hub__,config.changed,type,foreign")
+                assertEquals(StreamSignal.DISCONNECTED, events.poll(5, TimeUnit.SECONDS))
+                assertEquals(before.grant, client.state.grant)
+            }
+        }
+    }
+
     @Test fun clockSkew() = withServers { cmd ->
         val url = cmd("start a")
-        for (offset in listOf(-800L, -5000L, 5000L, -120000L, 120000L)) {
+        for (offset in listOf(-800L, -5000L, 5000L, -120000L, 120000L, 900001L)) {
             val p = HubProfile("a", "work", "work", url)
             val client = HubClient(HubState(p), http, "0.27.0", { System.currentTimeMillis() + offset }) {}
             val ticket = cmd("pair a work")
@@ -307,6 +340,7 @@ class LoopbackHubTest {
                 println("${sender.state.profile.accountId} $action verified")
             }
         }
+        two.sync("other")
         two.sync(room)
         val device = two.state.grant!!.deviceId
         two.listen(room, events::offer).use {
@@ -315,6 +349,7 @@ class LoopbackHubTest {
             two.verifyCloseCode(4403) { two.setWorkspace(null) }
             await(StreamSignal.MEMBERSHIP_REVOKED)
             assertFalse(room in two.state.history)
+            assertTrue("other" in two.state.history)
             assertTrue(two.state.queue.isEmpty())
             assertTrue(one.contacts(peers).isEmpty())
             assertEquals(device, two.state.grant!!.deviceId)
