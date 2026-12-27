@@ -372,6 +372,8 @@ public actor HubApiClient {
             guard seenIds.insert(conversationId).inserted else {
                 throw HubClientError.malformedResponse("Duplicate conversationId in previews")
             }
+            let lastActivityAtMs = int64Value(obj["lastActivityAtMs"])
+            let fallbackUpdatedAtMs = int64Value(obj["updatedAtMs"])
             parsed.append(
                 HubConversationPreview(
                     conversationId: conversationId,
@@ -379,7 +381,7 @@ public actor HubApiClient {
                     kind: (obj["kind"] as? String) ?? "group",
                     unreadCount: unread,
                     lastMessagePreview: obj["lastMessagePreview"] as? String,
-                    updatedAtMs: int64Value(obj["updatedAtMs"])
+                    updatedAtMs: lastActivityAtMs ?? fallbackUpdatedAtMs
                 )
             )
         }
@@ -414,6 +416,20 @@ public actor HubApiClient {
         )
         try checkResponseOwnership(response, expectedConversationId: conversationId)
 
+        var resolvedTitle = response["title"] as? String
+        if let rawConversation = response["conversation"] {
+            guard let convObj = rawConversation as? [String: Any],
+                  let nestedConvId = convObj["conversationId"] as? String,
+                  nestedConvId == conversationId
+            else {
+                throw HubClientError.malformedResponse("Snapshot conversation.conversationId mismatch")
+            }
+            try checkResponseOwnership(convObj, expectedConversationId: conversationId)
+            if let nestedTitle = convObj["title"] as? String {
+                resolvedTitle = nestedTitle
+            }
+        }
+
         guard let rawMessages = response["messages"] as? [Any] else {
             throw HubClientError.malformedResponse("Missing messages array in snapshot")
         }
@@ -430,13 +446,15 @@ public actor HubApiClient {
                 throw HubClientError.malformedResponse("Invalid message in snapshot")
             }
             let mentions = parseMentions(obj["mentions"])
+            let authorName = (obj["authorDisplayName"] as? String) ?? (obj["authorName"] as? String)
+            let authorRole = (obj["authorKind"] as? String) ?? (obj["role"] as? String)
             messages.append(
                 HubMessageRecord(
                     messageId: msgId,
                     conversationId: msgConvId,
                     authorId: authorId,
-                    authorName: obj["authorName"] as? String,
-                    role: obj["role"] as? String,
+                    authorName: authorName,
+                    role: authorRole,
                     text: text,
                     createdAtMs: int64Value(obj["createdAtMs"]),
                     replyToMessageId: obj["replyToMessageId"] as? String,
@@ -447,7 +465,7 @@ public actor HubApiClient {
 
         let snapshot = HubConversationSnapshot(
             conversationId: conversationId,
-            title: response["title"] as? String,
+            title: resolvedTitle,
             resumeCursor: response["resumeCursor"] as? String,
             messages: messages,
             cachedAtMs: nowMs()

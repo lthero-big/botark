@@ -30,7 +30,7 @@ public final class HubStore {
     public private(set) var domains: [HubDomainState] = []
     public private(set) var activeDomainKey: String?
     public private(set) var connectionStatus: HubConnectionStatus = .disconnected
-    public private(set) var selectedConversationId: String?
+    public internal(set) var selectedConversationId: String?
     public private(set) var isBusy = false
     public private(set) var lastError: String?
     public private(set) var nodeNotice: String?
@@ -38,15 +38,18 @@ public final class HubStore {
 
     private let domainStore: HubDomainStore
     private let session: URLSession?
+    private let nowMs: @Sendable () -> Int64
     private let wsClient: HubWebSocketClient
     private var apiClients: [String: HubApiClient] = [:]
 
     public init(
         domainStore: HubDomainStore = HubDomainStore(),
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     ) {
         self.domainStore = domainStore
         self.session = session
+        self.nowMs = nowMs
         self.wsClient = HubWebSocketClient(session: session)
         reloadDomains()
     }
@@ -151,6 +154,34 @@ public final class HubStore {
         }
     }
 
+    /// Passive preview/config refresh triggered by server events.
+    /// Intentionally NEVER selects a room, NEVER reconnects WebSocket, and NEVER flushes the local outbox.
+    public func refreshPreviewsOnly() async {
+        guard let domain = activeDomain, domain.grant != nil else { return }
+        lastError = nil
+        do {
+            let client = try clientFor(profile: domain.profile)
+            _ = try await client.fetchConversationPreviews()
+            reloadDomains()
+        } catch {
+            handleDomainError(error)
+        }
+    }
+
+    /// Passive snapshot refresh for an already-open conversation.
+    /// Intentionally NEVER tears down or rebuilds the active WebSocket stream.
+    public func refreshConversationSnapshot(_ conversationId: String) async {
+        guard let domain = activeDomain, domain.grant != nil else { return }
+        lastError = nil
+        do {
+            let client = try clientFor(profile: domain.profile)
+            _ = try await client.fetchConversationSnapshot(conversationId: conversationId)
+            reloadDomains()
+        } catch {
+            handleDomainError(error)
+        }
+    }
+
     public func refreshConversations() async {
         guard let domain = activeDomain, domain.grant != nil else { return }
         isBusy = true
@@ -251,9 +282,9 @@ public final class HubStore {
         }
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Stream Signal Handling
 
-    private func handleStreamSignal(
+    internal func handleStreamSignal(
         _ signal: HubWsSignal,
         for profile: HubProfile,
         conversationId: String?
@@ -269,14 +300,16 @@ public final class HubStore {
         case .pong, .pingReceived, .ignored:
             break
         case .configRefreshRequired:
-            // Config frame (__hub__ or cross-room) NEVER disconnects; trigger authenticated incremental refresh.
+            // Config frame (__hub__ or cross-room) NEVER disconnects and NEVER flushes outbox;
+            // only refresh authenticated preview/config list.
             configRefreshCount += 1
-            await refreshConversations()
+            await refreshPreviewsOnly()
         case .roomEvent(let convId, _, _, _):
             if convId == selectedConversationId {
-                await openConversation(convId)
+                // Only refresh current room snapshot without tearing down or re-ticket-ing WS.
+                await refreshConversationSnapshot(convId)
             } else {
-                await refreshConversations()
+                await refreshPreviewsOnly()
             }
         case .deviceRevoked(let reason):
             connectionStatus = .revoked(reason)
@@ -305,7 +338,7 @@ public final class HubStore {
         if let existing = apiClients[profile.domainKey] {
             return existing
         }
-        let created = try HubApiClient(profile: profile, store: domainStore, session: session)
+        let created = try HubApiClient(profile: profile, store: domainStore, session: session, nowMs: nowMs)
         apiClients[profile.domainKey] = created
         return created
     }

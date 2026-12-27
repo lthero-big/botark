@@ -596,4 +596,247 @@ final class HubClientTests: XCTestCase {
         XCTAssertThrowsError(try HubTransportSecurity.validateWebSocketURL(URL(string: "wss://hub.example.com/api/hub/v1/ws?ticket=leak")!, allowLoopback: false))
         XCTAssertNoThrow(try HubTransportSecurity.validateWebSocketURL(URL(string: "wss://hub.example.com/api/hub/v1/ws?conversationId=room-1")!, allowLoopback: false))
     }
+
+    // MARK: - 7. Rust Hub Wire Contract Parsing & Cross-Room Snapshot Injection Protection
+
+    func testRustHubWireContractFieldsAndCrossRoomSnapshotRejection() async throws {
+        let host = "hub-wire-test.example.test"
+        defer { HubMockURLProtocol.unregister(host: host) }
+
+        let now: Int64 = 1_760_000_000_000
+        struct WireFixture {
+            var injectCrossRoomId = false
+            var injectCrossHubId = false
+        }
+        let fixture = LockedBox(WireFixture())
+
+        HubMockURLProtocol.register(host: host) { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/health") {
+                return try hubTestJSONResponse(url: request.url!, body: [
+                    "ok": true,
+                    "runtime": "rust",
+                    "hubId": "hub-wire",
+                    "hubVersion": "0.27.0",
+                    "protocolVersion": HubProtocolConstants.protocolVersion,
+                    "minClientVersion": "0.27.0",
+                    "capabilities": [HubProtocolConstants.workspaceCapability],
+                    "wsPath": "/api/hub/v1/ws",
+                    "serverTimeMs": now
+                ])
+            }
+            if path.hasSuffix("/conversations/previews") {
+                // Exact Rust LightweightConversationPreview wire fields (`lastActivityAtMs`, no `updatedAtMs`).
+                return try hubTestJSONResponse(url: request.url!, body: [
+                    "ok": true,
+                    "previews": [
+                        [
+                            "conversationId": "room-board",
+                            "kind": "group",
+                            "title": "AI Boardroom",
+                            "lastMessagePreview": "Summary ready",
+                            "lastActivityAtMs": now - 1_500,
+                            "unreadCount": 3,
+                            "pinned": true
+                        ]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/conversations/room-board/snapshot") {
+                let state = fixture.withLock { $0 }
+                let nestedConvId = state.injectCrossRoomId ? "room-other-injected" : "room-board"
+                var conversationObj: [String: Any] = [
+                    "conversationId": nestedConvId,
+                    "title": "AI Boardroom",
+                    "kind": "group"
+                ]
+                if state.injectCrossHubId {
+                    conversationObj["hubId"] = "hub-attacker"
+                } else {
+                    conversationObj["hubId"] = "hub-wire"
+                }
+                // Exact Rust ConversationSnapshot + HubMessage wire fields (nested `conversation.title`, `authorDisplayName`, `authorKind`).
+                return try hubTestJSONResponse(url: request.url!, body: [
+                    "ok": true,
+                    "conversation": conversationObj,
+                    "resumeCursor": "cur-rust-99",
+                    "messages": [
+                        [
+                            "messageId": "msg-rust-1",
+                            "conversationId": "room-board",
+                            "authorId": "bot-grok-1",
+                            "authorDisplayName": "Grok Strategist",
+                            "authorKind": "bot",
+                            "text": "Proposal verified.",
+                            "createdAtMs": now - 1_000
+                        ]
+                    ]
+                ])
+            }
+            return try hubTestJSONResponse(url: request.url!, status: 404, body: ["ok": false])
+        }
+
+        let store = HubDomainStore(backend: InMemoryHubSecretStore())
+        let profile = HubProfile(hubId: "hub-wire", accountId: "acc-w", displayName: "Wire", endpointUrl: "https://\(host)")
+        let grant = HubGrant(deviceId: "dev-w", fingerprint: "fp-w", accessToken: "tok-w", refreshToken: "ref-w", accessExpiresAtMs: now + 300_000, grantedScopes: ["sync:read", "sync:write"])
+        try store.saveDomain(HubDomainState(profile: profile, grant: grant))
+
+        let client = try HubApiClient(profile: profile, store: store, session: makeMockSession(), nowMs: { now })
+
+        let previews = try await client.fetchConversationPreviews()
+        XCTAssertEqual(previews.count, 1)
+        XCTAssertEqual(previews[0].updatedAtMs, now - 1_500)
+
+        let snap = try await client.fetchConversationSnapshot(conversationId: "room-board")
+        XCTAssertEqual(snap.title, "AI Boardroom")
+        XCTAssertEqual(snap.resumeCursor, "cur-rust-99")
+        XCTAssertEqual(snap.messages.count, 1)
+        XCTAssertEqual(snap.messages[0].authorName, "Grok Strategist")
+        XCTAssertEqual(snap.messages[0].role, "bot")
+
+        // Cross-room snapshot injection must be rejected
+        fixture.withLock { $0.injectCrossRoomId = true }
+        do {
+            _ = try await client.fetchConversationSnapshot(conversationId: "room-board")
+            XCTFail("Expected malformedResponse on mismatched conversation.conversationId")
+        } catch HubClientError.malformedResponse {
+            // Expected
+        }
+
+        // Cross-hub snapshot injection must be rejected
+        fixture.withLock {
+            $0.injectCrossRoomId = false
+            $0.injectCrossHubId = true
+        }
+        do {
+            _ = try await client.fetchConversationSnapshot(conversationId: "room-board")
+            XCTFail("Expected hubIdentityMismatch on mismatched conversation.hubId")
+        } catch HubClientError.hubIdentityMismatch {
+            // Expected
+        }
+    }
+
+    // MARK: - 8. HubStore Stream Signal Safety (No WS Rebuild on roomEvent; No Outbox Flush on configRefreshRequired)
+
+    @MainActor
+    func testHubStoreRoomEventDoesNotReconnectAndConfigEventDoesNotFlushQueue() async throws {
+        let host = "hub-store-signals.example.test"
+        defer { HubMockURLProtocol.unregister(host: host) }
+
+        let now: Int64 = 1_760_000_000_000
+        struct SignalFixture {
+            var wsTicketCalls = 0
+            var snapshotCalls = 0
+            var previewCalls = 0
+            var messagePostCalls = 0
+        }
+        let fixture = LockedBox(SignalFixture())
+
+        HubMockURLProtocol.register(host: host) { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/health") {
+                return try hubTestJSONResponse(url: request.url!, body: [
+                    "ok": true,
+                    "runtime": "rust",
+                    "hubId": "hub-sig",
+                    "hubVersion": "0.27.0",
+                    "protocolVersion": HubProtocolConstants.protocolVersion,
+                    "minClientVersion": "0.27.0",
+                    "capabilities": [HubProtocolConstants.workspaceCapability],
+                    "wsPath": "/api/hub/v1/ws",
+                    "serverTimeMs": now
+                ])
+            }
+            if path.hasSuffix("/ws/tickets") {
+                fixture.withLock { $0.wsTicketCalls += 1 }
+                return try hubTestJSONResponse(url: request.url!, status: 201, body: ["ok": true, "ticket": "t-1"])
+            }
+            if path.hasSuffix("/conversations/previews") {
+                fixture.withLock { $0.previewCalls += 1 }
+                return try hubTestJSONResponse(url: request.url!, body: [
+                    "ok": true,
+                    "previews": [
+                        [
+                            "conversationId": "room-live",
+                            "kind": "group",
+                            "title": "Live Room Updated",
+                            "lastActivityAtMs": now,
+                            "unreadCount": 1
+                        ]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/conversations/room-live/snapshot") {
+                fixture.withLock { $0.snapshotCalls += 1 }
+                return try hubTestJSONResponse(url: request.url!, body: [
+                    "ok": true,
+                    "conversation": [
+                        "conversationId": "room-live",
+                        "hubId": "hub-sig",
+                        "title": "Live Room",
+                        "kind": "group"
+                    ],
+                    "resumeCursor": "cur-live-2",
+                    "messages": [
+                        [
+                            "messageId": "m-live-2",
+                            "conversationId": "room-live",
+                            "authorId": "bot-1",
+                            "authorDisplayName": "Muse",
+                            "authorKind": "bot",
+                            "text": "Incremental update"
+                        ]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/conversations/room-live/messages") {
+                fixture.withLock { $0.messagePostCalls += 1 }
+                return try hubTestJSONResponse(url: request.url!, status: 201, body: ["ok": true, "data": ["messageId": "srv-1"]])
+            }
+            return try hubTestJSONResponse(url: request.url!, status: 404, body: ["ok": false])
+        }
+
+        let domainStore = HubDomainStore(backend: InMemoryHubSecretStore())
+        let profile = HubProfile(hubId: "hub-sig", accountId: "acc-s", displayName: "Sig", endpointUrl: "https://\(host)")
+        let grant = HubGrant(deviceId: "dev-s", fingerprint: "fp-s", accessToken: "tok-s", refreshToken: "ref-s", accessExpiresAtMs: now + 300_000, grantedScopes: ["sync:read", "sync:write"])
+        let queued = HubPendingMessage(clientMessageId: "cmid-pending-1", conversationId: "room-live", text: "Queued offline draft")
+        try domainStore.saveDomain(HubDomainState(profile: profile, grant: grant, queue: [queued]))
+        domainStore.setActiveDomainKey(profile.domainKey)
+
+        let hubStore = HubStore(domainStore: domainStore, session: makeMockSession(), nowMs: { now })
+        hubStore.selectedConversationId = "room-live"
+
+        // Mark stream ready
+        await hubStore.handleStreamSignal(.ready(hubId: "hub-sig", accountId: "acc-s", deviceId: "dev-s", latestConfigSeq: 1), for: profile, conversationId: "room-live")
+        XCTAssertEqual(hubStore.connectionStatus, .connected)
+
+        // 1. Receiving .roomEvent for the currently open room must refresh snapshot ONLY without re-issuing /ws/tickets
+        await hubStore.handleStreamSignal(
+            .roomEvent(conversationId: "room-live", eventType: "message.created", eventId: "ev-1", cursor: "cur-live-2"),
+            for: profile,
+            conversationId: "room-live"
+        )
+        let afterRoomEvent = fixture.withLock { $0 }
+        XCTAssertEqual(afterRoomEvent.snapshotCalls, 1)
+        XCTAssertEqual(afterRoomEvent.wsTicketCalls, 0, "roomEvent must NOT tear down and reconnect WS")
+        XCTAssertEqual(afterRoomEvent.messagePostCalls, 0)
+        XCTAssertEqual(hubStore.connectionStatus, .connected)
+        XCTAssertEqual(hubStore.activeSnapshot?.title, "Live Room")
+        XCTAssertEqual(hubStore.activeSnapshot?.messages.first?.authorName, "Muse")
+
+        // 2. Receiving .configRefreshRequired (__hub__) must refresh previews ONLY without flushing pending outbox or rebuilding WS
+        await hubStore.handleStreamSignal(
+            .configRefreshRequired(conversationId: "__hub__", eventType: "config.changed", configSeq: 2),
+            for: profile,
+            conversationId: "room-live"
+        )
+        let afterConfigEvent = fixture.withLock { $0 }
+        XCTAssertEqual(afterConfigEvent.previewCalls, 1)
+        XCTAssertEqual(afterConfigEvent.messagePostCalls, 0, "Passive config broadcast must NOT flush pending queue")
+        XCTAssertEqual(afterConfigEvent.wsTicketCalls, 0, "Passive config broadcast must NOT reconnect WS")
+        XCTAssertEqual(hubStore.configRefreshCount, 1)
+        XCTAssertEqual(hubStore.connectionStatus, .connected)
+        XCTAssertEqual(hubStore.activeDomain?.queue.count, 1, "Pending offline message must remain queued")
+        XCTAssertEqual(hubStore.activeDomain?.previews.first?.title, "Live Room Updated")
+    }
 }
