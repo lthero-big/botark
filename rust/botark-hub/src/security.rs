@@ -9,9 +9,12 @@
 //! - Strict CORS origin allowlist (never `*` or `null`)
 //! - SSRF IP & endpoint URL classifier
 
+use crate::crypto::{hmac_sha256_bytes, safe_equal_str, sha256_hex};
 use crate::error::{HubError, HubResult};
 use crate::models::{PersistedNonceEntry, ReplayWindowState};
-use http::StatusCode;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
+use base64::Engine;
+use http::{header, HeaderMap, StatusCode};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -23,7 +26,7 @@ pub const REPLAY_WINDOW_WIDTH: u64 = 64;
 pub const DEFAULT_HTTP_REPLAY_SKEW_MS: i64 = 60_000;
 pub const CORS_ALLOWED_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
 pub const CORS_ALLOWED_HEADERS: &str =
-    "Content-Type, Authorization, X-Hub-Timestamp, X-Hub-Nonce, Idempotency-Key, X-Client-Version, X-Hub-Ws-Ticket, X-Hub-Client-Seq, X-Hub-Capabilities";
+    "Content-Type, Authorization, X-Hub-Timestamp, X-Hub-Nonce, Idempotency-Key, X-Client-Version, X-Hub-Ws-Ticket, X-Hub-Client-Seq, X-Hub-Capabilities, X-Hub-Csrf-Token, X-Hub-Account-Id, X-Hub-Device-Id";
 pub const CORS_EXPOSED_HEADERS: &str =
     "Content-Disposition, X-Export-Truncated, X-Export-Limit-Bytes, X-Hub-Capabilities";
 
@@ -1051,5 +1054,547 @@ pub fn is_valid_username(value: &str) -> bool {
 pub fn is_valid_connector_id(value: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{1,128}$").unwrap());
+    re.is_match(value)
+}
+
+// ---------------------------------------------------------------------------
+// RHEA-708 / RHEA-710: Web HttpOnly Cookie Refresh, Single-Header Loopback TLS,
+// RFC 9110 Host/Origin Canonicalization, Fetch Metadata & Signed CSRF
+// ---------------------------------------------------------------------------
+
+pub const REFRESH_COOKIE_PATH: &str = "/api/hub/v1/auth/refresh";
+pub const REFRESH_COOKIE_MAX_AGE_SECS: i64 = 604_800;
+pub const MAX_COOKIE_HEADER_BYTES: usize = 8192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveScheme {
+    Http,
+    Https,
+}
+
+impl EffectiveScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedScheme {
+    pub scheme: EffectiveScheme,
+    pub untrusted_proxy_peer: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyHeaderError {
+    InvalidForwardedProto,
+}
+
+/// Pure, fail-closed transport scheme resolver (`RHEA-708` v1 §2.1):
+/// - Trusts `X-Forwarded-Proto` ONLY when `trust_proxy && peer_ip.to_canonical().is_loopback()`.
+/// - Rejects duplicate headers, comma/semicolon-joined lists, internal whitespace, or any value
+///   other than case-insensitive `"http"` / `"https"` with `InvalidForwardedProto`.
+/// - Never trusts `Forwarded`, `X-Forwarded-Ssl`, `Front-End-Https`, or `X-Url-Scheme`.
+pub fn resolve_effective_scheme(
+    headers: &HeaderMap,
+    peer_ip: IpAddr,
+    trust_proxy: bool,
+    direct_tls: bool,
+) -> Result<ResolvedScheme, ProxyHeaderError> {
+    if direct_tls {
+        return Ok(ResolvedScheme {
+            scheme: EffectiveScheme::Https,
+            untrusted_proxy_peer: false,
+        });
+    }
+    let peer_is_loopback = peer_ip.to_canonical().is_loopback();
+    let has_xfp = headers.contains_key("x-forwarded-proto");
+    if !trust_proxy || !peer_is_loopback {
+        return Ok(ResolvedScheme {
+            scheme: EffectiveScheme::Http,
+            untrusted_proxy_peer: !peer_is_loopback && has_xfp,
+        });
+    }
+
+    let mut values = headers.get_all("x-forwarded-proto").iter();
+    let Some(first) = values.next() else {
+        return Ok(ResolvedScheme {
+            scheme: EffectiveScheme::Http,
+            untrusted_proxy_peer: false,
+        });
+    };
+    if values.next().is_some() {
+        return Err(ProxyHeaderError::InvalidForwardedProto);
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| ProxyHeaderError::InvalidForwardedProto)?;
+    if raw.contains(',') || raw.contains(';') || raw.contains('\r') || raw.contains('\n') {
+        return Err(ProxyHeaderError::InvalidForwardedProto);
+    }
+    let trimmed = raw.trim_matches(|c| c == ' ' || c == '\t');
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(ProxyHeaderError::InvalidForwardedProto);
+    }
+    if trimmed.eq_ignore_ascii_case("https") {
+        Ok(ResolvedScheme {
+            scheme: EffectiveScheme::Https,
+            untrusted_proxy_peer: false,
+        })
+    } else if trimmed.eq_ignore_ascii_case("http") {
+        Ok(ResolvedScheme {
+            scheme: EffectiveScheme::Http,
+            untrusted_proxy_peer: false,
+        })
+    } else {
+        Err(ProxyHeaderError::InvalidForwardedProto)
+    }
+}
+
+/// RFC 9110 authority canonicalization:
+/// - Lowercases ASCII hostnames, preserves IPv6 bracketed literals (`[::1]`), strips default
+///   ports (`https:443`, `http:80`), rejects userinfo (`@`), invalid ports (`0` / `>65535`),
+///   whitespace, and path/query/fragment delimiters.
+/// Returns `(canonical_origin, effective_port)`.
+pub fn canonicalize_authority(scheme: EffectiveScheme, raw_authority: &str) -> Option<(String, u16)> {
+    let trimmed = raw_authority.trim_matches(|c| c == ' ' || c == '\t');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().any(|b| {
+        b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\')
+    }) {
+        return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let ipv6_inner = &rest[..close];
+        if ipv6_inner.contains('%') || ipv6_inner.parse::<Ipv6Addr>().is_err() {
+            return None;
+        }
+        let after = &rest[close + 1..];
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let p: u16 = port_str.parse().ok()?;
+            if p == 0 {
+                return None;
+            }
+        }
+    } else if let Some((host_part, port_str)) = trimmed.rsplit_once(':') {
+        if host_part.is_empty() || host_part.contains(':') {
+            return None;
+        }
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let p: u16 = port_str.parse().ok()?;
+        if p == 0 {
+            return None;
+        }
+    }
+
+    let candidate = format!("{}://{}", scheme.as_str(), trimmed);
+    let parsed = Url::parse(&candidate).ok()?;
+    if parsed.scheme() != scheme.as_str()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.host_str().is_none()
+    {
+        return None;
+    }
+    let effective_port = parsed.port_or_known_default()?;
+    if effective_port == 0 {
+        return None;
+    }
+    Some((parsed.origin().ascii_serialization(), effective_port))
+}
+
+/// Parses and RFC-9110-canonicalizes an `Origin` header into `(scheme, canonical_origin, effective_port)`.
+pub fn canonicalize_origin_header(raw_origin: &str) -> Option<(EffectiveScheme, String, u16)> {
+    let trimmed = raw_origin.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "*" {
+        return None;
+    }
+    let (scheme_str, authority) = trimmed.split_once("://")?;
+    let scheme = if scheme_str.eq_ignore_ascii_case("https") {
+        EffectiveScheme::Https
+    } else if scheme_str.eq_ignore_ascii_case("http") {
+        EffectiveScheme::Http
+    } else {
+        return None;
+    };
+    let (canonical_origin, port) = canonicalize_authority(scheme, authority)?;
+    Some((scheme, canonical_origin, port))
+}
+
+/// Validates a single RFC 9110 `Host` header (rejecting missing or duplicate `Host` headers)
+/// and returns its canonical origin string and effective port under `scheme`.
+pub fn validate_single_host_header(
+    headers: &HeaderMap,
+    scheme: EffectiveScheme,
+) -> HubResult<(String, u16)> {
+    let mut values = headers.get_all(header::HOST).iter();
+    let Some(first) = values.next() else {
+        return Err(HubError::invalid_input("Host header is required"));
+    };
+    if values.next().is_some() {
+        return Err(HubError::invalid_input("Duplicate Host headers are forbidden"));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| HubError::invalid_input("Invalid Host header"))?;
+    canonicalize_authority(scheme, raw)
+        .ok_or_else(|| HubError::invalid_input("Invalid Host header authority"))
+}
+
+/// Validates single-header Fetch Metadata `Sec-Fetch-Site: same-origin` (fail-closed).
+pub fn validate_sec_fetch_site_same_origin(headers: &HeaderMap) -> HubResult<()> {
+    let mut values = headers.get_all("sec-fetch-site").iter();
+    let Some(first) = values.next() else {
+        return Err(HubError::new(
+            "FETCH_METADATA_REQUIRED",
+            "Sec-Fetch-Site: same-origin header is required",
+            StatusCode::FORBIDDEN,
+        ));
+    };
+    if values.next().is_some() {
+        return Err(HubError::new(
+            "FETCH_METADATA_REQUIRED",
+            "Duplicate Sec-Fetch-Site headers are forbidden",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+    let val = first
+        .to_str()
+        .map_err(|_| {
+            HubError::new(
+                "CROSS_SITE_FORBIDDEN",
+                "Invalid Sec-Fetch-Site header",
+                StatusCode::FORBIDDEN,
+            )
+        })?
+        .trim();
+    if val != "same-origin" {
+        return Err(HubError::new(
+            "CROSS_SITE_FORBIDDEN",
+            "Cross-site or non-same-origin Fetch Metadata rejected",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+    Ok(())
+}
+
+/// Returns true iff `name` is any BotArk refresh cookie name (HTTPS `__Secure-` or HTTP loopback).
+pub fn is_botark_refresh_cookie_name(name: &str) -> bool {
+    name.starts_with("botark_rt_") || name.starts_with("__Secure-botark_rt_")
+}
+
+pub fn hub_cookie_hash8(hub_id: &str) -> String {
+    sha256_hex(&format!("botark-cookie-name-v1|{}", hub_id))[..8].to_string()
+}
+
+pub fn origin_cookie_hash6(canonical_origin: &str) -> String {
+    sha256_hex(&format!("botark-cookie-origin-v1|{}", canonical_origin))[..6].to_string()
+}
+
+/// Computes the deterministic host-only Refresh Cookie name for the current transport mode:
+/// - HTTPS: `__Secure-botark_rt_<hubHash8>_<originHash6>`
+/// - HTTP loopback: `botark_rt_<hubHash8>_p<listenPort>`
+pub fn expected_refresh_cookie_name(
+    hub_id: &str,
+    canonical_origin: &str,
+    scheme: EffectiveScheme,
+    listen_port: u16,
+) -> String {
+    let h8 = hub_cookie_hash8(hub_id);
+    match scheme {
+        EffectiveScheme::Https => {
+            let o6 = origin_cookie_hash6(canonical_origin);
+            format!("__Secure-botark_rt_{}_{}", h8, o6)
+        }
+        EffectiveScheme::Http => format!("botark_rt_{}_p{}", h8, listen_port),
+    }
+}
+
+/// Returns `0` in HTTPS mode (origin binds external port) or `listen_port` in HTTP loopback mode.
+pub fn listen_port_for_cookie_mac(scheme: EffectiveScheme, listen_port: u16) -> u16 {
+    match scheme {
+        EffectiveScheme::Https => 0,
+        EffectiveScheme::Http => listen_port,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_refresh_cookie_mac22(
+    cookie_bind_key: &[u8; 32],
+    cookie_name: &str,
+    hub_id: &str,
+    canonical_origin: &str,
+    scheme: EffectiveScheme,
+    listen_port: u16,
+    account_id: &str,
+    device_id: &str,
+    raw_refresh_token: &str,
+) -> HubResult<String> {
+    let port_or_0 = listen_port_for_cookie_mac(scheme, listen_port);
+    let rt_hash = sha256_hex(raw_refresh_token);
+    let msg = format!(
+        "botark-rt-cookie-v1|{}|{}|{}|{}|{}|{}|{}|{}",
+        cookie_name,
+        hub_id,
+        canonical_origin,
+        scheme.as_str(),
+        port_or_0,
+        account_id,
+        device_id,
+        rt_hash
+    );
+    let digest = hmac_sha256_bytes(cookie_bind_key, msg.as_bytes())?;
+    Ok(BASE64_URL.encode(&digest[0..16]))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_refresh_cookie_value(
+    cookie_bind_key: &[u8; 32],
+    cookie_name: &str,
+    hub_id: &str,
+    canonical_origin: &str,
+    scheme: EffectiveScheme,
+    listen_port: u16,
+    account_id: &str,
+    device_id: &str,
+    raw_refresh_token: &str,
+) -> HubResult<String> {
+    let mac22 = compute_refresh_cookie_mac22(
+        cookie_bind_key,
+        cookie_name,
+        hub_id,
+        canonical_origin,
+        scheme,
+        listen_port,
+        account_id,
+        device_id,
+        raw_refresh_token,
+    )?;
+    Ok(format!("rt1.{}.{}", mac22, raw_refresh_token))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_and_extract_refresh_cookie_value(
+    raw_cookie_value: &str,
+    cookie_bind_key: &[u8; 32],
+    cookie_name: &str,
+    hub_id: &str,
+    canonical_origin: &str,
+    scheme: EffectiveScheme,
+    listen_port: u16,
+    account_id: &str,
+    device_id: &str,
+) -> Option<String> {
+    let mut parts = raw_cookie_value.split('.');
+    let version = parts.next()?;
+    let mac22 = parts.next()?;
+    let raw_rt = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if version != "rt1" || mac22.len() != 22 || !raw_rt.starts_with("hubref_") || raw_rt.len() < 20
+    {
+        return None;
+    }
+    let expected_mac22 = compute_refresh_cookie_mac22(
+        cookie_bind_key,
+        cookie_name,
+        hub_id,
+        canonical_origin,
+        scheme,
+        listen_port,
+        account_id,
+        device_id,
+        raw_rt,
+    )
+    .ok()?;
+    if !safe_equal_str(mac22, &expected_mac22) {
+        return None;
+    }
+    Some(raw_rt.to_string())
+}
+
+/// Builds a host-only `Set-Cookie` header (NO `Domain`, strict `Path=/api/hub/v1/auth/refresh`,
+/// `HttpOnly`, `SameSite=Strict`, `Secure` iff HTTPS).
+pub fn build_set_refresh_cookie_header(
+    cookie_name: &str,
+    cookie_value: &str,
+    scheme: EffectiveScheme,
+) -> String {
+    match scheme {
+        EffectiveScheme::Https => format!(
+            "{}={}; HttpOnly; Secure; SameSite=Strict; Path={}; Max-Age={}",
+            cookie_name, cookie_value, REFRESH_COOKIE_PATH, REFRESH_COOKIE_MAX_AGE_SECS
+        ),
+        EffectiveScheme::Http => format!(
+            "{}={}; HttpOnly; SameSite=Strict; Path={}; Max-Age={}",
+            cookie_name, cookie_value, REFRESH_COOKIE_PATH, REFRESH_COOKIE_MAX_AGE_SECS
+        ),
+    }
+}
+
+/// Builds a matching `Max-Age=0` `Set-Cookie` header to clear the refresh cookie.
+pub fn build_clear_refresh_cookie_header(cookie_name: &str, scheme: EffectiveScheme) -> String {
+    match scheme {
+        EffectiveScheme::Https => format!(
+            "{}=; Path={}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict; Secure",
+            cookie_name, REFRESH_COOKIE_PATH
+        ),
+        EffectiveScheme::Http => format!(
+            "{}=; Path={}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict",
+            cookie_name, REFRESH_COOKIE_PATH
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CookieScanResult {
+    pub total_bytes: usize,
+    pub matching_values: Vec<String>,
+    pub has_any_botark_rt: bool,
+    pub has_other_botark_rt: bool,
+}
+
+/// Scans all `Cookie` request headers, enforcing the 8192-byte framing ceiling and counting exact
+/// occurrences of `expected_cookie_name` (to detect Cookie-Tossing duplicates) as well as foreign
+/// `botark_rt_*` / `__Secure-botark_rt_*` cookies. Unrelated cookies are safely ignored.
+pub fn scan_cookie_headers(
+    headers: &HeaderMap,
+    expected_cookie_name: Option<&str>,
+) -> HubResult<CookieScanResult> {
+    let mut total_bytes: usize = 0;
+    let mut header_count: usize = 0;
+    let mut result = CookieScanResult::default();
+
+    for val in headers.get_all(header::COOKIE).iter() {
+        let bytes = val.as_bytes();
+        if header_count > 0 {
+            total_bytes = total_bytes.saturating_add(2);
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        header_count += 1;
+        if total_bytes > MAX_COOKIE_HEADER_BYTES {
+            return Err(HubError::new(
+                "REQUEST_HEADER_FIELDS_TOO_LARGE",
+                "Cookie header exceeds 8192-byte limit",
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            ));
+        }
+        let raw = val
+            .to_str()
+            .map_err(|_| HubError::invalid_input("Malformed non-ASCII Cookie header"))?;
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((name_raw, value_raw)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let name = name_raw.trim();
+            let value = value_raw.trim();
+            if is_botark_refresh_cookie_name(name) {
+                result.has_any_botark_rt = true;
+                if let Some(expected) = expected_cookie_name {
+                    if name == expected {
+                        result.matching_values.push(value.to_string());
+                    } else {
+                        result.has_other_botark_rt = true;
+                    }
+                } else {
+                    result.has_other_botark_rt = true;
+                }
+            }
+        }
+    }
+
+    result.total_bytes = total_bytes;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_web_csrf_token(
+    csrf_key: &[u8; 32],
+    hub_id: &str,
+    tenant_id: &str,
+    account_id: &str,
+    device_id: &str,
+    canonical_origin: &str,
+    csrf_binding_id: &str,
+    issued_at_ms: i64,
+) -> HubResult<String> {
+    let msg = format!(
+        "botark-csrf-v1|{}|{}|{}|{}|{}|{}|{}",
+        hub_id, tenant_id, account_id, device_id, canonical_origin, csrf_binding_id, issued_at_ms
+    );
+    let sig = hmac_sha256_bytes(csrf_key, msg.as_bytes())?;
+    Ok(format!("csrf1.{}.{}", issued_at_ms, BASE64_URL.encode(sig)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_web_csrf_token(
+    csrf_key: &[u8; 32],
+    raw_token: &str,
+    hub_id: &str,
+    tenant_id: &str,
+    account_id: &str,
+    device_id: &str,
+    canonical_origin: &str,
+    csrf_binding_id: &str,
+) -> bool {
+    let trimmed = raw_token.trim();
+    let mut parts = trimmed.split('.');
+    let (Some(ver), Some(ts_str), Some(sig_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if ver != "csrf1" || sig_str.is_empty() {
+        return false;
+    }
+    let Ok(issued_at_ms) = ts_str.parse::<i64>() else {
+        return false;
+    };
+    if issued_at_ms <= 0 {
+        return false;
+    }
+    let Ok(expected) = sign_web_csrf_token(
+        csrf_key,
+        hub_id,
+        tenant_id,
+        account_id,
+        device_id,
+        canonical_origin,
+        csrf_binding_id,
+        issued_at_ms,
+    ) else {
+        return false;
+    };
+    safe_equal_str(trimmed, &expected)
+}
+
+/// Minimum format guard for refresh `Idempotency-Key` (`^[A-Za-z0-9_-]{22,128}$`).
+/// Note: server regex is a minimum format gate only; true cryptographic entropy (>=128-bit CSPRNG)
+/// is generated client-side via `crypto.getRandomValues`.
+pub fn is_valid_refresh_idempotency_key(value: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{22,128}$").unwrap());
     re.is_match(value)
 }

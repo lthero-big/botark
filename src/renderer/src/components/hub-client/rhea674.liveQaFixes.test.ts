@@ -611,4 +611,86 @@ describe('RHEA-674 Live QA Batch — Full Verification (Defects 2, 3, 4)', () =>
     expect(connectSpy).toHaveBeenCalled()
     void clickNode
   })
+
+  it('Defect 4 (Cookie track + fake timers): Cookie refresh auto-reconnects WS without hanging and revocation halts pending reconnect', async () => {
+    const origLocation = (window as unknown as { location?: unknown }).location
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { origin: 'http://127.0.0.1:19999' }
+    })
+    try {
+      useHubConnectionStore.setState((st) => ({
+        wsStatus: 'disconnected',
+        wsManualDisconnected: false,
+        profiles: st.profiles.map((p) => ({
+          ...p,
+          capabilities: ['auth-cookie-refresh-v1'],
+          accounts: p.accounts.map((a) => ({
+            ...a,
+            refreshTransport: 'cookie' as const,
+            refreshToken: '',
+            csrfToken: 'csrf1.qa.cookie.sig',
+            authState: 'active' as const
+          }))
+        }))
+      }))
+
+      vi.useFakeTimers()
+      const connectSpy = vi
+        .spyOn(useHubConnectionStore.getState(), 'connectActiveWs')
+        .mockResolvedValue()
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              cookieRefreshActive: true,
+              csrfToken: 'csrf1.qa.cookie.sig',
+              accessToken: 'tok-cookie-fresh',
+              accessExpiresAtMs: Date.now() + 900_000,
+              refreshExpiresAtMs: Date.now() + 86_400_000,
+              device: {
+                deviceId: 'dev-qa-1',
+                tenantId: 't-qa',
+                accountId: 'acc_qa',
+                ownerId: 'u-qa',
+                deviceName: 'Web QA',
+                platform: 'web',
+                deviceKeyFingerprint: 'fp-qa',
+                sessionId: 'sess-qa-cookie',
+                accessExpiresAtMs: Date.now() + 900_000,
+                refreshExpiresAtMs: Date.now() + 86_400_000,
+                scopes: ['sync:read', 'sync:write'],
+                createdAtMs: Date.now() - 1000,
+                lastSeenAtMs: Date.now()
+              }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        )
+      )
+
+      const ok = await useHubConnectionStore.getState().refreshActiveToken()
+      expect(ok).toBe(true)
+      expect(useHubConnectionStore.getState().wsStatus).toBe('reconnecting')
+      await vi.advanceTimersByTimeAsync(200)
+      expect(connectSpy).toHaveBeenCalledTimes(1)
+
+      // Revocation cancels pending WS reconnect immediately under fake timers
+      connectSpy.mockClear()
+      useHubConnectionStore.setState({ wsStatus: 'disconnected', wsManualDisconnected: false })
+      expect(await useHubConnectionStore.getState().refreshActiveToken()).toBe(true)
+      useHubConnectionStore.getState().handleSessionRevoked('hub-rhea674-ui', 'acc_qa', 'session.revoked')
+      await vi.advanceTimersByTimeAsync(500)
+      expect(connectSpy).not.toHaveBeenCalled()
+      expect(useHubConnectionStore.getState().wsStatus).toBe('revoked')
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: origLocation
+      })
+    }
+  })
 })

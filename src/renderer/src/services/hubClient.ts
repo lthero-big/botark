@@ -64,6 +64,9 @@ export type {
 }
 
 export const WEB_HUB_CLIENT_VERSION = '0.27.0'
+export const AUTH_COOKIE_REFRESH_CAPABILITY = 'auth-cookie-refresh-v1' as const
+
+export type HubRefreshTransport = 'json' | 'cookie'
 
 export const WEB_HUB_CAPABILITIES = [
   'workspace-contacts/1',
@@ -221,6 +224,8 @@ export interface HubIssuedSession {
   readonly device: HubDeviceGrant
   readonly accessToken: string
   readonly refreshToken: string
+  readonly cookieRefreshActive?: boolean
+  readonly csrfToken?: string
   readonly accessExpiresAtMs: number
   readonly refreshExpiresAtMs: number
   readonly signingKeyBase64Url?: string
@@ -549,6 +554,29 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
       return '短期会话令牌已过期，正在尝试刷新或需要重新配对。'
     case 'DEVICE_REVOKED':
       return '当前设备授权已被撤销，本机凭据已清理，请使用新配对码重新连接服务器。'
+    case 'COOKIE_REFRESH_DISABLED':
+      return '服务器已关闭 Cookie 刷新模式，请重新验证身份以继续（您的未发送草稿与离线待发队列已安全保留）。'
+    case 'REFRESH_COOKIE_MISSING':
+      return '浏览器刷新凭证已缺失或被清理，请重新验证身份以恢复连接（您的草稿与离线待发队列已安全保留）。'
+    case 'REFRESH_TOKEN_EXPIRED':
+      return '会话刷新凭证已自然过期，请重新验证身份以恢复连接（您的草稿与离线待发队列已安全保留）。'
+    case 'COOKIE_TOSSING_DETECTED':
+      return '检测到重复或异常的 Cookie 头，已安全拦截本次刷新请求（未影响现有登录态与本地草稿）。'
+    case 'CSRF_INVALID':
+      return '会话 CSRF 校验未通过，已安全拦截本次请求（未影响现有本地草稿）。'
+    case 'ORIGIN_REQUIRED':
+    case 'ORIGIN_SCHEME_MISMATCH':
+    case 'FETCH_METADATA_REQUIRED':
+    case 'CROSS_SITE_FORBIDDEN':
+      return '同源安全校验未通过，已安全拦截本次认证请求（未影响现有本地草稿）。'
+    case 'INVALID_PROXY_HEADER':
+      return '代理协议头格式不合法（fail-closed），已拒绝本次认证请求。'
+    case 'COOKIE_NOT_ALLOWED_ON_ROUTE':
+      return '该业务或实时接口禁止携带刷新 Cookie，已安全拦截。'
+    case 'DOWNGRADE_FORBIDDEN':
+      return '安全策略禁止 Cookie 会话降级回 JSON 刷新模式。'
+    case 'REQUEST_HEADER_FIELDS_TOO_LARGE':
+      return '请求 Cookie 头超过安全体积上限（431），已安全拦截本次请求（未影响本地草稿）。'
     case 'CANNOT_REVOKE_CURRENT_DEVICE':
       return '不能通过远程设备踢出按钮撤销当前会话，请使用「退出登录」流程安全退出本机。'
     case 'ATTACHMENT_TOO_LARGE':
@@ -687,6 +715,85 @@ export function detectSameOriginServerUrl(): string | null {
   return normalized.ok ? normalized.endpointUrl : null
 }
 
+/**
+ * True strictly when running in an ordinary Web browser (never Electron desktop
+ * with `safeStorage`, never headless Node without `window`).
+ */
+export function isOrdinaryWebBrowser(): boolean {
+  const win = (globalThis as { window?: unknown }).window
+  return typeof win !== 'undefined' && !getDesktopServerProfilesBridge()
+}
+
+/**
+ * True strictly when `endpointUrl` shares the exact canonical Origin
+ * (scheme + lowercase host + port) with `window.location.origin`.
+ */
+export function isSameOriginEndpoint(endpointUrl: string): boolean {
+  const sameOrigin = detectSameOriginServerUrl()
+  if (!sameOrigin) return false
+  const normalized = normalizeServerUrl(endpointUrl)
+  if (!normalized.ok) return false
+  try {
+    return new URL(normalized.endpointUrl).origin === new URL(sameOrigin).origin
+  } catch {
+    return false
+  }
+}
+
+/**
+ * True when an ordinary Web browser is connecting to a strictly cross-origin Hub
+ * (`NV-ISO-03`: cross-origin Hubs stay pure in-memory with `credentials: 'omit'`).
+ */
+export function isCrossOriginWebEndpoint(endpointUrl: string): boolean {
+  if (!isOrdinaryWebBrowser()) return false
+  const sameOrigin = detectSameOriginServerUrl()
+  if (!sameOrigin) return false
+  const normalized = normalizeServerUrl(endpointUrl)
+  if (!normalized.ok) return false
+  try {
+    return new URL(normalized.endpointUrl).origin !== new URL(sameOrigin).origin
+  } catch {
+    return false
+  }
+}
+
+/**
+ * True strictly when:
+ *   1. Running in an ordinary Web browser (not Electron `safeStorage`);
+ *   2. `endpointUrl` is strictly same-origin with `window.location.origin`;
+ *   3. Server `/api/hub/v1/health` advertises `"auth-cookie-refresh-v1"`
+ *      (`drain` and `disabled` do NOT advertise this capability).
+ */
+export function isSameOriginWebCookieEligible(
+  endpointUrl: string,
+  capabilities?: readonly string[]
+): boolean {
+  if (!isOrdinaryWebBrowser()) return false
+  if (!isSameOriginEndpoint(endpointUrl)) return false
+  return Array.isArray(capabilities) && capabilities.includes(AUTH_COOKIE_REFRESH_CAPABILITY)
+}
+
+const COOKIE_AUTH_ALLOWLISTED_PATH_SUFFIXES = new Set<string>([
+  '/api/hub/v1/auth/login',
+  '/api/hub/v1/pairing/complete',
+  '/api/hub/v1/auth/refresh',
+  '/api/hub/v1/auth/logout'
+])
+
+function isCookieAuthAllowlistedUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    for (const suffix of COOKIE_AUTH_ALLOWLISTED_PATH_SUFFIXES) {
+      if (parsed.pathname === suffix || parsed.pathname.endsWith(suffix)) {
+        return true
+      }
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 function makeNonce(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `hubn_${crypto.randomUUID().replace(/-/g, '')}`
@@ -750,7 +857,8 @@ function decodeBase64Bytes(base64: string): Uint8Array {
 async function requestJson<T>(
   url: string,
   init: RequestInit,
-  desktopCtx?: { readonly hubId?: string; readonly accountId?: string }
+  desktopCtx?: { readonly hubId?: string; readonly accountId?: string },
+  requestOptions?: { readonly allowSameOriginCookie?: boolean }
 ): Promise<T> {
   const desktopBridge = getDesktopServerProfilesBridge()
   const { safeHeaders, usesVaultSentinel } = extractAllowlistedProxyHeaders(init.headers)
@@ -802,12 +910,18 @@ async function requestJson<T>(
     return (proxied.data ?? {}) as T
   }
 
+  const useSameOriginCredentials =
+    Boolean(requestOptions?.allowSameOriginCookie) &&
+    isOrdinaryWebBrowser() &&
+    isSameOriginEndpoint(url) &&
+    isCookieAuthAllowlistedUrl(url)
+
   let response: Response
   try {
     response = await fetch(url, {
       ...init,
       mode: 'cors',
-      credentials: 'omit',
+      credentials: useSameOriginCredentials ? 'same-origin' : 'omit',
       cache: 'no-store'
     })
   } catch (err) {
@@ -1036,16 +1150,19 @@ export async function loginWithHubUser(
     readonly deviceName: string
     readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
     readonly tenantId?: string
+    readonly refreshTransport?: HubRefreshTransport
   },
   desktopHubId?: string
 ): Promise<HubUserLoginResult> {
   const desktopBridge = getDesktopServerProfilesBridge()
+  const useCookieTransport = !desktopBridge && input.refreshTransport === 'cookie'
   const payload = {
     username: input.username.trim(),
     password: input.password,
     deviceName: input.deviceName.trim() || (desktopBridge ? 'BotArk 桌面客户端' : 'BotArk Web 客户端'),
     platform: input.platform ?? 'web',
-    ...(input.tenantId ? { tenantId: input.tenantId } : {})
+    ...(input.tenantId ? { tenantId: input.tenantId } : {}),
+    ...(useCookieTransport ? { refreshTransport: 'cookie' as const } : {})
   }
   if (desktopBridge) {
     const health = await desktopBridge.getStorageHealth()
@@ -1103,14 +1220,23 @@ export async function loginWithHubUser(
     }
   }
 
-  return requestJson<HubUserLoginResult>(`${endpointUrl}/api/hub/v1/auth/login`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...buildReplayHeaders(clockOffsetMs)
+  const res = await requestJson<HubUserLoginResult>(
+    `${endpointUrl}/api/hub/v1/auth/login`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...buildReplayHeaders(clockOffsetMs)
+      },
+      body: JSON.stringify(payload)
     },
-    body: JSON.stringify(payload)
-  })
+    undefined,
+    useCookieTransport ? { allowSameOriginCookie: true } : undefined
+  )
+  return {
+    ...res,
+    refreshToken: res.cookieRefreshActive ? '' : (typeof res.refreshToken === 'string' ? res.refreshToken : '')
+  }
 }
 
 export async function fetchHubAuthMe(auth: HubAuthParams): Promise<HubAuthMeResult> {
@@ -1338,9 +1464,34 @@ export function diagnoseConnectorError(
 }
 
 export async function logoutHubUser(
-  auth: HubAuthParams
+  auth: HubAuthParams,
+  cookieAuth?: {
+    readonly csrfToken?: string
+    readonly accountId: string
+    readonly deviceId: string
+  }
 ): Promise<{ loggedOut: boolean; device?: HubDeviceGrant }> {
-  return requestAuthedJson<{ loggedOut: boolean; device?: HubDeviceGrant }>(auth, 
+  if (cookieAuth && isOrdinaryWebBrowser()) {
+    return requestJson<{ loggedOut: boolean; device?: HubDeviceGrant }>(
+      `${auth.endpointUrl}/api/hub/v1/auth/logout`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${auth.accessToken}`,
+          ...(cookieAuth.csrfToken ? { 'X-Hub-Csrf-Token': cookieAuth.csrfToken } : {}),
+          'X-Hub-Account-Id': cookieAuth.accountId,
+          'X-Hub-Device-Id': cookieAuth.deviceId,
+          ...buildReplayHeaders(auth.clockOffsetMs)
+        },
+        body: JSON.stringify({})
+      },
+      { hubId: auth.hubId, accountId: auth.accountId },
+      { allowSameOriginCookie: true }
+    )
+  }
+  return requestAuthedJson<{ loggedOut: boolean; device?: HubDeviceGrant }>(
+    auth,
     `${auth.endpointUrl}/api/hub/v1/auth/logout`,
     {
       method: 'POST',
@@ -1361,14 +1512,17 @@ export async function completeHubPairing(
     readonly pairingToken: string
     readonly deviceName: string
     readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
+    readonly refreshTransport?: HubRefreshTransport
   },
   desktopHubId?: string
 ): Promise<HubIssuedSession> {
   const desktopBridge = getDesktopServerProfilesBridge()
+  const useCookieTransport = !desktopBridge && input.refreshTransport === 'cookie'
   const payload = {
     pairingToken: input.pairingToken.trim(),
     deviceName: input.deviceName.trim() || (desktopBridge ? 'BotArk 桌面客户端' : 'BotArk Web 客户端'),
-    platform: input.platform ?? 'web'
+    platform: input.platform ?? 'web',
+    ...(useCookieTransport ? { refreshTransport: 'cookie' as const } : {})
   }
   if (desktopBridge) {
     const health = await desktopBridge.getStorageHealth()
@@ -1426,34 +1580,99 @@ export async function completeHubPairing(
     }
   }
 
-  return requestJson<HubIssuedSession>(`${endpointUrl}/api/hub/v1/pairing/complete`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...buildReplayHeaders(clockOffsetMs)
+  const res = await requestJson<HubIssuedSession>(
+    `${endpointUrl}/api/hub/v1/pairing/complete`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...buildReplayHeaders(clockOffsetMs)
+      },
+      body: JSON.stringify(payload)
     },
-    body: JSON.stringify(payload)
-  })
+    undefined,
+    useCookieTransport ? { allowSameOriginCookie: true } : undefined
+  )
+  return {
+    ...res,
+    refreshToken: res.cookieRefreshActive ? '' : (typeof res.refreshToken === 'string' ? res.refreshToken : '')
+  }
 }
 
 export async function refreshHubSession(
   endpointUrl: string,
   clockOffsetMs: number,
   input: {
-    readonly refreshToken: string
+    readonly refreshToken?: string
+    readonly refreshTransport?: HubRefreshTransport
     readonly deviceId: string
     readonly publicKeyFingerprint?: string
+    readonly accountId?: string
+    readonly csrfToken?: string
+    readonly idempotencyKey?: string
   },
   useUserAuthEndpoint = false
 ): Promise<HubUserLoginResult> {
+  if (input.refreshTransport === 'cookie') {
+    const hasRefreshToken = typeof input.refreshToken === 'string' && input.refreshToken.trim() !== ''
+    const hasCsrfToken = typeof input.csrfToken === 'string' && input.csrfToken.trim() !== ''
+    if (hasRefreshToken && hasCsrfToken) {
+      throw new HubClientError(
+        400,
+        'INVALID_INPUT',
+        'Regular cookie refresh must not include refreshToken in the JSON body'
+      )
+    }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...buildReplayHeaders(clockOffsetMs),
+      'X-Hub-Device-Id': input.deviceId
+    }
+    if (input.accountId?.trim()) {
+      headers['X-Hub-Account-Id'] = input.accountId.trim()
+    }
+    if (hasCsrfToken) {
+      headers['X-Hub-Csrf-Token'] = input.csrfToken!.trim()
+    }
+    if (input.idempotencyKey?.trim()) {
+      headers['Idempotency-Key'] = input.idempotencyKey.trim()
+    }
+    const body: Record<string, unknown> = {
+      refreshTransport: 'cookie',
+      deviceId: input.deviceId,
+      ...(input.publicKeyFingerprint ? { publicKeyFingerprint: input.publicKeyFingerprint } : {}),
+      // ONLY attach refreshToken for one-way Json -> Cookie hot migration (never regular cookie refresh)
+      ...(hasRefreshToken ? { refreshToken: input.refreshToken!.trim() } : {})
+    }
+    const res = await requestJson<HubUserLoginResult>(
+      `${endpointUrl}/api/hub/v1/auth/refresh`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body)
+      },
+      undefined,
+      { allowSameOriginCookie: true }
+    )
+    return {
+      ...res,
+      refreshToken: res.cookieRefreshActive ? '' : (typeof res.refreshToken === 'string' ? res.refreshToken : '')
+    }
+  }
+
   const path = useUserAuthEndpoint ? '/api/hub/v1/auth/refresh' : '/api/hub/v1/sessions/refresh'
+  const jsonBody: Record<string, unknown> = {
+    refreshToken: input.refreshToken ?? '',
+    deviceId: input.deviceId,
+    ...(input.publicKeyFingerprint ? { publicKeyFingerprint: input.publicKeyFingerprint } : {})
+  }
   return requestJson<HubUserLoginResult>(`${endpointUrl}${path}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...buildReplayHeaders(clockOffsetMs)
     },
-    body: JSON.stringify(input)
+    body: JSON.stringify(jsonBody)
   })
 }
 

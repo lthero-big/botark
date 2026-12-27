@@ -1205,6 +1205,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                 title={`云端同步会话 · ${hubProfile?.displayName ?? hubScope.hubId}`}
                 exceptionSummary={
                   hubProfile?.connectionState === 'offline' ||
+                  hubProfile?.connectionState === 'reauth_required' ||
                   hubProfile?.connectionState === 'error' ||
                   hubProfile?.connectionState === 'revoked' ||
                   hubScope.offlineOutbox.length > 0 ? (
@@ -1219,11 +1220,13 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                       <AlertTriangle className="size-2.5" aria-hidden />
                       {hubProfile?.connectionState === 'revoked'
                         ? '已撤权'
-                        : hubProfile?.connectionState === 'error'
-                          ? '异常'
-                          : hubScope.offlineOutbox.length > 0
-                            ? `待发 ${hubScope.offlineOutbox.length}`
-                            : '离线'}
+                        : hubProfile?.connectionState === 'reauth_required'
+                          ? '需重验'
+                          : hubProfile?.connectionState === 'error'
+                            ? '异常'
+                            : hubScope.offlineOutbox.length > 0
+                              ? `待发 ${hubScope.offlineOutbox.length}`
+                              : '离线'}
                     </span>
                   ) : undefined
                 }
