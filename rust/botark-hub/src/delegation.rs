@@ -12,8 +12,8 @@ use crate::hub_state::{
     ActiveCollabRunHandle, HubEngine, PreflightCollabSubmission, PreparedCollabRun,
 };
 use crate::models::{
-    BotRouteTuple, DelegationTraceHop, FriendCollabRun, FriendCollabRunState, InternalBotAuthor,
-    RequestContext,
+    BotRouteTuple, CollabMediaDeliveryMode, CollabMediaDeliveryStatus, CollabMediaRefSummary,
+    DelegationTraceHop, FriendCollabRun, FriendCollabRunState, InternalBotAuthor, RequestContext,
 };
 use crate::security::redact_secrets_in_text;
 use http::StatusCode;
@@ -54,6 +54,8 @@ pub struct ControlledDelegationInput {
     pub excerpts: Option<Vec<DelegationContextExcerpt>>,
     pub authorized_excerpt_ids: Option<Vec<String>>,
     pub authorized_artifact_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub authorized_attachment_ids: Option<Vec<String>>,
     pub trace: Option<Vec<DelegationTraceHop>>,
     pub allow_primary_thread_pollution: Option<bool>,
     pub approval_id: Option<String>,
@@ -87,6 +89,8 @@ pub struct DelegateParallelInput {
     pub excerpts: Option<Vec<DelegationContextExcerpt>>,
     pub authorized_excerpt_ids: Option<Vec<String>>,
     pub authorized_artifact_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub authorized_attachment_ids: Option<Vec<String>>,
     pub includes_full_history: Option<bool>,
     pub trace: Option<Vec<DelegationTraceHop>>,
     pub max_concurrency: Option<usize>,
@@ -261,6 +265,18 @@ pub struct FriendDmExchangeRecord {
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_response: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_attachment_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarded_attachments: Vec<CollabMediaRefSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_artifact_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_artifacts: Vec<CollabMediaRefSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_delivery_status: Option<CollabMediaDeliveryStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_media_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -293,6 +309,10 @@ pub struct AutonomousFriendDmInput {
     #[serde(default)]
     pub authorized_artifact_ids: Option<Vec<String>>,
     #[serde(default)]
+    pub authorized_attachment_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub isolated_run: Option<bool>,
+    #[serde(default)]
     pub includes_full_history: Option<bool>,
     #[serde(default)]
     pub async_mode: Option<bool>,
@@ -312,6 +332,8 @@ pub struct DistilledFriendConsultationPrompt {
 pub struct StructuredFriendDmDirective {
     pub targets: Vec<String>,
     pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -708,14 +730,28 @@ impl DelegationEngine {
             ))[..24]
         );
 
+        let auth_attachment_ids = input.authorized_attachment_ids.clone().unwrap_or_default();
+        let auth_artifact_ids = input.authorized_artifact_ids.clone().unwrap_or_default();
+
         // Anti-loop & hop budget checks against persisted trace
         let caller_id_str = caller_key_opt
             .clone()
             .unwrap_or_else(|| ctx.actor_id.clone());
-        let task_fp = sha256_hex(&format!(
-            "{}|{}|{}|{}|{}",
-            ctx.tenant_id, ctx.account_id, caller_id_str, target_key, minimal_prompt
-        ));
+        let task_fp = if auth_attachment_ids.is_empty() && auth_artifact_ids.is_empty() {
+            sha256_hex(&format!(
+                "{}|{}|{}|{}|{}",
+                ctx.tenant_id, ctx.account_id, caller_id_str, target_key, minimal_prompt
+            ))
+        } else {
+            let (_, media_fp) = crate::models::compute_collab_media_selection_fingerprint(
+                &auth_attachment_ids,
+                &auth_artifact_ids,
+            )?;
+            sha256_hex(&format!(
+                "{}|{}|{}|{}|{}|m:{}",
+                ctx.tenant_id, ctx.account_id, caller_id_str, target_key, minimal_prompt, media_fp
+            ))
+        };
         let scoped_idem_key = format!(
             "{}:{}:{}:{}",
             ctx.tenant_id,
@@ -968,7 +1004,8 @@ impl DelegationEngine {
                 &minimal_prompt,
                 kept_excerpts.iter().map(|e| json!(e)).collect(),
                 allow_set.into_iter().collect(),
-                vec![],
+                input.authorized_artifact_ids.clone().unwrap_or_default(),
+                input.authorized_attachment_ids.clone().unwrap_or_default(),
                 None,
                 None,
             )?;
@@ -1022,6 +1059,33 @@ impl DelegationEngine {
             }
         };
 
+        // RHEA-735 P1: Resolve explicitly authorized attachments/artifacts for cloud controlled
+        // delegations via the 8-layer fail-closed zero-copy pipeline & validate provider media
+        // capabilities BEFORE upstream invocation (never silently drop attachments!).
+        let resolved_media = if !auth_attachment_ids.is_empty() || !auth_artifact_ids.is_empty() {
+            let media = hub
+                .resolve_collab_attachments_for_run(
+                    ctx,
+                    &input.source_conversation_id,
+                    &auth_attachment_ids,
+                    &auth_artifact_ids,
+                    false,
+                )
+                .await?;
+            crate::connectors::validate_provider_collab_attachments(
+                &input.target_route.provider_id,
+                &media.connector_inputs,
+            )?;
+            media
+        } else {
+            crate::hub_state::ResolvedCollabMedia {
+                connector_inputs: Vec::new(),
+                summaries: Vec::new(),
+                digest_bindings: Vec::new(),
+                total_bytes: 0,
+            }
+        };
+
         let (output_text, attribution_name) = if let Some(conn) = active_conn {
             let is_cross = input.target_route.account_id != ctx.account_id;
             let (view, cfg, secret, sensitive) = {
@@ -1039,15 +1103,36 @@ impl DelegationEngine {
                     },
                 )?
             };
-            let reply = invoke_connector_upstream(
-                &view.provider_id,
-                &cfg,
-                &secret,
-                &minimal_prompt,
-                hub.config.allow_loopback_connectors,
-                30_000,
-            )
-            .await?;
+            let reply = if !resolved_media.connector_inputs.is_empty() {
+                let outcome = invoke_connector_upstream_collab(
+                    &view.provider_id,
+                    &cfg,
+                    &secret,
+                    None,
+                    &minimal_prompt,
+                    &[],
+                    &resolved_media.connector_inputs,
+                    None,
+                    hub.config.allow_loopback_connectors,
+                    30_000,
+                )
+                .await?;
+                if outcome.text.trim().is_empty() && !outcome.output_artifacts.is_empty() {
+                    format!("[已生成 {} 个安全回传产物]", outcome.output_artifacts.len())
+                } else {
+                    outcome.text
+                }
+            } else {
+                invoke_connector_upstream(
+                    &view.provider_id,
+                    &cfg,
+                    &secret,
+                    &minimal_prompt,
+                    hub.config.allow_loopback_connectors,
+                    30_000,
+                )
+                .await?
+            };
             for s in &sensitive {
                 if !s.is_empty() && reply.contains(s) {
                     return Err(HubError::new(
@@ -1100,6 +1185,12 @@ impl DelegationEngine {
             author_display_name: attribution_name.clone(),
             author_route: input.target_route.clone(),
         };
+        let fwd_att_count = resolved_media.summaries.len();
+        let media_delivery_status = if fwd_att_count > 0 {
+            CollabMediaDeliveryStatus::Forwarded
+        } else {
+            CollabMediaDeliveryStatus::None
+        };
         let (reply_msg, _, _) = hub.post_bot_message(
             ctx,
             &input.source_conversation_id,
@@ -1113,6 +1204,8 @@ impl DelegationEngine {
                 "targetAccountId": input.target_route.account_id,
                 "targetBotId": input.target_route.bot_id,
                 "auditId": audit_id,
+                "forwardedAttachmentCount": fwd_att_count,
+                "mediaDeliveryStatus": media_delivery_status.as_str(),
                 "status": "completed"
             })),
             None,
@@ -1134,6 +1227,10 @@ impl DelegationEngine {
             "transmittedBytes": transmitted_bytes,
             "droppedExcerptCount": dropped_excerpt_count,
             "redactedSecretCount": redacted_count,
+            "forwardedAttachmentCount": fwd_att_count,
+            "forwardedAttachments": resolved_media.summaries,
+            "mediaDeliveryStatus": media_delivery_status.as_str(),
+            "zeroCopyBlobReused": fwd_att_count > 0,
             "auditId": audit_id
         });
 
@@ -1602,6 +1699,7 @@ impl DelegationEngine {
                 .collect();
             let auth_excerpt_ids = input.authorized_excerpt_ids.clone().unwrap_or_default();
             let auth_artifact_ids = input.authorized_artifact_ids.clone().unwrap_or_default();
+            let auth_attachment_ids = input.authorized_attachment_ids.clone().unwrap_or_default();
             tasks.push(initial_task);
             let chain = correlation_id.clone();
             let source_message = input.source_message_id.clone();
@@ -1621,6 +1719,7 @@ impl DelegationEngine {
                     excerpts_json,
                     auth_excerpt_ids,
                     auth_artifact_ids,
+                    auth_attachment_ids,
                     record_real_friend_dm,
                 )
                 .await
@@ -1770,6 +1869,7 @@ impl DelegationEngine {
         excerpts_json: Vec<Value>,
         authorized_excerpt_ids: Vec<String>,
         authorized_artifact_ids: Vec<String>,
+        authorized_attachment_ids: Vec<String>,
         _record_real_friend_dm: bool,
     ) -> (ParallelTaskSnapshot, Option<FriendDmTaskRecord>) {
         let start = now_ms();
@@ -1911,6 +2011,7 @@ impl DelegationEngine {
                 excerpts_json,
                 authorized_excerpt_ids,
                 authorized_artifact_ids,
+                authorized_attachment_ids,
                 Some(task.timeout_ms),
                 None,
             )?;
@@ -2189,6 +2290,7 @@ impl DelegationEngine {
                 task_to_run,
                 approval_id,
                 pair_iso,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -2751,7 +2853,7 @@ impl DelegationEngine {
             })
             .collect();
 
-        let compiled = match compile_collab_turn_context(
+        let mut compiled = match compile_collab_turn_context(
             &ctx_inputs.thread,
             ctx_inputs.memory.as_ref(),
             &ctx_inputs.backing_messages,
@@ -2786,6 +2888,54 @@ impl DelegationEngine {
             }
         };
 
+        // 2.5 Resolve explicitly authorized attachments/artifacts in-place (8-layer fail-closed, ZERO blob copy)
+        let resolved_media = match hub
+            .resolve_collab_attachments_for_run(
+                ctx,
+                &prepared.run.source_conversation_id,
+                &prepared.authorized_attachment_ids,
+                &prepared.authorized_artifact_ids,
+                false,
+            )
+            .await
+        {
+            Ok(m) => m,
+            Err(err) => {
+                let media_status = if err.code == "ATTACHMENT_SHREDDED" {
+                    CollabMediaDeliveryStatus::SourceDeleted
+                } else {
+                    CollabMediaDeliveryStatus::Denied
+                };
+                let audit_act = if err.code == "SECRET_REJECTED" {
+                    "secret.blocked"
+                } else {
+                    "attachment.denied"
+                };
+                let updated = hub
+                    .fail_collab_run_media(
+                        ctx,
+                        &run_id,
+                        &err.code,
+                        &err.message,
+                        media_status,
+                        audit_act,
+                    )?
+                    .unwrap_or(prepared.run);
+                return Ok((updated, None));
+            }
+        };
+
+        if !resolved_media.summaries.is_empty() {
+            compiled.audit.forwarded_attachment_ids = resolved_media
+                .summaries
+                .iter()
+                .filter_map(|s| s.attachment_id.clone())
+                .collect();
+            compiled.audit.forwarded_attachment_count = Some(resolved_media.summaries.len());
+            compiled.audit.forwarded_attachment_bytes = Some(resolved_media.total_bytes);
+            compiled.audit.zero_copy_blob_reused = Some(true);
+        }
+
         // Record contextAudit on the run before dispatch
         {
             let mut inner = hub.inner.write().unwrap();
@@ -2796,49 +2946,72 @@ impl DelegationEngine {
                 .find(|r| r.tenant_id == tenant_id && r.run_id == run_id)
             {
                 r.context_audit = Some(compiled.audit.clone());
+                if !resolved_media.summaries.is_empty() {
+                    r.forwarded_attachment_count = Some(resolved_media.summaries.len());
+                    r.forwarded_attachments = resolved_media.summaries.clone();
+                }
             }
         }
 
-        // 3. Honest desktop node check for T2/T4 local-node platforms BEFORE upstream call
+        // 3. Honest desktop node check + Local Relay media capability gate for T2/T4 local-node platforms BEFORE upstream call
         let catalog = get_catalog_entry(&prepared.permission.target_route.provider_id);
         let requires_desktop = catalog.is_none_or(|c| !c.can_enroll_in_hub)
             || prepared.permission.target_locality == "desktop_local_node";
         if requires_desktop {
-            let online = hub.relay_online(ctx, &prepared.run.target_route, None);
-            if !online {
-                // CompilingContext -> Dispatching -> NodeOffline
-                let _ = hub.transition_collab_run_state(
-                    &tenant_id,
-                    &run_id,
-                    &device_id,
-                    FriendCollabRunState::Dispatching,
-                    &format!("检查 {} 桌面执行节点", prepared.permission.target_display_name),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )?;
-                let updated = hub
-                    .transition_collab_run_state(
+            match hub.check_relay_online_and_media_capable(
+                ctx,
+                &prepared.run.target_route,
+                &resolved_media.summaries,
+            ) {
+                Ok(false) => {
+                    // CompilingContext -> Dispatching -> NodeOffline
+                    let _ = hub.transition_collab_run_state(
                         &tenant_id,
                         &run_id,
                         &device_id,
-                        FriendCollabRunState::NodeOffline,
-                        "桌面执行节点离线",
-                        Some("EXECUTION_NODE_OFFLINE".to_string()),
-                        Some(format!(
-                            "Desktop execution node for {} is offline; local credentials are never uploaded to Hub",
-                            prepared.permission.target_route.provider_id
-                        )),
-                        Some(true),
-                        Some("wait_desktop_node".to_string()),
-                        catalog.and_then(|c| c.native_web_url.clone()),
+                        FriendCollabRunState::Dispatching,
+                        &format!("检查 {} 桌面执行节点", prepared.permission.target_display_name),
                         None,
-                    )?
-                    .unwrap_or(prepared.run);
-                return Ok((updated, None));
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    let updated = hub
+                        .transition_collab_run_state(
+                            &tenant_id,
+                            &run_id,
+                            &device_id,
+                            FriendCollabRunState::NodeOffline,
+                            "桌面执行节点离线",
+                            Some("EXECUTION_NODE_OFFLINE".to_string()),
+                            Some(format!(
+                                "Desktop execution node for {} is offline; local credentials are never uploaded to Hub",
+                                prepared.permission.target_route.provider_id
+                            )),
+                            Some(true),
+                            Some("wait_desktop_node".to_string()),
+                            catalog.and_then(|c| c.native_web_url.clone()),
+                            None,
+                        )?
+                        .unwrap_or(prepared.run);
+                    return Ok((updated, None));
+                }
+                Err(err) => {
+                    let updated = hub
+                        .fail_collab_run_media(
+                            ctx,
+                            &run_id,
+                            &err.code,
+                            &err.message,
+                            CollabMediaDeliveryStatus::RelayUnsupported,
+                            "relay.media_denied",
+                        )?
+                        .unwrap_or(prepared.run);
+                    return Ok((updated, None));
+                }
+                Ok(true) => {}
             }
             let authorized = excerpt_inputs
                 .into_iter()
@@ -2846,8 +3019,35 @@ impl DelegationEngine {
                 .map(|e| e.text)
                 .collect();
             return hub
-                .wait_relay(ctx, &prepared.run, compiled, authorized, timeout_ms)
+                .wait_relay(
+                    ctx,
+                    &prepared.run,
+                    compiled,
+                    authorized,
+                    resolved_media.summaries,
+                    timeout_ms,
+                )
                 .await;
+        }
+
+        // 3.5 Target cloud/gateway provider multimodal capability gate BEFORE dispatch (strict fail-closed)
+        if !resolved_media.connector_inputs.is_empty() {
+            if let Err(err) = crate::connectors::validate_provider_collab_attachments(
+                &prepared.permission.target_route.provider_id,
+                &resolved_media.connector_inputs,
+            ) {
+                let updated = hub
+                    .fail_collab_run_media(
+                        ctx,
+                        &run_id,
+                        &err.code,
+                        &err.message,
+                        CollabMediaDeliveryStatus::UnsupportedTarget,
+                        "collab.media_unsupported",
+                    )?
+                    .unwrap_or(prepared.run);
+                return Ok((updated, None));
+            }
         }
 
         // 4. Persist Dispatching + write `friend_collab_request` (real Bot A four-tuple) BEFORE upstream!
@@ -2889,72 +3089,86 @@ impl DelegationEngine {
                 .find_active_by_route(&ctx.tenant_id, &prepared.permission.target_route)
         };
 
-        let upstream_outcome: Result<(String, Option<String>, Vec<String>), HubError> =
-            if let Some(conn) = active_conn {
-                let is_cross = prepared.permission.target_route.account_id != ctx.account_id;
-                let opened = {
-                    let inner = hub.inner.read().unwrap();
-                    inner.vault.open_secret_for_execution(
-                        &ctx.tenant_id,
-                        &conn.connector_id,
-                        Some(&ctx.actor_id),
-                        Some(&ctx.account_id),
-                        is_cross,
-                        if is_cross {
-                            Some(&prepared.permission.target_route.account_id)
-                        } else {
-                            None
-                        },
-                    )
-                };
-                match opened {
-                    Ok((view, cfg, secret, sensitive)) => {
-                        let upstream_fut = invoke_connector_upstream_collab(
-                            &view.provider_id,
-                            &cfg,
-                            &secret,
-                            compiled.system_prefix.as_deref(),
-                            &compiled.effective_prompt,
-                            &compiled.history_turns,
-                            compiled.provider_session_id_to_send.as_deref(),
-                            hub.config.allow_loopback_connectors,
-                            timeout_ms,
-                        );
-                        tokio::select! {
-                            biased;
-                            _ = cancel_rx.changed() => {
-                                let latest = Self::current_collab_run_snapshot(hub, &tenant_id, &run_id)
-                                    .unwrap_or(prepared.run);
-                                return Ok((latest, None));
-                            }
-                            res = upstream_fut => {
-                                res.map(|o| (o.text, o.provider_session_id, sensitive))
-                            }
+        let upstream_outcome: Result<
+            (
+                String,
+                Option<String>,
+                Vec<crate::connectors::ConnectorGeneratedArtifact>,
+                Vec<String>,
+            ),
+            HubError,
+        > = if let Some(conn) = active_conn {
+            let is_cross = prepared.permission.target_route.account_id != ctx.account_id;
+            let opened = {
+                let inner = hub.inner.read().unwrap();
+                inner.vault.open_secret_for_execution(
+                    &ctx.tenant_id,
+                    &conn.connector_id,
+                    Some(&ctx.actor_id),
+                    Some(&ctx.account_id),
+                    is_cross,
+                    if is_cross {
+                        Some(&prepared.permission.target_route.account_id)
+                    } else {
+                        None
+                    },
+                )
+            };
+            match opened {
+                Ok((view, cfg, secret, sensitive)) => {
+                    let upstream_fut = invoke_connector_upstream_collab(
+                        &view.provider_id,
+                        &cfg,
+                        &secret,
+                        compiled.system_prefix.as_deref(),
+                        &compiled.effective_prompt,
+                        &compiled.history_turns,
+                        &resolved_media.connector_inputs,
+                        compiled.provider_session_id_to_send.as_deref(),
+                        hub.config.allow_loopback_connectors,
+                        timeout_ms,
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => {
+                            let latest = Self::current_collab_run_snapshot(hub, &tenant_id, &run_id)
+                                .unwrap_or(prepared.run);
+                            return Ok((latest, None));
+                        }
+                        res = upstream_fut => {
+                            res.map(|o| (o.text, o.provider_session_id, o.output_artifacts, sensitive))
                         }
                     }
-                    Err(e) => Err(e),
                 }
-            } else if hub.config.allow_synthetic_relay
-                && prepared.permission.target_locality == "cloud_bot"
-                && prepared.permission.target_online_status == "online"
-            {
-                let reply = format!(
-                    "[Synthetic Collab Relay · {} · turn={}] {}",
-                    prepared.permission.target_display_name,
-                    prepared.run.turn_index,
-                    compiled.effective_prompt.chars().take(180).collect::<String>()
-                );
-                Ok((reply, None, Vec::new()))
+                Err(e) => Err(e),
+            }
+        } else if hub.config.allow_synthetic_relay
+            && prepared.permission.target_locality == "cloud_bot"
+            && prepared.permission.target_online_status == "online"
+        {
+            let att_note = if resolved_media.summaries.is_empty() {
+                String::new()
             } else {
-                Err(HubError::new(
-                    "CONNECTOR_NOT_ENROLLED",
-                    format!(
-                        "Target cloud connector is not enrolled in Hub vault ({})",
-                        prepared.permission.target_route_key
-                    ),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                ))
+                format!(" [attachments={}]", resolved_media.summaries.len())
             };
+            let reply = format!(
+                "[Synthetic Collab Relay · {} · turn={}{}] {}",
+                prepared.permission.target_display_name,
+                prepared.run.turn_index,
+                att_note,
+                compiled.effective_prompt.chars().take(180).collect::<String>()
+            );
+            Ok((reply, None, Vec::new(), Vec::new()))
+        } else {
+            Err(HubError::new(
+                "CONNECTOR_NOT_ENROLLED",
+                format!(
+                    "Target cloud connector is not enrolled in Hub vault ({})",
+                    prepared.permission.target_route_key
+                ),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ))
+        };
 
         // Check cancellation right after upstream returns (prevents late reply race!)
         if *cancel_rx.borrow() {
@@ -2964,10 +3178,10 @@ impl DelegationEngine {
         }
 
         match upstream_outcome {
-            Ok((reply_text, next_session_id, sensitive)) => {
+            Ok((raw_reply_text, next_session_id, raw_output_artifacts, sensitive)) => {
                 if sensitive
                     .iter()
-                    .any(|s| !s.is_empty() && reply_text.contains(s))
+                    .any(|s| !s.is_empty() && raw_reply_text.contains(s))
                 {
                     let updated = hub
                         .transition_collab_run_state(
@@ -2987,6 +3201,50 @@ impl DelegationEngine {
                     return Ok((updated, None));
                 }
 
+                // Stage & verify any generated output artifacts BEFORE Synthesizing/Commit;
+                // shred immediately if cancelled/revoked or commit fails!
+                let staged_artifacts = match hub.stage_collab_output_artifacts(
+                    ctx,
+                    &prepared.run,
+                    &raw_output_artifacts,
+                    None,
+                    "remote_provider_sandbox",
+                    "remote_provider_output",
+                    None,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let updated = hub
+                            .fail_collab_run_media(
+                                ctx,
+                                &run_id,
+                                &err.code,
+                                &err.message,
+                                CollabMediaDeliveryStatus::Denied,
+                                "attachment.denied",
+                            )?
+                            .unwrap_or(prepared.run);
+                        return Ok((updated, None));
+                    }
+                };
+
+                if *cancel_rx.borrow() {
+                    hub.shred_staged_output_artifacts(&staged_artifacts);
+                    let latest = Self::current_collab_run_snapshot(hub, &tenant_id, &run_id)
+                        .unwrap_or(prepared.run);
+                    return Ok((latest, None));
+                }
+
+                let reply_text = if raw_reply_text.trim().is_empty() && !staged_artifacts.is_empty()
+                {
+                    format!(
+                        "[已生成 {} 个安全回传产物]",
+                        staged_artifacts.len()
+                    )
+                } else {
+                    raw_reply_text
+                };
+
                 // 7. WaitingReply -> Synthesizing
                 if hub
                     .transition_collab_run_state(
@@ -3004,13 +3262,23 @@ impl DelegationEngine {
                     )?
                     .is_none()
                 {
+                    hub.shred_staged_output_artifacts(&staged_artifacts);
                     let latest = Self::current_collab_run_snapshot(hub, &tenant_id, &run_id)
                         .unwrap_or(prepared.run);
                     return Ok((latest, None));
                 }
 
-                // 8. Atomic commit (re-verifies live permissions + writes Bot B reply + memory + cursor!)
-                match hub.commit_collab_run_completion(
+                let (mds, dmode) = if resolved_media.summaries.is_empty() {
+                    (Some(CollabMediaDeliveryStatus::None), None)
+                } else {
+                    (
+                        Some(CollabMediaDeliveryStatus::Forwarded),
+                        Some(CollabMediaDeliveryMode::InlineEphemeral),
+                    )
+                };
+
+                // 8. Atomic commit (re-verifies live permissions + writes Bot B reply + output artifacts + memory + cursor!)
+                match hub.commit_collab_run_completion_with_artifacts(
                     ctx,
                     &run_id,
                     &reply_text,
@@ -3018,6 +3286,9 @@ impl DelegationEngine {
                     outbound_seq,
                     next_session_id,
                     &compiled.mode_used,
+                    staged_artifacts,
+                    mds,
+                    dmode,
                 )? {
                     Some((completed_run, _updated_thread, _in_msg_id)) => {
                         Ok((completed_run, Some(reply_text)))
@@ -3030,6 +3301,19 @@ impl DelegationEngine {
                 }
             }
             Err(err) => {
+                if err.code == "PROVIDER_UNSUPPORTED_ATTACHMENT" {
+                    let updated = hub
+                        .fail_collab_run_media(
+                            ctx,
+                            &run_id,
+                            &err.code,
+                            &err.message,
+                            CollabMediaDeliveryStatus::UnsupportedTarget,
+                            "collab.media_unsupported",
+                        )?
+                        .unwrap_or(prepared.run);
+                    return Ok((updated, None));
+                }
                 let (next_state, err_code, retryable, recovery) =
                     if err.code == "UPSTREAM_TIMEOUT" {
                         (
@@ -3119,7 +3403,30 @@ impl DelegationEngine {
             ));
         }
 
-        let trimmed = input.user_prompt.trim();
+        let auth_attachments = input.authorized_attachment_ids.clone().unwrap_or_default();
+        let auth_artifacts_pre = input.authorized_artifact_ids.clone().unwrap_or_default();
+        if input.isolated_run == Some(true)
+            && (!auth_attachments.is_empty() || !auth_artifacts_pre.is_empty())
+        {
+            return Err(HubError::new(
+                "ISOLATED_RUN_ATTACHMENT_FORBIDDEN",
+                "Isolated collaboration runs are forbidden from reading conversation attachments",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+
+        let trimmed_raw = input.user_prompt.trim();
+        let trimmed = if trimmed_raw.is_empty()
+            && !auth_attachments.is_empty()
+            && input
+                .explicit_target_routes
+                .as_ref()
+                .is_some_and(|v| !v.is_empty())
+        {
+            "Please inspect the authorized attachment(s)."
+        } else {
+            trimmed_raw
+        };
         if trimmed.is_empty() {
             return Ok(AutonomousFriendDmResult {
                 triggered: false,
@@ -3362,7 +3669,18 @@ impl DelegationEngine {
             };
 
             if single_target {
-                crate::availability::require_isolation(&target_route.provider_id)?;
+                if let Err(err) = crate::availability::require_isolation(&target_route.provider_id) {
+                    return Err(HubError::with_details(
+                        &err.code,
+                        err.message,
+                        err.status,
+                        json!({
+                            "runState": "failed",
+                            "retryable": false,
+                            "mediaDeliveryStatus": "unsupported_target"
+                        }),
+                    ));
+                }
             }
             match hub.preflight_collab_run_submission(
                 ctx,
@@ -3377,6 +3695,7 @@ impl DelegationEngine {
                 &prompt_for_friend,
                 &auth_excerpts,
                 &auth_artifacts,
+                &auth_attachments,
             ) {
                 Ok(PreflightCollabSubmission::Deduplicated {
                     run,
@@ -3384,6 +3703,7 @@ impl DelegationEngine {
                     permission,
                 }) => {
                     // Deduplicated replay bypasses chain guard & does NOT record another hop!
+                    let fwd = run.forwarded_attachments.clone();
                     preflight_actions.push(PreflightAction::Deduplicated {
                         task_id,
                         prepared: PreparedCollabRun {
@@ -3395,6 +3715,8 @@ impl DelegationEngine {
                             excerpts: excerpts_val.clone(),
                             authorized_excerpt_ids: auth_excerpts.clone(),
                             authorized_artifact_ids: auth_artifacts.clone(),
+                            authorized_attachment_ids: auth_attachments.clone(),
+                            forwarded_attachments: fwd,
                         },
                     });
                 }
@@ -3568,6 +3890,7 @@ impl DelegationEngine {
                         excerpts_val.clone(),
                         auth_excerpts.clone(),
                         auth_artifacts.clone(),
+                        auth_attachments.clone(),
                         input.default_timeout_ms,
                         None,
                     ) {
@@ -3686,6 +4009,12 @@ impl DelegationEngine {
                             status_code: Some(202),
                             error_code: run_snap.error_code.clone(),
                             raw_response: run_snap.reply_summary.clone(),
+                            forwarded_attachment_count: run_snap.forwarded_attachment_count,
+                            forwarded_attachments: run_snap.forwarded_attachments.clone(),
+                            output_artifact_count: run_snap.output_artifact_count,
+                            output_artifacts: run_snap.output_artifacts.clone(),
+                            media_delivery_status: run_snap.media_delivery_status,
+                            unsupported_media_reason: run_snap.unsupported_media_reason.clone(),
                         });
                         collab_runs_out.push(run_snap);
                     }
@@ -3713,6 +4042,12 @@ impl DelegationEngine {
                             status_code: Some(err.status.as_u16()),
                             error_code: Some(err.code),
                             raw_response: None,
+                            forwarded_attachment_count: None,
+                            forwarded_attachments: Vec::new(),
+                            output_artifact_count: None,
+                            output_artifacts: Vec::new(),
+                            media_delivery_status: Some(CollabMediaDeliveryStatus::Denied),
+                            unsupported_media_reason: Some(err.message),
                         });
                     }
                 }
@@ -3819,6 +4154,12 @@ impl DelegationEngine {
                     status_code,
                     error_code: run_snap.error_code.clone(),
                     raw_response: reply_text.clone(),
+                    forwarded_attachment_count: run_snap.forwarded_attachment_count,
+                    forwarded_attachments: run_snap.forwarded_attachments.clone(),
+                    output_artifact_count: run_snap.output_artifact_count,
+                    output_artifacts: run_snap.output_artifacts.clone(),
+                    media_delivery_status: run_snap.media_delivery_status,
+                    unsupported_media_reason: run_snap.unsupported_media_reason.clone(),
                 };
                 let t_snap = ParallelTaskSnapshot {
                     run_id: Some(run_snap.run_id.clone()),
@@ -3910,6 +4251,12 @@ impl DelegationEngine {
                     status_code: Some(err.status.as_u16()),
                     error_code: Some(err.code.clone()),
                     raw_response: None,
+                    forwarded_attachment_count: None,
+                    forwarded_attachments: Vec::new(),
+                    output_artifact_count: None,
+                    output_artifacts: Vec::new(),
+                    media_delivery_status: Some(CollabMediaDeliveryStatus::Denied),
+                    unsupported_media_reason: Some(err.message.clone()),
                 };
                 let t_snap = ParallelTaskSnapshot {
                     run_id: None,
@@ -3970,6 +4317,59 @@ impl DelegationEngine {
                 batch_tasks.push(t_snap);
                 if let Some(r) = run_opt {
                     collab_runs_out.push(r);
+                }
+            }
+
+            // Fail-closed HTTP propagation for single-target media/security rejection (`RHEA-731` §2.3 / §3):
+            // Persisted run already recorded `state = "failed"`, `retryable = false`, `mediaDeliveryStatus`,
+            // and emitted WS event; return the exact HTTP status & errorCode so Bot A never paraphrases or fakes success.
+            if single_target {
+                if let Some(run) = collab_runs_out.first() {
+                    if run.state == FriendCollabRunState::Failed {
+                        if let Some(code) = run.error_code.as_deref() {
+                            let fail_status = match code {
+                                "PROVIDER_UNSUPPORTED_ATTACHMENT"
+                                | "RELAY_MEDIA_CAPABILITY_UNSUPPORTED"
+                                | "MIME_MISMATCH"
+                                | "UNSUPPORTED_MEDIA_TYPE" => Some(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+                                "ATTACHMENT_SHREDDED" => Some(StatusCode::NOT_FOUND),
+                                "SECRET_REJECTED" => Some(StatusCode::UNPROCESSABLE_ENTITY),
+                                "ATTACHMENT_TOO_LARGE"
+                                | "COLLAB_ATTACHMENT_BUDGET_EXCEEDED"
+                                | "OUTPUT_ARTIFACT_TOO_LARGE" => Some(StatusCode::PAYLOAD_TOO_LARGE),
+                                "ISOLATED_RUN_ATTACHMENT_FORBIDDEN"
+                                | "ATTACHMENT_UNAUTHORIZED"
+                                | "RELAY_OUTBOUND_ARTIFACT_FORBIDDEN"
+                                | "TARGET_NO_ISOLATED_SESSION" => Some(StatusCode::FORBIDDEN),
+                                "TOO_MANY_ATTACHMENTS"
+                                | "TOO_MANY_ARTIFACTS"
+                                | "TOO_MANY_OUTPUT_ARTIFACTS"
+                                | "INVALID_ATTACHMENT_ID"
+                                | "INVALID_ARTIFACT_ID" => Some(StatusCode::BAD_REQUEST),
+                                "ATTACHMENT_INTEGRITY_MISMATCH" => {
+                                    Some(StatusCode::INTERNAL_SERVER_ERROR)
+                                }
+                                _ => None,
+                            };
+                            if let Some(st) = fail_status {
+                                return Err(HubError::with_details(
+                                    code,
+                                    run.error_message
+                                        .clone()
+                                        .unwrap_or_else(|| code.to_string()),
+                                    st,
+                                    json!({
+                                        "runId": run.run_id,
+                                        "collabThreadId": run.collab_thread_id,
+                                        "runState": run.state.as_str(),
+                                        "retryable": run.retryable,
+                                        "mediaDeliveryStatus": run.media_delivery_status.map(|s| s.as_str()),
+                                        "unsupportedMediaReason": run.unsupported_media_reason
+                                    }),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4034,9 +4434,46 @@ impl DelegationEngine {
                 "{} ({} · {})",
                 t.target_display_name, t.target_provider_id, t.target_account_alias
             );
+            let matched_run = t
+                .run_id
+                .as_deref()
+                .and_then(|rid| collab_runs_out.iter().find(|r| r.run_id == rid));
             if t.status == "completed" {
+                let mut media_suffix = String::new();
+                if let Some(r) = matched_run {
+                    if r.forwarded_attachment_count.unwrap_or(0) > 0 {
+                        media_suffix.push_str(&format!(
+                            "\n[Media Audit] {} directly inspected {} authorized attachment(s).",
+                            t.target_display_name,
+                            r.forwarded_attachment_count.unwrap_or(0)
+                        ));
+                    }
+                    if !r.output_artifacts.is_empty() {
+                        let art_desc: Vec<String> = r
+                            .output_artifacts
+                            .iter()
+                            .map(|a| {
+                                format!(
+                                    "{} ({}, {}, {} bytes)",
+                                    a.name,
+                                    a.artifact_id.as_deref().unwrap_or("artifact"),
+                                    a.mime_type,
+                                    a.size_bytes
+                                )
+                            })
+                            .collect();
+                        media_suffix.push_str(&format!(
+                            "\n[Returned Output Artifacts] {}",
+                            art_desc.join("; ")
+                        ));
+                    }
+                }
                 if let Some(ref raw) = t.raw_response {
-                    framed_lines.push(Self::frame_untrusted_reply(&label, raw));
+                    framed_lines.push(format!(
+                        "{}{}",
+                        Self::frame_untrusted_reply(&label, raw),
+                        media_suffix
+                    ));
                 }
             } else if t.status == "node_offline" {
                 let web_hint = t
@@ -4987,10 +5424,25 @@ pub fn parse_structured_friend_dm_directive(
         .filter(|s| !s.is_empty())?
         .to_string();
 
+    let attachment_ids: Option<Vec<String>> = obj
+        .get("attachmentIds")
+        .or_else(|| obj.get("authorizedAttachmentIds"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(String::from)
+                .collect()
+        });
+
     if targets.is_empty() {
         return None;
     }
-    Some(StructuredFriendDmDirective { targets, question })
+    Some(StructuredFriendDmDirective {
+        targets,
+        question,
+        attachment_ids,
+    })
 }
 
 /// Resolves structured directive target strings strictly against authorized visible friends.

@@ -4,7 +4,7 @@
 
 use crate::availability::resolve_hub_bot_availability;
 use crate::connectors::{
-    fetch_t1_provider_models, get_catalog_entry, invoke_connector_upstream_full,
+    fetch_t1_provider_models, get_catalog_entry,
     invoke_connector_upstream_multimodal_with_session, list_connector_catalog,
     probe_connector_upstream, sanitize_upstream_error, CloudConnectorTestResult, ConnectorRunChunk,
     EnrollConnectorInput, FetchProviderModelsInput, UpdateConnectorConfigInput,
@@ -25,9 +25,10 @@ use crate::hub_state::connector_dedup::{
 };
 use crate::hub_state::{CookieTransportSpec, HubEngine, WsOutgoingSignal};
 use crate::models::{
-    AuthorizedNodeWorkspace, BotRouteTuple, ConnectorRunDedupState, DeviceGrantView,
-    InternalBotAuthor, MessageVisibility, OfflineQueueReplayItem, RefreshTransport, RequestContext,
-    WorkspaceOriginMetadata,
+    compute_effective_collab_idempotency_key, AuthorizedNodeWorkspace, BotRouteTuple,
+    CollabMediaRefSummary, ConnectorAttachmentInput, ConnectorRunDedupState, DeviceGrantView,
+    InternalBotAuthor, MessageVisibility, OfflineQueueReplayItem, RefreshTransport,
+    RelayMediaCapabilities, RequestContext, WorkspaceOriginMetadata,
 };
 use crate::security::{
     assert_no_auth_payload_secrets, assert_no_local_credential_upload, assert_no_url_query_token,
@@ -314,6 +315,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/hub/v1/nodes/{node}/collab-jobs/{lease}/complete",
             post(handle_relay),
         )
+        .route(
+            "/api/hub/v1/nodes/{node}/collab-jobs/{lease}/attachments/{attachment_id}",
+            get(handle_relay_fetch_attachment),
+        )
         // Trust Zone 2B Cloud Connectors & Runs
         .route(
             "/api/hub/v1/connectors/catalog",
@@ -364,6 +369,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/hub/v1/friends/autonomous-dm",
+            post(handle_friends_autonomous_dm),
+        )
+        .route(
+            "/api/hub/v1/delegations/autonomous-friend-dm",
             post(handle_friends_autonomous_dm),
         )
         .route(
@@ -4062,6 +4071,55 @@ async fn handle_relay(
     }
 }
 
+async fn handle_relay_fetch_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((node, lease, attachment_id)): Path<(String, String, String)>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let grant_id = header_str(&headers, "x-botark-relay-grant")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HubError::new(
+                "RELAY_GRANT_INVALID",
+                "Missing X-BotArk-Relay-Grant header",
+                StatusCode::FORBIDDEN,
+            )
+        })?;
+    let (bytes, sniffed_mime, sha256) = state.hub.fetch_relay_attachment_with_grant(
+        &ctx,
+        &node,
+        &lease,
+        &attachment_id,
+        grant_id,
+    )?;
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::from(bytes))
+        .unwrap();
+    let h = resp.headers_mut();
+    if let Ok(ct) = HeaderValue::from_str(&sniffed_mime) {
+        h.insert(header::CONTENT_TYPE, ct);
+    }
+    h.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    h.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if let Ok(sha_val) = HeaderValue::from_str(&sha256) {
+        h.insert(HeaderName::from_static("x-botark-attachment-sha256"), sha_val);
+    }
+    Ok(resp)
+}
+
 async fn handle_report_node(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4095,7 +4153,14 @@ async fn handle_report_node(
                 })?,
             ),
         };
-    let node = state.hub.report_execution_node_status_with_workspaces(
+    let relay_media_capabilities: Option<RelayMediaCapabilities> =
+        match obj.get("relayMediaCapabilities") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| {
+                HubError::invalid_input("relayMediaCapabilities must be a valid object")
+            })?),
+        };
+    let node = state.hub.report_execution_node_status_full(
         &ctx,
         obj.get("nodeId").and_then(|v| v.as_str()).unwrap_or(""),
         obj.get("displayName")
@@ -4108,6 +4173,7 @@ async fn handle_report_node(
             .and_then(|v| v.as_str())
             .map(String::from),
         authorized_workspaces,
+        relay_media_capabilities,
     )?;
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "node": node })))
 }
@@ -4857,6 +4923,10 @@ async fn handle_connector_run(
         None
     };
 
+    let run_attachment_ids: Vec<String> = run_attachments
+        .iter()
+        .map(|a| a.attachment_id.clone())
+        .collect();
     let body_request_id_idem = obj
         .get("requestId")
         .and_then(|v| v.as_str())
@@ -4868,11 +4938,17 @@ async fn handle_connector_run(
     } else if let Some(ref ik) = explicit_idem_key {
         Some(ik.clone())
     } else if let Some(tid) = trigger_message_id {
+        let base_idem = compute_effective_collab_idempotency_key(
+            None,
+            tid,
+            &run_attachment_ids,
+            &[],
+        )?;
         let attempt_no = leader_ticket.as_ref().map(|t| t.attempt_count).unwrap_or(1);
         if attempt_no > 1 {
-            Some(format!("event_msg:{}:retry:{}", tid, attempt_no))
+            Some(format!("{}:retry:{}", base_idem, attempt_no))
         } else {
-            Some(format!("event_msg:{}", tid))
+            Some(base_idem)
         }
     } else {
         body_request_id_idem
@@ -5081,6 +5157,7 @@ async fn handle_connector_run(
             // and single-hop `[[BOTARK_FRIEND_DM]]` loopback for normal 1:1 DMs and group chats
             // (RHEA-668 / RHEA-675 / RHEA-709).
             let mut friend_dm_summary: Option<Value> = None;
+            let mut collab_output_artifact_att_ids: Vec<String> = Vec::new();
             let base_system_instruction_without_friend_dir = cfg.system_instruction.clone();
             let mut visible_friends_for_loopback: Vec<Value> = Vec::new();
             let mut loopback_directive_enabled = false;
@@ -5129,6 +5206,9 @@ async fn handle_connector_run(
                             excerpts: None,
                             authorized_excerpt_ids: None,
                             authorized_artifact_ids: None,
+                            authorized_attachment_ids: (!run_attachment_ids.is_empty())
+                                .then_some(run_attachment_ids.clone()),
+                            isolated_run: Some(isolated_run),
                             includes_full_history: Some(false),
                             async_mode: Some(false),
                             conversation_kind: Some(conv_snap.conversation.kind.clone()),
@@ -5136,6 +5216,15 @@ async fn handle_connector_run(
                     )
                     .await?;
                 if cand.triggered {
+                    for run in &cand.collab_runs {
+                        for art in &run.output_artifacts {
+                            if let Some(ref aid) = art.attachment_id {
+                                if !collab_output_artifact_att_ids.contains(aid) {
+                                    collab_output_artifact_att_ids.push(aid.clone());
+                                }
+                            }
+                        }
+                    }
                     if let Some(ref synth) = cand.synthesis_prompt_block {
                         effective_prompt = format!("{}\n\n{}", effective_prompt, synth);
                     }
@@ -5150,6 +5239,9 @@ async fn handle_connector_run(
                             "topicKey": first_ex.and_then(|e| e.topic_key.clone()),
                             "turnIndex": first_ex.and_then(|e| e.turn_index),
                             "deduplicated": cand.deduplicated,
+                            "forwardedAttachmentCount": first_ex.and_then(|e| e.forwarded_attachment_count),
+                            "outputArtifactCount": first_ex.and_then(|e| e.output_artifact_count),
+                            "mediaDeliveryStatus": first_ex.and_then(|e| e.media_delivery_status),
                             "friendDmExchanges": cand.friend_dm_exchanges
                         }));
                     }
@@ -5299,12 +5391,34 @@ async fn handle_connector_run(
             // and Bot A explicitly emitted a `[[BOTARK_FRIEND_DM]]` directive for authorized friends
             if loopback_directive_enabled {
                 if let Some(directive) = parse_structured_friend_dm_directive(&outcome.text) {
+                    // Fail-closed privilege escalation check (`RHEA-731` §1.2 / neg_20):
+                    // Any attachmentIds named in Bot A's directive MUST be a strict subset of this turn's `run_attachment_ids`.
+                    let loopback_attachment_ids: Option<Vec<String>> =
+                        if let Some(ref req_ids) = directive.attachment_ids {
+                            for id in req_ids {
+                                if !run_attachment_ids.iter().any(|allowed| allowed == id) {
+                                    return Err(HubError::new(
+                                        "ATTACHMENT_UNAUTHORIZED",
+                                        format!(
+                                            "Loopback directive requested attachment \"{}\" outside current turn's authorized set",
+                                            id
+                                        ),
+                                        StatusCode::FORBIDDEN,
+                                    ));
+                                }
+                            }
+                            (!req_ids.is_empty()).then_some(req_ids.clone())
+                        } else {
+                            (!run_attachment_ids.is_empty()).then_some(run_attachment_ids.clone())
+                        };
+
                     let (matched_routes, ambiguous_names, _unmatched) =
                         resolve_authorized_directive_targets(
                             &directive.targets,
                             &visible_friends_for_loopback,
                         );
-                    let loopback_prompt = if !matched_routes.is_empty() {
+                    let mut loopback_output_artifacts: Vec<CollabMediaRefSummary> = Vec::new();
+                    let mut loopback_prompt = if !matched_routes.is_empty() {
                         let loopback_res = task_state
                             .delegation
                             .execute_autonomous_friend_dm_turn(
@@ -5329,6 +5443,8 @@ async fn handle_connector_run(
                                     excerpts: None,
                                     authorized_excerpt_ids: None,
                                     authorized_artifact_ids: None,
+                                    authorized_attachment_ids: loopback_attachment_ids,
+                                    isolated_run: Some(isolated_run),
                                     includes_full_history: Some(false),
                                     async_mode: Some(false),
                                     conversation_kind: Some(conv_snap.conversation.kind.clone()),
@@ -5336,6 +5452,16 @@ async fn handle_connector_run(
                             )
                             .await?;
                         if loopback_res.triggered {
+                            for run in &loopback_res.collab_runs {
+                                for art in &run.output_artifacts {
+                                    loopback_output_artifacts.push(art.clone());
+                                    if let Some(ref aid) = art.attachment_id {
+                                        if !collab_output_artifact_att_ids.contains(aid) {
+                                            collab_output_artifact_att_ids.push(aid.clone());
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(ref batch) = loopback_res.batch {
                                 let first_ex = loopback_res.friend_dm_exchanges.first();
                                 friend_dm_summary = Some(json!({
@@ -5347,6 +5473,9 @@ async fn handle_connector_run(
                                     "topicKey": first_ex.and_then(|e| e.topic_key.clone()),
                                     "turnIndex": first_ex.and_then(|e| e.turn_index),
                                     "deduplicated": loopback_res.deduplicated,
+                                    "forwardedAttachmentCount": first_ex.and_then(|e| e.forwarded_attachment_count),
+                                    "outputArtifactCount": first_ex.and_then(|e| e.output_artifact_count),
+                                    "mediaDeliveryStatus": first_ex.and_then(|e| e.media_delivery_status),
                                     "friendDmExchanges": loopback_res.friend_dm_exchanges
                                 }));
                             }
@@ -5380,15 +5509,66 @@ async fn handle_connector_run(
                         )
                     };
 
-                    // Strictly single-hop: strip friend directory instructions on synthesis pass
+                    // Build Bot A loopback synthesis multimodal attachment list:
+                    // preserve current turn's `run_attachments` + any Bot B returned artifacts
+                    // supported by Bot A's provider (respecting `isolatedRun` and 32 MiB budget).
+                    let mut synthesis_attachments: Vec<ConnectorAttachmentInput> = if isolated_run {
+                        Vec::new()
+                    } else {
+                        run_attachments.clone()
+                    };
+                    if !isolated_run && !loopback_output_artifacts.is_empty() {
+                        let mut synth_bytes: usize =
+                            synthesis_attachments.iter().map(|a| a.size_bytes).sum();
+                        let mut unsupported_for_bot_a: Vec<String> = Vec::new();
+                        for art in &loopback_output_artifacts {
+                            let Some(ref aid) = art.attachment_id else {
+                                continue;
+                            };
+                            if let Ok(att_in) = task_state
+                                .hub
+                                .read_collab_artifact_for_synthesis(&task_ctx, &task_conv_id, aid)
+                            {
+                                let within_budget = synth_bytes.saturating_add(att_in.size_bytes)
+                                    <= crate::hub_state::MAX_COLLAB_AGGREGATE_BYTES;
+                                let supported_by_a = crate::connectors::validate_provider_collab_attachments(
+                                    &task_view.provider_id,
+                                    std::slice::from_ref(&att_in),
+                                )
+                                .is_ok();
+                                if within_budget && supported_by_a {
+                                    synth_bytes = synth_bytes.saturating_add(att_in.size_bytes);
+                                    synthesis_attachments.push(att_in);
+                                } else {
+                                    unsupported_for_bot_a.push(format!(
+                                        "{} ({}, {} bytes)",
+                                        art.name, art.mime_type, art.size_bytes
+                                    ));
+                                }
+                            }
+                        }
+                        if !unsupported_for_bot_a.is_empty() {
+                            loopback_prompt = format!(
+                                "{}\n\n[回传产物引用元数据] 好友已生成以下产物并安全附着至本会话供用户查看（当前综合模型未直接读取其字节，请勿编造内容）：{}",
+                                loopback_prompt,
+                                unsupported_for_bot_a.join("、")
+                            );
+                        }
+                    }
+
+                    // Strictly single-hop: strip friend directory instructions on synthesis pass,
+                    // and use multimodal invocation so Bot A retains authorized attachments & artifacts.
                     cfg.system_instruction = base_system_instruction_without_friend_dir;
-                    outcome = match invoke_connector_upstream_full(
+                    outcome = match invoke_connector_upstream_multimodal_with_session(
                         &task_view.provider_id,
                         &cfg,
                         &secret,
                         &loopback_prompt,
                         &history_pairs,
+                        &synthesis_attachments,
                         isolated_run,
+                        None,
+                        None,
                         task_state.hub.config.allow_loopback_connectors,
                         30_000,
                     )
@@ -5469,10 +5649,12 @@ async fn handle_connector_run(
                 &task_view.connector_id,
             )?;
 
-            let (msg, _, _) = task_state.hub.post_bot_message(
+            let (msg, _, _) = task_state.hub.post_bot_message_with_attachments(
                 &task_ctx,
                 &task_conv_id,
                 &final_text,
+                (!collab_output_artifact_att_ids.is_empty())
+                    .then_some(collab_output_artifact_att_ids.clone()),
                 Some(&completion_meta),
                 None,
                 &task_bot_author,
@@ -5923,20 +6105,43 @@ async fn handle_friends_autonomous_dm(
             HubError::invalid_input("callerRoute, sourceConversationId, and userPrompt are required")
         })?
         .to_string();
-    let user_prompt = obj
+    let authorized_attachment_ids: Option<Vec<String>> = match obj.get("authorizedAttachmentIds") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value::<Vec<String>>(v.clone()).map_err(|_| {
+                HubError::new(
+                    "INVALID_ATTACHMENT_ID",
+                    "authorizedAttachmentIds must be an array of attachment ID strings",
+                    StatusCode::BAD_REQUEST,
+                )
+            })?,
+        ),
+    };
+    let explicit_target_routes: Option<Vec<BotRouteTuple>> = obj
+        .get("explicitTargetRoutes")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let user_prompt_raw = obj
         .get("userPrompt")
         .or_else(|| obj.get("prompt"))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            HubError::invalid_input("callerRoute, sourceConversationId, and userPrompt are required")
-        })?
-        .to_string();
+        .unwrap_or("");
+    let user_prompt = if !user_prompt_raw.is_empty() {
+        user_prompt_raw.to_string()
+    } else if authorized_attachment_ids
+        .as_ref()
+        .is_some_and(|v| !v.is_empty())
+        && explicit_target_routes
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+    {
+        "Please inspect the authorized attachment(s).".to_string()
+    } else {
+        return Err(HubError::invalid_input(
+            "callerRoute, sourceConversationId, and userPrompt are required",
+        ));
+    };
 
-    let explicit_target_routes = obj
-        .get("explicitTargetRoutes")
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
     let trace = obj
         .get("trace")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -5993,6 +6198,8 @@ async fn handle_friends_autonomous_dm(
         excerpts,
         authorized_excerpt_ids,
         authorized_artifact_ids,
+        authorized_attachment_ids,
+        isolated_run: obj.get("isolatedRun").and_then(|v| v.as_bool()),
         includes_full_history: obj.get("includesFullHistory").and_then(|v| v.as_bool()),
         async_mode: obj.get("asyncMode").and_then(|v| v.as_bool()),
         conversation_kind: None,
