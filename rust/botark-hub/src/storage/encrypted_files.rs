@@ -200,7 +200,19 @@ impl StorageBackend for EncryptedFileStorageBackend {
         self.load_encrypted(FILE_USERS_STATE, self.master_key.as_str())
     }
 
+    fn backup_users_v1(&self) -> HubResult<()> {
+        let bytes = fs::read(self.dir_path.join(FILE_USERS_STATE))
+            .map_err(|e| HubError::internal(e.to_string()))?;
+        write_atomic_0600(
+            &self
+                .dir_path
+                .join(format!("users-state.v1.{}.bak", crate::crypto::now_ms())),
+            &bytes,
+        )
+    }
+
     fn save_users_state(&self, snapshot: &UserAuthStateSnapshot) -> HubResult<()> {
+        snapshot.validate_ownership()?;
         self.save_encrypted(FILE_USERS_STATE, snapshot, self.master_key.as_str())
     }
 

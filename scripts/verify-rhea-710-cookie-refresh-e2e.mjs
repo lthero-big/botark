@@ -309,10 +309,18 @@ async function apiJson(url, { method = 'GET', headers = {}, body } = {}) {
 }
 
 async function registerBobUser(hub) {
+  const admin = await jsonLoginDirect(hub, ALICE_USER, ALICE_PASS, 'Invite issuer')
+  const invite = await apiJson(`${hub.baseUrl}/api/hub/v1/admin/invites`, {
+    method: 'POST',
+    headers: replayHeaders({ Authorization: `Bearer ${admin.accessToken}` }),
+    body: { maxUses: 1 }
+  })
+  assert.equal(invite.status, 201)
   const res = await apiJson(`${hub.baseUrl}/api/hub/v1/auth/register`, {
     method: 'POST',
-    headers: replayHeaders({ Authorization: `Bearer ${hub.bootstrapToken}` }),
+    headers: replayHeaders(),
     body: {
+      inviteToken: invite.json.inviteToken,
       username: BOB_USER,
       password: BOB_PASS,
       displayName: 'Bob E2E',

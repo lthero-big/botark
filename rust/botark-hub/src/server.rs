@@ -74,7 +74,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hub/v1/stats", get(handle_auth_stats))
         .route("/api/hub/v1/config/events", get(handle_pull_config_events))
         // User Auth & Device Governance
-        .route("/api/hub/v1/auth/register", post(handle_auth_register))
+        .route("/api/hub/v1/auth/register", post(handle_registration))
+        .route("/api/hub/v1/auth/bootstrap", post(handle_registration))
+        .route("/api/hub/v1/auth/methods", get(handle_methods))
+        .route(
+            "/api/hub/v1/auth/password/change",
+            post(handle_change_password),
+        )
+        .route(
+            "/api/hub/v1/auth/pairing/challenges",
+            post(handle_self_pairing),
+        )
+        .route(
+            "/api/hub/v1/admin/{*path}",
+            get(handle_admin)
+                .post(handle_admin)
+                .patch(handle_admin)
+                .delete(handle_admin),
+        )
         .route("/api/hub/v1/auth/login", post(handle_auth_login))
         .route("/api/hub/v1/auth/refresh", post(handle_auth_refresh))
         .route("/api/hub/v1/auth/me", get(handle_auth_me))
@@ -947,41 +964,105 @@ async fn handle_pull_config_events(
     Ok(json_ok(StatusCode::OK, val))
 }
 
-async fn handle_auth_register(
+async fn handle_methods(State(state): State<AppState>) -> Response {
+    json_ok(
+        StatusCode::OK,
+        json!({"ok":true,"selfRegistrationEnabled":false,"registrationPolicy":state.hub.inner.read().unwrap().users_state.registration_policy,"oauthProviders":[]}),
+    )
+}
+fn replay(hub: &HubEngine, headers: &HeaderMap, key: &str) -> HubResult<()> {
+    hub.verify_auth_replay(
+        key,
+        header_str(headers, "x-hub-timestamp"),
+        header_str(headers, "x-hub-nonce"),
+    )
+}
+async fn handle_registration(
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    replay(&state.hub, &headers, "auth:register")?;
+    let b = parse_json_object(body)?;
+    assert_no_auth_payload_secrets(&b, false)?;
+    let user = state
+        .hub
+        .register_governed(&b, uri.path().ends_with("/bootstrap"))?;
+    Ok(json_ok(StatusCode::CREATED, json!({"ok":true,"user":user})))
+}
+async fn handle_admin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, c) = state
+        .hub
+        .authenticate_device_token(&parse_bearer_token(&headers)?, None)?;
+    if method != Method::GET {
+        state
+            .hub
+            .require_admin(&mut state.hub.inner.write().unwrap(), &c)?;
+        replay(&state.hub, &headers, &format!("admin:{}", c.device_id))?;
+    }
+    let b = parse_json_object(body)?;
+    let out = state.hub.admin_request(
+        &c,
+        method.as_str(),
+        &path,
+        &b,
+        q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0),
+        q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50),
+    )?;
+    Ok(json_ok(
+        if method == Method::POST && matches!(path.as_str(), "users" | "invites") {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        out,
+    ))
+}
+async fn handle_change_password(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
-    if !state.hub.config.allow_self_registration {
-        let bearer = parse_bearer_token(&headers)?;
-        if !safe_equal_str(&bearer, &state.hub.config.bootstrap_token) {
-            return Err(HubError::unauthorized("Authentication failed"));
-        }
-    }
-    state.hub.verify_auth_replay(
-        "auth:register",
-        header_str(&headers, "x-hub-timestamp"),
-        header_str(&headers, "x-hub-nonce"),
-    )?;
-    let obj = parse_json_object(body)?;
-    assert_no_auth_payload_secrets(&obj, false)?;
-    let role = if obj.get("role").and_then(|v| v.as_str()) == Some("admin")
-        && !state.hub.config.allow_self_registration
-    {
-        Some("admin")
-    } else {
-        Some("user")
+    let (_, c) = state
+        .hub
+        .authenticate_session(&parse_bearer_token(&headers)?, None, true)?;
+    replay(&state.hub, &headers, &format!("password:{}", c.device_id))?;
+    Ok(json_ok(
+        StatusCode::OK,
+        state.hub.change_password(&c, &parse_json_object(body)?)?,
+    ))
+}
+async fn handle_self_pairing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (d, c) = auth_device(&state.hub, &headers, "device:manage")?;
+    replay(&state.hub, &headers, &format!("pair:{}", c.device_id))?;
+    let b = parse_json_object(body)?;
+    let scopes: Vec<String> = match b.get("allowedScopes") {
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|_| HubError::invalid_input("Invalid scopes"))?,
+        None => d.scopes,
     };
-    let user = state.hub.create_user(
-        obj.get("username").and_then(|v| v.as_str()).unwrap_or(""),
-        obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
-        obj.get("displayName").and_then(|v| v.as_str()),
-        obj.get("tenantId").and_then(|v| v.as_str()),
-        obj.get("accountId").and_then(|v| v.as_str()),
-        obj.get("userId").and_then(|v| v.as_str()),
-        role,
+    let ch = state.hub.issue_owned_challenge(
+        &c,
+        scopes,
+        b["boundPeerId"].as_str(),
+        b["ttlMs"].as_i64(),
     )?;
-    Ok(json_ok(StatusCode::CREATED, json!({ "ok": true, "user": user })))
+    Ok(json_ok(
+        StatusCode::CREATED,
+        json!({"ok":true,"challenge":ch}),
+    ))
 }
 
 async fn handle_auth_login(
@@ -1027,7 +1108,10 @@ async fn handle_auth_login(
             };
             let session = state.hub.authenticate_password_and_login_cookie(
                 &client_ip,
-                obj.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("username")
+                    .or_else(|| obj.get("email"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
                 obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
                 obj.get("tenantId").and_then(|v| v.as_str()),
                 obj.get("deviceName").and_then(|v| v.as_str()),
@@ -1068,7 +1152,10 @@ async fn handle_auth_login(
             )?;
             let (user, issued) = state.hub.authenticate_password_and_login(
                 &client_ip,
-                obj.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("username")
+                    .or_else(|| obj.get("email"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
                 obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
                 obj.get("tenantId").and_then(|v| v.as_str()),
                 obj.get("deviceName").and_then(|v| v.as_str()),
@@ -1435,17 +1522,13 @@ async fn handle_auth_revoke_device(
         header_str(&headers, "x-hub-timestamp"),
         header_str(&headers, "x-hub-nonce"),
     )?;
-    let obj = parse_json_object(body)?;
-    let forbid_self = obj
-        .get("forbidSelf")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    parse_json_object(body)?;
     let revoked = state.hub.revoke_device(
         &current.owner_id,
         &device_id,
         &current.device_id,
         &current.tenant_id,
-        forbid_self,
+        true,
     )?;
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "device": revoked })))
 }
@@ -1478,7 +1561,10 @@ async fn handle_auth_logout(
     headers: HeaderMap,
 ) -> HubResult<Response> {
     let scheme = resolve_auth_scheme(&state.hub, &headers, peer.ip(), "/api/hub/v1/auth/logout")?;
-    let (current, _) = auth_device(&state.hub, &headers, "sync:read")?;
+    let (current, _) =
+        state
+            .hub
+            .authenticate_session(&parse_bearer_token(&headers)?, None, true)?;
     state.hub.verify_auth_replay(
         &format!("auth-dev:{}", current.device_id),
         header_str(&headers, "x-hub-timestamp"),
@@ -1763,7 +1849,7 @@ async fn handle_device_revoke(
         &device_id,
         &current.device_id,
         &current.tenant_id,
-        false,
+        true,
     )?;
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "device": revoked })))
 }
@@ -3126,8 +3212,16 @@ async fn handle_list_audit(
     headers: HeaderMap,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
-    let entries = state.hub.list_audit_entries(Some(&ctx.tenant_id));
-    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "entries": entries })))
+    let entries: Vec<_> = state
+        .hub
+        .list_audit_entries(Some(&ctx.tenant_id))
+        .into_iter()
+        .filter(|e| e.actor_id.as_ref() == Some(&ctx.actor_id))
+        .collect();
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "entries": entries }),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -6196,6 +6290,8 @@ async fn handle_issue_friend_mcp_token(
         .map_err(|e| HubError::invalid_input(format!("Invalid allowedTargetRouteKeys: {}", e)))?;
     let ttl_ms = obj.get("ttlMs").and_then(|v| v.as_i64());
 
+    let principals = state.hub.inner.read().unwrap();
+    HubEngine::ensure_device_active_locked(&principals, &ctx.tenant_id, &ctx.device_id, true)?;
     let issued = state.hub.friend_mcp_tokens.issue_token(
         ctx,
         caller_route,
@@ -6291,6 +6387,8 @@ async fn handle_grok_routine_register_callback_cred(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let principals = state.hub.inner.read().unwrap();
+    HubEngine::ensure_device_active_locked(&principals, &ctx.tenant_id, &ctx.device_id, true)?;
     state.hub.grok_routine.register_callback_credential_owned(
         crate::grok_routine::McpCallbackCredentialInput {
             token_id: token_id.clone(),

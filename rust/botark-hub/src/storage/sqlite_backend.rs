@@ -106,6 +106,31 @@ impl SqliteStorageBackend {
             "#,
         )
         .map_err(|e| HubError::internal(format!("SQLite schema init failed: {}", e)))?;
+        let columns = conn
+            .prepare("PRAGMA table_info(meta_users)")
+            .and_then(|mut q| {
+                q.query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|e| HubError::internal(e.to_string()))?;
+        for (name, kind) in [
+            ("email_hash", "TEXT"),
+            ("email_verified", "INTEGER DEFAULT 0"),
+            ("status", "TEXT"),
+            ("must_change_password", "INTEGER DEFAULT 0"),
+            ("token_version", "INTEGER DEFAULT 1"),
+            ("password_updated_at_ms", "INTEGER"),
+            ("disabled_at_ms", "INTEGER"),
+            ("disabled_by", "TEXT"),
+        ] {
+            if !columns.iter().any(|c| c == name) {
+                conn.execute(
+                    &format!("ALTER TABLE meta_users ADD COLUMN {name} {kind}"),
+                    [],
+                )
+                .map_err(|e| HubError::internal(e.to_string()))?;
+            }
+        }
         enforce_file_0600(&db_path);
 
         Ok(Self {
@@ -269,24 +294,36 @@ impl StorageBackend for SqliteStorageBackend {
     }
 
     fn save_users_state(&self, snapshot: &UserAuthStateSnapshot) -> HubResult<()> {
-        self.save_domain("users-state", snapshot, self.master_key.as_str())?;
+        snapshot.validate_ownership()?;
+        let plaintext = serde_json::to_string_pretty(snapshot)
+            .map_err(|e| HubError::internal(e.to_string()))?;
+        let envelope = encrypt_at_rest(&plaintext, self.master_key.as_str())?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction()
             .map_err(|e| HubError::internal(format!("SQLite tx error: {}", e)))?;
+        tx.execute("INSERT OR REPLACE INTO encrypted_domains (domain,envelope_json,plaintext_sha256,updated_at_ms) VALUES ('users-state',?1,?2,?3)",params![envelope,sha256_hex(&plaintext),now_ms()]).map_err(|e|HubError::internal(e.to_string()))?;
         tx.execute("DELETE FROM meta_users", [])
             .map_err(|e| HubError::internal(e.to_string()))?;
         for u in &snapshot.users {
             tx.execute(
-                "INSERT INTO meta_users (user_id, tenant_id, username, account_id, role, disabled)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO meta_users (user_id, tenant_id, username, account_id, role, disabled,email_hash,email_verified,status,must_change_password,token_version,password_updated_at_ms,disabled_at_ms,disabled_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     u.user_id,
                     u.tenant_id,
                     u.username,
                     u.account_id,
                     u.role,
-                    if u.disabled { 1 } else { 0 }
+                    u.disabled,
+                    u.email.as_deref().map(sha256_hex),
+                    u.email_verified,
+                    u.status,
+                    u.must_change_password,
+                    u.token_version,
+                    u.password_updated_at_ms,
+                    u.disabled_at_ms,
+                    u.disabled_by
                 ],
             )
             .map_err(|e| HubError::internal(e.to_string()))?;

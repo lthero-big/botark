@@ -200,6 +200,15 @@ impl FriendMcpTokenRegistry {
         false
     }
 
+    pub(crate) fn revoke_actor(&self, t: &str, id: &str) {
+        for entry in self.tokens.write().unwrap().values_mut() {
+            let c = &entry.principal.ctx;
+            if c.tenant_id == t && c.actor_id == id {
+                entry.revoked = true;
+            }
+        }
+    }
+
     pub fn revoke_token_owned(&self, ctx: &RequestContext, token_id: &str) -> HubResult<bool> {
         let mut map = self.tokens.write().unwrap();
         let Some(entry) = map.get_mut(token_id) else {
@@ -420,7 +429,7 @@ fn authenticate_friend_mcp(
         .authenticate_scoped_token(&raw_tok, now)?
     {
         // Never bypass backing device revocation!
-        hub.check_device_active(&principal.ctx.tenant_id, &principal.ctx.device_id, false)
+        hub.check_device_active(&principal.ctx.tenant_id, &principal.ctx.device_id, true)
             .map_err(|_| {
                 HubError::with_details(
                     "DEVICE_REVOKED",

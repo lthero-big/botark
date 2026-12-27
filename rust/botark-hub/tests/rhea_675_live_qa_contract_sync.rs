@@ -171,7 +171,7 @@ async fn start_hub_with_handle() -> (
         "Mem#Pass123",
         Some("Group Member"),
         Some("default"),
-        Some("acct_main"),
+        Some("acct_member"),
         Some("usr_member"),
         Some("member"),
     );
@@ -412,26 +412,27 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
     let tok_member = login(&client, &base, "member", "Mem#Pass123").await;
     let tok_iso = login(&client, &base, "isolated", "Iso#Pass123").await;
 
-    // Enable shared_workspace for main; keep isolated account isolated
-    let mut pol = client
-        .post(format!("{}/api/hub/v1/accounts/policy", base))
-        .bearer_auth(&tok_main);
-    for (k, v) in replay_headers() {
-        pol = pol.header(k, v);
+    // Distinct account owners explicitly opt in to the same group workspace.
+    for (token, alias) in [(&tok_main, "OwnerMain"), (&tok_member, "Member")] {
+        let mut pol = client
+            .post(format!("{}/api/hub/v1/accounts/policy", base))
+            .bearer_auth(token);
+        for (k, v) in replay_headers() {
+            pol = pol.header(k, v);
+        }
+        assert_eq!(
+            pol.json(&json!({
+                "workspaceMode": "shared_workspace",
+                "workspaceId": "ws-rhea675",
+                "accountAlias": alias
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            200
+        );
     }
-    assert_eq!(
-        pol.json(&json!({
-            "workspaceMode": "shared_workspace",
-            "workspaceId": "ws-rhea675",
-            "accountAlias": "OwnerMain"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        200
-    );
-
     // Enroll Gemini Alpha & Gemini Beta in acct_main + IsoSecret in acct_iso
     let enroll = |tok: &str, bot_id: &str, alias: &str, base_url: &str, sys: &str| {
         let client = client.clone();

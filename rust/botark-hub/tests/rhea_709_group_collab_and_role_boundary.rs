@@ -180,7 +180,7 @@ async fn start_hub() -> (
         "Obs#Pass123",
         Some("Group Observer"),
         Some("default"),
-        Some("acct_main"),
+        Some("acct_observer"),
         Some("usr_observer"),
         Some("member"),
     );
