@@ -61,8 +61,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.qybaihe.botark.model.PlatformId
+import com.qybaihe.botark.service.BotArkDeepLink
 import com.qybaihe.botark.service.LocalNotificationPoster
 import com.qybaihe.botark.service.VisibleScreen
+import com.qybaihe.botark.service.classifyBotArkDeepLink
 import com.qybaihe.botark.ui.screens.AddBotPickerSheet
 import com.qybaihe.botark.ui.screens.AddHermesDialog
 import com.qybaihe.botark.ui.screens.AddStandaloneWebBotSheet
@@ -129,6 +131,7 @@ class MainActivity : ComponentActivity() {
 
     private val navReducer = NotificationNavReducer()
     private val navEventState = mutableStateOf<NotificationNavEvent?>(null)
+    private val oauthCallbackState = mutableStateOf<Pair<Long, String>?>(null)
     private val notifPermissionGranted = mutableStateOf(false)
 
     private val foregroundObserver = LifecycleEventObserver { _, event ->
@@ -183,6 +186,8 @@ class MainActivity : ComponentActivity() {
                 } else BotArkRoot(
                     viewModel = viewModel,
                     navEvent = navEventState.value,
+                    oauthCallbackEvent = oauthCallbackState.value,
+                    onConsumeOAuthCallback = { oauthCallbackState.value = null },
                     notificationPermissionGranted = notifPermissionGranted.value,
                     onNotificationPermissionResult = { granted -> notifPermissionGranted.value = granted }
                 )
@@ -209,8 +214,10 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         val data = intent.data
-        if (data != null && data.scheme.equals("botark", ignoreCase = true)) {
-            viewModel.pair(data.toString())
+        when (val link = classifyBotArkDeepLink(data?.toString())) {
+            is BotArkDeepLink.Pair -> viewModel.pair(link.rawUri)
+            is BotArkDeepLink.OAuthCallback -> oauthCallbackState.value = System.nanoTime() to link.rawUri
+            BotArkDeepLink.Unknown -> Unit
         }
         intent.getStringExtra(EXTRA_NOTIF_TAB)?.let { tab ->
             emitNav(
@@ -289,6 +296,8 @@ private fun RequestNotificationPermissionEffect(
 private fun BotArkRoot(
     viewModel: BotArkViewModel,
     navEvent: NotificationNavEvent?,
+    oauthCallbackEvent: Pair<Long, String>?,
+    onConsumeOAuthCallback: () -> Unit,
     notificationPermissionGranted: Boolean,
     onNotificationPermissionResult: (Boolean) -> Unit
 ) {
@@ -348,6 +357,14 @@ private fun BotArkRoot(
         currentTab = event.target.tab.toMainTab()
         activeBotId = event.target.botId
         activeRoomId = event.target.roomId
+    }
+    LaunchedEffect(oauthCallbackEvent) {
+        if (oauthCallbackEvent != null) {
+            activeBotId = null
+            activeRoomId = null
+            expandHub = true
+            currentTab = MainTab.SYNC
+        }
     }
     LaunchedEffect(currentTab, activeBotId, activeRoomId) {
         val visible: VisibleScreen = when {
@@ -446,6 +463,8 @@ private fun BotArkRoot(
                 MainTab.SYNC -> SyncSettingsScreen(
                     expandHub = expandHub,
                     state = state,
+                    pendingOAuthCallbackUri = oauthCallbackEvent?.second,
+                    onConsumeOAuthCallback = onConsumeOAuthCallback,
                     onReconnect = { viewModel.reconnectDesktop() },
                     onUnpair = { viewModel.unpairDesktop() },
                     onOpenAddHermes = { showAddHermes = true },

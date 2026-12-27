@@ -6,7 +6,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal enum class StreamSignal { READY, PONG, EVENT, CONFIG_CHANGED, DISCONNECTED, DEVICE_REVOKED, MEMBERSHIP_REVOKED }
+internal enum class StreamSignal { READY, PONG, EVENT, CONFIG_CHANGED, DISCONNECTED, DEVICE_REVOKED, USER_DISABLED, MEMBERSHIP_REVOKED }
 
 // Lifecycle owner closes this handle on room change, background or account switch.
 // Only a committed snapshot cursor is resumable: replay batches can share a final cursor.
@@ -86,16 +86,19 @@ internal class HubStream(
                     }
                 }
                 "session.revoked" -> {
-                    require(frame["terminateStreams"] == JsonPrimitive(true))
-                    when (frame.field("reason")) {
-                        "device_revoked" -> StreamSignal.DEVICE_REVOKED
+                    val terminate = frame["terminateStreams"]?.jsonPrimitive?.booleanOrNull
+                    require(terminate != false)
+                    when (frame.field("reason").trim().lowercase()) {
+                        "user_disabled", "account_disabled" -> StreamSignal.USER_DISABLED
+                        "device_revoked", "force_logout" -> StreamSignal.DEVICE_REVOKED
                         "membership_revoked" -> StreamSignal.MEMBERSHIP_REVOKED
                         else -> StreamSignal.DISCONNECTED
                     }
                 }
-                "error" -> when (frame["code"]?.jsonPrimitive?.content) {
+                "error" -> when (frame["code"]?.jsonPrimitive?.content?.trim()?.uppercase()) {
                     "FORBIDDEN", "MEMBERSHIP_REVOKED" -> StreamSignal.MEMBERSHIP_REVOKED
-                    "DEVICE_REVOKED" -> StreamSignal.DEVICE_REVOKED
+                    "USER_DISABLED", "ACCOUNT_DISABLED" -> StreamSignal.USER_DISABLED
+                    "DEVICE_REVOKED", "FORCE_LOGOUT" -> StreamSignal.DEVICE_REVOKED
                     else -> StreamSignal.DISCONNECTED
                 }
                 else -> return
@@ -108,8 +111,13 @@ internal class HubStream(
     }
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+        val normalizedReason = reason.trim().lowercase()
         end(webSocket, when (code) {
-            4401 -> if (reason == "device_revoked") StreamSignal.DEVICE_REVOKED else StreamSignal.DISCONNECTED
+            4401 -> when (normalizedReason) {
+                "user_disabled", "account_disabled" -> StreamSignal.USER_DISABLED
+                "device_revoked", "force_logout" -> StreamSignal.DEVICE_REVOKED
+                else -> StreamSignal.DISCONNECTED
+            }
             4403 -> StreamSignal.MEMBERSHIP_REVOKED
             else -> StreamSignal.DISCONNECTED
         })
