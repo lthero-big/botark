@@ -2056,7 +2056,7 @@ impl HubEngine {
                         actor_id: snap.source_actor_id.clone(),
                         account_id: snap.source_account_id.clone(),
                         device_id: snap.source_device_id.clone(),
-                        scopes: vec!["sync:write".to_string()],
+                        peer_id: None,
                     };
                     let bot_author = InternalBotAuthor {
                         author_id: snap.target_route_key.clone(),
