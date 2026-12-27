@@ -9,9 +9,15 @@ struct BotArkApp: App {
         WindowGroup {
             RootTabView(store: store)
                 .onOpenURL { url in
-                    if url.scheme?.lowercased() == "botark" {
+                    let route = BotArkDeepLinkRouter.route(url: url)
+                    switch route {
+                    case .legacyDesktopPair(let rawURI):
                         Task {
-                            await store.pair(withUri: url.absoluteString)
+                            await store.pair(withUri: rawURI)
+                        }
+                    case .hubOAuthCallback, .messagePermalink, .rejected:
+                        Task {
+                            _ = await HubStore.shared.handleRoutedDeepLink(route)
                         }
                     }
                 }

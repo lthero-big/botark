@@ -274,7 +274,7 @@ public final class HubDomainStore: @unchecked Sendable {
     private static let domainIndexAccount = "hub_v1::index"
     private static let activeDomainAccount = "hub_v1::active"
 
-    private let backend: any HubSecretStoring
+    internal let backend: any HubSecretStoring
     public let blobStore: any HubAttachmentBlobStoring
     private let lock = NSLock()
     private let encoder = JSONEncoder()
@@ -347,7 +347,11 @@ public final class HubDomainStore: @unchecked Sendable {
 
     /// Clears only credentials, cached room data, policy confirmation, read anchors, queue,
     /// and pending attachment blobs for `(hubId, accountId)`, leaving all other domains untouched.
-    public func clearCredentials(hubId: String, accountId: String) {
+    public func clearCredentials(
+        hubId: String,
+        accountId: String,
+        restriction: HubAuthErrorDescriptor? = nil
+    ) {
         lock.lock()
         defer { lock.unlock() }
         let key = Self.scopedAccountKey(hubId: hubId, accountId: accountId)
@@ -376,7 +380,9 @@ public final class HubDomainStore: @unchecked Sendable {
             collabNotificationsMuted: false,
             hasInitializedCollabNotificationBaseline: false,
             notifiedCollabRunIds: [],
-            notifiedCollabEventIds: []
+            notifiedCollabEventIds: [],
+            currentUser: nil,
+            authRestriction: restriction
         )
         if let data = try? encoder.encode(reset) {
             try? backend.saveData(data, forAccount: key)

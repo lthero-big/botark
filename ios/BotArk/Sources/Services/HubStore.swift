@@ -47,12 +47,17 @@ public final class HubStore {
     public private(set) var isAppForegroundActive: Bool = true
     public private(set) var notificationAuthStatus: HubNotificationAuthorizationStatus = .notDetermined
     public private(set) var lastNotificationDeliveryResult: HubNotificationDeliveryResult?
+    public private(set) var discoveredServer: HubDiscoveredServer?
+    public private(set) var authRestriction: HubAuthErrorDescriptor?
+    public private(set) var pendingPermalinkTarget: HubMessagePermalinkTarget?
+    public private(set) var lastDeepLinkNotice: String?
 
     private let domainStore: HubDomainStore
     private let session: URLSession?
     private let nowMs: @Sendable () -> Int64
     private let wsClient: HubWebSocketClient
     private let notificationPoster: any HubNotificationPosting
+    public let oauthCoordinator: HubOAuthCoordinator
     private var apiClients: [String: HubApiClient] = [:]
     /// Strictly per-domain in-memory attachment preview cache. NEVER shared across `(hubId, accountId)` domains.
     private var attachmentPreviewCache: [String: HubDownloadedAttachment] = [:]
@@ -83,6 +88,8 @@ public final class HubStore {
         domainStore: HubDomainStore = HubDomainStore(),
         session: URLSession? = nil,
         notificationPoster: any HubNotificationPosting = UserNotificationCenterHubPoster(),
+        oauthSessionStarter: any HubWebAuthSessionStarting = SystemASWebAuthSessionStarter(),
+        oauthSecretStore: (any HubSecretStoring)? = nil,
         nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     ) {
         self.domainStore = domainStore
@@ -90,6 +97,12 @@ public final class HubStore {
         self.notificationPoster = notificationPoster
         self.nowMs = nowMs
         self.wsClient = HubWebSocketClient(session: session)
+        let resolvedOAuthStore = oauthSecretStore ?? domainStore.backend
+        self.oauthCoordinator = HubOAuthCoordinator(
+            secretStore: resolvedOAuthStore,
+            sessionStarter: oauthSessionStarter,
+            nowMs: nowMs
+        )
         reloadDomains()
     }
 
@@ -105,6 +118,424 @@ public final class HubStore {
 
     public var clientVersionDisplay: String {
         HubProtocolConstants.clientVersion
+    }
+
+    /// True when the active domain authenticated with `MUST_CHANGE_PASSWORD` and must change password
+    /// before accessing conversations or sending messages.
+    public var isActiveDomainLockedForPasswordChange: Bool {
+        activeDomain?.isLockedForPasswordChange == true
+    }
+
+    public var activeAccountAuthState: HubAccountAuthState {
+        if let restriction = authRestriction {
+            return .restricted(restriction)
+        }
+        return activeDomain?.accountAuthState ?? .unauthenticated
+    }
+
+    /// Discovers Hub capabilities (`/health` + `/auth/methods`) for the auto-discover login flow.
+    @discardableResult
+    public func discoverServer(
+        endpointUrl: String,
+        allowLoopbackHttp: Bool = false
+    ) async -> HubDiscoveredServer? {
+        isBusy = true
+        lastError = nil
+        authRestriction = nil
+        defer { isBusy = false }
+        do {
+            let discovered = try await HubApiClient.discoverServer(
+                endpointUrl: endpointUrl,
+                allowLoopbackHttp: allowLoopbackHttp,
+                session: session,
+                nowMs: nowMs
+            )
+            discoveredServer = discovered
+            return discovered
+        } catch let error as HubClientError {
+            if case .authRestricted(let descriptor) = error {
+                authRestriction = descriptor
+            }
+            lastError = error.localizedDescription
+            return nil
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Signs in using email or legacy username + password, automatically binding the server `(hubId, accountId)` domain.
+    @discardableResult
+    public func loginWithPassword(
+        discovered: HubDiscoveredServer,
+        identifier: String,
+        password: String,
+        deviceName: String = "BotArk iOS",
+        displayName: String? = nil,
+        tenantId: String? = nil,
+        includeAttachmentRead: Bool = false
+    ) async -> HubLoginResult? {
+        isBusy = true
+        lastError = nil
+        authRestriction = nil
+        defer { isBusy = false }
+        do {
+            let result = try await HubApiClient.loginWithPassword(
+                discovered: discovered,
+                identifier: identifier,
+                password: password,
+                deviceName: deviceName,
+                displayName: displayName,
+                tenantId: tenantId,
+                includeAttachmentRead: includeAttachmentRead,
+                store: domainStore,
+                session: session,
+                nowMs: nowMs
+            )
+            apiClients.removeValue(forKey: result.profile.domainKey)
+            reloadDomains()
+            if !result.mustChangePassword {
+                if let client = try? clientFor(profile: result.profile) {
+                    _ = try? await client.pullConfigEventsAndRefreshPreviews()
+                }
+                reloadDomains()
+                await reconcileCollab(selectedThreadId: nil, eventId: nil)
+                await connectStream()
+            } else {
+                selectedConversationId = nil
+                await disconnectStream()
+            }
+            return result
+        } catch let error as HubClientError {
+            if case .authRestricted(let descriptor) = error {
+                authRestriction = descriptor
+            }
+            lastError = error.localizedDescription
+            reloadDomains()
+            return nil
+        } catch {
+            lastError = error.localizedDescription
+            reloadDomains()
+            return nil
+        }
+    }
+
+    /// Activates an invited account (`POST /api/hub/v1/auth/register`). If the backend does not issue
+    /// a session directly on registration, transparently completes `loginWithPassword` with the new credentials.
+    @discardableResult
+    public func registerWithInvite(
+        discovered: HubDiscoveredServer,
+        inviteToken: String,
+        email: String?,
+        username: String?,
+        password: String,
+        displayName: String? = nil,
+        deviceName: String = "BotArk iOS",
+        includeAttachmentRead: Bool = false
+    ) async -> HubLoginResult? {
+        isBusy = true
+        lastError = nil
+        authRestriction = nil
+        defer { isBusy = false }
+        do {
+            let reg = try await HubApiClient.registerWithInvite(
+                discovered: discovered,
+                inviteToken: inviteToken,
+                email: email,
+                username: username,
+                password: password,
+                displayName: displayName,
+                deviceName: deviceName,
+                includeAttachmentRead: includeAttachmentRead,
+                store: domainStore,
+                session: session
+            )
+            if let grant = reg.grant, let profile = reg.profile {
+                apiClients.removeValue(forKey: profile.domainKey)
+                reloadDomains()
+                let loginResult = HubLoginResult(
+                    profile: profile,
+                    user: reg.user,
+                    grant: grant,
+                    mustChangePassword: reg.user.mustChangePassword
+                )
+                if !loginResult.mustChangePassword {
+                    if let client = try? clientFor(profile: profile) {
+                        _ = try? await client.pullConfigEventsAndRefreshPreviews()
+                    }
+                    reloadDomains()
+                    await reconcileCollab(selectedThreadId: nil, eventId: nil)
+                    await connectStream()
+                }
+                return loginResult
+            }
+            let loginIdentifier = email?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? email!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : (username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? reg.user.username)
+            let result = try await HubApiClient.loginWithPassword(
+                discovered: discovered,
+                identifier: loginIdentifier,
+                password: password,
+                deviceName: deviceName,
+                displayName: displayName,
+                includeAttachmentRead: includeAttachmentRead,
+                store: domainStore,
+                session: session,
+                nowMs: nowMs
+            )
+            apiClients.removeValue(forKey: result.profile.domainKey)
+            reloadDomains()
+            if !result.mustChangePassword {
+                if let client = try? clientFor(profile: result.profile) {
+                    _ = try? await client.pullConfigEventsAndRefreshPreviews()
+                }
+                reloadDomains()
+                await reconcileCollab(selectedThreadId: nil, eventId: nil)
+                await connectStream()
+            }
+            return result
+        } catch let error as HubClientError {
+            if case .authRestricted(let descriptor) = error {
+                authRestriction = descriptor
+            }
+            lastError = error.localizedDescription
+            reloadDomains()
+            return nil
+        } catch {
+            lastError = error.localizedDescription
+            reloadDomains()
+            return nil
+        }
+    }
+
+    /// Runs `ASWebAuthenticationSession` + PKCE OAuth flow and exchanges the 60s single-use `exchange_code`.
+    @discardableResult
+    public func signInWithOAuth(
+        discovered: HubDiscoveredServer,
+        provider: HubOAuthProvider,
+        inviteToken: String? = nil,
+        deviceName: String = "BotArk iOS",
+        includeAttachmentRead: Bool = false
+    ) async -> HubLoginResult? {
+        isBusy = true
+        lastError = nil
+        authRestriction = nil
+        defer { isBusy = false }
+        do {
+            let verification = try await oauthCoordinator.runAuthorizationSession(
+                discovered: discovered,
+                provider: provider,
+                inviteToken: inviteToken
+            )
+            let result = try await HubApiClient.exchangeOAuthCode(
+                verification: verification,
+                serverInfo: discovered.serverInfo,
+                deviceName: deviceName,
+                includeAttachmentRead: includeAttachmentRead,
+                store: domainStore,
+                session: session,
+                nowMs: nowMs
+            )
+            apiClients.removeValue(forKey: result.profile.domainKey)
+            reloadDomains()
+            if !result.mustChangePassword {
+                if let client = try? clientFor(profile: result.profile) {
+                    _ = try? await client.pullConfigEventsAndRefreshPreviews()
+                }
+                reloadDomains()
+                await reconcileCollab(selectedThreadId: nil, eventId: nil)
+                await connectStream()
+            }
+            return result
+        } catch let error as HubClientError {
+            if case .authRestricted(let descriptor) = error {
+                authRestriction = descriptor
+            }
+            lastError = error.localizedDescription
+            reloadDomains()
+            return nil
+        } catch {
+            lastError = error.localizedDescription
+            reloadDomains()
+            return nil
+        }
+    }
+
+    /// Completes a forced or user-initiated password change on the active domain.
+    @discardableResult
+    public func changePassword(
+        currentPassword: String,
+        newPassword: String
+    ) async -> HubPasswordChangeResult? {
+        guard let domain = activeDomain else { return nil }
+        isBusy = true
+        lastError = nil
+        authRestriction = nil
+        defer { isBusy = false }
+        do {
+            let client = try clientFor(profile: domain.profile)
+            let res = try await client.changePassword(
+                currentPassword: currentPassword,
+                newPassword: newPassword
+            )
+            reloadDomains()
+            if res.requiresRelogin {
+                await disconnectStream()
+                selectedConversationId = nil
+            } else {
+                _ = try? await client.pullConfigEventsAndRefreshPreviews()
+                reloadDomains()
+                await connectStream()
+            }
+            return res
+        } catch let error as HubClientError {
+            if case .authRestricted(let descriptor) = error {
+                authRestriction = descriptor
+            }
+            handleDomainError(error, domainKey: domain.profile.domainKey)
+            return nil
+        } catch {
+            handleDomainError(error, domainKey: domain.profile.domainKey)
+            return nil
+        }
+    }
+
+    public func refreshAuthMe() async -> HubUserView? {
+        guard let domain = activeDomain, domain.grant != nil else { return nil }
+        let startGen = storeGeneration
+        do {
+            let client = try clientFor(profile: domain.profile)
+            let user = try await client.fetchAuthMe()
+            guard storeGeneration == startGen, activeDomainKey == domain.profile.domainKey else { return nil }
+            reloadDomains()
+            if user.mustChangePassword {
+                selectedConversationId = nil
+                await disconnectStream()
+            }
+            return user
+        } catch {
+            handleDomainError(error, domainKey: domain.profile.domainKey, generation: startGen)
+            return nil
+        }
+    }
+
+    /// Logs out ONLY the active `(hubId, accountId)` domain, wiping its Keychain credentials, cache,
+    /// pending outbox, and notifications without affecting any other saved Hub/account domains.
+    public func logoutActiveDomain() async {
+        guard let domain = activeDomain else { return }
+        let boundKey = domain.profile.domainKey
+        storeGeneration &+= 1
+        await disconnectStream()
+        if let client = try? clientFor(profile: domain.profile) {
+            await client.logout()
+        } else {
+            domainStore.clearCredentials(hubId: domain.profile.hubId, accountId: domain.profile.accountId)
+        }
+        purgeAttachmentCache(domainKey: boundKey)
+        clearCollabCache()
+        pendingCollabReconcile = nil
+        inFlightNotificationKeys = inFlightNotificationKeys.filter { !$0.hasPrefix("\(boundKey)::") }
+        let prefix = HubNotificationPrivacySanitizer.domainIdentifierPrefix(
+            hubId: domain.profile.hubId,
+            accountId: domain.profile.accountId
+        )
+        await notificationPoster.removeNotifications(forDomainPrefix: prefix)
+        selectedConversationId = nil
+        selectedCollabThreadId = nil
+        connectionStatus = .disconnected
+        authRestriction = nil
+        reloadDomains()
+    }
+
+    public func issueSelfPairingChallenge(allowedScopes: [String]? = nil) async -> HubSelfPairingChallenge? {
+        guard let domain = activeDomain, domain.grant != nil else { return nil }
+        isBusy = true
+        lastError = nil
+        defer { isBusy = false }
+        do {
+            let client = try clientFor(profile: domain.profile)
+            return try await client.issueSelfPairingChallenge(allowedScopes: allowedScopes)
+        } catch {
+            handleDomainError(error, domainKey: domain.profile.domainKey)
+            return nil
+        }
+    }
+
+    /// Processes a routed Hub deep link (`botark://auth/callback` or message permalink).
+    @discardableResult
+    public func handleRoutedDeepLink(
+        _ route: BotArkDeepLinkRoute,
+        deviceName: String = "BotArk iOS"
+    ) async -> Bool {
+        lastDeepLinkNotice = nil
+        switch route {
+        case .hubOAuthCallback(let payload):
+            isBusy = true
+            lastError = nil
+            authRestriction = nil
+            defer { isBusy = false }
+            do {
+                let verification = try oauthCoordinator.consumeCallbackPayload(payload)
+                let result = try await HubApiClient.exchangeOAuthCode(
+                    verification: verification,
+                    serverInfo: discoveredServer?.serverInfo,
+                    deviceName: deviceName,
+                    store: domainStore,
+                    session: session,
+                    nowMs: nowMs
+                )
+                apiClients.removeValue(forKey: result.profile.domainKey)
+                reloadDomains()
+                if !result.mustChangePassword {
+                    if let client = try? clientFor(profile: result.profile) {
+                        _ = try? await client.pullConfigEventsAndRefreshPreviews()
+                    }
+                    reloadDomains()
+                    await connectStream()
+                }
+                return true
+            } catch let error as HubClientError {
+                if case .authRestricted(let descriptor) = error {
+                    authRestriction = descriptor
+                }
+                lastError = error.localizedDescription
+                return false
+            } catch {
+                lastError = error.localizedDescription
+                return false
+            }
+
+        case .messagePermalink(let target):
+            let match = HubPermalinkCodec.matchDomain(for: target, among: domains)
+            switch match {
+            case .matched(let domain):
+                pendingPermalinkTarget = target
+                if domain.profile.domainKey != activeDomainKey {
+                    await switchDomain(to: domain.profile.domainKey)
+                }
+                if domain.grant == nil {
+                    lastDeepLinkNotice = "已暂存目标消息链接（\(target.canonicalRelativePath)），请先登录对应 Hub 账号后自动跳转。"
+                } else {
+                    lastDeepLinkNotice = "已识别消息深链目标：\(target.conversationId) / \(target.messageId)"
+                }
+                return true
+            case .ambiguous(let candidates):
+                pendingPermalinkTarget = target
+                let names = candidates.map(\.profile.displayName).joined(separator: " / ")
+                lastDeepLinkNotice = "该链接匹配多个已保存 Hub 域（\(names)），请手动选择目标 Hub 后继续（绝不自动轮询探测）。"
+                return false
+            case .unpairedHub(let label):
+                lastDeepLinkNotice = "该链接指向未连接的其他 Hub（\(label)），请先添加并登录对应 Hub（绝不外发其他域凭据）。"
+                return false
+            }
+
+        case .rejected(let reason):
+            lastDeepLinkNotice = "已拒绝不安全的深链接：\(reason)"
+            return false
+
+        case .legacyDesktopPair:
+            return false
+        }
     }
 
     /// Dynamically re-filtered collaboration feed for the active domain.
@@ -231,9 +662,11 @@ public final class HubStore {
         nodeNotice = nil
         attachmentNotice = nil
         collabNotice = nil
+        authRestriction = nil
         lastNotificationDeliveryResult = nil
         connectionStatus = .disconnected
         reloadDomains()
+        authRestriction = activeDomain?.authRestriction
     }
 
     public func revokeDomain(hubId: String, accountId: String) async {
@@ -756,6 +1189,13 @@ public final class HubStore {
     /// Intentionally NEVER sends a read ACK upon opening; read ACK waits for genuine viewport visibility.
     public func openConversation(_ conversationId: String) async {
         guard let domain = activeDomain, domain.grant != nil else { return }
+        if domain.isLockedForPasswordChange {
+            let descriptor = HubAuthErrorDescriptor.describe(rawCode: "MUST_CHANGE_PASSWORD")
+            authRestriction = descriptor
+            lastError = HubClientError.authRestricted(descriptor).localizedDescription
+            selectedConversationId = nil
+            return
+        }
         let startGen = storeGeneration
         selectedConversationId = conversationId
         selectedCollabThreadId = nil
@@ -792,6 +1232,12 @@ public final class HubStore {
         attachments: [HubAttachmentUploadInput] = []
     ) async -> Bool {
         guard let domain = activeDomain else { return false }
+        if domain.isLockedForPasswordChange {
+            let descriptor = HubAuthErrorDescriptor.describe(rawCode: "MUST_CHANGE_PASSWORD")
+            authRestriction = descriptor
+            lastError = HubClientError.authRestricted(descriptor).localizedDescription
+            return false
+        }
         let startGen = storeGeneration
         lastError = nil
         attachmentNotice = nil
@@ -1105,7 +1551,8 @@ public final class HubStore {
             }
             guard storeGeneration == startGen else { return }
             await reconcileCollab(selectedThreadId: selectedCollabThreadId, eventId: eventId)
-        case .deviceRevoked(let reason):
+        case .userDisabled(let reason):
+            let descriptor = HubAuthErrorDescriptor.describe(rawCode: reason)
             storeGeneration &+= 1
             purgeAttachmentCache(domainKey: boundDomainKey)
             clearCollabCache()
@@ -1116,7 +1563,27 @@ public final class HubStore {
                 accountId: profile.accountId
             )
             await notificationPoster.removeNotifications(forDomainPrefix: prefix)
+            selectedConversationId = nil
+            selectedCollabThreadId = nil
             connectionStatus = .revoked(reason)
+            authRestriction = descriptor
+            lastError = HubClientError.authRestricted(descriptor).localizedDescription
+        case .deviceRevoked(let reason):
+            let descriptor = HubAuthErrorDescriptor.describe(rawCode: reason)
+            storeGeneration &+= 1
+            purgeAttachmentCache(domainKey: boundDomainKey)
+            clearCollabCache()
+            pendingCollabReconcile = nil
+            inFlightNotificationKeys = inFlightNotificationKeys.filter { !$0.hasPrefix("\(boundDomainKey)::") }
+            let prefix = HubNotificationPrivacySanitizer.domainIdentifierPrefix(
+                hubId: profile.hubId,
+                accountId: profile.accountId
+            )
+            await notificationPoster.removeNotifications(forDomainPrefix: prefix)
+            selectedConversationId = nil
+            selectedCollabThreadId = nil
+            connectionStatus = .revoked(reason)
+            authRestriction = descriptor
             lastError = HubClientError.deviceRevoked(code: reason).localizedDescription
         case .membershipRevoked(let reason):
             if let conversationId {
@@ -1276,13 +1743,38 @@ public final class HubStore {
         }
         if let hubError = error as? HubClientError {
             switch hubError {
+            case .authRestricted(let descriptor):
+                authRestriction = descriptor
+                lastError = hubError.localizedDescription
+                if descriptor.code.requiresDomainWipe {
+                    storeGeneration &+= 1
+                    purgeAttachmentCache(domainKey: domainKey)
+                    clearCollabCache()
+                    pendingCollabReconcile = nil
+                    inFlightNotificationKeys = inFlightNotificationKeys.filter { !$0.hasPrefix("\(domainKey)::") }
+                    selectedConversationId = nil
+                    selectedCollabThreadId = nil
+                    connectionStatus = .revoked(descriptor.rawCode)
+                    if let profile = domains.first(where: { $0.profile.domainKey == domainKey })?.profile {
+                        let prefix = HubNotificationPrivacySanitizer.domainIdentifierPrefix(
+                            hubId: profile.hubId,
+                            accountId: profile.accountId
+                        )
+                        Task { await notificationPoster.removeNotifications(forDomainPrefix: prefix) }
+                    }
+                } else if descriptor.code == .mustChangePassword {
+                    selectedConversationId = nil
+                }
             case .deviceRevoked(let code):
                 storeGeneration &+= 1
                 purgeAttachmentCache(domainKey: domainKey)
                 clearCollabCache()
                 pendingCollabReconcile = nil
                 inFlightNotificationKeys = inFlightNotificationKeys.filter { !$0.hasPrefix("\(domainKey)::") }
+                selectedConversationId = nil
+                selectedCollabThreadId = nil
                 connectionStatus = .revoked(code)
+                authRestriction = HubAuthErrorDescriptor.describe(rawCode: code)
                 lastError = hubError.localizedDescription
                 if let profile = domains.first(where: { $0.profile.domainKey == domainKey })?.profile {
                     let prefix = HubNotificationPrivacySanitizer.domainIdentifierPrefix(
