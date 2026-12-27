@@ -715,6 +715,30 @@ export function mergeCollabRunUpdate(
     ...(prev?.outboundMessageId ? { outboundMessageId: prev.outboundMessageId } : {}),
     ...(prev?.inboundMessageId ? { inboundMessageId: prev.inboundMessageId } : {}),
     ...(prev?.contextAudit ? { contextAudit: prev.contextAudit } : {}),
+    ...(payload.forwardedAttachmentCount !== undefined
+      ? { forwardedAttachmentCount: payload.forwardedAttachmentCount }
+      : prev?.forwardedAttachmentCount !== undefined
+        ? { forwardedAttachmentCount: prev.forwardedAttachmentCount }
+        : {}),
+    ...(prev?.forwardedAttachments !== undefined
+      ? { forwardedAttachments: prev.forwardedAttachments }
+      : {}),
+    ...(payload.outputArtifactCount !== undefined
+      ? { outputArtifactCount: payload.outputArtifactCount }
+      : prev?.outputArtifactCount !== undefined
+        ? { outputArtifactCount: prev.outputArtifactCount }
+        : {}),
+    ...(prev?.outputArtifacts !== undefined ? { outputArtifacts: prev.outputArtifacts } : {}),
+    ...(payload.mediaDeliveryStatus !== undefined
+      ? { mediaDeliveryStatus: payload.mediaDeliveryStatus }
+      : prev?.mediaDeliveryStatus !== undefined
+        ? { mediaDeliveryStatus: prev.mediaDeliveryStatus }
+        : {}),
+    ...(payload.unsupportedMediaReason !== undefined
+      ? { unsupportedMediaReason: payload.unsupportedMediaReason }
+      : prev?.unsupportedMediaReason !== undefined
+        ? { unsupportedMediaReason: prev.unsupportedMediaReason }
+        : {}),
     createdAtMs: prev?.createdAtMs ?? payload.startedAtMs ?? payload.updatedAtMs,
     ...(payload.startedAtMs !== undefined
       ? { startedAtMs: payload.startedAtMs }
