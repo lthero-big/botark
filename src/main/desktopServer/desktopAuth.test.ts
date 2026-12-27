@@ -291,7 +291,7 @@ it('rejects binary session responses and malformed public paths before network a
   expect(send).not.toHaveBeenCalled()
 })
 
-it('invalidates only the requesting Hub on an authenticated USER_DISABLED error', async () => {
+it.each(['USER_DISABLED', 'DEVICE_REVOKED', 4401])('invalidates only the requesting scope on %s', async reason => {
   await store.upsertProfile({ hubId: 'other', displayName: 'Other', endpointUrl: 'https://other.invalid' })
   const otherDevice = { ...device, deviceId: 'dev_other', sessionId: 'other-session', deviceKeyFingerprint: 'fp-other' }
   const otherTokens = { ...tokens, accessToken: 'mock-other-access' }
@@ -303,9 +303,22 @@ it('invalidates only the requesting Hub on an authenticated USER_DISABLED error'
   expect(await proxy.submitDesktopAuth(hubId, login)).toMatchObject({
     ok: true, session: { hubId, deviceId: device.deviceId }
   })
-  respond({ ok: false, code: 'USER_DISABLED' }, 403)
-  const result = await proxy.executeProxyRequest({ ...ref, method: 'GET', path: '/api/hub/v1/auth/me' })
-  expect(result.errorCode).toBe('USER_DISABLED')
+  const neighbor = { ...ref, accountId: 'neighbor' }
+  await store.saveSessionCredential({
+    ...device, ...neighbor, deviceId: 'neighbor-device', accessToken: 'neighbor-secret',
+    accessExpiresAtMs: Date.now() + 60000, scopes: []
+  })
+  send.mockClear()
+  if (typeof reason === 'number') {
+    await proxy.handleDesktopRevocation(ref, device.sessionId, reason)
+    expect(send).not.toHaveBeenCalled()
+  } else {
+    respond({ ok: false, code: reason }, 401)
+    const result = await proxy.executeProxyRequest({ ...ref, method: 'GET', path: '/api/hub/v1/auth/me' })
+    expect(result.errorCode).toBe(reason)
+    expect(send).toHaveBeenCalledOnce()
+  }
+  expect(await store.readSessionSecretForMain(neighbor)).toMatchObject({ accessToken: 'neighbor-secret' })
   expect(await store.readSessionSecretForMain(ref)).toBeNull()
   expect(await store.readSessionSecretForMain({ ...ref, hubId: 'other' })).toMatchObject(otherTokens)
 })

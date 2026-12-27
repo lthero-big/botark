@@ -170,7 +170,7 @@ export class DesktopHubProxyService {
   }
 
   async handleDesktopRevocation(ref: DesktopServerNamespaceRef, sessionId: string, reason: number | string): Promise<void> {
-    if (sessionId && (reason === 4401 || reason === 'USER_DISABLED')) {
+    if (sessionId && (reason === 4401 || reason === 'USER_DISABLED' || reason === 'DEVICE_REVOKED')) {
       await this.store.clearSession(ref, sessionId)
     }
   }

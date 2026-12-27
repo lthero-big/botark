@@ -2013,7 +2013,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     } catch (err) {
       if (
         err instanceof HubClientError &&
-        err.status !== 401 &&
+        (err.status !== 401 || err.code === 'USER_DISABLED' || err.code === 'DEVICE_REVOKED' ||
+          err.code === 'ACCOUNT_PENDING') &&
         isRevokedAuthError(err)
       ) {
         if (profile.hubId) {
@@ -3384,6 +3385,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         }
         const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
         await get().connectActiveWs(activeConvId)
+        if (oauth && (get().getActiveScopeKey() !== scopeKey ||
+            get().getActiveSession()?.sessionId !== storedSession.sessionId)) {
+          return { ok: false, error: '登录会话已变更或被撤销，请重新验证。' }
+        }
         const displayUser = normalizedUser?.displayName || normalizedUser?.username || session.accountId
         pushNotice(
           'success',

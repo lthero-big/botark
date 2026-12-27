@@ -141,3 +141,74 @@ it('keeps desktop WS and sync locked until the authenticated password change suc
     testDoc.body.removeChild(el)
   }
 })
+
+it.each(['USER_DISABLED', 'DEVICE_REVOKED', '4401'])(
+  'waits for the persisted OAuth selection and stops without refresh or reconnect on %s',
+  async reason => {
+    const ref = { hubId: 'ws-hub', accountId: 'ws-account' }
+    const profile = {
+      id: 'ws', hubId: ref.hubId, endpointUrl: 'https://ws.example.invalid', displayName: 'WS',
+      wsUrl: 'wss://ws.example.invalid/api/hub/v1/ws', userAuthEnabled: true, accounts: [],
+      clockOffsetMs: 0, connectionState: 'disconnected'
+    } as unknown as HubServerProfile
+    const device = {
+      accountId: ref.accountId, deviceId: 'dev', sessionId: 'new', scopes: [],
+      deviceKeyFingerprint: 'fp', accessExpiresAtMs: Date.now() + 600000, refreshExpiresAtMs: Date.now() + 800000
+    }
+    const session = { ...ref, ...device, hasSession: true, encryptedAtRest: true }
+    let acknowledge!: () => void
+    const written = new Promise<void>(resolve => { acknowledge = resolve })
+    const setActive = vi.fn(async active => {
+      await written
+      return { ok: true, active }
+    })
+    let emit!: (event: { id: string; code: number }) => void
+    const issueWsTicket = vi.fn(async () => reason === '4401'
+      ? { ok: true, id: 'native' }
+      : { ok: false, statusCode: 401, errorCode: reason, errorMessage: 'revoked' })
+    const socket = vi.fn(async () => true)
+    const refreshSession = vi.fn(async () => ({ ok: false }))
+    const clearSession = vi.fn(async () => ({}))
+    const serverProfiles = {
+      setActive, issueWsTicket, socket, clearSession, refreshSession,
+      upsert: async () => ({ ok: true }), getStorageHealth: async () => ({ available: true }),
+      getSessionStatus: async () => session, abortScope: async () => ({}),
+      onSocketEvent: (fn: typeof emit) => { emit = fn; return () => {} }
+    }
+    const browserSocket = vi.fn()
+    vi.stubGlobal('WebSocket', Object.assign(browserSocket, { CONNECTING: 0, OPEN: 1 }))
+    Object.assign(window, {
+      api: { serverProfiles },
+      desktopHubOAuth: { start: async () => ({ ok: true, device, session }) }
+    })
+    useHubConnectionStore.setState({
+      profiles: [profile], probeProfile: async () => ({ ok: true }), syncActiveHub: async () => {}
+    })
+    try {
+      const login = useHubConnectionStore.getState().signIn(profile.id, {
+        hubId: ref.hubId, provider: 'github', signal: new AbortController().signal, endpointUrl: profile.endpointUrl
+      })
+      await vi.waitFor(() => expect(setActive).toHaveBeenCalledWith(ref))
+      expect(issueWsTicket).not.toHaveBeenCalled()
+      acknowledge()
+      const result = await login
+      expect(issueWsTicket).toHaveBeenCalledWith(ref)
+      expect(result.ok).toBe(reason === '4401')
+      if (reason === '4401') {
+        expect(socket).toHaveBeenCalledWith(expect.objectContaining({ action: 'open', id: 'native' }))
+        emit({ id: 'native', code: 4401 })
+      } else {
+        expect(socket).not.toHaveBeenCalled()
+      }
+      expect(clearSession).toHaveBeenCalledExactlyOnceWith(ref)
+      expect(useHubConnectionStore.getState().wsStatus).toBe('revoked')
+      expect(useHubConnectionStore.getState().getActiveSession()).toBeNull()
+      expect(refreshSession).not.toHaveBeenCalled()
+      expect(issueWsTicket).toHaveBeenCalledOnce()
+      expect(browserSocket).not.toHaveBeenCalled()
+    } finally {
+      acknowledge()
+      vi.unstubAllGlobals()
+    }
+  }
+)

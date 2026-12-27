@@ -269,7 +269,11 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     event.sender.once('did-start-loading', cancel)
     try {
       const result = await proxyService.startDesktopOAuth(hubId, provider, controller.signal)
-      if (result.ok) broadcastProfilesChanged(getMainWindow)
+      if (result.ok) {
+        if (!result.session || result.session.hubId !== hubId) return authFailure()
+        nativeSocket.reset(result.session)
+        broadcastProfilesChanged(getMainWindow)
+      }
       return result
     } catch {
       return authFailure()
