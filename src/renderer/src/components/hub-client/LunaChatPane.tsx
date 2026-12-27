@@ -51,6 +51,7 @@ import {
 import { ContextInspectorDrawer } from '@/components/hub/ContextInspectorDrawer'
 import type { BotContextInspection } from '@/components/hub/types'
 import { MarkdownText } from '@/components/chat/MarkdownText'
+import { formatSafeGroupDisambiguationTag } from '@/components/rich/BotIdentityHeader'
 import { LongMessageInlineView } from '@/components/rich/LongMessageInlineView'
 import { RichMessageCard } from '@/components/rich/RichMessageCard'
 import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
@@ -1884,6 +1885,7 @@ export function LunaChatPane({
                     <RichMessageCard
                       envelope={resolvedEnvelope}
                       viewport={viewport}
+                      density={convKind === 'dm' ? 'chat_dm' : 'chat_group'}
                       deviceId={session.deviceId}
                       pendingDraftId={offlinePending?.idempotencyKey}
                       onDispatchAction={async (req) => {
@@ -1901,22 +1903,28 @@ export function LunaChatPane({
                 )
               }
 
-              // 2. Long Markdown Message
+              // 2. Long Markdown Message (reuses safe MarkdownText; denoised DM/Group header)
               if (parsed?.kind === 'long_markdown') {
                 const primaryBot = conversationBots[0]
-                const fallbackRoute: BotRouteTuple = primaryBot?.route ?? {
-                  hubId: profile.hubId ?? 'hub',
-                  providerId: 'grok',
-                  accountId: session.accountId,
-                  botId: msg.authorId
-                }
+                const resolvedRoute: BotRouteTuple =
+                  msgRoute ??
+                  participant?.route ??
+                  dirBot?.route ??
+                  primaryBot?.route ?? {
+                    hubId: profile.hubId ?? 'hub',
+                    providerId: resolvedBotPlatform,
+                    accountId: session.accountId,
+                    botId: msg.authorId
+                  }
                 const identity: BotIdentityBadge = {
-                  botDisplayName: primaryBot?.displayName ?? authorLabel,
-                  accountAlias: primaryBot?.accountAlias ?? session.accountId,
-                  providerLabel: primaryBot?.platformId ?? 'Hub',
+                  botDisplayName: authorLabel,
+                  accountAlias: resolvedAccountAlias ?? session.accountId,
+                  providerLabel: platformDisplayName(resolvedBotPlatform),
                   hubLabel: profile.displayName,
-                  workspaceMode: scoped.policy?.workspaceMode
+                  workspaceMode: scoped.policy?.workspaceMode,
+                  isDuplicateName: isDuplicateInGroup
                 }
+                const longDocAppearance = isBotMessage ? getHubBotAppearance(hubScopeKey, botSeed) : undefined
 
                 return (
                   <div
@@ -1927,29 +1935,50 @@ export function LunaChatPane({
                     onPointerMove={handleBubblePointerMove}
                     onPointerUp={clearLongPressTimer}
                     onPointerCancel={clearLongPressTimer}
-                    className="mx-auto max-w-[820px]"
+                    className={cn(
+                      'mx-auto flex w-full max-w-[820px] items-start gap-2.5',
+                      isOwn && 'justify-end'
+                    )}
                   >
-                    <LongMessageInlineView
-                      route={fallbackRoute}
-                      conversationId={activeConvId}
-                      messageId={msg.messageId}
-                      markdown={parsed.markdown}
-                      botIdentity={identity}
-                      viewport={viewport}
-                      externalAttachments={parsed.externalAttachments}
-                      initialSearchQuery={searchQuery || undefined}
-                      onCopy={(text) => handleCopy(msg.messageId, text)}
-                      onQuote={(snippet) =>
-                        setReplyTarget({ messageId: msg.messageId, preview: snippet.slice(0, 80) })
-                      }
-                      onOpenCanvas={({ title, markdown }) => setCanvasDoc({ title, markdown })}
-                      onOpenNativeSession={(fb) => handleOpenNativeSession(fb)}
-                    />
-                    <ParallelDelegationInlineSlot
-                      conversationId={activeConvId}
-                      messageId={msg.messageId}
-                    />
-                    {showInlineCollabAfterThis && renderInlineCollabLine()}
+                    {!isOwn && isBotMessage && (
+                      <div className="shrink-0 pt-1" data-testid="msg-bot-avatar">
+                        <BotAvatar
+                          emoji=""
+                          seed={botSeed}
+                          avatar={longDocAppearance?.avatar}
+                          avatarShape={longDocAppearance?.avatarShape}
+                          avatarColor={longDocAppearance?.avatarColor}
+                          platformId={resolvedBotPlatform}
+                          size="xs"
+                          ringClassName="ring-main"
+                        />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <LongMessageInlineView
+                        route={resolvedRoute}
+                        conversationId={activeConvId}
+                        messageId={msg.messageId}
+                        markdown={parsed.markdown}
+                        botIdentity={identity}
+                        conversationKind={convKind}
+                        viewport={viewport}
+                        externalAttachments={parsed.externalAttachments}
+                        initialSearchQuery={searchQuery || undefined}
+                        onInspectRoute={onToggleInspector}
+                        onCopy={(text) => handleCopy(msg.messageId, text)}
+                        onQuote={(snippet) =>
+                          setReplyTarget({ messageId: msg.messageId, preview: snippet.slice(0, 80) })
+                        }
+                        onOpenCanvas={({ title, markdown }) => setCanvasDoc({ title, markdown })}
+                        onOpenNativeSession={(fb) => handleOpenNativeSession(fb)}
+                      />
+                      <ParallelDelegationInlineSlot
+                        conversationId={activeConvId}
+                        messageId={msg.messageId}
+                      />
+                      {showInlineCollabAfterThis && renderInlineCollabLine()}
+                    </div>
                   </div>
                 )
               }
@@ -2025,7 +2054,7 @@ export function LunaChatPane({
                             data-testid="msg-bot-disambiguation-tag"
                             className="rounded-full bg-sunken px-1.5 py-0.2 text-[10px] font-medium text-ink-secondary"
                           >
-                            {resolvedAccountAlias}
+                            {formatSafeGroupDisambiguationTag(resolvedAccountAlias)}
                           </span>
                         )}
                         {!isBotMessage && participant?.accountAlias && (
@@ -2692,8 +2721,8 @@ export function LunaChatPane({
             </div>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
-            <article className="mx-auto max-w-[780px] whitespace-pre-wrap text-[14.5px] leading-7 text-ink">
-              {canvasDoc.markdown}
+            <article className="mx-auto max-w-[780px] text-[14.5px] leading-[1.7] text-ink">
+              <MarkdownText text={canvasDoc.markdown} />
             </article>
           </div>
         </div>

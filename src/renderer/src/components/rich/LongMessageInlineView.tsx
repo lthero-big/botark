@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   ImageOff,
+  Info,
   ListTree,
   Maximize2,
   Search,
@@ -27,9 +28,14 @@ import {
   type NativeWebFallback,
   type RichMessageEnvelope
 } from '@shared/richMessage'
+import {
+  MarkdownText,
+  buildSequentialHeadingId,
+  stripInlineMarkdownSyntax
+} from '@/components/chat/MarkdownText'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
-import { BotIdentityHeader } from './BotIdentityHeader'
+import { BotIdentityHeader, formatBotIdentityTooltip } from './BotIdentityHeader'
 import { RichMessageCard, type RichMessageCardProps } from './RichMessageCard'
 
 export interface ExternalAttachmentPreview {
@@ -47,6 +53,8 @@ export interface LongMessageInlineViewProps {
   readonly messageId: string
   readonly markdown: string
   readonly botIdentity?: BotIdentityBadge
+  readonly conversationKind?: 'dm' | 'group' | 'delegation'
+  readonly showFullIdentityHeader?: boolean
   readonly isStreaming?: boolean
   readonly viewport?: 'desktop' | 'mobile'
   readonly policy?: LongMessageDisplayPolicy
@@ -62,6 +70,7 @@ export interface LongMessageInlineViewProps {
     readonly title: string
     readonly markdown: string
   }) => void
+  readonly onInspectRoute?: () => void
   readonly onCopy?: (text: string) => void
   readonly onQuote?: (snippet: string) => void
   readonly onShare?: (messageId: string) => void
@@ -78,208 +87,38 @@ interface ParsedHeading {
   readonly text: string
 }
 
-type ParsedBlock =
-  | { readonly type: 'heading'; readonly id: string; readonly level: number; readonly text: string }
-  | { readonly type: 'code'; readonly lang: string; readonly code: string }
-  | { readonly type: 'table'; readonly headers: readonly string[]; readonly rows: ReadonlyArray<readonly string[]> }
-  | { readonly type: 'list'; readonly items: readonly string[] }
-  | { readonly type: 'paragraph'; readonly text: string }
-
-function slugifyHeading(text: string, idx: number): string {
-  const base = text
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s-]/gu, '')
-    .trim()
-    .replace(/\s+/g, '-')
-    .slice(0, 48)
-  return `sec-${idx}-${base || 'section'}`
-}
-
-function parseLightweightMarkdown(markdown: string): {
-  readonly blocks: readonly ParsedBlock[]
-  readonly headings: readonly ParsedHeading[]
-} {
+function extractLongDocHeadings(markdown: string): readonly ParsedHeading[] {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n')
-  const blocks: ParsedBlock[] = []
   const headings: ParsedHeading[] = []
-  let i = 0
+  let inFence = false
   let headingIdx = 0
 
-  while (i < lines.length) {
-    const line = lines[i] ?? ''
-    const trimmed = line.trim()
-    if (!trimmed) {
-      i += 1
-      continue
-    }
-
-    // Fenced code block
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
     if (trimmed.startsWith('```')) {
-      const lang = trimmed.slice(3).trim()
-      const codeLines: string[] = []
-      i += 1
-      while (i < lines.length && !(lines[i] ?? '').trim().startsWith('```')) {
-        codeLines.push(lines[i] ?? '')
-        i += 1
-      }
-      if (i < lines.length) i += 1
-      blocks.push({ type: 'code', lang, code: codeLines.join('\n') })
+      inFence = !inFence
       continue
     }
-
-    // Heading
+    if (inFence) continue
     const hMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed)
-    if (hMatch) {
-      const level = hMatch[1]!.length
-      const text = hMatch[2]!.trim()
-      const id = slugifyHeading(text, ++headingIdx)
-      headings.push({ id, level, text })
-      blocks.push({ type: 'heading', id, level, text })
-      i += 1
-      continue
-    }
-
-    // Markdown table
-    if (
-      trimmed.includes('|') &&
-      i + 1 < lines.length &&
-      /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1] ?? '')
-    ) {
-      const parseCells = (row: string) =>
-        row
-          .trim()
-          .replace(/^\|/, '')
-          .replace(/\|$/, '')
-          .split('|')
-          .map((c) => c.trim())
-      const headers = parseCells(trimmed)
-      i += 2
-      const rows: string[][] = []
-      while (i < lines.length && (lines[i] ?? '').includes('|') && (lines[i] ?? '').trim()) {
-        rows.push(parseCells(lines[i]!))
-        i += 1
-      }
-      blocks.push({ type: 'table', headers, rows })
-      continue
-    }
-
-    // Unordered/ordered list
-    if (/^(?:[-*+]|\d+\.)\s+/.test(trimmed)) {
-      const items: string[] = []
-      while (i < lines.length && /^(?:[-*+]|\d+\.)\s+/.test((lines[i] ?? '').trim())) {
-        items.push((lines[i] ?? '').trim().replace(/^(?:[-*+]|\d+\.)\s+/, ''))
-        i += 1
-      }
-      blocks.push({ type: 'list', items })
-      continue
-    }
-
-    // Paragraph
-    const paraLines: string[] = [trimmed]
-    i += 1
-    while (
-      i < lines.length &&
-      (lines[i] ?? '').trim() &&
-      !(lines[i] ?? '').trim().startsWith('```') &&
-      !/^#{1,4}\s+/.test((lines[i] ?? '').trim()) &&
-      !/^(?:[-*+]|\d+\.)\s+/.test((lines[i] ?? '').trim())
-    ) {
-      paraLines.push((lines[i] ?? '').trim())
-      i += 1
-    }
-    blocks.push({ type: 'paragraph', text: paraLines.join(' ') })
+    if (!hMatch) continue
+    const level = hMatch[1]!.length
+    const rawText = hMatch[2]!.trim()
+    const cleanText = stripInlineMarkdownSyntax(rawText)
+    const id = buildSequentialHeadingId(rawText, ++headingIdx)
+    headings.push({ id, level, text: cleanText || rawText })
   }
 
-  return { blocks, headings }
-}
-
-function renderInlineSafeText(
-  text: string,
-  platformId: BotRouteTuple['providerId'],
-  searchQuery: string
-) {
-  // Split Markdown links `[label](url)` while rejecting unsafe schemes via `isSafeActionUrl`.
-  const tokenRe = /\[([^\]]+)\]\(([^)]+)\)/g
-  const parts: Array<string | { label: string; url: string }> = []
-  let lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIndex) parts.push(text.slice(lastIndex, match.index))
-    parts.push({ label: match[1]!, url: match[2]! })
-    lastIndex = match.index + match[0].length
-  }
-  if (lastIndex < text.length) parts.push(text.slice(lastIndex))
-
-  const q = searchQuery.trim().toLowerCase()
-
-  return parts.map((part, idx) => {
-    if (typeof part === 'object') {
-      if (isSafeActionUrl(part.url, platformId)) {
-        return (
-          <a
-            key={idx}
-            href={part.url}
-            target="_blank"
-            rel="noreferrer noopener"
-            className="font-medium text-accent-600 underline underline-offset-2 hover:text-accent-700"
-          >
-            {part.label}
-          </a>
-        )
-      }
-      return (
-        <span key={idx} className="rounded bg-sunken px-1 text-ink-muted" title="已拦截不安全链接">
-          {part.label}
-        </span>
-      )
-    }
-
-    if (!q) return <span key={idx}>{part}</span>
-    const lower = part.toLowerCase()
-    if (!lower.includes(q)) return <span key={idx}>{part}</span>
-
-    const chunks: Array<{ text: string; hit: boolean }> = []
-    let cursor = 0
-    let pos = lower.indexOf(q, cursor)
-    while (pos !== -1) {
-      if (pos > cursor) {
-        chunks.push({ text: part.slice(cursor, pos), hit: false })
-      }
-      chunks.push({ text: part.slice(pos, pos + q.length), hit: true })
-      cursor = pos + q.length
-      pos = lower.indexOf(q, cursor)
-    }
-    if (cursor < part.length) {
-      chunks.push({ text: part.slice(cursor), hit: false })
-    }
-
-    return (
-      <span key={idx}>
-        {chunks.map((chunk, chunkIdx) =>
-          chunk.hit ? (
-            <mark
-              key={chunkIdx}
-              data-search-hit
-              className="rounded bg-status-attention/25 px-0.5 text-ink"
-            >
-              {chunk.text}
-            </mark>
-          ) : (
-            <span key={chunkIdx}>{chunk.text}</span>
-          )
-        )}
-      </span>
-    )
-  })
+  return headings
 }
 
 /**
  * AC-8B Long-Message Inline Reader + Rich Interactive Coexistence View:
- * - Defaults to full inline expansion in the chat stream (ChatGPT-style reading flow).
- * - Never forces 340px collapse or Canvas redirect; keeps Canvas & native web as optional entries.
- * - Supports global/conversation collapse threshold, per-message manual toggle, persisted reading
- *   state + scroll anchor restoration, streaming, TOC, code blocks, tables, in-message search,
- *   font size & line-width controls, 375/390px mobile layout, and strict media/privacy gates.
+ * - Reuses the safe full-featured `MarkdownText` renderer (bold, italic, inline code,
+ *   horizontal rules, nested/task lists, tables, blockquotes, fenced code blocks, safe links).
+ * - Defaults to full inline expansion in the chat stream; Canvas stays optional, never forced.
+ * - Keeps DM/Group headers restrained: internal user ID, provider slug, workspace mode,
+ *   and Hub URL live in Bot/Conversation Inspector or on-demand tooltip, never repeated on every card.
  */
 export const LongMessageInlineView = memo(function LongMessageInlineView(
   props: LongMessageInlineViewProps
@@ -294,6 +133,8 @@ function LongMessageInlineViewInner({
   messageId,
   markdown,
   botIdentity,
+  conversationKind = 'dm',
+  showFullIdentityHeader = false,
   isStreaming = false,
   viewport = 'desktop',
   policy,
@@ -304,6 +145,7 @@ function LongMessageInlineViewInner({
   nativeSessionFallback,
   initialSearchQuery = '',
   onOpenCanvas,
+  onInspectRoute,
   onCopy,
   onQuote,
   onShare,
@@ -334,7 +176,6 @@ function LongMessageInlineViewInner({
   const [searchOpen, setSearchOpen] = useState(Boolean(initialSearchQuery))
   const [searchQuery, setSearchQuery] = useState(initialSearchQuery)
   const [tocOpen, setTocOpen] = useState(false)
-  const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null)
   const [copiedAll, setCopiedAll] = useState(false)
   const [approvedMediaIds, setApprovedMediaIds] = useState<ReadonlySet<string>>(new Set())
 
@@ -345,9 +186,13 @@ function LongMessageInlineViewInner({
     isStreaming
   })
 
-  const { blocks, headings } = useMemo(() => parseLightweightMarkdown(markdown), [markdown])
-  const articleTitle = headings[0]?.text ?? '对话长文'
+  const headings = useMemo(() => extractLongDocHeadings(markdown), [markdown])
+  const articleTitle = headings[0]?.text ?? '长文'
   const routeKey = buildBotRouteKey(route)
+  const routeTooltip = useMemo(
+    () => formatBotIdentityTooltip(route, botIdentity),
+    [route, botIdentity]
+  )
 
   const fontSizeCls =
     fontSize === 'sm'
@@ -361,6 +206,11 @@ function LongMessageInlineViewInner({
     : contentWidth === 'wide'
       ? 'max-w-[920px]'
       : 'max-w-[720px]'
+
+  const controlPillCls = cn(
+    'inline-flex items-center gap-1 rounded-full border border-line bg-main text-[11px] text-ink-secondary hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40',
+    isMobile ? 'min-h-[34px] px-2.5 py-1' : 'min-h-[26px] px-2 py-0.5'
+  )
 
   const toggleExpand = () => {
     const next = !expansion.isExpanded
@@ -385,6 +235,12 @@ function LongMessageInlineViewInner({
     return markdown.toLowerCase().split(q).length - 1
   }, [markdown, searchQuery])
 
+  const richCardDensity = showFullIdentityHeader
+    ? 'inspector'
+    : conversationKind === 'group'
+      ? 'chat_group'
+      : 'chat_dm'
+
   return (
     <article
       data-long-message-inline={messageId}
@@ -399,23 +255,46 @@ function LongMessageInlineViewInner({
         className
       )}
     >
-      {/* Top disambiguation + lightweight controls */}
+      {/* Restrained header: Group keeps speaker + tiny platform icon + duplicate-only tag; DM omits repeated identity/Hub/ID noise */}
       <div className="flex flex-col gap-2 border-b border-line/80 pb-2.5">
-        <BotIdentityHeader route={route} identity={botIdentity} viewport={viewport} />
+        {(showFullIdentityHeader || conversationKind === 'group') && (
+          <BotIdentityHeader
+            route={route}
+            identity={botIdentity}
+            viewport={viewport}
+            density={showFullIdentityHeader ? 'inspector' : 'chat_group'}
+          />
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-muted">
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1 font-medium text-ink-secondary">
-              <BookOpen className="size-3.5 text-accent-600" aria-hidden />
-              <span>{articleTitle}</span>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span
+              className="inline-flex min-w-0 items-center gap-1.5 font-medium text-ink-secondary"
+              title={routeTooltip}
+            >
+              <BookOpen className="size-3.5 shrink-0 text-accent-600" aria-hidden />
+              <span className="truncate">{articleTitle}</span>
             </span>
-            <span className="tabular-nums">{markdown.length} 字</span>
+            <span className="shrink-0 tabular-nums text-[11px] text-ink-faint">
+              {markdown.length} 字
+            </span>
+            {onInspectRoute && (
+              <button
+                type="button"
+                aria-label="查看 Bot 与会话详情"
+                title={routeTooltip}
+                onClick={onInspectRoute}
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-ink-faint hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
+              >
+                <Info className="size-3.5" aria-hidden />
+              </button>
+            )}
             {isStreaming && (
               <span
                 data-streaming-badge
-                className="rounded-full bg-accent-50 px-2 py-0.5 text-[10.5px] font-medium text-accent-700"
+                className="shrink-0 rounded-full bg-accent-50 px-2 py-0.5 text-[10.5px] font-medium text-accent-700"
               >
-                流式生成中…
+                生成中…
               </span>
             )}
           </div>
@@ -426,7 +305,7 @@ function LongMessageInlineViewInner({
                 type="button"
                 aria-expanded={tocOpen}
                 onClick={() => setTocOpen((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-full border border-line bg-main px-2 py-1 text-[11px] text-ink-secondary hover:bg-hover"
+                className={controlPillCls}
               >
                 <ListTree className="size-3" aria-hidden />
                 目录 ({headings.length})
@@ -436,7 +315,7 @@ function LongMessageInlineViewInner({
               type="button"
               aria-pressed={searchOpen}
               onClick={() => setSearchOpen((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-full border border-line bg-main px-2 py-1 text-[11px] text-ink-secondary hover:bg-hover"
+              className={controlPillCls}
             >
               <Search className="size-3" aria-hidden />
               搜索
@@ -446,7 +325,7 @@ function LongMessageInlineViewInner({
               onClick={() =>
                 setFontSize((prev) => (prev === 'sm' ? 'md' : prev === 'md' ? 'lg' : 'sm'))
               }
-              className="rounded-full border border-line bg-main px-2 py-1 text-[11px] text-ink-secondary hover:bg-hover"
+              className={controlPillCls}
               title="切换字号"
             >
               A {fontSize.toUpperCase()}
@@ -457,7 +336,7 @@ function LongMessageInlineViewInner({
                 onClick={() =>
                   setContentWidth((prev) => (prev === 'comfortable' ? 'wide' : 'comfortable'))
                 }
-                className="rounded-full border border-line bg-main px-2 py-1 text-[11px] text-ink-secondary hover:bg-hover"
+                className={controlPillCls}
               >
                 {contentWidth === 'wide' ? '标准宽度' : '宽幅阅读'}
               </button>
@@ -466,18 +345,19 @@ function LongMessageInlineViewInner({
               <button
                 type="button"
                 data-toggle-collapse
+                aria-expanded={expansion.isExpanded}
                 onClick={toggleExpand}
-                className="inline-flex items-center gap-0.5 rounded-full border border-line bg-main px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:bg-hover"
+                className={cn(controlPillCls, 'font-medium')}
               >
                 {expansion.isExpanded ? (
                   <>
                     <ChevronUp className="size-3" aria-hidden />
-                    收起长文
+                    收起
                   </>
                 ) : (
                   <>
                     <ChevronDown className="size-3" aria-hidden />
-                    展开全文
+                    展开
                   </>
                 )}
               </button>
@@ -487,7 +367,10 @@ function LongMessageInlineViewInner({
                 type="button"
                 data-optional-canvas-btn
                 onClick={() => onOpenCanvas({ messageId, title: articleTitle, markdown })}
-                className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-main px-2.5 py-1 text-[11px] font-medium text-accent-600 hover:bg-hover"
+                className={cn(
+                  controlPillCls,
+                  'border-line-strong font-medium text-accent-600'
+                )}
               >
                 <Maximize2 className="size-3" aria-hidden />
                 在 Canvas 查看
@@ -524,7 +407,7 @@ function LongMessageInlineViewInner({
                     href={`#${h.id}`}
                     onClick={() => selectAnchor(h.id)}
                     className={cn(
-                      'hover:text-accent-600 hover:underline',
+                      'inline-block rounded py-0.5 hover:text-accent-600 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40',
                       activeAnchor === h.id ? 'font-semibold text-accent-700' : 'text-ink-secondary'
                     )}
                   >
@@ -557,7 +440,7 @@ function LongMessageInlineViewInner({
           data-collapsed-preview
           className="flex flex-col gap-2 rounded-xl bg-sunken/50 p-3 text-[13px] text-ink-secondary"
         >
-          <p className="line-clamp-3">{markdown.slice(0, 240)}…</p>
+          <p className="line-clamp-3">{stripInlineMarkdownSyntax(markdown.slice(0, 260))}…</p>
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="primary" onClick={toggleExpand}>
               展开全部 {markdown.length} 字
@@ -574,102 +457,15 @@ function LongMessageInlineViewInner({
           </div>
         </div>
       ) : (
-        <div data-full-inline-body className={cn('flex flex-col gap-3 text-ink', fontSizeCls)}>
-          {blocks.map((block, idx) => {
-            switch (block.type) {
-              case 'heading':
-                return (
-                  <h3
-                    key={block.id}
-                    id={block.id}
-                    onClick={() => selectAnchor(block.id)}
-                    className={cn(
-                      'scroll-mt-4 font-semibold tracking-tight text-ink',
-                      block.level === 1
-                        ? 'text-[18px]'
-                        : block.level === 2
-                          ? 'text-[16px]'
-                          : 'text-[14.5px]'
-                    )}
-                  >
-                    {renderInlineSafeText(block.text, route.providerId, searchQuery)}
-                  </h3>
-                )
-              case 'code':
-                return (
-                  <div
-                    key={idx}
-                    className="overflow-hidden rounded-xl border border-line bg-sunken/70"
-                  >
-                    <div className="flex items-center justify-between border-b border-line px-3 py-1.5 text-[11px] text-ink-muted">
-                      <span className="font-mono">{block.lang || 'code'}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onCopy?.(block.code)
-                          setCopiedCodeIdx(idx)
-                        }}
-                        className="inline-flex items-center gap-1 hover:text-ink"
-                      >
-                        {copiedCodeIdx === idx ? (
-                          <Check className="size-3 text-status-online" aria-hidden />
-                        ) : (
-                          <Copy className="size-3" aria-hidden />
-                        )}
-                        <span>{copiedCodeIdx === idx ? '已复制' : '复制代码'}</span>
-                      </button>
-                    </div>
-                    <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-5 text-ink">
-                      <code>{block.code}</code>
-                    </pre>
-                  </div>
-                )
-              case 'table':
-                return (
-                  <div
-                    key={idx}
-                    className="w-full overflow-x-auto rounded-xl border border-line bg-main"
-                  >
-                    <table className="w-full min-w-[320px] border-collapse text-left text-[12.5px]">
-                      <thead className="bg-sunken/70 text-ink-secondary">
-                        <tr>
-                          {block.headers.map((h, hIdx) => (
-                            <th key={hIdx} className="border-b border-line px-3 py-2 font-semibold">
-                              {h}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-line">
-                        {block.rows.map((row, rIdx) => (
-                          <tr key={rIdx}>
-                            {row.map((cell, cIdx) => (
-                              <td key={cIdx} className="px-3 py-2 text-ink">
-                                {renderInlineSafeText(cell, route.providerId, searchQuery)}
-                              </td>
-                            ))}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )
-              case 'list':
-                return (
-                  <ul key={idx} className="list-disc space-y-1 pl-5 text-ink">
-                    {block.items.map((item, itemIdx) => (
-                      <li key={itemIdx}>{renderInlineSafeText(item, route.providerId, searchQuery)}</li>
-                    ))}
-                  </ul>
-                )
-              case 'paragraph':
-                return (
-                  <p key={idx} className="break-words [overflow-wrap:anywhere]">
-                    {renderInlineSafeText(block.text, route.providerId, searchQuery)}
-                  </p>
-                )
-            }
-          })}
+        <div data-full-inline-body className={cn('text-ink', fontSizeCls)}>
+          <MarkdownText
+            text={markdown}
+            searchQuery={searchQuery}
+            headingAnchorStyle="sequential"
+            onHeadingClick={selectAnchor}
+            isSafeUrl={(url) => isSafeActionUrl(url, route.providerId)}
+            onCopyCode={onCopy}
+          />
         </div>
       )}
 
@@ -755,6 +551,7 @@ function LongMessageInlineViewInner({
               key={`${buildBotRouteKey(env)}::${env.envelopeId}`}
               envelope={env}
               viewport={viewport}
+              density={richCardDensity}
               onDispatchAction={onDispatchRichAction}
               onOpenNativeSession={onOpenNativeSession}
               onEditOfflineDraft={onEditOfflineDraft}
@@ -773,7 +570,7 @@ function LongMessageInlineViewInner({
               onCopy?.(markdown)
               setCopiedAll(true)
             }}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink"
+            className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
           >
             {copiedAll ? <Check className="size-3 text-status-online" /> : <Copy className="size-3" />}
             <span>{copiedAll ? '已复制' : '复制'}</span>
@@ -781,7 +578,7 @@ function LongMessageInlineViewInner({
           <button
             type="button"
             onClick={() => onQuote?.(markdown.slice(0, 140))}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink"
+            className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
           >
             <CornerDownRight className="size-3" />
             <span>引用</span>
@@ -789,7 +586,7 @@ function LongMessageInlineViewInner({
           <button
             type="button"
             onClick={() => onShare?.(messageId)}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink"
+            className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
           >
             <Share2 className="size-3" />
             <span>分享</span>
@@ -802,7 +599,7 @@ function LongMessageInlineViewInner({
           <button
             type="button"
             onClick={() => onOpenNativeSession(nativeSessionFallback)}
-            className="inline-flex items-center gap-1 rounded-full border border-line bg-main px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
+            className="inline-flex min-h-[28px] items-center gap-1 rounded-full border border-line bg-main px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
           >
             <ExternalLink className="size-3 text-accent-600" aria-hidden />
             <span>{nativeSessionFallback.label}</span>
