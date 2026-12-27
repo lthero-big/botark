@@ -1883,10 +1883,13 @@ export function LunaChatPane({
       className="relative flex h-full min-h-0 flex-col bg-main"
       data-testid="luna-chat-pane"
     >
-      {/* Centered Bot Capsule Header: 3-column symmetric grid, decoupled health + run status */}
+      {/* Centered Bot Capsule Header: non-overlapping adaptive grid (symmetric on wide canvas, collision-free with inspector/mobile) */}
       <header
         data-testid="luna-chat-header"
-        className="grid h-[54px] shrink-0 grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-2 border-b border-line bg-main px-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,auto)_minmax(0,1fr)] sm:px-4"
+        className={cn(
+          'grid h-[54px] shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 border-b border-line bg-main px-3 sm:px-4',
+          !inspectorOpen && 'xl:grid-cols-[minmax(0,1fr)_minmax(0,auto)_minmax(0,1fr)]'
+        )}
       >
         <div className="flex min-w-0 items-center justify-start">
           {viewport === 'mobile' && onBackMobile && (
@@ -3272,9 +3275,13 @@ export function LunaChatPane({
                 placeholder={
                   profile.connectionState === 'offline'
                     ? '当前离线，消息将进入待发队列…'
-                    : convKind === 'group'
-                      ? `给 ${convTitle} 发消息（@ 提及、/ 模板、粘贴或拖拽附件）…`
-                      : `给 ${convTitle} 发消息（/ 模板、粘贴或拖拽附件）…`
+                    : viewport === 'mobile'
+                      ? convKind === 'group'
+                        ? '发消息，@ 提及或 / 模板…'
+                        : '发消息或 / 模板…'
+                      : convKind === 'group'
+                        ? `给 ${convTitle} 发消息（@ 提及、/ 模板、粘贴或拖拽附件）…`
+                        : `给 ${convTitle} 发消息（/ 模板、粘贴或拖拽附件）…`
                 }
                 aria-label="消息输入框"
                 data-testid="chat-composer-input"
