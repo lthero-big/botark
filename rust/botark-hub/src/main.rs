@@ -11,7 +11,7 @@
 use botark_hub::crypto::decode_master_key;
 use botark_hub::delegation::DelegationEngine;
 use botark_hub::hub_state::{HubConfig, HubEngine, DEFAULT_ACCESS_TTL_MS};
-use botark_hub::security::{assert_safe_bind_policy, is_loopback_host};
+use botark_hub::security::BindPolicy;
 use botark_hub::server::{build_router, AppState};
 use botark_hub::storage::{
     export_backend_to_ts_dir, migrate_ts_dir_to_backend, EncryptedFileStorageBackend,
@@ -34,7 +34,7 @@ struct Cli {
     #[arg(long)]
     env_file: Option<PathBuf>,
 
-    /// Bind host (default 127.0.0.1; non-loopback rejected unless --allow-non-loopback)
+    /// Bind host (default 127.0.0.1)
     #[arg(long)]
     host: Option<String>,
 
@@ -58,9 +58,17 @@ struct Cli {
     #[arg(long)]
     storage_backend: Option<String>,
 
-    /// Explicitly permit non-loopback bind (fail-closed by default)
-    #[arg(long, default_value_t = false)]
+    /// Legacy alias for --bind-policy all
+    #[arg(long, global = true, conflicts_with = "bind_policy")]
     allow_non_loopback: bool,
+
+    /// Restrict bind and peer addresses (default loopback)
+    #[arg(long, global = true, value_enum)]
+    bind_policy: Option<BindPolicy>,
+
+    /// Accept one X-Forwarded-For IP from a loopback proxy that overwrites this header
+    #[arg(long, global = true)]
+    trust_proxy: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -81,8 +89,6 @@ enum Commands {
         web_dist: Option<PathBuf>,
         #[arg(long)]
         storage_backend: Option<String>,
-        #[arg(long, default_value_t = false)]
-        allow_non_loopback: bool,
     },
     /// Idempotently migrate a synthetic TS 5-file encrypted data directory into Rust Hub storage
     Migrate {
@@ -180,6 +186,11 @@ async fn main() {
 
     let cli = Cli::parse();
 
+    let policy = cli.bind_policy.unwrap_or(if cli.allow_non_loopback {
+        BindPolicy::All
+    } else {
+        BindPolicy::Loopback
+    });
     match cli.command {
         Some(Commands::Migrate {
             from_ts_dir,
@@ -243,7 +254,6 @@ async fn main() {
             data_dir,
             web_dist,
             storage_backend,
-            allow_non_loopback,
         }) => {
             run_serve(
                 env_file,
@@ -253,7 +263,8 @@ async fn main() {
                 data_dir,
                 web_dist,
                 storage_backend,
-                allow_non_loopback,
+                policy,
+                cli.trust_proxy,
             )
             .await;
         }
@@ -266,7 +277,8 @@ async fn main() {
                 cli.data_dir,
                 cli.web_dist,
                 cli.storage_backend,
-                cli.allow_non_loopback,
+                policy,
+                cli.trust_proxy,
             )
             .await;
         }
@@ -282,7 +294,8 @@ async fn run_serve(
     data_dir_arg: Option<PathBuf>,
     web_dist_arg: Option<PathBuf>,
     storage_backend_arg: Option<String>,
-    allow_non_loopback: bool,
+    bind_policy: BindPolicy,
+    trust_proxy: bool,
 ) {
     let file_env = env_file
         .as_deref()
@@ -301,17 +314,12 @@ async fn run_serve(
         .or_else(|| env_or(&file_env, "BOTARK_WEB_PORT").and_then(|s| s.parse().ok()))
         .or_else(|| env_or(&file_env, "BOTARK_PROXY_PORT").and_then(|s| s.parse().ok()));
 
-    if let Err(e) = assert_safe_bind_policy(&host, allow_non_loopback) {
+    let host = bind_policy.bind_host(&host).unwrap_or_else(|e| {
         eprintln!("[botark-hub] FATAL: {}", e.message);
         std::process::exit(1);
-    }
-    if !is_loopback_host(&host) && !allow_non_loopback {
-        eprintln!(
-            "[botark-hub] FATAL: refusing non-loopback host \"{}\"",
-            host
-        );
-        std::process::exit(1);
-    }
+    });
+    let trust_proxy = trust_proxy
+        || env_or(&file_env, "BOTARK_HUB_TRUST_PROXY").as_deref() == Some("true");
 
     let master_key = match env_or(&file_env, "BOTARK_HUB_MASTER_KEY") {
         Some(k) if decode_master_key(&k).is_ok() => k,
@@ -378,6 +386,8 @@ async fn run_serve(
     }
 
     let config = HubConfig {
+        bind_policy,
+        trust_proxy,
         hub_id: hub_id.clone(),
         bootstrap_token,
         master_key_base64url: master_key,
