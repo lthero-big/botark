@@ -4,10 +4,15 @@ import type {
   PlatformAccount,
   PlatformId
 } from '@adapters/types'
+import type { BotRunState, ProviderGatewayState } from '@shared/hub/localAccountStatus'
 
 /** A platform account as tracked by BotHub (accounts can back several bots). */
 export interface BotAccount extends PlatformAccount {
   status: ConnectionStatus
+  /** Orthogonal provider gateway / transport readiness (RHEA-743). */
+  gatewayState?: ProviderGatewayState
+  /** Orthogonal execution / run activity state (RHEA-743). */
+  runState?: BotRunState
   /** Batch import fingerprint of the login email (see museImportKey). */
   importKey?: string
   /** Human-readable reason for the current status (e.g. an error). */

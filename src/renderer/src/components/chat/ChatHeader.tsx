@@ -14,6 +14,7 @@ import { BotAvatar } from '@/components/ui/Avatar'
 import { IconButton } from '@/components/ui/IconButton'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { STATUS_LABEL } from '@/components/ui/Status'
+import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import { resolveBotIdentity } from '@/lib/botIdentity'
 import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
@@ -168,17 +169,33 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
   }
 
   const status = activeAccount?.status ?? 'offline'
+  const activity = useBotStore((s) => s.activity[bot.activeAccountId])
+  const resolvedAccountStatus = useMemo(
+    () =>
+      resolveLocalAccountStatus({
+        platformId: bot.platformId,
+        status,
+        statusDetail: activeAccount?.statusDetail,
+        gatewayState: activeAccount?.gatewayState,
+        runState: activeAccount?.runState,
+        pending: activeAccount?.pending,
+        typing,
+        activityBusy: activity?.busy,
+        locale
+      }),
+    [bot.platformId, status, activeAccount?.statusDetail, activeAccount?.gatewayState, activeAccount?.runState, activeAccount?.pending, typing, activity?.busy, locale]
+  )
+  const effectiveStatus = resolvedAccountStatus.connectionStatus
   const execBadge = useMemo(
     () =>
       resolveExecutionBadge({
         platformId: bot.platformId,
         isElectron,
-        accountStatus: status,
+        accountStatus: effectiveStatus,
         nodes: hubNodes
       }),
-    [bot.platformId, status, hubNodes]
+    [bot.platformId, effectiveStatus, hubNodes]
   )
-  const activity = useBotStore((s) => s.activity[bot.activeAccountId])
   const watched = useWatchStore(selectIsWatched(`bot:${bot.id}`))
   const activityLine = activity
     ? `${activity.emoji ? activity.emoji + ' ' : ''}${activity.text || (activity.busy ? t('Working…') : '')}${
@@ -189,12 +206,15 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
   useEnsureGrokAgentBound(bot)
 
   const singleStatusLabel = useMemo(() => {
-    if (status === 'online') return execBadge.label
+    if (!resolvedAccountStatus.isReady) {
+      return resolvedAccountStatus.summaryLabel
+    }
+    if (effectiveStatus === 'online') return execBadge.label
     if (execBadge.kind === 'node_offline') {
       return execBadge.label
     }
-    return STATUS_LABEL[status]
-  }, [status, execBadge])
+    return STATUS_LABEL[effectiveStatus]
+  }, [resolvedAccountStatus, effectiveStatus, execBadge])
 
   return (
     <>

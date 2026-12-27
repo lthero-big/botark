@@ -27,8 +27,10 @@ export type PlatformId =
   | 'orca'
   | 'today'
 
+import type { BotRunState, ProviderGatewayState } from '@shared/hub/localAccountStatus'
+
 /** Connection state of a single platform account. */
-export type ConnectionStatus = 'online' | 'busy' | 'attention' | 'offline' | 'error'
+export type ConnectionStatus = 'online' | 'busy' | 'connecting' | 'attention' | 'offline' | 'error'
 
 export interface PlatformDescriptor {
   id: PlatformId
@@ -292,7 +294,14 @@ export type AdapterEvent =
   | { type: 'message'; message: IncomingMessage & { widgets?: MuseOptionWidget[]; richWidgets?: MuseRichWidget[]; tools?: MuseToolCall[]; media?: MuseMediaPart[] } }
   | { type: 'message_delta'; sessionId?: string; messageId: string; conversationId: string; accountId: string; text: string; widgets?: MuseOptionWidget[]; richWidgets?: MuseRichWidget[]; tools?: MuseToolCall[]; media?: MuseMediaPart[] }
   | { type: 'typing'; sessionId?: string; conversationId: string; accountId: string; isTyping: boolean }
-  | { type: 'status'; accountId: string; status: ConnectionStatus; detail?: string }
+  | {
+      type: 'status'
+      accountId: string
+      status: ConnectionStatus
+      detail?: string
+      gatewayState?: ProviderGatewayState
+      runState?: BotRunState
+    }
   | { type: 'activity'; sessionId?: string; accountId: string; activity: AgentActivity }
   | { type: 'approvals'; accountId: string; pending: MuseApproval[] }
   | {

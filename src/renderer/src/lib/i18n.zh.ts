@@ -391,6 +391,7 @@ export const ZH: Record<string, string> = {
   "Drag to reorder": "拖动调整分组顺序",
   "Idle": "空闲",
   "Running": "运行中",
+  "Connecting": "连接中",
   "Action required": "需要处理",
   "Offline": "离线",
   "Error": "错误",

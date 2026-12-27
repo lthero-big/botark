@@ -125,22 +125,45 @@ export interface MuseRpcRequest {
   conversationId?: string
 }
 
+export type MuseGatewayErrorCode =
+  | 'cvm_required'
+  | 'signed_out'
+  | 'handshake_failed'
+  | 'closed'
+  | 'timeout'
+  | 'http'
+  | 'payload_too_large'
+  | 'reset'
+  | 'unknown_method'
+
 export interface MuseSessionStatus {
   accountId: string
   signedIn: boolean
   ready: boolean
   hook: 'sendRequest' | 'dom' | 'none'
+  /** Active confirmed transport backing `ready === true` (`native` Noise WSS, page `hook`, or `none`). */
+  transport?: 'native' | 'hook' | 'none'
   url: string
   pendingApprovals: number
-  /** Connection lifecycle for UI: connecting → waking-vm → ready. */
+  /** Connection lifecycle for UI: connecting / reconnecting / waking-vm → ready (or signed-out / error). */
   phase?: MuseConnectionPhase
   /** Human-readable detail for the current phase. */
   phaseDetail?: string
+  /** Structured gateway failure code when `phase === 'error' | 'reconnecting' | 'signed-out'`. */
+  gatewayErrorCode?: MuseGatewayErrorCode
   /** Another BotArk account id signed into the same Muse viewer (duplicate login). */
   duplicateAccountId?: string
 }
 
-export type MuseConnectionPhase = 'signed-out' | 'connecting' | 'hydrating' | 'waking-vm' | 'reloading' | 'ready'
+export type MuseConnectionPhase =
+  | 'signed-out'
+  | 'connecting'
+  | 'reconnecting'
+  | 'hydrating'
+  | 'waking-vm'
+  | 'reloading'
+  | 'error'
+  | 'ready'
 
 
 /** Renderer-safe option chip widget (onboarding Kai/Juno, etc.). */
