@@ -8,12 +8,28 @@ import {
 } from '@shared/desktopServerBridge'
 import type { HubProfile } from '@shared/hub/types'
 import {
+  clearDesktopSessionFromMain,
   DESKTOP_VAULT_TOKEN_SENTINEL,
   migrateAndHydrateDesktopVaultSessions,
+  registerDesktopProxyEndpoint,
+  removeDesktopProfileFromMain,
   resetDesktopVaultBridgeStateForTest,
+  resolveDesktopActiveAccountId,
+  resolveDesktopProxyHubId,
+  setDesktopActiveSelection,
   stripTokensForDesktopLocalStorage
 } from './desktopHubVaultBridge'
-import type { HubServerProfile } from '@/store/hubConnectionStore'
+import {
+  completeHubPairing,
+  fetchConversationPreviews,
+  loginWithHubUser,
+  probeHubHealth
+} from './hubClient'
+import {
+  resetDesktopVaultHydrationGateForTest,
+  useHubConnectionStore,
+  type HubServerProfile
+} from '@/store/hubConnectionStore'
 
 function makeSampleServerProfile(overrides: Partial<HubServerProfile> = {}): HubServerProfile {
   return {
@@ -160,9 +176,11 @@ function makeFakeBridge(opts: {
 describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () => {
   beforeEach(() => {
     resetDesktopVaultBridgeStateForTest()
+    resetDesktopVaultHydrationGateForTest()
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
     delete (globalThis as { window?: unknown }).window
   })
 
@@ -299,5 +317,230 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
     }
     expect(parseAndroidVersion('0.27.0')).toEqual({ versionName: '0.27.0', versionCode: 27000 })
     expect(parseAndroidVersion('0.27.1')).toEqual({ versionName: '0.27.1', versionCode: 27001 })
+  })
+
+  it('P0 regression: desktop restart awaits safeStorage hydration before syncActiveHub without empty Bearer fetch or self-revocation', async () => {
+    const { bridge, saved } = makeFakeBridge({ storageAvailable: true })
+    saved.set('hub_rust_18852::acc_work', {
+      hasSession: true,
+      namespaceKey: 'hub_rust_18852::acc_work',
+      hubId: 'hub_rust_18852',
+      accountId: 'acc_work',
+      deviceId: 'dev_01',
+      deviceKeyFingerprint: 'fp_01',
+      sessionId: 'sess_01',
+      accessExpiresAtMs: Date.now() + 900_000,
+      refreshExpiresAtMs: Date.now() + 86_400_000,
+      scopes: ['sync:read', 'sync:write'],
+      encryptedAtRest: true,
+      updatedAtMs: Date.now()
+    })
+    ;(bridge.proxyRequest as ReturnType<typeof vi.fn>).mockImplementation(async (input) => {
+      if (input.path.startsWith('/api/hub/v1/conversations/previews')) {
+        return { ok: true, statusCode: 200, data: { ok: true, previews: [] } }
+      }
+      return { ok: true, statusCode: 200, data: { ok: true, bots: [], nodes: [], delegations: [], grants: [], connectors: [] } }
+    })
+
+    const storageMap = new Map<string, string>()
+    const localStorageMock = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v)
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k)
+      }
+    }
+    ;(globalThis as { window?: unknown }).window = {
+      electron: { serverProfiles: bridge },
+      localStorage: localStorageMock
+    }
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must NOT be called'))
+
+    // Simulate cold restart state: stripped empty tokens in persisted profile
+    const restartedProfile = makeSampleServerProfile({
+      accounts: [
+        {
+          ...makeSampleServerProfile().accounts[0]!,
+          accessToken: '',
+          refreshToken: ''
+        }
+      ]
+    })
+    useHubConnectionStore.setState({
+      profiles: [restartedProfile],
+      activeProfileId: restartedProfile.id,
+      activeAccountId: 'acc_work',
+      wsStatus: 'disconnected',
+      wsLastRevokeReason: null,
+      scopedData: {}
+    })
+
+    // Immediately call syncActiveHub BEFORE manual hydrateDesktopVault
+    await useHubConnectionStore.getState().syncActiveHub()
+
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(bridge.clearSession).not.toHaveBeenCalled()
+    expect(useHubConnectionStore.getState().wsStatus).not.toBe('revoked')
+    const hydratedAcc = useHubConnectionStore.getState().profiles[0]?.accounts[0]
+    expect(hydratedAcc?.accessToken).toBe(DESKTOP_VAULT_TOKEN_SENTINEL)
+    expect(bridge.proxyRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hubId: 'hub_rust_18852',
+        accountId: 'acc_work',
+        path: expect.stringContaining('/api/hub/v1/conversations/previews')
+      })
+    )
+  })
+
+  it('P0 regression: new desktop probe/pairing/login routes through main-process bridge, keeps raw tokens out of IPC, and fails closed when safeStorage is unavailable', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('direct fetch forbidden in Electron'))
+
+    // 1. Healthy safeStorage: probe -> testConnection, login/pair -> proxyRequest returning sentinel only
+    const { bridge } = makeFakeBridge({ storageAvailable: true })
+    ;(bridge.testConnection as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      hubId: 'hub_rust_18852',
+      hubVersion: '0.27.0',
+      hubRuntime: 'rust',
+      protocolVersion: 'hub-v1',
+      minClientVersion: '0.27.0',
+      latencyMs: 3,
+      serverTimeMs: Date.now(),
+      clockSkewMs: 0,
+      tlsEnabled: false,
+      userAuthEnabled: true,
+      handshake: {
+        hubId: 'hub_rust_18852',
+        hubVersion: '0.27.0',
+        protocolVersion: 'hub-v1',
+        supportedProtocolVersions: ['hub-v1'],
+        minClientVersion: '0.27.0',
+        readOnlyDegradedSupported: true,
+        wsPath: '/api/hub/v1/ws',
+        serverTimeMs: Date.now()
+      }
+    })
+    ;(bridge.proxyRequest as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      statusCode: 201,
+      data: {
+        ok: true,
+        device: {
+          deviceId: 'dev_new_1',
+          tenantId: 't1',
+          accountId: 'acc_new',
+          ownerId: 'u1',
+          deviceName: 'Desktop',
+          platform: 'linux',
+          deviceKeyFingerprint: 'fp_new',
+          sessionId: 'sess_new',
+          accessExpiresAtMs: Date.now() + 900_000,
+          refreshExpiresAtMs: Date.now() + 86_400_000,
+          scopes: ['sync:read', 'sync:write'],
+          createdAtMs: Date.now(),
+          lastSeenAtMs: Date.now()
+        }
+      },
+      sessionUpdated: {
+        hasSession: true,
+        namespaceKey: 'hub_rust_18852::acc_new',
+        hubId: 'hub_rust_18852',
+        accountId: 'acc_new',
+        deviceId: 'dev_new_1',
+        deviceKeyFingerprint: 'fp_new',
+        sessionId: 'sess_new',
+        accessExpiresAtMs: Date.now() + 900_000,
+        refreshExpiresAtMs: Date.now() + 86_400_000,
+        scopes: ['sync:read', 'sync:write'],
+        encryptedAtRest: true
+      }
+    })
+    ;(globalThis as { window?: unknown }).window = { electron: { serverProfiles: bridge } }
+
+    const probed = await probeHubHealth('http://127.0.0.1:18852')
+    expect(probed.hubId).toBe('hub_rust_18852')
+    expect(bridge.testConnection).toHaveBeenCalledOnce()
+
+    const paired = await completeHubPairing(
+      'http://127.0.0.1:18852',
+      0,
+      { pairingToken: 'pt_123', deviceName: 'Desktop', platform: 'linux' },
+      'hub_rust_18852'
+    )
+    expect(paired.accessToken).toBe(DESKTOP_VAULT_TOKEN_SENTINEL)
+    expect(paired.refreshToken).toBe(DESKTOP_VAULT_TOKEN_SENTINEL)
+
+    const loggedIn = await loginWithHubUser(
+      'http://127.0.0.1:18852',
+      0,
+      { username: 'alice', password: 'pw', deviceName: 'Desktop', platform: 'linux' },
+      'hub_rust_18852'
+    )
+    expect(loggedIn.accessToken).toBe(DESKTOP_VAULT_TOKEN_SENTINEL)
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 2. Unavailable safeStorage: new login/pairing MUST fail closed (never fall back to plaintext localStorage)
+    const { bridge: brokenBridge } = makeFakeBridge({ storageAvailable: false })
+    ;(globalThis as { window?: unknown }).window = { electron: { serverProfiles: brokenBridge } }
+
+    await expect(
+      completeHubPairing(
+        'http://127.0.0.1:18852',
+        0,
+        { pairingToken: 'pt_123', deviceName: 'Desktop', platform: 'linux' },
+        'hub_rust_18852'
+      )
+    ).rejects.toThrow(/safeStorage/)
+    await expect(
+      loginWithHubUser(
+        'http://127.0.0.1:18852',
+        0,
+        { username: 'alice', password: 'pw', deviceName: 'Desktop', platform: 'linux' },
+        'hub_rust_18852'
+      )
+    ).rejects.toThrow(/safeStorage/)
+    expect(brokenBridge.proxyRequest).not.toHaveBeenCalled()
+  })
+
+  it('P1 regression: explicit desktopCtx isolates same-Hub multi-account requests and clears mapping caches on clear/remove', async () => {
+    const { bridge } = makeFakeBridge({ storageAvailable: true })
+    ;(bridge.proxyRequest as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      statusCode: 200,
+      data: { ok: true, previews: [] }
+    })
+    ;(globalThis as { window?: unknown }).window = { electron: { serverProfiles: bridge } }
+
+    // Global active account is switched to acc_b on the same Hub
+    registerDesktopProxyEndpoint('hub_rust_18852', 'http://127.0.0.1:18852', 'acc_b')
+    setDesktopActiveSelection({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)
+    expect(resolveDesktopActiveAccountId('hub_rust_18852')).toBe('acc_b')
+
+    // Authenticated call explicitly bound to acc_a MUST NOT cross-use acc_b
+    await fetchConversationPreviews({
+      endpointUrl: 'http://127.0.0.1:18852',
+      accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+      clockOffsetMs: 0,
+      hubId: 'hub_rust_18852',
+      accountId: 'acc_a'
+    })
+    expect(bridge.proxyRequest).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        hubId: 'hub_rust_18852',
+        accountId: 'acc_a',
+        path: '/api/hub/v1/conversations/previews'
+      })
+    )
+
+    // Clearing active session removes activeAccountByHubId cache
+    clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)
+    expect(resolveDesktopActiveAccountId('hub_rust_18852')).toBeNull()
+
+    // Removing Hub profile removes endpointToHubId cache too
+    removeDesktopProfileFromMain('hub_rust_18852', bridge)
+    expect(resolveDesktopProxyHubId('http://127.0.0.1:18852')).toBeNull()
   })
 })

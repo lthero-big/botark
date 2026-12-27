@@ -100,6 +100,7 @@ export interface DesktopServerTestConnectionInput {
   readonly legacyLanOptInConfirmed?: boolean
   readonly trustedCertPinSha256?: string
   readonly clientVersion?: string
+  readonly capabilities?: readonly string[]
   readonly timeoutMs?: number
 }
 
@@ -112,6 +113,16 @@ export interface DesktopServerCompatibilityView {
 }
 
 export interface DesktopServerTestConnectionResult extends HubConnectionTestResult {
+  readonly wsUrl?: string
+  readonly hubVersion?: string
+  readonly hubRuntime?: string
+  readonly buildCommit?: string
+  readonly hubUpdatedAt?: string
+  readonly tlsEnabled?: boolean
+  readonly userAuthEnabled?: boolean
+  readonly replayProtection?: boolean
+  readonly capabilities?: readonly string[]
+  readonly negotiatedCapabilities?: readonly string[]
   readonly handshake?: HubHandshakeInfo
   readonly serverTimeMs?: number
   readonly clockSkewMs?: number

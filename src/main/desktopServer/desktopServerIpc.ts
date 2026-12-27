@@ -189,6 +189,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       legacyLanOptInConfirmed: input.legacyLanOptInConfirmed ?? existing?.legacyLanOptInConfirmed,
       trustedCertPinSha256: input.trustedCertPinSha256 ?? existing?.trustedCertPinSha256,
       clientVersion: input.clientVersion ?? app.getVersion(),
+      capabilities: input.capabilities,
       timeoutMs: input.timeoutMs
     })
 

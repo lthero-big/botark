@@ -24,9 +24,11 @@ describe('ipcSecurityGuard', () => {
     mkdirSync(outsideDir, { recursive: true })
     writeFileSync(join(authorizedDir, 'sub', 'ok.txt'), 'ok', 'utf8')
     writeFileSync(join(outsideDir, 'secret.txt'), 'top-secret', 'utf8')
-    // Real symlinks attempting to escape authorized root
+    // Real symlinks attempting to escape authorized root (both live and dangling)
     symlinkSync(join(outsideDir, 'secret.txt'), join(authorizedDir, 'escape-file.txt'))
     symlinkSync(outsideDir, join(authorizedDir, 'escape-dir'))
+    symlinkSync(join(outsideDir, 'nonexistent-target.txt'), join(authorizedDir, 'dangling-file.txt'))
+    symlinkSync(join(outsideDir, 'nonexistent-dir'), join(authorizedDir, 'dangling-dir'))
   })
 
   afterAll(() => {
@@ -135,6 +137,16 @@ describe('ipcSecurityGuard', () => {
     expect(() =>
       assertPathWithinAuthorizedRoots(join(authorizedDir, 'escape-dir', 'new-pwn.txt'), [authorizedDir])
     ).toThrow(/escapes authorized workspace roots/)
+
+    // Dangling symlink pointing to a non-existent file outside root (P1 regression)
+    expect(() =>
+      assertPathWithinAuthorizedRoots(join(authorizedDir, 'dangling-file.txt'), [authorizedDir])
+    ).toThrow(/dangling symbolic link|escapes authorized workspace roots/)
+
+    // Child beneath a dangling directory symlink pointing outside root (P1 regression)
+    expect(() =>
+      assertPathWithinAuthorizedRoots(join(authorizedDir, 'dangling-dir', 'pwn.txt'), [authorizedDir])
+    ).toThrow(/dangling symbolic link|escapes authorized workspace roots/)
 
     // NUL byte injection
     expect(() => assertPathWithinAuthorizedRoots(`${authorizedDir}/ok.txt\0.png`, [authorizedDir])).toThrow(

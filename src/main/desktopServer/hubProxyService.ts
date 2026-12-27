@@ -235,61 +235,87 @@ export class DesktopHubProxyService {
 
       // Intercept auth responses (`/pairing/complete`, `/auth/login`): store raw tokens directly
       // into `safeStorage` inside main process and NEVER forward raw tokens back across IPC.
+      // Fail closed (`invalid_auth_response`) if a 2xx auth response omits required token/device fields.
       let sessionUpdated: DesktopServerSessionStatusView | undefined
       if (
-        (pathCheck.value.pathname === '/api/hub/v1/pairing/complete' ||
-          pathCheck.value.pathname === '/api/hub/v1/auth/login') &&
-        typeof response.body['accessToken'] === 'string' &&
-        response.body['device'] &&
-        typeof response.body['device'] === 'object'
+        pathCheck.value.pathname === '/api/hub/v1/pairing/complete' ||
+        pathCheck.value.pathname === '/api/hub/v1/auth/login'
       ) {
-        const device = response.body['device'] as Record<string, unknown>
+        const rawAccessToken =
+          typeof response.body['accessToken'] === 'string' ? response.body['accessToken'].trim() : ''
+        const device =
+          response.body['device'] &&
+          typeof response.body['device'] === 'object' &&
+          !Array.isArray(response.body['device'])
+            ? (response.body['device'] as Record<string, unknown>)
+            : null
         const resolvedAccountId =
-          typeof device['accountId'] === 'string' && device['accountId'].trim()
+          typeof device?.['accountId'] === 'string' && device['accountId'].trim()
             ? device['accountId'].trim()
             : accountId
-        const resolvedDeviceId = typeof device['deviceId'] === 'string' ? device['deviceId'].trim() : ''
-        const resolvedSessionId = typeof device['sessionId'] === 'string' ? device['sessionId'].trim() : ''
+        const resolvedDeviceId =
+          typeof device?.['deviceId'] === 'string' ? device['deviceId'].trim() : ''
+        const resolvedSessionId =
+          typeof device?.['sessionId'] === 'string' ? device['sessionId'].trim() : ''
         const resolvedFingerprint =
-          typeof device['deviceKeyFingerprint'] === 'string' ? device['deviceKeyFingerprint'].trim() : ''
+          typeof device?.['deviceKeyFingerprint'] === 'string'
+            ? device['deviceKeyFingerprint'].trim()
+            : ''
 
-        if (resolvedAccountId && resolvedDeviceId && resolvedSessionId && resolvedFingerprint) {
-          try {
-            sessionUpdated = await this.store.saveSessionCredential({
-              hubId,
-              accountId: resolvedAccountId,
-              deviceId: resolvedDeviceId,
-              deviceKeyFingerprint: resolvedFingerprint,
-              sessionId: resolvedSessionId,
-              accessToken: response.body['accessToken'],
-              refreshToken:
-                typeof response.body['refreshToken'] === 'string' ? response.body['refreshToken'] : undefined,
-              signingKeyBase64Url:
-                typeof response.body['signingKeyBase64Url'] === 'string'
-                  ? response.body['signingKeyBase64Url']
+        if (
+          !rawAccessToken ||
+          !device ||
+          !resolvedAccountId ||
+          !resolvedDeviceId ||
+          !resolvedSessionId ||
+          !resolvedFingerprint
+        ) {
+          return {
+            ok: false,
+            statusCode: 502,
+            errorCode: 'invalid_auth_response',
+            errorMessage:
+              'Hub authentication response is missing required accessToken or device identity fields.'
+          }
+        }
+
+        try {
+          sessionUpdated = await this.store.saveSessionCredential({
+            hubId,
+            accountId: resolvedAccountId,
+            deviceId: resolvedDeviceId,
+            deviceKeyFingerprint: resolvedFingerprint,
+            sessionId: resolvedSessionId,
+            accessToken: rawAccessToken,
+            refreshToken:
+              typeof response.body['refreshToken'] === 'string'
+                ? response.body['refreshToken']
+                : undefined,
+            signingKeyBase64Url:
+              typeof response.body['signingKeyBase64Url'] === 'string'
+                ? response.body['signingKeyBase64Url']
+                : undefined,
+            accessExpiresAtMs:
+              typeof response.body['accessExpiresAtMs'] === 'number'
+                ? response.body['accessExpiresAtMs']
+                : typeof device['accessExpiresAtMs'] === 'number'
+                  ? device['accessExpiresAtMs']
+                  : this.now() + 900_000,
+            refreshExpiresAtMs:
+              typeof response.body['refreshExpiresAtMs'] === 'number'
+                ? response.body['refreshExpiresAtMs']
+                : typeof device['refreshExpiresAtMs'] === 'number'
+                  ? device['refreshExpiresAtMs']
                   : undefined,
-              accessExpiresAtMs:
-                typeof response.body['accessExpiresAtMs'] === 'number'
-                  ? response.body['accessExpiresAtMs']
-                  : typeof device['accessExpiresAtMs'] === 'number'
-                    ? device['accessExpiresAtMs']
-                    : this.now() + 900_000,
-              refreshExpiresAtMs:
-                typeof response.body['refreshExpiresAtMs'] === 'number'
-                  ? response.body['refreshExpiresAtMs']
-                  : typeof device['refreshExpiresAtMs'] === 'number'
-                    ? device['refreshExpiresAtMs']
-                    : undefined,
-              scopes: Array.isArray(device['scopes']) ? device['scopes'].map(String) : []
-            })
-          } catch (saveErr) {
-            // Fail closed: if safeStorage cannot persist encrypted credentials, report error clearly.
-            return {
-              ok: false,
-              statusCode: 500,
-              errorCode: 'safe_storage_unavailable',
-              errorMessage: saveErr instanceof Error ? saveErr.message : String(saveErr)
-            }
+            scopes: Array.isArray(device['scopes']) ? device['scopes'].map(String) : []
+          })
+        } catch (saveErr) {
+          // Fail closed: if safeStorage cannot persist encrypted credentials, report error clearly.
+          return {
+            ok: false,
+            statusCode: 500,
+            errorCode: 'safe_storage_unavailable',
+            errorMessage: saveErr instanceof Error ? saveErr.message : String(saveErr)
           }
         }
       }

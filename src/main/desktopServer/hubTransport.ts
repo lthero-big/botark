@@ -103,10 +103,23 @@ export async function sendSecureHubJsonRequest(
   const maxBytes = responseType === 'binary' ? MAX_BINARY_RESPONSE_BYTES : MAX_JSON_RESPONSE_BYTES
   const startedAt = Date.now()
 
-  const headers: Record<string, string> = {
-    Accept: responseType === 'binary' ? '*/*' : 'application/json',
-    ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(payload.byteLength) } : {}),
-    ...(options.headers ?? {})
+  const headerEntries = new Map<string, [string, string]>()
+  headerEntries.set('accept', ['Accept', responseType === 'binary' ? '*/*' : 'application/json'])
+  if (options.headers) {
+    for (const [rawKey, rawVal] of Object.entries(options.headers)) {
+      const lower = rawKey.trim().toLowerCase()
+      if (!lower) continue
+      headerEntries.set(lower, [rawKey.trim(), rawVal])
+    }
+  }
+  if (payload) {
+    // Lock single canonical Content-Type & Content-Length when sending JSON payload.
+    headerEntries.set('content-type', ['Content-Type', 'application/json'])
+    headerEntries.set('content-length', ['Content-Length', String(payload.byteLength)])
+  }
+  const headers: Record<string, string> = {}
+  for (const [canonicalKey, value] of headerEntries.values()) {
+    headers[canonicalKey] = value
   }
 
   return new Promise<LowLevelHubResponse>((resolve, reject) => {
@@ -340,6 +353,7 @@ export interface ProbeHubHealthParams {
   readonly legacyLanOptInConfirmed?: boolean
   readonly trustedCertPinSha256?: string
   readonly clientVersion?: string
+  readonly capabilities?: readonly string[]
   readonly timeoutMs?: number
   readonly now?: () => number
 }
@@ -363,15 +377,23 @@ export async function probeHubHealth(
   }
 
   try {
+    const query = params.clientVersion
+      ? `?clientVersion=${encodeURIComponent(params.clientVersion)}`
+      : ''
+    const probeHeaders: Record<string, string> = {}
+    if (params.clientVersion) probeHeaders['X-Client-Version'] = params.clientVersion
+    if (params.capabilities && params.capabilities.length > 0) {
+      probeHeaders['X-Hub-Capabilities'] = params.capabilities.join(',')
+    }
     const response = await sendSecureHubJsonRequest({
       endpointUrl: endpointCheck.normalizedOrigin,
       kind: params.kind,
       allowIsolatedLoopback: params.allowIsolatedLoopback,
       legacyLanOptInConfirmed: params.legacyLanOptInConfirmed,
       trustedCertPinSha256: params.trustedCertPinSha256,
-      path: '/api/hub/v1/health',
+      path: `/api/hub/v1/health${query}`,
       method: 'GET',
-      headers: params.clientVersion ? { 'X-Client-Version': params.clientVersion } : undefined,
+      headers: Object.keys(probeHeaders).length > 0 ? probeHeaders : undefined,
       timeoutMs: params.timeoutMs
     })
 
@@ -422,15 +444,54 @@ export async function probeHubHealth(
     const serverTimeMs = handshake.serverTimeMs
     const clockSkewMs = typeof serverTimeMs === 'number' ? serverTimeMs - nowMs : undefined
     const compatibility = parseCompatibility(response.body)
+    const wsPath = handshake.wsPath || '/api/hub/v1/ws'
+    const wsUrl = `${endpointCheck.wsOrigin}${wsPath.startsWith('/') ? wsPath : `/${wsPath}`}`
+
+    const authMeta =
+      response.body['auth'] && typeof response.body['auth'] === 'object' && !Array.isArray(response.body['auth'])
+        ? (response.body['auth'] as Record<string, unknown>)
+        : undefined
+    const hubUpdatedAt =
+      typeof response.body['hubUpdatedAt'] === 'string'
+        ? response.body['hubUpdatedAt']
+        : typeof response.body['updatedAt'] === 'string'
+          ? response.body['updatedAt']
+          : typeof response.body['builtAt'] === 'string'
+            ? response.body['builtAt']
+            : undefined
 
     return {
       ok: true,
       hubId: handshake.hubId,
+      hubVersion: handshake.hubVersion,
+      ...(typeof response.body['hubRuntime'] === 'string'
+        ? { hubRuntime: response.body['hubRuntime'] }
+        : typeof response.body['runtime'] === 'string'
+          ? { hubRuntime: response.body['runtime'] }
+          : {}),
+      ...(typeof response.body['buildCommit'] === 'string'
+        ? { buildCommit: response.body['buildCommit'] }
+        : {}),
+      ...(hubUpdatedAt ? { hubUpdatedAt } : {}),
       domain: endpointCheck.domain,
+      wsUrl,
       protocolVersion: handshake.protocolVersion,
       minClientVersion: handshake.minClientVersion,
       latencyMs: response.latencyMs,
       enforcedMinTlsVersion: endpointCheck.enforcedMinTlsVersion,
+      tlsEnabled:
+        typeof response.body['tlsEnabled'] === 'boolean'
+          ? response.body['tlsEnabled']
+          : endpointCheck.normalizedOrigin.startsWith('https://'),
+      userAuthEnabled: Boolean(response.body['userAuthEnabled'] || authMeta?.['enabled']),
+      replayProtection:
+        typeof response.body['replayProtection'] === 'boolean'
+          ? response.body['replayProtection']
+          : true,
+      ...(handshake.capabilities ? { capabilities: handshake.capabilities } : {}),
+      ...(Array.isArray(response.body['negotiatedCapabilities'])
+        ? { negotiatedCapabilities: response.body['negotiatedCapabilities'].map(String) }
+        : {}),
       handshake,
       serverTimeMs,
       clockSkewMs,

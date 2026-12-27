@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { BrowserWindow, IpcMainEvent, IpcMainInvokeEvent } from 'electron'
 
@@ -174,10 +174,20 @@ export function assertPathWithinAuthorizedRoots(
     : resolve(realRoots[0]!, normalizedInput)
 
   // Resolve realpath even if the leaf does not exist yet by walking up to the deepest
-  // existing ancestor, resolving its realpath, and re-appending clean tail segments.
+  // existing filesystem entry via `lstatSync` (which detects dangling symlinks that
+  // `existsSync` misses!). Reject any dangling symlink immediately (fail-closed).
   let probe = rawCandidate
   const tailSegments: string[] = []
-  while (!existsSync(probe)) {
+  let existingEntryStat: ReturnType<typeof lstatSync> | null = null
+  while (true) {
+    try {
+      existingEntryStat = lstatSync(probe)
+      break
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error('Unable to inspect canonical filesystem path (fail-closed).')
+      }
+    }
     const parent = dirname(probe)
     if (parent === probe) break
     const leaf = probe.slice(parent.length).replace(/^[/\\]+/, '')
@@ -186,6 +196,10 @@ export function assertPathWithinAuthorizedRoots(
     }
     tailSegments.unshift(leaf)
     probe = parent
+  }
+
+  if (existingEntryStat?.isSymbolicLink() && !existsSync(probe)) {
+    throw new Error('Access denied: dangling symbolic link is forbidden (fail-closed).')
   }
 
   let realAncestor: string

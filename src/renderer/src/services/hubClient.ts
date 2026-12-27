@@ -7,6 +7,8 @@ import {
   DESKTOP_VAULT_TOKEN_SENTINEL,
   getDesktopServerProfilesBridge,
   isDesktopVaultTokenSentinel,
+  isLoopbackEndpoint,
+  markScopeVerifiedInDesktopVault,
   resolveDesktopActiveAccountId,
   resolveDesktopProxyHubId
 } from './desktopHubVaultBridge'
@@ -755,8 +757,15 @@ async function requestJson<T>(
   if (desktopBridge && usesVaultSentinel) {
     const parsedUrl = new URL(url)
     const hubId = desktopCtx?.hubId?.trim() || resolveDesktopProxyHubId(url)
+    const explicitAccountId = desktopCtx?.accountId?.trim()
     const accountId =
-      desktopCtx?.accountId?.trim() || (hubId ? resolveDesktopActiveAccountId(hubId) : null)
+      explicitAccountId !== undefined && explicitAccountId !== ''
+        ? explicitAccountId
+        : desktopCtx && 'accountId' in desktopCtx && desktopCtx.accountId !== undefined
+          ? null
+          : hubId
+            ? resolveDesktopActiveAccountId(hubId)
+            : null
     if (!hubId || !accountId) {
       throw new HubClientError(401, 'UNAUTHORIZED', '桌面加密会话未绑定活跃服务器或账号')
     }
@@ -842,11 +851,102 @@ async function requestJson<T>(
   return data as T
 }
 
+function requestAuthedJson<T>(
+  auth: HubAuthParams,
+  url: string,
+  init: RequestInit
+): Promise<T> {
+  return requestJson<T>(url, init, {
+    hubId: auth.hubId,
+    accountId: auth.accountId
+  })
+}
+
 export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthProbeResult> {
   const normalized = normalizeServerUrl(rawEndpointUrl)
   if (!normalized.ok) {
     throw new HubClientError(400, 'INVALID_INPUT', normalized.error)
   }
+
+  // In Electron desktop mode, probe via main process `testConnection` so first-time
+  // connections to unregistered Hubs (e.g. 127.0.0.1:18852 or private-net HTTPS)
+  // are never blocked by the main window's dynamic CSP allowlist and enforce TLS 1.3.
+  const desktopBridge = getDesktopServerProfilesBridge()
+  if (desktopBridge) {
+    const tested = await desktopBridge.testConnection({
+      endpointUrl: normalized.endpointUrl,
+      allowIsolatedLoopback: isLoopbackEndpoint(normalized.endpointUrl),
+      clientVersion: WEB_HUB_CLIENT_VERSION,
+      capabilities: WEB_HUB_CAPABILITIES
+    })
+    if (!tested.ok || !tested.handshake) {
+      throw new HubClientError(
+        0,
+        tested.errorCode ?? 'NETWORK_ERROR',
+        tested.errorMessage ?? '桌面主进程探测服务器失败'
+      )
+    }
+    const handshake = tested.handshake
+    const serverTimeMs =
+      typeof tested.serverTimeMs === 'number'
+        ? tested.serverTimeMs
+        : typeof handshake.serverTimeMs === 'number'
+          ? handshake.serverTimeMs
+          : Date.now()
+    const clockOffsetMs =
+      typeof tested.clockSkewMs === 'number' ? tested.clockSkewMs : serverTimeMs - Date.now()
+    const wsPath = handshake.wsPath || '/api/hub/v1/ws'
+    const parsed = new URL(normalized.endpointUrl)
+    const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
+    const wsUrl = tested.wsUrl || `${wsProto}//${parsed.host}${wsPath}`
+    const compatibility: HubHealthCompatibility = tested.compatibility
+      ? {
+          compatible: tested.compatibility.compatible,
+          upgradeRequired: tested.compatibility.upgradeRequired,
+          mode:
+            tested.compatibility.mode === 'read_only_degraded' ||
+            tested.compatibility.mode === 'upgrade_required_blocked'
+              ? tested.compatibility.mode
+              : 'full',
+          reasonCode: tested.compatibility.reasonCode,
+          clientVersion: WEB_HUB_CLIENT_VERSION,
+          minClientVersion: tested.compatibility.minClientVersion,
+          preserveLocalData: true,
+          preserveOfflineOutbox: true
+        }
+      : {
+          compatible: true,
+          upgradeRequired: false,
+          mode: 'full',
+          reasonCode: 'ok',
+          clientVersion: WEB_HUB_CLIENT_VERSION,
+          minClientVersion: handshake.minClientVersion ?? '0.27.0',
+          preserveLocalData: true,
+          preserveOfflineOutbox: true
+        }
+    return {
+      endpointUrl: normalized.endpointUrl,
+      wsUrl,
+      hubId: handshake.hubId,
+      hubVersion: tested.hubVersion ?? handshake.hubVersion,
+      ...(tested.hubRuntime ? { hubRuntime: tested.hubRuntime } : {}),
+      ...(tested.buildCommit ? { buildCommit: tested.buildCommit } : {}),
+      ...(tested.hubUpdatedAt ? { hubUpdatedAt: tested.hubUpdatedAt } : {}),
+      protocolVersion: handshake.protocolVersion,
+      minClientVersion: handshake.minClientVersion,
+      capabilities: tested.capabilities ?? handshake.capabilities ?? [],
+      ...(tested.negotiatedCapabilities ? { negotiatedCapabilities: tested.negotiatedCapabilities } : {}),
+      serverTimeMs,
+      clockOffsetMs,
+      latencyMs: Math.max(1, Math.round(tested.latencyMs ?? 1)),
+      tlsEnabled: tested.tlsEnabled ?? normalized.endpointUrl.startsWith('https://'),
+      replayProtection: tested.replayProtection !== false,
+      userAuthEnabled: Boolean(tested.userAuthEnabled),
+      compatibility,
+      handshake
+    }
+  }
+
   const started = performance.now ? performance.now() : Date.now()
   const raw = await requestJson<Record<string, unknown>>(
     `${normalized.endpointUrl}/api/hub/v1/health?clientVersion=${encodeURIComponent(WEB_HUB_CLIENT_VERSION)}`,
@@ -936,26 +1036,85 @@ export async function loginWithHubUser(
     readonly deviceName: string
     readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
     readonly tenantId?: string
-  }
+  },
+  desktopHubId?: string
 ): Promise<HubUserLoginResult> {
+  const desktopBridge = getDesktopServerProfilesBridge()
+  const payload = {
+    username: input.username.trim(),
+    password: input.password,
+    deviceName: input.deviceName.trim() || (desktopBridge ? 'BotArk 桌面客户端' : 'BotArk Web 客户端'),
+    platform: input.platform ?? 'web',
+    ...(input.tenantId ? { tenantId: input.tenantId } : {})
+  }
+  if (desktopBridge) {
+    const health = await desktopBridge.getStorageHealth()
+    if (!health.available) {
+      throw new HubClientError(
+        500,
+        'SAFE_STORAGE_UNAVAILABLE',
+        health.reason ?? '系统钥匙串加密（safeStorage）当前不可用，已拒绝明文落盘新登录凭据。'
+      )
+    }
+    const hubId = desktopHubId?.trim() || resolveDesktopProxyHubId(endpointUrl)
+    if (!hubId) {
+      throw new HubClientError(400, 'HUB_NOT_AUTHORIZED', '请先探测并注册服务器后再登录。')
+    }
+    const replay = buildReplayHeaders(clockOffsetMs)
+    const proxied = await desktopBridge.proxyRequest({
+      hubId,
+      method: 'POST',
+      path: '/api/hub/v1/auth/login',
+      headers: {
+        'content-type': 'application/json',
+        'x-hub-timestamp': replay['X-Hub-Timestamp']!,
+        'x-hub-nonce': replay['X-Hub-Nonce']!,
+        'x-client-version': replay['X-Client-Version']!
+      },
+      body: payload,
+      requireAuth: false,
+      responseType: 'json'
+    })
+    if (!proxied.ok) {
+      throw new HubClientError(
+        proxied.statusCode,
+        proxied.errorCode ?? `HTTP_${proxied.statusCode}`,
+        proxied.errorMessage ?? `登录失败（HTTP ${proxied.statusCode}）`,
+        proxied.errorDetails
+      )
+    }
+    const data = proxied.data ?? {}
+    const device = data['device'] as HubDeviceGrant | undefined
+    if (!device || !proxied.sessionUpdated?.hasSession) {
+      throw new HubClientError(
+        502,
+        'INVALID_AUTH_RESPONSE',
+        '服务器登录响应缺少设备会话字段，安全存储已拒绝落盘。'
+      )
+    }
+    markScopeVerifiedInDesktopVault(hubId, device.accountId)
+    return {
+      ...(data as unknown as HubUserLoginResult),
+      device,
+      accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+      refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+      accessExpiresAtMs: proxied.sessionUpdated.accessExpiresAtMs ?? device.accessExpiresAtMs,
+      refreshExpiresAtMs: proxied.sessionUpdated.refreshExpiresAtMs ?? device.refreshExpiresAtMs
+    }
+  }
+
   return requestJson<HubUserLoginResult>(`${endpointUrl}/api/hub/v1/auth/login`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...buildReplayHeaders(clockOffsetMs)
     },
-    body: JSON.stringify({
-      username: input.username.trim(),
-      password: input.password,
-      deviceName: input.deviceName.trim() || 'BotArk Web 客户端',
-      platform: input.platform ?? 'web',
-      ...(input.tenantId ? { tenantId: input.tenantId } : {})
-    })
+    body: JSON.stringify(payload)
   })
 }
 
 export async function fetchHubAuthMe(auth: HubAuthParams): Promise<HubAuthMeResult> {
-  return requestJson<HubAuthMeResult>(`${auth.endpointUrl}/api/hub/v1/auth/me`, {
+  return requestAuthedJson<HubAuthMeResult>(auth, `${auth.endpointUrl}/api/hub/v1/auth/me`, {
     method: 'GET',
     headers: {
       Authorization: `Bearer ${auth.accessToken}`,
@@ -979,7 +1138,8 @@ export async function fetchHubAuthDevices(
     params.set('offset', String(Math.max(0, Math.floor(query.offset))))
   }
   const qs = params.toString()
-  const res = await requestJson<Partial<HubAuthDevicesResponse> & { currentDeviceId: string; devices?: HubManagedDevice[] }>(
+  const res = await requestAuthedJson<Partial<HubAuthDevicesResponse> & { currentDeviceId: string; devices?: HubManagedDevice[] }>(
+    auth,
     `${auth.endpointUrl}/api/hub/v1/auth/devices${qs ? `?${qs}` : ''}`,
     {
       method: 'GET',
@@ -1041,7 +1201,7 @@ export async function revokeHubAuthDevice(
   deviceId: string,
   options: { readonly forbidSelf?: boolean } = {}
 ): Promise<{ device: HubDeviceGrant }> {
-  return requestJson<{ device: HubDeviceGrant }>(
+  return requestAuthedJson<{ device: HubDeviceGrant }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/auth/devices/${encodeURIComponent(deviceId)}/revoke`,
     {
       method: 'POST',
@@ -1059,11 +1219,11 @@ export async function archiveHubAuthDevice(
   auth: HubAuthParams,
   deviceId: string
 ): Promise<{ device: HubManagedDevice; auditEntryCount: number; counts?: HubManagedDeviceCounts }> {
-  return requestJson<{
+  return requestAuthedJson<{
     device: HubManagedDevice
     auditEntryCount: number
     counts?: HubManagedDeviceCounts
-  }>(`${auth.endpointUrl}/api/hub/v1/auth/devices/${encodeURIComponent(deviceId)}/archive`, {
+  }>(auth, `${auth.endpointUrl}/api/hub/v1/auth/devices/${encodeURIComponent(deviceId)}/archive`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1077,7 +1237,7 @@ export async function archiveHubAuthDevice(
 export async function archiveRevokedHubAuthDevices(
   auth: HubAuthParams
 ): Promise<HubArchiveRevokedResult> {
-  return requestJson<HubArchiveRevokedResult>(
+  return requestAuthedJson<HubArchiveRevokedResult>(auth, 
     `${auth.endpointUrl}/api/hub/v1/auth/devices/archive-revoked`,
     {
       method: 'POST',
@@ -1180,7 +1340,7 @@ export function diagnoseConnectorError(
 export async function logoutHubUser(
   auth: HubAuthParams
 ): Promise<{ loggedOut: boolean; device?: HubDeviceGrant }> {
-  return requestJson<{ loggedOut: boolean; device?: HubDeviceGrant }>(
+  return requestAuthedJson<{ loggedOut: boolean; device?: HubDeviceGrant }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/auth/logout`,
     {
       method: 'POST',
@@ -1201,19 +1361,78 @@ export async function completeHubPairing(
     readonly pairingToken: string
     readonly deviceName: string
     readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
-  }
+  },
+  desktopHubId?: string
 ): Promise<HubIssuedSession> {
+  const desktopBridge = getDesktopServerProfilesBridge()
+  const payload = {
+    pairingToken: input.pairingToken.trim(),
+    deviceName: input.deviceName.trim() || (desktopBridge ? 'BotArk 桌面客户端' : 'BotArk Web 客户端'),
+    platform: input.platform ?? 'web'
+  }
+  if (desktopBridge) {
+    const health = await desktopBridge.getStorageHealth()
+    if (!health.available) {
+      throw new HubClientError(
+        500,
+        'SAFE_STORAGE_UNAVAILABLE',
+        health.reason ?? '系统钥匙串加密（safeStorage）当前不可用，已拒绝明文落盘新配对凭据。'
+      )
+    }
+    const hubId = desktopHubId?.trim() || resolveDesktopProxyHubId(endpointUrl)
+    if (!hubId) {
+      throw new HubClientError(400, 'HUB_NOT_AUTHORIZED', '请先探测并注册服务器后再配对。')
+    }
+    const replay = buildReplayHeaders(clockOffsetMs)
+    const proxied = await desktopBridge.proxyRequest({
+      hubId,
+      method: 'POST',
+      path: '/api/hub/v1/pairing/complete',
+      headers: {
+        'content-type': 'application/json',
+        'x-hub-timestamp': replay['X-Hub-Timestamp']!,
+        'x-hub-nonce': replay['X-Hub-Nonce']!,
+        'x-client-version': replay['X-Client-Version']!
+      },
+      body: payload,
+      requireAuth: false,
+      responseType: 'json'
+    })
+    if (!proxied.ok) {
+      throw new HubClientError(
+        proxied.statusCode,
+        proxied.errorCode ?? `HTTP_${proxied.statusCode}`,
+        proxied.errorMessage ?? `设备配对失败（HTTP ${proxied.statusCode}）`,
+        proxied.errorDetails
+      )
+    }
+    const data = proxied.data ?? {}
+    const device = data['device'] as HubDeviceGrant | undefined
+    if (!device || !proxied.sessionUpdated?.hasSession) {
+      throw new HubClientError(
+        502,
+        'INVALID_AUTH_RESPONSE',
+        '服务器配对响应缺少设备会话字段，安全存储已拒绝落盘。'
+      )
+    }
+    markScopeVerifiedInDesktopVault(hubId, device.accountId)
+    return {
+      ...(data as unknown as HubIssuedSession),
+      device,
+      accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+      refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+      accessExpiresAtMs: proxied.sessionUpdated.accessExpiresAtMs ?? device.accessExpiresAtMs,
+      refreshExpiresAtMs: proxied.sessionUpdated.refreshExpiresAtMs ?? device.refreshExpiresAtMs
+    }
+  }
+
   return requestJson<HubIssuedSession>(`${endpointUrl}/api/hub/v1/pairing/complete`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...buildReplayHeaders(clockOffsetMs)
     },
-    body: JSON.stringify({
-      pairingToken: input.pairingToken.trim(),
-      deviceName: input.deviceName.trim() || 'BotArk Web 客户端',
-      platform: input.platform ?? 'web'
-    })
+    body: JSON.stringify(payload)
   })
 }
 
@@ -1242,7 +1461,7 @@ export async function revokeHubDevice(
   auth: HubAuthParams,
   deviceId: string
 ): Promise<{ device: HubDeviceGrant }> {
-  return requestJson<{ device: HubDeviceGrant }>(
+  return requestAuthedJson<{ device: HubDeviceGrant }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/devices/${encodeURIComponent(deviceId)}/revoke`,
     {
       method: 'POST',
@@ -1281,7 +1500,7 @@ export async function issueHubWsTicket(
       wsPath: res.wsPath
     }
   }
-  return requestJson(`${auth.endpointUrl}/api/hub/v1/ws/tickets`, {
+  return requestAuthedJson(auth, `${auth.endpointUrl}/api/hub/v1/ws/tickets`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1307,7 +1526,7 @@ export async function fetchConversationPreviews(
     params.set('includeInternal', options.includeInternal ? 'true' : 'false')
   }
   const qs = params.toString()
-  const res = await requestJson<{ previews: HubConversationPreview[] }>(
+  const res = await requestAuthedJson<{ previews: HubConversationPreview[] }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/previews${qs ? `?${qs}` : ''}`,
     {
       method: 'GET',
@@ -1325,7 +1544,7 @@ export async function pinHubConversation(
   conversationId: string,
   pinned: boolean
 ): Promise<{ ok: boolean; conversation?: HubConversationView }> {
-  return requestJson<{ ok: boolean; conversation?: HubConversationView }>(
+  return requestAuthedJson<{ ok: boolean; conversation?: HubConversationView }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/pin`,
     {
       method: 'POST',
@@ -1346,7 +1565,7 @@ export async function patchHubConversation(
   patch: { readonly title?: string; readonly pinned?: boolean; readonly idempotencyKey?: string }
 ): Promise<{ ok: boolean; conversation?: HubConversationView }> {
   const idem = patch.idempotencyKey ?? createIdempotencyKey('conv_ren')
-  return requestJson<{ ok: boolean; conversation?: HubConversationView }>(
+  return requestAuthedJson<{ ok: boolean; conversation?: HubConversationView }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}`,
     {
       method: 'PATCH',
@@ -1368,7 +1587,7 @@ export async function deleteHubConversation(
   reason = 'user_deleted'
 ): Promise<{ ok: boolean }> {
   const idem = createIdempotencyKey('conv_del')
-  return requestJson<{ ok: boolean }>(
+  return requestAuthedJson<{ ok: boolean }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}`,
     {
       method: 'DELETE',
@@ -1388,7 +1607,7 @@ export async function fetchConversationSnapshot(
   auth: HubAuthParams,
   conversationId: string
 ): Promise<HubConversationSnapshot> {
-  return requestJson<HubConversationSnapshot>(
+  return requestAuthedJson<HubConversationSnapshot>(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/snapshot`,
     {
       method: 'GET',
@@ -1412,7 +1631,7 @@ export async function pullConversationEvents(
   events: HubProjectedEvent[]
 }> {
   const qs = afterCursor ? `?afterCursor=${encodeURIComponent(afterCursor)}&limit=100` : '?limit=100'
-  return requestJson(
+  return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/events${qs}`,
     {
       method: 'GET',
@@ -1445,7 +1664,7 @@ export async function createHubConversation(
   }
 ): Promise<{ data: HubConversationView; deduplicated: boolean }> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('conv')
-  return requestJson(`${auth.endpointUrl}/api/hub/v1/conversations`, {
+  return requestAuthedJson(auth, `${auth.endpointUrl}/api/hub/v1/conversations`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1473,7 +1692,7 @@ export async function postHubMessage(
   routingReceipts?: readonly HubBotRouteReceipt[]
 }> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('msg')
-  return requestJson(
+  return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
     {
       method: 'POST',
@@ -1510,7 +1729,7 @@ export async function uploadHubAttachment(
   }
 ): Promise<{ ok: boolean; deduplicated: boolean; attachment: HubAttachmentSummary }> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('att')
-  return requestJson<{ ok: boolean; deduplicated: boolean; attachment: HubAttachmentSummary }>(
+  return requestAuthedJson<{ ok: boolean; deduplicated: boolean; attachment: HubAttachmentSummary }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/attachments`,
     {
       method: 'POST',
@@ -1539,7 +1758,7 @@ export async function fetchHubAttachment(
   conversationId: string,
   attachmentId: string
 ): Promise<HubAttachmentView> {
-  const res = await requestJson<{ ok: boolean; attachment: HubAttachmentView }>(
+  const res = await requestAuthedJson<{ ok: boolean; attachment: HubAttachmentView }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}`,
     {
       method: 'GET',
@@ -1631,7 +1850,7 @@ export async function fetchConversationWorkspaces(
   auth: HubAuthParams,
   conversationId: string
 ): Promise<ConversationWorkspacesView> {
-  return requestJson<ConversationWorkspacesView>(
+  return requestAuthedJson<ConversationWorkspacesView>(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/workspaces`,
     {
       method: 'GET',
@@ -1653,7 +1872,7 @@ export async function authorizeHubWorkspaceOp(
     readonly origin?: WorkspaceOriginMetadata
   }
 ): Promise<WorkspaceOpAuthorizationResult> {
-  return requestJson<WorkspaceOpAuthorizationResult>(
+  return requestAuthedJson<WorkspaceOpAuthorizationResult>(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/workspaces/${encodeURIComponent(workspaceId)}/authorize-op`,
     {
       method: 'POST',
@@ -1675,7 +1894,7 @@ export async function editHubMessage(
   input: { readonly text: string; readonly expectedVersion: number; readonly idempotencyKey?: string }
 ): Promise<{ data: HubMessageView; deduplicated: boolean }> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('edit')
-  return requestJson(
+  return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
     {
       method: 'PATCH',
@@ -1701,7 +1920,7 @@ export async function deleteHubMessage(
   reason = 'user_retracted'
 ): Promise<{ data: HubMessageView; deduplicated: boolean }> {
   const idem = createIdempotencyKey('del')
-  return requestJson(
+  return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
     {
       method: 'DELETE',
@@ -1722,7 +1941,7 @@ export async function ackHubCursor(
   lastAckedSeq: number,
   lastReadSeq?: number
 ): Promise<void> {
-  await requestJson(
+  await requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/cursor`,
     {
       method: 'POST',
@@ -1740,7 +1959,7 @@ export async function ackHubCursor(
 }
 
 export async function fetchDirectoryBots(auth: HubAuthParams): Promise<HubBotDirectoryItem[]> {
-  const res = await requestJson<{ bots: HubBotDirectoryItem[] }>(
+  const res = await requestAuthedJson<{ bots: HubBotDirectoryItem[] }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/directory/bots`,
     {
       method: 'GET',
@@ -1756,7 +1975,7 @@ export async function fetchDirectoryBots(auth: HubAuthParams): Promise<HubBotDir
 export async function fetchExecutionNodes(
   auth: HubAuthParams
 ): Promise<HubExecutionNodeStatus[]> {
-  const res = await requestJson<{ nodes: HubExecutionNodeStatus[] }>(
+  const res = await requestAuthedJson<{ nodes: HubExecutionNodeStatus[] }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/nodes/status`,
     {
       method: 'GET',
@@ -1778,7 +1997,7 @@ export async function dispatchToHubBots(
     readonly failOnAllOffline?: boolean
   }
 ): Promise<{ receipts: readonly HubBotRouteReceipt[]; anyNodeOffline: boolean }> {
-  return requestJson(
+  return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/dispatch`,
     {
       method: 'POST',
@@ -1795,7 +2014,7 @@ export async function dispatchToHubBots(
 export async function fetchAccountPolicy(
   auth: HubAuthParams
 ): Promise<HubAccountCollaborationPolicy> {
-  const res = await requestJson<{ policy: HubAccountCollaborationPolicy }>(
+  const res = await requestAuthedJson<{ policy: HubAccountCollaborationPolicy }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/accounts/policy`,
     {
       method: 'GET',
@@ -1821,7 +2040,7 @@ export async function updateWorkspaceMembership(
   deduplicated: boolean
 }> {
   const idem = createIdempotencyKey('ws_mode')
-  return requestJson(`${auth.endpointUrl}/api/hub/v1/workspace/membership`, {
+  return requestAuthedJson(auth, `${auth.endpointUrl}/api/hub/v1/workspace/membership`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1841,7 +2060,7 @@ export async function updateWorkspaceMembership(
 export async function fetchWorkspaceContacts(
   auth: HubAuthParams
 ): Promise<WorkspaceContactGrant[]> {
-  const res = await requestJson<{ grants: WorkspaceContactGrant[] }>(
+  const res = await requestAuthedJson<{ grants: WorkspaceContactGrant[] }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/workspace/contacts`,
     {
       method: 'GET',
@@ -1881,7 +2100,7 @@ export async function createHubDelegation(
   auditId?: string
 }> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('delg')
-  return requestJson(`${auth.endpointUrl}/api/hub/v1/delegations`, {
+  return requestAuthedJson(auth, `${auth.endpointUrl}/api/hub/v1/delegations`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1908,7 +2127,7 @@ export async function decideHubApproval(
     decidedByActorId?: string
   }
 }> {
-  return requestJson(`${auth.endpointUrl}/api/hub/v1/approvals/${encodeURIComponent(approvalId)}/decide`, {
+  return requestAuthedJson(auth, `${auth.endpointUrl}/api/hub/v1/approvals/${encodeURIComponent(approvalId)}/decide`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1920,7 +2139,7 @@ export async function decideHubApproval(
 }
 
 export async function fetchHubDelegations(auth: HubAuthParams): Promise<HubDelegationView[]> {
-  const res = await requestJson<{ delegations: HubDelegationView[] }>(
+  const res = await requestAuthedJson<{ delegations: HubDelegationView[] }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/delegations`,
     {
       method: 'GET',
@@ -1960,7 +2179,7 @@ export async function fetchCollabRuns(
     params.set('limit', String(Math.min(200, Math.floor(query.limit))))
   }
   const qs = params.toString()
-  return requestJson<ListCollabRunsResponse>(
+  return requestAuthedJson<ListCollabRunsResponse>(auth, 
     `${auth.endpointUrl}/api/hub/v1/collab/runs${qs ? `?${qs}` : ''}`,
     {
       method: 'GET',
@@ -1978,7 +2197,7 @@ export async function cancelCollabRun(
   input: CancelCollabRunRequest = {}
 ): Promise<CancelCollabRunResponse> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('fcr_cancel')
-  return requestJson<CancelCollabRunResponse>(
+  return requestAuthedJson<CancelCollabRunResponse>(auth, 
     `${auth.endpointUrl}/api/hub/v1/collab/runs/${encodeURIComponent(runId)}/cancel`,
     {
       method: 'POST',
@@ -2006,7 +2225,7 @@ export async function retryCollabRun(
   } = {}
 ): Promise<RetryCollabRunResponse> {
   const retryIdempotencyKey = input.retryIdempotencyKey ?? createIdempotencyKey('fcr_retry')
-  return requestJson<RetryCollabRunResponse>(
+  return requestAuthedJson<RetryCollabRunResponse>(auth, 
     `${auth.endpointUrl}/api/hub/v1/collab/runs/${encodeURIComponent(runId)}/retry`,
     {
       method: 'POST',
@@ -2048,7 +2267,7 @@ export async function fetchCollabThreads(
     params.set('limit', String(Math.min(200, Math.floor(query.limit))))
   }
   const qs = params.toString()
-  return requestJson<ListCollabThreadsResponse>(
+  return requestAuthedJson<ListCollabThreadsResponse>(auth, 
     `${auth.endpointUrl}/api/hub/v1/collab/threads${qs ? `?${qs}` : ''}`,
     {
       method: 'GET',
@@ -2076,7 +2295,7 @@ export async function fetchCollabThreadDetail(
     params.set('runsLimit', String(Math.min(200, Math.floor(query.runsLimit))))
   }
   const qs = params.toString()
-  return requestJson<GetCollabThreadDetailResponse>(
+  return requestAuthedJson<GetCollabThreadDetailResponse>(auth, 
     `${auth.endpointUrl}/api/hub/v1/collab/threads/${encodeURIComponent(collabThreadId)}${qs ? `?${qs}` : ''}`,
     {
       method: 'GET',
@@ -2093,7 +2312,7 @@ export async function createCollabThread(
   input: CreateCollabThreadRequest
 ): Promise<CreateCollabThreadResponse> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('cth_new')
-  return requestJson<CreateCollabThreadResponse>(
+  return requestAuthedJson<CreateCollabThreadResponse>(auth, 
     `${auth.endpointUrl}/api/hub/v1/collab/threads`,
     {
       method: 'POST',
@@ -2122,7 +2341,7 @@ export async function archiveCollabThread(
   input: MutateCollabThreadStatusRequest = {}
 ): Promise<MutateCollabThreadStatusResponse> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('cth_arch')
-  return requestJson<MutateCollabThreadStatusResponse>(
+  return requestAuthedJson<MutateCollabThreadStatusResponse>(auth, 
     `${auth.endpointUrl}/api/hub/v1/collab/threads/${encodeURIComponent(collabThreadId)}/archive`,
     {
       method: 'POST',
@@ -2147,7 +2366,7 @@ export async function reopenCollabThread(
   input: MutateCollabThreadStatusRequest = {}
 ): Promise<MutateCollabThreadStatusResponse> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('cth_reopen')
-  return requestJson<MutateCollabThreadStatusResponse>(
+  return requestAuthedJson<MutateCollabThreadStatusResponse>(auth, 
     `${auth.endpointUrl}/api/hub/v1/collab/threads/${encodeURIComponent(collabThreadId)}/reopen`,
     {
       method: 'POST',
@@ -2184,7 +2403,7 @@ export async function fetchHubConfigEvents(
   if (typeof limit === 'number' && limit > 0) {
     params.set('limit', String(limit))
   }
-  return requestJson<HubConfigEventsPullResult>(
+  return requestAuthedJson<HubConfigEventsPullResult>(auth, 
     `${auth.endpointUrl}/api/hub/v1/config/events?${params.toString()}`,
     {
       method: 'GET',
@@ -2693,7 +2912,7 @@ export async function registerHubCloudConnector(
 export async function fetchConnectorCatalog(
   auth: HubAuthParams
 ): Promise<{ hubId: string; platforms: HubConnectorCatalogItem[] }> {
-  const res = await requestJson<{ hubId: string; platforms: HubConnectorCatalogItem[] }>(
+  const res = await requestAuthedJson<{ hubId: string; platforms: HubConnectorCatalogItem[] }>(auth, 
     `${auth.endpointUrl}/api/hub/v1/connectors/catalog`,
     {
       method: 'GET',
@@ -2714,7 +2933,8 @@ export async function listHubCloudConnectors(
   includeRevoked = false
 ): Promise<HubCloudConnectorView[]> {
   const qs = includeRevoked ? '?includeRevoked=true' : ''
-  const res = await requestJson<{ connectors?: Record<string, unknown>[] }>(
+  const res = await requestAuthedJson<{ connectors?: Record<string, unknown>[] }>(
+    auth,
     `${auth.endpointUrl}/api/hub/v1/connectors${qs}`,
     {
       method: 'GET',
@@ -2841,7 +3061,7 @@ export async function fetchHubProviderModels(
   if (Object.keys(config).length > 0) {
     payload['config'] = config
   }
-  return requestJson<HubGeminiModelsFetchResult>(url, {
+  return requestAuthedJson<HubGeminiModelsFetchResult>(auth, url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2884,7 +3104,8 @@ export async function updateHubCloudConnectorConfig(
   if (patch.config) {
     body['config'] = patch.config
   }
-  const res = await requestJson<Record<string, unknown>>(
+  const res = await requestAuthedJson<Record<string, unknown>>(
+    auth,
     `${normalized.endpointUrl}/api/hub/v1/connectors/${encodeURIComponent(connectorId)}/config`,
     {
       method: 'PATCH',
@@ -2931,7 +3152,7 @@ export async function executeHubConnectorRun(
   if (!normalized.ok) {
     throw new HubClientError(400, 'INVALID_SERVER_URL', normalized.error)
   }
-  return requestJson<HubConnectorRunResult>(`${normalized.endpointUrl}/api/hub/v1/connector-runs`, {
+  return requestAuthedJson<HubConnectorRunResult>(auth, `${normalized.endpointUrl}/api/hub/v1/connector-runs`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2953,7 +3174,7 @@ export async function cancelHubConnectorRun(
   if (!normalized.ok) {
     throw new HubClientError(400, 'INVALID_SERVER_URL', normalized.error)
   }
-  return requestJson(`${normalized.endpointUrl}/api/hub/v1/connector-runs`, {
+  return requestAuthedJson(auth, `${normalized.endpointUrl}/api/hub/v1/connector-runs`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2971,7 +3192,8 @@ export async function deleteHubCloudConnector(
   auth: HubAuthParams,
   connectorId: string
 ): Promise<{ revoked: boolean; connector: HubCloudConnectorView }> {
-  const res = await requestJson<Record<string, unknown>>(
+  const res = await requestAuthedJson<Record<string, unknown>>(
+    auth,
     `${auth.endpointUrl}/api/hub/v1/connectors/${encodeURIComponent(connectorId)}`,
     {
       method: 'DELETE',
@@ -2995,7 +3217,7 @@ export async function continueHubConversationRelay(
   auth: HubAuthParams,
   conversationId: string
 ): Promise<{ ok: boolean; conversationId: string; relayState: HubRoomRelayState }> {
-  return requestJson(
+  return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/relay/continue`,
     {
       method: 'POST',
@@ -3033,7 +3255,7 @@ export interface HubPromptTemplatesResponse {
 export async function fetchHubPromptTemplates(
   auth: HubAuthParams
 ): Promise<HubPromptTemplatesResponse> {
-  return requestJson<HubPromptTemplatesResponse>(
+  return requestAuthedJson<HubPromptTemplatesResponse>(auth, 
     `${auth.endpointUrl}/api/hub/v1/prompt-templates`,
     {
       method: 'GET',
@@ -3060,7 +3282,7 @@ export async function upsertHubPromptTemplate(
     readonly usageCount?: number
   }
 ): Promise<HubPromptTemplatesResponse & { readonly template: HubPromptTemplatesResponse['templates'][number] }> {
-  return requestJson(
+  return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/prompt-templates`,
     {
       method: 'POST',
@@ -3089,7 +3311,7 @@ export async function updateHubPromptTemplate(
     readonly recordUse?: boolean
   }
 ): Promise<HubPromptTemplatesResponse & { readonly template: HubPromptTemplatesResponse['templates'][number] }> {
-  return requestJson(
+  return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/prompt-templates/${encodeURIComponent(templateId)}`,
     {
       method: 'PATCH',
@@ -3109,7 +3331,7 @@ export async function deleteHubPromptTemplate(
   auth: HubAuthParams,
   templateId: string
 ): Promise<HubPromptTemplatesResponse & { readonly deleted: boolean; readonly templateId: string }> {
-  return requestJson(
+  return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/prompt-templates/${encodeURIComponent(templateId)}`,
     {
       method: 'DELETE',

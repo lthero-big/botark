@@ -78,6 +78,11 @@ export function isScopeVerifiedInDesktopVault(hubId: string, accountId: string):
   return verifiedVaultScopes.has(makeScopeKey(hubId, accountId))
 }
 
+export function markScopeVerifiedInDesktopVault(hubId: string, accountId: string): void {
+  if (!hubId.trim() || !accountId.trim()) return
+  verifiedVaultScopes.add(makeScopeKey(hubId, accountId))
+}
+
 export function registerDesktopProxyEndpoint(
   hubId: string,
   endpointUrl: string,
@@ -414,21 +419,33 @@ export function clearDesktopSessionFromMain(
   ref: { readonly hubId: string; readonly accountId: string },
   bridgeOverride?: DesktopServerProfilesBridge
 ): void {
-  verifiedVaultScopes.delete(makeScopeKey(ref.hubId, ref.accountId))
+  const cleanHubId = ref.hubId.trim()
+  const cleanAccountId = ref.accountId.trim()
+  verifiedVaultScopes.delete(makeScopeKey(cleanHubId, cleanAccountId))
+  if (activeAccountByHubId.get(cleanHubId) === cleanAccountId) {
+    activeAccountByHubId.delete(cleanHubId)
+  }
   const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
   if (!bridge) return
-  void bridge.clearSession(ref).catch(() => undefined)
+  void bridge.clearSession({ hubId: cleanHubId, accountId: cleanAccountId }).catch(() => undefined)
 }
 
 export function removeDesktopProfileFromMain(
   hubId: string,
   bridgeOverride?: DesktopServerProfilesBridge
 ): void {
-  const prefix = `${hubId.trim()}::`
+  const cleanHubId = hubId.trim()
+  const prefix = `${cleanHubId}::`
   for (const key of Array.from(verifiedVaultScopes)) {
     if (key.startsWith(prefix)) verifiedVaultScopes.delete(key)
   }
+  activeAccountByHubId.delete(cleanHubId)
+  for (const [origin, mappedHubId] of Array.from(endpointToHubId.entries())) {
+    if (mappedHubId === cleanHubId) {
+      endpointToHubId.delete(origin)
+    }
+  }
   const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
   if (!bridge) return
-  void bridge.remove(hubId).catch(() => undefined)
+  void bridge.remove(cleanHubId).catch(() => undefined)
 }

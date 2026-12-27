@@ -509,6 +509,18 @@ const collabRetryInFlight = new Set<string>()
 const collabThreadMutateInFlight = new Set<string>()
 const collabRefreshDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
 let noticeSeq = 1
+let desktopVaultHydrated = false
+let desktopVaultHydrationPromise: Promise<{
+  readonly ok: boolean
+  readonly migratedCount: number
+  readonly hydratedCount: number
+  readonly error?: string
+}> | null = null
+
+export function resetDesktopVaultHydrationGateForTest(): void {
+  desktopVaultHydrated = false
+  desktopVaultHydrationPromise = null
+}
 
 export function mergeCollabRunUpdate(
   existing: readonly FriendCollabRun[] | undefined,
@@ -1059,11 +1071,40 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     }
   }
 
+  const ensureDesktopVaultHydrated = async (): Promise<void> => {
+    const bridge = getDesktopServerProfilesBridge()
+    if (!bridge) return
+    if (desktopVaultHydrated) {
+      // Also re-hydrate if profiles were replaced (e.g. cold restart or test state reload)
+      // with empty stripped tokens waiting to be re-bound from safeStorage.
+      const hasUnhydratedEmptySession = get().profiles.some(
+        (p) =>
+          Boolean(p.hubId) &&
+          p.accounts.some(
+            (a) => a.accessToken === '' && a.refreshToken === ''
+          )
+      )
+      if (!hasUnhydratedEmptySession) return
+    }
+    if (!desktopVaultHydrationPromise) {
+      desktopVaultHydrationPromise = get()
+        .hydrateDesktopVault()
+        .finally(() => {
+          desktopVaultHydrated = true
+          desktopVaultHydrationPromise = null
+        })
+    }
+    await desktopVaultHydrationPromise
+  }
+
   const ensureValidAuth = async (
     profileId: string,
     accountId: string,
     forceRefresh = false
   ): Promise<{ profile: HubServerProfile; session: PairedAccountSession; auth: HubAuthParams }> => {
+    if (getDesktopServerProfilesBridge()) {
+      await ensureDesktopVaultHydrated()
+    }
     const profile = get().profiles.find((p) => p.id === profileId)
     if (!profile) {
       throw new HubClientError(400, 'NOT_FOUND', '服务器配置不存在')
@@ -1071,6 +1112,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     const session = profile.accounts.find((a) => a.accountId === accountId)
     if (!session) {
       throw new HubClientError(401, 'UNAUTHORIZED', '当前账号未完成设备配对')
+    }
+    // Fail-closed restart guard: if desktop safeStorage could not hydrate an empty-token
+    // account, NEVER send an empty Bearer or empty refreshToken that would trigger
+    // `handleSessionRevoked` and wipe the user's encrypted session.
+    if (
+      getDesktopServerProfilesBridge() &&
+      !session.accessToken.trim() &&
+      !session.refreshToken.trim()
+    ) {
+      throw new HubClientError(
+        401,
+        'VAULT_SESSION_UNAVAILABLE',
+        '桌面加密会话暂不可用（请解锁系统钥匙串后重试，或重新登录该服务器）。'
+      )
     }
     const serverNow = Date.now() + profile.clockOffsetMs
     const needsRefresh =
@@ -1227,7 +1282,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     try {
       return await fn(auth, profile, session)
     } catch (err) {
-      if (err instanceof HubClientError && err.status === 401) {
+      if (
+        err instanceof HubClientError &&
+        err.status === 401 &&
+        err.code !== 'VAULT_SESSION_UNAVAILABLE' &&
+        err.code !== 'SAFE_STORAGE_UNAVAILABLE'
+      ) {
         // Retry once after refreshing short-lived token
         const refreshed = await ensureValidAuth(profileId, accountId, true)
         try {
@@ -2177,11 +2237,28 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
 
       try {
-        const issued = await completeHubPairing(profile.endpointUrl, profile.clockOffsetMs, {
-          pairingToken,
-          deviceName,
-          platform: 'web'
-        })
+        if (getDesktopServerProfilesBridge()) {
+          const synced = await syncDesktopProfileToMain({
+            hubId: profile.hubId,
+            displayName: profile.displayName,
+            endpointUrl: profile.endpointUrl
+          })
+          if (!synced.ok) {
+            const msg = synced.error ?? '无法将服务器配置写入桌面安全存储，已中止配对。'
+            pushNotice('error', msg)
+            return { ok: false, error: msg }
+          }
+        }
+        const issued = await completeHubPairing(
+          profile.endpointUrl,
+          profile.clockOffsetMs,
+          {
+            pairingToken,
+            deviceName,
+            platform: getDesktopServerProfilesBridge() ? 'linux' : 'web'
+          },
+          profile.hubId
+        )
         const session: PairedAccountSession = {
           accountId: issued.device.accountId,
           tenantId: issued.device.tenantId,
@@ -2205,17 +2282,24 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           authMode: 'pairing_token'
         }
 
-        const desktopVaultRes = getDesktopServerProfilesBridge()
-          ? await saveDesktopSessionToVault(profile, session)
-          : null
-        const storedSession: PairedAccountSession =
-          desktopVaultRes?.ok
-            ? {
-                ...session,
-                accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
-                refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL
-              }
-            : session
+        // Desktop new pairing MUST be backed by safeStorage sentinel — never silently fall back to plaintext localStorage.
+        if (
+          getDesktopServerProfilesBridge() &&
+          !isDesktopVaultTokenSentinel(session.accessToken)
+        ) {
+          const desktopVaultRes = await saveDesktopSessionToVault(profile, session)
+          if (!desktopVaultRes.ok) {
+            pushNotice('error', desktopVaultRes.error)
+            return { ok: false, error: desktopVaultRes.error }
+          }
+        }
+        const storedSession: PairedAccountSession = getDesktopServerProfilesBridge()
+          ? {
+              ...session,
+              accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+              refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL
+            }
+          : session
 
         teardownActiveWs(true)
         setDesktopActiveSelection({ hubId: profile.hubId, accountId: storedSession.accountId })
@@ -2268,12 +2352,29 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
 
       try {
-        const issued = await loginWithHubUser(profile.endpointUrl, profile.clockOffsetMs, {
-          username,
-          password,
-          deviceName,
-          platform: 'web'
-        })
+        if (getDesktopServerProfilesBridge()) {
+          const synced = await syncDesktopProfileToMain({
+            hubId: profile.hubId,
+            displayName: profile.displayName,
+            endpointUrl: profile.endpointUrl
+          })
+          if (!synced.ok) {
+            const msg = synced.error ?? '无法将服务器配置写入桌面安全存储，已中止登录。'
+            pushNotice('error', msg)
+            return { ok: false, error: msg }
+          }
+        }
+        const issued = await loginWithHubUser(
+          profile.endpointUrl,
+          profile.clockOffsetMs,
+          {
+            username,
+            password,
+            deviceName,
+            platform: getDesktopServerProfilesBridge() ? 'linux' : 'web'
+          },
+          profile.hubId
+        )
         const session: PairedAccountSession = {
           accountId: issued.device.accountId,
           tenantId: issued.device.tenantId,
@@ -2298,17 +2399,24 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           user: issued.user ?? null
         }
 
-        const desktopVaultRes = getDesktopServerProfilesBridge()
-          ? await saveDesktopSessionToVault(profile, session)
-          : null
-        const storedSession: PairedAccountSession =
-          desktopVaultRes?.ok
-            ? {
-                ...session,
-                accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
-                refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL
-              }
-            : session
+        // Desktop new login MUST be backed by safeStorage sentinel — never silently fall back to plaintext localStorage.
+        if (
+          getDesktopServerProfilesBridge() &&
+          !isDesktopVaultTokenSentinel(session.accessToken)
+        ) {
+          const desktopVaultRes = await saveDesktopSessionToVault(profile, session)
+          if (!desktopVaultRes.ok) {
+            pushNotice('error', desktopVaultRes.error)
+            return { ok: false, error: desktopVaultRes.error }
+          }
+        }
+        const storedSession: PairedAccountSession = getDesktopServerProfilesBridge()
+          ? {
+              ...session,
+              accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+              refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL
+            }
+          : session
 
         teardownActiveWs(true)
         setDesktopActiveSelection({ hubId: profile.hubId, accountId: storedSession.accountId })
@@ -2808,6 +2916,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     },
 
     syncActiveHub: async () => {
+      if (getDesktopServerProfilesBridge()) {
+        await ensureDesktopVaultHydrated()
+      }
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return
@@ -2987,6 +3098,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     },
 
     connectActiveWs: async (conversationId) => {
+      if (getDesktopServerProfilesBridge()) {
+        await ensureDesktopVaultHydrated()
+      }
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return

@@ -23,6 +23,7 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
   let proxy: DesktopHubProxyService
   let lastAuthHeader: string | undefined
   let lastHeaders: http.IncomingHttpHeaders = {}
+  let lastRawHeaders: string[] = []
   let encryptionAvailable = true
 
   beforeAll(async () => {
@@ -39,6 +40,7 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       lastAuthHeader = typeof req.headers['authorization'] === 'string' ? req.headers['authorization'] : undefined
       lastHeaders = req.headers
+      lastRawHeaders = req.rawHeaders
 
       if (url.pathname === '/api/hub/v1/redirect-trap' || url.searchParams.get('redirect') === '1') {
         res.statusCode = 302
@@ -56,6 +58,32 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
       req.on('data', (c: Buffer) => chunks.push(c))
       req.on('end', () => {
         const body = chunks.length ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>) : {}
+
+        if (req.method === 'POST' && url.pathname === '/api/hub/v1/auth/login') {
+          if (body['username'] === 'incomplete-device') {
+            res.statusCode = 200
+            res.setHeader('Content-Type', 'application/json')
+            res.end(
+              JSON.stringify({
+                ok: true,
+                accessToken: 'raw-incomplete-access-token',
+                device: { deviceId: 'dev-only-id' }
+              })
+            )
+            return
+          }
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/hub/v1/conversations') {
+          res.statusCode = 201
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ ok: true, conversation: { conversationId: 'conv-hdr-test' } }))
+          return
+        }
 
         if (req.method === 'POST' && url.pathname === '/api/hub/v1/pairing/complete') {
           res.statusCode = 201
@@ -295,6 +323,19 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
     })
     expect(redirectRes.ok).toBe(false)
     expect(redirectRes.errorCode).toBe('redirect_forbidden')
+
+    // Incomplete 2xx auth response missing device identity fields MUST fail closed (P0 regression)
+    const incompleteAuth = await proxy.executeProxyRequest({
+      hubId: 'hub-rust-18852',
+      method: 'POST',
+      path: '/api/hub/v1/auth/login',
+      body: { username: 'incomplete-device', password: 'pw' },
+      requireAuth: false
+    })
+    expect(incompleteAuth.ok).toBe(false)
+    expect(incompleteAuth.statusCode).toBe(502)
+    expect(incompleteAuth.errorCode).toBe('invalid_auth_response')
+    expect(JSON.stringify(incompleteAuth)).not.toContain('raw-incomplete-access-token')
   })
 
   it('intercepts pairing tokens into safeStorage, rotates refresh strictly in main, issues one-time WS ticket, and aborts on switch', async () => {
@@ -323,6 +364,24 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
     expect(previewsRes.ok).toBe(true)
     expect(lastAuthHeader).toBe('Bearer raw-secret-access-token-1')
     expect(lastHeaders['x-client-version']).toBe('0.27.0')
+
+    // 2b. Case-insensitive header normalization & locked JSON Content-Type (P2 regression)
+    const postRes = await proxy.executeProxyRequest({
+      hubId: 'hub-rust-18852',
+      accountId: 'acc-work',
+      method: 'POST',
+      path: '/api/hub/v1/conversations',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'text/plain'
+      },
+      body: { kind: 'dm', title: 'Header Test' }
+    })
+    expect(postRes.ok).toBe(true)
+    const rawHeaderNames = lastRawHeaders.filter((_, idx) => idx % 2 === 0).map((k) => k.toLowerCase())
+    expect(rawHeaderNames.filter((k) => k === 'content-type')).toHaveLength(1)
+    expect(rawHeaderNames.filter((k) => k === 'accept')).toHaveLength(1)
+    expect(lastHeaders['content-type']).toBe('application/json')
 
     // 3. Refresh rotates tokens inside main process without exposing raw tokens over IPC
     const refreshRes = await proxy.refreshSession({
