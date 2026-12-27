@@ -92,6 +92,7 @@ export interface BotAvailabilityInput {
 }
 
 export interface BotAvailabilityResolution {
+  readonly closedPlatformCollabCapability?: ClosedPlatformCollabCapability
   readonly state: BotAvailabilityState
   readonly providerId: string
   readonly tier: BotPlatformTier
@@ -456,4 +457,77 @@ export function resolveHubBotAvailability(input: {
     errorCode,
     errorMessage
   })
+}
+
+export type ClosedPlatformCollabUiMode =
+  | 'auto_background_collab'     // 「支持自动后台咨询」
+  | 'requires_local_node_online' // 「需已授权本地节点在线」
+  | 'manual_bridge_or_deeplink'  // 「仅支持原会话跳转/手动桥接」
+
+export type CollabVerificationStatus =
+  | 'verified_synthetic'
+  | 'verified_live_authorized'
+  | 'pending_live_authorization'
+  | 'platform_unsupported'
+
+export type ClosedPlatformTransportChannel =
+  | 'hub_cloud_direct'
+  | 'local_node_relay'
+  | 'official_routine_webhook_mcp'
+  | 'none_manual_bridge_only'
+
+export type ClosedPlatformCancellationSemantics =
+  | 'queued_only'
+  | 'server_interrupt'
+  | 'local_wait_aborted'
+
+export interface CallerCollabCapability {
+  autonomousViaOfficialMcp: boolean
+  autonomousViaHostFunctionCalling: boolean
+  manualHubOrchestration: boolean
+  verificationStatus: CollabVerificationStatus
+  honestLimitation?: string
+}
+
+export interface TargetCollabCapability {
+  canAutoBackgroundConsult: boolean
+  transportChannel: ClosedPlatformTransportChannel
+  isolatedSessionMode: 'ephemeral_stateless' | 'fresh_session' | 'none'
+  cancellationSemantics: ClosedPlatformCancellationSemantics
+  requiresDesktopNodeOnline: boolean
+  requiresHumanApprovalOnHighRisk: boolean
+  offlineFallbackPolicy: 'fail_closed' | 'queue_until_ttl'
+  nativeDeepLinkUrl?: string | null
+  verificationStatus: CollabVerificationStatus
+  honestLimitation?: string
+}
+
+export interface ClosedPlatformCollabCapability {
+  providerId: string
+  tier: 'T1' | 'T2' | 'T3' | 'T4'
+  /** UI 唯一驱动字段：Web / 桌面 / Android / iOS 严格共用 */
+  uiBadgeMode: ClosedPlatformCollabUiMode
+  callerSupport: CallerCollabCapability
+  targetSupport: TargetCollabCapability
+}
+
+export interface LocalNodeCollabJobLease {
+  readonly leaseId: string
+  readonly runId: string
+  readonly collabThreadId: string
+  readonly collabScopeKey: string
+  readonly dedupKey: string
+  readonly targetRoute: import('./types').BotRouteTuple
+  readonly callerRoute: import('./types').BotRouteTuple
+  readonly callerDisplayName: string
+  readonly topicKey: string
+  readonly turnIndex: number
+  readonly isolatedSessionMode: 'fresh_session'
+  readonly includesFullHistory: false
+  readonly collabProviderSessionId: string | null
+  readonly systemPrefix: string
+  readonly coreQuestion: string
+  readonly authorizedExcerpts: readonly string[]
+  readonly leaseExpiresAtMs: number
+  readonly timeoutMs: number
 }

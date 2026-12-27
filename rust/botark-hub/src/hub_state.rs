@@ -31,6 +31,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{mpsc, watch, Semaphore};
 
+pub(crate) mod relay;
+
 pub const DEFAULT_TENANT_ID: &str = "default";
 pub const DEFAULT_HUB_VERSION: &str = "0.27.0";
 pub const DEFAULT_PROTOCOL_VERSION: &str = "hub-protocol/1.0";
@@ -350,6 +352,7 @@ pub struct HubInner {
 }
 
 pub struct HubEngine {
+    relay: std::sync::Mutex<HashMap<String, relay::Job>>,
     pub config: HubConfig,
     pub storage: Arc<dyn StorageBackend>,
     pub context_governance: Arc<ContextGovernanceEngine>,
@@ -450,6 +453,7 @@ impl HubEngine {
             context_governance: ContextGovernanceEngine::new(),
             upload_semaphore: Arc::new(Semaphore::new(upload_permits)),
             active_runs: RwLock::new(HashMap::new()),
+            relay: Default::default(),
             collab_cancel_tokens: RwLock::new(HashMap::new()),
             inner: RwLock::new(HubInner {
                 event_log,
@@ -1972,7 +1976,10 @@ impl HubEngine {
             "device_revoked",
             |run, internal| {
                 internal
-                    .map(|m| m.initiated_device_id == target_device_id)
+                    .map(|m| {
+                        m.initiated_device_id == target_device_id
+                            || m.relay_device_id.as_deref() == Some(target_device_id)
+                    })
                     .unwrap_or(false)
                     || run.initiated_by_actor_id == owner_id
                         && internal.is_none()
@@ -7711,6 +7718,7 @@ impl HubEngine {
             .map(|n| n.authorized_workspaces.clone());
 
         let rec = HubExecutionNodeStatus {
+            device_id: ctx.device_id.clone(),
             hub_id: self.config.hub_id.clone(),
             tenant_id: ctx.tenant_id.clone(),
             node_id: nid.to_string(),
@@ -7736,7 +7744,9 @@ impl HubEngine {
             .position(|n| n.tenant_id == ctx.tenant_id && n.node_id == nid)
         {
             if inner.event_log.execution_nodes[pos].account_id != ctx.account_id
-                && inner.event_log.execution_nodes[pos].owner_id != ctx.actor_id
+                || inner.event_log.execution_nodes[pos].owner_id != ctx.actor_id
+                || (!inner.event_log.execution_nodes[pos].device_id.is_empty()
+                    && inner.event_log.execution_nodes[pos].device_id != ctx.device_id)
             {
                 return Err(HubError::forbidden(
                     "Cannot update execution node owned by another account",
@@ -10920,6 +10930,7 @@ impl HubEngine {
             ));
         }
 
+        crate::availability::require_isolation(&target_route.provider_id)?;
         // Check per-relationship isolation (persisted in EventLogSnapshot)
         let pair_key = Self::friend_pair_storage_key(&ctx.tenant_id, &caller_rk, &target_rk);
         if inner
@@ -11067,7 +11078,7 @@ impl HubEngine {
             }
         }
         if let Some(tb) = target_bot {
-            if !tb.enabled {
+            if !tb.enabled || !tb.accepts_delegation {
                 return Err(HubError::new(
                     "COLLAB_PERMISSION_REVOKED",
                     "Target bot is disabled or revoked",
@@ -11499,8 +11510,23 @@ impl HubEngine {
                 ));
             }
 
+            if let Some(meta) = inner.event_log.collab_run_internals.get_mut(run_id) {
+                if meta.lease_binding.is_some()
+                    && current_state != FriendCollabRunState::Synthesizing
+                {
+                    meta.cancel_requested = true;
+                    self.persist_event_log(&inner)?;
+                    return Ok((inner.event_log.collab_runs[idx].clone(), false, false));
+                }
+            }
             {
                 let run = &mut inner.event_log.collab_runs[idx];
+                if matches!(
+                    current_state,
+                    FriendCollabRunState::Queued | FriendCollabRunState::CompilingContext
+                ) {
+                    run.cancellation_outcome = Some("queued_cancelled".into());
+                }
                 run.state = FriendCollabRunState::Cancelled;
                 run.stage_label = "已取消".to_string();
                 run.retryable = false;
@@ -12582,6 +12608,7 @@ impl HubEngine {
         let thread_snap = inner.event_log.collab_threads[thread_idx].clone();
 
         let run = FriendCollabRun {
+            cancellation_outcome: None,
             run_id: run_id.clone(),
             tenant_id: ctx.tenant_id.clone(),
             hub_id: self.config.hub_id.clone(),
@@ -12636,6 +12663,12 @@ impl HubEngine {
         inner.event_log.collab_run_internals.insert(
             run.run_id.clone(),
             PersistedCollabRunInternal {
+                accepted_at_ms: None,
+                platform_approval_ref: None,
+                lease_binding: None,
+                relay_device_id: None,
+                relay_node_id: None,
+                cancel_requested: false,
                 initiated_device_id: ctx.device_id.clone(),
                 caller_connector_id: perm.caller_connector_id.clone(),
                 target_connector_id: perm.target_connector_id.clone(),
@@ -13150,6 +13183,31 @@ impl HubEngine {
             return Ok(None);
         }
 
+        if let Some(meta) = inner
+            .event_log
+            .collab_run_internals
+            .get(run_id)
+            .filter(|m| m.lease_binding.is_some())
+        {
+            if meta.cancel_requested
+                || inner.event_log.bot_cursors.values().any(|cursor| {
+                    cursor.conversation_id != run_snap.collab_thread_id
+                        && cursor.bot_id == run_snap.target_route_key
+                        && cursor.provider_session_id == provider_session_id
+                })
+                || inner.event_log.collab_threads.iter().any(|t| {
+                    t.tenant_id == ctx.tenant_id
+                        && t.collab_thread_id != run_snap.collab_thread_id
+                        && t.collab_provider_session_id.is_some()
+                        && t.collab_provider_session_id == provider_session_id
+                })
+            {
+                return Err(HubError::conflict(
+                    "NODE_LEASE_MISMATCH",
+                    "Cancelled or session already bound",
+                ));
+            }
+        }
         let thread_idx = inner
             .event_log
             .collab_threads
@@ -13181,9 +13239,22 @@ impl HubEngine {
                 )
             });
 
-        let valid_boundary = perm_ok
-            .as_ref()
-            .is_ok_and(|p| p.permission_boundary_hash == thread_snap.permission_boundary_hash)
+        let relay_valid = inner.event_log.collab_run_internals.get(run_id).is_none_or(|m| {
+            let Some(device) = m.relay_device_id.as_deref() else { return true };
+            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, device, true).is_ok()
+                && inner.event_log.execution_nodes.iter().any(|n| {
+                    n.tenant_id == ctx.tenant_id
+                        && n.device_id == device
+                        && Some(&n.node_id) == m.relay_node_id.as_ref()
+                        && n.account_id == run_snap.target_route.account_id
+                        && n.status == "online"
+                        && n.exposed_bot_keys.contains(&run_snap.target_route_key)
+                })
+        });
+        let valid_boundary = relay_valid
+            && perm_ok
+                .as_ref()
+                .is_ok_and(|p| p.permission_boundary_hash == thread_snap.permission_boundary_hash)
             && thread_snap.status == FriendCollabThreadStatus::Active;
 
         if !valid_boundary {

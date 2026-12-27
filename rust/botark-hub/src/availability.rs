@@ -384,11 +384,18 @@ pub fn resolve_hub_bot_availability(
     let matched_node = bot
         .execution_node_id
         .as_deref()
-        .and_then(|nid| nodes.iter().find(|n| n.node_id == nid))
+        .and_then(|nid| {
+            nodes.iter().find(|n| {
+                n.node_id == nid
+                    && n.account_id == bot.route.account_id
+                    && n.exposed_bot_keys.contains(&bot.route_key)
+            })
+        })
         .or_else(|| {
-            nodes
-                .iter()
-                .find(|n| n.exposed_bot_keys.iter().any(|k| k == &bot.route_key))
+            nodes.iter().find(|n| {
+                n.account_id == bot.route.account_id
+                    && n.exposed_bot_keys.iter().any(|k| k == &bot.route_key)
+            })
         });
 
     let (provider_auth_state, error_code) = if let Some(conn) = connector {
@@ -445,4 +452,127 @@ pub fn resolve_hub_bot_availability(
         error_code,
         error_message: None,
     })
+}
+
+pub fn no_isolated_session(id: &str) -> bool {
+    matches!(id, "orca" | "today" | "cue" | "dot" | "ds-bot")
+}
+
+pub fn capability<'a>(
+    id: &'a str,
+    tier: &'a str,
+    locality: &str,
+    ready: bool,
+    isolated: bool,
+) -> crate::models::ClosedPlatformCollabCapability<'a> {
+    use serde_json::json;
+    let local = locality == "desktop_local_node";
+    let unsupported = no_isolated_session(id);
+    let manual = isolated || unsupported;
+    let auto = ready && !manual;
+    let cloud_api = matches!(id, "gemini" | "qwen" | "doubao");
+    let link: Option<&str> = match id {
+        "gemini" => Some("https://gemini.google.com/app"),
+        "qwen" => Some("https://dashscope.console.aliyun.com"),
+        "doubao" => Some("https://ark.volcengine.com"),
+        "dot" => Some("https://chatgpt.com/dots"),
+        "grok" => Some("https://x.ai/bot"),
+        "cue" => Some("https://cue.im/"),
+        "antigravity" => Some("https://antigravity.google.com"),
+        "meta-muse" => Some("https://muse.ai"),
+        "hark" => Some("https://app.hark.com"),
+        "gemini-web" => Some("https://gemini.google.com/app"),
+        "today" => Some("https://today.ai"),
+        "orca" => Some("https://orca.dev/docs/bots"),
+        _ => None,
+    };
+    let mut caller = json!({"autonomousViaOfficialMcp":matches!(id,"dot"|"grok"|"hermes"),"autonomousViaHostFunctionCalling":cloud_api,"manualHubOrchestration":true,
+ "verificationStatus":if matches!(id,"dot"|"grok"){"pending_live_authorization"}else if cloud_api||id=="hermes"{"verified_synthetic"}else{"platform_unsupported"}});
+    let mut target = json!({"canAutoBackgroundConsult":auto,"transportChannel":if manual{"none_manual_bridge_only"}else if local{"local_node_relay"}else{"hub_cloud_direct"},
+ "isolatedSessionMode":if unsupported{"none"}else if cloud_api{"ephemeral_stateless"}else{"fresh_session"},
+ "cancellationSemantics":if matches!(id,"today"|"gemini-web"){"local_wait_aborted"}else{"server_interrupt"},
+ "requiresDesktopNodeOnline":local,"requiresHumanApprovalOnHighRisk":matches!(id,"dot"|"cue"|"meta-muse"|"orca"|"antigravity"),
+ "offlineFallbackPolicy":"fail_closed","nativeDeepLinkUrl":link,"verificationStatus":if unsupported{"platform_unsupported"}else{"verified_synthetic"}});
+    if isolated && !unsupported {
+        target["honestLimitation"] = json!(
+            "Account or friend relationship is isolated; background consult denied fail-closed"
+        );
+    } else {
+        match (id, ready) {
+            ("dot", _) => {
+                target["honestLimitation"]=json!("Default Calpico single messagingRoomId has no isolated session; Codex thread/start requires explicit opt-in & L3 live verification");
+                caller["honestLimitation"]=json!("Text Developer Mode MCP client supported; realtime voice dynamic MCP writes remain unverified");
+            }
+            ("grok", true) => {
+                caller["honestLimitation"] = json!(
+                    "Custom MCP client callbacks pending live user-authorized verification (L6)"
+                );
+            }
+            ("grok", false) => {
+                target["honestLimitation"]=json!("Desktop execution node offline; official Routine webhook path requires explicit live authorization");
+            }
+            ("cue", _) => {
+                target["honestLimitation"]=json!("Default OpenAPI falls back to shared IM_TASK (agent-default-main_task); no isolated session by default");
+            }
+            ("hermes", false) => {
+                target["honestLimitation"] = json!(
+                    "Loopback 127.0.0.1 Hermes instance requires desktop execution node online"
+                );
+            }
+            ("ds-bot", _) => {
+                target["honestLimitation"]=json!("Fixed channel/group transport lacks isolated delegation session; Noise_IK relay forbidden in cloud vault");
+            }
+            ("meta-muse", true) => {
+                caller["honestLimitation"] =
+                    json!("No verified generic external MCP client; user triggers via BotArk UI");
+            }
+            ("meta-muse", false) => {
+                target["honestLimitation"]=json!("Electron session & Noise_XX credentials stay in desktop Zone 3; desktop node must be online");
+            }
+            ("gemini-web", true) => {
+                target["honestLimitation"]=json!("No remote cancel RPC (local_wait_aborted); never silently route to T1 gemini API key");
+            }
+            ("gemini-web", false) => {
+                target["honestLimitation"]=json!("Google browser partition & OSID stay in desktop Zone 3; never fallback to gemini API key");
+            }
+            ("hark", true) => {
+                caller["honestLimitation"] =
+                    json!("refusesRoomFrame=true; multi-agent [TOOL] prompt injection forbidden");
+            }
+            ("antigravity", true) => {
+                target["honestLimitation"]=json!("Outbound attachments unsupported; needs_approval pauses run and deep-links to Antigravity Web");
+            }
+            ("today", _) => {
+                target["honestLimitation"]=json!("Single sticky personal polling thread; auto background consult forbidden to protect main DM");
+            }
+            ("orca", _) => {
+                target["honestLimitation"]=json!("Local CLI writes strictly to user Home Chat with no isolated session; auto background consult forbidden");
+            }
+            _ => {}
+        }
+    }
+    crate::models::ClosedPlatformCollabCapability {
+        provider_id: id,
+        tier,
+        caller_support: caller,
+        target_support: target,
+        ui_badge_mode: if auto {
+            "auto_background_collab"
+        } else if local && !manual {
+            "requires_local_node_online"
+        } else {
+            "manual_bridge_or_deeplink"
+        },
+    }
+}
+
+pub fn require_isolation(id: &str) -> crate::error::HubResult<()> {
+    if no_isolated_session(id) {
+        return Err(crate::error::HubError::new(
+            "TARGET_NO_ISOLATED_SESSION",
+            "Target lacks isolated sessions",
+            http::StatusCode::FORBIDDEN,
+        ));
+    }
+    Ok(())
 }

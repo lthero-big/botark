@@ -483,3 +483,34 @@ export async function postExecutionNodeStatus(
     }
   }
 }
+
+export async function postCollabJob(
+  params: PostExecutionNodeStatusParams,
+  action: 'claim' | 'heartbeat' | 'complete',
+  jsonBody: Record<string, unknown>,
+  leaseId?: string
+): Promise<Record<string, unknown>> {
+  const nonce = randomBytes(16).toString('hex')
+  const suffix = leaseId ? encodeURIComponent(leaseId) + '/' + action : action
+  const response = await sendSecureHubJsonRequest({
+    endpointUrl: params.endpointUrl,
+    kind: params.kind,
+    allowIsolatedLoopback: params.allowIsolatedLoopback,
+    legacyLanOptInConfirmed: params.legacyLanOptInConfirmed,
+    trustedCertPinSha256: params.trustedCertPinSha256,
+    path: '/api/hub/v1/nodes/' + encodeURIComponent(params.nodeId) + '/collab-jobs/' + suffix,
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + params.accessToken,
+      'X-Hub-Timestamp': String((params.now ?? Date.now)()),
+      'X-Hub-Nonce': nonce,
+      'Idempotency-Key': 'relay:' + nonce
+    },
+    jsonBody,
+    timeoutMs: 8000
+  })
+  if (response.statusCode !== 200 || response.body.ok !== true) {
+    throw new DesktopHubTransportError('relay_rejected', 'Relay request rejected', response.statusCode)
+  }
+  return response.body
+}
