@@ -106,6 +106,9 @@ async fn ws_ticket_single_use_live_push_cursor_reconnect_revocation_kick_and_web
         spa_resp.headers().get("x-content-type-options").unwrap(),
         "nosniff"
     );
+    assert_eq!(spa_resp.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(spa_resp.headers()["content-security-policy"],
+        "frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
     assert!(spa_resp.text().await.unwrap().contains("BotArk Web SPA"));
 
     // 2. Login Device A & Device B

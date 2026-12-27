@@ -1,3 +1,6 @@
+import { createWebAuthTabCoordinator, type WebAuthScope } from '@/lib/webAuthTabCoordinator'
+import { purgeWebBuildMemory } from '@/lib/webBuildUpdate'
+import { purgeHubComposerMemory } from '@/components/hub-client/hubAttachmentDraft'
 import { create } from 'zustand'
 import type {
   CollabRunUpdatedPayload,
@@ -993,6 +996,65 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     })
   }
 
+  const purgeMemory = (scope: string) => {
+    purgeWebBuildMemory(scope)
+    purgeHubComposerMemory(scope)
+  }
+
+  // The originating tab owns persistence. Never echo a peer logout or write
+  // stale profile snapshots back over the originating tab's removal.
+  const forgetPeerScope = ({ hubId, accountId }: WebAuthScope, reason?: string) => {
+    const key = makeHubScopeKey(hubId, accountId)
+    const removeProfile = reason === 'profile_removed'
+    const active = get().getActiveScopeKey() === key ||
+      (removeProfile && get().getActiveProfile()?.hubId === hubId)
+    if (removeProfile) purgeMemory(hubId)
+    if (active) {
+      teardownActiveWs(true)
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
+      setPromptTemplatesHubAdapter(null)
+    }
+    set((st) => {
+      const scopedData = { ...st.scopedData }
+      for (const scope of Object.keys(scopedData)) {
+        if (scope === key || (removeProfile && scope.startsWith(`${hubId}::`))) delete scopedData[scope]
+      }
+      const removedActive = removeProfile && st.getActiveProfile()?.hubId === hubId
+      return {
+        scopedData,
+        profiles: st.profiles.filter((p) => !removeProfile || p.hubId !== hubId)
+          .map((p) => p.hubId !== hubId ? p : {
+            ...p, accounts: p.accounts.filter((a) => a.accountId !== accountId)
+          }),
+        ...(removedActive ? { activeProfileId: null } : {}),
+        ...(active || removedActive ? {
+          activeAccountId: null, activeBotRunsByConversationId: {},
+          wsStatus: reason && !removeProfile ? 'revoked' as const : 'disconnected' as const,
+          wsLastRevokeReason: reason ?? null
+        } : {})
+      }
+    })
+  }
+
+  const webAuth = createWebAuthTabCoordinator({
+    ...(typeof window === 'undefined' || getDesktopServerProfilesBridge()
+      ? { createChannel: () => null } : {}),
+    onScopePurged: purgeMemory,
+    onLogout: (event) => forgetPeerScope(event, event.reason),
+    onRevoked: (event) => forgetPeerScope(event, event.reason),
+    onRefreshed: (event) => {
+      const saved = loadPersistedState().profiles?.find((p) => p.hubId === event.hubId)
+      const rotated = saved?.accounts.find((a) => a.accountId === event.accountId)
+      if (!rotated || rotated.accessToken !== event.accessToken) return
+      set((st) => ({
+        profiles: st.profiles.map((p) => p.id !== saved?.id || p.endpointUrl !== saved.endpointUrl
+          ? p : { ...p, accounts: p.accounts.map((a) =>
+            a.accountId === event.accountId && a.deviceId === rotated.deviceId ? rotated : a) })
+      }))
+    }
+  })
+
   const updateScopeData = (
     hubId: string,
     accountId: string,
@@ -1189,48 +1251,94 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             return nextSession
           }
 
-          const refreshed = await refreshHubSession(
-            profile.endpointUrl,
-            profile.clockOffsetMs,
-            {
-              refreshToken: session.refreshToken,
-              deviceId: session.deviceId,
-              publicKeyFingerprint: session.deviceKeyFingerprint
-            },
-            session.authMode === 'user_password' || Boolean(profile.userAuthEnabled)
-          )
-          const nextSession: PairedAccountSession = {
-            ...session,
-            deviceId: refreshed.device.deviceId,
-            sessionId: refreshed.device.sessionId,
-            deviceKeyFingerprint: refreshed.device.deviceKeyFingerprint,
-            accessToken: refreshed.accessToken,
-            refreshToken: refreshed.refreshToken,
-            accessExpiresAtMs:
-              typeof refreshed.accessExpiresAtMs === 'number'
-                ? refreshed.accessExpiresAtMs
-                : refreshed.device.accessExpiresAtMs,
-            refreshExpiresAtMs:
-              typeof refreshed.refreshExpiresAtMs === 'number'
-                ? refreshed.refreshExpiresAtMs
-                : refreshed.device.refreshExpiresAtMs,
-            scopes: refreshed.device.scopes,
-            ...(refreshed.user ? { user: refreshed.user } : {})
+          const assertStillPaired = () => {
+            const paired = get().profiles.find((p) => p.id === profile.id && p.hubId === profile.hubId)
+              ?.accounts.some((a) => a.accountId === accountId && a.deviceId === session.deviceId)
+            if (!paired) throw new Error('会话已退出或设备已更换。')
           }
-          updateAndPersist((st) => ({
-            profiles: st.profiles.map((p) =>
-              p.id !== profile.id
-                ? p
-                : {
-                    ...p,
-                    connectionState: p.connectionState === 'offline' ? 'connected' : p.connectionState,
-                    accounts: p.accounts.map((a) =>
-                      a.accountId === accountId ? nextSession : a
-                    )
-                  }
+          const rotate = async (session: PairedAccountSession) => {
+            assertStillPaired()
+            const refreshed = await refreshHubSession(
+              profile.endpointUrl,
+              profile.clockOffsetMs,
+              {
+                refreshToken: session.refreshToken,
+                deviceId: session.deviceId,
+                publicKeyFingerprint: session.deviceKeyFingerprint
+              },
+              session.authMode === 'user_password' || Boolean(profile.userAuthEnabled)
             )
+            assertStillPaired()
+            const nextSession: PairedAccountSession = {
+              ...session,
+              deviceId: refreshed.device.deviceId,
+              sessionId: refreshed.device.sessionId,
+              deviceKeyFingerprint: refreshed.device.deviceKeyFingerprint,
+              accessToken: refreshed.accessToken,
+              refreshToken: refreshed.refreshToken,
+              accessExpiresAtMs:
+                typeof refreshed.accessExpiresAtMs === 'number'
+                  ? refreshed.accessExpiresAtMs
+                  : refreshed.device.accessExpiresAtMs,
+              refreshExpiresAtMs:
+                typeof refreshed.refreshExpiresAtMs === 'number'
+                  ? refreshed.refreshExpiresAtMs
+                  : refreshed.device.refreshExpiresAtMs,
+              scopes: refreshed.device.scopes,
+              ...(refreshed.user ? { user: refreshed.user } : {})
+            }
+            updateAndPersist((st) => ({
+              profiles: st.profiles.map((p) =>
+                p.id !== profile.id
+                  ? p
+                  : {
+                      ...p,
+                      connectionState: p.connectionState === 'offline' ? 'connected' : p.connectionState,
+                      accounts: p.accounts.map((a) =>
+                        a.accountId === accountId ? nextSession : a
+                      )
+                    }
+              )
+            }))
+            return nextSession
+          }
+          if (desktopBridge || !profile.hubId || typeof window === 'undefined') return rotate(session)
+
+          // Web Locks and BroadcastChannel use independent queues. Re-read the
+          // existing Web session under lock, including the rotated refresh token.
+          const readSession = () => loadPersistedState().profiles?.find((p) =>
+            p.id === profile.id && p.hubId === profile.hubId && p.endpointUrl === profile.endpointUrl
+          )?.accounts.find((a) => a.accountId === accountId && a.deviceId === session.deviceId)
+          const result = await webAuth.runSerializedRefresh({
+            hubId: profile.hubId, accountId, forceRefresh,
+            staleAccessToken: session.accessToken,
+            minRemainingTtlMs: 0,
+            getCurrentAccessState: readSession,
+            performRefresh: async () => {
+              const persistedSession = readSession()
+              if (!persistedSession && loadPersistedState().profiles) {
+                throw new Error('其他标签已退出或更换设备。')
+              }
+              const rotated = await rotate(persistedSession ?? session)
+              return {
+                accessToken: rotated.accessToken,
+                accessExpiresAtMs: rotated.accessExpiresAtMs,
+                localResult: rotated
+              }
+            }
+          })
+          assertStillPaired()
+          if (result.localResult) return result.localResult
+          const rotated = readSession()
+          if (!rotated || rotated.accessToken !== result.accessToken) {
+            throw new Error('跨标签会话已变更，请重新连接。')
+          }
+          set((st) => ({
+            profiles: st.profiles.map((p) => p.id !== profile.id ? p : {
+              ...p, accounts: p.accounts.map((a) => a.deviceId === session.deviceId ? rotated : a)
+            })
           }))
-          return nextSession
+          return rotated
         })()
         refreshLocks.set(lockKey, pending)
         void pending
@@ -1289,7 +1397,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         err.code !== 'SAFE_STORAGE_UNAVAILABLE'
       ) {
         // Retry once after refreshing short-lived token
-        const refreshed = await ensureValidAuth(profileId, accountId, true)
+        const refreshed = await ensureValidAuth(
+          profileId, accountId,
+          get().profiles.find((p) => p.id === profileId)?.accounts
+            .find((a) => a.accountId === accountId)?.accessToken === session.accessToken
+        )
         try {
           return await fn(refreshed.auth, refreshed.profile, refreshed.session)
         } catch (retryErr) {
@@ -2123,6 +2235,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const target = get().profiles.find((p) => p.id === profileId)
       if (!target) return
       if (target.hubId) {
+        purgeMemory(target.hubId)
+        webAuth.notifyProfileRemoved(target.hubId, target.accounts.map((a) => a.accountId))
         abortDesktopHubScope({ hubId: target.hubId })
         removeDesktopProfileFromMain(target.hubId)
       }
@@ -2583,6 +2697,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const accountId = session.accountId
       const key = makeHubScopeKey(hubId, accountId)
 
+      let confirmed = true
       try {
         await runAuthed<unknown>((auth) =>
           profile.userAuthEnabled || session.authMode === 'user_password'
@@ -2590,8 +2705,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             : revokeHubDevice(auth, session.deviceId)
         )
       } catch {
-        /* always clear local short-lived session and close WS even if server/network already disconnected */
+        confirmed = false
       }
+      webAuth.notifyLogout({ hubId, accountId })
 
       teardownActiveWs(true)
       abortDesktopHubScope({ hubId, accountId })
@@ -2635,6 +2751,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               : st.activeAccountId
         }
       })
+      if (!confirmed) {
+        pushNotice('warning', '本机已退出，服务端未确认撤销。请联网后在设备管理中检查并撤销该会话。')
+        return false
+      }
       pushNotice('success', '已安全退出登录，当前短期令牌已撤销并断开实时 WS 连接。')
       return true
     },
@@ -2820,6 +2940,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     },
 
     handleSessionRevoked: (hubId, accountId, reason) => {
+      webAuth.notifyRevoked({ hubId, accountId }, 'revoked')
       const key = makeHubScopeKey(hubId, accountId)
       abortDesktopHubScope({ hubId, accountId })
       clearDesktopSessionFromMain({ hubId, accountId })

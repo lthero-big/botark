@@ -415,13 +415,15 @@ async fn security_and_cors_middleware(
             StatusCode::FORBIDDEN,
         ).into_response();
     };
-    let raw_origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
-    let allowed_origin =
-        resolve_allowed_cors_origin(raw_origin.as_deref(), &state.hub.config.allowed_origins);
+    let allowed_origin = resolve_allowed_cors_origin(
+        header_str(req.headers(), "origin"),
+        &config.allowed_origins,
+    );
+    if req.headers().contains_key(header::ORIGIN)
+        && (allowed_origin.is_none() || req.headers().get_all(header::ORIGIN).iter().count() != 1)
+    {
+        return HubError::forbidden("Origin not allowed by Hub CORS policy").into_response();
+    }
 
     // 1. Pre-auth rate limiting BEFORE any auth/parsing
     let client_ip = extract_client_ip(req.headers(), peer, config.trust_proxy);
@@ -460,15 +462,6 @@ async fn security_and_cors_middleware(
         );
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return resp;
-    }
-
-    let path = req.uri().path().to_string();
-    if (path == "/api/hub/v1/ws" || path == "/ws/hub/v1")
-        && raw_origin.is_some()
-        && allowed_origin.is_none()
-    {
-        return HubError::forbidden("WebSocket Origin not allowed by Hub CORS policy")
-            .into_response();
     }
 
     let resp = next.run(req).await;
@@ -586,6 +579,7 @@ fn parse_json_object(raw: Option<Json<Value>>) -> HubResult<Value> {
 
 async fn handle_health(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
@@ -594,12 +588,20 @@ async fn handle_health(
         .map(String::as_str)
         .or_else(|| header_str(&headers, "x-client-version"));
     let client_caps = parse_client_capabilities_header(header_str(&headers, "x-hub-capabilities"));
-    let mut resp = json_ok(
-        StatusCode::OK,
-        state
-            .hub
-            .health_payload_with_capabilities(client_ver, &client_caps),
-    );
+    let mut payload = state.hub.health_payload_with_capabilities(client_ver, &client_caps);
+    if headers.contains_key("x-forwarded-proto") && state.hub.config.trust_proxy {
+        if !peer.ip().is_loopback() {
+            return HubError::forbidden("Untrusted proxy peer").into_response();
+        }
+        if has_single_https_forwarded_proto(&headers) {
+            payload["tlsEnabled"] = json!(true);
+        } else if headers.get_all("x-forwarded-proto").iter().count() != 1
+            || !header_str(&headers, "x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("http"))
+        {
+            return HubError::invalid_input("Expected one forwarded protocol").into_response();
+        }
+    }
+    let mut resp = json_ok(StatusCode::OK, payload);
     if !client_caps.is_empty() {
         let negotiated = state.hub.negotiate_capabilities(&client_caps);
         if let Ok(hv) = HeaderValue::from_str(&negotiated.join(",")) {
@@ -710,24 +712,41 @@ async fn handle_auth_login(
         scopes,
     )?;
     let hs = state.hub.handshake_info();
-    Ok(json_ok(
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "user": user,
-            "device": issued.device,
-            "accessToken": issued.access_token,
-            "refreshToken": issued.refresh_token,
-            "signingKeyBase64Url": issued.signing_key_base64_url,
-            "credential": issued.credential,
-            "hubId": hs.hub_id,
-            "protocolVersion": hs.protocol_version,
-            "minClientVersion": hs.min_client_version,
-            "serverTimeMs": hs.server_time_ms,
-            "wsPath": hs.ws_path,
-            "handshake": hs
-        }),
-    ))
+    let mut resp = json!({
+        "ok": true,
+        "user": user,
+        "device": issued.device,
+        "accessToken": issued.access_token,
+        "refreshToken": issued.refresh_token,
+        "signingKeyBase64Url": issued.signing_key_base64_url,
+        "credential": issued.credential,
+        "hubId": hs.hub_id,
+        "protocolVersion": hs.protocol_version,
+        "minClientVersion": hs.min_client_version,
+        "serverTimeMs": hs.server_time_ms,
+        "wsPath": hs.ws_path,
+        "handshake": hs
+    });
+    filter_signing_key(&headers, &issued.device.scopes, &mut resp);
+    Ok(json_ok(StatusCode::OK, resp))
+}
+
+// Opt-in declares that this client does not consume signed envelopes.
+// Fail closed on ambiguous headers, conflicting capabilities or write grants.
+fn filter_signing_key(headers: &HeaderMap, scopes: &[String], response: &mut Value) {
+    if scopes.iter().any(|s| s == "sync:write")
+        || headers.get_all("x-hub-capabilities").iter().count() != 1
+    {
+        return;
+    }
+    let caps = parse_client_capabilities_header(header_str(headers, "x-hub-capabilities"));
+    if caps.iter().any(|c| c == "omit-unused-signing-key-v1")
+        && !caps.iter().any(|c| c.contains("sync-envelope"))
+    {
+        if let Some(obj) = response.as_object_mut() {
+            obj.remove("signingKeyBase64Url");
+        }
+    }
 }
 
 async fn handle_auth_refresh(
@@ -762,6 +781,7 @@ async fn handle_auth_refresh(
         "wsPath": hs.ws_path,
         "handshake": hs
     });
+    filter_signing_key(&headers, &refreshed.device.scopes, &mut resp);
     if let Some(u) = user {
         resp["user"] = json!(u);
     }
@@ -1038,6 +1058,7 @@ async fn handle_pairing_complete(
         scopes,
     )?;
     let mut val = serde_json::to_value(&issued).unwrap();
+    filter_signing_key(&headers, &issued.device.scopes, &mut val);
     val["ok"] = json!(true);
     Ok(json_ok(StatusCode::CREATED, val))
 }
@@ -1059,6 +1080,7 @@ async fn handle_session_refresh(
         obj.get("publicKeyFingerprint").and_then(|v| v.as_str()),
     )?;
     let mut val = serde_json::to_value(&refreshed).unwrap();
+    filter_signing_key(&headers, &refreshed.device.scopes, &mut val);
     val["ok"] = json!(true);
     Ok(json_ok(StatusCode::OK, val))
 }
@@ -4737,6 +4759,11 @@ async fn handle_fallback(
                         HeaderName::from_static("referrer-policy"),
                         HeaderValue::from_static("no-referrer"),
                     );
+                    if mime.starts_with("text/html") {
+                        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
+                            "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+                        ));
+                    }
                     return resp;
                 }
             }

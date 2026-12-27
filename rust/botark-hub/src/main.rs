@@ -66,7 +66,7 @@ struct Cli {
     #[arg(long, global = true, value_enum)]
     bind_policy: Option<BindPolicy>,
 
-    /// Accept one X-Forwarded-For IP from a loopback proxy that overwrites this header
+    /// Accept single X-Forwarded-For and X-Forwarded-Proto from an overwriting loopback proxy
     #[arg(long, global = true)]
     trust_proxy: bool,
 }
@@ -367,14 +367,32 @@ async fn run_serve(
         .unwrap_or(DEFAULT_ACCESS_TTL_MS)
         .clamp(60_000, DEFAULT_ACCESS_TTL_MS);
 
-    let mut allowed_origins = vec![
-        format!("http://{}:{}", host, port),
-        format!("http://localhost:{}", port),
-        "https://netcup-de.tail416d55.ts.net:8443".to_string(),
-    ];
-    if let Some(pp) = proxy_port {
-        allowed_origins.push(format!("http://{}:{}", host, pp));
-        allowed_origins.push(format!("http://localhost:{}", pp));
+    let bind_addr = format!("{}:{}", host, port);
+    let listener = match TcpListener::bind(&bind_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[botark-hub] FATAL: failed to bind {}: {}", bind_addr, e);
+            std::process::exit(1);
+        }
+    };
+    let actual_addr = listener.local_addr().unwrap();
+    let secondary_listener = if let Some(pp) = proxy_port.filter(|p| *p != actual_addr.port()) {
+        Some(TcpListener::bind(format!("{}:{}", host, pp)).await.unwrap_or_else(|e| {
+            eprintln!("[botark-hub] FATAL: failed to bind secondary port {}: {}", pp, e);
+            std::process::exit(1);
+        }))
+    } else {
+        None
+    };
+    let mut allowed_origins = Vec::new();
+    for socket in std::iter::once(&listener).chain(secondary_listener.iter()) {
+        let addr = socket.local_addr().unwrap();
+        for name in [host.as_str(), "localhost", "127.0.0.1", "[::1]"] {
+            let origin = format!("http://{}:{}", name, addr.port());
+            if let Ok(url) = url::Url::parse(&origin) {
+                allowed_origins.push(url.origin().ascii_serialization());
+            }
+        }
     }
     if let Some(extra) = env_or(&file_env, "BOTARK_ALLOWED_ORIGINS") {
         for item in extra.split(',') {
@@ -448,15 +466,6 @@ async fn run_serve(
     };
     let app = build_router(state);
 
-    let bind_addr = format!("{}:{}", host, port);
-    let listener = match TcpListener::bind(&bind_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("[botark-hub] FATAL: failed to bind {}: {}", bind_addr, e);
-            std::process::exit(1);
-        }
-    };
-    let actual_addr = listener.local_addr().unwrap();
     tracing::info!(
         listen = %actual_addr,
         hub_id = %hub_id,
@@ -466,29 +475,18 @@ async fn run_serve(
         "BotArk Rust Hub listening"
     );
 
-    let secondary = if let Some(pp) = proxy_port {
-        if pp != actual_addr.port() {
-            let p_addr = format!("{}:{}", host, pp);
-            let p_listener = TcpListener::bind(&p_addr).await.unwrap_or_else(|e| {
-                eprintln!("[botark-hub] FATAL: failed to bind secondary {}: {}", p_addr, e);
-                std::process::exit(1);
-            });
-            tracing::info!(listen = %p_listener.local_addr().unwrap(), "BotArk Rust Hub secondary same-origin listener active");
-            let app_clone = app.clone();
-            Some(tokio::spawn(async move {
-                let _ = axum::serve(
-                    p_listener,
-                    app_clone.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(shutdown_signal())
-                .await;
-            }))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let secondary = secondary_listener.map(|p_listener| {
+        tracing::info!(listen = %p_listener.local_addr().unwrap(), "BotArk Rust Hub secondary same-origin listener active");
+        let app_clone = app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                p_listener,
+                app_clone.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await;
+        })
+    });
 
     if let Err(e) = axum::serve(
         listener,

@@ -74,3 +74,20 @@ BOTARK_SEED_PASSWORD="<synthetic-password>" \
   --master-key "$BOTARK_HUB_MASTER_KEY" \
   --hub-id hub-152-lab
 ```
+
+## Browser and reverse proxy configuration
+
+The primary and optional secondary listeners allow their HTTP origins on the
+actual bound ports. Before upgrading a reverse proxy installation, set
+`BOTARK_ALLOWED_ORIGINS=https://hub.example.org,https://hub.example.org:8443`
+to the exact browser origins you serve. Omit paths and wildcards. Requests
+carrying other origins (including WebSocket upgrades) receive HTTP 403.
+
+Enable `--trust-proxy` only with a local reverse proxy that overwrites
+`X-Forwarded-Proto` and `X-Forwarded-For`. Health reports TLS only for one
+HTTPS value from a loopback socket. Direct HTTP remains plaintext.
+
+A client that does not consume signed sync envelopes may request
+`X-Hub-Capabilities: omit-unused-signing-key-v1` on login, pairing and each
+refresh. Write grants, conflicting sync-envelope capabilities and requests
+without opt-in retain the signing key. Minimum client version is unchanged.

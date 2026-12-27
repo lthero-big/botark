@@ -222,3 +222,30 @@ fn cli_rejects_unsafe_hosts_before_loading_keys() {
     );
     assert!(startup(&["--bind-policy=loopback", "--allow-non-loopback"]).contains("cannot be used"));
 }
+
+#[tokio::test]
+async fn health_only_trusts_one_protocol_from_explicit_loopback_proxy() {
+    for (trust, peer, protocols, status, tls) in [
+        (true, "127.0.0.1", vec!["https"], 200, true),
+        (true, "::1", vec!["http"], 200, false),
+        (false, "127.0.0.1", vec!["https"], 200, false),
+        (true, "100.64.0.1", vec!["https"], 403, false),
+        (true, "127.0.0.1", vec!["https", "https"], 400, false),
+        (true, "127.0.0.1", vec!["http, https"], 400, false),
+    ] {
+        let (app, _) = fixture(trust, 10);
+        let mut req = Request::builder()
+            .uri("/api/hub/v1/health")
+            .extension(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 4000)));
+        for protocol in protocols {
+            req = req.header("x-forwarded-proto", protocol);
+        }
+        let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), status);
+        if status == 200 {
+            let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["tlsEnabled"], tls);
+        }
+    }
+}

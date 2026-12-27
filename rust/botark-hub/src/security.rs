@@ -175,11 +175,6 @@ pub fn resolve_allowed_cors_origin(
         }
     }
 
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    if host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1" {
-        return Some(origin_str);
-    }
-
     None
 }
 
