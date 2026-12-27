@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Eye,
+  History,
   Lock,
   Server,
   ShieldAlert,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
+import { isFriendCollabRunActive } from '@shared/hub/friendCollab'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { formatHeartbeatAge, formatNodePlatformLabel } from '@/components/add-bot/CloudConnectorPanel'
@@ -33,6 +35,7 @@ import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { selectBatchesForConversation, useParallelDelegationStore } from '@/store/parallelDelegationStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { BotAvailabilityBadge } from './BotAvailabilityBadge'
+import { CollabHistoryDrawer } from './FriendCollabUI'
 import { HubWorkspaceBoundaryContent } from './HubWorkspacePopover'
 import { ParallelDelegationInspectorSection } from './ParallelDelegationBatchCard'
 
@@ -54,6 +57,8 @@ export function HubConversationInspector() {
 
   const [expandedDelId, setExpandedDelId] = useState<string | null>(null)
   const [expandedGeminiBotKey, setExpandedGeminiBotKey] = useState<string | null>(null)
+  const [collabHistoryOpen, setCollabHistoryOpen] = useState(false)
+  const [collabHistoryThreadId, setCollabHistoryThreadId] = useState<string | null>(null)
 
   const activeConvId = scoped?.activeConversationId ?? null
   const activeConv = activeConvId ? scoped?.conversationsById[activeConvId] : undefined
@@ -83,6 +88,18 @@ export function HubConversationInspector() {
     if (!activeConvId || !scoped) return []
     return scoped.delegations.filter((d) => d.sourceConversationId === activeConvId)
   }, [activeConvId, scoped])
+
+  const collabEnabled = scoped?.collabSupported !== false
+  const conversationCollabThreads = useMemo(() => {
+    if (!activeConvId || !scoped || !collabEnabled) return []
+    return (scoped.collabThreads ?? []).filter((t) => t.sourceConversationId === activeConvId)
+  }, [activeConvId, scoped, collabEnabled])
+  const activeCollabRunCount = useMemo(() => {
+    if (!activeConvId || !scoped || !collabEnabled) return 0
+    return (scoped.collabRuns ?? []).filter(
+      (r) => r.sourceConversationId === activeConvId && isFriendCollabRunActive(r.state)
+    ).length
+  }, [activeConvId, scoped, collabEnabled])
 
   const parallelBatchesById = useParallelDelegationStore((s) => s.batchesById)
   const parallelBatchIdsByConv = useParallelDelegationStore((s) => s.batchIdsByConversation)
@@ -317,12 +334,68 @@ export function HubConversationInspector() {
 
         {/* Detailed Conversation-scoped Collaboration Traces (moved out of main chat header) */}
         <Section
-          title="协作轨迹"
-          count={conversationDelegations.length + parallelBatches.length || undefined}
+          title="协作轨迹与归档"
+          count={
+            conversationCollabThreads.length +
+              conversationDelegations.length +
+              parallelBatches.length || undefined
+          }
           data-testid="inspector-delegations-section"
         >
+          {collabEnabled && (
+            <div className="mb-2 space-y-1.5" data-testid="inspector-collab-threads-summary">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11.5px] text-ink-muted">
+                  协作主题 {conversationCollabThreads.length}
+                  {activeCollabRunCount > 0 ? ` · 运行中 ${activeCollabRunCount}` : ''}
+                </span>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="inspector-open-collab-history-btn"
+                  onClick={() => {
+                    setCollabHistoryThreadId(conversationCollabThreads[0]?.collabThreadId ?? null)
+                    setCollabHistoryOpen(true)
+                  }}
+                >
+                  <History className="size-3.5" aria-hidden />
+                  协作归档
+                </Button>
+              </div>
+              {conversationCollabThreads.slice(0, 3).map((th) => (
+                <button
+                  key={th.collabThreadId}
+                  type="button"
+                  data-testid={`inspector-collab-thread-${th.collabThreadId}`}
+                  onClick={() => {
+                    setCollabHistoryThreadId(th.collabThreadId)
+                    setCollabHistoryOpen(true)
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-line bg-surface px-2.5 py-1.5 text-left text-[11.5px] hover:bg-hover"
+                >
+                  <span className="min-w-0 flex-1 truncate">
+                    <span className="font-medium text-ink">
+                      {th.callerDisplayName} → {th.targetDisplayName}
+                    </span>
+                    <span className="ml-1.5 text-ink-muted">
+                      {th.topicLabel || th.topicKey} · {th.turnCount} 轮
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-[10.5px] text-ink-muted">
+                    {th.status === 'active'
+                      ? '活跃'
+                      : th.status === 'closed_revoked'
+                        ? '已撤权'
+                        : '已归档'}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           <ParallelDelegationInspectorSection conversationId={activeConvId} />
-          {conversationDelegations.length === 0 && parallelBatches.length === 0 ? (
+          {conversationDelegations.length === 0 &&
+          parallelBatches.length === 0 &&
+          conversationCollabThreads.length === 0 ? (
             <p className="text-[12px] text-ink-muted">暂无协作记录</p>
           ) : conversationDelegations.length === 0 ? null : (
             <ul className="divide-y divide-line">
@@ -471,6 +544,15 @@ export function HubConversationInspector() {
           </div>
         </Section>
       </div>
+      {collabEnabled && (
+        <CollabHistoryDrawer
+          open={collabHistoryOpen}
+          sourceConversationId={activeConvId}
+          initialThreadId={collabHistoryThreadId}
+          defaultCallerRoute={botParticipants[0]?.route ?? null}
+          onClose={() => setCollabHistoryOpen(false)}
+        />
+      )}
     </div>
   )
 }

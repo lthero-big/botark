@@ -1,6 +1,12 @@
 import type { MuseApproval, PlatformId } from '@adapters/types'
 import type { DisplayLocale } from '@shared/displayLocale'
+import {
+  isFriendCollabRunActive,
+  type FriendCollabActiveState,
+  type FriendCollabRun
+} from '@shared/hub/friendCollab'
 import { isHumanRoomMessage, normalizeMentionName, stripFinalPrefix, type CollabRoom, type RoomMessage } from '@/rooms/model'
+import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { hasLostAttachments } from '@/store/delivery'
 import { isReplyStalled } from '@/store/replyWatchdog'
 import type { Bot, BotAccount, BotActivity, ChatMediaPart, ChatMessage, ChatToolCall } from '@/types'
@@ -55,6 +61,28 @@ export type LiveRunItem =
       progress?: { current: number; total: number }
       retryMessageId?: never
     })
+  | (LiveRunBase & {
+      kind: 'friend_collab'
+      runId: string
+      collabThreadId: string
+      sourceConversationId: string
+      callerDisplayName: string
+      targetDisplayName: string
+      targetAccountAlias?: string
+      topicKey: string
+      turnIndex: number
+      collabState: FriendCollabActiveState
+      stageLabel: string
+      idleMs?: number
+      stuck?: boolean
+      botId?: string
+      roomId?: never
+      sessionId?: never
+      speakerBotId?: never
+      speakerName?: never
+      progress?: never
+      retryMessageId?: never
+    })
 
 export interface LiveRunApprovalEntry {
   accountId: string
@@ -79,6 +107,30 @@ export interface CollectLiveRunsInput {
   now?: number
   lastReplyEventAt?: Readonly<Record<string, number | undefined>>
   stalledBotIds?: readonly string[]
+  /** Optional Rust Hub active/recent background friend collaboration runs (RHEA-680/686). */
+  friendCollabRuns?: readonly FriendCollabRun[]
+  /** Idle threshold in ms to derive the lightweight `stuck` indicator (default 120s per RHEA-690). */
+  collabStuckThresholdMs?: number
+}
+
+export const FRIEND_COLLAB_STUCK_THRESHOLD_MS = 120_000
+
+export function getFriendCollabRunIdleMs(
+  run: Pick<FriendCollabRun, 'updatedAtMs' | 'startedAtMs' | 'createdAtMs'>,
+  now: number
+): number {
+  const lastActivity = run.updatedAtMs || run.startedAtMs || run.createdAtMs || 0
+  if (!Number.isFinite(lastActivity) || lastActivity <= 0) return 0
+  return Math.max(0, now - lastActivity)
+}
+
+export function isFriendCollabRunStuck(
+  run: Pick<FriendCollabRun, 'state' | 'updatedAtMs' | 'startedAtMs' | 'createdAtMs'>,
+  now: number,
+  thresholdMs = FRIEND_COLLAB_STUCK_THRESHOLD_MS
+): boolean {
+  if (!isFriendCollabRunActive(run.state)) return false
+  return getFriendCollabRunIdleMs(run, now) >= thresholdMs
 }
 
 const DIRECT_SCAN_LIMIT = 30
@@ -524,6 +576,70 @@ function buildRoomRun(
   }
 }
 
+function buildFriendCollabRun(
+  run: FriendCollabRun,
+  now: number | undefined,
+  stuckThresholdMs: number
+): LiveRunItem | undefined {
+  // Active Runs invariant (RHEA-680 §3.2): ONLY active states appear in Active Runs;
+  // terminal states (completed/failed/timeout/cancelled/revoked_cancelled/node_offline)
+  // are automatically excluded and surface in origin conversation collapsible cards.
+  if (!isFriendCollabRunActive(run.state)) return undefined
+
+  const platformId: PlatformId = isKnownPlatformId(run.targetRoute?.providerId)
+    ? run.targetRoute.providerId
+    : isKnownPlatformId(run.callerRoute?.providerId)
+      ? run.callerRoute.providerId
+      : 'gemini'
+  const idleMs = now !== undefined ? getFriendCollabRunIdleMs(run, now) : undefined
+  const stuck = now !== undefined ? isFriendCollabRunStuck(run, now, stuckThresholdMs) : false
+
+  let waitingOn: LiveRunWaitingOn = 'running'
+  if (run.state === 'waiting_approval') {
+    waitingOn = 'approval'
+  } else if (stuck) {
+    waitingOn = 'stalled'
+  }
+
+  const targetTitle = run.targetAccountAlias
+    ? `${run.targetDisplayName} (${run.targetAccountAlias})`
+    : run.targetDisplayName
+  const title = `${run.callerDisplayName} → ${targetTitle}`
+  const summary = run.coreQuestion?.trim()
+    ? truncateSummary(run.coreQuestion)
+    : `${run.topicKey} · 第 ${run.turnIndex} 轮`
+
+  return {
+    id: `friend_collab:${run.runId}`,
+    kind: 'friend_collab',
+    runId: run.runId,
+    collabThreadId: run.collabThreadId,
+    sourceConversationId: run.sourceConversationId,
+    callerDisplayName: run.callerDisplayName,
+    targetDisplayName: run.targetDisplayName,
+    ...(run.targetAccountAlias ? { targetAccountAlias: run.targetAccountAlias } : {}),
+    topicKey: run.topicKey,
+    turnIndex: run.turnIndex,
+    collabState: run.state,
+    stageLabel: run.stageLabel || run.state,
+    ...(idleMs !== undefined ? { idleMs } : {}),
+    stuck,
+    botId: run.targetRoute?.botId,
+    platformId,
+    accountId: run.targetRoute?.accountId ?? '',
+    accountLabel: run.targetAccountAlias || run.targetRoute?.accountId || '',
+    title,
+    startedAt: run.startedAtMs ?? run.createdAtMs,
+    timingApproximate: run.startedAtMs === undefined,
+    ...(summary ? { summary } : {}),
+    waitingOn,
+    ...(stuck ? { waitingDetail: '超过 120 秒无新进展，可取消或检查上游状态' } : {}),
+    isRunning: true,
+    canStop: true,
+    canRetry: false
+  }
+}
+
 export function compareLiveRuns(a: LiveRunItem, b: LiveRunItem): number {
   const priority = LIVE_RUN_WAITING_PRIORITY[a.waitingOn] - LIVE_RUN_WAITING_PRIORITY[b.waitingOn]
   if (priority !== 0) return priority
@@ -534,13 +650,14 @@ export function compareLiveRuns(a: LiveRunItem, b: LiveRunItem): number {
 }
 
 /**
- * Derive active 1:1 bot turns and collaboration room turns (plus unresolved
- * failed/stalled turns so Retry remains reachable) with WeakMap-backed
+ * Derive active 1:1 bot turns, collaboration room turns, and Rust Hub background
+ * friend collaboration runs (`kind: 'friend_collab'`) with WeakMap-backed
  * transcript caching so sibling streaming deltas do not rescan idle chats.
  */
 export function collectLiveRuns(input: CollectLiveRunsInput): LiveRunItem[] {
   const pendingApprovals = buildPendingApprovalIndex(input.approvals)
   const stalledSet = new Set(input.stalledBotIds ?? [])
+  const stuckThresholdMs = input.collabStuckThresholdMs ?? FRIEND_COLLAB_STUCK_THRESHOLD_MS
   const runs: LiveRunItem[] = []
 
   for (const bot of input.bots) {
@@ -549,6 +666,10 @@ export function collectLiveRuns(input: CollectLiveRunsInput): LiveRunItem[] {
   }
   for (const room of input.rooms) {
     const run = buildRoomRun(room, input, pendingApprovals)
+    if (run) runs.push(run)
+  }
+  for (const collabRun of input.friendCollabRuns ?? []) {
+    const run = buildFriendCollabRun(collabRun, input.now, stuckThresholdMs)
     if (run) runs.push(run)
   }
 

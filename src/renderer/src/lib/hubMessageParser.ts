@@ -40,6 +40,11 @@ export interface HubCollaborationEventData {
   readonly errorReason?: string
   readonly delegationId?: string
   readonly delegationConversationId?: string
+  readonly collabRunId?: string
+  readonly collabThreadId?: string
+  readonly topicKey?: string
+  readonly topicLabel?: string
+  readonly turnIndex?: number
   readonly requestId?: string
   readonly correlationId?: string
   readonly auditId?: string
@@ -85,9 +90,16 @@ const COLLAB_METADATA_KINDS = new Set([
   'delegation_request',
   'friend_dm_reply',
   'friend_dm_request',
+  'friend_collab_request',
+  'friend_collab_reply',
   'parallel_delegation_batch',
   'collaboration_protocol'
 ])
+
+function readNum(meta: Record<string, unknown> | undefined, key: string): number | undefined {
+  const val = meta?.[key]
+  return typeof val === 'number' && Number.isFinite(val) ? val : undefined
+}
 
 function readStr(meta: Record<string, unknown> | undefined, key: string): string | undefined {
   const val = meta?.[key]
@@ -156,6 +168,11 @@ export function parseCollaborationProtocolMessage(
       question: question || readStr(metadata, 'instruction') || readStr(metadata, 'question'),
       delegationId: readStr(metadata, 'delegationId'),
       delegationConversationId: readStr(metadata, 'delegationConversationId'),
+      collabRunId: readStr(metadata, 'collabRunId') ?? readStr(metadata, 'runId'),
+      collabThreadId: readStr(metadata, 'collabThreadId'),
+      topicKey: readStr(metadata, 'topicKey'),
+      topicLabel: readStr(metadata, 'topicLabel'),
+      turnIndex: readNum(metadata, 'turnIndex'),
       requestId: readStr(metadata, 'requestId'),
       correlationId: readStr(metadata, 'correlationId'),
       auditId: readStr(metadata, 'auditId')
@@ -206,6 +223,11 @@ export function parseCollaborationProtocolMessage(
       errorReason: readStr(metadata, 'errorMessage') ?? readStr(metadata, 'revokedReason'),
       delegationId: readStr(metadata, 'delegationId'),
       delegationConversationId: readStr(metadata, 'delegationConversationId'),
+      collabRunId: readStr(metadata, 'collabRunId') ?? readStr(metadata, 'runId'),
+      collabThreadId: readStr(metadata, 'collabThreadId'),
+      topicKey: readStr(metadata, 'topicKey'),
+      topicLabel: readStr(metadata, 'topicLabel'),
+      turnIndex: readNum(metadata, 'turnIndex'),
       requestId: readStr(metadata, 'requestId'),
       correlationId: readStr(metadata, 'correlationId'),
       auditId: readStr(metadata, 'auditId')
