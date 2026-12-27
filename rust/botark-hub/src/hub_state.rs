@@ -12581,13 +12581,18 @@ impl HubEngine {
         let now = now_ms();
         let inner = self.inner.read().unwrap();
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
-        Self::require_active_participant(
+        let (src_conv, caller_human) = Self::require_active_participant(
             &inner,
             &ctx.tenant_id,
             source_conversation_id,
             &ctx.actor_id,
             &ctx.account_id,
         )?;
+        if caller_human.role == "observer" || caller_human.muted == Some(true) {
+            return Err(HubError::forbidden(
+                "Observer or muted participants cannot trigger background friend collaboration",
+            ));
+        }
 
         let perm = self.evaluate_collab_permission_locked(
             &inner,
@@ -12596,6 +12601,22 @@ impl HubEngine {
             target_route,
             caller_display_override,
         )?;
+        if src_conv.kind == "group" && src_conv.participants.iter().any(|p| p.kind == "bot") {
+            let caller_active_in_group = src_conv.participants.iter().any(|p| {
+                p.kind == "bot"
+                    && p.left_at_ms.is_none()
+                    && p.muted != Some(true)
+                    && (p.participant_id == perm.caller_route_key
+                        || p.route
+                            .as_ref()
+                            .is_some_and(|r| r.route_key() == perm.caller_route_key))
+            });
+            if !caller_active_in_group {
+                return Err(HubError::forbidden(
+                    "Caller bot is not an active unmuted participant in this group conversation",
+                ));
+            }
+        }
 
         let requested_topic = normalize_collab_topic_key(topic_key_opt)?;
         let (_, dedup_key) = compute_collab_dedup_key(
@@ -12713,13 +12734,18 @@ impl HubEngine {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
-        Self::require_active_participant(
+        let (src_conv, caller_human) = Self::require_active_participant(
             &inner,
             &ctx.tenant_id,
             source_conversation_id,
             &ctx.actor_id,
             &ctx.account_id,
         )?;
+        if caller_human.role == "observer" || caller_human.muted == Some(true) {
+            return Err(HubError::forbidden(
+                "Observer or muted participants cannot trigger background friend collaboration",
+            ));
+        }
 
         let perm = self.evaluate_collab_permission_locked(
             &inner,
@@ -12728,6 +12754,22 @@ impl HubEngine {
             target_route,
             caller_display_override,
         )?;
+        if src_conv.kind == "group" && src_conv.participants.iter().any(|p| p.kind == "bot") {
+            let caller_active_in_group = src_conv.participants.iter().any(|p| {
+                p.kind == "bot"
+                    && p.left_at_ms.is_none()
+                    && p.muted != Some(true)
+                    && (p.participant_id == perm.caller_route_key
+                        || p.route
+                            .as_ref()
+                            .is_some_and(|r| r.route_key() == perm.caller_route_key))
+            });
+            if !caller_active_in_group {
+                return Err(HubError::forbidden(
+                    "Caller bot is not an active unmuted participant in this group conversation",
+                ));
+            }
+        }
 
         let requested_topic = normalize_collab_topic_key(topic_key_opt)?;
         let (_, dedup_key) = compute_collab_dedup_key(
