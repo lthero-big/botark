@@ -66,13 +66,15 @@ impl HubError {
     /// Formats the wire JSON payload, enforcing uniform opaque 401 UNAUTHORIZED
     /// on authentication failures (matching TS `httpServer.ts` / `userAuth.ts`)
     /// while preserving explicit `URL_TOKEN_FORBIDDEN`, `REPLAY_DETECTED`,
-    /// `SIGNATURE_INVALID`, and `UPSTREAM_HTTP_401` contract codes.
+    /// `SIGNATURE_INVALID`, `UPSTREAM_HTTP_401`, and `REFRESH_COOKIE_MISSING`
+    /// contract codes.
     pub fn to_wire_json(&self) -> (StatusCode, Value) {
         if self.status == StatusCode::UNAUTHORIZED
             && self.code != "URL_TOKEN_FORBIDDEN"
             && self.code != "REPLAY_DETECTED"
             && self.code != "SIGNATURE_INVALID"
             && self.code != "UPSTREAM_HTTP_401"
+            && self.code != "REFRESH_COOKIE_MISSING"
         {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -134,6 +136,21 @@ impl IntoResponse for HubError {
             header::HeaderName::from_static("x-content-type-options"),
             HeaderValue::from_static("nosniff"),
         );
+        resp
+    }
+}
+
+impl HubError {
+    /// Converts this error into an HTTP response and optionally attaches a `Set-Cookie` header
+    /// (ONLY permitted for verified device revocation / disabled-mode / replay / expiry clearing,
+    /// NEVER on `403`, `400`, or unverified MAC-failure `401`).
+    pub fn into_response_with_set_cookie(self, set_cookie: Option<&str>) -> Response {
+        let mut resp = self.into_response();
+        if let Some(cookie) = set_cookie {
+            if let Ok(hv) = HeaderValue::from_str(cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+        }
         resp
     }
 }
