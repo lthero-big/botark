@@ -158,6 +158,45 @@ impl Default for ReplayWindowState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CookieRefreshMode {
+    #[default]
+    Disabled,
+    Drain,
+    Enabled,
+}
+
+impl CookieRefreshMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disabled" => Ok(Self::Disabled),
+            "drain" => Ok(Self::Drain),
+            "enabled" => Ok(Self::Enabled),
+            other => Err(format!(
+                "Unsupported BOTARK_HUB_COOKIE_REFRESH_MODE '{}' (expected disabled | drain | enabled)",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Drain => "drain",
+            Self::Enabled => "enabled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefreshTransport {
+    #[default]
+    Json,
+    Cookie,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceGrantRecord {
@@ -190,6 +229,12 @@ pub struct DeviceGrantRecord {
     pub archived_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived_by: Option<String>,
+    #[serde(default)]
+    pub refresh_transport: RefreshTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csrf_binding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_origin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
