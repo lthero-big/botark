@@ -631,6 +631,11 @@ async fn rhea_709_group_natural_collab_reverse_loopback_and_role_boundary() {
             } else if contents.contains("内部对齐一下 11×13") {
                 "[[BOTARK_FRIEND_DM]]\n{\"targets\":[\"gemini-b\"],\"question\":\"11×13 等于多少\"}\n[[/BOTARK_FRIEND_DM]]"
                     .to_string()
+            } else if contents.contains("向未知外部好友核实这条引用") && !contents.contains("[好友协作提示]") {
+                "[[BOTARK_FRIEND_DM]]\n{\"targets\":[\"no-such-bot\"],\"question\":\"核实418\"}\n[[/BOTARK_FRIEND_DM]]"
+                    .to_string()
+            } else if contents.contains("向未知外部好友核实这条引用") && contents.contains("[好友协作提示]") {
+                "Gemini A：目标不在已授权目录中，已保留原引用核验范围。".to_string()
             } else if contents.contains("43×12") {
                 "516".to_string()
             } else if contents.contains("14×17") {
@@ -1133,6 +1138,46 @@ async fn rhea_709_group_natural_collab_reverse_loopback_and_role_boundary() {
         assert!(q_contents.contains("418"));
     }
 
+    // ----- 2G-bis: Loopback fallback on quoted reply preserves `[Reply Scope]` (Review Fix #3) -----
+    let quote_fb_prompt = "请向未知外部好友核实这条引用消息";
+    let (_, m_qfb) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/conversations/{}/messages", base, group_id),
+        &tok_main,
+        json!({ "text": quote_fb_prompt, "replyToMessageId": b_reply_msg_id }),
+    )
+    .await;
+    let m_qfb_id = m_qfb["data"]["messageId"].as_str().unwrap().to_string();
+    let a_idx_qfb = reqs_a.lock().unwrap().len();
+    let (st_qfb, qfb_resp) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/connector-runs", base),
+        &tok_main,
+        json!({
+            "providerId": "gemini",
+            "accountId": "acct_main",
+            "botId": "gemini-a",
+            "conversationId": group_id,
+            "messageId": m_qfb_id,
+            "replyToMessageId": b_reply_msg_id,
+            "prompt": quote_fb_prompt
+        }),
+    )
+    .await;
+    assert_eq!(st_qfb, 202);
+    assert!(qfb_resp.get("autonomousFriendCollaboration").is_none());
+    {
+        let a_reqs = reqs_a.lock().unwrap();
+        assert_eq!(a_reqs.len(), a_idx_qfb + 2, "must execute pass 1 + fallback synthesis pass");
+        let fb_contents = extract_gemini_contents_text(&a_reqs[a_idx_qfb + 1].body);
+        assert!(
+            fb_contents.contains("[Reply Scope:") && fb_contents.contains("418"),
+            "loopback fallback pass MUST preserve [Reply Scope] quoted message: {}",
+            fb_contents
+        );
+        assert!(fb_contents.contains("[好友协作提示]"));
+    }
+
     // ----- 2H: No-@ plain group chat & explicit negation -> ZERO false collab -----
     for (label, text, expect_no_loopback) in [
         (
@@ -1253,16 +1298,18 @@ async fn rhea_709_security_acl_dedup_race_antiloop_and_revocation() {
         None,
     )
     .await;
-    let (ep_misc, _, _, _hm) = start_gemini_stub_with_opts(|_, _| "MISC_OK".to_string(), 0, None).await;
+    let (ep_misc, reqs_misc, _, _hm) = start_gemini_stub_with_opts(|_, _| "MISC_OK".to_string(), 0, None).await;
 
     let _conn_a = enroll_gemini(&client, &base, &tok_main, "gemini-a", "Gemini A", &ep_a).await;
     let _conn_b = enroll_gemini(&client, &base, &tok_main, "gemini-b", "Gemini B", &ep_b).await;
+    let _conn_outsider = enroll_gemini(&client, &base, &tok_main, "gemini-outsider", "Gemini Outsider", &ep_misc).await;
     let _conn_t1 = enroll_gemini(&client, &base, &tok_p1, "twin-1", "TwinBot", &ep_misc).await;
     let _conn_t2 = enroll_gemini(&client, &base, &tok_p2, "twin-2", "TwinBot", &ep_misc).await;
     let _conn_iso = enroll_gemini(&client, &base, &tok_iso, "iso-secret", "IsoSecretBot", &ep_misc).await;
 
     let route_a = json!({ "hubId": hub_id, "providerId": "gemini", "accountId": "acct_main", "botId": "gemini-a" });
     let route_b = json!({ "hubId": hub_id, "providerId": "gemini", "accountId": "acct_main", "botId": "gemini-b" });
+    let route_outsider = json!({ "hubId": hub_id, "providerId": "gemini", "accountId": "acct_main", "botId": "gemini-outsider" });
 
     let (st_g, g_resp) = post_json(
         &client,
@@ -1374,7 +1421,7 @@ async fn rhea_709_security_acl_dedup_race_antiloop_and_revocation() {
     .await;
     assert_eq!(st_uniso, 200);
 
-    // ----- 3D: Non-member & observer ACL enforcement -----
+    // ----- 3D: Non-member, observer, & non-member group caller bot ACL + zero loopback directory leak -----
     let (st_nonmem, _) = post_json(
         &client,
         &format!("{}/api/hub/v1/connector-runs", base),
@@ -1404,7 +1451,79 @@ async fn rhea_709_security_acl_dedup_race_antiloop_and_revocation() {
     .await;
     assert_eq!(st_obs_fdm, 403);
 
-    // ----- 3E: Same `sourceMessageId` sequential replay -> EXACTLY 1 collab run -----
+    // Same-account Bot NOT in this group MUST be rejected with 403 (`caller_active_in_group`)
+    let (st_out_caller, _) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/friends/autonomous-dm", base),
+        &tok_main,
+        json!({
+            "sourceConversationId": group_id,
+            "callerRoute": route_outsider,
+            "userPrompt": "non-group caller bot tries collab",
+            "explicitTargetRoutes": [route_b]
+        }),
+    )
+    .await;
+    assert_eq!(st_out_caller, 403, "same-account bot not in group must be rejected 403");
+
+    // Observer connector-run MUST NOT inject friend directory loopback instructions into systemInstruction
+    let a_idx_obs = reqs_a.lock().unwrap().len();
+    let (st_obs_run, _) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/connector-runs", base),
+        &tok_obs,
+        json!({
+            "providerId": "gemini",
+            "accountId": "acct_main",
+            "botId": "gemini-a",
+            "conversationId": group_id,
+            "prompt": "observer normal question"
+        }),
+    )
+    .await;
+    assert_eq!(st_obs_run, 403);
+    {
+        let a_reqs = reqs_a.lock().unwrap();
+        if a_reqs.len() > a_idx_obs {
+            let obs_sys = extract_gemini_system_text(&a_reqs[a_idx_obs].body);
+            assert!(
+                !obs_sys.contains("[[BOTARK_FRIEND_DM]]")
+                    && !obs_sys.contains("[已授权好友协作目录与私信能力]"),
+                "observer run must NEVER receive friend directory loopback prompt: {}",
+                obs_sys
+            );
+        }
+    }
+
+    // Non-member same-account bot connector-run on group MUST NOT receive friend directory loopback prompt
+    let misc_idx_out = reqs_misc.lock().unwrap().len();
+    let _ = post_json(
+        &client,
+        &format!("{}/api/hub/v1/connector-runs", base),
+        &tok_main,
+        json!({
+            "providerId": "gemini",
+            "accountId": "acct_main",
+            "botId": "gemini-outsider",
+            "conversationId": group_id,
+            "prompt": "outsider bot plain group question"
+        }),
+    )
+    .await;
+    {
+        let m_reqs = reqs_misc.lock().unwrap();
+        if m_reqs.len() > misc_idx_out {
+            let out_sys = extract_gemini_system_text(&m_reqs[misc_idx_out].body);
+            assert!(
+                !out_sys.contains("[[BOTARK_FRIEND_DM]]")
+                    && !out_sys.contains("[已授权好友协作目录与私信能力]"),
+                "inactive/non-group caller bot must NEVER receive friend directory loopback prompt: {}",
+                out_sys
+            );
+        }
+    }
+
+    // ----- 3E: Real Web sequential replay (same `messageId`, DIFFERENT random `requestId`s) -> EXACTLY 1 collab run -----
     let (_, m_seq) = post_json(
         &client,
         &format!("{}/api/hub/v1/conversations/{}/messages", base, group_id),
@@ -1424,6 +1543,7 @@ async fn rhea_709_security_acl_dedup_race_antiloop_and_revocation() {
             "accountId": "acct_main",
             "botId": "gemini-a",
             "conversationId": group_id,
+            "requestId": "run_seq_web_1",
             "messageId": m_seq_id,
             "prompt": "请 A 现在去找好友 B 协作，问他 111×8 等于多少"
         }),
@@ -1444,6 +1564,7 @@ async fn rhea_709_security_acl_dedup_race_antiloop_and_revocation() {
             "accountId": "acct_main",
             "botId": "gemini-a",
             "conversationId": group_id,
+            "requestId": "run_seq_web_2",
             "messageId": m_seq_id,
             "prompt": "请 A 现在去找好友 B 协作，问他 111×8 等于多少"
         }),
@@ -1455,10 +1576,68 @@ async fn rhea_709_security_acl_dedup_race_antiloop_and_revocation() {
     assert_eq!(
         reqs_b.lock().unwrap().len(),
         b_before_seq + 1,
-        "replaying same sourceMessageId must invoke B upstream AT MOST ONCE"
+        "replaying same sourceMessageId with different random requestId must invoke B upstream AT MOST ONCE"
     );
+    let (_, runs_seq) = get_json(
+        &client,
+        &format!("{}/api/hub/v1/collab/runs?conversationId={}", base, group_id),
+        &tok_main,
+    )
+    .await;
+    let seq_runs_count = runs_seq["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["sourceMessageId"] == m_seq_id)
+        .count();
+    assert_eq!(seq_runs_count, 1, "same sourceMessageId must have exactly 1 FriendCollabRun");
 
-    // ----- 3F: Concurrent race on SAME `sourceMessageId` -> EXACTLY 1 collab run -----
+    // Explicit `idempotencyKey` still overrides `event_msg:<messageId>` for intentional explicit retry,
+    // and replaying that same explicit `idempotencyKey` with a different `requestId` deduplicates cleanly.
+    let (st_s3, s3) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/connector-runs", base),
+        &tok_main,
+        json!({
+            "providerId": "gemini",
+            "accountId": "acct_main",
+            "botId": "gemini-a",
+            "conversationId": group_id,
+            "requestId": "run_seq_explicit_1",
+            "idempotencyKey": "explicit_idem_retry_709",
+            "messageId": m_seq_id,
+            "prompt": "请 A 现在去找好友 B 协作，问他 111×8 等于多少"
+        }),
+    )
+    .await;
+    assert_eq!(st_s3, 202);
+    let run_id_s3 = s3["autonomousFriendCollaboration"]["collabRunId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(run_id_s3, run_id_s1);
+    let (st_s4, s4) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/connector-runs", base),
+        &tok_main,
+        json!({
+            "providerId": "gemini",
+            "accountId": "acct_main",
+            "botId": "gemini-a",
+            "conversationId": group_id,
+            "requestId": "run_seq_explicit_2",
+            "idempotencyKey": "explicit_idem_retry_709",
+            "messageId": m_seq_id,
+            "prompt": "请 A 现在去找好友 B 协作，问他 111×8 等于多少"
+        }),
+    )
+    .await;
+    assert_eq!(st_s4, 202);
+    assert_eq!(s4["autonomousFriendCollaboration"]["collabRunId"], run_id_s3);
+    assert_eq!(s4["autonomousFriendCollaboration"]["deduplicated"], true);
+    assert_eq!(reqs_b.lock().unwrap().len(), b_before_seq + 2);
+
+    // ----- 3F: Real Web concurrent race (same `messageId`, DIFFERENT random `requestId`s) -> EXACTLY 1 collab run -----
     *delay_b.lock().unwrap() = 150;
     let (_, m_race) = post_json(
         &client,
@@ -1469,18 +1648,28 @@ async fn rhea_709_security_acl_dedup_race_antiloop_and_revocation() {
     .await;
     let m_race_id = m_race["data"]["messageId"].as_str().unwrap().to_string();
     let b_before_race = reqs_b.lock().unwrap().len();
-    let race_body = json!({
+    let race_body_1 = json!({
         "providerId": "gemini",
         "accountId": "acct_main",
         "botId": "gemini-a",
         "conversationId": group_id,
+        "requestId": "run_race_web_1",
+        "messageId": m_race_id,
+        "prompt": "请 A 现在去找好友 B 协作，问他 222×4 等于多少"
+    });
+    let race_body_2 = json!({
+        "providerId": "gemini",
+        "accountId": "acct_main",
+        "botId": "gemini-a",
+        "conversationId": group_id,
+        "requestId": "run_race_web_2",
         "messageId": m_race_id,
         "prompt": "请 A 现在去找好友 B 协作，问他 222×4 等于多少"
     });
     let race_url = format!("{}/api/hub/v1/connector-runs", base);
     let ((st_r1, r1), (st_r2, r2)) = tokio::join!(
-        post_json(&client, &race_url, &tok_main, race_body.clone()),
-        post_json(&client, &race_url, &tok_main, race_body)
+        post_json(&client, &race_url, &tok_main, race_body_1),
+        post_json(&client, &race_url, &tok_main, race_body_2)
     );
     *delay_b.lock().unwrap() = 0;
     assert_eq!(st_r1, 202);
@@ -1488,13 +1677,26 @@ async fn rhea_709_security_acl_dedup_race_antiloop_and_revocation() {
     assert_eq!(
         r1["autonomousFriendCollaboration"]["collabRunId"],
         r2["autonomousFriendCollaboration"]["collabRunId"],
-        "concurrent race on same sourceMessageId must share a single collabRunId"
+        "concurrent race on same sourceMessageId with different requestIds must share a single collabRunId"
     );
     assert_eq!(
         reqs_b.lock().unwrap().len(),
         b_before_race + 1,
         "concurrent race must hit B upstream AT MOST ONCE"
     );
+    let (_, runs_race) = get_json(
+        &client,
+        &format!("{}/api/hub/v1/collab/runs?conversationId={}", base, group_id),
+        &tok_main,
+    )
+    .await;
+    let race_runs_count = runs_race["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["sourceMessageId"] == m_race_id)
+        .count();
+    assert_eq!(race_runs_count, 1, "concurrent race on same sourceMessageId must have exactly 1 FriendCollabRun");
 
     // ----- 3G: A -> B -> A cycle anti-loop guard -----
     let shared_corr = format!("corr_rhea709_cycle_{}", random_hex(4));

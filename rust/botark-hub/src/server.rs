@@ -545,7 +545,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-fn idempotency_key_from(headers: &HeaderMap, body: &Value) -> Option<String> {
+fn explicit_idempotency_key_from(headers: &HeaderMap, body: &Value) -> Option<String> {
     header_str(headers, "idempotency-key")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -557,13 +557,16 @@ fn idempotency_key_from(headers: &HeaderMap, body: &Value) -> Option<String> {
                 .filter(|s| !s.is_empty())
                 .map(String::from)
         })
-        .or_else(|| {
-            body.get("requestId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        })
+}
+
+fn idempotency_key_from(headers: &HeaderMap, body: &Value) -> Option<String> {
+    explicit_idempotency_key_from(headers, body).or_else(|| {
+        body.get("requestId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    })
 }
 
 fn parse_json_object(raw: Option<Json<Value>>) -> HubResult<Value> {
@@ -3635,10 +3638,16 @@ async fn handle_connector_run(
         }
     };
 
-    let collab_explicit_idem = idempotency_key_from(&headers, &obj);
+    let collab_explicit_idem = explicit_idempotency_key_from(&headers, &obj);
+    let body_request_id_idem = obj
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let collab_event_idem = collab_explicit_idem
-        .clone()
-        .or_else(|| trigger_message_id.map(|tid| format!("event_msg:{}", tid)));
+        .or_else(|| trigger_message_id.map(|tid| format!("event_msg:{}", tid)))
+        .or(body_request_id_idem);
     let collab_correlation_id = obj
         .get("correlationId")
         .and_then(|v| v.as_str())
@@ -3732,17 +3741,44 @@ async fn handle_connector_run(
                 cand.ambiguous_names.join("、")
             );
         } else if !visible_friends_for_loopback.is_empty() {
-            let allow_loopback = if is_group_conv {
-                !is_negated_friend_delegation(prompt)
-                    && !is_parallel_group_peer_mention(
-                        prompt,
-                        &conv_snap.conversation.participants,
-                    )
-                    && !(effective_reply_to_id_owned.is_some()
-                        && !has_group_delegation_intent(prompt))
+            let human_participant_can_collab = conv_snap
+                .conversation
+                .participants
+                .iter()
+                .find(|p| p.participant_id == ctx.actor_id && p.left_at_ms.is_none())
+                .is_some_and(|p| p.role != "observer" && p.muted != Some(true));
+            let caller_bot_active_in_group = if is_group_conv
+                && conv_snap
+                    .conversation
+                    .participants
+                    .iter()
+                    .any(|p| p.kind == "bot")
+            {
+                conv_snap.conversation.participants.iter().any(|p| {
+                    p.kind == "bot"
+                        && p.left_at_ms.is_none()
+                        && p.muted != Some(true)
+                        && (p.participant_id == bot_route_key
+                            || p.route
+                                .as_ref()
+                                .is_some_and(|r| r.route_key() == bot_route_key))
+                })
             } else {
                 true
             };
+            let allow_loopback = human_participant_can_collab
+                && caller_bot_active_in_group
+                && if is_group_conv {
+                    !is_negated_friend_delegation(prompt)
+                        && !is_parallel_group_peer_mention(
+                            prompt,
+                            &conv_snap.conversation.participants,
+                        )
+                        && !(effective_reply_to_id_owned.is_some()
+                            && !has_group_delegation_intent(prompt))
+                } else {
+                    true
+                };
             if allow_loopback {
                 let friend_dir_block = build_controlled_friend_directory_prompt_for_kind(
                     &visible_friends_for_loopback,
@@ -3939,7 +3975,7 @@ async fn handle_connector_run(
                 } else {
                     format!(
                         "{}\n\n[好友协作提示] 未能找到可调用的已授权好友，请如实回复用户，不要编造好友回复。",
-                        prompt
+                        effective_prompt
                     )
                 }
             } else {
@@ -3954,7 +3990,7 @@ async fn handle_connector_run(
                 };
                 format!(
                     "{}\n\n[好友协作提示] {} 请直接如实回复用户，不要输出指令块，也不要编造任何好友回复。",
-                    prompt, ambiguity_note
+                    effective_prompt, ambiguity_note
                 )
             };
 
