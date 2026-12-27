@@ -181,7 +181,7 @@ for (const fname of files) {
     process.exit(1)
   }
   const plain = decryptFile(full, fname === 'connectors-vault.json' ? vaultKey : masterKey)
-  if (plain.schemaVersion !== 1) {
+  if (plain.schemaVersion !== 1 && !(fname === 'users-state.json' && plain.schemaVersion === 2)) {
     console.error(`[rust-restore] FATAL: unexpected schemaVersion in ${fname}`)
     process.exit(1)
   }

@@ -241,6 +241,7 @@ async function main() {
       assert.equal(h1.body.wsPath, '/api/hub/v1/ws')
       assert.equal(typeof h1.body.serverTimeMs, 'number')
       assert.equal(h1.body.auth?.enabled, true)
+      state.inviteOnly = h1.body.auth?.registrationPolicy === 'invite_only'
       if (h1.body.runtime === 'rust') {
         assert.equal('stats' in h1.body, false, 'unauthenticated Rust /health must not leak stats')
         assert.ok(typeof h1.body.builtAt === 'string' && h1.body.builtAt.length > 0, 'missing builtAt')
@@ -332,10 +333,22 @@ async function main() {
 
       // Register secondary user (user2) for cross-user IDOR tests when bootstrapToken is supplied
       if (cfg.bootstrapToken) {
+        let inviteToken
+        if (state.inviteOnly) {
+          const issued = await httpJson(`${cfg.hubUrl}/api/hub/v1/admin/invites`, {
+            method: 'POST',
+            headers: makeMutatingHeaders(state.mainLogin.accessToken),
+            body: { maxUses: 1 }
+          })
+          assert.equal(issued.status, 201)
+          inviteToken = issued.body.inviteToken
+          assert.ok(inviteToken)
+        }
         const reg = await httpJson(`${cfg.hubUrl}/api/hub/v1/auth/register`, {
           method: 'POST',
-          headers: makeMutatingHeaders(cfg.bootstrapToken),
+          headers: makeMutatingHeaders(inviteToken ? undefined : cfg.bootstrapToken),
           body: {
+            inviteToken,
             username: state.user2Username,
             password: state.user2Password,
             displayName: 'Parity Secondary User'
@@ -1394,6 +1407,10 @@ async function main() {
           const secPlain = decryptEnvelope(secRaw, Buffer.from(cfg.masterKey, 'base64url'))
           const allowedActions = new Set([
             ...ALLOWED_AUDIT_ACTIONS,
+            'user.created', 'user.updated', 'user.force_logout', 'user.password_changed',
+            'admin.read', 'admin.access_denied', 'invite.created', 'invite.consumed',
+            'invite.rejected', 'admin.bootstrap_completed', 'user.disabled', 'user.enabled',
+            'user.role_changed', 'user.password_reset', 'invite.revoked', 'bootstrap.issued', 'bootstrap.failed', 'policy.updated',
             // Rust-First Stage 2/3 strictly allowlisted audit actions (RHEA-678 / RHEA-679 / RHEA-685 / RHEA-700)
             'attachment.uploaded',
             'attachment.read',
@@ -1414,7 +1431,10 @@ async function main() {
             'collab.thread_archived',
             'collab.thread_reopened'
           ])
-          const allowedReasons = new Set(ALLOWED_AUDIT_REASONS)
+          const allowedReasons = new Set([...ALLOWED_AUDIT_REASONS, 'UNKNOWN_DENY', 'ADMIN_REQUIRED',
+            'USER_DISABLED', 'ACCOUNT_PENDING', 'MUST_CHANGE_PASSWORD', 'INVITATION_REQUIRED',
+            'INVITE_INVALID', 'INVITE_EXPIRED', 'INVITE_EXHAUSTED', 'INVITE_REVOKED',
+            'BOOTSTRAP_INVALID', 'BOOTSTRAP_ALREADY_DONE', 'LAST_ADMIN', 'LAST_LOGIN_METHOD'])
           const auditJson = JSON.stringify(secPlain.auditLog)
           for (const s of ['sk-1234567890abcdefghijklmnop', 'SAPISID=', cfg.password, state.synthApiKey]) {
             assert.equal(auditJson.includes(s), false, `audit log leaked sensitive string: ${s.slice(0, 8)}`)
@@ -1629,7 +1649,7 @@ async function main() {
 
           if (masterBuf && vaultBuf) {
             const plain = decryptEnvelope(raw, fname === 'connectors-vault.json' ? vaultBuf : masterBuf)
-            assert.equal(plain.schemaVersion, 1, `${fname} unexpected schemaVersion`)
+            assert.equal(plain.schemaVersion, state.inviteOnly && fname === 'users-state.json' ? 2 : 1, `${fname} unexpected schemaVersion`)
             if (fname === 'content-slots.json') {
               assert.equal(
                 JSON.stringify(plain).includes(state.shreddedSecretText),

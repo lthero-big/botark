@@ -145,6 +145,16 @@ async fn only_explicit_loopback_proxy_changes_rate_bucket() {
 #[test]
 fn pairing_length_expiry_replay_and_legacy() {
     let (_, hub) = fixture(false, 1);
+    hub.create_user(
+        "owner",
+        "SyntheticOwner123",
+        None,
+        None,
+        Some("owner"),
+        Some("owner"),
+        None,
+    )
+    .unwrap();
     let issue = || {
         hub.issue_pairing_challenge(None, None, "owner", None, None, None)
             .unwrap()
