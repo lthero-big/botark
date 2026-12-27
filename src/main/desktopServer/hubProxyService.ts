@@ -1,3 +1,4 @@
+import { authFailure, desktopOAuth, type AuthResult, type DesktopAuthAction } from './desktopAuth'
 import { randomBytes } from 'node:crypto'
 import { makeHubAccountNamespace } from '@shared/hub/types'
 import {
@@ -111,10 +112,52 @@ export class DesktopHubProxyService {
     }
   }
 
+  // Main-only entry points. Never accept an exchange payload through generic IPC.
+  async startDesktopOAuth(hubId: string, provider: 'google' | 'github', signal: AbortSignal): Promise<AuthResult> {
+    const profile = this.store.getProfile(hubId)
+    if (!profile) return authFailure()
+    if (!(await this.store.getStorageHealth()).available) return authFailure('safe_storage_unavailable')
+    return desktopOAuth(profile.endpointUrl, provider, signal, (exchange_code, app_code_verifier) =>
+      this.submitDesktopAuth(hubId, { kind: 'oauth/exchange', exchange_code, app_code_verifier }, profile.endpointUrl)
+    )
+  }
+
+  async submitDesktopAuth(hubId: string, action: DesktopAuthAction, expectedEndpoint?: string): Promise<AuthResult> {
+    if (action.kind !== 'logout' && !(await this.store.getStorageHealth()).available) {
+      return authFailure('safe_storage_unavailable')
+    }
+    const { kind, ...fields } = action
+    const response = await this.request({
+      hubId,
+      method: 'POST',
+      path: '/api/hub/v1/auth/' + kind,
+      accountId: action.kind === 'logout' ? action.accountId : undefined,
+      requireAuth: kind === 'logout',
+      headers: {
+        'content-type': 'application/json',
+        'x-hub-timestamp': String(this.now()),
+        'x-hub-nonce': 'hubn_' + randomBytes(16).toString('hex')
+      },
+      body: kind === 'logout' ? {} : fields
+    }, true, expectedEndpoint)
+    if (!response.ok) return authFailure(response.errorCode)
+    return response.sessionUpdated ? { ok: true, session: response.sessionUpdated } : { ok: true }
+  }
+
+  async handleDesktopRevocation(ref: DesktopServerNamespaceRef, sessionId: string, reason: number | string): Promise<void> {
+    if (sessionId && (reason === 4401 || reason === 'USER_DISABLED')) {
+      await this.store.clearSession(ref, sessionId)
+    }
+  }
+
   async executeProxyRequest(input: DesktopHubProxyRequestInput): Promise<DesktopHubProxyResponse> {
+    return this.request(input, false)
+  }
+
+  private async request(input: DesktopHubProxyRequestInput, desktopAuth: boolean, expectedEndpoint?: string): Promise<DesktopHubProxyResponse> {
     const hubId = typeof input.hubId === 'string' ? input.hubId.trim() : ''
     const profile = hubId ? this.store.getProfile(hubId) : undefined
-    if (!profile) {
+    if (!profile || (expectedEndpoint !== undefined && profile.endpointUrl !== expectedEndpoint)) {
       return {
         ok: false,
         statusCode: 403,
@@ -168,12 +211,17 @@ export class DesktopHubProxyService {
       }
     }
 
-    const isPreAuthPath = PRE_AUTH_HUB_PROXY_PATHS.has(pathCheck.value.pathname)
+    const exchange = pathCheck.value.pathname === '/api/hub/v1/auth/oauth/exchange'
+    if (exchange && !desktopAuth) {
+      return { ok: false, statusCode: 403, errorCode: 'main_only' }
+    }
+    const isPreAuthPath = desktopAuth || PRE_AUTH_HUB_PROXY_PATHS.has(pathCheck.value.pathname)
     const requireAuth = input.requireAuth === false ? !isPreAuthPath : true
 
     const accountId = input.accountId?.trim() || undefined
     const outboundHeaders: Record<string, string> = { ...headersCheck.value }
 
+    let activeSessionId: string | undefined
     if (requireAuth) {
       if (!accountId) {
         return {
@@ -192,6 +240,7 @@ export class DesktopHubProxyService {
           errorMessage: `No encrypted desktop session found for (${hubId}, ${accountId}).`
         }
       }
+      activeSessionId = secret.sessionId
       outboundHeaders['Authorization'] = `Bearer ${secret.accessToken}`
     }
 
@@ -214,6 +263,9 @@ export class DesktopHubProxyService {
 
       if (response.statusCode < 200 || response.statusCode >= 300 || response.body['ok'] === false) {
         const err = extractErrorEnvelope(response.statusCode, response.body)
+        if (desktopAuth && accountId && activeSessionId) {
+          await this.handleDesktopRevocation({ hubId, accountId }, activeSessionId, err.code)
+        }
         return {
           ok: false,
           statusCode: response.statusCode,
@@ -224,6 +276,9 @@ export class DesktopHubProxyService {
         }
       }
 
+      if (desktopAuth && accountId && activeSessionId && pathCheck.value.pathname === '/api/hub/v1/auth/logout') {
+        await this.store.clearSession({ hubId, accountId }, activeSessionId)
+      }
       if (input.responseType === 'binary' && response.rawBuffer) {
         return {
           ok: true,
@@ -239,7 +294,7 @@ export class DesktopHubProxyService {
       let sessionUpdated: DesktopServerSessionStatusView | undefined
       if (
         pathCheck.value.pathname === '/api/hub/v1/pairing/complete' ||
-        pathCheck.value.pathname === '/api/hub/v1/auth/login'
+        exchange || pathCheck.value.pathname === '/api/hub/v1/auth/login'
       ) {
         const rawAccessToken =
           typeof response.body['accessToken'] === 'string' ? response.body['accessToken'].trim() : ''
@@ -263,6 +318,9 @@ export class DesktopHubProxyService {
             : ''
 
         if (
+          (exchange && (!response.body.refreshToken || typeof response.body.refreshToken !== 'string' ||
+            typeof response.body.signingKeyBase64Url !== 'string' || !response.body.signingKeyBase64Url)) ||
+          (desktopAuth && this.store.getProfile(hubId)?.endpointUrl !== profile.endpointUrl) ||
           !rawAccessToken ||
           !device ||
           !resolvedAccountId ||
