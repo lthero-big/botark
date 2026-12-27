@@ -332,7 +332,7 @@ struct HubCollabInlineCard: View {
                             .buttonStyle(.plain)
                         }
 
-                        if run.isActive, let onCancel {
+                        if run.isActive, onCancel != nil {
                             Button("取消") {
                                 showCancelConfirm = true
                             }
@@ -658,20 +658,38 @@ struct HubCollabHistorySheet: View {
 
         Section("协作轮次记录（\(detail.runs.count)）") {
             ForEach(detail.runs) { run in
-                let allowRetry = run.canShowRetryAction(
-                    forAccountId: activeAccountId,
-                    canMutateCollab: hubStore.canMutateCollab
-                )
-                HubCollabInlineCard(
-                    run: run,
-                    rawAnswer: run.inboundMessageId.flatMap { detail.targetAnswersByMessageId[$0] },
-                    canMutate: hubStore.canMutateCollab,
-                    defaultExpanded: true,
-                    onCancel: run.isActive ? { _ = Task { _ = await hubStore.cancelCollabRun(run) } } : nil,
-                    onRetry: allowRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
-                    onOpenHistory: nil
-                )
+                historyRunCard(run, detail: detail)
             }
+        }
+    }
+
+    private func historyRunCard(_ run: HubCollabRun, detail: HubCollabThreadDetail) -> some View {
+        let allowRetry = run.canShowRetryAction(
+            forAccountId: activeAccountId,
+            canMutateCollab: hubStore.canMutateCollab
+        )
+        let cancelHandler: (() -> Void)? = run.isActive ? { triggerCancelRun(run) } : nil
+        let retryHandler: (() -> Void)? = allowRetry ? { triggerRetryRun(run) } : nil
+        return HubCollabInlineCard(
+            run: run,
+            rawAnswer: run.inboundMessageId.flatMap { detail.targetAnswersByMessageId[$0] },
+            canMutate: hubStore.canMutateCollab,
+            defaultExpanded: true,
+            onCancel: cancelHandler,
+            onRetry: retryHandler,
+            onOpenHistory: nil
+        )
+    }
+
+    private func triggerCancelRun(_ run: HubCollabRun) {
+        Task<Void, Never> {
+            _ = await hubStore.cancelCollabRun(run)
+        }
+    }
+
+    private func triggerRetryRun(_ run: HubCollabRun) {
+        Task<Void, Never> {
+            _ = await hubStore.retryCollabRun(run)
         }
     }
 }

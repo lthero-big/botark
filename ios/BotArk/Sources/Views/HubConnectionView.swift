@@ -441,11 +441,7 @@ struct HubConnectionSheet: View {
                 Spacer()
                 if hubStore.collabCapability != .unsupported {
                     Button {
-                        collabHistoryTarget = HubCollabHistoryTarget(
-                            conversationId: conversationId,
-                            initialThreadId: nil
-                        )
-                        Task { await hubStore.selectCollabThread(nil, conversationId: conversationId) }
+                        openCollabHistory(conversationId: conversationId, initialThreadId: nil)
                     } label: {
                         Label("协作历史 (\(roomThreadsCount))", systemImage: "clock.arrow.circlepath")
                             .font(ArkFont.medium(10.5))
@@ -461,251 +457,313 @@ struct HubConnectionSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                ScrollViewReader { scrollProxy in
-                    if let anchorId = returnAnchorMessageId {
-                        HStack {
-                            Button {
-                                jumpToMessage(
-                                    targetId: anchorId,
-                                    messages: messages,
-                                    currentAnchorId: highlightedMessageId,
-                                    proxy: scrollProxy,
-                                    recordReturnAnchor: false
-                                )
-                                returnAnchorMessageId = nil
-                                highlightedMessageId = nil
-                            } label: {
-                                Label("返回阅读位置", systemImage: "arrow.uturn.backward")
-                                    .font(ArkFont.semibold(11.5))
-                                    .foregroundStyle(ArkTheme.accent)
-                            }
-                            .buttonStyle(.plain)
-                            Spacer()
-                        }
-                    }
-
-                    if messages.isEmpty {
-                        Text("暂无消息快照")
-                            .font(ArkFont.regular(12.5))
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 8)
-                    } else {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 8) {
-                                ForEach(messages) { msg in
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        messageRow(
-                                            msg: msg,
-                                            allMessages: allMessages,
-                                            conversationId: conversationId,
-                                            canReadAttachments: canReadAttachments,
-                                            savedAnchorId: savedAnchor,
-                                            scrollProxy: scrollProxy
-                                        )
-                                        if let attachedRuns = runsBySourceMessageId[msg.messageId], !attachedRuns.isEmpty {
-                                            ForEach(attachedRuns) { run in
-                                                let allowRetry = run.canShowRetryAction(
-                                                    forAccountId: activeAccountId,
-                                                    canMutateCollab: hubStore.canMutateCollab
-                                                )
-                                                HubCollabInlineCard(
-                                                    run: run,
-                                                    canMutate: hubStore.canMutateCollab,
-                                                    defaultExpanded: false,
-                                                    onCancel: run.isActive ? { _ = Task { _ = await hubStore.cancelCollabRun(run) } } : nil,
-                                                    onRetry: allowRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
-                                                    onOpenHistory: {
-                                                        collabHistoryTarget = HubCollabHistoryTarget(
-                                                            conversationId: run.sourceConversationId,
-                                                            initialThreadId: run.collabThreadId
-                                                        )
-                                                        Task {
-                                                            await hubStore.selectCollabThread(
-                                                                run.collabThreadId,
-                                                                conversationId: run.sourceConversationId
-                                                            )
-                                                        }
-                                                    }
-                                                )
-                                            }
-                                        }
-                                    }
-                                    .id(msg.messageId)
-                                    .background(
-                                        GeometryReader { geo in
-                                            Color.clear.preference(
-                                                key: HubMessageFramesPreferenceKey.self,
-                                                value: [msg.messageId: geo.frame(in: .named(viewportCoordinateSpace))]
-                                            )
-                                        }
-                                    )
-                                }
-                                if !unanchoredRuns.isEmpty {
-                                    ForEach(unanchoredRuns) { run in
-                                        let allowRetry = run.canShowRetryAction(
-                                            forAccountId: activeAccountId,
-                                            canMutateCollab: hubStore.canMutateCollab
-                                        )
-                                        HubCollabInlineCard(
-                                            run: run,
-                                            canMutate: hubStore.canMutateCollab,
-                                            defaultExpanded: false,
-                                            onCancel: run.isActive ? { _ = Task { _ = await hubStore.cancelCollabRun(run) } } : nil,
-                                            onRetry: allowRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
-                                            onOpenHistory: {
-                                                collabHistoryTarget = HubCollabHistoryTarget(
-                                                    conversationId: run.sourceConversationId,
-                                                    initialThreadId: run.collabThreadId
-                                                )
-                                                Task {
-                                                    await hubStore.selectCollabThread(
-                                                        run.collabThreadId,
-                                                        conversationId: run.sourceConversationId
-                                                    )
-                                                }
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                        .coordinateSpace(name: viewportCoordinateSpace)
-                        .frame(height: 300)
-                        .background(
-                            GeometryReader { geo in
-                                Color.clear.preference(
-                                    key: HubViewportSizePreferenceKey.self,
-                                    value: geo.size
-                                )
-                            }
-                        )
-                        .onPreferenceChange(HubViewportSizePreferenceKey.self) { newSize in
-                            viewportSize = newSize
-                            scheduleVisibilityAck(conversationId: conversationId, messages: messages)
-                        }
-                        .onPreferenceChange(HubMessageFramesPreferenceKey.self) { newFrames in
-                            messageFrames = newFrames
-                            scheduleVisibilityAck(conversationId: conversationId, messages: messages)
-                        }
-                        .onChange(of: scenePhase) { _, _ in
-                            scheduleVisibilityAck(conversationId: conversationId, messages: messages)
-                        }
-                        .onAppear {
-                            if let anchor = savedAnchor,
-                               messages.contains(where: { $0.messageId == anchor })
-                            {
-                                // Direct positioning without long animation when restoring reading anchor.
-                                scrollProxy.scrollTo(anchor, anchor: .top)
-                            }
-                        }
-                    }
-                }
+                roomMessageTimeline(
+                    conversationId: conversationId,
+                    messages: messages,
+                    allMessages: allMessages,
+                    savedAnchor: savedAnchor,
+                    canReadAttachments: canReadAttachments,
+                    runsBySourceMessageId: runsBySourceMessageId,
+                    unanchoredRuns: unanchoredRuns,
+                    activeAccountId: activeAccountId
+                )
 
                 if !roomPending.isEmpty {
                     pendingQueueSection(roomPending)
                 }
 
                 if let replyTarget {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrowshape.turn.up.left.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(ArkTheme.accent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("引用 \(replyTarget.authorName ?? replyTarget.authorId)")
-                                .font(ArkFont.semibold(11))
-                                .foregroundStyle(.primary)
-                            Text(replyTarget.isDeleted ? "此消息已删除" : String(replyTarget.text.prefix(80)))
-                                .font(ArkFont.regular(11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        Button {
-                            self.replyTarget = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(8)
-                    .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    replyTargetBanner(replyTarget)
                 }
 
                 if !stagedAttachments.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(stagedAttachments, id: \.uploadKey) { item in
-                                HStack(spacing: 6) {
-                                    Image(systemName: "photo")
-                                        .font(.system(size: 11))
-                                    Text("\(item.name.prefix(16)) (\(formattedBytes(item.data.count)))")
-                                        .font(ArkFont.mono(10))
-                                        .lineLimit(1)
-                                    Button {
-                                        stagedAttachments.removeAll { $0.uploadKey == item.uploadKey }
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(ArkTheme.subtleFill, in: Capsule())
-                            }
-                        }
-                    }
+                    stagedAttachmentsStrip()
                 }
 
-                HStack(spacing: 8) {
-                    PhotosPicker(
-                        selection: $selectedPhotoItems,
-                        maxSelectionCount: HubProtocolConstants.maxAttachmentsPerMessage,
-                        matching: .images
-                    ) {
-                        Image(systemName: "photo.badge.plus")
-                            .font(.system(size: 16))
-                            .foregroundStyle(ArkTheme.accent)
-                            .padding(6)
-                    }
-                    .accessibilityLabel("选择图片附件")
-
-                    TextField("输入消息（支持断线幂等排队）", text: $draftMessage)
-                        .font(ArkFont.regular(13.5))
-                        .textFieldStyle(.roundedBorder)
-
-                    Button("发送") {
-                        let text = draftMessage
-                        let quoteId = replyTarget?.messageId
-                        let files = stagedAttachments
-                        localAttachmentError = nil
-                        Task {
-                            let enqueued = await hubStore.sendMessage(
-                                conversationId: conversationId,
-                                text: text,
-                                replyToMessageId: quoteId,
-                                attachments: files
-                            )
-                            if enqueued {
-                                draftMessage = ""
-                                replyTarget = nil
-                                stagedAttachments = []
-                            }
-                        }
-                    }
-                    .font(ArkFont.semibold(13))
-                    .disabled(
-                        draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            && stagedAttachments.isEmpty
-                    )
-                }
+                roomComposerRow(conversationId: conversationId)
             }
             .padding(12)
             .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(ArkTheme.hairline, lineWidth: 0.8))
+        }
+    }
+
+    private func roomMessageTimeline(
+        conversationId: String,
+        messages: [HubMessageRecord],
+        allMessages: [HubMessageRecord],
+        savedAnchor: String?,
+        canReadAttachments: Bool,
+        runsBySourceMessageId: [String: [HubCollabRun]],
+        unanchoredRuns: [HubCollabRun],
+        activeAccountId: String
+    ) -> some View {
+        ScrollViewReader { scrollProxy in
+            if let anchorId = returnAnchorMessageId {
+                HStack {
+                    Button {
+                        jumpToMessage(
+                            targetId: anchorId,
+                            messages: messages,
+                            currentAnchorId: highlightedMessageId,
+                            proxy: scrollProxy,
+                            recordReturnAnchor: false
+                        )
+                        returnAnchorMessageId = nil
+                        highlightedMessageId = nil
+                    } label: {
+                        Label("返回阅读位置", systemImage: "arrow.uturn.backward")
+                            .font(ArkFont.semibold(11.5))
+                            .foregroundStyle(ArkTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
+            }
+
+            if messages.isEmpty {
+                Text("暂无消息快照")
+                    .font(ArkFont.regular(12.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(messages) { msg in
+                            roomMessageItemRow(
+                                msg: msg,
+                                allMessages: allMessages,
+                                conversationId: conversationId,
+                                canReadAttachments: canReadAttachments,
+                                savedAnchor: savedAnchor,
+                                attachedRuns: runsBySourceMessageId[msg.messageId] ?? [],
+                                activeAccountId: activeAccountId,
+                                scrollProxy: scrollProxy
+                            )
+                        }
+                        if !unanchoredRuns.isEmpty {
+                            collabRunsStack(runs: unanchoredRuns, activeAccountId: activeAccountId)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .coordinateSpace(name: viewportCoordinateSpace)
+                .frame(height: 300)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: HubViewportSizePreferenceKey.self,
+                            value: geo.size
+                        )
+                    }
+                )
+                .onPreferenceChange(HubViewportSizePreferenceKey.self) { newSize in
+                    viewportSize = newSize
+                    scheduleVisibilityAck(conversationId: conversationId, messages: messages)
+                }
+                .onPreferenceChange(HubMessageFramesPreferenceKey.self) { newFrames in
+                    messageFrames = newFrames
+                    scheduleVisibilityAck(conversationId: conversationId, messages: messages)
+                }
+                .onChange(of: scenePhase) { _, _ in
+                    scheduleVisibilityAck(conversationId: conversationId, messages: messages)
+                }
+                .onAppear {
+                    if let anchor = savedAnchor,
+                       messages.contains(where: { $0.messageId == anchor })
+                    {
+                        // Direct positioning without long animation when restoring reading anchor.
+                        scrollProxy.scrollTo(anchor, anchor: .top)
+                    }
+                }
+            }
+        }
+    }
+
+    private func roomMessageItemRow(
+        msg: HubMessageRecord,
+        allMessages: [HubMessageRecord],
+        conversationId: String,
+        canReadAttachments: Bool,
+        savedAnchor: String?,
+        attachedRuns: [HubCollabRun],
+        activeAccountId: String,
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            messageRow(
+                msg: msg,
+                allMessages: allMessages,
+                conversationId: conversationId,
+                canReadAttachments: canReadAttachments,
+                savedAnchorId: savedAnchor,
+                scrollProxy: scrollProxy
+            )
+            if !attachedRuns.isEmpty {
+                collabRunsStack(runs: attachedRuns, activeAccountId: activeAccountId)
+            }
+        }
+        .id(msg.messageId)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: HubMessageFramesPreferenceKey.self,
+                    value: [msg.messageId: geo.frame(in: .named(viewportCoordinateSpace))]
+                )
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func collabRunsStack(runs: [HubCollabRun], activeAccountId: String) -> some View {
+        ForEach(runs) { run in
+            collabInlineCard(for: run, activeAccountId: activeAccountId)
+        }
+    }
+
+    private func collabInlineCard(for run: HubCollabRun, activeAccountId: String) -> some View {
+        let allowRetry = run.canShowRetryAction(
+            forAccountId: activeAccountId,
+            canMutateCollab: hubStore.canMutateCollab
+        )
+        let cancelHandler: (() -> Void)? = run.isActive ? { triggerCancelCollabRun(run) } : nil
+        let retryHandler: (() -> Void)? = allowRetry ? { triggerRetryCollabRun(run) } : nil
+        return HubCollabInlineCard(
+            run: run,
+            canMutate: hubStore.canMutateCollab,
+            defaultExpanded: false,
+            onCancel: cancelHandler,
+            onRetry: retryHandler,
+            onOpenHistory: {
+                openCollabHistory(
+                    conversationId: run.sourceConversationId,
+                    initialThreadId: run.collabThreadId
+                )
+            }
+        )
+    }
+
+    private func triggerCancelCollabRun(_ run: HubCollabRun) {
+        Task<Void, Never> {
+            _ = await hubStore.cancelCollabRun(run)
+        }
+    }
+
+    private func triggerRetryCollabRun(_ run: HubCollabRun) {
+        Task<Void, Never> {
+            _ = await hubStore.retryCollabRun(run)
+        }
+    }
+
+    private func openCollabHistory(conversationId: String, initialThreadId: String?) {
+        collabHistoryTarget = HubCollabHistoryTarget(
+            conversationId: conversationId,
+            initialThreadId: initialThreadId
+        )
+        Task<Void, Never> {
+            await hubStore.selectCollabThread(
+                initialThreadId,
+                conversationId: conversationId
+            )
+        }
+    }
+
+    private func replyTargetBanner(_ replyTarget: HubMessageRecord) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrowshape.turn.up.left.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(ArkTheme.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("引用 \(replyTarget.authorName ?? replyTarget.authorId)")
+                    .font(ArkFont.semibold(11))
+                    .foregroundStyle(.primary)
+                Text(replyTarget.isDeleted ? "此消息已删除" : String(replyTarget.text.prefix(80)))
+                    .font(ArkFont.regular(11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button {
+                self.replyTarget = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(8)
+        .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func stagedAttachmentsStrip() -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(stagedAttachments, id: \.uploadKey) { item in
+                    HStack(spacing: 6) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 11))
+                        Text("\(item.name.prefix(16)) (\(formattedBytes(item.data.count)))")
+                            .font(ArkFont.mono(10))
+                            .lineLimit(1)
+                        Button {
+                            stagedAttachments.removeAll { $0.uploadKey == item.uploadKey }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(ArkTheme.subtleFill, in: Capsule())
+                }
+            }
+        }
+    }
+
+    private func roomComposerRow(conversationId: String) -> some View {
+        HStack(spacing: 8) {
+            PhotosPicker(
+                selection: $selectedPhotoItems,
+                maxSelectionCount: HubProtocolConstants.maxAttachmentsPerMessage,
+                matching: .images
+            ) {
+                Image(systemName: "photo.badge.plus")
+                    .font(.system(size: 16))
+                    .foregroundStyle(ArkTheme.accent)
+                    .padding(6)
+            }
+            .accessibilityLabel("选择图片附件")
+
+            TextField("输入消息（支持断线幂等排队）", text: $draftMessage)
+                .font(ArkFont.regular(13.5))
+                .textFieldStyle(.roundedBorder)
+
+            Button("发送") {
+                let text = draftMessage
+                let quoteId = replyTarget?.messageId
+                let files = stagedAttachments
+                localAttachmentError = nil
+                Task<Void, Never> {
+                    let enqueued = await hubStore.sendMessage(
+                        conversationId: conversationId,
+                        text: text,
+                        replyToMessageId: quoteId,
+                        attachments: files
+                    )
+                    if enqueued {
+                        draftMessage = ""
+                        replyTarget = nil
+                        stagedAttachments = []
+                    }
+                }
+            }
+            .font(ArkFont.semibold(13))
+            .disabled(
+                draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && stagedAttachments.isEmpty
+            )
         }
     }
 
