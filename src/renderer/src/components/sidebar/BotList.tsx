@@ -296,9 +296,6 @@ const HubConversationRow = memo(function HubConversationRow({
   const appearanceVersion = useHubBotAppearanceVersion()
   void appearanceVersion
   const assignedLocalGroupId = getLocalHubConversationGroupId(scopeKey, conv.conversationId)
-  const assignedLocalGroupName = assignedLocalGroupId
-    ? groups.find((g) => g.id === assignedLocalGroupId)?.name
-    : undefined
   const rowRef = useRef<HTMLButtonElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const botSeed = routeKey ?? conv.conversationId
@@ -431,6 +428,13 @@ const HubConversationRow = memo(function HubConversationRow({
               onSelect={() => {
                 setMenuOpen(false)
                 setLocalHubConversationGroupId(scopeKey, conv.conversationId, null)
+                useHubConnectionStore.setState({
+                  notice: {
+                    id: Date.now(),
+                    kind: 'info',
+                    text: `已将「${effectiveTitle}」移回默认会话列表`
+                  }
+                })
               }}
             >
               <FolderInput aria-hidden /> 移回默认列表
@@ -445,6 +449,13 @@ const HubConversationRow = memo(function HubConversationRow({
                 onSelect={() => {
                   setMenuOpen(false)
                   setLocalHubConversationGroupId(scopeKey, conv.conversationId, g.id)
+                  useHubConnectionStore.setState({
+                    notice: {
+                      id: Date.now(),
+                      kind: 'info',
+                      text: `已将「${effectiveTitle}」移至本设备分组「${g.name || t('Unallocated')}」`
+                    }
+                  })
                 }}
               >
                 <FolderInput aria-hidden /> {g.name || t('Unallocated')}
@@ -524,15 +535,6 @@ const HubConversationRow = memo(function HubConversationRow({
             <span className="min-w-0 flex-1 truncate text-[13.5px] leading-5 font-medium text-ink">
               {effectiveTitle}
             </span>
-            {assignedLocalGroupName && (
-              <span
-                data-testid={`hub-conv-local-group-${conv.conversationId}`}
-                className="shrink-0 rounded bg-sunken px-1 py-0.2 text-[9.5px] text-ink-muted"
-                title={`本设备分组：${assignedLocalGroupName}`}
-              >
-                {assignedLocalGroupName}
-              </span>
-            )}
             {availability ? (
               <BotAvailabilityBadge
                 resolution={availability}
@@ -1118,110 +1120,159 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
             )
           })}
 
-          {/* Hub-synced unified conversations (DM / Group / Delegation) integrated in the same sidebar */}
-          {hubScope && filteredHubPreviews.length > 0 && (
-            <CollapsibleSection
-              id={`bot-group:hub-synced:${hubScopeKey ?? hubScope.hubId}`}
-              testId="sidebar-hub-conversations"
-              variant="subtle"
-              defaultOpen
-              title={`云端同步会话 · ${hubProfile?.displayName ?? hubScope.hubId}`}
-              exceptionSummary={
-                hubProfile?.connectionState === 'offline' ||
-                hubProfile?.connectionState === 'error' ||
-                hubProfile?.connectionState === 'revoked' ||
-                (hubScope.offlineOutbox.length > 0) ? (
-                  <span
-                    className={cn(
-                      'inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium',
-                      hubProfile?.connectionState === 'revoked' || hubProfile?.connectionState === 'error'
-                        ? 'bg-status-error/12 text-status-error-ink'
-                        : 'bg-status-attention/15 text-status-attention-ink'
-                    )}
-                  >
-                    <AlertTriangle className="size-2.5" aria-hidden />
-                    {hubProfile?.connectionState === 'revoked'
-                      ? '已撤权'
-                      : hubProfile?.connectionState === 'error'
-                        ? '异常'
-                        : hubScope.offlineOutbox.length > 0
-                          ? `待发 ${hubScope.offlineOutbox.length}`
-                          : '离线'}
-                  </span>
-                ) : undefined
+          {/* Hub-synced unified conversations (DM / Group / Delegation) with real local-device group sections */}
+          {hubScope && filteredHubPreviews.length > 0 && (() => {
+            const activeScopeKey = hubScopeKey ?? `${hubScope.hubId}::${hubScope.accountId}`
+            const validGroupIds = new Set(groups.map((g) => g.id))
+            const unassignedHubPreviews: typeof filteredHubPreviews = []
+            const hubPreviewsByGroupId = new Map<string, typeof filteredHubPreviews>()
+            for (const conv of filteredHubPreviews) {
+              const localGid = getLocalHubConversationGroupId(activeScopeKey, conv.conversationId)
+              if (localGid && validGroupIds.has(localGid)) {
+                const bucket = hubPreviewsByGroupId.get(localGid) ?? []
+                bucket.push(conv)
+                hubPreviewsByGroupId.set(localGid, bucket)
+              } else {
+                unassignedHubPreviews.push(conv)
               }
-              headerActions={
-                <button
-                  type="button"
-                  title="新建服务器私聊或群聊"
-                  aria-label="新建服务器私聊或群聊"
-                  data-testid="sidebar-new-hub-conv-btn"
-                  onClick={() => setNewHubConversationOpen(true)}
-                  className="press-icon grid size-6 place-items-center rounded-md text-ink-muted hover:bg-hover hover:text-ink"
-                >
-                  <Plus className="size-3.5" aria-hidden />
-                </button>
-              }
-              className="space-y-0.5"
-            >
-              <ul className="flex flex-col gap-0.5" role="list">
-                {filteredHubPreviews.map((conv) => {
-                  const fullConv = hubScope.conversationsById[conv.conversationId]
-                  const primaryBotParticipant = fullConv?.participants.find((p) => p.kind === 'bot')
-                  const primaryBotRoute =
-                    primaryBotParticipant?.route ??
-                    resolveDmPrimaryBotRoute(hubScope, conv, fullConv)
-                  const routeKey = primaryBotRoute
-                    ? buildBotRouteKey(primaryBotRoute)
-                    : undefined
-                  const dirEntry = routeKey ? hubBotDirByRouteKey.get(routeKey) : undefined
-                  const platformId: PlatformId = isKnownPlatformId(primaryBotRoute?.providerId)
-                    ? primaryBotRoute.providerId
-                    : isKnownPlatformId(primaryBotParticipant?.platformId)
-                      ? primaryBotParticipant.platformId
-                      : 'grok'
-                  const availability =
-                    conv.kind === 'dm'
-                      ? dirEntry
-                        ? resolveHubBotAvailability({
-                            bot: dirEntry,
-                            nodes: hubScope.nodes
-                          })
-                        : resolveBotAvailability({
-                            providerId: platformId,
-                            providerAuthState: 'unauthenticated',
-                            nodeHealth: 'offline'
-                          })
-                      : null
-                  const selected =
-                    activeSurface === 'hub-conversation' &&
-                    hubScope.activeConversationId === conv.conversationId &&
-                    !settingsOpen &&
-                    !canvasOpen &&
-                    !liveRunsOpen
+            }
 
+            const renderHubConvLi = (conv: (typeof filteredHubPreviews)[number]) => {
+              const fullConv = hubScope.conversationsById[conv.conversationId]
+              const primaryBotParticipant = fullConv?.participants.find((p) => p.kind === 'bot')
+              const primaryBotRoute =
+                primaryBotParticipant?.route ??
+                resolveDmPrimaryBotRoute(hubScope, conv, fullConv)
+              const routeKey = primaryBotRoute
+                ? buildBotRouteKey(primaryBotRoute)
+                : undefined
+              const dirEntry = routeKey ? hubBotDirByRouteKey.get(routeKey) : undefined
+              const platformId: PlatformId = isKnownPlatformId(primaryBotRoute?.providerId)
+                ? primaryBotRoute.providerId
+                : isKnownPlatformId(primaryBotParticipant?.platformId)
+                  ? primaryBotParticipant.platformId
+                  : 'grok'
+              const availability =
+                conv.kind === 'dm'
+                  ? dirEntry
+                    ? resolveHubBotAvailability({
+                        bot: dirEntry,
+                        nodes: hubScope.nodes
+                      })
+                    : resolveBotAvailability({
+                        providerId: platformId,
+                        providerAuthState: 'unauthenticated',
+                        nodeHealth: 'offline'
+                      })
+                  : null
+              const selected =
+                activeSurface === 'hub-conversation' &&
+                hubScope.activeConversationId === conv.conversationId &&
+                !settingsOpen &&
+                !canvasOpen &&
+                !liveRunsOpen
+
+              return (
+                <li key={conv.conversationId}>
+                  <HubConversationRow
+                    conv={conv}
+                    scopeKey={activeScopeKey}
+                    effectiveTitle={conv.effectiveTitle}
+                    pinned={conv.effectivePinned}
+                    canManageConversation={canManageHubConversations}
+                    selected={selected}
+                    layout="expanded"
+                    platformId={platformId}
+                    routeKey={routeKey}
+                    availability={availability}
+                    activeRuns={activeBotRunsByConversationId[conv.conversationId] ?? EMPTY_HUB_RUNS}
+                    onOpen={openHubConversation}
+                  />
+                </li>
+              )
+            }
+
+            return (
+              <CollapsibleSection
+                id={`bot-group:hub-synced:${activeScopeKey}`}
+                testId="sidebar-hub-conversations"
+                variant="subtle"
+                defaultOpen
+                title={`云端同步会话 · ${hubProfile?.displayName ?? hubScope.hubId}`}
+                exceptionSummary={
+                  hubProfile?.connectionState === 'offline' ||
+                  hubProfile?.connectionState === 'error' ||
+                  hubProfile?.connectionState === 'revoked' ||
+                  hubScope.offlineOutbox.length > 0 ? (
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium',
+                        hubProfile?.connectionState === 'revoked' || hubProfile?.connectionState === 'error'
+                          ? 'bg-status-error/12 text-status-error-ink'
+                          : 'bg-status-attention/15 text-status-attention-ink'
+                      )}
+                    >
+                      <AlertTriangle className="size-2.5" aria-hidden />
+                      {hubProfile?.connectionState === 'revoked'
+                        ? '已撤权'
+                        : hubProfile?.connectionState === 'error'
+                          ? '异常'
+                          : hubScope.offlineOutbox.length > 0
+                            ? `待发 ${hubScope.offlineOutbox.length}`
+                            : '离线'}
+                    </span>
+                  ) : undefined
+                }
+                headerActions={
+                  <button
+                    type="button"
+                    title="新建服务器私聊或群聊"
+                    aria-label="新建服务器私聊或群聊"
+                    data-testid="sidebar-new-hub-conv-btn"
+                    onClick={() => setNewHubConversationOpen(true)}
+                    className="press-icon grid size-6 place-items-center rounded-md text-ink-muted hover:bg-hover hover:text-ink"
+                  >
+                    <Plus className="size-3.5" aria-hidden />
+                  </button>
+                }
+                className="space-y-1.5"
+              >
+                {unassignedHubPreviews.length > 0 && (
+                  <ul
+                    className="flex flex-col gap-0.5"
+                    role="list"
+                    data-testid="sidebar-hub-default-list"
+                  >
+                    {unassignedHubPreviews.map(renderHubConvLi)}
+                  </ul>
+                )}
+                {groups.map((g) => {
+                  const groupConvs = hubPreviewsByGroupId.get(g.id)
+                  if (!groupConvs || groupConvs.length === 0) return null
                   return (
-                    <li key={conv.conversationId}>
-                      <HubConversationRow
-                        conv={conv}
-                        scopeKey={hubScopeKey ?? `${hubScope.hubId}::${hubScope.accountId}`}
-                        effectiveTitle={conv.effectiveTitle}
-                        pinned={conv.effectivePinned}
-                        canManageConversation={canManageHubConversations}
-                        selected={selected}
-                        layout="expanded"
-                        platformId={platformId}
-                        routeKey={routeKey}
-                        availability={availability}
-                        activeRuns={activeBotRunsByConversationId[conv.conversationId] ?? EMPTY_HUB_RUNS}
-                        onOpen={openHubConversation}
-                      />
-                    </li>
+                    <CollapsibleSection
+                      key={`hub-local-group:${g.id}`}
+                      id={`bot-group:hub-local:${activeScopeKey}:${g.id}`}
+                      testId={`sidebar-hub-group-${g.id}`}
+                      variant="subtle"
+                      defaultOpen
+                      title={g.name || t('Unallocated')}
+                      badge={
+                        <span className="rounded bg-sunken px-1 py-0.2 text-[9.5px] text-ink-faint">
+                          仅本设备 · {groupConvs.length}
+                        </span>
+                      }
+                      className="pl-1"
+                    >
+                      <ul className="flex flex-col gap-0.5" role="list">
+                        {groupConvs.map(renderHubConvLi)}
+                      </ul>
+                    </CollapsibleSection>
                   )
                 })}
-              </ul>
-            </CollapsibleSection>
-          )}
+              </CollapsibleSection>
+            )
+          })()}
 
           {/* Trailing drop zone: move a section to the end of the list. */}
           <div

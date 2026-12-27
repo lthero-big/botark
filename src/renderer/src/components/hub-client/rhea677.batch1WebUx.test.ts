@@ -63,6 +63,7 @@ import {
   makeHubScopeKey,
   useHubConnectionStore
 } from '@/store/hubConnectionStore'
+import { useBotStore } from '@/store/botStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { HubStore } from '../../../../main/hubPrototype/eventStore'
 import { StandaloneHubServer } from '../../../../main/hubPrototype/httpServer'
@@ -925,14 +926,16 @@ describe('RHEA-677 Batch 1 · 8 P0 Web UX Regression Fixes', () => {
     ).toBe(true)
     pinFetch.mockRestore()
 
-    // Local device group assignment ("移动到分组（仅本设备）") persists per scope
-    setLocalHubConversationGroupId(scopeKey, convGroup, 'g-work')
-    expect(getLocalHubConversationGroupId(scopeKey, convGroup)).toBe('g-work')
-
     const { container: listContainer } = mount(createElement(BotList, { kindFilter: 'all' }))
     const rows = findAll(listContainer, (n) => (n.getAttribute('data-testid') ?? '').startsWith('hub-conv-row-'))
     expect(rows[0]?.getAttribute('data-testid')).toBe(`hub-conv-row-${convGroup}`)
     expect(findByTestId(listContainer, `hub-conv-pinned-icon-${convGroup}`)).toBeDefined()
+
+    // Local device group assignment ("移动到分组（仅本设备）") persists per scope
+    act(() => {
+      setLocalHubConversationGroupId(scopeKey, convGroup, 'g-work')
+    })
+    expect(getLocalHubConversationGroupId(scopeKey, convGroup)).toBe('g-work')
 
     // Scoped Hub Bot appearance override persists per (hubId::accountId, routeKey) and stays isolated across accounts
     const botSeed = 'hub-rhea677::gemini::acc_work::gemini-alpha'
@@ -1943,5 +1946,115 @@ describe('RHEA-677 Batch 1 · 8 P0 Web UX Regression Fixes', () => {
     })
     expect(useHubConnectionStore.getState().scopedData[scopeKey]?.configSeq).toBe(12)
     syncSpy.mockRestore()
+  })
+
+  it('R1 & polish: Hub conversation local grouping moves item into target CollapsibleSection, persists across remount, purges on revocation; /pin 404 fails cleanly vs 501 local fallback; unresolved group bot renders 未知 Bot', async () => {
+    const { scopeKey, convDm, convGroup } = seedBatch1Workspace({ activeConv: 'group' })
+
+    // Seed a real local sidebar group in useBotStore
+    const origGroups = useBotStore.getState().groups
+    const targetGroupId = 'g-r1-focus'
+    act(() => {
+      useBotStore.setState({
+        groups: [...origGroups, { id: targetGroupId, name: '核心项目组' }]
+      })
+    })
+
+    // 1. Before moving: both Hub conversations render in default list, local group section not rendered yet
+    const firstMount = mount(createElement(BotList, { kindFilter: 'all' }))
+    expect(findByTestId(findByTestId(firstMount.container, 'sidebar-hub-default-list')!, `hub-conv-row-${convDm}`)).toBeDefined()
+    expect(findByTestId(firstMount.container, `sidebar-hub-group-${targetGroupId}`)).toBeUndefined()
+
+    // 2. Move convDm to targetGroupId -> immediately moves out of default list into sidebar-hub-group-g-r1-focus!
+    act(() => {
+      setLocalHubConversationGroupId(scopeKey, convDm, targetGroupId)
+    })
+    const groupSection = findByTestId(firstMount.container, `sidebar-hub-group-${targetGroupId}`)!
+    expect(groupSection).toBeDefined()
+    expect(groupSection.textContent).toContain('核心项目组')
+    expect(findByTestId(groupSection, `hub-conv-row-${convDm}`)).toBeDefined()
+    expect(findByTestId(findByTestId(firstMount.container, 'sidebar-hub-default-list')!, `hub-conv-row-${convDm}`)).toBeUndefined()
+    expect(findByTestId(findByTestId(firstMount.container, 'sidebar-hub-default-list')!, `hub-conv-row-${convGroup}`)).toBeDefined()
+    act(() => {
+      firstMount.root.unmount()
+    })
+
+    // 3. Remount (simulates page reload): convDm STILL stays in targetGroupId section!
+    const remount = mount(createElement(BotList, { kindFilter: 'all' }))
+    const persistedGroupSection = findByTestId(remount.container, `sidebar-hub-group-${targetGroupId}`)!
+    expect(persistedGroupSection).toBeDefined()
+    expect(findByTestId(persistedGroupSection, `hub-conv-row-${convDm}`)).toBeDefined()
+    act(() => {
+      remount.root.unmount()
+    })
+
+    // 4. Polish: /pin returning 404 CONVERSATION_NOT_FOUND fails & rolls back (does NOT fake local pin),
+    //    while 501 degrades honestly to local_only
+    const pin404Spy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: false, code: 'CONVERSATION_NOT_FOUND', message: '会话不存在' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    const pin404 = await act(async () => togglePinHubConversationAction(convDm))
+    expect(pin404.ok).toBe(false)
+    expect(isHubConversationPinned(scopeKey, convDm, false)).toBe(false)
+    pin404Spy.mockRestore()
+
+    const pin501Spy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: false, code: 'NOT_IMPLEMENTED', message: 'Not Implemented' }), {
+        status: 501,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    const pin501 = await act(async () => togglePinHubConversationAction(convDm))
+    expect(pin501).toEqual({ ok: true, pinned: true, mode: 'local_only' })
+    pin501Spy.mockRestore()
+
+    // 5. Polish: Group message with completely unresolvable bot author displays '未知 Bot' (never primaryBotParticipant)
+    act(() => {
+      const cur = useHubConnectionStore.getState().scopedData[scopeKey]!
+      useHubConnectionStore.setState({
+        scopedData: {
+          ...useHubConnectionStore.getState().scopedData,
+          [scopeKey]: {
+            ...cur,
+            messagesByConversationId: {
+              ...cur.messagesByConversationId,
+              [convGroup]: [
+                ...(cur.messagesByConversationId[convGroup] ?? []),
+                {
+                  tenantId: 'tenant-1',
+                  messageId: 'm-unresolved-bot',
+                  conversationId: convGroup,
+                  seq: 88,
+                  authorId: 'ghost-bot-id',
+                  authorKind: 'bot',
+                  authorDeviceId: 'hub',
+                  text: '作者完全无法解析的群聊 Bot 消息',
+                  version: 1,
+                  status: 'active',
+                  createdAtMs: Date.now(),
+                  updatedAtMs: Date.now()
+                }
+              ]
+            }
+          }
+        }
+      })
+    })
+    const { container: grpPane } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    expect(findByTestId(findByTestId(grpPane, 'msg-m-unresolved-bot')!, 'msg-author-name')?.textContent).toBe('未知 Bot')
+
+    // 6. Revocation purges local groupIds cleanly along with convPrefs
+    act(() => {
+      useHubConnectionStore.getState().handleSessionRevoked('hub-rhea677', 'acc_work', 'device_revoked')
+    })
+    expect(getLocalHubConversationGroupId(scopeKey, convDm)).toBeNull()
+
+    // Restore store groups
+    act(() => {
+      useBotStore.setState({ groups: origGroups })
+    })
   })
 })

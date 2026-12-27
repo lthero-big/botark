@@ -627,6 +627,21 @@ function isUnsupportedRouteError(err: unknown): boolean {
   )
 }
 
+/**
+ * Rust Hub already implements `POST /api/hub/v1/conversations/{id}/pin`, so a `404`
+ * there typically means the conversation does not exist (not an unsupported route).
+ * Only degrade to local-only pin on explicit 405/501 or explicit route-unsupported codes.
+ */
+function isPinRouteUnsupportedError(err: unknown): boolean {
+  if (!(err instanceof HubClientError)) return false
+  if (err.status === 405 || err.status === 501) return true
+  return (
+    err.code === 'ROUTE_NOT_FOUND' ||
+    err.code === 'UNSUPPORTED_ROUTE' ||
+    err.code === 'NOT_IMPLEMENTED'
+  )
+}
+
 const persisted = loadPersistedState()
 
 export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) => {
@@ -3164,8 +3179,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           !stAfter.scopedData[scopeKey] ||
           stAfter.getActiveScopeKey() !== scopeKey
 
-        // Only explicit 404/405/501 degrades honestly to local-device pin
-        if (!isRevokedOrSwitched && isUnsupportedRouteError(err)) {
+        // Only explicit 405/501 (or route-unsupported code) degrades to local-device pin;
+        // 404 CONVERSATION_NOT_FOUND fails cleanly and rolls back instead of faking local pin.
+        if (!isRevokedOrSwitched && isPinRouteUnsupportedError(err)) {
           setLocalHubConversationPinned(scopeKey, conversationId, pinned)
           pushNotice(
             'info',

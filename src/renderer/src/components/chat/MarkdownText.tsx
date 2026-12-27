@@ -239,7 +239,7 @@ export function stripInlineMarkdownSyntax(text: string): string {
     .trim()
 }
 
-export function buildSequentialHeadingId(rawText: string, idx: number): string {
+export function buildSequentialHeadingId(rawText: string, idx: number, scopePrefix?: string): string {
   const clean = stripInlineMarkdownSyntax(rawText)
   const base = clean
     .toLowerCase()
@@ -247,7 +247,8 @@ export function buildSequentialHeadingId(rawText: string, idx: number): string {
     .trim()
     .replace(/\s+/g, '-')
     .slice(0, 48)
-  return `sec-${idx}-${base || 'section'}`
+  const safePrefix = scopePrefix?.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)
+  return safePrefix ? `${safePrefix}-sec-${idx}-${base || 'section'}` : `sec-${idx}-${base || 'section'}`
 }
 
 function renderSearchHighlightedText(text: string, query: string | undefined, keyPrefix: string): ReactNode {
@@ -952,6 +953,7 @@ interface RenderBlockExtras {
   readonly isSafeUrl?: (href: string) => boolean
   readonly onCopyCode?: (code: string) => void
   readonly headingAnchorStyle?: 'slug' | 'sequential'
+  readonly headingIdPrefix?: string
   readonly headingCounter?: { count: number }
   readonly onHeadingClick?: (id: string) => void
 }
@@ -1069,7 +1071,8 @@ function renderBlocks(
         isSequential && level <= 4
           ? buildSequentialHeadingId(
               headingRaw,
-              extras.headingCounter ? ++extras.headingCounter.count : 1
+              extras.headingCounter ? ++extras.headingCounter.count : 1,
+              extras.headingIdPrefix
             )
           : undefined
       const anchorSlug = seqId ?? slugifyHeadingText(headingRaw)
@@ -1232,6 +1235,7 @@ interface MarkdownBlockOptions {
   isSafeUrl?: (href: string) => boolean
   onCopyCode?: (code: string) => void
   headingAnchorStyle?: 'slug' | 'sequential'
+  headingIdPrefix?: string
   onHeadingClick?: (id: string) => void
 }
 
@@ -1349,6 +1353,7 @@ export function renderMarkdownBlocks(text: string, options: MarkdownBlockOptions
         isSafeUrl: options.isSafeUrl,
         onCopyCode: options.onCopyCode,
         headingAnchorStyle: options.headingAnchorStyle,
+        headingIdPrefix: options.headingIdPrefix,
         headingCounter,
         onHeadingClick: options.onHeadingClick
       }
@@ -1451,6 +1456,7 @@ export const MarkdownText = memo(function MarkdownText({
   isSafeUrl,
   onCopyCode,
   headingAnchorStyle,
+  headingIdPrefix,
   onHeadingClick
 }: {
   text: string
@@ -1462,6 +1468,7 @@ export const MarkdownText = memo(function MarkdownText({
   isSafeUrl?: (href: string) => boolean
   onCopyCode?: (code: string) => void
   headingAnchorStyle?: 'slug' | 'sequential'
+  headingIdPrefix?: string
   onHeadingClick?: (id: string) => void
 }) {
   const locale = usePrefsStore((s) => s.locale)
@@ -1498,6 +1505,7 @@ export const MarkdownText = memo(function MarkdownText({
             isSafeUrl: hasSafeUrl ? dispatchers.safeUrl : undefined,
             onCopyCode: hasCopyCode ? dispatchers.copyCode : undefined,
             headingAnchorStyle,
+            headingIdPrefix,
             onHeadingClick: hasHeadingClick ? dispatchers.headingClick : undefined
           }),
     [
@@ -1512,6 +1520,7 @@ export const MarkdownText = memo(function MarkdownText({
       suppressWorkspaceImages,
       normalizedQuery,
       headingAnchorStyle,
+      headingIdPrefix,
       dispatchers
     ]
   )

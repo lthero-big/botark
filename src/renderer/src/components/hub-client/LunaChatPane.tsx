@@ -1825,8 +1825,7 @@ export function LunaChatPane({
                     ? resolveLiveBotDisplayName(scoped, participant.route, participant.displayName)
                     : participant?.displayName) ??
                   msg.authorDisplayName ??
-                  primaryBotParticipant?.displayName ??
-                  msg.authorId
+                  (convKind === 'dm' ? primaryBotParticipant?.displayName ?? msg.authorId : '未知 Bot')
                 : participant?.displayName ?? msg.authorId
               const resolvedAccountAlias =
                 participant?.accountAlias ?? dirBot?.accountAlias ?? msgRoute?.accountId

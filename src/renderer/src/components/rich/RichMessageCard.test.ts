@@ -625,5 +625,26 @@ describe('AC-8B: LongMessageInlineView default full inline expansion, optional C
     )
     expect(groupDupRawIdHtml).toContain('账号 ···a7b6')
     expect(groupDupRawIdHtml).not.toContain('>usr_internal_98a7b6<')
+
+    // Two long-doc cards with identical headings generate distinct messageId-scoped anchor IDs (no TOC collision)
+    const docA = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_dm_1',
+        messageId: 'msg_doc_alpha',
+        markdown: '# 同名标题\n\n## 相同小节\n\n内容 A'
+      })
+    )
+    const docB = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_dm_1',
+        messageId: 'msg_doc_beta',
+        markdown: '# 同名标题\n\n## 相同小节\n\n内容 B'
+      })
+    )
+    expect(docA).toContain('id="msg_doc_alpha-sec-1-同名标题"')
+    expect(docB).toContain('id="msg_doc_beta-sec-1-同名标题"')
+    expect(docA).not.toContain('id="msg_doc_beta-sec-1-同名标题"')
   })
 })

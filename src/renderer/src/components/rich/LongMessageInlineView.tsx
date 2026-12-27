@@ -87,7 +87,7 @@ interface ParsedHeading {
   readonly text: string
 }
 
-function extractLongDocHeadings(markdown: string): readonly ParsedHeading[] {
+function extractLongDocHeadings(markdown: string, messageId: string): readonly ParsedHeading[] {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n')
   const headings: ParsedHeading[] = []
   let inFence = false
@@ -105,7 +105,7 @@ function extractLongDocHeadings(markdown: string): readonly ParsedHeading[] {
     const level = hMatch[1]!.length
     const rawText = hMatch[2]!.trim()
     const cleanText = stripInlineMarkdownSyntax(rawText)
-    const id = buildSequentialHeadingId(rawText, ++headingIdx)
+    const id = buildSequentialHeadingId(rawText, ++headingIdx, messageId)
     headings.push({ id, level, text: cleanText || rawText })
   }
 
@@ -186,7 +186,7 @@ function LongMessageInlineViewInner({
     isStreaming
   })
 
-  const headings = useMemo(() => extractLongDocHeadings(markdown), [markdown])
+  const headings = useMemo(() => extractLongDocHeadings(markdown, messageId), [markdown, messageId])
   const articleTitle = headings[0]?.text ?? '长文'
   const routeKey = buildBotRouteKey(route)
   const routeTooltip = useMemo(
@@ -462,6 +462,7 @@ function LongMessageInlineViewInner({
             text={markdown}
             searchQuery={searchQuery}
             headingAnchorStyle="sequential"
+            headingIdPrefix={messageId}
             onHeadingClick={selectAnchor}
             isSafeUrl={(url) => isSafeActionUrl(url, route.providerId)}
             onCopyCode={onCopy}
