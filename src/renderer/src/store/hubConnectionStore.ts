@@ -5303,7 +5303,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
       const offlineLocalRoutes = targetRoutes.filter((route) => {
         const dirBot = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))
-        if (!dirBot || dirBot.locality !== 'desktop_local_node') return false
+        if (!dirBot) return conv?.kind === 'dm' // Check legacy private targets without publishing them.
+        if (dirBot.locality !== 'desktop_local_node') return false
         return !relayReady(dirBot, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected')
       })
 
@@ -5348,6 +5349,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             })
             return { ok: true, queued: true }
           }
+          return { ok: false, error: err instanceof HubClientError ? err.friendlyMessage : '无法确认目标授权' }
+        }
+        if (conv?.kind === 'dm' && !scoped.bots.some(b => b.routeKey === buildBotRouteKey(offlineLocalRoutes[0]!))) {
+          return { ok: false, error: '目标已不在授权目录中' }
         }
       }
 

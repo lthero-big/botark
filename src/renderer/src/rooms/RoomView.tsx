@@ -180,7 +180,11 @@ function CreateRoom() {
     [bots, accounts]
   )
   const [ids, setIds] = useState<string[]>(() => onlineBots.slice(0, 3).map((b) => b.id))
-  const [selectedHubRouteKeys, setSelectedHubRouteKeys] = useState<string[]>([])
+  const [selectedHubRouteKeys, setSelectedHubRouteKeys] = useState<string[]>(() =>
+    onlineBots.length ? [] : workspaceBots
+      .filter(b => b.locality === 'cloud_bot' && relayReady(b, hubScoped?.nodes ?? [], connected))
+      .slice(0, 3).map(b => b.routeKey)
+  )
   useEffect(() => {
     setSelectedHubRouteKeys(prev => prev.filter(key => hubScoped?.bots.some(b => b.routeKey === key)))
   }, [hubScoped?.bots])

@@ -2385,11 +2385,18 @@ export async function ackHubCursor(
 }
 
 export async function fetchDirectoryBots(auth: HubAuthParams): Promise<HubBotDirectoryItem[]> {
-  const res = await requestAuthedJson<{ bots: { bot: HubBotDirectoryItem; availability: HubBotDirectoryItem['availability'] }[] }>(
-    auth, auth.endpointUrl + '/api/hub/v1/directory/bots/availability', {
-      method: 'GET', headers: { Authorization: 'Bearer ' + auth.accessToken, 'X-Client-Version': WEB_HUB_CLIENT_VERSION }
-    })
-  return res.bots.map(({ bot, availability }) => ({ ...bot, availability }))
+  const url = auth.endpointUrl + '/api/hub/v1/directory/bots'
+  const init = { method: 'GET', headers: { Authorization: 'Bearer ' + auth.accessToken, 'X-Client-Version': WEB_HUB_CLIENT_VERSION } }
+  try {
+    const res = await requestAuthedJson<{ bots: { bot: HubBotDirectoryItem; availability: HubBotDirectoryItem['availability'] }[] }>(
+      auth, url + '/availability', init)
+    return res.bots.map(({ bot, availability }) => ({ ...bot, availability }))
+  } catch (error) {
+    // Older servers only expose the base directory. Never synthesize local readiness.
+    if (!(error instanceof HubClientError) || error.status !== 404) throw error
+    const res = await requestAuthedJson<{ bots: HubBotDirectoryItem[] }>(auth, url, init)
+    return res.bots ?? []
+  }
 }
 
 export async function fetchExecutionNodes(
