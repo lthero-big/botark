@@ -2219,7 +2219,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ticket: ticketRes.ticket,
           conversationId: targetConvId,
           afterCursor,
-          onReady: () => {
+          onReady: (frame) => {
             wsReconnectAttempt = 0
             set({ wsStatus: 'connected', wsManualDisconnected: false })
             updateAndPersist((st) => ({
@@ -2229,6 +2229,37 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   : p
               )
             }))
+            // Catch up any missed global config events across WS reconnects via monotonic afterConfigSeq
+            const latestSeq =
+              typeof frame['latestConfigSeq'] === 'number' && Number.isFinite(frame['latestConfigSeq'])
+                ? frame['latestConfigSeq']
+                : 0
+            const localSeq = get().scopedData[scopeKey]?.configSeq ?? 0
+            if (latestSeq > 0) {
+              if (localSeq === 0) {
+                updateScopeData(hubId, accountId, (prev) => ({
+                  ...prev,
+                  configSeq: Math.max(prev.configSeq ?? 0, latestSeq)
+                }))
+              } else if (latestSeq > localSeq) {
+                activeWs?.syncConfig(localSeq)
+              }
+            }
+          },
+          onConfigSynced: (frame) => {
+            const latestSeq =
+              typeof frame['latestConfigSeq'] === 'number' && Number.isFinite(frame['latestConfigSeq'])
+                ? frame['latestConfigSeq']
+                : undefined
+            if (latestSeq !== undefined) {
+              updateScopeData(hubId, accountId, (prev) => ({
+                ...prev,
+                configSeq: Math.max(prev.configSeq ?? 0, latestSeq)
+              }))
+            }
+            if (frame['requiresFullRefresh'] === true && get().getActiveScopeKey() === scopeKey) {
+              void get().syncActiveHub()
+            }
           },
           onSubscribed: (frame) => {
             const convId = String(frame['conversationId'] ?? '')

@@ -10,7 +10,7 @@ use crate::connectors::{
     FetchProviderModelsInput, UpdateConnectorConfigInput,
 };
 use crate::context_governance::{build_bidirectional_contracts_payload, CorrectRoomMemoryInput};
-use crate::crypto::{now_ms, random_hex, safe_equal_str};
+use crate::crypto::{now_ms, random_hex, safe_equal_str, sha256_hex};
 use crate::delegation::{
     build_controlled_friend_directory_prompt, parse_structured_friend_dm_directive,
     resolve_authorized_directive_targets, AutonomousFriendDmInput, ControlledDelegationInput,
@@ -52,10 +52,13 @@ pub struct AppState {
 
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
-        // Health & Handshake
+        // Health & Handshake (unauthenticated; no operational stats leaked)
         .route("/health", get(handle_health))
         .route("/api/hub/v1/health", get(handle_health))
         .route("/api/hub/v1/handshake", get(handle_health))
+        // Authenticated Operational Stats & Config Sync Catch-Up
+        .route("/api/hub/v1/stats", get(handle_auth_stats))
+        .route("/api/hub/v1/config/events", get(handle_pull_config_events))
         // User Auth & Device Governance
         .route("/api/hub/v1/auth/register", post(handle_auth_register))
         .route("/api/hub/v1/auth/login", post(handle_auth_login))
@@ -97,6 +100,10 @@ pub fn build_router(state: AppState) -> Router {
             get(handle_conv_previews),
         )
         .route("/api/hub/v1/conversations", post(handle_create_conversation))
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}",
+            patch(handle_patch_conversation).delete(handle_delete_conversation),
+        )
         .route(
             "/api/hub/v1/conversations/{conversation_id}/pin",
             post(handle_pin_conversation),
@@ -195,8 +202,20 @@ pub fn build_router(state: AppState) -> Router {
             get(handle_list_bots).post(handle_register_bot),
         )
         .route(
+            "/api/hub/v1/directory/bots/{route_key}",
+            patch(handle_patch_bot_metadata),
+        )
+        .route(
             "/api/hub/v1/directory/bots/availability",
             get(handle_bots_availability),
+        )
+        .route(
+            "/api/hub/v1/bot-groups",
+            get(handle_list_bot_groups).post(handle_create_bot_group),
+        )
+        .route(
+            "/api/hub/v1/bot-groups/{group_id}",
+            patch(handle_patch_bot_group).delete(handle_delete_bot_group),
         )
         .route(
             "/api/hub/v1/nodes/status",
@@ -473,6 +492,37 @@ async fn handle_health(
         .map(String::as_str)
         .or_else(|| header_str(&headers, "x-client-version"));
     json_ok(StatusCode::OK, state.hub.health_payload(client_ver))
+}
+
+async fn handle_auth_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    Ok(json_ok(
+        StatusCode::OK,
+        state.hub.authenticated_stats_payload(&ctx),
+    ))
+}
+
+async fn handle_pull_config_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let after_seq = q
+        .get("afterConfigSeq")
+        .or_else(|| q.get("afterVersion"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let limit = q.get("limit").and_then(|s| s.trim().parse::<usize>().ok());
+    let res = state.hub.pull_config_events(&ctx, after_seq, limit)?;
+    let mut val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+    if let Some(m) = val.as_object_mut() {
+        m.insert("ok".into(), Value::Bool(true));
+    }
+    Ok(json_ok(StatusCode::OK, val))
 }
 
 async fn handle_auth_register(
@@ -996,9 +1046,11 @@ async fn run_ws_connection(
 ) {
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<WsOutgoingSignal>();
-    let ws_id = state.hub.register_ws_session(&device, tx.clone());
+    let (revoke_tx, mut revoke_rx) = tokio::sync::watch::channel(false);
+    let ws_id = state.hub.register_ws_session(&device, tx.clone(), revoke_tx);
 
     let hs = state.hub.handshake_info();
+    let (latest_cfg_seq, min_retained_cfg_seq) = state.hub.current_config_seq_info();
     let ready_frame = json!({
         "type": "ws.ready",
         "hubId": hs.hub_id,
@@ -1007,6 +1059,8 @@ async fn run_ws_connection(
         "capabilities": hs.capabilities,
         "deviceId": device.device_id,
         "accountId": device.account_id,
+        "latestConfigSeq": latest_cfg_seq,
+        "minRetainedConfigSeq": min_retained_cfg_seq,
         "serverTimeMs": hs.server_time_ms
     })
     .to_string();
@@ -1042,9 +1096,47 @@ async fn run_ws_connection(
         }
     });
 
-    while let Some(Ok(msg)) = ws_stream.next().await {
+    // P0-RS-3: Immediately terminate WS read loop on revocation even if peer ignores Close frame.
+    loop {
+        let next_item = tokio::select! {
+            biased;
+            changed = revoke_rx.changed() => {
+                if changed.is_err() || *revoke_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            item = ws_stream.next() => item,
+        };
+        if *revoke_rx.borrow() {
+            break;
+        }
+        let Some(Ok(msg)) = next_item else {
+            break;
+        };
         match msg {
             WsMessage::Text(raw) => {
+                // Belt-and-suspenders active device check before handling ANY incoming WS command
+                if let Err(err) = state
+                    .hub
+                    .check_device_active(&ctx.tenant_id, &ctx.device_id, true)
+                {
+                    let frame = json!({
+                        "type": "session.revoked",
+                        "reason": "device_revoked",
+                        "code": err.code,
+                        "deviceId": ctx.device_id,
+                        "occurredAtMs": now_ms(),
+                        "terminateStreams": true
+                    })
+                    .to_string();
+                    let _ = tx.send(WsOutgoingSignal::RevokeAndClose {
+                        code: 4401,
+                        reason: "device_revoked".to_string(),
+                        frame_json: frame,
+                    });
+                    break;
+                }
                 let parsed: Value = match serde_json::from_str(&raw) {
                     Ok(v) => v,
                     Err(_) => {
@@ -1070,6 +1162,55 @@ async fn run_ws_connection(
                             })
                             .to_string(),
                         ));
+                    }
+                    "config.sync" => {
+                        let after_seq = parsed
+                            .get("afterConfigSeq")
+                            .or_else(|| parsed.get("afterVersion"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let limit = parsed
+                            .get("limit")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as usize);
+                        match state.hub.pull_config_events(&ctx, after_seq, limit) {
+                            Ok(pulled) => {
+                                for ev in &pulled.events {
+                                    let frame = json!({
+                                        "type": "event",
+                                        "kind": "event",
+                                        "hubId": state.hub.config.hub_id,
+                                        "conversationId": ev.conversation_id,
+                                        "opaqueCursor": "",
+                                        "configSeq": ev.visible_seq,
+                                        "event": ev
+                                    })
+                                    .to_string();
+                                    let _ = tx.send(WsOutgoingSignal::Text(frame));
+                                }
+                                let ack = json!({
+                                    "type": "config.synced",
+                                    "hubId": state.hub.config.hub_id,
+                                    "latestConfigSeq": pulled.latest_config_seq,
+                                    "minRetainedConfigSeq": pulled.min_retained_config_seq,
+                                    "requiresFullRefresh": pulled.requires_full_refresh,
+                                    "hasMore": pulled.has_more,
+                                    "replayedCount": pulled.events.len()
+                                })
+                                .to_string();
+                                let _ = tx.send(WsOutgoingSignal::Text(ack));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(WsOutgoingSignal::Text(
+                                    json!({
+                                        "type": "error",
+                                        "code": e.code,
+                                        "message": e.message
+                                    })
+                                    .to_string(),
+                                ));
+                            }
+                        }
                     }
                     "subscribe" => {
                         let conv_id = parsed
@@ -1351,6 +1492,113 @@ async fn handle_pin_conversation(
         .hub
         .set_conversation_pinned(&ctx, &conversation_id, pinned)?;
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "conversation": conv })))
+}
+
+async fn handle_patch_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let idem = idempotency_key_from(&headers, &obj);
+
+    let title_opt = match obj.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(HubError::invalid_input("title must be a string")),
+    };
+    let reset_title = obj
+        .get("resetTitleToDefault")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let pinned_opt = match obj.get("pinned") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(HubError::invalid_input("pinned must be a boolean")),
+    };
+    let group_mode_opt = match obj.get("groupMode").or_else(|| obj.get("collaborationMode")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(HubError::invalid_input("groupMode must be \"auto\" or \"manual\"")),
+    };
+    let max_turns_opt = match obj.get("maxTurns") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) => Some(n),
+            None => {
+                return Err(HubError::invalid_input(
+                    "maxTurns must be an integer between 1 and 24",
+                ));
+            }
+        },
+    };
+    let expected_cfg_ver = obj.get("expectedConfigVersion").and_then(|v| v.as_u64());
+
+    if title_opt.is_none()
+        && !reset_title
+        && pinned_opt.is_none()
+        && group_mode_opt.is_none()
+        && max_turns_opt.is_none()
+    {
+        return Err(HubError::invalid_input(
+            "At least one of title, resetTitleToDefault, pinned, groupMode, or maxTurns is required",
+        ));
+    }
+
+    let (conv, dup, cfg_seq) = state.hub.update_conversation(
+        &ctx,
+        &conversation_id,
+        title_opt,
+        reset_title,
+        pinned_opt,
+        group_mode_opt,
+        max_turns_opt,
+        expected_cfg_ver,
+        idem.as_deref(),
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "conversation": conv,
+            "configSeq": cfg_seq,
+            "deduplicated": dup
+        }),
+    ))
+}
+
+async fn handle_delete_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let reason = obj.get("reason").and_then(|v| v.as_str());
+    let cfg_seq = state
+        .hub
+        .delete_conversation(&ctx, &conversation_id, reason)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "deleted": true, "configSeq": cfg_seq }),
+    ))
 }
 
 async fn handle_add_participant(
@@ -2023,11 +2271,15 @@ async fn handle_bots_availability(
     let statuses: Vec<Value> = bots
         .iter()
         .map(|b| {
-            let matched_conn = conns.iter().find(|c| {
-                c.provider_id == b.provider_id
-                    && c.account_id == b.route.account_id
-                    && c.bot_id == b.route.bot_id
-            });
+            // Deterministic connector match: prefer non-revoked, then most recently updated
+            let matched_conn = conns
+                .iter()
+                .filter(|c| {
+                    c.provider_id == b.provider_id
+                        && c.account_id == b.route.account_id
+                        && c.bot_id == b.route.bot_id
+                })
+                .max_by_key(|c| (!c.revoked, c.updated_at_ms));
             let av = resolve_hub_bot_availability(b, &nodes, matched_conn, now);
             json!({
                 "routeKey": b.route_key,
@@ -2037,6 +2289,126 @@ async fn handle_bots_availability(
         })
         .collect();
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "bots": statuses })))
+}
+
+async fn handle_patch_bot_metadata(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(route_key): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    assert_no_local_credential_upload(&obj)?;
+    let decoded_key = percent_encoding::percent_decode_str(&route_key)
+        .decode_utf8()
+        .map(|s| s.into_owned())
+        .unwrap_or(route_key);
+    let (bot, cfg_seq) = state
+        .hub
+        .update_bot_directory_metadata(&ctx, &decoded_key, &obj)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "bot": bot, "configSeq": cfg_seq }),
+    ))
+}
+
+async fn handle_list_bot_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let groups = state.hub.list_bot_groups(&ctx);
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "groups": groups })))
+}
+
+async fn handle_create_bot_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let group_id = obj.get("groupId").and_then(|v| v.as_str());
+    let sort_order = obj.get("sortOrder").and_then(|v| v.as_i64()).map(|n| n as i32);
+    let bot_keys = obj.get("botRouteKeys").and_then(|v| v.as_array()).map(|a| {
+        a.iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect()
+    });
+    let (group, cfg_seq) = state
+        .hub
+        .upsert_bot_group(&ctx, group_id, name, sort_order, bot_keys)?;
+    Ok(json_ok(
+        StatusCode::CREATED,
+        json!({ "ok": true, "group": group, "configSeq": cfg_seq }),
+    ))
+}
+
+async fn handle_patch_bot_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(group_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let sort_order = obj.get("sortOrder").and_then(|v| v.as_i64()).map(|n| n as i32);
+    let bot_keys = obj.get("botRouteKeys").and_then(|v| v.as_array()).map(|a| {
+        a.iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect()
+    });
+    let (group, cfg_seq) = state
+        .hub
+        .upsert_bot_group(&ctx, Some(&group_id), name, sort_order, bot_keys)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "group": group, "configSeq": cfg_seq }),
+    ))
+}
+
+async fn handle_delete_bot_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(group_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let cfg_seq = state.hub.delete_bot_group(&ctx, &group_id)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "deleted": true, "configSeq": cfg_seq }),
+    ))
 }
 
 async fn handle_register_bot(
@@ -2498,15 +2870,13 @@ async fn handle_test_connector(
 
     let result = match probe {
         Ok((model_count, fetched_models)) => {
-            let updated = {
-                let mut inner = state.hub.inner.write().unwrap();
-                if let Some(ref fm) = fetched_models {
-                    let _ = inner.vault.save_models_cache(&ctx, &connector_id, fm);
-                }
-                let u = inner.vault.record_test_result(&ctx, &connector_id, true, None)?;
-                let _ = state.hub.storage.save_connectors_vault(&inner.vault.to_snapshot());
-                u
-            };
+            let updated = state.hub.update_connector_test_result(
+                &ctx,
+                &connector_id,
+                true,
+                None,
+                fetched_models.as_deref(),
+            )?;
             CloudConnectorTestResult {
                 ok: true,
                 connector: updated,
@@ -2518,14 +2888,13 @@ async fn handle_test_connector(
         }
         Err(err_msg) => {
             let code = sanitize_upstream_error(&err_msg);
-            let updated = {
-                let mut inner = state.hub.inner.write().unwrap();
-                let u = inner
-                    .vault
-                    .record_test_result(&ctx, &connector_id, false, Some(code.clone()))?;
-                let _ = state.hub.storage.save_connectors_vault(&inner.vault.to_snapshot());
-                u
-            };
+            let updated = state.hub.update_connector_test_result(
+                &ctx,
+                &connector_id,
+                false,
+                Some(code.clone()),
+                None,
+            )?;
             CloudConnectorTestResult {
                 ok: false,
                 connector: updated,
@@ -2663,33 +3032,34 @@ async fn handle_connector_run(
     let bot_id = obj.get("botId").and_then(|v| v.as_str()).unwrap_or("");
     let conn_id_opt = obj.get("connectorId").and_then(|v| v.as_str());
 
-    let (view, mut cfg, secret, sensitive) = {
-        let inner = state.hub.inner.read().unwrap();
-        let cid = if let Some(id) = conn_id_opt {
-            id.to_string()
-        } else {
-            let route = BotRouteTuple {
-                hub_id: state.hub.config.hub_id.clone(),
-                provider_id: provider_id.to_string(),
-                account_id: account_id.to_string(),
-                bot_id: bot_id.to_string(),
-            };
-            inner
-                .vault
-                .find_active_by_route(&ctx.tenant_id, &route)
-                .ok_or_else(|| HubError::not_found("No active Hub cloud connector enrolled"))?
-                .connector_id
-        };
-        let is_cross = account_id != ctx.account_id;
-        inner.vault.open_secret_for_execution(
-            &ctx.tenant_id,
-            &cid,
-            Some(&ctx.actor_id),
-            Some(&ctx.account_id),
-            is_cross,
-            if is_cross { Some(account_id) } else { None },
-        )?
-    };
+    // P0-RS-1: Enforce strict tenant/account/shared-workspace/DIRECTORY/DELEGATE/membership ACL
+    // and capture immutable startup config snapshot atomically.
+    let (view, mut cfg, secret, sensitive, run_config_seq) =
+        state.hub.authorize_and_open_connector_for_run(
+            &ctx,
+            conversation_id,
+            provider_id,
+            account_id,
+            bot_id,
+            conn_id_opt,
+        )?;
+    let startup_sys_sha = cfg
+        .system_instruction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sha256_hex);
+    let applied_config_summary = json!({
+        "configSeq": run_config_seq,
+        "configVersion": view.config_version,
+        "keyVersion": view.key_version,
+        "model": cfg.model,
+        "temperature": cfg.temperature,
+        "thinkingLevel": cfg.thinking_level,
+        "showThinking": cfg.show_thinking,
+        "enableSearchGrounding": cfg.enable_search_grounding,
+        "systemInstructionSha256": startup_sys_sha
+    });
 
     let request_id = obj
         .get("requestId")
@@ -2894,6 +3264,7 @@ async fn handle_connector_run(
         request_id.clone(),
         &ctx,
         conversation_id,
+        &view.connector_id,
         cancel_tx,
         join_handle.abort_handle(),
     );
@@ -2915,6 +3286,12 @@ async fn handle_connector_run(
             return Err(err);
         }
         Err(join_err) if join_err.is_cancelled() => {
+            // If aborted due to in-flight revocation, surface 403 REVOKED (never write back)
+            state.hub.verify_run_writeback_authorized(
+                &ctx,
+                conversation_id,
+                &view.connector_id,
+            )?;
             return Ok(json_ok(
                 StatusCode::OK,
                 json!({
@@ -2930,6 +3307,13 @@ async fn handle_connector_run(
             return Err(HubError::internal("Connector run task terminated unexpectedly"));
         }
     };
+
+    // P1-3: Re-verify connector/device/membership before second-hop loopback or message writeback
+    state.hub.verify_run_writeback_authorized(
+        &ctx,
+        conversation_id,
+        &view.connector_id,
+    )?;
 
     // Single-hop structured friend-DM loopback when heuristic did not pre-trigger
     // and Bot A explicitly emitted a `[[BOTARK_FRIEND_DM]]` directive for authorized friends
@@ -3081,6 +3465,14 @@ async fn handle_connector_run(
         completion_meta["autonomousFriendCollaboration"] = fdm.clone();
     }
 
+    // P1-3: Final pre-writeback authorization check (after any loopback pass) so revoked
+    // connectors/devices/memberships NEVER write assistant messages back into the conversation.
+    state.hub.verify_run_writeback_authorized(
+        &ctx,
+        conversation_id,
+        &view.connector_id,
+    )?;
+
     let (msg, _, _) = state.hub.post_bot_message(
         &ctx,
         conversation_id,
@@ -3133,7 +3525,8 @@ async fn handle_connector_run(
         ],
         "messageId": msg.message_id,
         "finalText": final_text,
-        "state": "completed"
+        "state": "completed",
+        "appliedConfig": applied_config_summary
     });
     if let Some(ref m) = outcome.model {
         resp_json["model"] = json!(m);
@@ -3365,8 +3758,12 @@ async fn handle_friends_relationships_patch(
     })?;
     let updated =
         state
-            .delegation
+            .hub
             .set_friend_pair_isolation(&ctx, &caller_route, &target_route, isolated)?;
+    // Keep DelegationEngine in-memory cache synchronized for backward compatibility
+    let _ = state
+        .delegation
+        .set_friend_pair_isolation(&ctx, &caller_route, &target_route, isolated);
     let mut payload = updated;
     if let Some(m) = payload.as_object_mut() {
         m.insert("ok".into(), Value::Bool(true));
@@ -3767,10 +4164,14 @@ async fn handle_fallback(
                     let mime = mime_guess::from_path(&file_path)
                         .first_or_octet_stream()
                         .to_string();
-                    let is_html = file_path
+                    let is_no_store_asset = file_path
                         .extension()
                         .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("html"));
+                        .is_some_and(|e| e.eq_ignore_ascii_case("html"))
+                        || file_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case("build-info.json"));
                     let mut resp = if method == Method::HEAD {
                         Response::builder()
                             .status(StatusCode::OK)
@@ -3788,7 +4189,7 @@ async fn handle_fallback(
                     }
                     h.insert(
                         header::CACHE_CONTROL,
-                        HeaderValue::from_static(if is_html {
+                        HeaderValue::from_static(if is_no_store_asset {
                             "no-store"
                         } else {
                             "public, max-age=300"

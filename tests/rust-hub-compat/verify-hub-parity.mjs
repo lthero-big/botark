@@ -241,7 +241,13 @@ async function main() {
       assert.equal(h1.body.wsPath, '/api/hub/v1/ws')
       assert.equal(typeof h1.body.serverTimeMs, 'number')
       assert.equal(h1.body.auth?.enabled, true)
-      assert.ok(h1.body.stats && typeof h1.body.stats.deviceCount === 'number')
+      if (h1.body.runtime === 'rust') {
+        assert.equal('stats' in h1.body, false, 'unauthenticated Rust /health must not leak stats')
+        assert.ok(typeof h1.body.builtAt === 'string' && h1.body.builtAt.length > 0, 'missing builtAt')
+        assert.ok(typeof h1.body.updatedAt === 'string' && h1.body.updatedAt.length > 0, 'missing updatedAt')
+      } else {
+        assert.ok(h1.body.stats && typeof h1.body.stats.deviceCount === 'number')
+      }
 
       const h2 = await httpJson(`${cfg.hubUrl}/api/hub/v1/health?clientVersion=0.27.0`)
       assert.equal(h2.status, 200)
@@ -280,6 +286,14 @@ async function main() {
       assert.equal(me.status, 200)
       assert.equal(me.body.user?.username, cfg.username)
       assert.equal(me.body.currentDevice?.deviceId, state.mainLogin.device.deviceId)
+
+      // Authenticated /api/hub/v1/stats (Rust-First P1-4 moved stats off unauth /health)
+      const statsRes = await httpJson(`${cfg.hubUrl}/api/hub/v1/stats`, {
+        headers: { Authorization: `Bearer ${state.mainLogin.accessToken}` }
+      })
+      if (statsRes.status === 200) {
+        assert.equal(typeof statsRes.body.stats?.deviceCount, 'number')
+      }
 
       // Temp device for refresh rotation + logout verification
       const tempLogin = await httpJson(`${cfg.hubUrl}/api/hub/v1/auth/login`, {
@@ -1378,7 +1392,22 @@ async function main() {
         if (cfg.masterKey) {
           const secRaw = readFileSync(join(cfg.dataDir, 'security-state.json'), 'utf8')
           const secPlain = decryptEnvelope(secRaw, Buffer.from(cfg.masterKey, 'base64url'))
-          const allowedActions = new Set(ALLOWED_AUDIT_ACTIONS)
+          const allowedActions = new Set([
+            ...ALLOWED_AUDIT_ACTIONS,
+            // Rust-First Stage 2/3 strictly allowlisted audit actions (RHEA-678 / RHEA-679)
+            'attachment.uploaded',
+            'attachment.read',
+            'workspace.op_authorized',
+            'workspace.op_denied',
+            'connector.enrolled',
+            'connector.updated',
+            'connector.tested',
+            'connector.revoked',
+            'conversation.updated',
+            'conversation.deleted',
+            'friends.updated',
+            'bot_group.updated'
+          ])
           const allowedReasons = new Set(ALLOWED_AUDIT_REASONS)
           const auditJson = JSON.stringify(secPlain.auditLog)
           for (const s of ['sk-1234567890abcdefghijklmnop', 'SAPISID=', cfg.password, state.synthApiKey]) {

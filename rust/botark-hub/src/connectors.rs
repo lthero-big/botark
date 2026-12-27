@@ -7,12 +7,13 @@ use crate::crypto::{
 };
 use crate::error::{HubError, HubResult};
 use crate::models::{
-    BotRouteTuple, CloudConnectorNonSecretConfig, CloudConnectorPublicView,
+    BotAvatarConfig, BotRouteTuple, CloudConnectorNonSecretConfig, CloudConnectorPublicView,
     CloudConnectorSecretPayload, GeminiModel, RequestContext, StoredConnectorRecord,
     VaultSnapshotFile,
 };
 use crate::security::{
-    assert_safe_outbound_endpoint_dns, is_valid_connector_id, validate_connector_endpoint_url,
+    assert_no_secrets, assert_safe_outbound_endpoint_dns, is_valid_connector_id,
+    validate_connector_endpoint_url,
 };
 use base64::Engine;
 use http::StatusCode;
@@ -133,6 +134,9 @@ pub struct EnrollConnectorInput {
     pub show_thinking: Option<bool>,
     pub thinking_level: Option<String>,
     pub models: Option<Value>,
+    pub avatar: Option<Value>,
+    pub role: Option<String>,
+    pub group_id: Option<String>,
     pub loopback_endpoint_override: Option<String>,
 }
 
@@ -157,6 +161,10 @@ pub struct UpdateConnectorConfigInput {
     pub show_thinking: Option<bool>,
     pub thinking_level: Option<Value>,
     pub models: Option<Value>,
+    pub avatar: Option<Value>,
+    pub role: Option<Value>,
+    pub group_id: Option<Value>,
+    pub expected_config_version: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -873,6 +881,109 @@ fn is_valid_model_name(model: &str) -> bool {
     re.is_match(model) && model != "." && model != ".."
 }
 
+/// Validates structured Bot avatar metadata strictly as plain-text / allowlisted tokens
+/// (zero HTML/XSS, zero `javascript:` URLs, zero secret leakage).
+pub fn parse_and_validate_bot_avatar(raw: &Value) -> HubResult<Option<BotAvatarConfig>> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        assert_no_secrets(trimmed, None)?;
+        if trimmed.contains('<') || trimmed.contains('>') || trimmed.to_ascii_lowercase().contains("javascript:") {
+            return Err(HubError::invalid_input("Avatar value contains forbidden characters"));
+        }
+        return Ok(Some(BotAvatarConfig {
+            kind: "emoji".to_string(),
+            value: trimmed.chars().take(64).collect(),
+            color: None,
+        }));
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| HubError::invalid_input("avatar must be an object, string, or null"))?;
+    let kind = obj
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("preset")
+        .to_ascii_lowercase();
+    if !matches!(
+        kind.as_str(),
+        "preset" | "emoji" | "initials" | "color" | "attachment"
+    ) {
+        return Err(HubError::invalid_input(
+            "avatar.kind must be preset|emoji|initials|color|attachment",
+        ));
+    }
+    let value = obj
+        .get("value")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if value.is_empty() || value.len() > 128 {
+        return Err(HubError::invalid_input(
+            "avatar.value must be 1-128 characters",
+        ));
+    }
+    assert_no_secrets(value, None)?;
+    if value.contains('<')
+        || value.contains('>')
+        || value.to_ascii_lowercase().contains("javascript:")
+        || value.to_ascii_lowercase().contains("data:text/html")
+    {
+        return Err(HubError::invalid_input(
+            "avatar.value contains forbidden characters",
+        ));
+    }
+    let color = match obj.get("color") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) => {
+            let trimmed = c.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                assert_no_secrets(trimmed, None)?;
+                if trimmed.len() > 32 || trimmed.contains('<') || trimmed.contains('>') {
+                    return Err(HubError::invalid_input("Invalid avatar.color"));
+                }
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return Err(HubError::invalid_input("avatar.color must be a string")),
+    };
+    Ok(Some(BotAvatarConfig {
+        kind,
+        value: value.to_string(),
+        color,
+    }))
+}
+
+fn reject_secrets_inside_config_map(cfg_map: &serde_json::Map<String, Value>) -> HubResult<()> {
+    for forbidden in [
+        "apiKey",
+        "token",
+        "secret",
+        "cookie",
+        "cookies",
+        "password",
+        "privateKey",
+        "accessToken",
+        "refreshToken",
+    ] {
+        if cfg_map.contains_key(forbidden) {
+            return Err(HubError::invalid_input(format!(
+                "Sensitive credential field `{}` must never be placed inside `config`",
+                forbidden
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn is_thinking_capable_gemini_model(id: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"^gemini-(2\.5|3[.-]|4[.-])").unwrap());
@@ -1054,6 +1165,7 @@ impl ConnectorVaultState {
             revoked_at_ms: rec.revoked_at_ms,
             idempotency_key: rec.idempotency_key.clone(),
             key_version: rec.key_version,
+            config_version: rec.config_version,
             key_fingerprint: rec.key_fingerprint.clone(),
             has_credential: !rec.revoked && rec.sealed_secret.is_some(),
             config: public_cfg,
@@ -1172,11 +1284,7 @@ impl ConnectorVaultState {
 
         // Reject sensitive fields placed accidentally inside `config`
         if let Some(Value::Object(cfg_map)) = &input.config {
-            if cfg_map.contains_key("apiKey") || cfg_map.contains_key("token") {
-                return Err(HubError::invalid_input(
-                    "Sensitive credentials (apiKey/token) must be placed in `secret`, never inside `config`",
-                ));
-            }
+            reject_secrets_inside_config_map(cfg_map)?;
         }
 
         let secret_obj = input.secret.as_ref().and_then(|v| v.as_object());
@@ -1219,6 +1327,12 @@ impl ConnectorVaultState {
             .and_then(|m| m.get("models"))
             .cloned()
             .or_else(|| input.models.clone());
+        let resolved_avatar = config_obj
+            .and_then(|m| m.get("avatar"))
+            .cloned()
+            .or_else(|| input.avatar.clone());
+        let resolved_role = str_from(config_obj, "role").or_else(|| input.role.clone());
+        let resolved_group_id = str_from(config_obj, "groupId").or_else(|| input.group_id.clone());
         let resolved_loopback_override = str_from(config_obj, "loopbackEndpointOverride")
             .or_else(|| input.loopback_endpoint_override.clone());
 
@@ -1265,8 +1379,42 @@ impl ConnectorVaultState {
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{} ({})", catalog.display_name, bot_id));
         let alias: String = alias_raw.chars().take(80).collect();
+        // P0-RS-2: Enforce SecretGuard on ALL non-secret fields before mutating Vault
+        assert_no_secrets(&alias, None)?;
+        if let Some(ref si) = resolved_sys_instr {
+            if !si.trim().is_empty() {
+                assert_no_secrets(si, None)?;
+            }
+        }
+        if let Some(ref m) = resolved_model {
+            if !m.trim().is_empty() {
+                assert_no_secrets(m, None)?;
+            }
+        }
+        if let Some(ref aid) = resolved_agent_id {
+            if !aid.trim().is_empty() {
+                assert_no_secrets(aid, None)?;
+            }
+        }
 
         let mut config = CloudConnectorNonSecretConfig::default();
+        if let Some(ref av) = resolved_avatar {
+            config.avatar = parse_and_validate_bot_avatar(av)?;
+        }
+        if let Some(ref r) = resolved_role {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() {
+                assert_no_secrets(trimmed, None)?;
+                config.role = Some(trimmed.chars().take(120).collect());
+            }
+        }
+        if let Some(ref gid) = resolved_group_id {
+            let trimmed = gid.trim();
+            if !trimmed.is_empty() {
+                assert_no_secrets(trimmed, None)?;
+                config.group_id = Some(trimmed.chars().take(128).collect());
+            }
+        }
         let (locality, binding, secret_payload, secret_for_fp) = if catalog.tier == "T1" {
             let api_key = validate_secret_material(
                 resolved_api_key.as_deref(),
@@ -1459,6 +1607,17 @@ impl ConnectorVaultState {
             if let Some(m) = resolved_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 config.model = Some(m.chars().take(128).collect());
             }
+            if let Some(t) = resolved_temp {
+                if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+                    return Err(HubError::invalid_input("temperature must be between 0 and 2"));
+                }
+                config.temperature = Some(t);
+            }
+            if let Some(ref si) = resolved_sys_instr {
+                if !si.trim().is_empty() {
+                    config.system_instruction = Some(si.trim().chars().take(8192).collect());
+                }
+            }
             let tok = validate_secret_material(
                 resolved_token.as_deref().or(resolved_api_key.as_deref()),
                 &format!("{} gateway token", catalog.provider_id),
@@ -1506,6 +1665,7 @@ impl ConnectorVaultState {
             idempotency_key: idem_key,
             key_version: 1,
             revocation_version: 0,
+            config_version: 1,
             key_fingerprint: sha256_hex(&secret_for_fp)[..16].to_string(),
             config,
             sealed_secret: Some(sealed),
@@ -1763,13 +1923,20 @@ impl ConnectorVaultState {
                 StatusCode::FORBIDDEN,
             ));
         }
-
-        if let Some(Value::Object(cfg_map)) = &input.config {
-            if cfg_map.contains_key("apiKey") || cfg_map.contains_key("token") {
-                return Err(HubError::invalid_input(
-                    "Sensitive credentials (apiKey/token) must be placed in `secret`, never inside `config`",
+        if let Some(exp) = input.expected_config_version {
+            if rec.config_version != exp {
+                return Err(HubError::conflict(
+                    "VERSION_CONFLICT",
+                    format!(
+                        "Connector configVersion mismatch (expected {}, current {})",
+                        exp, rec.config_version
+                    ),
                 ));
             }
+        }
+
+        if let Some(Value::Object(cfg_map)) = &input.config {
+            reject_secrets_inside_config_map(cfg_map)?;
         }
 
         let secret_obj = input.secret.as_ref().and_then(|v| v.as_object());
@@ -1825,9 +1992,80 @@ impl ConnectorVaultState {
             .and_then(|m| m.get("models"))
             .cloned()
             .or_else(|| input.models.clone());
+        let resolved_avatar = config_obj
+            .and_then(|m| m.get("avatar"))
+            .cloned()
+            .or_else(|| input.avatar.clone());
+        let resolved_role = config_obj
+            .and_then(|m| m.get("role"))
+            .cloned()
+            .or_else(|| input.role.clone());
+        let resolved_group_id = config_obj
+            .and_then(|m| m.get("groupId"))
+            .cloned()
+            .or_else(|| input.group_id.clone());
         let resolved_alias = input.alias.as_deref().or(input.display_name.as_deref());
 
+        // P0-RS-2: Validate ALL non-secret fields with SecretGuard BEFORE mutating Vault record
+        if let Some(alias_raw) = resolved_alias {
+            let clean = alias_raw.trim();
+            if clean.is_empty() {
+                return Err(HubError::invalid_input(
+                    "displayName/alias must not be empty",
+                ));
+            }
+            assert_no_secrets(clean, None)?;
+        }
+        if let Some(ref si) = resolved_sys_instr {
+            if !si.trim().is_empty() {
+                assert_no_secrets(si, None)?;
+            }
+        }
+        if let Some(ref m) = resolved_model {
+            if !m.trim().is_empty() {
+                assert_no_secrets(m, None)?;
+            }
+        }
+        if let Some(ref aid) = resolved_agent_id {
+            if !aid.trim().is_empty() {
+                assert_no_secrets(aid, None)?;
+            }
+        }
+
         let mut next_config = rec.config.clone();
+        if let Some(ref av) = resolved_avatar {
+            next_config.avatar = parse_and_validate_bot_avatar(av)?;
+        }
+        if let Some(ref rv) = resolved_role {
+            if rv.is_null() {
+                next_config.role = None;
+            } else if let Some(s) = rv.as_str() {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    next_config.role = None;
+                } else {
+                    assert_no_secrets(trimmed, None)?;
+                    next_config.role = Some(trimmed.chars().take(120).collect());
+                }
+            } else {
+                return Err(HubError::invalid_input("role must be a string or null"));
+            }
+        }
+        if let Some(ref gv) = resolved_group_id {
+            if gv.is_null() {
+                next_config.group_id = None;
+            } else if let Some(s) = gv.as_str() {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    next_config.group_id = None;
+                } else {
+                    assert_no_secrets(trimmed, None)?;
+                    next_config.group_id = Some(trimmed.chars().take(128).collect());
+                }
+            } else {
+                return Err(HubError::invalid_input("groupId must be a string or null"));
+            }
+        }
         let mut rotated_secret: Option<CloudConnectorSecretPayload> = None;
         let mut rotated_fp: Option<String> = None;
 
@@ -2054,6 +2292,30 @@ impl ConnectorVaultState {
                     Some(clean.chars().take(128).collect())
                 };
             }
+            if let Some(ref tv) = resolved_temp {
+                if tv.is_null() {
+                    next_config.temperature = None;
+                } else if let Some(n) = tv.as_f64() {
+                    if !n.is_finite() || !(0.0..=2.0).contains(&n) {
+                        return Err(HubError::invalid_input(
+                            "temperature must be between 0 and 2",
+                        ));
+                    }
+                    next_config.temperature = Some(n);
+                } else {
+                    return Err(HubError::invalid_input(
+                        "temperature must be a number between 0 and 2 or null",
+                    ));
+                }
+            }
+            if let Some(ref si) = resolved_sys_instr {
+                let trimmed = si.trim();
+                if trimmed.is_empty() {
+                    next_config.system_instruction = None;
+                } else {
+                    next_config.system_instruction = Some(trimmed.chars().take(8192).collect());
+                }
+            }
         }
 
         if let Some(alias_raw) = resolved_alias {
@@ -2067,6 +2329,7 @@ impl ConnectorVaultState {
         }
 
         rec.config = next_config;
+        rec.config_version = rec.config_version.saturating_add(1);
         if let (Some(secret_payload), Some(fp)) = (rotated_secret, rotated_fp) {
             rec.key_version += 1;
             rec.key_fingerprint = fp;
@@ -3050,15 +3313,34 @@ pub async fn invoke_connector_upstream_multimodal(
                     assert_safe_outbound_endpoint_dns(base, allow_loopback, "Hermes gatewayUrl")
                         .await?;
                     let m = config.model.as_deref().unwrap_or("hermes-agent");
+                    let mut msgs = Vec::new();
+                    if !isolated_run {
+                        if let Some(ref si) = config.system_instruction {
+                            if !si.trim().is_empty() {
+                                msgs.push(json!({ "role": "system", "content": si.trim() }));
+                            }
+                        }
+                        for (role, content) in history_turns {
+                            msgs.push(json!({
+                                "role": if role == "assistant" { "assistant" } else { "user" },
+                                "content": content
+                            }));
+                        }
+                    }
                     let user_content = build_openai_user_content("hermes", prompt, attachments)?;
+                    msgs.push(json!({ "role": "user", "content": user_content }));
+                    let mut req_body = json!({
+                        "model": m,
+                        "messages": msgs,
+                        "stream": false
+                    });
+                    if let Some(t) = config.temperature {
+                        req_body["temperature"] = json!(t);
+                    }
                     (
                         format!("{}/v1/chat/completions", base),
                         secret.token.as_deref().unwrap_or(""),
-                        json!({
-                            "model": m,
-                            "messages": [{ "role": "user", "content": user_content }],
-                            "stream": false
-                        }),
+                        req_body,
                         Some(m.to_string()),
                     )
                 }

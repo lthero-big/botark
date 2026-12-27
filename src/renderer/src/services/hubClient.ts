@@ -1654,8 +1654,39 @@ export async function fetchHubDelegations(auth: HubAuthParams): Promise<HubDeleg
   return res.delegations ?? []
 }
 
+export interface HubConfigEventsPullResult {
+  readonly ok: boolean
+  readonly latestConfigSeq: number
+  readonly minRetainedConfigSeq: number
+  readonly requiresFullRefresh: boolean
+  readonly hasMore: boolean
+  readonly events: readonly HubProjectedEvent[]
+}
+
+export async function fetchHubConfigEvents(
+  auth: HubAuthParams,
+  afterConfigSeq: number,
+  limit?: number
+): Promise<HubConfigEventsPullResult> {
+  const params = new URLSearchParams({ afterConfigSeq: String(Math.max(0, afterConfigSeq)) })
+  if (typeof limit === 'number' && limit > 0) {
+    params.set('limit', String(limit))
+  }
+  return requestJson<HubConfigEventsPullResult>(
+    `${auth.endpointUrl}/api/hub/v1/config/events?${params.toString()}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+}
+
 export interface LiveHubWsHandle {
   readonly subscribe: (conversationId: string, afterCursor?: string) => void
+  readonly syncConfig: (afterConfigSeq: number) => void
   readonly sendMessage: (input: {
     readonly conversationId: string
     readonly text: string
@@ -1673,6 +1704,7 @@ export function connectHubWebSocket(options: {
   readonly conversationId?: string
   readonly afterCursor?: string
   readonly onReady?: (frame: Record<string, unknown>) => void
+  readonly onConfigSynced?: (frame: Record<string, unknown>) => void
   readonly onSubscribed?: (frame: Record<string, unknown>) => void
   readonly onEvent?: (frame: {
     readonly kind: 'event' | 'patch'
@@ -1709,6 +1741,8 @@ export function connectHubWebSocket(options: {
     const type = typeof frame['type'] === 'string' ? frame['type'] : ''
     if (type === 'ws.ready') {
       options.onReady?.(frame)
+    } else if (type === 'config.synced') {
+      options.onConfigSynced?.(frame)
     } else if (type === 'subscribed') {
       options.onSubscribed?.(frame)
     } else if (type === 'event') {
@@ -1725,7 +1759,8 @@ export function connectHubWebSocket(options: {
       if (!revokedNotified) {
         revokedNotified = true
         const reason = String(frame['reason'] ?? frame['code'] ?? 'device_revoked')
-        const closeCode = reason === 'membership_revoked' ? 4403 : 4401
+        const closeCode =
+          reason === 'membership_revoked' || reason === 'account_isolated' ? 4403 : 4401
         options.onRevoked?.({
           code: closeCode,
           reason,
@@ -1763,6 +1798,11 @@ export function connectHubWebSocket(options: {
         type: 'subscribe',
         conversationId,
         ...(afterCursor ? { afterCursor } : {})
+      }),
+    syncConfig: (afterConfigSeq) =>
+      sendJson({
+        type: 'config.sync',
+        afterConfigSeq: Math.max(0, afterConfigSeq)
       }),
     sendMessage: (input) =>
       sendJson({

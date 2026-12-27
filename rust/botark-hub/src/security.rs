@@ -422,6 +422,14 @@ fn secret_text_patterns() -> &'static [SecretPattern] {
                 regex: Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").unwrap(),
             },
             SecretPattern {
+                rule: "google-api-key",
+                regex: Regex::new(r"\bAIza[0-9A-Za-z_-]{20,}\b").unwrap(),
+            },
+            SecretPattern {
+                rule: "aws-access-key",
+                regex: Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+            },
+            SecretPattern {
                 rule: "github-token",
                 regex: Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap(),
             },
@@ -436,7 +444,7 @@ fn secret_text_patterns() -> &'static [SecretPattern] {
             },
             SecretPattern {
                 rule: "google-auth-cookie",
-                regex: Regex::new(r"\b(?:SAPISID|__Secure-1PSID|__Secure-3PSID|SIDCC)=[^\s;]{8,}")
+                regex: Regex::new(r"\b(?:SAPISID|__Secure-1PSID|__Secure-3PSID|SIDCC|OSID)=[^\s;]{8,}")
                     .unwrap(),
             },
             SecretPattern {

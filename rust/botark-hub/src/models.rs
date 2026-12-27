@@ -552,6 +552,12 @@ pub struct HubConversation {
     pub conversation_id: String,
     pub kind: String,
     pub title: String,
+    #[serde(default)]
+    pub title_customized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_bot_route: Option<BotRouteTuple>,
+    #[serde(default)]
+    pub config_version: u64,
     pub created_by: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -1004,6 +1010,16 @@ pub struct LightweightConversationPreview {
     pub conversation_id: String,
     pub kind: String,
     pub title: String,
+    #[serde(default)]
+    pub title_customized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_bot_route: Option<BotRouteTuple>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub config_version: u64,
     pub last_visible_seq: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_message_preview: Option<String>,
@@ -1083,6 +1099,68 @@ pub struct AccountCollaborationImpact {
     pub credentials_isolated: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BotAvatarConfig {
+    pub kind: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotGroupRecord {
+    pub group_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub bot_route_keys: Vec<String>,
+    #[serde(default)]
+    pub config_version: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSyncEventRecord {
+    pub event_id: String,
+    pub config_seq: u64,
+    pub tenant_id: String,
+    pub owner_account_id: String,
+    /// Audience visibility: `"account_only"`, `"collaborators"`, or `"conversation_participants"`.
+    pub audience_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub domain: String,
+    pub event_type: String,
+    pub entity_key: String,
+    pub entity_version: u64,
+    pub actor_id: String,
+    pub source_device_id: String,
+    pub occurred_at_ms: i64,
+    /// Strict allowlisted non-secret payload for the owner account (or conversation participants).
+    #[serde(default)]
+    pub payload: serde_json::Map<String, Value>,
+    /// Optional stripped payload for cross-account collaborators (no private config fields).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaborator_payload: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSyncPullResult {
+    pub latest_config_seq: u64,
+    pub min_retained_config_seq: u64,
+    pub requires_full_refresh: bool,
+    pub has_more: bool,
+    pub events: Vec<ProjectedHubEvent>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubBotDirectoryItem {
@@ -1090,6 +1168,14 @@ pub struct HubBotDirectoryItem {
     pub route_key: String,
     pub tenant_id: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<BotAvatarConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub config_version: u64,
     pub account_alias: String,
     pub provider_id: String,
     pub collaboration_mode: String,
@@ -1445,6 +1531,16 @@ pub struct EventLogSnapshot {
     pub latest_log_seq: u64,
     pub min_retained_log_seq: u64,
     #[serde(default)]
+    pub config_seq: u64,
+    #[serde(default)]
+    pub min_retained_config_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_events: Vec<ConfigSyncEventRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolated_friend_pairs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_groups: Vec<BotGroupRecord>,
+    #[serde(default)]
     pub conversations: Vec<HubConversation>,
     #[serde(default)]
     pub min_retained_seq_by_conversation: HashMap<String, u64>,
@@ -1480,6 +1576,11 @@ impl Default for EventLogSnapshot {
             schema_version: 1,
             latest_log_seq: 0,
             min_retained_log_seq: 0,
+            config_seq: 0,
+            min_retained_config_seq: 0,
+            config_events: Vec::new(),
+            isolated_friend_pairs: Vec::new(),
+            bot_groups: Vec::new(),
             conversations: Vec::new(),
             min_retained_seq_by_conversation: HashMap::new(),
             messages_by_conversation: HashMap::new(),
@@ -1537,6 +1638,12 @@ pub struct CloudConnectorNonSecretConfig {
     pub thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<GeminiModel>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<BotAvatarConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loopback_endpoint_override: Option<String>,
 }
@@ -1584,6 +1691,8 @@ pub struct StoredConnectorRecord {
     pub idempotency_key: Option<String>,
     pub key_version: u32,
     pub revocation_version: u32,
+    #[serde(default)]
+    pub config_version: u64,
     pub key_fingerprint: String,
     #[serde(default)]
     pub config: CloudConnectorNonSecretConfig,
@@ -1640,6 +1749,8 @@ pub struct CloudConnectorPublicView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
     pub key_version: u32,
+    #[serde(default)]
+    pub config_version: u64,
     pub key_fingerprint: String,
     pub has_credential: bool,
     pub config: CloudConnectorNonSecretConfig,

@@ -391,7 +391,7 @@ impl DelegationEngine {
                 &ctx.tenant_id,
                 &caller_key,
                 &bot.route_key,
-            ));
+            )) || hub.is_friend_pair_isolated(&ctx.tenant_id, &caller_key, &bot.route_key);
             let relationship = if is_same {
                 "same_account"
             } else if granted_keys.contains(&bot.route_key) {
@@ -1040,7 +1040,8 @@ impl DelegationEngine {
                 &ctx.tenant_id,
                 &caller_key,
                 &bot.route_key,
-            )) {
+            )) || hub.is_friend_pair_isolated(&ctx.tenant_id, &caller_key, &bot.route_key)
+            {
                 continue;
             }
             if only_online && bot.online_status != "online" {
@@ -1352,6 +1353,10 @@ impl DelegationEngine {
             let appr_id = t_in.approval_id.clone();
             let task_copy = initial_task.clone();
             let is_pair_isolated = self.is_friend_pair_isolated(
+                &ctx.tenant_id,
+                &caller_route.route_key(),
+                &task_copy.target_route_key,
+            ) || hub.is_friend_pair_isolated(
                 &ctx.tenant_id,
                 &caller_route.route_key(),
                 &task_copy.target_route_key,

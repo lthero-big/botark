@@ -348,6 +348,12 @@ async fn run_serve(
 
     let build_commit = env_or(&file_env, "BOTARK_BUILD_COMMIT")
         .unwrap_or_else(|| option_env!("BOTARK_BUILD_COMMIT").unwrap_or("rust-dev").to_string());
+    let built_at = env_or(&file_env, "BOTARK_BUILT_AT").unwrap_or_else(|| {
+        option_env!("BOTARK_BUILT_AT")
+            .unwrap_or("1970-01-01T00:00:00Z")
+            .to_string()
+    });
+    let updated_at = env_or(&file_env, "BOTARK_HUB_UPDATED_AT").unwrap_or_else(|| built_at.clone());
     let access_ttl_ms = env_or(&file_env, "BOTARK_HUB_ACCESS_TTL_MS")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(DEFAULT_ACCESS_TTL_MS)
@@ -376,6 +382,8 @@ async fn run_serve(
         bootstrap_token,
         master_key_base64url: master_key,
         build_commit: build_commit.clone(),
+        built_at,
+        updated_at,
         deployment_mode: env_or(&file_env, "BOTARK_DEPLOYMENT_MODE")
             .unwrap_or_else(|| "152_isolated_rust_hub_lab".to_string()),
         access_ttl_ms,
