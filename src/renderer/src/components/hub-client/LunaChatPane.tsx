@@ -111,7 +111,12 @@ import {
   setPersistedComposerDraft
 } from '@/lib/webBuildUpdate'
 import { normalizeMentionName } from '@/rooms/model'
-import type { HubAuthParams, HubDelegationView, HubMessageView } from '@/services/hubClient'
+import {
+  fetchHubAttachmentBlob,
+  type HubAuthParams,
+  type HubDelegationView,
+  type HubMessageView
+} from '@/services/hubClient'
 import {
   useHubConnectionStore,
   type ActiveHubBotRun
@@ -126,6 +131,14 @@ import {
   useHubConversationPrefsVersion
 } from '@/components/sidebar/BotList'
 import { BotAvailabilityBadge } from './BotAvailabilityBadge'
+import {
+  CollabAttachmentSelector,
+  CollabMediaDeliveryBadges,
+  evaluateCollabAttachmentTargetSupport,
+  resolveCollabMediaPresentation,
+  type CollabAttachmentCandidate,
+  type FetchCollabMediaBlobFn
+} from './CollabMediaAttachments'
 import {
   ActiveCollabRunsStrip,
   CollabHistoryDrawer,
@@ -429,9 +442,23 @@ export function LunaChatPane({
     return {
       endpointUrl: profile.endpointUrl,
       accessToken: session.accessToken,
-      clockOffsetMs: profile.clockOffsetMs
+      clockOffsetMs: profile.clockOffsetMs,
+      ...(profile.hubId ? { hubId: profile.hubId } : {}),
+      ...(session.accountId ? { accountId: session.accountId } : {})
     }
-  }, [profile?.endpointUrl, profile?.clockOffsetMs, session?.accessToken])
+  }, [profile?.endpointUrl, profile?.clockOffsetMs, profile?.hubId, session?.accessToken, session?.accountId])
+
+  const handleFetchCollabMediaBlob = useMemo<FetchCollabMediaBlobFn | undefined>(() => {
+    if (!activeAuth) return undefined
+    return ({ conversationId, attachmentId }) =>
+      fetchHubAttachmentBlob(activeAuth, conversationId, attachmentId)
+  }, [activeAuth])
+
+  const [collabSelectorOpen, setCollabSelectorOpen] = useState(false)
+  const [collabTargetRouteKey, setCollabTargetRouteKey] = useState('')
+  const [collabAuthorizedAttachmentIds, setCollabAuthorizedAttachmentIds] = useState<
+    string[] | null
+  >(null)
 
   const contextInspectorOpen = useUnifiedSurfaceStore((s) => s.contextInspectorOpen)
   const setContextInspectorOpen = useUnifiedSurfaceStore((s) => s.setContextInspectorOpen)
@@ -1101,6 +1128,126 @@ export function LunaChatPane({
     draftKey ?? undefined
   )
 
+  const primaryBotParticipant = conversationBots[0]
+  const primaryPlatformId: PlatformId = isKnownPlatformId(primaryBotParticipant?.route?.providerId)
+    ? primaryBotParticipant.route.providerId
+    : isKnownPlatformId(primaryBotParticipant?.platformId)
+      ? primaryBotParticipant.platformId
+      : 'grok'
+  const readyDraftAttachments = useMemo(
+    () =>
+      draftAttachments.filter(
+        (a): a is HubDraftAttachment & { uploaded: NonNullable<HubDraftAttachment['uploaded']> } =>
+          a.status === 'ready' && Boolean(a.uploaded)
+      ),
+    [draftAttachments]
+  )
+
+  const collabAttachmentCandidates = useMemo<CollabAttachmentCandidate[]>(
+    () =>
+      readyDraftAttachments.map((att) => ({
+        attachmentId: att.uploaded.attachmentId,
+        name: att.name,
+        mimeType: att.uploaded.sniffedMimeType || att.mimeType,
+        sizeBytes: att.uploaded.sizeBytes ?? att.sizeBytes,
+        width: att.width,
+        height: att.height,
+        status: 'staged'
+      })),
+    [readyDraftAttachments]
+  )
+
+  const collabTargetChoices = useMemo(() => {
+    const seen = new Set<string>()
+    const list: Array<{
+      readonly routeKey: string
+      readonly displayName: string
+      readonly providerId: string
+    }> = []
+    const addChoice = (routeKey: string, displayName: string, providerId: string) => {
+      if (!routeKey || seen.has(routeKey)) return
+      seen.add(routeKey)
+      list.push({ routeKey, displayName, providerId })
+    }
+    for (const r of selectedMentions) {
+      const rk = buildBotRouteKey(r)
+      const p = conversationBots.find((b) => b.route && buildBotRouteKey(b.route) === rk)
+      addChoice(rk, p?.displayName ?? r.botId, r.providerId)
+    }
+    if (primaryBotParticipant?.route) {
+      addChoice(
+        buildBotRouteKey(primaryBotParticipant.route),
+        primaryBotParticipant.displayName,
+        primaryBotParticipant.route.providerId
+      )
+    }
+    for (const bot of scoped?.bots ?? []) {
+      addChoice(bot.routeKey, bot.displayName, bot.providerId)
+    }
+    return list
+  }, [selectedMentions, conversationBots, primaryBotParticipant, scoped?.bots])
+
+  const effectiveCollabTarget = useMemo(() => {
+    if (collabTargetRouteKey) {
+      const chosen = collabTargetChoices.find((c) => c.routeKey === collabTargetRouteKey)
+      if (chosen) return chosen
+    }
+    if (collabTargetChoices[0]) return collabTargetChoices[0]
+    return {
+      routeKey: '',
+      displayName: promptSlashTitle || '目标好友',
+      providerId: primaryPlatformId
+    }
+  }, [collabTargetRouteKey, collabTargetChoices, promptSlashTitle, primaryPlatformId])
+
+  const effectiveTargetRelayCaps = useMemo(() => {
+    if (!effectiveCollabTarget.routeKey || !scoped?.nodes?.length) return null
+    const matched = scoped.nodes.find((n) =>
+      n.exposedBotKeys.includes(effectiveCollabTarget.routeKey)
+    )
+    return matched?.relayMediaCapabilities ?? null
+  }, [effectiveCollabTarget.routeKey, scoped?.nodes])
+
+  const defaultCompatibleAttachmentIds = useMemo(
+    () =>
+      collabAttachmentCandidates
+        .filter(
+          (candidate) =>
+            evaluateCollabAttachmentTargetSupport({
+              candidate,
+              targetProviderId: effectiveCollabTarget.providerId,
+              targetRouteKey: effectiveCollabTarget.routeKey || undefined,
+              relayMediaCapabilities: effectiveTargetRelayCaps
+            }).supported
+        )
+        .map((c) => c.attachmentId),
+    [collabAttachmentCandidates, effectiveCollabTarget, effectiveTargetRelayCaps]
+  )
+
+  const effectiveCollabAuthorizedIds = useMemo(() => {
+    const validIds = new Set(collabAttachmentCandidates.map((c) => c.attachmentId))
+    if (collabAuthorizedAttachmentIds === null) {
+      return defaultCompatibleAttachmentIds
+    }
+    return collabAuthorizedAttachmentIds.filter((id) => validIds.has(id))
+  }, [collabAttachmentCandidates, collabAuthorizedAttachmentIds, defaultCompatibleAttachmentIds])
+
+  const collabUnsupportedCandidateCount =
+    collabAttachmentCandidates.length - defaultCompatibleAttachmentIds.length
+
+  useEffect(() => {
+    setCollabSelectorOpen(false)
+    setCollabTargetRouteKey('')
+    setCollabAuthorizedAttachmentIds(null)
+  }, [activeConvId])
+
+  useEffect(() => {
+    if (readyDraftAttachments.length === 0) {
+      setCollabSelectorOpen(false)
+      setCollabAuthorizedAttachmentIds(null)
+    }
+  }, [readyDraftAttachments.length])
+
   if (!profile || !session || !scoped || !activeConvId) {
     return (
       <div className="flex h-full flex-col items-center justify-center bg-main p-8 text-center">
@@ -1120,12 +1267,6 @@ export function LunaChatPane({
   })
   const convKind = activeConv?.kind ?? activePreview?.kind ?? 'dm'
   const participantCount = activeConv?.participants.length ?? 0
-  const primaryBotParticipant = conversationBots[0]
-  const primaryPlatformId: PlatformId = isKnownPlatformId(primaryBotParticipant?.route?.providerId)
-    ? primaryBotParticipant.route.providerId
-    : isKnownPlatformId(primaryBotParticipant?.platformId)
-      ? primaryBotParticipant.platformId
-      : 'grok'
   const primaryDirBot = primaryBotParticipant?.route
     ? scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(primaryBotParticipant.route!))
     : undefined
@@ -1233,10 +1374,6 @@ export function LunaChatPane({
 
   const providerAttachmentCap = isProviderAttachmentSupported(
     convKind === 'dm' ? primaryPlatformId : undefined
-  )
-  const readyDraftAttachments = draftAttachments.filter(
-    (a): a is HubDraftAttachment & { uploaded: NonNullable<HubDraftAttachment['uploaded']> } =>
-      a.status === 'ready' && Boolean(a.uploaded)
   )
   const hasBlockingAttachments = draftAttachments.some((a) => a.status !== 'ready')
   const canSubmitCurrentDraft =
@@ -1461,18 +1598,30 @@ export function LunaChatPane({
           setDraftState(draftKey ? getPersistedComposerDraft(draftKey) : '')
         }
       } else {
+        // Only pass explicit `authorizedAttachmentIds` when the user actively narrowed/edited
+        // the selection in `CollabAttachmentSelector` (`collabAuthorizedAttachmentIds !== null`).
+        // Never silently strip `attachmentIds` to `[]` based on heuristic target preview, so
+        // Rust Hub's authoritative capability/ACL gate can forward to multimodal friends or
+        // return an honest unsupported-media rejection.
+        const hasExplicitCollabSubset =
+          attachmentIds.length > 0 && collabAuthorizedAttachmentIds !== null
         const res = await sendMessage({
           conversationId: activeConvId,
           text: clean,
           replyToMessageId: replyTarget?.messageId,
           mentions: selectedMentions.length > 0 ? selectedMentions : undefined,
-          attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined
+          attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+          ...(hasExplicitCollabSubset
+            ? { authorizedAttachmentIds: effectiveCollabAuthorizedIds }
+            : {})
         })
         if (res.ok) {
           updateDraft('')
           if (draftKey) {
             updateDraftAttachmentsForScope(draftKey, () => [])
           }
+          setCollabSelectorOpen(false)
+          setCollabAuthorizedAttachmentIds(null)
           setReplyTarget(null)
           setSelectedMentions([])
           setComposerExpanded(false)
@@ -1628,6 +1777,7 @@ export function LunaChatPane({
           onCancelRun={handleCancelCollabRun}
           onRetryRun={handleRetryCollabRun}
           onOpenHistory={(threadId) => openCollabHistory(threadId)}
+          onFetchMediaBlob={handleFetchCollabMediaBlob}
           testIdPrefix="collab-run-card"
         />
       )
@@ -1651,8 +1801,24 @@ export function LunaChatPane({
       (ev.targetProviderId && ev.targetAccountId && ev.targetBotId
         ? `${profile.hubId ?? 'hub'}::${ev.targetProviderId}::${ev.targetAccountId}::${ev.targetBotId}`
         : `collab-target-${ev.targetDisplayName}`)
-    const statusText = collabStatusLabel(ev.status)
-    const isAbnormal = ev.status === 'failed' || ev.status === 'revoked'
+    const eventMediaRunLike = {
+      runId: msg.messageId,
+      forwardedAttachmentCount: ev.forwardedAttachmentCount,
+      outputArtifactCount: ev.outputArtifactCount,
+      mediaDeliveryStatus: ev.mediaDeliveryStatus,
+      unsupportedMediaReason: ev.unsupportedMediaReason
+    }
+    const eventMediaPres = resolveCollabMediaPresentation(eventMediaRunLike)
+    const statusText =
+      eventMediaPres.isErrorStatus && ev.status === 'completed'
+        ? eventMediaPres.status === 'source_deleted'
+          ? '源附件已失效'
+          : eventMediaPres.status === 'denied'
+            ? '媒体权限受限'
+            : '媒体未支持'
+        : collabStatusLabel(ev.status)
+    const isAbnormal =
+      ev.status === 'failed' || ev.status === 'revoked' || eventMediaPres.isErrorStatus
     const isRunning = ev.status === 'running' || ev.status === 'queued'
     const jumpConvId =
       ev.delegationConversationId ?? linkedDelegation?.delegationConversationId ?? undefined
@@ -1693,11 +1859,15 @@ export function LunaChatPane({
             </span>
           }
           title={
-            <span className="inline-flex items-center gap-1.5">
-              <span className="truncate font-medium text-ink">
+            <span className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 whitespace-normal">
+              <span className="min-w-0 max-w-full break-words font-medium text-ink">
                 {callerName} → {ev.targetDisplayName}
               </span>
-              <span className="text-[11px] text-ink-muted">· {statusText}</span>
+              <CollabMediaDeliveryBadges
+                run={eventMediaRunLike}
+                testIdPrefix="collab-event-media"
+              />
+              <span className="shrink-0 text-[11px] text-ink-muted">· {statusText}</span>
             </span>
           }
           exceptionSummary={
@@ -1742,6 +1912,16 @@ export function LunaChatPane({
                 </button>
               )}
             </div>
+
+            {eventMediaPres.isErrorStatus && eventMediaPres.honestReason && (
+              <div
+                role="alert"
+                data-testid={`collab-event-media-alert-${msg.messageId}`}
+                className="rounded-lg bg-status-attention/12 px-2.5 py-1.5 text-[11.5px] text-status-attention-ink"
+              >
+                {eventMediaPres.honestReason}
+              </div>
+            )}
 
             {questionText && (
               <div className="rounded-lg bg-sunken/60 px-2.5 py-1.5">
@@ -2863,6 +3043,7 @@ export function LunaChatPane({
                     onCancelRun={handleCancelCollabRun}
                     onRetryRun={handleRetryCollabRun}
                     onOpenHistory={(threadId) => openCollabHistory(threadId)}
+                    onFetchMediaBlob={handleFetchCollabMediaBlob}
                     testIdPrefix="collab-run-card"
                   />
                 ))}
@@ -2880,6 +3061,7 @@ export function LunaChatPane({
                   onCancelRun={handleCancelCollabRun}
                   onRetryRun={handleRetryCollabRun}
                   onOpenHistory={(threadId) => openCollabHistory(threadId)}
+                  onFetchMediaBlob={handleFetchCollabMediaBlob}
                   testIdPrefix="collab-run-card"
                 />
               ))}
@@ -3231,6 +3413,75 @@ export function LunaChatPane({
                   </div>
                 )
               })}
+            </div>
+          )}
+
+          {/* RHEA-734 Explicit Current-Turn Collaboration Attachment Authorization Control */}
+          {!editingMsg && collabAttachmentCandidates.length > 0 && (
+            <div
+              data-testid="composer-collab-att-control"
+              className="mb-2 space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  data-testid="composer-collab-att-toggle"
+                  aria-expanded={collabSelectorOpen}
+                  onClick={() => setCollabSelectorOpen((v) => !v)}
+                  className={cn(
+                    'inline-flex min-h-[28px] max-w-full flex-wrap items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-500',
+                    collabUnsupportedCandidateCount > 0
+                      ? 'border-status-attention/40 bg-status-attention/10 text-status-attention-ink hover:bg-status-attention/15'
+                      : 'border-line bg-surface text-ink-secondary hover:bg-hover hover:text-ink'
+                  )}
+                >
+                  <Paperclip className="size-3 shrink-0" aria-hidden />
+                  <span className="tabular-nums">
+                    {collabAuthorizedAttachmentIds === null && collabUnsupportedCandidateCount > 0
+                      ? `本轮协作附件授权：默认全部（${collabAttachmentCandidates.length}）`
+                      : `本轮协作附件授权：已选 ${effectiveCollabAuthorizedIds.length}/${collabAttachmentCandidates.length}`}
+                  </span>
+                  {collabUnsupportedCandidateCount > 0 && (
+                    <span className="font-semibold">
+                      · {collabUnsupportedCandidateCount} 个当前目标不支持
+                    </span>
+                  )}
+                </button>
+                {collabSelectorOpen && collabTargetChoices.length > 1 && (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-ink-muted">
+                    <span>校验目标</span>
+                    <select
+                      aria-label="选择校验附件兼容性的目标好友"
+                      data-testid="composer-collab-att-target"
+                      value={effectiveCollabTarget.routeKey}
+                      onChange={(e) => {
+                        setCollabTargetRouteKey(e.target.value)
+                        setCollabAuthorizedAttachmentIds(null)
+                      }}
+                      className="h-7 rounded-lg border border-line bg-main px-2 text-[11px] text-ink"
+                    >
+                      {collabTargetChoices.map((choice) => (
+                        <option key={choice.routeKey} value={choice.routeKey}>
+                          {choice.displayName} ({choice.providerId})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+
+              {collabSelectorOpen && (
+                <CollabAttachmentSelector
+                  candidates={collabAttachmentCandidates}
+                  selectedAttachmentIds={effectiveCollabAuthorizedIds}
+                  targetDisplayName={effectiveCollabTarget.displayName}
+                  targetProviderId={effectiveCollabTarget.providerId}
+                  targetRouteKey={effectiveCollabTarget.routeKey || undefined}
+                  relayMediaCapabilities={effectiveTargetRelayCaps}
+                  onSelectionChange={(nextIds) => setCollabAuthorizedAttachmentIds(nextIds)}
+                  disabled={sending}
+                />
+              )}
             </div>
           )}
 

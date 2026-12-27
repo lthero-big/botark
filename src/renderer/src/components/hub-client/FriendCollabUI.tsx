@@ -28,12 +28,20 @@ import {
 import type { BotRouteTuple } from '@shared/hub/types'
 import { buildBotRouteKey, isSafeActionUrl } from '@shared/richMessage'
 import { MarkdownText } from '@/components/chat/MarkdownText'
+import {
+  CollabMediaDeliveryBadges,
+  CollabMediaDetailsSection,
+  resolveCollabMediaPresentation,
+  type FetchCollabMediaBlobFn
+} from '@/components/hub-client/CollabMediaAttachments'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
 import { platformDisplayName } from '@/lib/conversationExport'
+import { formatBytes } from '@/lib/format'
 import { isKnownPlatformId } from '@/lib/platformCapabilities'
+import { fetchHubAttachmentBlob } from '@/services/hubClient'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import {
   FRIEND_COLLAB_STUCK_THRESHOLD_MS,
@@ -357,6 +365,10 @@ export function ActiveCollabRunsStrip({
                       )}
                       {stageText}
                     </span>
+                    <CollabMediaDeliveryBadges
+                      run={run}
+                      testIdPrefix="active-collab-media"
+                    />
                     {stuck && (
                       <span
                         data-testid={`active-collab-stuck-${run.runId}`}
@@ -409,6 +421,7 @@ export interface FriendCollabRunCardProps {
   readonly onCancelRun?: (runId: string) => Promise<void>
   readonly onRetryRun?: (runId: string) => Promise<void>
   readonly onOpenHistory?: (collabThreadId: string) => void
+  readonly onFetchMediaBlob?: FetchCollabMediaBlobFn
   readonly testIdPrefix?: string
 }
 
@@ -425,18 +438,28 @@ export function FriendCollabRunCard({
   onCancelRun,
   onRetryRun,
   onOpenHistory,
+  onFetchMediaBlob,
   testIdPrefix = 'collab-run-card'
 }: FriendCollabRunCardProps) {
   const [retrying, setRetrying] = useState(false)
   const retrySentRef = useRef(false)
 
+  const mediaPresentation = resolveCollabMediaPresentation(run)
   const isActive = isFriendCollabRunActive(run.state)
   const isError =
     run.state === 'failed' ||
     run.state === 'timeout' ||
     run.state === 'revoked_cancelled' ||
-    run.state === 'node_offline'
-  const statusText = formatFriendCollabStageLabel(run.state, run.stageLabel)
+    run.state === 'node_offline' ||
+    mediaPresentation.isErrorStatus
+  const statusText =
+    mediaPresentation.isErrorStatus && run.state === 'completed'
+      ? mediaPresentation.status === 'source_deleted'
+        ? '源附件已失效'
+        : mediaPresentation.status === 'denied'
+          ? '媒体权限受限'
+          : '媒体未支持'
+      : formatFriendCollabStageLabel(run.state, run.stageLabel)
   const durationText = formatCollabDuration(
     run.startedAtMs ?? run.createdAtMs,
     run.completedAtMs
@@ -473,6 +496,7 @@ export function FriendCollabRunCard({
       data-collab-thread-id={run.collabThreadId}
       data-collab-state={run.state}
       data-collab-turn={String(run.turnIndex)}
+      data-media-delivery-status={mediaPresentation.status}
       className="mx-auto max-w-[740px]"
     >
       <CollapsibleSection
@@ -512,6 +536,10 @@ export function FriendCollabRunCard({
             >
               {topicDisplay} · 第 {run.turnIndex} 轮
             </span>
+            <CollabMediaDeliveryBadges
+              run={run}
+              testIdPrefix={`${testIdPrefix}-media`}
+            />
             <span className="shrink-0 text-[11px] text-ink-muted">· {statusText}</span>
           </span>
         }
@@ -578,6 +606,12 @@ export function FriendCollabRunCard({
             </div>
           )}
 
+          <CollabMediaDetailsSection
+            run={run}
+            onFetchMediaBlob={onFetchMediaBlob}
+            testIdPrefix={`${testIdPrefix}-media`}
+          />
+
           {replyText && (
             <div className="rounded-lg border border-line/70 bg-surface px-2.5 py-1.5">
               <span className="block text-[10.5px] font-medium text-ink-muted">
@@ -627,6 +661,18 @@ export function FriendCollabRunCard({
               </span>
               <span>记忆版本：v{run.contextAudit.memoryVersion}</span>
               <span>估算 Token：{run.contextAudit.estimatedTokens}</span>
+              {(run.contextAudit.forwardedAttachmentCount ?? 0) > 0 && (
+                <span>
+                  携带附件：{run.contextAudit.forwardedAttachmentCount}
+                  {typeof run.contextAudit.forwardedAttachmentBytes === 'number'
+                    ? `（${formatBytes(run.contextAudit.forwardedAttachmentBytes)}）`
+                    : ''}
+                </span>
+              )}
+              {(run.contextAudit.outputArtifactCount ?? 0) > 0 && (
+                <span>回传产物：{run.contextAudit.outputArtifactCount}</span>
+              )}
+              {run.contextAudit.zeroCopyBlobReused && <span>零副本引用复用</span>}
               <span>隔离不变量：不转发完整私聊</span>
             </div>
           )}
@@ -708,6 +754,8 @@ export function CollabHistoryDrawer({
   defaultCallerRoute,
   onClose
 }: CollabHistoryDrawerProps) {
+  const profile = useHubConnectionStore((s) => s.getActiveProfile())
+  const session = useHubConnectionStore((s) => s.getActiveSession())
   const scoped = useHubConnectionStore((s) => s.getActiveScopedData())
   const refreshCollabState = useHubConnectionStore((s) => s.refreshCollabState)
   const fetchCollabThreadDetailById = useHubConnectionStore((s) => s.fetchCollabThreadDetailById)
@@ -817,6 +865,25 @@ export function CollabHistoryDrawer({
     }
     void loadDetail(selectedThreadId)
   }, [open, selectedThreadId, loadDetail])
+
+  const handleFetchArtifactFromDrawer = useMemo<FetchCollabMediaBlobFn | undefined>(() => {
+    if (!profile?.endpointUrl || !session?.accessToken) return undefined
+    const auth = {
+      endpointUrl: profile.endpointUrl,
+      accessToken: session.accessToken,
+      clockOffsetMs: profile.clockOffsetMs ?? 0,
+      hubId: profile.hubId ?? undefined,
+      accountId: session.accountId
+    }
+    return ({ conversationId, attachmentId }) =>
+      fetchHubAttachmentBlob(auth, conversationId, attachmentId)
+  }, [
+    profile?.endpointUrl,
+    profile?.clockOffsetMs,
+    profile?.hubId,
+    session?.accessToken,
+    session?.accountId
+  ])
 
   if (!open) return null
 
@@ -1303,6 +1370,7 @@ export function CollabHistoryDrawer({
                             thread={detail.thread}
                             onCancelRun={handleCancelFromDrawer}
                             onRetryRun={handleRetryFromDrawer}
+                            onFetchMediaBlob={handleFetchArtifactFromDrawer}
                             testIdPrefix="collab-history-run-card"
                           />
                         ))}
