@@ -1146,7 +1146,7 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
 
 interface DesktopHubOAuthBridge {
   start(hubId: string, provider: 'google' | 'github'): Promise<
-    { ok: true; session: DesktopServerSessionStatusView } | { ok: false; errorCode: string }
+    { ok: true; session: DesktopServerSessionStatusView; device: HubDeviceGrant } | { ok: false; errorCode: string }
   >
   cancel(hubId: string): Promise<void>
 }
@@ -1156,7 +1156,7 @@ export async function loginWithDesktopOAuth(
   hubId: string,
   provider: 'google' | 'github',
   signal?: AbortSignal
-) {
+): Promise<HubUserLoginResult> {
   const bridge = (globalThis as { window?: { desktopHubOAuth?: DesktopHubOAuthBridge } }).window?.desktopHubOAuth
   if (!bridge || !getDesktopServerProfilesBridge()) {
     throw new HubClientError(403, 'OAUTH_DISABLED', '桌面 OAuth 不可用。')
@@ -1166,14 +1166,19 @@ export async function loginWithDesktopOAuth(
   signal?.addEventListener('abort', cancel, { once: true })
   try {
     const result = await bridge.start(hubId, provider)
+    if (signal?.aborted) throw new HubClientError(400, 'OAUTH_CANCELLED', '登录已取消。')
     if (!result.ok) throw new HubClientError(403, result.errorCode, '桌面 OAuth 登录失败。')
-    const session = result.session
-    if (!session?.hasSession || !session.encryptedAtRest || session.hubId !== hubId || !session.accountId) {
+    const { session, device } = result
+    if (!device || !device.deviceId || device.deviceId !== session?.deviceId ||
+        !device.sessionId || device.sessionId !== session.sessionId || device.accountId !== session.accountId ||
+        !session?.hasSession || !session.encryptedAtRest || session.hubId !== hubId || !session.accountId) {
       throw new HubClientError(502, 'INVALID_AUTH_RESPONSE', '未找到当前服务器的加密会话。')
     }
     markScopeVerifiedInDesktopVault(hubId, session.accountId)
     return {
-      session,
+      device,
+      accessExpiresAtMs: session.accessExpiresAtMs ?? device.accessExpiresAtMs,
+      refreshExpiresAtMs: session.refreshExpiresAtMs ?? device.refreshExpiresAtMs,
       accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
       refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL
     }

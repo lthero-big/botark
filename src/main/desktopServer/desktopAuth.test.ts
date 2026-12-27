@@ -31,7 +31,7 @@ const invite = {
 } as const
 const device = {
   accountId: ref.accountId,
-  deviceId: 'dev_test',
+  deviceId: 'dev_test', tenantId: 'tenant', ownerId: 'owner',
   sessionId: 'session',
   deviceKeyFingerprint: 'fp'
 }
@@ -69,7 +69,7 @@ beforeEach(async () => {
   })
   proxy = new DesktopHubProxyService({ store })
   await store.upsertProfile({ hubId, displayName: 'Mock', endpointUrl: 'https://hub.example.invalid' })
-  respond({ ok: true, device, ...tokens, debug: 'mock-untrusted' })
+  respond({ ok: true, hubId, device, ...tokens, debug: 'mock-untrusted' })
 })
 
 afterEach(() => {
@@ -308,4 +308,22 @@ it('invalidates only the requesting Hub on an authenticated USER_DISABLED error'
   expect(result.errorCode).toBe('USER_DISABLED')
   expect(await store.readSessionSecretForMain(ref)).toBeNull()
   expect(await store.readSessionSecretForMain({ ...ref, hubId: 'other' })).toMatchObject(otherTokens)
+})
+
+it('accepts the Rust auth_error redirect and sends an explicit S256 method', async () => {
+  const { callback, start, result } = await begin()
+  expect(start.searchParams.get('appCodeChallengeMethod')).toBe('S256')
+  callback.searchParams.delete('exchange_code')
+  callback.searchParams.set('auth_error', 'INVITATION_REQUIRED')
+  await fetch(callback)
+  expect(await result).toEqual({ ok: false, errorCode: 'INVITATION_REQUIRED' })
+  expect(send).not.toHaveBeenCalled()
+})
+
+it.each([{ mustChangePassword: true }, { hubId: 'unrelated' }, { user: { disabled: true } }, { user: { status: 'pending' } }])('rejects restricted or misdirected grants %o', async extra => {
+  respond({ ok: true, hubId, device, ...tokens, ...extra })
+  const { callback, result } = await begin()
+  await fetch(callback)
+  expect(await result).toMatchObject({ ok: false })
+  expect(encrypted).not.toHaveBeenCalled()
 })

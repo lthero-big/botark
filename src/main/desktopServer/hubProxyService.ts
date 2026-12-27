@@ -147,9 +147,25 @@ export class DesktopHubProxyService {
         'x-hub-timestamp': String(this.now()),
         'x-hub-nonce': 'hubn_' + randomBytes(16).toString('hex')
       },
-      body: kind === 'logout' ? {} : fields
+      body: kind === 'logout' ? {} : kind === 'oauth/exchange' ? {
+        ...fields, platform: process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'windows' : 'linux'
+      } : fields
     }, true, expectedEndpoint, signal)
     if (!response.ok) return authFailure(response.errorCode)
+    if (kind === 'oauth/exchange') {
+      const device = response.data?.device as Record<string, unknown>
+      if (!response.sessionUpdated || !device) return authFailure()
+      // Never spread the Hub response, credential envelope or arbitrary metadata across IPC.
+      const fields = ['deviceId', 'tenantId', 'accountId', 'ownerId', 'deviceName', 'platform',
+        'deviceKeyFingerprint', 'sessionId', 'accessExpiresAtMs', 'refreshExpiresAtMs',
+        'createdAtMs', 'lastSeenAtMs']
+      const view: Record<string, unknown> = { scopes: response.sessionUpdated.scopes }
+      for (const key of fields) {
+        const value = device[key]
+        if (typeof value === 'string' || typeof value === 'number') view[key] = value
+      }
+      return { ok: true, session: response.sessionUpdated, device: view }
+    }
     return response.sessionUpdated ? { ok: true, session: response.sessionUpdated } : { ok: true }
   }
 
@@ -329,6 +345,22 @@ export class DesktopHubProxyService {
           !Array.isArray(response.body['device'])
             ? (response.body['device'] as Record<string, unknown>)
             : null
+        if (exchange) {
+          const user = response.body.user as Record<string, unknown> | undefined
+          if (user?.disabled || user?.status === 'disabled') {
+            return { ok: false, statusCode: 403, errorCode: 'USER_DISABLED' }
+          }
+          if (user?.status === 'pending') {
+            return { ok: false, statusCode: 403, errorCode: 'ACCOUNT_PENDING' }
+          }
+          if (response.body.mustChangePassword || user?.mustChangePassword) {
+            return { ok: false, statusCode: 403, errorCode: 'MUST_CHANGE_PASSWORD' }
+          }
+          if (response.body.hubId !== hubId || !device || !device.tenantId || !device.ownerId ||
+              !device.accountId || (user && (user.accountId !== device.accountId || user.tenantId !== device.tenantId))) {
+            return { ok: false, statusCode: 502, errorCode: 'invalid_auth_response' }
+          }
+        }
         const resolvedAccountId =
           typeof device?.['accountId'] === 'string' && device['accountId'].trim()
             ? device['accountId'].trim()

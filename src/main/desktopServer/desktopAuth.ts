@@ -4,7 +4,7 @@ import { shell } from 'electron'
 import type { DesktopServerSessionStatusView } from '@shared/desktopServerBridge'
 
 export type AuthResult =
-  | { ok: true; session?: DesktopServerSessionStatusView }
+  | { ok: true; session?: DesktopServerSessionStatusView; device?: Record<string, unknown> }
   | { ok: false; errorCode: string }
 
 export type DesktopAuthAction =
@@ -18,6 +18,8 @@ const allowedErrors = new Set([
   'ACCOUNT_EXISTS_EXPLICIT_LINK_REQUIRED',
   'USER_DISABLED',
   'OAUTH_DISABLED',
+  'OAUTH_USER_NOT_AUTHORIZED',
+  'OAUTH_PKCE_MISMATCH',
   'INVITE_INVALID',
   'INVITE_REVOKED',
   'INVITE_EXPIRED',
@@ -68,7 +70,7 @@ export async function desktopOAuth(
       const [path, query] = (req.url ?? '').split(/\?(.*)/s)
       const params = new URLSearchParams(query)
       const code = params.get('exchange_code')
-      const error = params.get('error')
+      const error = params.get('auth_error') ?? params.get('error')
       if (
         !state ||
         Date.now() >= deadline ||
@@ -117,7 +119,7 @@ export async function desktopOAuth(
         redirect_uri: 'http://' + host + callbackPath,
         app_state: state,
         app_code_challenge: createHash('sha256').update(verifier).digest('base64url'),
-        app_code_challenge_method: 'S256'
+        appCodeChallengeMethod: 'S256'
       }).toString()
       void shell.openExternal(start.href).catch(() => fail('OAUTH_OPEN_FAILED'))
     })

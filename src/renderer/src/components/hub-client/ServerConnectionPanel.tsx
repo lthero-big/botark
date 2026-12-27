@@ -23,7 +23,8 @@ import { Button } from '@/components/ui/Button'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
 import { formatBuildTimestamp, getClientWebBuildInfo } from '@/lib/webBuildUpdate'
-import { extractAuthErrorFromUnknown } from '@/services/hubAdminClient'
+import { getDesktopServerProfilesBridge } from '@/services/desktopHubVaultBridge'
+import { extractAuthErrorFromUnknown, type HubOAuthProvider } from '@/services/hubAdminClient'
 import { detectSameOriginServerUrl, normalizeServerUrl, WEB_HUB_CLIENT_VERSION } from '@/services/hubClient'
 import {
   makeHubScopeKey,
@@ -147,6 +148,55 @@ export function ServerConnectionPanel({
   const [deviceName, setDeviceName] = useState('BotArk Web 浏览器')
   const [pairingError, setPairingError] = useState<string | null>(null)
   const [pairingBusy, setPairingBusy] = useState(false)
+  const pendingOAuth = useRef<AbortController | null>(null)
+  const [oauthBusy, setOAuthBusy] = useState(false)
+  const [oauthError, setOAuthError] = useState<string | null>(null)
+  const desktop = Boolean(getDesktopServerProfilesBridge())
+  const endpoint = profiles.find(p => p.id === pairingProfileId)?.endpointUrl
+
+  useEffect(() => {
+    setOAuthError(null)
+    setOAuthBusy(false)
+    return () => {
+      pendingOAuth.current?.abort()
+      pendingOAuth.current = null
+    }
+  }, [pairingProfileId, authMode, endpoint])
+
+  const startOAuth = async (profile: HubServerProfile, provider: HubOAuthProvider) => {
+    if (pendingOAuth.current) return
+    if (!desktop || !profile.hubId || !profile.endpointUrl.startsWith('https://')) {
+      setOAuthError('外部登录需要已验证的 HTTPS 服务器。')
+      return
+    }
+    const controller = new AbortController()
+    pendingOAuth.current = controller
+    setOAuthBusy(true)
+    setOAuthError(null)
+    try {
+      const result = await useHubConnectionStore.getState().signIn(profile.id, {
+        hubId: profile.hubId, endpointUrl: profile.endpointUrl, provider, signal: controller.signal
+      })
+      if (controller.signal.aborted) return
+      if (!result.ok) {
+        setOAuthError(result.error)
+        return
+      }
+      setPairingProfileId(null)
+      onConnected?.()
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const info = extractAuthErrorFromUnknown(error)
+        setOAuthError(info.title + ' · ' + (info.guidance ?? info.message))
+      }
+    } finally {
+      if (pendingOAuth.current === controller) {
+        pendingOAuth.current = null
+        setOAuthBusy(false)
+      }
+    }
+  }
+
   const autoProbedSameOriginRef = useRef(false)
   const clientBuild = getClientWebBuildInfo()
 
@@ -674,8 +724,18 @@ export function ServerConnectionPanel({
                         </div>
                       </div>
 
-                      {authMode === 'password' ? (
+                      {authMode === 'password' && oauthError && (
+                        <p role="alert" className="text-sm text-status-error-ink">{oauthError}</p>
+                      )}
+                      {authMode === 'password' && oauthBusy ? (
+                        <div className="flex items-center justify-between gap-2 text-sm">
+                          <span role="status">请在系统浏览器中完成登录</span>
+                          <button type="button" onClick={() => pendingOAuth.current?.abort()}>取消登录</button>
+                        </div>
+                      ) : authMode === 'password' ? (
                         <DynamicHubLoginForm
+                          key={profile.endpointUrl}
+                          onOAuthNavigate={desktop ? provider => { void startOAuth(profile, provider) } : undefined}
                           compact
                           endpointUrl={profile.endpointUrl}
                           clockOffsetMs={profile.clockOffsetMs}
