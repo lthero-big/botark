@@ -572,6 +572,14 @@ pub struct HubConversation {
     pub group_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_relay_hops: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_revisits_per_member: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_relay_return: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_conversation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1043,6 +1051,8 @@ pub struct ConversationSnapshot {
     pub resume_cursor: String,
     pub messages: Vec<HubMessage>,
     pub watermark: ConversationReadWatermark,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_state: Option<crate::relay_caps::RoomRelayPublicView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1350,6 +1360,8 @@ pub struct BotConversationCursor {
     pub thread_cursors: Option<HashMap<String, u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session_scope: Option<String>,
     #[serde(default = "default_session_generation")]
     pub provider_session_generation: u32,
     pub session_mode: String,
@@ -2158,6 +2170,12 @@ pub struct EventLogSnapshot {
     pub collab_dedup_ledger: HashMap<String, PersistedCollabDedupEntry>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub collab_run_internals: HashMap<String, PersistedCollabRunInternal>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub room_relay_states: HashMap<String, crate::relay_caps::RoomRelayRuntimeState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_templates: Vec<crate::prompt_templates::HubPromptTemplate>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub prompt_templates_seeded: HashMap<String, bool>,
 }
 
 impl Default for EventLogSnapshot {
@@ -2190,6 +2208,9 @@ impl Default for EventLogSnapshot {
             collab_thread_memories: HashMap::new(),
             collab_dedup_ledger: HashMap::new(),
             collab_run_internals: HashMap::new(),
+            room_relay_states: HashMap::new(),
+            prompt_templates: Vec::new(),
+            prompt_templates_seeded: HashMap::new(),
         }
     }
 }
