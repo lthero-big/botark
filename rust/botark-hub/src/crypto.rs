@@ -31,6 +31,8 @@ pub const ATTACHMENT_ENVELOPE_FORMAT_V1: &str = "botark-hub-att-v1";
 pub const ENVELOPE_CIPHER_AES_256_GCM: &str = "AES-256-GCM";
 pub const TZ2B_HKDF_INFO: &[u8] = b"botark-tz2b-vault-v1";
 pub const ATTACHMENT_HKDF_INFO: &[u8] = b"botark-hub-attachment-v1";
+pub const COOKIE_BIND_HKDF_INFO: &[u8] = b"botark-hub-cookie-bind-v1";
+pub const CSRF_HKDF_INFO: &[u8] = b"botark-hub-web-csrf-v1";
 
 const SCRYPT_N: u32 = 16384;
 const SCRYPT_LOG_N: u8 = 14; // 1 << 14 == 16384
@@ -159,6 +161,84 @@ pub fn derive_attachment_key_base64url(master_key_base64url: &str, hub_id: &str)
         HubError::internal("HKDF-SHA256 attachment key derivation failed")
     })?;
     Ok(BASE64_URL.encode(okm.as_slice()))
+}
+
+/// Derives the Hub Web Refresh Cookie MAC binding key using HKDF-SHA256
+/// (`salt = hubId`, `info = "botark-hub-cookie-bind-v1"`).
+pub fn derive_cookie_bind_key(master_key_base64url: &str, hub_id: &str) -> HubResult<Zeroizing<[u8; 32]>> {
+    let ikm = decode_master_key(master_key_base64url)?;
+    let hk = Hkdf::<Sha256>::new(Some(hub_id.as_bytes()), ikm.as_slice());
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(COOKIE_BIND_HKDF_INFO, okm.as_mut_slice()).map_err(|_| {
+        HubError::internal("HKDF-SHA256 cookie bind key derivation failed")
+    })?;
+    Ok(okm)
+}
+
+/// Derives the Hub Web CSRF HMAC signing key using HKDF-SHA256
+/// (`salt = hubId`, `info = "botark-hub-web-csrf-v1"`).
+pub fn derive_csrf_key(master_key_base64url: &str, hub_id: &str) -> HubResult<Zeroizing<[u8; 32]>> {
+    let ikm = decode_master_key(master_key_base64url)?;
+    let hk = Hkdf::<Sha256>::new(Some(hub_id.as_bytes()), ikm.as_slice());
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(CSRF_HKDF_INFO, okm.as_mut_slice()).map_err(|_| {
+        HubError::internal("HKDF-SHA256 CSRF key derivation failed")
+    })?;
+    Ok(okm)
+}
+
+/// Computes raw 32-byte HMAC-SHA256 using the crate's existing `Hmac<Sha256>` primitive.
+pub fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> HubResult<[u8; 32]> {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
+        .map_err(|_| HubError::internal("HMAC-SHA256 init failed"))?;
+    mac.update(msg);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&mac.finalize().into_bytes());
+    Ok(out)
+}
+
+/// Encrypts ephemeral in-memory bytes (e.g. `PendingCookieRefreshReceipt`) with a process-ephemeral
+/// 256-bit key and AAD using AES-256-GCM. Never persisted to disk.
+pub fn seal_ephemeral_memory_bytes(
+    plaintext: &[u8],
+    key: &[u8; 32],
+    aad: &[u8],
+) -> HubResult<([u8; 12], Zeroizing<Vec<u8>>)> {
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|_| HubError::internal("Failed to initialize ephemeral AES-256-GCM cipher"))?;
+    let mut iv = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut iv);
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&iv),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| HubError::internal("Ephemeral memory encryption failed"))?;
+    Ok((iv, Zeroizing::new(ct)))
+}
+
+/// Decrypts ephemeral in-memory bytes encrypted by `seal_ephemeral_memory_bytes`.
+pub fn unseal_ephemeral_memory_bytes(
+    iv: &[u8; 12],
+    ciphertext: &[u8],
+    key: &[u8; 32],
+    aad: &[u8],
+) -> HubResult<Zeroizing<Vec<u8>>> {
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|_| HubError::internal("Failed to initialize ephemeral AES-256-GCM decipher"))?;
+    let pt = cipher
+        .decrypt(
+            Nonce::from_slice(iv),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| HubError::unauthorized("Authentication failed"))?;
+    Ok(Zeroizing::new(pt))
 }
 
 /// Builds the AAD binding attachment ciphertext to `(tenantId, conversationId, attachmentId)`

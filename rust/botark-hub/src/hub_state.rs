@@ -10,26 +10,32 @@ use crate::connectors::{
 };
 use crate::context_governance::{build_collab_memory_entry, ContextGovernanceEngine};
 use crate::crypto::{
-    build_attachment_aad, compute_key_fingerprint, decode_base64url_tolerant, generate_uuid_v7,
-    hash_password_scrypt, now_ms, random_base64url, random_hex, safe_equal_str, seal_bound_cursor,
-    sha256_bytes_hex, sha256_hex, unseal_bound_cursor, verify_password_scrypt,
-    verify_sync_envelope_signature,
+    build_attachment_aad, compute_key_fingerprint, decode_base64url_tolerant,
+    derive_cookie_bind_key, derive_csrf_key, generate_uuid_v7, hash_password_scrypt, now_ms,
+    random_base64url, random_bytes, random_hex, safe_equal_str, seal_bound_cursor,
+    seal_ephemeral_memory_bytes, sha256_bytes_hex, sha256_hex, unseal_bound_cursor,
+    unseal_ephemeral_memory_bytes, verify_password_scrypt, verify_sync_envelope_signature,
 };
 use crate::error::{HubError, HubResult};
 use crate::models::*;
 use crate::security::{
-    assert_no_secrets, create_initial_replay_window, is_valid_entity_id, is_valid_idempotency_key,
-    is_valid_username, redact_secrets_in_text, verify_and_advance_replay_window,
-    LoginFailureTracker, RateLimiter, ReplayGuard, DEFAULT_HTTP_REPLAY_SKEW_MS,
+    assert_no_secrets, build_clear_refresh_cookie_header, build_set_refresh_cookie_header,
+    create_initial_replay_window, format_refresh_cookie_value, is_valid_entity_id,
+    is_valid_idempotency_key, is_valid_refresh_idempotency_key, is_valid_username,
+    redact_secrets_in_text, sign_web_csrf_token, verify_and_advance_replay_window,
+    verify_and_extract_refresh_cookie_value, verify_web_csrf_token, CookieScanResult,
+    EffectiveScheme, LoginFailureTracker, RateLimiter, ReplayGuard, DEFAULT_HTTP_REPLAY_SKEW_MS,
 };
 use crate::storage::{validate_attachment_id, StorageBackend};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use http::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{mpsc, watch, Semaphore};
+use zeroize::Zeroizing;
 
 pub(crate) mod grok_collab;
 pub(crate) mod relay;
@@ -45,6 +51,8 @@ pub const DEFAULT_PAIRING_TTL_MS: i64 = 5 * 60 * 1000;
 pub const DEFAULT_WS_TICKET_TTL_MS: i64 = 30 * 1000;
 pub const DEFAULT_ONLINE_HEARTBEAT_WINDOW_MS: i64 = 2 * 60 * 1000;
 pub const DEFAULT_DESKTOP_NODE_TTL_MS: i64 = 90 * 1000;
+/// Hard non-configurable ceiling for in-memory single-use cookie refresh recovery receipts (`RHEA-708`).
+pub const PENDING_COOKIE_RECEIPT_TTL_MS: i64 = 15_000;
 const DEFAULT_APPROVAL_TTL_MS: i64 = 10 * 60 * 1000;
 const DEFAULT_IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_IDEMPOTENCY_ENTRIES: usize = 4096;
@@ -102,7 +110,10 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "auth.failed",
     "auth.expired",
     "auth.revoked",
+    "auth.cookie_disabled_reauth",
     "session.refreshed",
+    "session.cookie_upgraded",
+    "session.refresh_idempotent_recovered",
     "session.replay_revoked",
     "device.revoked",
     "stream.closed",
@@ -183,6 +194,20 @@ const ALLOWED_AUDIT_REASONS: &[&str] = &[
     "RELAY_REPLAY_REJECTED",
     "RELAY_CHAIN_MISMATCH",
     "EXPORT_TRUNCATED",
+    "COOKIE_TOSSING_DETECTED",
+    "COOKIE_INSTANCE_MISMATCH",
+    "COOKIE_BINDING_MISMATCH",
+    "PROXY_HEADER_UNTRUSTED_PEER",
+    "INVALID_PROXY_HEADER",
+    "ORIGIN_REQUIRED",
+    "ORIGIN_SCHEME_MISMATCH",
+    "CROSS_SITE_FORBIDDEN",
+    "FETCH_METADATA_REQUIRED",
+    "CSRF_INVALID",
+    "DOWNGRADE_FORBIDDEN",
+    "COOKIE_NOT_ALLOWED_ON_ROUTE",
+    "REFRESH_COOKIE_MISSING",
+    "COOKIE_REFRESH_DISABLED",
 ];
 
 pub const COLLAB_RUN_WS_ALLOWLIST_KEYS: &[&str] = &[
@@ -301,6 +326,8 @@ pub struct HubConfig {
     pub web_dist_dir: Option<std::path::PathBuf>,
     pub bind_policy: crate::security::BindPolicy,
     pub trust_proxy: bool,
+    pub direct_tls: bool,
+    pub cookie_refresh_mode: CookieRefreshMode,
     pub pre_auth_max_requests: usize,
     pub login_max_failures: usize,
     pub online_heartbeat_window_ms: i64,
@@ -337,6 +364,8 @@ impl Default for HubConfig {
             web_dist_dir: None,
             bind_policy: crate::security::BindPolicy::Loopback,
             trust_proxy: false,
+            direct_tls: false,
+            cookie_refresh_mode: CookieRefreshMode::Disabled,
             pre_auth_max_requests: 2000,
             login_max_failures: 5,
             online_heartbeat_window_ms: DEFAULT_ONLINE_HEARTBEAT_WINDOW_MS,
@@ -347,6 +376,72 @@ impl Default for HubConfig {
             max_concurrent_attachment_uploads: DEFAULT_MAX_CONCURRENT_ATTACHMENT_UPLOADS,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptKind {
+    UpgradeJsonToCookie,
+    CookieToCookie,
+}
+
+impl ReceiptKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UpgradeJsonToCookie => "upgrade_json_to_cookie",
+            Self::CookieToCookie => "cookie_to_cookie",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingCookieRefreshReceipt {
+    pub kind: ReceiptKind,
+    pub attempt_id_hash: String,
+    pub prev_rt_hash: String,
+    pub next_access_token_hash: String,
+    pub expected_device_id: String,
+    pub expected_device_key_fp: String,
+    pub expected_account_id: String,
+    pub expected_origin: String,
+    pub expires_at_ms: i64,
+    pub consumed: bool,
+    pub sealed_iv: [u8; 12],
+    pub sealed_ciphertext: Zeroizing<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedCookieRefreshReceiptPayload {
+    pub next_cookie_header: String,
+    pub next_access_token: String,
+    pub next_csrf_token: String,
+    pub signing_key_base64_url: String,
+    pub device: DeviceGrantView,
+    pub credential: ShortLivedSessionCredential,
+    pub user: Option<HubUserView>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CookieTransportSpec<'a> {
+    pub canonical_origin: &'a str,
+    pub scheme: EffectiveScheme,
+    pub listen_port: u16,
+    pub expected_cookie_name: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct CookieIssuedSession {
+    pub user: Option<HubUserView>,
+    pub issued: IssuedDeviceCredentials,
+    pub csrf_token: String,
+    pub set_cookie_header: String,
+    pub recovered_from_receipt: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CookieAuthError {
+    pub error: HubError,
+    pub clear_cookie_header: Option<String>,
 }
 
 pub struct HubInner {
@@ -362,6 +457,8 @@ pub struct HubInner {
     pub login_failures: LoginFailureTracker,
     pub ws_sessions: HashMap<String, ActiveWsSession>,
     pub run_chunks: HashMap<String, ConnectorRunChunk>,
+    /// Ephemeral in-memory single-use recovery receipts for lost `Set-Cookie` responses (never persisted).
+    pub pending_cookie_receipts: HashMap<String, PendingCookieRefreshReceipt>,
 }
 
 pub struct HubEngine {
@@ -370,6 +467,9 @@ pub struct HubEngine {
     pub grok_routine: Arc<crate::grok_routine::GrokRoutineBridge>,
     pub(crate) grok_routine_collab_links:
         RwLock<HashMap<String, grok_collab::GrokRoutineCollabLink>>,
+    pub(crate) cookie_bind_key: Zeroizing<[u8; 32]>,
+    pub(crate) csrf_key: Zeroizing<[u8; 32]>,
+    pub(crate) receipt_seal_key: Zeroizing<[u8; 32]>,
     pub config: HubConfig,
     pub storage: Arc<dyn StorageBackend>,
     pub context_governance: Arc<ContextGovernanceEngine>,
@@ -391,7 +491,7 @@ fn conv_composite_key(tenant_id: &str, conversation_id: &str) -> String {
     format!("{}::{}", tenant_id, conversation_id)
 }
 
-fn normalize_audit_action(raw: &str) -> String {
+pub fn normalize_audit_action(raw: &str) -> String {
     if ALLOWED_AUDIT_ACTIONS.contains(&raw) {
         raw.to_string()
     } else {
@@ -399,7 +499,7 @@ fn normalize_audit_action(raw: &str) -> String {
     }
 }
 
-fn normalize_audit_reason(raw: Option<&str>) -> String {
+pub fn normalize_audit_reason(raw: Option<&str>) -> String {
     if let Some(r) = raw {
         if ALLOWED_AUDIT_REASONS.contains(&r) {
             return r.to_string();
@@ -409,10 +509,34 @@ fn normalize_audit_reason(raw: Option<&str>) -> String {
                 "FORBIDDEN".to_string()
             }
             "APPROVAL_GRANTED" => "OK".to_string(),
-            _ => "OK".to_string(),
+            // Never silently fold an unknown reason into "OK"
+            _ => "FORBIDDEN".to_string(),
         };
     }
     "OK".to_string()
+}
+
+pub fn normalize_audit_reason_for_outcome(raw: Option<&str>, outcome: &str) -> String {
+    match raw {
+        Some(r) => {
+            if ALLOWED_AUDIT_REASONS.contains(&r) {
+                r.to_string()
+            } else if r == "APPROVAL_GRANTED" && outcome == "allow" {
+                "OK".to_string()
+            } else if outcome == "allow" {
+                "OK".to_string()
+            } else {
+                "FORBIDDEN".to_string()
+            }
+        }
+        None => {
+            if outcome == "allow" {
+                "OK".to_string()
+            } else {
+                "FORBIDDEN".to_string()
+            }
+        }
+    }
 }
 
 fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
@@ -472,6 +596,12 @@ impl HubEngine {
             },
         );
 
+        let cookie_bind_key =
+            derive_cookie_bind_key(&config.master_key_base64url, &config.hub_id)?;
+        let csrf_key = derive_csrf_key(&config.master_key_base64url, &config.hub_id)?;
+        let mut receipt_seal_key = Zeroizing::new([0u8; 32]);
+        receipt_seal_key.copy_from_slice(&random_bytes(32));
+
         Ok(Arc::new(Self {
             config,
             storage,
@@ -482,6 +612,9 @@ impl HubEngine {
             friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry::new(),
             grok_routine,
             grok_routine_collab_links: RwLock::new(HashMap::new()),
+            cookie_bind_key,
+            csrf_key,
+            receipt_seal_key,
             collab_cancel_tokens: RwLock::new(HashMap::new()),
             inner: RwLock::new(HubInner {
                 event_log,
@@ -496,6 +629,7 @@ impl HubEngine {
                 login_failures,
                 ws_sessions: HashMap::new(),
                 run_chunks: HashMap::new(),
+                pending_cookie_receipts: HashMap::new(),
             }),
         }))
     }
@@ -527,6 +661,18 @@ impl HubEngine {
     // -----------------------------------------------------------------------
 
     pub fn handshake_info(&self) -> HubHandshakeInfo {
+        let mut capabilities = vec![
+            "workspace-contacts/1".to_string(),
+            "collab-runs-v1".to_string(),
+            "prompt-templates-v1".to_string(),
+            "export-v1".to_string(),
+            "relay-caps-v1".to_string(),
+            "capability-negotiation-v1".to_string(),
+            "omit-unused-signing-key-v1".to_string(),
+        ];
+        if self.config.cookie_refresh_mode == CookieRefreshMode::Enabled {
+            capabilities.push("auth-cookie-refresh-v1".to_string());
+        }
         HubHandshakeInfo {
             hub_id: self.config.hub_id.clone(),
             hub_version: DEFAULT_HUB_VERSION.to_string(),
@@ -535,15 +681,7 @@ impl HubEngine {
             min_client_version: DEFAULT_MIN_CLIENT_VERSION.to_string(),
             recommended_client_version: Some(DEFAULT_HUB_VERSION.to_string()),
             read_only_degraded_supported: true,
-            capabilities: vec![
-                "workspace-contacts/1".to_string(),
-                "collab-runs-v1".to_string(),
-                "prompt-templates-v1".to_string(),
-                "export-v1".to_string(),
-                "relay-caps-v1".to_string(),
-                "capability-negotiation-v1".to_string(),
-                "omit-unused-signing-key-v1".to_string(),
-            ],
+            capabilities,
             supported_transports: vec![
                 "http".to_string(),
                 "ws".to_string(),
@@ -772,13 +910,41 @@ impl HubEngine {
             conversation_id: conversation_id.map(String::from),
             resource_kind: resource_kind.map(String::from),
             resource_id: resource_id.map(String::from),
-            reason_code: normalize_audit_reason(reason_code),
+            reason_code: normalize_audit_reason_for_outcome(reason_code, outcome),
         };
         inner.security_state.audit_log.push(entry);
         if inner.security_state.audit_log.len() > MAX_AUDIT_ENTRIES {
             let excess = inner.security_state.audit_log.len() - MAX_AUDIT_ENTRIES;
             inner.security_state.audit_log.drain(0..excess);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_security_audit(
+        &self,
+        action: &str,
+        outcome: &str,
+        tenant_id: Option<&str>,
+        actor_id: Option<&str>,
+        device_id: Option<&str>,
+        resource_kind: Option<&str>,
+        resource_id: Option<&str>,
+        reason_code: Option<&str>,
+    ) {
+        let mut inner = self.inner.write().unwrap();
+        Self::push_audit(
+            &mut inner,
+            action,
+            outcome,
+            tenant_id,
+            actor_id,
+            device_id,
+            None,
+            resource_kind,
+            resource_id,
+            reason_code,
+        );
+        let _ = self.persist_security_state(&mut inner);
     }
 
     pub fn list_audit_entries(&self, tenant_id: Option<&str>) -> Vec<SecurityAuditEntry> {
@@ -1301,8 +1467,178 @@ impl HubEngine {
             &platform,
             peer_id_raw.map(str::trim).filter(|s| !s.is_empty()),
             scopes,
+            None,
         )?;
         Ok((user_view, issued))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn authenticate_password_and_login_cookie(
+        &self,
+        client_ip: &str,
+        username_raw: &str,
+        password: &str,
+        tenant_id_raw: Option<&str>,
+        device_name_raw: Option<&str>,
+        platform_raw: Option<&str>,
+        peer_id_raw: Option<&str>,
+        requested_scopes: Option<Vec<String>>,
+        spec: CookieTransportSpec<'_>,
+    ) -> HubResult<CookieIssuedSession> {
+        if self.config.cookie_refresh_mode != CookieRefreshMode::Enabled {
+            self.record_security_audit(
+                "auth.cookie_disabled_reauth",
+                "deny",
+                tenant_id_raw,
+                None,
+                None,
+                Some("device"),
+                None,
+                Some("COOKIE_REFRESH_DISABLED"),
+            );
+            return Err(HubError::conflict(
+                "COOKIE_REFRESH_DISABLED",
+                "Cookie refresh login is disabled",
+            ));
+        }
+
+        let username = username_raw.trim().to_ascii_lowercase();
+        let tenant_id = normalize_tenant(tenant_id_raw);
+        let fail_key = format!(
+            "login-fail:{}:{}:{}",
+            client_ip,
+            tenant_id,
+            if username.is_empty() { "_" } else { &username }
+        );
+
+        let now = now_ms();
+        let stored_hash_opt = {
+            let mut inner = self.inner.write().unwrap();
+            if let Err(e) = inner.login_failures.assert_not_blocked(&fail_key, now) {
+                Self::push_audit(
+                    &mut inner,
+                    "rate_limited",
+                    "deny",
+                    Some(&tenant_id),
+                    None,
+                    None,
+                    None,
+                    Some("device"),
+                    None,
+                    Some("RATE_LIMITED"),
+                );
+                let _ = self.persist_security_state(&mut inner);
+                return Err(e);
+            }
+            inner
+                .users_state
+                .users
+                .iter()
+                .find(|u| u.tenant_id == tenant_id && u.username == username)
+                .map(|u| (u.password_hash.clone(), u.disabled))
+        };
+
+        let valid = match stored_hash_opt {
+            None => {
+                let _ = verify_password_scrypt(password, "invalid-placeholder");
+                false
+            }
+            Some((hash, disabled)) => verify_password_scrypt(password, &hash) && !disabled,
+        };
+
+        if !valid {
+            let mut inner = self.inner.write().unwrap();
+            inner.login_failures.record_failure(&fail_key, now_ms());
+            Self::push_audit(
+                &mut inner,
+                "auth.failed",
+                "deny",
+                Some(&tenant_id),
+                None,
+                None,
+                None,
+                Some("device"),
+                None,
+                Some("UNAUTHORIZED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::unauthorized("Authentication failed"));
+        }
+
+        let platform = normalize_platform(platform_raw)?;
+        let device_name = device_name_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{}-client", platform));
+        let scopes = resolve_requested_scopes(requested_scopes)?;
+
+        let mut inner = self.inner.write().unwrap();
+        inner.login_failures.clear(&fail_key);
+
+        let user_view = {
+            let rec = inner
+                .users_state
+                .users
+                .iter_mut()
+                .find(|u| u.tenant_id == tenant_id && u.username == username)
+                .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
+            let ts = now_ms();
+            rec.last_login_at_ms = Some(ts);
+            rec.updated_at_ms = ts;
+            HubUserView::from(&*rec)
+        };
+        self.persist_users_state(&mut inner)?;
+
+        let issued = self.register_device_locked(
+            &mut inner,
+            &user_view.tenant_id,
+            &user_view.account_id,
+            &user_view.user_id,
+            &device_name,
+            &platform,
+            peer_id_raw.map(str::trim).filter(|s| !s.is_empty()),
+            scopes,
+            Some(spec.canonical_origin),
+        )?;
+        let csrf_binding_id = inner
+            .security_state
+            .devices
+            .iter()
+            .find(|d| d.device_id == issued.device.device_id)
+            .and_then(|d| d.csrf_binding_id.clone())
+            .ok_or_else(|| HubError::internal("Missing csrf_binding_id for cookie device"))?;
+        let ts = now_ms();
+        let csrf_token = sign_web_csrf_token(
+            &self.csrf_key,
+            &self.config.hub_id,
+            &issued.device.tenant_id,
+            &issued.device.account_id,
+            &issued.device.device_id,
+            spec.canonical_origin,
+            &csrf_binding_id,
+            ts,
+        )?;
+        let cookie_val = format_refresh_cookie_value(
+            &self.cookie_bind_key,
+            spec.expected_cookie_name,
+            &self.config.hub_id,
+            spec.canonical_origin,
+            spec.scheme,
+            spec.listen_port,
+            &issued.device.account_id,
+            &issued.device.device_id,
+            &issued.refresh_token,
+        )?;
+        let set_cookie_header =
+            build_set_refresh_cookie_header(spec.expected_cookie_name, &cookie_val, spec.scheme);
+        Ok(CookieIssuedSession {
+            user: Some(user_view),
+            issued,
+            csrf_token,
+            set_cookie_header,
+            recovered_from_receipt: false,
+        })
     }
 
     pub fn get_user_by_id(&self, user_id: &str, tenant_id: &str) -> Option<HubUserView> {
@@ -1330,6 +1666,7 @@ impl HubEngine {
         platform: &str,
         bound_peer_id: Option<&str>,
         scopes: Vec<String>,
+        cookie_origin: Option<&str>,
     ) -> HubResult<IssuedDeviceCredentials> {
         if !is_valid_entity_id(owner_id) {
             return Err(HubError::invalid_input("Invalid ownerId"));
@@ -1352,6 +1689,15 @@ impl HubEngine {
         let refresh_token = format!("hubref_{}", random_base64url(32));
         let signing_key = random_base64url(32);
         let fingerprint = compute_key_fingerprint(&signing_key);
+
+        let (refresh_transport, csrf_binding_id, cookie_origin_owned) = match cookie_origin {
+            Some(origin) => (
+                RefreshTransport::Cookie,
+                Some(random_base64url(16)),
+                Some(origin.to_string()),
+            ),
+            None => (RefreshTransport::Json, None, None),
+        };
 
         let rec = DeviceGrantRecord {
             device_id: device_id.clone(),
@@ -1376,6 +1722,9 @@ impl HubEngine {
             revoked_at_ms: None,
             archived_at_ms: None,
             archived_by: None,
+            refresh_transport,
+            csrf_binding_id,
+            cookie_origin: cookie_origin_owned,
         };
         let view = DeviceGrantView::from(&rec);
         let cred = ShortLivedSessionCredential {
@@ -1539,6 +1888,14 @@ impl HubEngine {
             .device_limiter
             .consume(&format!("dev:{}", device_id), now)?;
         inner.security_state.devices[idx].last_seen_at_ms = now;
+        // RHEA-708 §4.3: Immediately burn pending cookie refresh receipt upon first use of the new access token
+        if inner
+            .pending_cookie_receipts
+            .get(&device_id)
+            .is_some_and(|r| safe_equal_str(&r.next_access_token_hash, &incoming_hash))
+        {
+            inner.pending_cookie_receipts.remove(&device_id);
+        }
         let view = DeviceGrantView::from(&inner.security_state.devices[idx]);
         self.persist_security_state(&mut inner)?;
         let ctx = RequestContext {
@@ -1564,6 +1921,65 @@ impl HubEngine {
         let incoming_hash = sha256_hex(clean);
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+
+        // Anti-downgrade guard (RHEA-708 v2 §二 Step 2): pure JSON refresh MUST NEVER serve a Cookie-track device.
+        if let Some(exp_dev) = expected_device_id {
+            if let Some(d) = inner
+                .security_state
+                .devices
+                .iter()
+                .find(|d| d.device_id == exp_dev && d.refresh_transport == RefreshTransport::Cookie)
+            {
+                let (tenant_id, owner_id, device_id) =
+                    (d.tenant_id.clone(), d.owner_id.clone(), d.device_id.clone());
+                Self::push_audit(
+                    &mut inner,
+                    "auth.failed",
+                    "deny",
+                    Some(&tenant_id),
+                    Some(&owner_id),
+                    Some(&device_id),
+                    None,
+                    Some("device"),
+                    Some(&device_id),
+                    Some("DOWNGRADE_FORBIDDEN"),
+                );
+                let _ = self.persist_security_state(&mut inner);
+                return Err(HubError::new(
+                    "DOWNGRADE_FORBIDDEN",
+                    "Cookie-bound sessions cannot downgrade to JSON refresh",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+        }
+        if let Some(d) = inner.security_state.devices.iter().find(|d| {
+            d.refresh_transport == RefreshTransport::Cookie
+                && (safe_equal_str(&d.refresh_token_hash, &incoming_hash)
+                    || d.used_refresh_token_hashes
+                        .iter()
+                        .any(|old| safe_equal_str(old, &incoming_hash)))
+        }) {
+            let (tenant_id, owner_id, device_id) =
+                (d.tenant_id.clone(), d.owner_id.clone(), d.device_id.clone());
+            Self::push_audit(
+                &mut inner,
+                "auth.failed",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(&device_id),
+                None,
+                Some("device"),
+                Some(&device_id),
+                Some("DOWNGRADE_FORBIDDEN"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::new(
+                "DOWNGRADE_FORBIDDEN",
+                "Cookie-bound sessions cannot downgrade to JSON refresh",
+                StatusCode::FORBIDDEN,
+            ));
+        }
 
         // 1. Reuse detection -> immediate revocation + WS kick!
         if let Some(idx) = inner.security_state.devices.iter().position(|d| {
@@ -1980,6 +2396,7 @@ impl HubEngine {
         }
 
         let now = now_ms();
+        inner.pending_cookie_receipts.remove(target_device_id);
         if inner.security_state.devices[idx].revoked_at_ms.is_none() {
             inner.security_state.devices[idx].revoked_at_ms = Some(now);
             Self::disconnect_device_ws_locked(
@@ -2282,7 +2699,1462 @@ impl HubEngine {
             &platform,
             peer_id,
             scopes,
+            None,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_pairing_cookie(
+        &self,
+        pairing_token: &str,
+        device_name: &str,
+        platform_raw: Option<&str>,
+        peer_id: Option<&str>,
+        requested_scopes: Option<Vec<String>>,
+        spec: CookieTransportSpec<'_>,
+    ) -> HubResult<CookieIssuedSession> {
+        if self.config.cookie_refresh_mode != CookieRefreshMode::Enabled {
+            self.record_security_audit(
+                "auth.cookie_disabled_reauth",
+                "deny",
+                None,
+                None,
+                None,
+                Some("pairing"),
+                None,
+                Some("COOKIE_REFRESH_DISABLED"),
+            );
+            return Err(HubError::conflict(
+                "COOKIE_REFRESH_DISABLED",
+                "Cookie refresh pairing is disabled",
+            ));
+        }
+
+        let token_hash = sha256_hex(pairing_token.trim());
+        let platform = normalize_platform(platform_raw)?;
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+
+        let idx = inner
+            .security_state
+            .pairing_challenges
+            .iter()
+            .position(|c| safe_equal_str(&c.token_hash, &token_hash))
+            .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
+
+        let (tenant_id, account_id, owner_id, bound_peer, allowed, consumed, expired) = {
+            let c = &inner.security_state.pairing_challenges[idx];
+            (
+                c.tenant_id.clone(),
+                c.account_id.clone(),
+                c.owner_id.clone(),
+                c.bound_peer_id.clone(),
+                c.allowed_scopes.clone(),
+                c.consumed_at_ms.is_some(),
+                now >= c.expires_at_ms,
+            )
+        };
+        if consumed || expired {
+            return Err(HubError::unauthorized("Authentication failed"));
+        }
+        if let Some(ref bp) = bound_peer {
+            if peer_id != Some(bp.as_str()) {
+                return Err(HubError::unauthorized("Authentication failed"));
+            }
+        }
+        let scopes = match requested_scopes {
+            Some(req) => {
+                for s in &req {
+                    if !allowed.contains(s) {
+                        return Err(HubError::forbidden("Requested scope exceeds pairing allowance"));
+                    }
+                }
+                req
+            }
+            None => allowed,
+        };
+        inner.security_state.pairing_challenges[idx].consumed_at_ms = Some(now);
+        let issued = self.register_device_locked(
+            &mut inner,
+            &tenant_id,
+            &account_id,
+            &owner_id,
+            device_name,
+            &platform,
+            peer_id,
+            scopes,
+            Some(spec.canonical_origin),
+        )?;
+        let csrf_binding_id = inner
+            .security_state
+            .devices
+            .iter()
+            .find(|d| d.device_id == issued.device.device_id)
+            .and_then(|d| d.csrf_binding_id.clone())
+            .ok_or_else(|| HubError::internal("Missing csrf_binding_id for cookie device"))?;
+        let csrf_token = sign_web_csrf_token(
+            &self.csrf_key,
+            &self.config.hub_id,
+            &issued.device.tenant_id,
+            &issued.device.account_id,
+            &issued.device.device_id,
+            spec.canonical_origin,
+            &csrf_binding_id,
+            now,
+        )?;
+        let cookie_val = format_refresh_cookie_value(
+            &self.cookie_bind_key,
+            spec.expected_cookie_name,
+            &self.config.hub_id,
+            spec.canonical_origin,
+            spec.scheme,
+            spec.listen_port,
+            &issued.device.account_id,
+            &issued.device.device_id,
+            &issued.refresh_token,
+        )?;
+        let set_cookie_header =
+            build_set_refresh_cookie_header(spec.expected_cookie_name, &cookie_val, spec.scheme);
+        Ok(CookieIssuedSession {
+            user: None,
+            issued,
+            csrf_token,
+            set_cookie_header,
+            recovered_from_receipt: false,
+        })
+    }
+
+    pub fn get_device_refresh_transport(&self, tenant_id: &str, device_id: &str) -> RefreshTransport {
+        let inner = self.inner.read().unwrap();
+        inner
+            .security_state
+            .devices
+            .iter()
+            .find(|d| d.tenant_id == tenant_id && d.device_id == device_id)
+            .map(|d| d.refresh_transport)
+            .unwrap_or(RefreshTransport::Json)
+    }
+
+    /// Verifies same-origin CSRF + account/device binding for Cookie-track `POST /api/hub/v1/auth/logout`.
+    pub fn verify_cookie_logout_csrf(
+        &self,
+        tenant_id: &str,
+        device_id: &str,
+        hdr_account_id: Option<&str>,
+        hdr_device_id: Option<&str>,
+        csrf_header: Result<Option<&str>, ()>,
+        canonical_origin: &str,
+    ) -> HubResult<()> {
+        let mut inner = self.inner.write().unwrap();
+        let raw_csrf = match csrf_header {
+            Ok(Some(c)) => c,
+            _ => {
+                Self::push_audit(
+                    &mut inner,
+                    "auth.failed",
+                    "deny",
+                    Some(tenant_id),
+                    None,
+                    Some(device_id),
+                    None,
+                    Some("device"),
+                    Some(device_id),
+                    Some("CSRF_INVALID"),
+                );
+                let _ = self.persist_security_state(&mut inner);
+                return Err(HubError::new(
+                    "CSRF_INVALID",
+                    "Invalid or missing CSRF token",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+        };
+        let ok = inner
+            .security_state
+            .devices
+            .iter()
+            .find(|d| d.tenant_id == tenant_id && d.device_id == device_id)
+            .is_some_and(|d| {
+                d.refresh_transport == RefreshTransport::Cookie
+                    && hdr_device_id == Some(d.device_id.as_str())
+                    && hdr_account_id == Some(d.account_id.as_str())
+                    && d.cookie_origin.as_deref() == Some(canonical_origin)
+                    && d.csrf_binding_id.as_deref().is_some_and(|bid| {
+                        verify_web_csrf_token(
+                            &self.csrf_key,
+                            raw_csrf,
+                            &self.config.hub_id,
+                            &d.tenant_id,
+                            &d.account_id,
+                            &d.device_id,
+                            canonical_origin,
+                            bid,
+                        )
+                    })
+            });
+        if !ok {
+            Self::push_audit(
+                &mut inner,
+                "auth.failed",
+                "deny",
+                Some(tenant_id),
+                None,
+                Some(device_id),
+                None,
+                Some("device"),
+                Some(device_id),
+                Some("CSRF_INVALID"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(HubError::new(
+                "CSRF_INVALID",
+                "Invalid CSRF token or device/origin binding",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        Ok(())
+    }
+
+    fn receipt_aad(
+        hub_id: &str,
+        tenant_id: &str,
+        account_id: &str,
+        device_id: &str,
+        canonical_origin: &str,
+        kind: ReceiptKind,
+    ) -> Vec<u8> {
+        format!(
+            "botark-cookie-receipt-v1|{}|{}|{}|{}|{}|{}",
+            hub_id,
+            tenant_id,
+            account_id,
+            device_id,
+            canonical_origin,
+            kind.as_str()
+        )
+        .into_bytes()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seal_pending_receipt(
+        &self,
+        kind: ReceiptKind,
+        idempotency_key: &str,
+        prev_rt_hash: String,
+        canonical_origin: &str,
+        now: i64,
+        session: &CookieIssuedSession,
+    ) -> HubResult<PendingCookieRefreshReceipt> {
+        let payload = SealedCookieRefreshReceiptPayload {
+            next_cookie_header: session.set_cookie_header.clone(),
+            next_access_token: session.issued.access_token.clone(),
+            next_csrf_token: session.csrf_token.clone(),
+            signing_key_base64_url: session.issued.signing_key_base64_url.clone(),
+            device: session.issued.device.clone(),
+            credential: session.issued.credential.clone(),
+            user: session.user.clone(),
+        };
+        let raw_json = Zeroizing::new(
+            serde_json::to_vec(&payload)
+                .map_err(|_| HubError::internal("Failed to serialize cookie receipt payload"))?,
+        );
+        let aad = Self::receipt_aad(
+            &self.config.hub_id,
+            &session.issued.device.tenant_id,
+            &session.issued.device.account_id,
+            &session.issued.device.device_id,
+            canonical_origin,
+            kind,
+        );
+        let (iv, ct) = seal_ephemeral_memory_bytes(&raw_json, &self.receipt_seal_key, &aad)?;
+        Ok(PendingCookieRefreshReceipt {
+            kind,
+            attempt_id_hash: sha256_hex(idempotency_key),
+            prev_rt_hash,
+            next_access_token_hash: sha256_hex(&session.issued.access_token),
+            expected_device_id: session.issued.device.device_id.clone(),
+            expected_device_key_fp: session.issued.device.device_key_fingerprint.clone(),
+            expected_account_id: session.issued.device.account_id.clone(),
+            expected_origin: canonical_origin.to_string(),
+            expires_at_ms: now + PENDING_COOKIE_RECEIPT_TTL_MS,
+            consumed: false,
+            sealed_iv: iv,
+            sealed_ciphertext: ct,
+        })
+    }
+
+    fn unseal_pending_receipt(
+        &self,
+        receipt: &PendingCookieRefreshReceipt,
+        tenant_id: &str,
+    ) -> HubResult<CookieIssuedSession> {
+        let aad = Self::receipt_aad(
+            &self.config.hub_id,
+            tenant_id,
+            &receipt.expected_account_id,
+            &receipt.expected_device_id,
+            &receipt.expected_origin,
+            receipt.kind,
+        );
+        let pt = unseal_ephemeral_memory_bytes(
+            &receipt.sealed_iv,
+            &receipt.sealed_ciphertext,
+            &self.receipt_seal_key,
+            &aad,
+        )?;
+        let payload: SealedCookieRefreshReceiptPayload = serde_json::from_slice(&pt)
+            .map_err(|_| HubError::unauthorized("Authentication failed"))?;
+        Ok(CookieIssuedSession {
+            user: payload.user,
+            issued: IssuedDeviceCredentials {
+                device: payload.device,
+                access_token: payload.next_access_token,
+                refresh_token: String::new(),
+                signing_key_base64_url: payload.signing_key_base64_url,
+                credential: payload.credential,
+            },
+            csrf_token: payload.next_csrf_token,
+            set_cookie_header: payload.next_cookie_header,
+            recovered_from_receipt: true,
+        })
+    }
+
+    fn revoke_for_reuse_locked(
+        &self,
+        inner: &mut HubInner,
+        idx: usize,
+        now: i64,
+    ) -> (String, String, String) {
+        let (tenant_id, owner_id, device_id, already_revoked) = {
+            let d = &inner.security_state.devices[idx];
+            (
+                d.tenant_id.clone(),
+                d.owner_id.clone(),
+                d.device_id.clone(),
+                d.revoked_at_ms.is_some(),
+            )
+        };
+        inner.pending_cookie_receipts.remove(&device_id);
+        if !already_revoked {
+            inner.security_state.devices[idx].revoked_at_ms = Some(now);
+            Self::disconnect_device_ws_locked(inner, &tenant_id, &device_id, "device_revoked", now);
+            let mut payload = serde_json::Map::new();
+            payload.insert("revokedDeviceId".into(), json!(device_id));
+            payload.insert("reason".into(), json!("refresh_token_reuse"));
+            Self::append_event_locked(
+                inner,
+                &tenant_id,
+                "__hub__",
+                0,
+                "device.revoked",
+                &owner_id,
+                &device_id,
+                now,
+                None,
+                MessageVisibility::Restricted {
+                    allowed_participant_ids: vec![owner_id.clone()],
+                },
+                None,
+                payload,
+            );
+            let _ = self.persist_event_log(inner);
+        }
+        Self::push_audit(
+            inner,
+            "session.replay_revoked",
+            "deny",
+            Some(&tenant_id),
+            Some(&owner_id),
+            Some(&device_id),
+            None,
+            Some("device"),
+            Some(&device_id),
+            Some("REPLAY_DETECTED"),
+        );
+        let _ = self.persist_security_state(inner);
+        (tenant_id, owner_id, device_id)
+    }
+
+    /// Executes Steps 5–11 of the RHEA-708 v2 deterministic `POST /api/hub/v1/auth/refresh`
+    /// Cookie refresh & `JSON -> Cookie` one-way hot migration pipeline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_cookie_session(
+        &self,
+        spec: CookieTransportSpec<'_>,
+        cookie_scan: &CookieScanResult,
+        body_refresh_token: Option<&str>,
+        hdr_account_id: Option<&str>,
+        hdr_device_id: Option<&str>,
+        body_device_id: Option<&str>,
+        expected_fp: Option<&str>,
+        csrf_header: Result<Option<&str>, ()>,
+        idempotency_key: Option<&str>,
+    ) -> Result<CookieIssuedSession, CookieAuthError> {
+        let clear_hdr =
+            build_clear_refresh_cookie_header(spec.expected_cookie_name, spec.scheme);
+        let err_no_clear = |error: HubError| CookieAuthError {
+            error,
+            clear_cookie_header: None,
+        };
+        let err_with_clear = |error: HubError| CookieAuthError {
+            error,
+            clear_cookie_header: Some(clear_hdr.clone()),
+        };
+
+        // If both X-Hub-Device-Id and body.deviceId are provided, they must match.
+        if let (Some(hd), Some(bd)) = (hdr_device_id, body_device_id) {
+            if hd != bd {
+                self.record_security_audit(
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    Some(hd),
+                    Some("device"),
+                    Some(hd),
+                    Some("COOKIE_BINDING_MISMATCH"),
+                );
+                return Err(err_no_clear(HubError::unauthorized("Authentication failed")));
+            }
+        }
+        let claimed_device_id = hdr_device_id.or(body_device_id);
+        let now = now_ms();
+
+        // -----------------------------------------------------------------
+        // Step 5: Cookie missing branch (`count == 0`)
+        // -----------------------------------------------------------------
+        if cookie_scan.matching_values.is_empty() {
+            // Sub-branch 5a: body carries `refreshToken` -> JSON -> Cookie one-way hot migration
+            // or `UpgradeJsonToCookie` <=15s single-use lost-response recovery.
+            if let Some(raw_rt) = body_refresh_token {
+                let incoming_hash = sha256_hex(raw_rt);
+                let mut inner = self.inner.write().unwrap();
+
+                let Some(idx) = inner.security_state.devices.iter().position(|d| {
+                    safe_equal_str(&d.refresh_token_hash, &incoming_hash)
+                        || d.used_refresh_token_hashes
+                            .iter()
+                            .any(|old| safe_equal_str(old, &incoming_hash))
+                }) else {
+                    Self::push_audit(
+                        &mut inner,
+                        "auth.failed",
+                        "deny",
+                        None,
+                        None,
+                        claimed_device_id,
+                        None,
+                        Some("device"),
+                        claimed_device_id,
+                        Some("UNAUTHORIZED"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Err(err_no_clear(HubError::unauthorized("Authentication failed")));
+                };
+
+                let (
+                    tenant_id,
+                    account_id,
+                    owner_id,
+                    device_id,
+                    fp,
+                    transport,
+                    revoked,
+                    expired,
+                    is_used_rt,
+                    is_current_rt,
+                ) = {
+                    let d = &inner.security_state.devices[idx];
+                    (
+                        d.tenant_id.clone(),
+                        d.account_id.clone(),
+                        d.owner_id.clone(),
+                        d.device_id.clone(),
+                        d.device_key_fingerprint.clone(),
+                        d.refresh_transport,
+                        d.revoked_at_ms.is_some(),
+                        now >= d.refresh_expires_at_ms,
+                        d.used_refresh_token_hashes
+                            .iter()
+                            .any(|old| safe_equal_str(old, &incoming_hash)),
+                        safe_equal_str(&d.refresh_token_hash, &incoming_hash),
+                    )
+                };
+
+                // Verify claimed deviceId & accountId match the token owner
+                if claimed_device_id.is_some_and(|cd| cd != device_id)
+                    || hdr_account_id.is_some_and(|ha| ha != account_id)
+                {
+                    Self::push_audit(
+                        &mut inner,
+                        "auth.failed",
+                        "deny",
+                        Some(&tenant_id),
+                        Some(&owner_id),
+                        Some(&device_id),
+                        None,
+                        Some("device"),
+                        Some(&device_id),
+                        Some("COOKIE_BINDING_MISMATCH"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Err(err_no_clear(HubError::unauthorized("Authentication failed")));
+                }
+
+                // Authoritative revocation check strictly FIRST
+                if revoked {
+                    inner.pending_cookie_receipts.remove(&device_id);
+                    Self::push_audit(
+                        &mut inner,
+                        "auth.revoked",
+                        "deny",
+                        Some(&tenant_id),
+                        Some(&owner_id),
+                        Some(&device_id),
+                        None,
+                        Some("device"),
+                        Some(&device_id),
+                        Some("DEVICE_REVOKED"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Err(err_with_clear(HubError::new(
+                        "DEVICE_REVOKED",
+                        "Authentication failed",
+                        StatusCode::UNAUTHORIZED,
+                    )));
+                }
+
+                // Already in Cookie track? Only `UpgradeJsonToCookie` <=15s single-use receipt can match.
+                if transport == RefreshTransport::Cookie {
+                    if let Some(receipt) = inner.pending_cookie_receipts.get(&device_id) {
+                        if receipt.kind == ReceiptKind::UpgradeJsonToCookie
+                            && safe_equal_str(&receipt.prev_rt_hash, &incoming_hash)
+                        {
+                            if self.config.cookie_refresh_mode == CookieRefreshMode::Disabled {
+                                inner.pending_cookie_receipts.remove(&device_id);
+                                Self::push_audit(
+                                    &mut inner,
+                                    "auth.cookie_disabled_reauth",
+                                    "deny",
+                                    Some(&tenant_id),
+                                    Some(&owner_id),
+                                    Some(&device_id),
+                                    None,
+                                    Some("device"),
+                                    Some(&device_id),
+                                    Some("COOKIE_REFRESH_DISABLED"),
+                                );
+                                let _ = self.persist_security_state(&mut inner);
+                                return Err(err_with_clear(HubError::conflict(
+                                    "COOKIE_REFRESH_DISABLED",
+                                    "Cookie refresh mode is disabled",
+                                )));
+                            }
+
+                            let key_ok = idempotency_key.is_some_and(|k| {
+                                is_valid_refresh_idempotency_key(k)
+                                    && safe_equal_str(&receipt.attempt_id_hash, &sha256_hex(k))
+                            });
+                            let binding_ok = receipt.expected_device_id == device_id
+                                && receipt.expected_account_id == account_id
+                                && receipt.expected_origin == spec.canonical_origin
+                                && expected_fp.is_none_or(|efp| {
+                                    safe_equal_str(&receipt.expected_device_key_fp, efp)
+                                });
+                            let fresh_ok = !receipt.consumed && now <= receipt.expires_at_ms;
+
+                            if key_ok && binding_ok && fresh_ok {
+                                let consumed_receipt = inner
+                                    .pending_cookie_receipts
+                                    .remove(&device_id)
+                                    .expect("receipt just checked");
+                                let recovered = self
+                                    .unseal_pending_receipt(&consumed_receipt, &tenant_id)
+                                    .map_err(err_no_clear)?;
+                                Self::push_audit(
+                                    &mut inner,
+                                    "session.refresh_idempotent_recovered",
+                                    "allow",
+                                    Some(&tenant_id),
+                                    Some(&owner_id),
+                                    Some(&device_id),
+                                    None,
+                                    Some("device"),
+                                    Some(&device_id),
+                                    Some("OK"),
+                                );
+                                let _ = self.persist_security_state(&mut inner);
+                                return Ok(recovered);
+                            } else {
+                                // Receipt failed validation or expired -> burn and trigger standard Reuse Detection
+                                let (t_id, _, d_id) =
+                                    self.revoke_for_reuse_locked(&mut inner, idx, now);
+                                drop(inner);
+                                self.abort_runs_for_device(&t_id, &d_id);
+                                return Err(err_with_clear(HubError::new(
+                                    "REPLAY_DETECTED",
+                                    "Authentication failed",
+                                    StatusCode::UNAUTHORIZED,
+                                )));
+                            }
+                        }
+                    }
+
+                    if is_used_rt {
+                        let (t_id, _, d_id) = self.revoke_for_reuse_locked(&mut inner, idx, now);
+                        drop(inner);
+                        self.abort_runs_for_device(&t_id, &d_id);
+                        return Err(err_with_clear(HubError::new(
+                            "REPLAY_DETECTED",
+                            "Authentication failed",
+                            StatusCode::UNAUTHORIZED,
+                        )));
+                    }
+
+                    Self::push_audit(
+                        &mut inner,
+                        "auth.failed",
+                        "deny",
+                        Some(&tenant_id),
+                        Some(&owner_id),
+                        Some(&device_id),
+                        None,
+                        Some("device"),
+                        Some(&device_id),
+                        Some("DOWNGRADE_FORBIDDEN"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Err(err_no_clear(HubError::new(
+                        "DOWNGRADE_FORBIDDEN",
+                        "Device is already in cookie refresh transport",
+                        StatusCode::FORBIDDEN,
+                    )));
+                }
+
+                // Device is currently in Json track:
+                if is_used_rt {
+                    let (t_id, _, d_id) = self.revoke_for_reuse_locked(&mut inner, idx, now);
+                    drop(inner);
+                    self.abort_runs_for_device(&t_id, &d_id);
+                    return Err(err_no_clear(HubError::new(
+                        "REPLAY_DETECTED",
+                        "Authentication failed",
+                        StatusCode::UNAUTHORIZED,
+                    )));
+                }
+
+                // In `drain` or `disabled`, reject upgrade WITHOUT rotating RT_0 and WITHOUT Set-Cookie.
+                if self.config.cookie_refresh_mode != CookieRefreshMode::Enabled {
+                    Self::push_audit(
+                        &mut inner,
+                        "auth.cookie_disabled_reauth",
+                        "deny",
+                        Some(&tenant_id),
+                        Some(&owner_id),
+                        Some(&device_id),
+                        None,
+                        Some("device"),
+                        Some(&device_id),
+                        Some("COOKIE_REFRESH_DISABLED"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Err(err_no_clear(HubError::conflict(
+                        "COOKIE_REFRESH_DISABLED",
+                        "Cookie refresh upgrade is disabled",
+                    )));
+                }
+
+                if !is_current_rt {
+                    return Err(err_no_clear(HubError::unauthorized("Authentication failed")));
+                }
+                if let Some(efp) = expected_fp {
+                    if !safe_equal_str(&fp, efp) {
+                        Self::push_audit(
+                            &mut inner,
+                            "auth.failed",
+                            "deny",
+                            Some(&tenant_id),
+                            Some(&owner_id),
+                            Some(&device_id),
+                            None,
+                            Some("device"),
+                            Some(&device_id),
+                            Some("FINGERPRINT_MISMATCH"),
+                        );
+                        let _ = self.persist_security_state(&mut inner);
+                        return Err(err_no_clear(HubError::unauthorized("Authentication failed")));
+                    }
+                }
+                if expired {
+                    Self::push_audit(
+                        &mut inner,
+                        "auth.expired",
+                        "deny",
+                        Some(&tenant_id),
+                        Some(&owner_id),
+                        Some(&device_id),
+                        None,
+                        Some("device"),
+                        Some(&device_id),
+                        Some("TOKEN_EXPIRED"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Err(err_no_clear(HubError::new(
+                        "TOKEN_EXPIRED",
+                        "Authentication failed",
+                        StatusCode::UNAUTHORIZED,
+                    )));
+                }
+
+                // Atomic one-way upgrade Json -> Cookie (`RT_0 -> RT_1`)
+                let next_access = format!("hubacc_{}", random_base64url(32));
+                let next_refresh = format!("hubref_{}", random_base64url(32));
+                let next_signing = random_base64url(32);
+                let csrf_binding_id = random_base64url(16);
+
+                let (view, cred) = {
+                    let rec = &mut inner.security_state.devices[idx];
+                    rec.used_refresh_token_hashes
+                        .push(rec.refresh_token_hash.clone());
+                    if rec.used_refresh_token_hashes.len() > 32 {
+                        let excess = rec.used_refresh_token_hashes.len() - 32;
+                        rec.used_refresh_token_hashes.drain(0..excess);
+                    }
+                    rec.session_id = format!("sess_{}", generate_uuid_v7(now));
+                    rec.access_token_hash = sha256_hex(&next_access);
+                    rec.access_expires_at_ms = now + self.config.access_ttl_ms;
+                    rec.refresh_token_hash = sha256_hex(&next_refresh);
+                    rec.refresh_expires_at_ms = now + DEFAULT_REFRESH_TTL_MS;
+                    rec.signing_key_base64_url = next_signing.clone();
+                    rec.last_seen_at_ms = now;
+                    rec.refresh_transport = RefreshTransport::Cookie;
+                    rec.csrf_binding_id = Some(csrf_binding_id.clone());
+                    rec.cookie_origin = Some(spec.canonical_origin.to_string());
+
+                    let view = DeviceGrantView::from(&*rec);
+                    let cred = ShortLivedSessionCredential {
+                        session_token_id: rec.session_id.clone(),
+                        tenant_id: rec.tenant_id.clone(),
+                        account_id: rec.account_id.clone(),
+                        principal_id: rec.owner_id.clone(),
+                        device_id: rec.device_id.clone(),
+                        device_key_fingerprint: rec.device_key_fingerprint.clone(),
+                        issued_at_ms: now,
+                        expires_at_ms: rec.access_expires_at_ms,
+                        revoked_at_ms: None,
+                        scopes: rec.scopes.clone(),
+                    };
+                    (view, cred)
+                };
+
+                let csrf_token = sign_web_csrf_token(
+                    &self.csrf_key,
+                    &self.config.hub_id,
+                    &tenant_id,
+                    &account_id,
+                    &device_id,
+                    spec.canonical_origin,
+                    &csrf_binding_id,
+                    now,
+                )
+                .map_err(err_no_clear)?;
+                let cookie_val = format_refresh_cookie_value(
+                    &self.cookie_bind_key,
+                    spec.expected_cookie_name,
+                    &self.config.hub_id,
+                    spec.canonical_origin,
+                    spec.scheme,
+                    spec.listen_port,
+                    &account_id,
+                    &device_id,
+                    &next_refresh,
+                )
+                .map_err(err_no_clear)?;
+                let set_cookie_header = build_set_refresh_cookie_header(
+                    spec.expected_cookie_name,
+                    &cookie_val,
+                    spec.scheme,
+                );
+                let user = inner
+                    .users_state
+                    .users
+                    .iter()
+                    .find(|u| u.tenant_id == tenant_id && u.user_id == owner_id)
+                    .map(HubUserView::from);
+
+                let session = CookieIssuedSession {
+                    user,
+                    issued: IssuedDeviceCredentials {
+                        device: view,
+                        access_token: next_access,
+                        refresh_token: next_refresh,
+                        signing_key_base64_url: next_signing,
+                        credential: cred,
+                    },
+                    csrf_token,
+                    set_cookie_header,
+                    recovered_from_receipt: false,
+                };
+
+                inner.pending_cookie_receipts.remove(&device_id);
+                if let Some(idem_key) = idempotency_key.filter(|k| is_valid_refresh_idempotency_key(k)) {
+                    let receipt = self
+                        .seal_pending_receipt(
+                            ReceiptKind::UpgradeJsonToCookie,
+                            idem_key,
+                            incoming_hash,
+                            spec.canonical_origin,
+                            now,
+                            &session,
+                        )
+                        .map_err(err_no_clear)?;
+                    inner
+                        .pending_cookie_receipts
+                        .insert(device_id.clone(), receipt);
+                }
+
+                Self::push_audit(
+                    &mut inner,
+                    "session.cookie_upgraded",
+                    "allow",
+                    Some(&tenant_id),
+                    Some(&owner_id),
+                    Some(&device_id),
+                    None,
+                    Some("device"),
+                    Some(&device_id),
+                    Some("OK"),
+                );
+                self.persist_security_state(&mut inner)
+                    .map_err(err_no_clear)?;
+                return Ok(session);
+            }
+
+            // Sub-branch 5b: count == 0 AND no body.refreshToken
+            if cookie_scan.has_other_botark_rt {
+                self.record_security_audit(
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    claimed_device_id,
+                    Some("device"),
+                    claimed_device_id,
+                    Some("COOKIE_INSTANCE_MISMATCH"),
+                );
+                return Err(err_no_clear(HubError::new(
+                    "REFRESH_COOKIE_MISSING",
+                    "Refresh cookie belongs to another Hub instance or port",
+                    StatusCode::UNAUTHORIZED,
+                )));
+            }
+
+            let raw_csrf = match csrf_header {
+                Ok(Some(c)) => c,
+                _ => {
+                    self.record_security_audit(
+                        "auth.failed",
+                        "deny",
+                        None,
+                        None,
+                        claimed_device_id,
+                        Some("device"),
+                        claimed_device_id,
+                        Some("CSRF_INVALID"),
+                    );
+                    return Err(err_no_clear(HubError::new(
+                        "CSRF_INVALID",
+                        "Missing or duplicate CSRF token",
+                        StatusCode::FORBIDDEN,
+                    )));
+                }
+            };
+
+            let (Some(account_id), Some(device_id)) = (hdr_account_id, claimed_device_id) else {
+                self.record_security_audit(
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    claimed_device_id,
+                    Some("device"),
+                    claimed_device_id,
+                    Some("CSRF_INVALID"),
+                );
+                return Err(err_no_clear(HubError::new(
+                    "CSRF_INVALID",
+                    "Missing account or device binding header",
+                    StatusCode::FORBIDDEN,
+                )));
+            };
+
+            let mut inner = self.inner.write().unwrap();
+            let device_meta = inner
+                .security_state
+                .devices
+                .iter()
+                .find(|d| d.device_id == device_id)
+                .and_then(|d| {
+                    let valid_csrf = d.refresh_transport == RefreshTransport::Cookie
+                        && d.account_id == account_id
+                        && d.cookie_origin.as_deref() == Some(spec.canonical_origin)
+                        && d.csrf_binding_id.as_deref().is_some_and(|bid| {
+                            verify_web_csrf_token(
+                                &self.csrf_key,
+                                raw_csrf,
+                                &self.config.hub_id,
+                                &d.tenant_id,
+                                &d.account_id,
+                                &d.device_id,
+                                spec.canonical_origin,
+                                bid,
+                            )
+                        });
+                    if valid_csrf {
+                        Some((
+                            d.tenant_id.clone(),
+                            d.owner_id.clone(),
+                            d.device_id.clone(),
+                            d.revoked_at_ms.is_some(),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+
+            let Some((tenant_id, owner_id, dev_id, is_revoked)) = device_meta else {
+                Self::push_audit(
+                    &mut inner,
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    Some(device_id),
+                    None,
+                    Some("device"),
+                    Some(device_id),
+                    Some("CSRF_INVALID"),
+                );
+                let _ = self.persist_security_state(&mut inner);
+                return Err(err_no_clear(HubError::new(
+                    "CSRF_INVALID",
+                    "Invalid CSRF token",
+                    StatusCode::FORBIDDEN,
+                )));
+            };
+
+            // Revocation strictly BEFORE `disabled` (NV-ROLL-05 evicted-cookie path)
+            if is_revoked {
+                inner.pending_cookie_receipts.remove(&dev_id);
+                Self::push_audit(
+                    &mut inner,
+                    "auth.revoked",
+                    "deny",
+                    Some(&tenant_id),
+                    Some(&owner_id),
+                    Some(&dev_id),
+                    None,
+                    Some("device"),
+                    Some(&dev_id),
+                    Some("DEVICE_REVOKED"),
+                );
+                let _ = self.persist_security_state(&mut inner);
+                return Err(err_with_clear(HubError::new(
+                    "DEVICE_REVOKED",
+                    "Authentication failed",
+                    StatusCode::UNAUTHORIZED,
+                )));
+            }
+
+            if self.config.cookie_refresh_mode == CookieRefreshMode::Disabled {
+                inner.pending_cookie_receipts.remove(&dev_id);
+                Self::push_audit(
+                    &mut inner,
+                    "auth.cookie_disabled_reauth",
+                    "deny",
+                    Some(&tenant_id),
+                    Some(&owner_id),
+                    Some(&dev_id),
+                    None,
+                    Some("device"),
+                    Some(&dev_id),
+                    Some("COOKIE_REFRESH_DISABLED"),
+                );
+                let _ = self.persist_security_state(&mut inner);
+                return Err(err_with_clear(HubError::conflict(
+                    "COOKIE_REFRESH_DISABLED",
+                    "Cookie refresh mode is disabled",
+                )));
+            }
+
+            Self::push_audit(
+                &mut inner,
+                "auth.failed",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(&dev_id),
+                None,
+                Some("device"),
+                Some(&dev_id),
+                Some("REFRESH_COOKIE_MISSING"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(err_no_clear(HubError::new(
+                "REFRESH_COOKIE_MISSING",
+                "Refresh cookie is missing",
+                StatusCode::UNAUTHORIZED,
+            )));
+        }
+
+        // -----------------------------------------------------------------
+        // Step 6: Cookie MAC envelope verification (`count == 1`)
+        // -----------------------------------------------------------------
+        if body_refresh_token.is_some() {
+            return Err(err_no_clear(HubError::invalid_input(
+                "Cannot supply both refresh cookie and body refreshToken",
+            )));
+        }
+        let (Some(account_id), Some(device_id)) = (hdr_account_id, claimed_device_id) else {
+            self.record_security_audit(
+                "auth.failed",
+                "deny",
+                None,
+                None,
+                claimed_device_id,
+                Some("device"),
+                claimed_device_id,
+                Some("COOKIE_BINDING_MISMATCH"),
+            );
+            return Err(err_no_clear(HubError::unauthorized("Authentication failed")));
+        };
+        let Some(raw_rt) = verify_and_extract_refresh_cookie_value(
+            &cookie_scan.matching_values[0],
+            &self.cookie_bind_key,
+            spec.expected_cookie_name,
+            &self.config.hub_id,
+            spec.canonical_origin,
+            spec.scheme,
+            spec.listen_port,
+            account_id,
+            device_id,
+        ) else {
+            self.record_security_audit(
+                "auth.failed",
+                "deny",
+                None,
+                None,
+                Some(device_id),
+                Some("device"),
+                Some(device_id),
+                Some("COOKIE_BINDING_MISMATCH"),
+            );
+            // NEVER touch used_refresh_token_hashes and NEVER send Max-Age=0 on MAC failure
+            return Err(err_no_clear(HubError::unauthorized("Authentication failed")));
+        };
+        let raw_rt_hash = sha256_hex(&raw_rt);
+
+        // -----------------------------------------------------------------
+        // Step 7: CSRF signature & device binding verification
+        // -----------------------------------------------------------------
+        let raw_csrf = match csrf_header {
+            Ok(Some(c)) => c,
+            _ => {
+                self.record_security_audit(
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    Some(device_id),
+                    Some("device"),
+                    Some(device_id),
+                    Some("CSRF_INVALID"),
+                );
+                return Err(err_no_clear(HubError::new(
+                    "CSRF_INVALID",
+                    "Missing or duplicate CSRF token",
+                    StatusCode::FORBIDDEN,
+                )));
+            }
+        };
+
+        let mut inner = self.inner.write().unwrap();
+        let Some(idx) = inner
+            .security_state
+            .devices
+            .iter()
+            .position(|d| d.device_id == device_id)
+        else {
+            Self::push_audit(
+                &mut inner,
+                "auth.failed",
+                "deny",
+                None,
+                None,
+                Some(device_id),
+                None,
+                Some("device"),
+                Some(device_id),
+                Some("CSRF_INVALID"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(err_no_clear(HubError::new(
+                "CSRF_INVALID",
+                "Invalid CSRF token",
+                StatusCode::FORBIDDEN,
+            )));
+        };
+
+        let (
+            tenant_id,
+            owner_id,
+            dev_account_id,
+            fp,
+            csrf_valid,
+            is_revoked,
+            is_expired,
+            csrf_binding_id_opt,
+        ) = {
+            let d = &inner.security_state.devices[idx];
+            let valid = d.refresh_transport == RefreshTransport::Cookie
+                && d.account_id == account_id
+                && d.cookie_origin.as_deref() == Some(spec.canonical_origin)
+                && d.csrf_binding_id.as_deref().is_some_and(|bid| {
+                    verify_web_csrf_token(
+                        &self.csrf_key,
+                        raw_csrf,
+                        &self.config.hub_id,
+                        &d.tenant_id,
+                        &d.account_id,
+                        &d.device_id,
+                        spec.canonical_origin,
+                        bid,
+                    )
+                });
+            (
+                d.tenant_id.clone(),
+                d.owner_id.clone(),
+                d.account_id.clone(),
+                d.device_key_fingerprint.clone(),
+                valid,
+                d.revoked_at_ms.is_some(),
+                now >= d.refresh_expires_at_ms,
+                d.csrf_binding_id.clone(),
+            )
+        };
+
+        if !csrf_valid {
+            Self::push_audit(
+                &mut inner,
+                "auth.failed",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(device_id),
+                None,
+                Some("device"),
+                Some(device_id),
+                Some("CSRF_INVALID"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            // NEVER emit Set-Cookie: Max-Age=0 on CSRF failure (prevents logout DoS)
+            return Err(err_no_clear(HubError::new(
+                "CSRF_INVALID",
+                "Invalid CSRF token",
+                StatusCode::FORBIDDEN,
+            )));
+        }
+
+        // -----------------------------------------------------------------
+        // Step 8: Authoritative Device Revocation Gate
+        // Strictly BEFORE Step 9 (`disabled`) and Step 11 (`used_refresh_token_hashes`)!
+        // -----------------------------------------------------------------
+        if is_revoked {
+            inner.pending_cookie_receipts.remove(device_id);
+            Self::push_audit(
+                &mut inner,
+                "auth.revoked",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(device_id),
+                None,
+                Some("device"),
+                Some(device_id),
+                Some("DEVICE_REVOKED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(err_with_clear(HubError::new(
+                "DEVICE_REVOKED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            )));
+        }
+
+        // -----------------------------------------------------------------
+        // Step 9: Capability Switch Circuit-Breaker Gate (active devices only)
+        // -----------------------------------------------------------------
+        if self.config.cookie_refresh_mode == CookieRefreshMode::Disabled {
+            inner.pending_cookie_receipts.remove(device_id);
+            Self::push_audit(
+                &mut inner,
+                "auth.cookie_disabled_reauth",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(device_id),
+                None,
+                Some("device"),
+                Some(device_id),
+                Some("COOKIE_REFRESH_DISABLED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(err_with_clear(HubError::conflict(
+                "COOKIE_REFRESH_DISABLED",
+                "Cookie refresh mode is disabled",
+            )));
+        }
+
+        // -----------------------------------------------------------------
+        // Step 10: <=15s Single-Use Idempotent Recovery Receipt (`CookieToCookie`)
+        // -----------------------------------------------------------------
+        if let Some(receipt) = inner.pending_cookie_receipts.get(device_id) {
+            if safe_equal_str(&receipt.prev_rt_hash, &raw_rt_hash) {
+                let kind_ok = receipt.kind == ReceiptKind::CookieToCookie;
+                let key_ok = idempotency_key.is_some_and(|k| {
+                    is_valid_refresh_idempotency_key(k)
+                        && safe_equal_str(&receipt.attempt_id_hash, &sha256_hex(k))
+                });
+                let binding_ok = receipt.expected_device_id == device_id
+                    && receipt.expected_account_id == dev_account_id
+                    && receipt.expected_origin == spec.canonical_origin
+                    && expected_fp
+                        .is_none_or(|efp| safe_equal_str(&receipt.expected_device_key_fp, efp));
+                let fresh_ok = !receipt.consumed && now <= receipt.expires_at_ms;
+
+                if kind_ok && key_ok && binding_ok && fresh_ok {
+                    let consumed_receipt = inner
+                        .pending_cookie_receipts
+                        .remove(device_id)
+                        .expect("receipt just checked");
+                    let recovered = self
+                        .unseal_pending_receipt(&consumed_receipt, &tenant_id)
+                        .map_err(err_no_clear)?;
+                    Self::push_audit(
+                        &mut inner,
+                        "session.refresh_idempotent_recovered",
+                        "allow",
+                        Some(&tenant_id),
+                        Some(&owner_id),
+                        Some(device_id),
+                        None,
+                        Some("device"),
+                        Some(device_id),
+                        Some("OK"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Ok(recovered);
+                } else {
+                    // Burn slot immediately and fall through to Step 11 Reuse Detection!
+                    inner.pending_cookie_receipts.remove(device_id);
+                }
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // Step 11: Strict Reuse Detection & Atomic Rotation
+        // -----------------------------------------------------------------
+        let is_used_rt = inner.security_state.devices[idx]
+            .used_refresh_token_hashes
+            .iter()
+            .any(|old| safe_equal_str(old, &raw_rt_hash));
+        if is_used_rt {
+            let (t_id, _, d_id) = self.revoke_for_reuse_locked(&mut inner, idx, now);
+            drop(inner);
+            self.abort_runs_for_device(&t_id, &d_id);
+            return Err(err_with_clear(HubError::new(
+                "REPLAY_DETECTED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            )));
+        }
+
+        if !safe_equal_str(&inner.security_state.devices[idx].refresh_token_hash, &raw_rt_hash) {
+            Self::push_audit(
+                &mut inner,
+                "auth.failed",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(device_id),
+                None,
+                Some("device"),
+                Some(device_id),
+                Some("UNAUTHORIZED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(err_no_clear(HubError::unauthorized("Authentication failed")));
+        }
+
+        if let Some(efp) = expected_fp {
+            if !safe_equal_str(&fp, efp) {
+                Self::push_audit(
+                    &mut inner,
+                    "auth.failed",
+                    "deny",
+                    Some(&tenant_id),
+                    Some(&owner_id),
+                    Some(device_id),
+                    None,
+                    Some("device"),
+                    Some(device_id),
+                    Some("FINGERPRINT_MISMATCH"),
+                );
+                let _ = self.persist_security_state(&mut inner);
+                return Err(err_no_clear(HubError::unauthorized("Authentication failed")));
+            }
+        }
+
+        if is_expired {
+            inner.pending_cookie_receipts.remove(device_id);
+            Self::push_audit(
+                &mut inner,
+                "auth.expired",
+                "deny",
+                Some(&tenant_id),
+                Some(&owner_id),
+                Some(device_id),
+                None,
+                Some("device"),
+                Some(device_id),
+                Some("TOKEN_EXPIRED"),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            return Err(err_with_clear(HubError::new(
+                "TOKEN_EXPIRED",
+                "Authentication failed",
+                StatusCode::UNAUTHORIZED,
+            )));
+        }
+
+        let next_access = format!("hubacc_{}", random_base64url(32));
+        let next_refresh = format!("hubref_{}", random_base64url(32));
+        let next_signing = random_base64url(32);
+        // Preserve session-stable `csrf_binding_id` (NEVER rotate on regular refresh!)
+        let csrf_binding_id = csrf_binding_id_opt
+            .ok_or_else(|| err_no_clear(HubError::internal("Missing csrf_binding_id")))?;
+
+        let (view, cred) = {
+            let rec = &mut inner.security_state.devices[idx];
+            rec.used_refresh_token_hashes
+                .push(rec.refresh_token_hash.clone());
+            if rec.used_refresh_token_hashes.len() > 32 {
+                let excess = rec.used_refresh_token_hashes.len() - 32;
+                rec.used_refresh_token_hashes.drain(0..excess);
+            }
+            rec.session_id = format!("sess_{}", generate_uuid_v7(now));
+            rec.access_token_hash = sha256_hex(&next_access);
+            rec.access_expires_at_ms = now + self.config.access_ttl_ms;
+            rec.refresh_token_hash = sha256_hex(&next_refresh);
+            rec.refresh_expires_at_ms = now + DEFAULT_REFRESH_TTL_MS;
+            rec.signing_key_base64_url = next_signing.clone();
+            rec.last_seen_at_ms = now;
+
+            let view = DeviceGrantView::from(&*rec);
+            let cred = ShortLivedSessionCredential {
+                session_token_id: rec.session_id.clone(),
+                tenant_id: rec.tenant_id.clone(),
+                account_id: rec.account_id.clone(),
+                principal_id: rec.owner_id.clone(),
+                device_id: rec.device_id.clone(),
+                device_key_fingerprint: rec.device_key_fingerprint.clone(),
+                issued_at_ms: now,
+                expires_at_ms: rec.access_expires_at_ms,
+                revoked_at_ms: None,
+                scopes: rec.scopes.clone(),
+            };
+            (view, cred)
+        };
+
+        let csrf_token = sign_web_csrf_token(
+            &self.csrf_key,
+            &self.config.hub_id,
+            &tenant_id,
+            &dev_account_id,
+            device_id,
+            spec.canonical_origin,
+            &csrf_binding_id,
+            now,
+        )
+        .map_err(err_no_clear)?;
+        let cookie_val = format_refresh_cookie_value(
+            &self.cookie_bind_key,
+            spec.expected_cookie_name,
+            &self.config.hub_id,
+            spec.canonical_origin,
+            spec.scheme,
+            spec.listen_port,
+            &dev_account_id,
+            device_id,
+            &next_refresh,
+        )
+        .map_err(err_no_clear)?;
+        let set_cookie_header =
+            build_set_refresh_cookie_header(spec.expected_cookie_name, &cookie_val, spec.scheme);
+        let user = inner
+            .users_state
+            .users
+            .iter()
+            .find(|u| u.tenant_id == tenant_id && u.user_id == owner_id)
+            .map(HubUserView::from);
+
+        let session = CookieIssuedSession {
+            user,
+            issued: IssuedDeviceCredentials {
+                device: view,
+                access_token: next_access,
+                refresh_token: next_refresh,
+                signing_key_base64_url: next_signing,
+                credential: cred,
+            },
+            csrf_token,
+            set_cookie_header,
+            recovered_from_receipt: false,
+        };
+
+        // Always clear any previous receipt; ONLY create a new <=15s slot if Idempotency-Key meets minimum format gate.
+        inner.pending_cookie_receipts.remove(device_id);
+        if let Some(idem_key) = idempotency_key.filter(|k| is_valid_refresh_idempotency_key(k)) {
+            let receipt = self
+                .seal_pending_receipt(
+                    ReceiptKind::CookieToCookie,
+                    idem_key,
+                    raw_rt_hash,
+                    spec.canonical_origin,
+                    now,
+                    &session,
+                )
+                .map_err(err_no_clear)?;
+            inner
+                .pending_cookie_receipts
+                .insert(device_id.to_string(), receipt);
+        }
+
+        Self::push_audit(
+            &mut inner,
+            "session.refreshed",
+            "allow",
+            Some(&tenant_id),
+            Some(&owner_id),
+            Some(device_id),
+            None,
+            Some("device"),
+            Some(device_id),
+            Some("OK"),
+        );
+        self.persist_security_state(&mut inner)
+            .map_err(err_no_clear)?;
+        Ok(session)
     }
 
     // -----------------------------------------------------------------------
