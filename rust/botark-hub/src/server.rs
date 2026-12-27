@@ -39,7 +39,7 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path as StdPath, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -348,9 +348,18 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn security_and_cors_middleware(
     State(state): State<AppState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
+    let config = &state.hub.config;
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
+    let Some(peer) = peer.filter(|ip| config.bind_policy.allows(*ip)) else {
+        return HubError::new(
+            "CLIENT_NETWORK_DENIED",
+            "Client network denied by Hub policy",
+            StatusCode::FORBIDDEN,
+        ).into_response();
+    };
     let raw_origin = req
         .headers()
         .get(header::ORIGIN)
@@ -360,7 +369,8 @@ async fn security_and_cors_middleware(
         resolve_allowed_cors_origin(raw_origin.as_deref(), &state.hub.config.allowed_origins);
 
     // 1. Pre-auth rate limiting BEFORE any auth/parsing
-    let client_ip = extract_client_ip(req.headers(), req.extensions().get::<ConnectInfo<SocketAddr>>());
+    let client_ip = extract_client_ip(req.headers(), peer, config.trust_proxy);
+    req.extensions_mut().insert(ClientIp(client_ip.clone()));
     if let Err(err) = state.hub.enforce_pre_auth_rate_limit(&client_ip) {
         return attach_cors_headers(err.into_response(), allowed_origin.as_deref());
     }
@@ -422,25 +432,21 @@ fn attach_cors_headers(mut resp: Response, allowed_origin: Option<&str>) -> Resp
     resp
 }
 
-fn extract_client_ip(
-    headers: &HeaderMap,
-    connect_info: Option<&ConnectInfo<SocketAddr>>,
-) -> String {
-    let remote = connect_info
-        .map(|ci| ci.0.ip().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    if remote == "127.0.0.1" || remote == "::1" {
-        if let Some(fwd) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return fwd.to_string();
+#[derive(Clone)]
+struct ClientIp(String);
+
+fn extract_client_ip(headers: &HeaderMap, peer: IpAddr, trust_proxy: bool) -> String {
+    // Only a single overwriting loopback proxy is supported. Never pick a
+    // client-supplied prefix from a forwarded chain or duplicate fields.
+    if trust_proxy && peer.is_loopback() {
+        let mut values = headers.get_all("x-forwarded-for").iter();
+        if let (Some(value), None) = (values.next(), values.next()) {
+            if let Some(ip) = value.to_str().ok().and_then(|s| s.trim().parse::<IpAddr>().ok()) {
+                return ip.to_canonical().to_string();
+            }
         }
     }
-    remote
+    peer.to_string()
 }
 
 fn json_ok(status: StatusCode, body: Value) -> Response {
@@ -601,6 +607,7 @@ async fn handle_auth_register(
 }
 
 async fn handle_auth_login(
+    axum::Extension(ClientIp(client_ip)): axum::Extension<ClientIp>,
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
@@ -612,7 +619,6 @@ async fn handle_auth_login(
     )?;
     let obj = parse_json_object(body)?;
     assert_no_auth_payload_secrets(&obj, false)?;
-    let client_ip = extract_client_ip(&headers, None);
     let scopes = obj
         .get("requestedScopes")
         .and_then(|v| v.as_array())

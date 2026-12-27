@@ -41,19 +41,51 @@ pub fn is_loopback_host(host: &str) -> bool {
     matches!(clean.as_str(), "127.0.0.1" | "::1" | "[::1]" | "localhost")
 }
 
-pub fn assert_safe_bind_policy(host: &str, allow_non_loopback: bool) -> HubResult<()> {
-    if is_loopback_host(host) || allow_non_loopback {
-        return Ok(());
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum BindPolicy {
+    #[default]
+    Loopback,
+    TailscaleLocalhost,
+    All,
+}
+
+impl BindPolicy {
+    pub fn allows(self, ip: IpAddr) -> bool {
+        if self == Self::All || ip.is_loopback() {
+            return true;
+        }
+        self == Self::TailscaleLocalhost && match ip {
+            IpAddr::V4(v4) => matches!(v4.octets(), [100, 64..=127, _, _]),
+            IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+        }
     }
-    Err(HubError::with_details(
-        "TLS_REQUIRED",
-        format!(
-            "Refusing to bind non-loopback host \"{}\" without explicit TLS / --allow-non-loopback policy",
-            host
-        ),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        json!({ "host": host }),
-    ))
+
+    // Return the exact authority host to bind. Restricted modes never resolve DNS.
+    pub fn bind_host(self, host: &str) -> HubResult<String> {
+        if host.eq_ignore_ascii_case("localhost") {
+            return Ok("127.0.0.1".into());
+        }
+        let ip = host.parse::<IpAddr>().ok().or_else(|| {
+            host.strip_prefix('[')?.strip_suffix(']')?.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+        });
+        match ip {
+            Some(ip) if self.allows(ip) => Ok(match ip {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            }),
+            None if self == Self::All => Ok(host.to_owned()),
+            _ => Err(HubError::new(
+                "TLS_REQUIRED",
+                "Refusing host outside configured Hub bind policy",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )),
+        }
+    }
+}
+
+pub fn assert_safe_bind_policy(host: &str, allow_non_loopback: bool) -> HubResult<()> {
+    let policy = if allow_non_loopback { BindPolicy::All } else { BindPolicy::Loopback };
+    policy.bind_host(host).map(|_| ())
 }
 
 pub fn assert_no_url_query_token(query: Option<&str>) -> HubResult<()> {

@@ -287,6 +287,8 @@ pub struct HubConfig {
     pub allow_synthetic_relay: bool,
     pub allowed_origins: Vec<String>,
     pub web_dist_dir: Option<std::path::PathBuf>,
+    pub bind_policy: crate::security::BindPolicy,
+    pub trust_proxy: bool,
     pub pre_auth_max_requests: usize,
     pub login_max_failures: usize,
     pub online_heartbeat_window_ms: i64,
@@ -320,6 +322,8 @@ impl Default for HubConfig {
             allow_synthetic_relay: false,
             allowed_origins: Vec::new(),
             web_dist_dir: None,
+            bind_policy: crate::security::BindPolicy::Loopback,
+            trust_proxy: false,
             pre_auth_max_requests: 2000,
             login_max_failures: 5,
             online_heartbeat_window_ms: DEFAULT_ONLINE_HEARTBEAT_WINDOW_MS,
@@ -743,6 +747,10 @@ impl HubEngine {
             .pre_auth_limiter
             .consume(&format!("pre:{}", client_ip), now_ms());
         if res.is_err() {
+            // Correlate denials within this process without persisting raw addresses.
+            static SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let salt = SALT.get_or_init(|| random_hex(32));
+            let tag = sha256_hex(&format!("{salt}:{client_ip}"));
             Self::push_audit(
                 &mut inner,
                 "rate_limited",
@@ -751,8 +759,8 @@ impl HubEngine {
                 None,
                 None,
                 None,
-                Some("device"),
-                None,
+                Some("client_ip"),
+                Some(&tag),
                 Some("RATE_LIMITED"),
             );
             let _ = self.persist_security_state(&mut inner);
@@ -2117,7 +2125,7 @@ impl HubEngine {
         let now = now_ms();
         let bounded_ttl = ttl_ms.unwrap_or(DEFAULT_PAIRING_TTL_MS).clamp(5_000, 30 * 60 * 1000);
         let challenge_id = format!("pair_{}", generate_uuid_v7(now));
-        let pairing_token = format!("hubpair_{}", random_base64url(24));
+        let pairing_token = format!("hubpair_{}", random_base64url(32));
         let expires_at_ms = now + bounded_ttl;
 
         let mut inner = self.inner.write().unwrap();
