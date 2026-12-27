@@ -18,12 +18,14 @@ import { stopMobileSyncServer } from '../mobileSync/mobileSyncIpc'
 import { authFailure } from './desktopAuth'
 import { DesktopHubProxyService } from './hubProxyService'
 import { probeHubHealth } from './hubTransport'
-import { LocalExecutionNodeManager } from './localExecutionNode'
+import { geminiRelay } from './geminiRelay'
+import { LocalRelayWorker, LocalExecutionNodeManager } from './localExecutionNode'
 import { NativeHubSocket } from './nativeHubSocket'
 import { getDesktopNetworkPolicySnapshot } from './networkSecurity'
 import { DesktopServerProfileStore } from './serverProfileStore'
 
 let storeSingleton: DesktopServerProfileStore | null = null
+const relayAccounts = new Map<string, string>()
 let nodeManagerSingleton: LocalExecutionNodeManager | null = null
 let proxyServiceSingleton: DesktopHubProxyService | null = null
 const nativeSocket = new NativeHubSocket()
@@ -47,6 +49,7 @@ export function getDesktopServerProfileStore(): DesktopServerProfileStore {
 export function getLocalExecutionNodeManager(): LocalExecutionNodeManager {
   if (!nodeManagerSingleton) {
     nodeManagerSingleton = new LocalExecutionNodeManager({
+      relay: new LocalRelayWorker(new Map([['gemini-web', geminiRelay(relayAccounts)]])),
       store: getDesktopServerProfileStore()
     })
   }
@@ -170,8 +173,9 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       })
       nativeSocket.reset()
       const activeNode = nodeManager.getStatus()
-      if (activeNode.hubId === prev.hubId && activeNode.status !== 'offline') {
+      if (activeNode.hubId === prev.hubId) {
         // setOffline stops the relay and local access synchronously. Only the old Hub report is remote.
+        relayAccounts.clear()
         void nodeManager.setOffline('switched_hub_or_account').catch(() => undefined)
       }
     }
@@ -249,6 +253,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     nativeSocket.reset({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
     const activeNode = nodeManager.getStatus()
     if (activeNode.hubId === ref.hubId.trim() && activeNode.accountId === ref.accountId.trim()) {
+      relayAccounts.clear()
       await nodeManager.setOffline('session_cleared')
     }
     const result = await store.clearSession(ref)
@@ -401,11 +406,26 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
       throw new TypeError('Invalid execution node config payload.')
     }
-    return nodeManager.configure(rawInput as DesktopExecutionNodeConfigInput)
+    const input = rawInput as DesktopExecutionNodeConfigInput
+    const active = store.getActiveSelection()
+    if (input.hubId !== active.hubId || input.accountId !== active.accountId) throw new Error('Inactive Hub account')
+    const keys = input.exposedBotKeys ?? []
+    const binding = input.localBinding
+    if (binding && keys.includes(binding.routeKey) && binding.localAccountId?.trim() &&
+        binding.routeKey.startsWith(input.hubId + '::gemini-web::' + input.accountId + '::')) {
+      relayAccounts.set(binding.routeKey, binding.localAccountId)
+    }
+    if (keys.some(key => !relayAccounts.has(key))) throw new Error('Missing local execution grant')
+    for (const key of relayAccounts.keys()) if (!keys.includes(key)) relayAccounts.delete(key)
+    return nodeManager.configure({ ...input, exposedBotKeys: keys })
   })
 
   ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.heartbeatNow, (event) => {
     assertMainWindowSender(event)
+    const active = store.getActiveSelection()
+    const node = nodeManager.getStatus()
+    if (!node.enabled || node.status === 'offline' || node.hubId !== active.hubId ||
+        node.accountId !== active.accountId) throw new Error('Reconfigure the active node before reconnecting')
     return nodeManager.heartbeatNow()
   })
 

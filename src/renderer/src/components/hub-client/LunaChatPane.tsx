@@ -1,3 +1,4 @@
+import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
 import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import {
   useCallback,
@@ -791,8 +792,7 @@ export function LunaChatPane({
 
   // Item 3: Authorized bot route keys so `@` popover NEVER exposes isolated/revoked/disabled accounts
   const authorizedGroupRouteKeys = useMemo(() => {
-    if (!session || !scoped) return null
-    if (scoped.bots.length === 0) return null
+    if (!session || !scoped) return new Set<string>()
     const summary = resolveDiscoverableFriends({
       currentAccountId: session.accountId,
       policy: scoped.policy,
@@ -801,19 +801,13 @@ export function LunaChatPane({
     })
     const keys = new Set<string>()
     for (const f of summary.friends) {
-      if (f.canMention) keys.add(f.routeKey)
-    }
-    // Same-account participants explicitly registered in this group remain mentionable if not disabled
-    for (const p of conversationBots) {
-      if (!p.route) continue
-      const rk = buildBotRouteKey(p.route)
-      const dir = scoped.bots.find((b) => buildBotRouteKey(b.route) === rk)
-      if (!dir && p.route.accountId === session.accountId) {
-        keys.add(rk)
-      }
+      if (f.canMention && relayReady(f.bot, scoped.nodes, wsStatus === 'connected' && profile?.connectionState === 'connected')) keys.add(f.routeKey)
     }
     return keys
-  }, [session, scoped, conversationBots])
+  }, [session, scoped, wsStatus, profile])
+  useEffect(() => {
+    setSelectedMentions(prev => prev.filter(r => authorizedGroupRouteKeys.has(buildBotRouteKey(r))))
+  }, [authorizedGroupRouteKeys])
 
   const mentionCandidates = useMemo<GroupMentionCandidate[]>(() => {
     const kind = activeConv?.kind ?? activePreview?.kind ?? 'dm'
@@ -3757,6 +3751,7 @@ export function LunaChatPane({
               </div>
             ) : (
               mentionCandidates.map((cand, idx) => {
+                const entry = scoped.bots.find(b => b.routeKey === cand.routeKey)
                 const isHighlighted = idx === mentionCursor
                 const candPlatform: PlatformId = isKnownPlatformId(cand.route.providerId)
                   ? cand.route.providerId
@@ -3811,7 +3806,7 @@ export function LunaChatPane({
                         )}
                       </span>
                       <span className="block truncate text-[11px] text-ink-muted">
-                        {cand.accountAlias} · {cand.platformLabel}
+                        {entry && directoryLabel(entry, scoped.nodes, wsStatus === 'connected')}
                       </span>
                     </span>
                     {alreadyPicked && <Check className="size-3.5 shrink-0 text-accent-600" aria-hidden />}

@@ -1678,6 +1678,10 @@ export interface HubExecutionNodeStatus {
 }
 
 export interface HubBotDirectoryItem {
+  readonly nodeDisplayName?: string
+  readonly effectiveLocality?: string
+  readonly visibilityScope?: 'owner_only' | 'shared_workspace'
+  readonly availability?: import('./botAvailability').BotAvailabilityResolution
   readonly route: BotRouteTuple
   readonly routeKey: string
   readonly tenantId: string
