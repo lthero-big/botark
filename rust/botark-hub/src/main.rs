@@ -70,10 +70,31 @@ struct Cli {
     /// Accept single X-Forwarded-For and X-Forwarded-Proto from an overwriting loopback proxy
     #[arg(long, global = true)]
     trust_proxy: bool,
+    #[arg(long, global = true)]
+    allow_unsafe_self_register: bool,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Offline operations only. Stop the Hub first. Bootstrap reads password from stdin.
+    Admin {
+        #[arg(value_parser=["bootstrap","init-token","promote","reset-password","list-users"])]
+        operation: String,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "encrypted-files")]
+        storage_backend: String,
+        #[arg(long, env = "BOTARK_HUB_ID", default_value = "hub-rust-lab")]
+        hub_id: String,
+        #[arg(long, default_value = "default")]
+        tenant_id: String,
+        #[arg(long)]
+        user_id: Option<String>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        email: Option<String>,
+    },
     /// Start the Rust Hub HTTP/WS server
     Serve {
         #[arg(long)]
@@ -193,6 +214,67 @@ async fn main() {
         BindPolicy::Loopback
     });
     match cli.command {
+        Some(Commands::Admin {
+            operation,
+            data_dir,
+            storage_backend,
+            hub_id,
+            tenant_id,
+            user_id,
+            username,
+            email,
+        }) => {
+            let run = || -> Result<serde_json::Value, String> {
+                let key = std::env::var("BOTARK_HUB_MASTER_KEY")
+                    .map_err(|_| "Missing BOTARK_HUB_MASTER_KEY")?;
+                let storage = build_backend(&storage_backend, &data_dir, &key, &hub_id)?;
+                let hub = HubEngine::new(
+                    HubConfig {
+                        hub_id,
+                        master_key_base64url: key,
+                        ..Default::default()
+                    },
+                    storage,
+                )
+                .map_err(|e| e.to_string())?;
+                match operation.as_str() {
+                    "init-token" => Ok(
+                        serde_json::json!({"bootstrapToken":hub.issue_bootstrap().map_err(|e|e.to_string())?}),
+                    ),
+                    "bootstrap" => {
+                        let mut pw = zeroize::Zeroizing::new(String::new());
+                        std::io::stdin()
+                            .read_line(&mut pw)
+                            .map_err(|e| e.to_string())?;
+                        let token = hub.issue_bootstrap().map_err(|e| e.to_string())?;
+                        let body = serde_json::json!({
+                            "username":username,
+                            "email":email,
+                            "password":pw.trim_end_matches(['\r','\n']),
+                            "bootstrapToken":token
+                        });
+                        let user = hub
+                            .register_governed(&body, true)
+                            .map_err(|e| e.to_string())?;
+                        Ok(serde_json::json!(user))
+                    }
+                    _ => hub
+                        .offline_admin(
+                            &operation,
+                            &tenant_id,
+                            user_id.as_deref().unwrap_or_default(),
+                        )
+                        .map_err(|e| e.to_string()),
+                }
+            };
+            match run() {
+                Ok(v) => println!("{v}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1)
+                }
+            }
+        }
         Some(Commands::Migrate {
             from_ts_dir,
             to_dir,
@@ -266,6 +348,7 @@ async fn main() {
                 storage_backend,
                 policy,
                 cli.trust_proxy,
+                cli.allow_unsafe_self_register,
             )
             .await;
         }
@@ -280,6 +363,7 @@ async fn main() {
                 cli.storage_backend,
                 policy,
                 cli.trust_proxy,
+                cli.allow_unsafe_self_register,
             )
             .await;
         }
@@ -297,6 +381,7 @@ async fn run_serve(
     storage_backend_arg: Option<String>,
     bind_policy: BindPolicy,
     trust_proxy: bool,
+    allow_unsafe_self_register: bool,
 ) {
     let file_env = env_file
         .as_deref()
@@ -319,6 +404,15 @@ async fn run_serve(
         eprintln!("[botark-hub] FATAL: {}", e.message);
         std::process::exit(1);
     });
+    if !allow_unsafe_self_register
+        && !host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        && env_or(&file_env, "BOTARK_HUB_ALLOW_SELF_REGISTER").as_deref() == Some("true")
+    {
+        eprintln!("Refusing unsafe self-registration on a non-loopback bind");
+        std::process::exit(1)
+    }
     let trust_proxy = trust_proxy
         || env_or(&file_env, "BOTARK_HUB_TRUST_PROXY").as_deref() == Some("true");
     // Opt-in only: BOTARK_HUB_COOKIE_REFRESH_MODE MUST strictly default to `disabled`.
