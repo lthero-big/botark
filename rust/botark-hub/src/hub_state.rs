@@ -24,7 +24,8 @@ use crate::security::{
     is_valid_idempotency_key, is_valid_refresh_idempotency_key, is_valid_username,
     redact_secrets_in_text, sign_web_csrf_token, verify_and_advance_replay_window,
     verify_and_extract_refresh_cookie_value, verify_web_csrf_token, CookieScanResult,
-    EffectiveScheme, LoginFailureTracker, RateLimiter, ReplayGuard, DEFAULT_HTTP_REPLAY_SKEW_MS,
+    EffectiveScheme, LoginFailureTracker, RateLimiter, ReplayGuard, WeightedRateLimiter,
+    DEFAULT_HTTP_REPLAY_SKEW_MS,
 };
 use crate::storage::{validate_attachment_id, StorageBackend};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -43,6 +44,7 @@ pub mod auth_governance;
 use auth_governance::*;
 pub mod connector_dedup;
 pub(crate) mod grok_collab;
+pub mod message_refs;
 pub(crate) mod relay;
 
 pub const DEFAULT_TENANT_ID: &str = "default";
@@ -187,6 +189,7 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "friends.updated",
     "bot_group.updated",
     "message.deleted",
+    "message_reference_resolve",
     "account.policy_updated",
     "delegation.created",
     "delegation.denied",
@@ -304,6 +307,8 @@ const ALLOWED_AUDIT_REASONS: &[&str] = &[
     "OUTPUT_ARTIFACT_TOO_LARGE",
     "TOO_MANY_OUTPUT_ARTIFACTS",
     "MEDIA_CONCURRENCY_LIMIT",
+    "MESSAGE_UNAVAILABLE",
+    "REFERENCE_BATCH_LIMIT_EXCEEDED",
 ];
 
 pub const COLLAB_RUN_WS_ALLOWLIST_KEYS: &[&str] = &[
@@ -451,6 +456,7 @@ pub struct HubConfig {
     pub allow_synthetic_relay: bool,
     pub allow_live_grok_routine_requests: bool,
     pub allowed_origins: Vec<String>,
+    pub public_origin: Option<String>,
     pub web_dist_dir: Option<std::path::PathBuf>,
     pub bind_policy: crate::security::BindPolicy,
     pub trust_proxy: bool,
@@ -490,6 +496,7 @@ impl Default for HubConfig {
             allow_synthetic_relay: false,
             allow_live_grok_routine_requests: false,
             allowed_origins: Vec::new(),
+            public_origin: None,
             web_dist_dir: None,
             bind_policy: crate::security::BindPolicy::Loopback,
             trust_proxy: false,
@@ -585,6 +592,7 @@ pub struct HubInner {
     pub bootstrap_limiter: RateLimiter,
     pub pre_auth_limiter: RateLimiter,
     pub device_limiter: RateLimiter,
+    pub ref_resolve_limiter: WeightedRateLimiter,
     pub login_failures: LoginFailureTracker,
     pub ws_sessions: HashMap<String, ActiveWsSession>,
     pub run_chunks: HashMap<String, ConnectorRunChunk>,
@@ -670,7 +678,14 @@ fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
 }
 
 impl HubEngine {
-    pub fn new(config: HubConfig, storage: Arc<dyn StorageBackend>) -> HubResult<Arc<Self>> {
+    pub fn new(mut config: HubConfig, storage: Arc<dyn StorageBackend>) -> HubResult<Arc<Self>> {
+        if let Some(ref raw_origin) = config.public_origin {
+            let normalized = crate::security::normalize_and_validate_public_origin(
+                raw_origin,
+                &config.allowed_origins,
+            )?;
+            config.public_origin = Some(normalized);
+        }
         let mut event_log = storage.load_event_log()?.unwrap_or_default();
         let startup_now = now_ms();
         let reconciled = Self::reconcile_collab_runs_on_startup_locked(&mut event_log, startup_now)
@@ -755,6 +770,11 @@ impl HubEngine {
                 bootstrap_limiter: RateLimiter::new(5, 60000),
                 pre_auth_limiter,
                 device_limiter,
+                ref_resolve_limiter: WeightedRateLimiter::new(
+                    message_refs::RESOLVE_RATE_LIMIT_REQUESTS_PER_60S,
+                    message_refs::RESOLVE_RATE_LIMIT_REFS_PER_60S,
+                    message_refs::RESOLVE_RATE_LIMIT_WINDOW_MS,
+                ),
                 login_failures,
                 ws_sessions: HashMap::new(),
                 run_chunks: HashMap::new(),
@@ -800,6 +820,8 @@ impl HubEngine {
             "relay-caps-v1".to_string(),
             "capability-negotiation-v1".to_string(),
             "omit-unused-signing-key-v1".to_string(),
+            "message_permalink_v1".to_string(),
+            "cross_conversation_references_v1".to_string(),
         ];
         if self.config.cookie_refresh_mode == CookieRefreshMode::Enabled {
             capabilities.push("auth-cookie-refresh-v1".to_string());
@@ -821,6 +843,7 @@ impl HubEngine {
             ],
             ws_path: WS_PATH.to_string(),
             server_time_ms: now_ms(),
+            public_origin: self.config.public_origin.clone(),
         }
     }
 
@@ -936,6 +959,7 @@ impl HubEngine {
             "storageBackend": self.storage.backend_name(),
             "protocol": "hub-prototype-v1",
             "hubId": hs.hub_id,
+            "publicOrigin": hs.public_origin,
             "hubVersion": hs.hub_version,
             "buildCommit": self.config.build_commit,
             "builtAt": self.config.built_at,
@@ -1027,6 +1051,35 @@ impl HubEngine {
         resource_id: Option<&str>,
         reason_code: Option<&str>,
     ) {
+        Self::push_audit_with_metrics(
+            inner,
+            action,
+            outcome,
+            tenant_id,
+            actor_id,
+            device_id,
+            conversation_id,
+            resource_kind,
+            resource_id,
+            reason_code,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_audit_with_metrics(
+        inner: &mut HubInner,
+        action: &str,
+        outcome: &str,
+        tenant_id: Option<&str>,
+        actor_id: Option<&str>,
+        device_id: Option<&str>,
+        conversation_id: Option<&str>,
+        resource_kind: Option<&str>,
+        resource_id: Option<&str>,
+        reason_code: Option<&str>,
+        metrics: Option<Value>,
+    ) {
         let ts = now_ms();
         let entry = SecurityAuditEntry {
             target_user_id: resource_id
@@ -1047,6 +1100,7 @@ impl HubEngine {
             resource_kind: resource_kind.map(String::from),
             resource_id: resource_id.map(String::from),
             reason_code: normalize_audit_reason_for_outcome(reason_code, outcome),
+            metrics,
         };
         inner.security_state.audit_log.push(entry);
         if inner.security_state.audit_log.len() > MAX_AUDIT_ENTRIES {
@@ -5126,6 +5180,7 @@ impl HubEngine {
             } else {
                 rec.attachments.clone()
             },
+            references: rec.references.clone(),
         }
     }
 
@@ -5997,6 +6052,7 @@ impl HubEngine {
             visibility_opt,
             mentions,
             None,
+            None,
             metadata,
             idempotency_key,
             None,
@@ -6029,6 +6085,7 @@ impl HubEngine {
             visibility_opt,
             mentions,
             None,
+            None,
             metadata,
             idempotency_key,
             None,
@@ -6051,6 +6108,40 @@ impl HubEngine {
         metadata: Option<&Value>,
         idempotency_key: Option<&str>,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
+        self.post_message_with_attachments_and_references(
+            ctx,
+            conversation_id,
+            explicit_message_id_opt,
+            text,
+            thread_id,
+            parent_message_id,
+            reply_to_message_id,
+            visibility_opt,
+            mentions,
+            attachment_ids,
+            None,
+            metadata,
+            idempotency_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_message_with_attachments_and_references(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        explicit_message_id_opt: Option<&str>,
+        text: &str,
+        thread_id: Option<String>,
+        parent_message_id: Option<String>,
+        reply_to_message_id: Option<String>,
+        visibility_opt: Option<MessageVisibility>,
+        mentions: Option<Vec<BotRouteTuple>>,
+        attachment_ids: Option<Vec<String>>,
+        references: Option<Vec<MessageReference>>,
+        metadata: Option<&Value>,
+        idempotency_key: Option<&str>,
+    ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
         self.post_message_with_id_internal(
             ctx,
             conversation_id,
@@ -6062,6 +6153,7 @@ impl HubEngine {
             visibility_opt,
             mentions,
             attachment_ids,
+            references,
             metadata,
             idempotency_key,
             None,
@@ -6113,6 +6205,7 @@ impl HubEngine {
             None,
             None,
             attachment_ids_opt,
+            None,
             metadata,
             idempotency_key,
             Some(bot_author),
@@ -6132,10 +6225,21 @@ impl HubEngine {
         visibility_opt: Option<MessageVisibility>,
         mentions: Option<Vec<BotRouteTuple>>,
         attachment_ids_opt: Option<Vec<String>>,
+        references_opt: Option<Vec<MessageReference>>,
         metadata: Option<&Value>,
         idempotency_key: Option<&str>,
         bot_author: Option<&InternalBotAuthor>,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
+        let clean_references: Vec<MessageReference> = match references_opt {
+            Some(ref raw_refs) if !raw_refs.is_empty() => {
+                Self::validate_and_normalize_message_references(
+                    raw_refs,
+                    message_refs::MAX_REFERENCES_PER_MESSAGE,
+                    None,
+                )?
+            }
+            _ => Vec::new(),
+        };
         let mut clean_attachment_ids: Vec<String> = Vec::new();
         if let Some(raw_ids) = attachment_ids_opt {
             if raw_ids.len() > self.config.max_attachments_per_message {
@@ -6308,7 +6412,8 @@ impl HubEngine {
                 "parentMessageId": parent_message_id,
                 "replyToMessageId": reply_to_message_id,
                 "mentions": mentions,
-                "attachmentIds": clean_attachment_ids
+                "attachmentIds": clean_attachment_ids,
+                "references": clean_references
             })
             .to_string(),
         );
@@ -6363,7 +6468,8 @@ impl HubEngine {
                     let same_payload = matches_content
                         && existing.thread_id == thread_id
                         && existing.parent_message_id == parent_message_id
-                        && existing.reply_to_message_id == reply_to_message_id;
+                        && existing.reply_to_message_id == reply_to_message_id
+                        && existing.references == clean_references;
                     if !same_author || !same_payload {
                         return Err(HubError::conflict(
                             "IDEMPOTENCY_CONFLICT",
@@ -6406,6 +6512,10 @@ impl HubEngine {
                     p_id
                 )));
             }
+        }
+
+        if !clean_references.is_empty() {
+            self.validate_local_references_on_write_locked(&inner, ctx, &clean_references)?;
         }
 
         let visibility = match visibility_opt {
@@ -6528,6 +6638,9 @@ impl HubEngine {
         if !bound_attachments.is_empty() {
             ev_payload.insert("attachments".into(), json!(bound_attachments));
         }
+        if !clean_references.is_empty() {
+            ev_payload.insert("references".into(), json!(clean_references));
+        }
 
         let event = Self::append_event_locked(
             &mut inner,
@@ -6584,6 +6697,7 @@ impl HubEngine {
             },
             external_ref: None,
             attachments: bound_attachments,
+            references: clean_references,
         };
 
         let hydrated = Self::hydrate_message(&inner, &record);
@@ -15007,108 +15121,74 @@ impl HubEngine {
                            is_artifact: bool,
                            total_bytes: &mut usize|
          -> HubResult<(CollabMediaRefSummary, CollabAttachmentDigestBinding)> {
-            let att_opt = inner
-                .event_log
-                .attachments
-                .iter()
-                .find(|a| {
-                    a.tenant_id == ctx.tenant_id
-                        && if is_artifact {
-                            a.artifact_id.as_deref() == Some(id) || a.attachment_id == id
-                        } else {
-                            a.attachment_id == id
-                        }
-                })
-                .cloned();
-            let Some(att) = att_opt else {
-                Self::push_audit(
-                    inner,
-                    "attachment.denied",
-                    "deny",
-                    Some(&ctx.tenant_id),
-                    Some(&ctx.actor_id),
-                    Some(&ctx.device_id),
-                    Some(source_conversation_id),
-                    Some(if is_artifact { "artifact" } else { "attachment" }),
-                    Some(id),
-                    Some("ATTACHMENT_UNAUTHORIZED"),
-                );
-                let _ = self.persist_security_state(inner);
-                return Err(HubError::not_found("Attachment not found"));
-            };
-
-            if att.conversation_id != source_conversation_id {
-                Self::push_audit(
-                    inner,
-                    "attachment.denied",
-                    "deny",
-                    Some(&ctx.tenant_id),
-                    Some(&ctx.actor_id),
-                    Some(&ctx.device_id),
-                    Some(source_conversation_id),
-                    Some(if is_artifact { "artifact" } else { "attachment" }),
-                    Some(id),
-                    Some("ATTACHMENT_UNAUTHORIZED"),
-                );
-                let _ = self.persist_security_state(inner);
-                return Err(HubError::new(
-                    "ATTACHMENT_UNAUTHORIZED",
-                    "Cross-conversation attachment reference is forbidden",
-                    StatusCode::FORBIDDEN,
-                ));
-            }
-
-            if att.account_id != ctx.account_id
-                && !Self::can_accounts_collaborate_locked(
-                    inner,
-                    &ctx.tenant_id,
-                    &ctx.account_id,
-                    &att.account_id,
-                )
-            {
-                Self::push_audit(
-                    inner,
-                    "attachment.denied",
-                    "deny",
-                    Some(&ctx.tenant_id),
-                    Some(&ctx.actor_id),
-                    Some(&ctx.device_id),
-                    Some(source_conversation_id),
-                    Some(if is_artifact { "artifact" } else { "attachment" }),
-                    Some(id),
-                    Some("ACCOUNT_ISOLATED"),
-                );
-                let _ = self.persist_security_state(inner);
-                return Err(HubError::new(
-                    "ATTACHMENT_UNAUTHORIZED",
-                    "Cross-account isolated attachment access denied",
-                    StatusCode::FORBIDDEN,
-                ));
-            }
-
-            let status = att.status.as_deref().unwrap_or("bound");
-            if status == "shredded" {
-                Self::push_audit(
-                    inner,
-                    "attachment.denied",
-                    "deny",
-                    Some(&ctx.tenant_id),
-                    Some(&ctx.actor_id),
-                    Some(&ctx.device_id),
-                    Some(source_conversation_id),
-                    Some(if is_artifact { "artifact" } else { "attachment" }),
-                    Some(id),
-                    Some("ATTACHMENT_SHREDDED"),
-                );
-                let _ = self.persist_security_state(inner);
-                return Err(HubError::new(
-                    "ATTACHMENT_SHREDDED",
-                    "Source attachment was deleted or shredded",
-                    StatusCode::NOT_FOUND,
-                ));
-            }
-            if status == "staged" {
-                if att.created_by != ctx.actor_id {
+            let kind_label = if is_artifact { "artifact" } else { "attachment" };
+            let att = match Self::check_attachment_access_locked(
+                inner,
+                ctx,
+                source_conversation_id,
+                id,
+                is_artifact,
+                None,
+                false,
+            ) {
+                Ok(a) => a.clone(),
+                Err(deny) => {
+                    let (reason, err) = match deny {
+                        message_refs::AttachmentAccessDeny::NotFound
+                        | message_refs::AttachmentAccessDeny::ParentMessageMismatch
+                        | message_refs::AttachmentAccessDeny::MissingLegacySlot => (
+                            "ATTACHMENT_UNAUTHORIZED",
+                            HubError::not_found("Attachment not found"),
+                        ),
+                        message_refs::AttachmentAccessDeny::CrossConversation => (
+                            "ATTACHMENT_UNAUTHORIZED",
+                            HubError::new(
+                                "ATTACHMENT_UNAUTHORIZED",
+                                "Cross-conversation attachment reference is forbidden",
+                                StatusCode::FORBIDDEN,
+                            ),
+                        ),
+                        message_refs::AttachmentAccessDeny::AccountIsolated => (
+                            "ACCOUNT_ISOLATED",
+                            HubError::new(
+                                "ATTACHMENT_UNAUTHORIZED",
+                                "Cross-account isolated attachment access denied",
+                                StatusCode::FORBIDDEN,
+                            ),
+                        ),
+                        message_refs::AttachmentAccessDeny::Shredded => (
+                            "ATTACHMENT_SHREDDED",
+                            HubError::new(
+                                "ATTACHMENT_SHREDDED",
+                                "Source attachment was deleted or shredded",
+                                StatusCode::NOT_FOUND,
+                            ),
+                        ),
+                        message_refs::AttachmentAccessDeny::ParentMessageDeleted => (
+                            "ATTACHMENT_SHREDDED",
+                            HubError::new(
+                                "ATTACHMENT_SHREDDED",
+                                "Source message was deleted and attachment shredded",
+                                StatusCode::NOT_FOUND,
+                            ),
+                        ),
+                        message_refs::AttachmentAccessDeny::StagedPrivate => (
+                            "ATTACHMENT_UNAUTHORIZED",
+                            HubError::new(
+                                "ATTACHMENT_UNAUTHORIZED",
+                                "Staged attachment is private to its uploader",
+                                StatusCode::FORBIDDEN,
+                            ),
+                        ),
+                        message_refs::AttachmentAccessDeny::RestrictedVisibility => (
+                            "ATTACHMENT_UNAUTHORIZED",
+                            HubError::new(
+                                "ATTACHMENT_UNAUTHORIZED",
+                                "Attachment belongs to a restricted message invisible to this actor",
+                                StatusCode::FORBIDDEN,
+                            ),
+                        ),
+                    };
                     Self::push_audit(
                         inner,
                         "attachment.denied",
@@ -15117,67 +15197,14 @@ impl HubEngine {
                         Some(&ctx.actor_id),
                         Some(&ctx.device_id),
                         Some(source_conversation_id),
-                        Some(if is_artifact { "artifact" } else { "attachment" }),
+                        Some(kind_label),
                         Some(id),
-                        Some("ATTACHMENT_UNAUTHORIZED"),
+                        Some(reason),
                     );
                     let _ = self.persist_security_state(inner);
-                    return Err(HubError::new(
-                        "ATTACHMENT_UNAUTHORIZED",
-                        "Staged attachment is private to its uploader",
-                        StatusCode::FORBIDDEN,
-                    ));
+                    return Err(err);
                 }
-            } else if !att.parent_message_id.is_empty() {
-                let key = conv_composite_key(&ctx.tenant_id, source_conversation_id);
-                if let Some(parent_msg) = inner
-                    .event_log
-                    .messages_by_conversation
-                    .get(&key)
-                    .and_then(|list| list.iter().find(|m| m.message_id == att.parent_message_id))
-                {
-                    if parent_msg.status == "deleted" {
-                        Self::push_audit(
-                            inner,
-                            "attachment.denied",
-                            "deny",
-                            Some(&ctx.tenant_id),
-                            Some(&ctx.actor_id),
-                            Some(&ctx.device_id),
-                            Some(source_conversation_id),
-                            Some(if is_artifact { "artifact" } else { "attachment" }),
-                            Some(id),
-                            Some("ATTACHMENT_SHREDDED"),
-                        );
-                        let _ = self.persist_security_state(inner);
-                        return Err(HubError::new(
-                            "ATTACHMENT_SHREDDED",
-                            "Source message was deleted and attachment shredded",
-                            StatusCode::NOT_FOUND,
-                        ));
-                    }
-                    if !parent_msg.visibility.can_see(&ctx.actor_id) {
-                        Self::push_audit(
-                            inner,
-                            "attachment.denied",
-                            "deny",
-                            Some(&ctx.tenant_id),
-                            Some(&ctx.actor_id),
-                            Some(&ctx.device_id),
-                            Some(source_conversation_id),
-                            Some(if is_artifact { "artifact" } else { "attachment" }),
-                            Some(id),
-                            Some("ATTACHMENT_UNAUTHORIZED"),
-                        );
-                        let _ = self.persist_security_state(inner);
-                        return Err(HubError::new(
-                            "ATTACHMENT_UNAUTHORIZED",
-                            "Attachment belongs to a restricted message invisible to this actor",
-                            StatusCode::FORBIDDEN,
-                        ));
-                    }
-                }
-            }
+            };
 
             if att.size_bytes > MAX_COLLAB_ATTACHMENT_BYTES_PER_FILE {
                 Self::push_audit(
@@ -16681,6 +16708,7 @@ impl HubEngine {
             },
             external_ref: None,
             attachments: Vec::new(),
+            references: Vec::new(),
         };
         let key = conv_composite_key(tenant_id, backing_conversation_id);
         inner

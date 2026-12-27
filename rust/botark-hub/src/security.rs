@@ -395,6 +395,54 @@ impl RateLimiter {
     }
 }
 
+/// Sliding-window rate limiter enforcing both request count and weighted unit count
+/// (e.g., `POST /api/hub/v1/messages/references/resolve`: 60 req/60s and 600 refs/60s).
+#[derive(Debug, Clone)]
+pub struct WeightedRateLimiter {
+    max_requests: usize,
+    max_weight: usize,
+    window_ms: i64,
+    buckets: HashMap<String, Vec<(i64, usize)>>,
+}
+
+impl WeightedRateLimiter {
+    pub fn new(max_requests: usize, max_weight: usize, window_ms: i64) -> Self {
+        Self {
+            max_requests: max_requests.max(1),
+            max_weight: max_weight.max(1),
+            window_ms: window_ms.max(1),
+            buckets: HashMap::new(),
+        }
+    }
+
+    pub fn consume(&mut self, key: &str, weight: usize, now_ms: i64) -> HubResult<()> {
+        let cutoff = now_ms - self.window_ms;
+        let entry = self.buckets.entry(key.to_string()).or_default();
+        entry.retain(|&(ts, _)| ts > cutoff);
+        let used_weight: usize = entry.iter().map(|&(_, w)| w).sum();
+        if entry.len() >= self.max_requests || used_weight.saturating_add(weight) > self.max_weight
+        {
+            let retry_after_ms = entry
+                .first()
+                .map(|&(oldest, _)| (oldest + self.window_ms - now_ms).max(1))
+                .unwrap_or(self.window_ms);
+            return Err(HubError::with_details(
+                "RATE_LIMITED",
+                "Too many requests; rate limit exceeded",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({
+                    "retryAfterMs": retry_after_ms,
+                    "limit": self.max_requests,
+                    "maxWeight": self.max_weight,
+                    "windowMs": self.window_ms
+                }),
+            ));
+        }
+        entry.push((now_ms, weight));
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LoginFailureTracker {
     max_attempts: usize,
@@ -1597,4 +1645,367 @@ pub fn is_valid_refresh_idempotency_key(value: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{22,128}$").unwrap());
     re.is_match(value)
+}
+
+// ---------------------------------------------------------------------------
+// RHEA-736: Canonical Message Permalink, Public Origin & Redirect Validators
+// ---------------------------------------------------------------------------
+
+pub const PERMALINK_FORBIDDEN_QUERY_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "accesstoken",
+    "refresh_token",
+    "refreshtoken",
+    "bearer",
+    "auth",
+    "authorization",
+    "cookie",
+    "session",
+    "session_id",
+    "sig",
+    "signature",
+    "secret",
+    "key",
+    "api_key",
+    "apikey",
+    "password",
+    "passwd",
+    "text",
+    "body",
+    "content",
+    "preview",
+    "excerpt",
+    "summary",
+    "email",
+    "phone",
+];
+
+fn has_ascii_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
+fn is_loopback_origin_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
+/// Validates and canonicalizes `BOTARK_HUB_PUBLIC_ORIGIN` (RHEA-736 §4.1, fail-closed):
+/// - Must be an absolute `scheme://host[:port]` with no userinfo, path (except optional single
+///   trailing `/`), query, or fragment.
+/// - Non-loopback hosts MUST use `https://`; loopback (`127.0.0.1`, `localhost`, `[::1]`) may use
+///   `http://` or `https://`.
+/// - Canonicalizes scheme/host to lowercase, strips trailing `/` and default port (`:443` / `:80`).
+/// - When `allowed_origins` is non-empty, the canonicalized origin MUST match at least one entry.
+pub fn normalize_and_validate_public_origin(
+    raw: &str,
+    allowed_origins: &[String],
+) -> HubResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_ascii_control_chars(trimmed) {
+        return Err(HubError::invalid_input(
+            "BOTARK_HUB_PUBLIC_ORIGIN must be a valid absolute origin",
+        ));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('\\') {
+        return Err(HubError::invalid_input(
+            "BOTARK_HUB_PUBLIC_ORIGIN must not contain query, fragment, or backslash",
+        ));
+    }
+    let stripped = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let Some((_, after_scheme)) = stripped.split_once("://") else {
+        return Err(HubError::invalid_input(
+            "BOTARK_HUB_PUBLIC_ORIGIN must include scheme://host",
+        ));
+    };
+    if after_scheme.contains('/') || after_scheme.contains('@') {
+        return Err(HubError::invalid_input(
+            "BOTARK_HUB_PUBLIC_ORIGIN must not contain a path or userinfo",
+        ));
+    }
+
+    let parsed = url::Url::parse(stripped).map_err(|_| {
+        HubError::invalid_input("BOTARK_HUB_PUBLIC_ORIGIN is not a valid URL origin")
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(HubError::invalid_input(
+            "BOTARK_HUB_PUBLIC_ORIGIN must not contain userinfo",
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(HubError::invalid_input(
+            "BOTARK_HUB_PUBLIC_ORIGIN must not contain query or fragment",
+        ));
+    }
+    if parsed.path() != "/" && !parsed.path().is_empty() {
+        return Err(HubError::invalid_input(
+            "BOTARK_HUB_PUBLIC_ORIGIN must not contain a path",
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        HubError::invalid_input("BOTARK_HUB_PUBLIC_ORIGIN must include a host")
+    })?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_origin_host(host) => {}
+        _ => {
+            return Err(HubError::invalid_input(
+                "BOTARK_HUB_PUBLIC_ORIGIN must use https:// (http:// is allowed only for loopback)",
+            ));
+        }
+    }
+
+    let canonical = parsed.origin().ascii_serialization();
+    if canonical == "null" || canonical.is_empty() {
+        return Err(HubError::invalid_input(
+            "BOTARK_HUB_PUBLIC_ORIGIN failed canonical origin serialization",
+        ));
+    }
+
+    if !allowed_origins.is_empty() {
+        let matched = allowed_origins.iter().any(|entry| {
+            let clean = entry.trim().trim_end_matches('/');
+            if clean.is_empty() || clean == "*" || clean == "null" {
+                return false;
+            }
+            url::Url::parse(clean)
+                .ok()
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_else(|| clean.to_ascii_lowercase())
+                == canonical
+        });
+        if !matched {
+            return Err(HubError::invalid_input(
+                "BOTARK_HUB_PUBLIC_ORIGIN must match an entry in allowed_origins",
+            ));
+        }
+    }
+
+    Ok(canonical)
+}
+
+/// Validates a `conversationId`, `messageId`, or `attachmentId` per RHEA-736 §4.2:
+/// `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` AND strictly rejects `..` and control chars.
+pub fn is_valid_permalink_entity_id(value: &str) -> bool {
+    if value.is_empty() || value.len() > 128 || has_ascii_control_chars(value) {
+        return false;
+    }
+    if value.contains("..") {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Validates a `hubId` per RHEA-736 §4.2:
+/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` AND strictly rejects `..` and control chars.
+pub fn is_valid_permalink_hub_id(value: &str) -> bool {
+    if value.is_empty() || value.len() > 64 || has_ascii_control_chars(value) {
+        return false;
+    }
+    if value.contains("..") {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Checks whether a raw HTTP request pathname is a valid canonical message permalink route:
+/// `/c/<conversationId>/m/<messageId>` (allowing dotted IDs while rejecting traversal/encoding tricks).
+pub fn is_valid_canonical_permalink_path(raw_pathname: &str) -> bool {
+    if raw_pathname.is_empty()
+        || raw_pathname.len() > 384
+        || has_ascii_control_chars(raw_pathname)
+        || raw_pathname.contains('\\')
+        || raw_pathname.contains("..")
+    {
+        return false;
+    }
+    let lower = raw_pathname.to_ascii_lowercase();
+    if lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+        || lower.contains("%2e")
+    {
+        return false;
+    }
+    let parts: Vec<&str> = raw_pathname.split('/').collect();
+    if parts.len() != 5 || !parts[0].is_empty() || parts[1] != "c" || parts[3] != "m" {
+        return false;
+    }
+    let Ok(conv) = percent_encoding::percent_decode_str(parts[2]).decode_utf8() else {
+        return false;
+    };
+    let Ok(msg) = percent_encoding::percent_decode_str(parts[4]).decode_utf8() else {
+        return false;
+    };
+    is_valid_permalink_entity_id(&conv) && is_valid_permalink_entity_id(&msg)
+}
+
+/// Validates a full Canonical Permalink URL against RHEA-736 §4.2 & NEG-12:
+/// - Valid https (or loopback http) origin, no userinfo, no fragment
+/// - Canonical `/c/<conversationId>/m/<messageId>` path
+/// - Only optional `hub=<hubId>` query key; forbids all secret/content query keys and secret values
+pub fn validate_canonical_permalink_url(raw_url: &str) -> HubResult<()> {
+    if raw_url.is_empty() || raw_url.len() > 512 || has_ascii_control_chars(raw_url) {
+        return Err(HubError::invalid_input("Invalid permalink URL"));
+    }
+    if raw_url.contains('#') || raw_url.contains('\\') {
+        return Err(HubError::invalid_input(
+            "Permalink URL must not contain fragment or backslash",
+        ));
+    }
+    let parsed = url::Url::parse(raw_url)
+        .map_err(|_| HubError::invalid_input("Permalink URL is malformed"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(HubError::invalid_input(
+            "Permalink URL must not contain userinfo",
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| HubError::invalid_input("Permalink URL missing host"))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_origin_host(host) => {}
+        _ => {
+            return Err(HubError::invalid_input(
+                "Permalink URL must use https:// (or loopback http://)",
+            ));
+        }
+    }
+    if !is_valid_canonical_permalink_path(parsed.path()) {
+        return Err(HubError::invalid_input(
+            "Permalink URL path must match /c/<conversationId>/m/<messageId>",
+        ));
+    }
+    let mut seen_hub = false;
+    for (k, v) in parsed.query_pairs() {
+        let lower_k = k.to_ascii_lowercase();
+        if PERMALINK_FORBIDDEN_QUERY_KEYS.contains(&lower_k.as_str()) {
+            return Err(HubError::invalid_input(
+                "Permalink URL contains forbidden query parameter",
+            ));
+        }
+        if k != "hub" || seen_hub || !is_valid_permalink_hub_id(&v) {
+            return Err(HubError::invalid_input(
+                "Permalink URL only permits a single valid hub query parameter",
+            ));
+        }
+        seen_hub = true;
+    }
+    let decoded = percent_encoding::percent_decode_str(raw_url).decode_utf8_lossy();
+    assert_no_secrets(raw_url, None)?;
+    assert_no_secrets(&decoded, None)?;
+    Ok(())
+}
+
+/// Builds a canonical message permalink from a pre-validated `publicOrigin`.
+pub fn build_canonical_permalink(
+    public_origin: &str,
+    conversation_id: &str,
+    message_id: &str,
+    hub_id: Option<&str>,
+) -> HubResult<String> {
+    let origin = normalize_and_validate_public_origin(public_origin, &[])?;
+    if !is_valid_permalink_entity_id(conversation_id)
+        || !is_valid_permalink_entity_id(message_id)
+    {
+        return Err(HubError::invalid_input(
+            "Invalid conversationId or messageId for permalink",
+        ));
+    }
+    let url = match hub_id {
+        Some(hid) => {
+            if !is_valid_permalink_hub_id(hid) {
+                return Err(HubError::invalid_input("Invalid hubId for permalink"));
+            }
+            format!("{}/c/{}/m/{}?hub={}", origin, conversation_id, message_id, hid)
+        }
+        None => format!("{}/c/{}/m/{}", origin, conversation_id, message_id),
+    };
+    validate_canonical_permalink_url(&url)?;
+    Ok(url)
+}
+
+/// Strict post-login redirect whitelist (RHEA-736 §4.6 & NEG-11 Open Redirect defense).
+/// Always returns `"/"` on any non-matching or suspicious input.
+pub fn sanitize_post_login_redirect(raw: &str) -> String {
+    if raw.is_empty() || raw.len() > 384 {
+        return "/".to_string();
+    }
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    for candidate in [raw, decoded.as_ref()] {
+        if has_ascii_control_chars(candidate)
+            || candidate.contains('\\')
+            || candidate.contains('@')
+            || candidate.contains('#')
+            || candidate.contains("//")
+            || candidate.contains("..")
+            || candidate.contains("/.")
+        {
+            return "/".to_string();
+        }
+        let lower = candidate.to_ascii_lowercase();
+        for forbidden_scheme in ["http:", "https:", "javascript:", "data:", "vbscript:"] {
+            if lower.contains(forbidden_scheme) {
+                return "/".to_string();
+            }
+        }
+    }
+    if raw == "/" {
+        return "/".to_string();
+    }
+    let (path, query_opt) = match raw.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw, None),
+    };
+    if !is_valid_canonical_permalink_path(path) {
+        return "/".to_string();
+    }
+    if let Some(q) = query_opt {
+        let Some(hub_val) = q.strip_prefix("hub=") else {
+            return "/".to_string();
+        };
+        if hub_val.contains('&') || hub_val.contains('=') || !is_valid_permalink_hub_id(hub_val) {
+            return "/".to_string();
+        }
+    }
+    raw.to_string()
+}
+
+/// Validates that a resolved attachment `fetchPath` is strictly a relative authenticated
+/// Hub attachment endpoint (no external host, no query token/sig, no fragment) per NEG-18.
+pub fn is_valid_authenticated_attachment_fetch_path(path: &str) -> bool {
+    if !path.starts_with("/api/hub/v1/conversations/")
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains("://")
+        || path.contains('\\')
+        || has_ascii_control_chars(path)
+    {
+        return false;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() != 8
+        || !parts[0].is_empty()
+        || parts[1] != "api"
+        || parts[2] != "hub"
+        || parts[3] != "v1"
+        || parts[4] != "conversations"
+        || parts[6] != "attachments"
+    {
+        return false;
+    }
+    is_valid_permalink_entity_id(parts[5]) && is_valid_permalink_entity_id(parts[7])
 }

@@ -27,7 +27,8 @@ use crate::hub_state::{CookieTransportSpec, HubEngine, WsOutgoingSignal};
 use crate::models::{
     compute_effective_collab_idempotency_key, AuthorizedNodeWorkspace, BotRouteTuple,
     CollabMediaRefSummary, ConnectorAttachmentInput, ConnectorRunDedupState, DeviceGrantView,
-    InternalBotAuthor, MessageVisibility, OfflineQueueReplayItem, RefreshTransport,
+    InternalBotAuthor, MessageReference, MessageVisibility, OfflineQueueReplayItem,
+    RefreshTransport,
     RelayMediaCapabilities, RequestContext, WorkspaceOriginMetadata,
 };
 use crate::security::{
@@ -184,15 +185,23 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/hub/v1/conversations/{conversation_id}/messages",
-            post(handle_post_message),
+            get(handle_list_conversation_messages).post(handle_post_message),
         )
         .route(
             "/api/hub/v1/conversations/{conversation_id}/messages/search",
             get(handle_search_messages),
         )
         .route(
+            "/api/hub/v1/conversations/{conversation_id}/messages/{message_id}/context",
+            get(handle_get_message_context),
+        )
+        .route(
             "/api/hub/v1/conversations/{conversation_id}/messages/{message_id}",
             patch(handle_edit_message).delete(handle_delete_message),
+        )
+        .route(
+            "/api/hub/v1/messages/references/resolve",
+            post(handle_resolve_message_references),
         )
         .route(
             "/api/hub/v1/conversations/{conversation_id}/attachments",
@@ -3252,7 +3261,15 @@ async fn handle_post_message(
                 .map_err(|_| HubError::invalid_input("attachmentIds must be an array of strings"))?,
         ),
     };
-    let (msg, dup, receipts) = state.hub.post_message_with_attachments(
+    let references: Option<Vec<MessageReference>> = match obj.get("references") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value::<Vec<MessageReference>>(v.clone()).map_err(|_| {
+                HubError::invalid_input("references must be an array of MessageReference objects")
+            })?,
+        ),
+    };
+    let (msg, dup, receipts) = state.hub.post_message_with_attachments_and_references(
         &ctx,
         &conversation_id,
         obj.get("messageId").and_then(|v| v.as_str()),
@@ -3267,6 +3284,7 @@ async fn handle_post_message(
         visibility,
         mentions,
         attachment_ids,
+        references,
         obj.get("metadata"),
         idem.as_deref(),
     )?;
@@ -3277,6 +3295,109 @@ async fn handle_post_message(
     Ok(json_ok(
         if dup { StatusCode::OK } else { StatusCode::CREATED },
         resp,
+    ))
+}
+
+async fn handle_get_message_context(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((conversation_id, message_id)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let before = match q.get("before").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => crate::hub_state::message_refs::CONTEXT_DEFAULT_BEFORE,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| HubError::invalid_input("before must be a non-negative integer"))?,
+    };
+    let after = match q.get("after").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => crate::hub_state::message_refs::CONTEXT_DEFAULT_AFTER,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| HubError::invalid_input("after must be a non-negative integer"))?,
+    };
+    let resp = state
+        .hub
+        .get_message_context(&ctx, &conversation_id, &message_id, before, after)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        serde_json::to_value(&resp).unwrap_or_else(|_| json!({ "ok": true })),
+    ))
+}
+
+async fn handle_list_conversation_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let before_seq = match q.get("beforeSeq").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => Some(
+            raw.parse::<u64>()
+                .map_err(|_| HubError::invalid_input("beforeSeq must be an unsigned integer"))?,
+        ),
+    };
+    let after_seq = match q.get("afterSeq").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => Some(
+            raw.parse::<u64>()
+                .map_err(|_| HubError::invalid_input("afterSeq must be an unsigned integer"))?,
+        ),
+    };
+    let limit = match q.get("limit").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => crate::hub_state::message_refs::HISTORY_PAGE_LIMIT_DEFAULT,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| HubError::invalid_input("limit must be a positive integer"))?,
+    };
+    let resp = state.hub.list_conversation_messages_page(
+        &ctx,
+        &conversation_id,
+        before_seq,
+        after_seq,
+        limit,
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        serde_json::to_value(&resp).unwrap_or_else(|_| json!({ "ok": true })),
+    ))
+}
+
+async fn handle_resolve_message_references(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let obj = parse_json_object(body)?;
+    let refs_val = obj
+        .get("references")
+        .ok_or_else(|| HubError::invalid_input("references array is required"))?;
+    let references: Vec<MessageReference> = serde_json::from_value(refs_val.clone()).map_err(|_| {
+        HubError::invalid_input("references must be an array of MessageReference objects")
+    })?;
+    let max_preview_chars = match obj.get("maxPreviewChars") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| HubError::invalid_input("maxPreviewChars must be an integer"))?;
+            Some(n as usize)
+        }
+    };
+    let results = state
+        .hub
+        .resolve_message_references(&ctx, &references, max_preview_chars)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "hubId": state.hub.config.hub_id,
+            "results": results
+        }),
     ))
 }
 
@@ -6634,10 +6755,30 @@ async fn handle_fallback(
 }
 
 fn resolve_safe_static_file(root: &StdPath, url_pathname: &str) -> Option<PathBuf> {
+    if url_pathname.contains('\0')
+        || url_pathname.contains('\\')
+        || url_pathname.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return None;
+    }
+    // RHEA-736 §4.6: Canonical message permalink routes (`/c/<convId>/m/<msgId>`, including dotted
+    // IDs such as `conv.v1.synth.dot` / `msg.2026.001`) ALWAYS fall back directly to `index.html`
+    // without touching hub state or probing filesystem paths (zero existence oracle).
+    if crate::security::is_valid_canonical_permalink_path(url_pathname) {
+        let fallback = root.join("index.html");
+        return fallback.is_file().then_some(fallback);
+    }
+    let lower_raw = url_pathname.to_ascii_lowercase();
+    if lower_raw.contains("%2f") || lower_raw.contains("%5c") || lower_raw.contains("%00") {
+        return None;
+    }
     let decoded = percent_encoding::percent_decode_str(url_pathname)
         .decode_utf8()
         .ok()?;
-    if decoded.contains('\0') {
+    if decoded.contains('\0')
+        || decoded.contains('\\')
+        || decoded.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
         return None;
     }
     let normalized = if decoded == "/" {
@@ -6647,7 +6788,7 @@ fn resolve_safe_static_file(root: &StdPath, url_pathname: &str) -> Option<PathBu
     };
     let mut candidate = root.to_path_buf();
     for seg in normalized.split('/').filter(|s| !s.is_empty()) {
-        if seg == "." || seg == ".." || seg.starts_with('.') {
+        if seg == "." || seg == ".." || seg.starts_with('.') || seg.contains("..") {
             return None;
         }
         candidate.push(seg);
@@ -6656,10 +6797,15 @@ fn resolve_safe_static_file(root: &StdPath, url_pathname: &str) -> Option<PathBu
         return None;
     }
     if candidate.is_file() {
-        return Some(candidate);
+        let canon_root = std::fs::canonicalize(root).ok()?;
+        let canon_file = std::fs::canonicalize(&candidate).ok()?;
+        if canon_file.starts_with(&canon_root) {
+            return Some(canon_file);
+        }
+        return None;
     }
-    // SPA fallback for extensionless routes
-    if StdPath::new(normalized).extension().is_none() {
+    // SPA fallback for extensionless routes (excluding `/c/...` malformed permalink shapes)
+    if !normalized.starts_with("/c/") && StdPath::new(normalized).extension().is_none() {
         let fallback = root.join("index.html");
         if fallback.is_file() {
             return Some(fallback);
