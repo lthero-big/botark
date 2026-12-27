@@ -13,6 +13,9 @@ class HubM2Test {
     private var previewFails = false
     private var uploadFails = true
     private var attachmentOwner = "u"
+    private var kind = "dm"
+    private var creator = "u"
+    private var download: String? = null
     private var legacy = false
     private val keys = mutableListOf<String>()
     private var sent: JsonObject? = null
@@ -25,10 +28,10 @@ class HubM2Test {
                 if (previewFails) throw IOException()
                 """{"previews":[{"conversationId":"r","title":"Room","unreadCount":2}]}"""
             }
-            "conversations/r/snapshot" -> """{"conversation":{"conversationId":"r"},"resumeCursor":"start","messages":[
+            "conversations/r/snapshot" -> """{"conversation":{"conversationId":"r","accountId":"$creator","kind":"$kind","hubId":"h"},"resumeCursor":"start","messages":[
                 {"messageId":"m","conversationId":"r","authorId":"a","text":"old","seq":5,"attachments":[{"attachmentId":"a"}]}]}"""
             "conversations/r/events" -> events
-            "conversations/r/attachments/a" -> throw HubRejected(403)
+            "conversations/r/attachments/a" -> download ?: throw HubRejected(403)
             "conversations/r/attachments" -> {
                 keys.add(key!!)
                 if (keys.size == 2 && uploadFails) throw IOException()
@@ -49,9 +52,79 @@ class HubM2Test {
             Json.parseToJsonElement(raw).jsonObject.forEach { (k,v) -> put(k,v) }
         }
     }
-    private fun client(read: Boolean = true) = HubClient(HubState(
-        HubProfile("h","u","User","https://example.org"),
-        Grant("d","fp","token","refresh",800000,read)), port,"0.27.0",{ 1L }) {}
+    private fun client(read: Boolean = true, workspace: String? = null, applied: String? = null) = HubClient(HubState(
+        HubProfile("h","u","User","https://example.org", workspace, revision = "v1"),
+        Grant("d","fp","token","refresh",800000,read), appliedRevision = applied), port,"0.27.0",{ 1L }) {}
+
+    private fun image(owner: String, hub: String = "h", room: String = "r", id: String = "a") =
+        """{"attachment":{"accountId":"$owner","hubId":"$hub","conversationId":"$room","attachmentId":"$id",
+            "mimeType":"image/png","sizeBytes":1,"data":"YQ=="}}"""
+
+    @Test fun confirmedSharedGroupReadsPeerImageButNeverAcceptsForeignUpload() {
+        kind = "group"
+        creator = "peer"
+        val c = client(workspace = "team", applied = "v1")
+        c.sync("r")
+        assertEquals("peer", c.state.history.getValue("r").getValue("conversation").jsonObject.field("accountId"))
+        download = image("peer")
+        assertArrayEquals(byteArrayOf(97), c.preview("r","a"))
+        attachmentOwner = "another"
+        c.enqueue("r","send",files = listOf(Upload("image/png","YQ==")))
+        assertThrows(IllegalArgumentException::class.java) { c.sync() }
+        assertNull(c.state.queue.single().files.single().uploaded)
+        assertNull(sent)
+    }
+
+    @Test fun foreignCreatorAndImageDeniedOutsideConfirmedGroup() {
+        for ((roomKind, workspace, applied) in listOf(
+            Triple("dm","team","v1"), Triple("group",null,"v1"),
+            Triple("group","team",null), Triple("group","team","old")
+        )) {
+            kind = roomKind
+            val c = client(workspace = workspace, applied = applied)
+            creator = "peer"
+            assertThrows(IllegalArgumentException::class.java) { c.sync("r") }
+            assertTrue(c.state.history.isEmpty())
+            creator = "u"
+            c.sync("r")
+            download = image("peer")
+            assertThrows(IllegalArgumentException::class.java) { c.preview("r","a") }
+            download = image("u")
+            assertArrayEquals(byteArrayOf(97), c.preview("r","a"))
+        }
+    }
+
+    @Test fun stalePolicyCannotReusePeerSnapshot() {
+        kind = "group"
+        creator = "peer"
+        val c = client(workspace = "team", applied = "v1")
+        c.sync("r")
+        val stale = HubClient(c.state.copy(appliedRevision = null), port, "0.27.0", { 1L }) {}
+        assertThrows(IllegalArgumentException::class.java) { stale.sync("r") }
+        val count = paths.size
+        download = image("peer")
+        assertThrows(IllegalArgumentException::class.java) { stale.preview("r","a") }
+        assertEquals(count, paths.size)
+    }
+
+    @Test fun sharedGroupStillChecksServerScopeAndMessageMembership() {
+        kind = "group"
+        val c = client(workspace = "team", applied = "v1")
+        creator = ""
+        assertThrows(IllegalArgumentException::class.java) { c.sync("r") }
+        creator = "peer"
+        c.sync("r")
+        val count = paths.size
+        assertThrows(IllegalArgumentException::class.java) { c.preview("r","absent") }
+        assertEquals(count, paths.size)
+        assertThrows(HubRejected::class.java) { c.preview("r","a") }
+        for (invalid in listOf(image(""), image("peer",hub = "wrong"),
+            image("peer",room = "other"), image("peer",id = "other"))) {
+            download = invalid
+            assertThrows(IllegalArgumentException::class.java) { c.preview("r","a") }
+        }
+        assertNotNull(c.state.grant)
+    }
 
     @Test fun configCommitRequiresSuccessfulPreview() {
         val c = client()

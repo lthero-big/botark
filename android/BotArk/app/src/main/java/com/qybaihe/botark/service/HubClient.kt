@@ -429,6 +429,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     }
 
     private fun pull(room: String, base: JsonObject): JsonObject {
+        val conversation = base.getValue("conversation").jsonObject
+        checkResource(conversation, room, isSharedGroup(conversation))
         var view = base
         repeat(50) {
             val cursor = view.id("resumeCursor")
@@ -441,12 +443,25 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         error("Too many pages")
     }
 
+    // Rust returns the creator/uploader account on these resources, not the reader.
+    // The response envelope and all writes remain bound to the authenticated account.
+    private fun isSharedGroup(conversation: JsonObject): Boolean =
+        conversation.string("kind") == "group" && profile.workspace != null &&
+            profile.revision.isNotBlank() && state.appliedRevision == profile.revision
+
+    private fun checkResource(resource: JsonObject, room: String, sharedRead: Boolean) {
+        if ("hubId" in resource) require(resource.id("hubId") == profile.hubId)
+        require(resource.id("conversationId") == room)
+        require(resource.id("accountId") == profile.accountId || sharedRead)
+    }
+
     private fun snapshot(room: String): JsonObject {
         val snap = call("conversations/$room/snapshot", token())
         snap.checkOwner(profile)
         if (build.runtime == "rust") {
             require(snap["ok"] == JsonPrimitive(true))
-            snap.getValue("conversation").jsonObject.checkOwner(profile,room)
+            val conversation = snap.getValue("conversation").jsonObject
+            checkResource(conversation, room, isSharedGroup(conversation))
             snap.id("resumeCursor")
         }
         val ids = mutableSetOf<String>()
@@ -486,12 +501,11 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         }
     }
 
-    private fun checkedAttachment(response: JsonObject, room: String): JsonObject {
+    private fun checkedAttachment(response: JsonObject, room: String, sharedRead: Boolean = false): JsonObject {
         response.checkOwner(profile)
         require(response["ok"] == JsonPrimitive(true))
         val attachment = response.getValue("attachment").jsonObject
-        attachment.checkOwner(profile,room)
-        require(attachment.id("accountId") == profile.accountId)
+        checkResource(attachment, room, sharedRead)
         require(attachment.id("attachmentId").matches(Regex("[A-Za-z0-9_:-]+")))
         return attachment
     }
@@ -502,7 +516,11 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         require(id.matches(Regex("[A-Za-z0-9_:-]+")) && state.messages(room).any { row ->
             (row["attachments"] as? JsonArray).orEmpty().any { (it as? JsonObject)?.string("attachmentId") == id }
         })
-        val attachment = checkedAttachment(call("conversations/$room/attachments/$id",token()),room)
+        val conversation = state.history[room]?.get("conversation") as? JsonObject
+        val shared = conversation != null && isSharedGroup(conversation)
+        if (conversation != null && build.runtime == "rust") checkResource(conversation, room, shared)
+        val response = call("conversations/$room/attachments/$id",token())
+        val attachment = checkedAttachment(response, room, sharedRead = shared)
         require(attachment.id("attachmentId") == id && attachment.id("mimeType") in imageTypes)
         val bytes = java.util.Base64.getDecoder().decode(attachment.id("data"))
         checkImageSize(bytes.size.toLong())
