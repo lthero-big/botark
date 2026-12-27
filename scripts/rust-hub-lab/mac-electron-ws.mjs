@@ -339,5 +339,7 @@ try {
     await Promise.race([exited, sleep(3000, undefined, { ref: false })])
     if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exited }
   }
-  if (root) rmSync(root, { recursive: true, force: true })
+  // Chromium helpers may finish writing after the packaged parent exits.
+  // Bound retries for transient ENOTEMPTY and still fail CI on persistent cleanup errors.
+  if (root) rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 })
 }

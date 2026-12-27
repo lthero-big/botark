@@ -404,10 +404,22 @@ export function abortDesktopHubScope(
   void bridge.abortScope(input).catch(() => undefined)
 }
 
-let latestSelection: Promise<boolean> | undefined
+type PersistedSelection = { readonly hubId: string | null; readonly accountId: string | null }
+let latestSelection: Promise<PersistedSelection | null> | undefined
 
-export function waitForDesktopSelection(): Promise<boolean> {
-  return latestSelection ?? Promise.resolve(true)
+export async function waitForDesktopSelection(expected?: {
+  readonly hubId: string
+  readonly accountId: string
+}): Promise<boolean> {
+  // A second hydration can supersede the write without changing the requested scope.
+  while (latestSelection) {
+    const pending = latestSelection
+    const active = await pending
+    if (pending !== latestSelection) continue
+    return !!active && (!expected ||
+      (active.hubId === expected.hubId && active.accountId === expected.accountId))
+  }
+  return !expected
 }
 
 export function setDesktopActiveSelection(
@@ -420,12 +432,13 @@ export function setDesktopActiveSelection(
   const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
   if (!bridge) return Promise.resolve(true)
   // Main serializes writes. A superseded acknowledgement cannot authorize an older connection.
-  const pending: Promise<boolean> = bridge.setActive(input).then(result =>
-    latestSelection === pending && result.ok && result.active.hubId === input.hubId &&
+  const pending = bridge.setActive(input).then(result =>
+    result.ok && result.active.hubId === input.hubId &&
     (input.accountId == null || result.active.accountId === input.accountId)
-  ).catch(() => false)
+      ? result.active : null
+  ).catch(() => null)
   latestSelection = pending
-  return pending
+  return pending.then(active => latestSelection === pending && !!active)
 }
 
 export function clearDesktopSessionFromMain(

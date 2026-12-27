@@ -1312,6 +1312,50 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     }
   }
 
+  const hydrateVault: HubConnectionStoreState['hydrateDesktopVault'] = async () => {
+    const bridge = getDesktopServerProfilesBridge()
+    if (!bridge) {
+      return { ok: true, migratedCount: 0, hydratedCount: 0 }
+    }
+    const summary = await migrateAndHydrateDesktopVaultSessions(get().profiles, bridge)
+    if (!summary.storageAvailable) {
+      pushNotice(
+        'warning',
+        `系统钥匙串加密（safeStorage）当前不可用，已暂停明文迁移并保留现有登录态：${summary.error ?? '请解锁系统钥匙串后重试'}`
+      )
+      return {
+        ok: false,
+        migratedCount: 0,
+        hydratedCount: 0,
+        error: summary.error
+      }
+    }
+    if (summary.migratedScopes.length > 0 || summary.hydratedScopes.length > 0) {
+      updateAndPersist(() => ({
+        profiles: summary.updatedProfiles
+      }))
+      const active = get().getActiveProfile()
+      if (active?.hubId) {
+        setDesktopActiveSelection({
+          hubId: active.hubId,
+          accountId: get().activeAccountId
+        })
+      }
+    }
+    if (summary.failedScopes.length > 0) {
+      pushNotice(
+        'warning',
+        `部分旧版凭据加密迁移未完成（已安全保留原登录态，未丢失凭据）：${summary.error ?? '请稍后重试'}`
+      )
+    }
+    return {
+      ok: summary.ok,
+      migratedCount: summary.migratedScopes.length,
+      hydratedCount: summary.hydratedScopes.length,
+      ...(summary.error ? { error: summary.error } : {})
+    }
+  }
+
   const ensureDesktopVaultHydrated = async (): Promise<void> => {
     const bridge = getDesktopServerProfilesBridge()
     if (!bridge) return
@@ -1327,15 +1371,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       )
       if (!hasUnhydratedEmptySession) return
     }
-    if (!desktopVaultHydrationPromise) {
-      desktopVaultHydrationPromise = get()
-        .hydrateDesktopVault()
-        .finally(() => {
-          desktopVaultHydrated = true
-          desktopVaultHydrationPromise = null
-        })
-    }
-    await desktopVaultHydrationPromise
+    await get().hydrateDesktopVault()
   }
 
   const ensureValidAuth = async (
@@ -3770,48 +3806,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       pushNotice('warning', `设备授权已撤销（${reason}）：实时流已断流，本地令牌与敏感消息缓存已安全清退。`)
     },
 
-    hydrateDesktopVault: async () => {
-      const bridge = getDesktopServerProfilesBridge()
-      if (!bridge) {
-        return { ok: true, migratedCount: 0, hydratedCount: 0 }
+    hydrateDesktopVault: () => {
+      // App startup and authenticated calls must share the same vault read and selection write.
+      if (!desktopVaultHydrationPromise) {
+        desktopVaultHydrationPromise = hydrateVault().then(result => {
+          desktopVaultHydrated = result.ok
+          return result
+        }).finally(() => {
+          desktopVaultHydrationPromise = null
+        })
       }
-      const summary = await migrateAndHydrateDesktopVaultSessions(get().profiles, bridge)
-      if (!summary.storageAvailable) {
-        pushNotice(
-          'warning',
-          `系统钥匙串加密（safeStorage）当前不可用，已暂停明文迁移并保留现有登录态：${summary.error ?? '请解锁系统钥匙串后重试'}`
-        )
-        return {
-          ok: false,
-          migratedCount: 0,
-          hydratedCount: 0,
-          error: summary.error
-        }
-      }
-      if (summary.migratedScopes.length > 0 || summary.hydratedScopes.length > 0) {
-        updateAndPersist(() => ({
-          profiles: summary.updatedProfiles
-        }))
-        const active = get().getActiveProfile()
-        if (active?.hubId) {
-          setDesktopActiveSelection({
-            hubId: active.hubId,
-            accountId: get().activeAccountId
-          })
-        }
-      }
-      if (summary.failedScopes.length > 0) {
-        pushNotice(
-          'warning',
-          `部分旧版凭据加密迁移未完成（已安全保留原登录态，未丢失凭据）：${summary.error ?? '请稍后重试'}`
-        )
-      }
-      return {
-        ok: summary.ok,
-        migratedCount: summary.migratedScopes.length,
-        hydratedCount: summary.hydratedScopes.length,
-        ...(summary.error ? { error: summary.error } : {})
-      }
+      return desktopVaultHydrationPromise
     },
 
     syncActiveHub: async () => {
@@ -4017,7 +4022,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
       try {
         if (getDesktopServerProfilesBridge()) {
-          const selected = await waitForDesktopSelection()
+          const selected = await waitForDesktopSelection({ hubId, accountId })
           if (generation !== wsGeneration || get().getActiveScopeKey() !== scopeKey) return
           if (!selected) {
             set({ wsStatus: 'disconnected' })

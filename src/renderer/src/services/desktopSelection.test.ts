@@ -36,3 +36,33 @@ test('desktop WS waits for the latest persisted selection and rejects stale or f
     resetDesktopVaultBridgeStateForTest()
   }
 })
+
+test('pending WS follows a repeated selection but cannot follow an account switch', async () => {
+  const writes: Array<() => void> = []
+  const bridge: Pick<DesktopServerProfilesBridge, 'setActive'> = {
+    setActive: ({ hubId, accountId }) => new Promise(resolve => {
+      writes.push(() => resolve({
+        ok: true, active: { hubId, accountId: accountId ?? null, namespaceKey: null }
+      }))
+    })
+  }
+  const scope = { hubId: 'hub', accountId: 'a' }
+  const select = (accountId: string) =>
+    setDesktopActiveSelection({ ...scope, accountId }, bridge as DesktopServerProfilesBridge)
+  try {
+    for (const next of ['a', 'b']) {
+      const first = select('a')
+      let settled = false
+      const waiting = waitForDesktopSelection(scope).then(ok => { settled = true; return ok })
+      const last = select(next)
+      writes.shift()!()
+      assert.equal(await first, false)
+      assert.equal(settled, false)
+      writes.shift()!()
+      assert(await last)
+      assert.equal(await waiting, next === 'a')
+    }
+  } finally {
+    resetDesktopVaultBridgeStateForTest()
+  }
+})
