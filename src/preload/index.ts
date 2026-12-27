@@ -50,6 +50,10 @@ import type { GeminiEvent } from '@shared/gemini'
 import type { QwenEvent } from '@shared/qwen'
 import type { DoubaoEvent } from '@shared/doubao'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
+import {
+  DESKTOP_PERMALINK_CHANNELS,
+  type DesktopPermalinkForwardEvent
+} from '@shared/desktopPermalink'
 import { TRANSCRIPT_EXPORT_CHANNEL } from '@shared/transcriptExport'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
 import { WORKSPACE_CHANNEL } from '@shared/workspace'
@@ -714,6 +718,15 @@ const bridge: BotHubBridge = {
   },
   desktopNetwork: {
     getPolicySnapshot: () => ipcRenderer.invoke(DESKTOP_NETWORK_POLICY_CHANNELS.getPolicySnapshot)
+  },
+  desktopPermalink: {
+    open: (rawUrl) => ipcRenderer.invoke(DESKTOP_PERMALINK_CHANNELS.open, rawUrl),
+    onReceived: (listener) => {
+      const handler = (_event: unknown, payload: DesktopPermalinkForwardEvent) => listener(payload)
+      ipcRenderer.on(DESKTOP_PERMALINK_CHANNELS.received, handler)
+      ipcRenderer.send(DESKTOP_PERMALINK_CHANNELS.ready)
+      return () => ipcRenderer.removeListener(DESKTOP_PERMALINK_CHANNELS.received, handler)
+    }
   }
 }
 
@@ -726,6 +739,11 @@ const desktopServerApi: DesktopServerApiSurface = {
 try {
   contextBridge.exposeInMainWorld('electron', bridge)
   contextBridge.exposeInMainWorld('api', desktopServerApi)
+  contextBridge.exposeInMainWorld('desktopHubOAuth', {
+    start: (hubId: string, provider: 'google' | 'github') =>
+      ipcRenderer.invoke('desktop-hub:oauth-start', hubId, provider),
+    cancel: (hubId: string) => ipcRenderer.invoke('desktop-hub:oauth-cancel', hubId)
+  })
 } catch (error) {
   console.error('[preload] failed to expose bridge', error)
 }

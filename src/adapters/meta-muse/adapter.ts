@@ -1,6 +1,11 @@
 import { isSupersededTurnError, statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
-import type { MuseMainEvent } from '@shared/ipc'
+import type { MuseMainEvent, MuseSessionStatus } from '@shared/ipc'
+import {
+  resolveMuseSessionAccountStatus,
+  type BotRunState,
+  type ProviderGatewayState
+} from '@shared/hub/localAccountStatus'
 import {
   KNOWN_APPROVAL_DECISIONS,
   MuseApprovalSnapshots,
@@ -130,6 +135,8 @@ export class MuseAdapter implements PlatformAdapter {
 
   private readonly accounts = new Map<string, PlatformAccount>()
   private readonly statuses = new Map<string, ConnectionStatus>()
+  private readonly lastSessionStatuses = new Map<string, MuseSessionStatus>()
+  private readonly activityBusy = new Map<string, boolean>()
   private readonly listeners = new Set<AdapterListener>()
   private readonly pendingApprovals = new Map<string, MuseApproval[]>()
   private readonly approvalStates = new Map<string, ApprovalState>()
@@ -157,31 +164,63 @@ export class MuseAdapter implements PlatformAdapter {
     this.bridgeUnsub = b.muse.onEvent((event) => this.handleMainEvent(event))
   }
 
+  private syncAccountStatusFromSession(
+    accountId: string,
+    overrideDetail?: string,
+    opts?: { activeTurn?: boolean }
+  ): void {
+    const session = this.lastSessionStatuses.get(accountId)
+    const pendingCount = this.pendingApprovals.get(accountId)?.length ?? 0
+    const activeTurn =
+      opts?.activeTurn !== undefined
+        ? opts.activeTurn
+        : this.activeSends.has(accountId) || this.activeOptionTurns.has(accountId)
+    const activityBusy = this.activityBusy.get(accountId) === true
+    if (session) {
+      const resolved = resolveMuseSessionAccountStatus(session, {
+        activeTurn,
+        activityBusy,
+        pendingApprovals: pendingCount
+      })
+      this.setStatus(
+        accountId,
+        resolved.status,
+        overrideDetail ?? resolved.detail,
+        { gatewayState: resolved.gatewayState, runState: resolved.runState }
+      )
+      return
+    }
+    const current = this.getStatus(accountId)
+    if (current === 'offline' || current === 'error' || current === 'connecting') {
+      return
+    }
+    const runState: BotRunState = pendingCount > 0 ? 'awaiting_approval' : activeTurn || activityBusy ? 'running' : 'idle'
+    const nextStatus: ConnectionStatus = pendingCount > 0 ? 'attention' : activeTurn || activityBusy ? 'busy' : 'online'
+    this.setStatus(accountId, nextStatus, overrideDetail, { gatewayState: 'ready', runState })
+  }
+
   private handleMainEvent(event: MuseClientEvent): void {
     switch (event.type) {
       case 'status': {
         const s = event.status
-        const busy = this.activeSends.has(s.accountId) || this.activeOptionTurns.has(s.accountId)
-        const status: ConnectionStatus = !s.signedIn
-          ? 'offline'
-          : s.pendingApprovals > 0
-            ? 'attention'
-            : s.ready && !busy
-              ? 'online'
-              : 'busy'
-        this.setStatus(
-          s.accountId,
-          s.phase && s.phase !== 'ready' && s.signedIn ? 'busy' : status,
-          s.phase && s.phase !== 'ready'
-            ? s.phaseDetail
-            : s.duplicateAccountId
-              ? '该登录与另一个 Muse Bot 指向同一个 Muse 账号，请改用不同的 Muse / Meta 账号登录'
-              : s.hook === 'none' ? 'Waiting for muse.ai gateway…' : undefined
-        )
+        this.lastSessionStatuses.set(s.accountId, s)
+        this.syncAccountStatusFromSession(s.accountId)
         break
       }
       case 'login': {
-        if (!event.signedIn) this.clearApprovals(event.accountId)
+        if (!event.signedIn) {
+          this.clearApprovals(event.accountId)
+          this.activityBusy.delete(event.accountId)
+          const prev = this.lastSessionStatuses.get(event.accountId)
+          if (prev) {
+            this.lastSessionStatuses.set(event.accountId, {
+              ...prev,
+              signedIn: false,
+              ready: false,
+              phase: 'signed-out'
+            })
+          }
+        }
         this.emit({
           type: 'login',
           accountId: event.accountId,
@@ -190,7 +229,20 @@ export class MuseAdapter implements PlatformAdapter {
           displayName: event.displayName,
           windowClosed: event.windowClosed
         })
-        this.setStatus(event.accountId, event.signedIn ? 'online' : 'offline')
+        if (!event.signedIn) {
+          this.setStatus(event.accountId, 'offline', undefined, { gatewayState: 'offline', runState: 'idle' })
+        } else {
+          // NEVER mark green/online solely on login before gateway readiness is confirmed!
+          const existing = this.lastSessionStatuses.get(event.accountId)
+          if (existing?.ready && (!existing.phase || existing.phase === 'ready')) {
+            this.syncAccountStatusFromSession(event.accountId)
+          } else {
+            this.setStatus(event.accountId, 'connecting', 'Connecting to Muse gateway…', {
+              gatewayState: 'connecting',
+              runState: 'idle'
+            })
+          }
+        }
         break
       }
       case 'approvals':
@@ -239,7 +291,10 @@ export class MuseAdapter implements PlatformAdapter {
               media
             })
           }
-          this.setStatus(event.accountId, 'busy')
+          this.setStatus(event.accountId, 'busy', undefined, {
+            gatewayState: this.lastSessionStatuses.get(event.accountId)?.ready === false ? 'reconnecting' : 'ready',
+            runState: 'running'
+          })
         } else {
           const conversationId = event.conversationId ?? event.accountId
           this.emit({
@@ -272,8 +327,8 @@ export class MuseAdapter implements PlatformAdapter {
             this.emit({ type: 'message', message })
           }
           if (!send && !this.activeSends.has(event.accountId) && !this.activeOptionTurns.has(event.accountId)) {
-            const pending = this.pendingApprovals.get(event.accountId) ?? []
-            this.setStatus(event.accountId, pending.length ? 'attention' : 'online')
+            this.activityBusy.set(event.accountId, false)
+            this.syncAccountStatusFromSession(event.accountId)
           }
         }
         break
@@ -288,6 +343,7 @@ export class MuseAdapter implements PlatformAdapter {
           busy: event.busy,
           ctaLabel: event.ctaLabel
         }
+        this.activityBusy.set(event.accountId, Boolean(event.busy))
         this.emit({ type: 'activity', accountId: event.accountId, sessionId: event.sessionId, activity })
         const needsApproval =
           activity.code === 'needs_approval' ||
@@ -295,12 +351,12 @@ export class MuseAdapter implements PlatformAdapter {
           /approval|批准|审批/i.test(activity.text ?? '')
         if (needsApproval) {
           void this.listApprovals(event.accountId).catch(() => {})
-          this.setStatus(event.accountId, 'attention')
-        } else if (event.busy) {
-          this.setStatus(event.accountId, 'busy')
+          this.setStatus(event.accountId, 'attention', undefined, {
+            gatewayState: this.lastSessionStatuses.get(event.accountId)?.ready === false ? 'reconnecting' : 'ready',
+            runState: 'awaiting_approval'
+          })
         } else {
-          const pending = this.pendingApprovals.get(event.accountId) ?? []
-          this.setStatus(event.accountId, pending.length ? 'attention' : 'online')
+          this.syncAccountStatusFromSession(event.accountId)
         }
         break
       }
@@ -328,10 +384,8 @@ export class MuseAdapter implements PlatformAdapter {
       })
     }
     const status = await this.bridge().ensure({ botId, accountId })
-    this.setStatus(
-      accountId,
-      status.signedIn ? (status.pendingApprovals > 0 ? 'attention' : 'online') : 'offline'
-    )
+    this.lastSessionStatuses.set(accountId, status)
+    this.syncAccountStatusFromSession(accountId)
   }
 
   async connect(accountId: string): Promise<ConnectionStatus> {
@@ -350,10 +404,10 @@ export class MuseAdapter implements PlatformAdapter {
       })
     }
     const status = await this.bridge().openLogin({ botId, accountId })
-    this.setStatus(
+    this.lastSessionStatuses.set(accountId, status)
+    this.syncAccountStatusFromSession(
       accountId,
-      status.signedIn ? (status.pendingApprovals > 0 ? 'attention' : 'online') : 'offline',
-      status.signedIn ? undefined : '在弹出的窗口里完成 Muse 登录'
+      status.signedIn ? undefined : status.phaseDetail || '在弹出的窗口里完成 Muse 登录'
     )
     return this.getStatus(accountId)
   }
@@ -362,11 +416,15 @@ export class MuseAdapter implements PlatformAdapter {
     await this.bridge().cancelLogin(accountId)
     this.accounts.delete(accountId)
     this.statuses.delete(accountId)
+    this.lastSessionStatuses.delete(accountId)
+    this.activityBusy.delete(accountId)
     this.clearApprovals(accountId)
   }
 
   async disconnect(accountId: string): Promise<void> {
-    this.setStatus(accountId, 'offline')
+    this.lastSessionStatuses.delete(accountId)
+    this.activityBusy.delete(accountId)
+    this.setStatus(accountId, 'offline', undefined, { gatewayState: 'offline', runState: 'idle' })
   }
 
   private correlatedSend(event: { accountId: string; conversationId?: string; sendId?: string }): PendingSend | undefined {
@@ -470,13 +528,26 @@ export class MuseAdapter implements PlatformAdapter {
           }
         })
       }
-      if (isCurrent()) this.setStatus(accountId, this.pendingApprovals.get(accountId)?.length ? 'attention' : 'online')
+      if (isCurrent()) {
+        this.syncAccountStatusFromSession(accountId, undefined, { activeTurn: false })
+      }
       return receipt
     } catch (error) {
       if (isCurrent()) {
         const pending = this.pendingApprovals.get(accountId) ?? []
-        const next = pending.length ? 'attention' : statusAfterSendFailure(error)
-        this.setStatus(accountId, next, next === 'error' ? (error instanceof Error ? error.message : String(error)) : undefined)
+        if (pending.length) {
+          this.syncAccountStatusFromSession(accountId, undefined, { activeTurn: false })
+        } else {
+          const next = statusAfterSendFailure(error)
+          if (next === 'error') {
+            this.setStatus(accountId, 'error', error instanceof Error ? error.message : String(error), {
+              gatewayState: 'error',
+              runState: 'idle'
+            })
+          } else {
+            this.syncAccountStatusFromSession(accountId, undefined, { activeTurn: false })
+          }
+        }
         if (!message.signal?.aborted) void this.listApprovals(accountId).catch(() => undefined)
       }
       throw error
@@ -536,17 +607,25 @@ export class MuseAdapter implements PlatformAdapter {
         widget: args.widget
       })
       if (ownsTurn()) {
-        const pending = this.pendingApprovals.get(args.accountId) ?? []
-        this.setStatus(args.accountId, pending.length ? 'attention' : 'online')
+        this.syncAccountStatusFromSession(args.accountId, undefined, { activeTurn: false })
       }
     } catch (error) {
       stopTyping()
       if (ownsTurn()) {
         const pending = this.pendingApprovals.get(args.accountId) ?? []
-        const next = pending.length
-          ? 'attention'
-          : isSupersededTurnError(error) ? 'online' : statusAfterSendFailure(error)
-        this.setStatus(args.accountId, next, next === 'error' ? (error instanceof Error ? error.message : String(error)) : undefined)
+        if (pending.length || isSupersededTurnError(error)) {
+          this.syncAccountStatusFromSession(args.accountId, undefined, { activeTurn: false })
+        } else {
+          const next = statusAfterSendFailure(error)
+          if (next === 'error') {
+            this.setStatus(args.accountId, 'error', error instanceof Error ? error.message : String(error), {
+              gatewayState: 'error',
+              runState: 'idle'
+            })
+          } else {
+            this.syncAccountStatusFromSession(args.accountId, undefined, { activeTurn: false })
+          }
+        }
       }
       throw error
     } finally {
@@ -588,8 +667,14 @@ export class MuseAdapter implements PlatformAdapter {
     this.pendingApprovals.set(accountId, pending)
     this.emit({ type: 'approvals', accountId, pending })
     const status = this.getStatus(accountId)
-    if (pending.length > 0) this.setStatus(accountId, 'attention')
-    else if (status === 'attention' || status === 'error') this.setStatus(accountId, this.activeSends.has(accountId) ? 'busy' : 'online')
+    if (pending.length > 0) {
+      this.setStatus(accountId, 'attention', undefined, {
+        gatewayState: this.lastSessionStatuses.get(accountId)?.ready === false ? 'reconnecting' : 'ready',
+        runState: 'awaiting_approval'
+      })
+    } else if (status === 'attention' || status === 'error') {
+      this.syncAccountStatusFromSession(accountId)
+    }
     return pending
   }
 
@@ -722,10 +807,22 @@ export class MuseAdapter implements PlatformAdapter {
     return this.statuses.get(accountId) ?? 'offline'
   }
 
-  private setStatus(accountId: string, status: ConnectionStatus, detail?: string): void {
-    if (this.statuses.get(accountId) === status && detail === undefined) return
+  private setStatus(
+    accountId: string,
+    status: ConnectionStatus,
+    detail?: string,
+    meta?: { gatewayState?: ProviderGatewayState; runState?: BotRunState }
+  ): void {
+    if (this.statuses.get(accountId) === status && detail === undefined && !meta) return
     this.statuses.set(accountId, status)
-    this.emit({ type: 'status', accountId, status, detail })
+    this.emit({
+      type: 'status',
+      accountId,
+      status,
+      detail,
+      ...(meta?.gatewayState ? { gatewayState: meta.gatewayState } : {}),
+      ...(meta?.runState ? { runState: meta.runState } : {})
+    })
   }
 
   private emit(event: AdapterEvent): void {

@@ -434,7 +434,7 @@ export class GrokBotAdapter implements PlatformAdapter {
       await this.syncWatchTargets(accountId)
       this.setStatus(
         accountId,
-        agents.length ? 'online' : 'busy',
+        agents.length ? 'online' : 'error',
         agents.length ? undefined : '已登录，但暂无可用 Agent'
       )
       return this.getStatus(accountId)

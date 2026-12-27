@@ -1,7 +1,17 @@
 import { mountWebE2eHarness } from './lib/webE2eHarnessGate'
 import { desktopCopy } from '@/lib/desktopCopy'
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { ShieldAlert } from 'lucide-react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ShieldAlert, X } from 'lucide-react'
+import {
+  clearPendingPermalinkRedirect,
+  consumePendingPermalinkRedirect,
+  matchPermalinkProfile,
+  parseMessagePermalink,
+  readPendingPermalinkRedirect,
+  sanitizePostLoginRedirect,
+  savePendingPermalinkRedirect,
+  type ParsedMessagePermalink
+} from '@shared/hub/messagePermalink'
 import { adapterRegistry } from '@adapters/registry'
 import type { PlatformId } from '@adapters/types'
 import { ChatArea } from '@/components/chat/ChatArea'
@@ -109,6 +119,13 @@ export default function App() {
   const wsStatus = useHubConnectionStore((s) => s.wsStatus)
   const wsLastRevokeReason = useHubConnectionStore((s) => s.wsLastRevokeReason)
   const hubNotice = useHubConnectionStore((s) => s.notice)
+  const pendingPermalinkJump = useHubConnectionStore((s) => s.pendingPermalinkJump)
+  const ambiguousPermalinkPrompt = useHubConnectionStore((s) => s.ambiguousPermalinkPrompt)
+  const setAmbiguousPermalinkPrompt = useHubConnectionStore((s) => s.setAmbiguousPermalinkPrompt)
+  const setPendingPermalinkJump = useHubConnectionStore((s) => s.setPendingPermalinkJump)
+  const loadMessageContext = useHubConnectionStore((s) => s.loadMessageContext)
+  const requestSwitchTarget = useHubConnectionStore((s) => s.requestSwitchTarget)
+  const showHubNotice = useHubConnectionStore((s) => s.showNotice)
   const syncActiveHub = useHubConnectionStore((s) => s.syncActiveHub)
   const connectActiveWs = useHubConnectionStore((s) => s.connectActiveWs)
   const clearHubNotice = useHubConnectionStore((s) => s.clearNotice)
@@ -254,10 +271,236 @@ export default function App() {
 
   // If the Hub session is disconnected/revoked while viewing a Hub conversation, cleanly return to bot/workspace surface
   useEffect(() => {
-    if (activeSurface === 'hub-conversation' && (!activeHubScope || !activeHubConvId)) {
+    if (
+      activeSurface === 'hub-conversation' &&
+      !pendingPermalinkJump &&
+      (!activeHubScope || !activeHubConvId)
+    ) {
       setActiveSurface('bot')
     }
-  }, [activeSurface, activeHubScope, activeHubConvId, setActiveSurface])
+  }, [activeSurface, pendingPermalinkJump, activeHubScope, activeHubConvId, setActiveSurface])
+
+  const closeHubOpsDrawer = useUnifiedSurfaceStore((s) => s.closeHubOpsDrawer)
+  const handledInitialPermalinkRef = useRef<string | null>(null)
+
+  const executeMatchedPermalink = useCallback(
+    async (
+      targetProfileId: string,
+      target: ParsedMessagePermalink,
+      updateBrowserHistory = true
+    ) => {
+      const st = useHubConnectionStore.getState()
+      const matchedProfile = st.profiles.find((p) => p.id === targetProfileId)
+      if (!matchedProfile) return
+
+      const session =
+        (st.activeProfileId === matchedProfile.id
+          ? matchedProfile.accounts.find((a) => a.accountId === st.activeAccountId)
+          : null) ?? matchedProfile.accounts[0] ?? null
+
+      if (
+        !session ||
+        matchedProfile.connectionState === 'revoked' ||
+        session.mustChangePassword ||
+        session.user?.mustChangePassword
+      ) {
+        savePendingPermalinkRedirect(target.canonicalPath)
+        openHubOpsDrawer('server')
+        showHubNotice(
+          'info',
+          session?.mustChangePassword || session?.user?.mustChangePassword
+            ? '请先完成密码修改，随后将自动跳转至目标消息。'
+            : `请先登录「${matchedProfile.displayName}」，登录完成后将自动定位目标消息。`
+        )
+        return
+      }
+
+      clearPendingPermalinkRedirect()
+      if (st.activeProfileId !== matchedProfile.id || st.activeAccountId !== session.accountId) {
+        setPendingPermalinkJump({
+          hubId: matchedProfile.hubId,
+          conversationId: target.conversationId,
+          messageId: target.messageId,
+          origin: target.origin
+        })
+        requestSwitchTarget(matchedProfile.id, session.accountId)
+        useBotStore.setState({ settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
+        setActiveSurface('hub-conversation')
+        closeHubOpsDrawer()
+        return
+      }
+
+      const res = await loadMessageContext(target.conversationId, target.messageId)
+      if (res.ok) {
+        useBotStore.setState({ settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
+        setActiveSurface('hub-conversation')
+        closeHubOpsDrawer()
+        if (
+          updateBrowserHistory &&
+          typeof window !== 'undefined' &&
+          window.history?.replaceState
+        ) {
+          const safePath = sanitizePostLoginRedirect(target.canonicalPath)
+          if (safePath !== '/') {
+            window.history.replaceState(null, '', safePath)
+          }
+        }
+        setPendingPermalinkJump({
+          hubId: matchedProfile.hubId,
+          conversationId: target.conversationId,
+          messageId: res.targetMessageId,
+          origin: target.origin
+        })
+      } else {
+        closeHubOpsDrawer()
+        showHubNotice('warning', res.error)
+      }
+    },
+    [
+      closeHubOpsDrawer,
+      loadMessageContext,
+      openHubOpsDrawer,
+      requestSwitchTarget,
+      setActiveSurface,
+      setPendingPermalinkJump,
+      showHubNotice
+    ]
+  )
+
+  const handleIncomingPermalink = useCallback(
+    (rawInput: string, options?: { readonly baseOrigin?: string | null }) => {
+      const parsed = parseMessagePermalink(rawInput, {
+        baseOrigin:
+          options?.baseOrigin ??
+          (typeof window !== 'undefined' && window.location?.origin
+            ? window.location.origin
+            : undefined)
+      })
+      if (!parsed.ok) {
+        // Malformed / forbidden / secret-bearing `/c/...` route: neutralize URL safely
+        if (rawInput.startsWith('/c/') && typeof window !== 'undefined' && window.history?.replaceState) {
+          window.history.replaceState(null, '', '/')
+          showHubNotice('warning', parsed.message)
+        }
+        return
+      }
+
+      const st = useHubConnectionStore.getState()
+      const matched = matchPermalinkProfile(parsed.target, st.profiles)
+      if (matched.status === 'matched') {
+        void executeMatchedPermalink(matched.profile.id, parsed.target, true)
+        return
+      }
+      if (matched.status === 'ambiguous') {
+        savePendingPermalinkRedirect(parsed.target.canonicalPath)
+        setAmbiguousPermalinkPrompt({
+          parsed: parsed.target,
+          candidateProfileIds: matched.candidates.map((c) => c.id)
+        })
+        return
+      }
+
+      // Unmatched profile: distinguish unauthenticated same-origin first visit vs genuinely different Hub
+      const sameOriginUrl = detectSameOriginServerUrl()
+      const isSameOriginVisit =
+        Boolean(sameOriginUrl && parsed.target.origin) &&
+        new URL(sameOriginUrl!).origin === parsed.target.origin &&
+        !parsed.target.hubId
+      if (isSameOriginVisit && st.profiles.every((p) => p.accounts.length === 0)) {
+        savePendingPermalinkRedirect(parsed.target.canonicalPath)
+        openHubOpsDrawer('server')
+        showHubNotice('info', '请先登录服务器，登录完成后将自动定位目标消息。')
+        return
+      }
+
+      showHubNotice(
+        'warning',
+        `该链接指向未连接的其他 Hub（${matched.targetLabel}），请先添加并登录对应 Hub。`
+      )
+    },
+    [executeMatchedPermalink, openHubOpsDrawer, setAmbiguousPermalinkPrompt, showHubNotice]
+  )
+
+  // RHEA-736: Parse initial URL permalink (including `?redirect=` sanitized by hard whitelist) & popstate
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const checkCurrentLocation = () => {
+      const pathAndSearch = `${window.location.pathname}${window.location.search}`
+      const params = new URLSearchParams(window.location.search)
+      const redirectParam = params.get('redirect')
+      if (redirectParam !== null) {
+        const sanitized = sanitizePostLoginRedirect(redirectParam)
+        if (sanitized !== '/') {
+          savePendingPermalinkRedirect(sanitized)
+        } else {
+          clearPendingPermalinkRedirect()
+        }
+      }
+      if (!window.location.pathname.startsWith('/c/')) return
+      if (handledInitialPermalinkRef.current === pathAndSearch) return
+      handledInitialPermalinkRef.current = pathAndSearch
+      handleIncomingPermalink(pathAndSearch, { baseOrigin: window.location.origin })
+    }
+
+    checkCurrentLocation()
+    window.addEventListener('popstate', checkCurrentLocation)
+    return () => window.removeEventListener('popstate', checkCurrentLocation)
+  }, [handleIncomingPermalink])
+
+  // RHEA-736: Electron desktop deep-link secure forward listener
+  useEffect(() => {
+    const bridge = window.electron?.desktopPermalink
+    if (!bridge?.onReceived) return
+    return bridge.onReceived((ev) => {
+      handleIncomingPermalink(ev.url, { baseOrigin: ev.origin })
+    })
+  }, [handleIncomingPermalink])
+
+  // RHEA-736: Consume pending post-login permalink redirect once authenticated (compatible with RHEA-722 & RHEA-710)
+  useEffect(() => {
+    if (!activeHubProfile?.hubId || !activeHubSession) return
+    if (
+      activeHubProfile.connectionState === 'revoked' ||
+      activeHubSession.mustChangePassword ||
+      activeHubSession.user?.mustChangePassword
+    ) {
+      return
+    }
+    const pendingRaw = readPendingPermalinkRedirect()
+    if (!pendingRaw) return
+    const safePath = sanitizePostLoginRedirect(pendingRaw)
+    if (safePath === '/') {
+      clearPendingPermalinkRedirect()
+      return
+    }
+    const baseOrigin =
+      activeHubProfile.publicOrigin ??
+      (typeof window !== 'undefined' ? window.location.origin : activeHubProfile.endpointUrl)
+    const parsed = parseMessagePermalink(safePath, { baseOrigin })
+    if (!parsed.ok) {
+      clearPendingPermalinkRedirect()
+      return
+    }
+    const matched = matchPermalinkProfile(parsed.target, hubProfiles)
+    if (matched.status === 'matched' && matched.profile.id === activeHubProfile.id) {
+      consumePendingPermalinkRedirect()
+      void executeMatchedPermalink(activeHubProfile.id, parsed.target, true)
+    } else if (!parsed.target.hubId && matched.status !== 'unmatched') {
+      consumePendingPermalinkRedirect()
+      void executeMatchedPermalink(activeHubProfile.id, parsed.target, true)
+    }
+  }, [
+    activeHubProfile?.id,
+    activeHubProfile?.hubId,
+    activeHubProfile?.publicOrigin,
+    activeHubProfile?.endpointUrl,
+    activeHubProfile?.connectionState,
+    activeHubSession?.accountId,
+    activeHubSession?.mustChangePassword,
+    activeHubSession?.user?.mustChangePassword,
+    hubProfiles,
+    executeMatchedPermalink
+  ])
 
   useEffect(() => {
     if (!hubNotice) return
@@ -649,6 +892,62 @@ export default function App() {
           className="pointer-events-none fixed top-14 right-3 z-[60] max-w-[min(460px,92vw)] rounded-2xl bg-ink px-4 py-2 text-[12px] font-medium text-main shadow-toast"
         >
           {hubNotice.text}
+        </div>
+      )}
+
+      {/* RHEA-736: Neutral Multi-Hub Origin Disambiguation Picker (never auto-probes multiple hubs) */}
+      {ambiguousPermalinkPrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="选择目标服务器"
+          data-testid="permalink-hub-picker-dialog"
+          onClick={() => setAmbiguousPermalinkPrompt(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[1px]"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-line-strong bg-main p-4 shadow-float"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-line pb-2.5">
+              <h3 className="text-[14px] font-semibold text-ink">选择要打开的服务器</h3>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={() => setAmbiguousPermalinkPrompt(null)}
+                className="grid size-7 place-items-center rounded-full text-ink-muted hover:bg-hover hover:text-ink"
+              >
+                <X className="size-4" aria-hidden />
+              </button>
+            </div>
+            <p className="mt-2.5 text-[12px] text-ink-secondary">
+              多个已配对 Hub 共用同一访问地址，请选择该消息所属的服务器：
+            </p>
+            <div className="mt-3 flex flex-col gap-1.5">
+              {ambiguousPermalinkPrompt.candidateProfileIds.map((pid) => {
+                const candidate = hubProfiles.find((p) => p.id === pid)
+                if (!candidate) return null
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    data-testid={`permalink-hub-choice-${pid}`}
+                    onClick={() => {
+                      const target = ambiguousPermalinkPrompt.parsed
+                      setAmbiguousPermalinkPrompt(null)
+                      void executeMatchedPermalink(pid, target, true)
+                    }}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3 py-2 text-left text-[12.5px] text-ink hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
+                  >
+                    <span className="min-w-0 truncate font-medium">{candidate.displayName}</span>
+                    <span className="shrink-0 font-mono text-[11px] text-ink-muted">
+                      {candidate.hubId ?? candidate.endpointUrl}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
         </div>
       )}
 

@@ -57,6 +57,13 @@ import {
   shouldAutoStartLegacyLanSync,
   stopDesktopExecutionNode
 } from './desktopServer/desktopServerIpc'
+import { DESKTOP_PERMALINK_CHANNELS } from '@shared/desktopPermalink'
+import {
+  createDesktopPermalinkQueue,
+  findDesktopPermalinkArg,
+  registerDesktopPermalinkIpc,
+  validateDesktopPermalinkForConfiguredHubs
+} from './desktopPermalinkBridge'
 import { attachDesktopNetworkSecurity } from './desktopServer/networkSecurity'
 import { getAppWindowIcon } from './appIcon'
 import { resolveUserDataDir } from './portableDataDir'
@@ -72,6 +79,11 @@ let mainWindow: BrowserWindow | null = null
 let quitting = false
 let readyForDeepLinks = false
 const pendingCueCallbacks: string[] = []
+const pendingDesktopPermalinks: string[] = []
+const desktopPermalinkQueue = createDesktopPermalinkQueue((payload) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  mainWindow.webContents.send(DESKTOP_PERMALINK_CHANNELS.received, payload)
+})
 const settingsRequests = createSettingsRequestQueue(() => {
   if (!mainWindow || mainWindow.isDestroyed()) return
   mainWindow.webContents.send(SETTINGS_MENU_CHANNEL.open)
@@ -126,11 +138,40 @@ function dispatchCueCallback(rawUrl: string): void {
   }
 }
 
-// macOS delivers `cuedev://oauth/desktop-callback?...` via `open-url` instead of `second-instance`.
+function dispatchDesktopPermalink(rawUrl: string): boolean {
+  if (!readyForDeepLinks) {
+    pendingDesktopPermalinks.push(rawUrl)
+    return true
+  }
+  const validated = validateDesktopPermalinkForConfiguredHubs(
+    rawUrl,
+    getDesktopServerProfileStore().listProfiles()
+  )
+  if (!validated.ok) {
+    console.warn('[permalink] rejected desktop deep link:', validated.code)
+    return false
+  }
+  desktopPermalinkQueue.enqueue(validated.forwarded)
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  }
+  return true
+}
+
+// macOS delivers `cuedev://oauth/desktop-callback?...` and `botark://c/...` via `open-url`.
 app.on('open-url', (event, url) => {
-  if (!url.toLowerCase().startsWith('cuedev://')) return
-  event.preventDefault()
-  dispatchCueCallback(url)
+  const lower = url.toLowerCase()
+  if (lower.startsWith('cuedev://')) {
+    event.preventDefault()
+    dispatchCueCallback(url)
+    return
+  }
+  if (lower.startsWith('botark://c/')) {
+    event.preventDefault()
+    dispatchDesktopPermalink(url)
+  }
 })
 
 const userDataResolution = resolveUserDataDir({
@@ -158,6 +199,10 @@ if (!gotLock) {
     const cueCallback = findCueCallbackArg(argv)
     if (cueCallback) {
       dispatchCueCallback(cueCallback)
+    }
+    const permalinkArg = findDesktopPermalinkArg(argv)
+    if (permalinkArg) {
+      dispatchDesktopPermalink(permalinkArg)
     }
     if (!mainWindow || mainWindow.isDestroyed()) return
     if (mainWindow.isMinimized()) mainWindow.restore()
@@ -205,9 +250,11 @@ function createMainWindow(): BrowserWindow {
   })
 
   settingsRequests.rendererUnavailable()
+  desktopPermalinkQueue.rendererUnavailable()
   win.webContents.on('did-start-loading', () => {
     if (win.webContents.isLoadingMainFrame()) {
       settingsRequests.rendererUnavailable()
+      desktopPermalinkQueue.rendererUnavailable()
       notifySchedulesRendererUnavailable()
       notifyOutboxRendererUnavailable()
     }
@@ -250,8 +297,17 @@ function createMainWindow(): BrowserWindow {
     if (mainWindow === win) mainWindow = null
   })
 
-  // Never open new Electron windows from the renderer; hand validated http(s) links to the OS.
+  // Never open new Electron windows from the renderer; route configured Hub permalinks in-app
+  // and hand other validated http(s) links to the OS.
   win.webContents.setWindowOpenHandler(({ url }) => {
+    const permalinkCheck = validateDesktopPermalinkForConfiguredHubs(
+      url,
+      getDesktopServerProfileStore().listProfiles()
+    )
+    if (permalinkCheck.ok) {
+      desktopPermalinkQueue.enqueue(permalinkCheck.forwarded)
+      return { action: 'deny' }
+    }
     try {
       const safeUrl = parseSafeExternalUrl(url, { allowedProtocols: ['https:', 'http:'] })
       void shell.openExternal(safeUrl)
@@ -268,6 +324,7 @@ function createMainWindow(): BrowserWindow {
   // Self-heal if Chromium's renderer process crashes or runs out of memory.
   win.webContents.on('render-process-gone', (_event, details) => {
     settingsRequests.rendererUnavailable()
+    desktopPermalinkQueue.rendererUnavailable()
     console.error('[bothub] renderer gone:', details.reason, 'exitCode=', details.exitCode)
     if (!quitting && !win.isDestroyed() && details.reason !== 'clean-exit') {
       setTimeout(() => {
@@ -366,6 +423,11 @@ app.whenReady().then(async () => {
   registerTranscriptExportIpc(() => mainWindow)
   registerMobileSyncIpc()
   registerDesktopServerIpc(() => mainWindow)
+  registerDesktopPermalinkIpc(
+    () => mainWindow,
+    () => getDesktopServerProfileStore().listProfiles(),
+    desktopPermalinkQueue
+  )
   registerPeerSyncIpc()
   if (shouldAutoStartLegacyLanSync()) {
     void autoStartMobileSyncServer()
@@ -397,6 +459,12 @@ app.whenReady().then(async () => {
   while (pendingCueCallbacks.length > 0) {
     const nextUrl = pendingCueCallbacks.shift()
     if (nextUrl) dispatchCueCallback(nextUrl)
+  }
+  const initialPermalink = findDesktopPermalinkArg(process.argv)
+  if (initialPermalink) pendingDesktopPermalinks.push(initialPermalink)
+  while (pendingDesktopPermalinks.length > 0) {
+    const nextPermalink = pendingDesktopPermalinks.shift()
+    if (nextPermalink) dispatchDesktopPermalink(nextPermalink)
   }
   startAutoUpdater()
 

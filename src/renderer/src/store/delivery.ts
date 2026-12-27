@@ -179,9 +179,21 @@ export function sanitizePersisted<
     let changed = false
     const next: Record<string, BotAccount> = {}
     for (const [id, acc] of Object.entries(accounts)) {
-      if (acc && (acc.pending || acc.status === "busy")) {
+      if (
+        acc &&
+        (acc.pending ||
+          acc.status === "busy" ||
+          acc.status === "connecting" ||
+          acc.gatewayState !== undefined ||
+          acc.runState !== undefined)
+      ) {
         changed = true
-        next[id] = { ...acc, pending: false, status: acc.status === "busy" ? "offline" : acc.status }
+        const { gatewayState: _gatewayState, runState: _runState, ...rest } = acc
+        next[id] = {
+          ...rest,
+          pending: false,
+          status: acc.status === "busy" || acc.status === "connecting" ? "offline" : acc.status
+        }
       } else if (acc) {
         next[id] = acc
       }

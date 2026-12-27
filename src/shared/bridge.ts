@@ -436,4 +436,5 @@ export interface BotHubBridge {
   readonly serverProfiles?: import('./desktopServerBridge').DesktopServerProfilesBridge
   readonly executionNode?: import('./desktopServerBridge').DesktopExecutionNodeBridge
   readonly desktopNetwork?: import('./desktopServerBridge').DesktopNetworkBridge
+  readonly desktopPermalink?: import('./desktopPermalink').DesktopPermalinkBridge
 }

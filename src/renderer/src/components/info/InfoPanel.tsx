@@ -88,7 +88,8 @@ import { ProxySection } from '@/components/muse/ProxySection'
 import { QuotaSection } from '@/components/muse/QuotaSection'
 import { SchedulesSection } from '@/components/muse/SchedulesSection'
 import { SessionsSection } from '@/components/muse/SessionsSection'
-import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
+import { resolveHubBotAvailability } from '@shared/hub/botAvailability'
+import { mapLocalAccountToBotAvailability, resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
@@ -132,22 +133,23 @@ function resolveInspectorBotAvailability(
       nodes: hubNodes
     })
   }
-  const providerAuthState =
-    account?.status === 'online' || account?.status === 'busy'
-      ? 'authenticated'
-      : account?.status === 'error'
-        ? 'error'
-        : 'unauthenticated'
   const onlineNode = hubNodes.find((n) => n.status === 'online')
   const anyNode = onlineNode ?? hubNodes[0]
-  return resolveBotAvailability({
-    providerId: bot.platformId,
-    providerAuthState,
-    nodeHealth: isElectron ? 'online' : anyNode ? anyNode.status : 'offline',
+  return mapLocalAccountToBotAvailability({
+    account: {
+      platformId: bot.platformId,
+      status: account?.status ?? 'offline',
+      statusDetail: account?.statusDetail,
+      gatewayState: account?.gatewayState,
+      runState: account?.runState,
+      pending: account?.pending
+    },
+    isElectron,
+    nodeHealth: anyNode ? anyNode.status : 'offline',
     nodeId: anyNode?.nodeId,
     nodeDisplayName: anyNode?.displayName,
     nodeOfflineReason: anyNode?.offlineReason,
-    lastHeartbeatAtMs: isElectron ? Date.now() : anyNode?.lastHeartbeatAtMs ?? null
+    lastHeartbeatAtMs: anyNode?.lastHeartbeatAtMs ?? null
   })
 }
 
@@ -161,11 +163,24 @@ function BotHero({ bot, account }: { bot: Bot; account?: BotAccount }) {
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
   const inspector = getPlatformInspector(bot.platformId)
   const availability = resolveInspectorBotAvailability(bot, account, hubScope)
+  const localStatus = resolveLocalAccountStatus({
+    platformId: bot.platformId,
+    status: account?.status ?? 'offline',
+    statusDetail: account?.statusDetail,
+    gatewayState: account?.gatewayState,
+    runState: account?.runState,
+    pending: account?.pending,
+    typing
+  })
   const avatarStatus = availability.isAvailable
-    ? account?.status === 'busy'
+    ? localStatus.isRunning
       ? 'busy'
       : 'online'
-    : 'offline'
+    : availability.dotTone === 'attention'
+      ? 'connecting'
+      : availability.dotTone === 'error'
+        ? 'error'
+        : 'offline'
 
   return (
     <div className="flex items-center gap-3 px-4 pb-3" data-testid="info-panel-bot-hero">

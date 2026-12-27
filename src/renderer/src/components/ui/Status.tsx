@@ -5,6 +5,7 @@ import { t } from '@/lib/i18n'
 export const STATUS_LABEL: Record<ConnectionStatus, string> = {
   online: t('Idle'),
   busy: t('Running'),
+  connecting: t('Connecting'),
   attention: t('Action required'),
   offline: t('Offline'),
   error: t('Error')
@@ -13,6 +14,7 @@ export const STATUS_LABEL: Record<ConnectionStatus, string> = {
 const DOT: Record<ConnectionStatus, string> = {
   online: 'bg-status-online',
   busy: 'bg-status-busy',
+  connecting: 'bg-status-attention',
   attention: 'bg-status-attention',
   offline: 'bg-status-offline',
   error: 'bg-status-error'
@@ -21,6 +23,7 @@ const DOT: Record<ConnectionStatus, string> = {
 const BADGE: Record<ConnectionStatus, string> = {
   online: 'bg-status-online/10 text-status-online-ink',
   busy: 'bg-status-busy/12 text-status-busy-ink',
+  connecting: 'bg-status-attention/10 text-status-attention-ink',
   attention: 'bg-status-attention/12 text-status-attention-ink',
   offline: 'bg-sunken text-status-offline-ink',
   error: 'bg-status-error/10 text-status-error-ink'
@@ -36,6 +39,7 @@ export function StatusDot({ status, className }: StatusDotProps) {
     <span
       role="img"
       aria-label={STATUS_LABEL[status]}
+      data-status={status}
       className={cn('inline-block size-2 shrink-0 rounded-full', DOT[status], className)}
     />
   )
@@ -51,13 +55,21 @@ interface StatusBadgeProps {
 export function StatusBadge({ status, label, className }: StatusBadgeProps) {
   return (
     <span
+      data-status={status}
       className={cn(
         'inline-flex h-5 shrink-0 items-center gap-1.5 rounded-full px-2 text-caption font-medium',
         BADGE[status],
         className
       )}
     >
-      <span className={cn('size-1.5 rounded-full', DOT[status], (status === 'busy' || status === 'attention') && 'animate-pulse')} />
+      <span
+        className={cn(
+          'size-1.5 rounded-full',
+          DOT[status],
+          (status === 'busy' || status === 'connecting' || status === 'attention') &&
+            'animate-pulse motion-reduce:animate-none'
+        )}
+      />
       {label ?? STATUS_LABEL[status]}
     </span>
   )

@@ -426,4 +426,126 @@ describe('MuseAdapter approvals', () => {
     rejectSend(new Error('socket dropped'))
     await expect(sending).rejects.toThrow('socket dropped')
   })
+
+  it('separates Muse gateway readiness from run state: never emits online or Waiting-for-gateway on native ready, and maps connecting/reconnecting/error honestly (RHEA-743)', async () => {
+    const adapter = new MuseAdapter()
+    const statusEvents: Array<{
+      accountId: string
+      status: string
+      detail?: string
+      gatewayState?: string
+      runState?: string
+    }> = []
+    adapter.subscribe((event) => {
+      if (event.type === 'status') statusEvents.push(event)
+    })
+
+    // 1. Login completes BEFORE gateway is ready -> connecting (NEVER green online!)
+    mainEventListener?.({ type: 'login', accountId: 'acc_gw', signedIn: true })
+    expect(adapter.getStatus('acc_gw')).toBe('connecting')
+    expect(statusEvents.at(-1)).toMatchObject({
+      accountId: 'acc_gw',
+      status: 'connecting',
+      gatewayState: 'connecting',
+      runState: 'idle'
+    })
+
+    // 2. Waiting for gateway status -> stays connecting (NEVER online, NEVER busy/Running)
+    mainEventListener?.({
+      type: 'status',
+      status: {
+        accountId: 'acc_gw',
+        signedIn: true,
+        ready: false,
+        hook: 'none',
+        transport: 'none',
+        url: 'https://muse.ai',
+        pendingApprovals: 0,
+        phase: 'connecting',
+        phaseDetail: 'Connecting to Muse gateway…'
+      }
+    })
+    expect(adapter.getStatus('acc_gw')).toBe('connecting')
+    expect(statusEvents.at(-1)).toMatchObject({
+      status: 'connecting',
+      gatewayState: 'connecting',
+      runState: 'idle',
+      detail: 'Connecting to Muse gateway…'
+    })
+
+    // 3. Native gateway confirmed ready (hook === 'none'!) -> green online with NO Waiting-for-gateway detail!
+    mainEventListener?.({
+      type: 'status',
+      status: {
+        accountId: 'acc_gw',
+        signedIn: true,
+        ready: true,
+        hook: 'none',
+        transport: 'native',
+        url: 'https://muse.ai',
+        pendingApprovals: 0,
+        phase: 'ready'
+      }
+    })
+    expect(adapter.getStatus('acc_gw')).toBe('online')
+    expect(statusEvents.at(-1)).toMatchObject({
+      status: 'online',
+      gatewayState: 'ready',
+      runState: 'idle',
+      detail: undefined
+    })
+
+    // 4. Sleep/wake drop -> reconnecting; idle activity event must NOT flip it back to online!
+    mainEventListener?.({
+      type: 'status',
+      status: {
+        accountId: 'acc_gw',
+        signedIn: true,
+        ready: false,
+        hook: 'none',
+        transport: 'none',
+        url: 'https://muse.ai',
+        pendingApprovals: 0,
+        phase: 'reconnecting',
+        phaseDetail: 'gateway closed (4002 heartbeat timeout)',
+        gatewayErrorCode: 'closed'
+      }
+    })
+    expect(adapter.getStatus('acc_gw')).toBe('connecting')
+    expect(statusEvents.at(-1)).toMatchObject({
+      status: 'connecting',
+      gatewayState: 'reconnecting'
+    })
+
+    mainEventListener?.({
+      type: 'activity',
+      accountId: 'acc_gw',
+      activityCode: 'idle',
+      busy: false
+    })
+    expect(adapter.getStatus('acc_gw')).toBe('connecting')
+
+    // 5. Gateway timeout error -> error state
+    mainEventListener?.({
+      type: 'status',
+      status: {
+        accountId: 'acc_gw',
+        signedIn: true,
+        ready: false,
+        hook: 'none',
+        transport: 'none',
+        url: 'https://muse.ai',
+        pendingApprovals: 0,
+        phase: 'error',
+        phaseDetail: 'noise handshake timeout',
+        gatewayErrorCode: 'timeout'
+      }
+    })
+    expect(adapter.getStatus('acc_gw')).toBe('error')
+    expect(statusEvents.at(-1)).toMatchObject({
+      status: 'error',
+      gatewayState: 'error',
+      detail: 'noise handshake timeout'
+    })
+  })
 })
