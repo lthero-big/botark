@@ -12,8 +12,8 @@
 //!   timeout late callback `409 RUN_ALREADY_TERMINAL`, and mid-flight revocation `403 COLLAB_PERMISSION_REVOKED`.
 
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -27,6 +27,7 @@ use botark_hub::grok_routine::{
     GROK_ROUTINE_TRIGGER_SCHEMA_VERSION,
 };
 use botark_hub::hub_state::{HubConfig, HubEngine};
+use botark_hub::security::BindPolicy;
 use botark_hub::server::{build_router, AppState};
 use botark_hub::storage::EncryptedFileStorageBackend;
 use serde_json::{json, Value};
@@ -37,6 +38,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tower::ServiceExt;
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!(
@@ -1888,6 +1890,1022 @@ async fn s12_grok_routine_webhook_mounted_friend_collab_run_lifecycle() {
             .last_processed_seq,
         cursor_seq_after_happy,
         "late callback after revocation MUST NOT advance cursor"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Audit Block #1: Grok Routine Callback Ownership, Scoped HMAC & Races
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rhea_700_audit_block1_grok_callback_ownership_scoped_hmac_and_races() {
+    let dir = temp_dir("rhea700-audit-b1");
+    let master = generate_master_key_base64url();
+    let hub_id = "hub-152-lab";
+    let (base, hub, _) = start_hub(&dir, &master, hub_id).await;
+    let client = reqwest::Client::new();
+    let api = format!("{base}/api/hub/v1");
+    let cb_url = format!("{base}/mcp/grok-routine-callback");
+
+    hub.create_user(
+        "alice_a",
+        "AlicePass123!",
+        Some("Alice A"),
+        Some("default"),
+        Some("acct-a"),
+        Some("usr-a"),
+        Some("owner"),
+    )
+    .unwrap();
+    hub.create_user(
+        "bob_b",
+        "BobPass12345!",
+        Some("Bob B"),
+        Some("default"),
+        Some("acct-b"),
+        Some("usr-b"),
+        Some("user"),
+    )
+    .unwrap();
+
+    let (tok_a, dev_a1) = login_device(&client, &base, "alice_a", "AlicePass123!", "MacA1").await;
+    let (tok_a2, _) = login_device(&client, &base, "alice_a", "AlicePass123!", "MacA2").await;
+    let (tok_b, _) = login_device(&client, &base, "bob_b", "BobPass12345!", "MacB").await;
+
+    let caller_a = json!({
+        "hubId": hub_id,
+        "providerId": "dot",
+        "accountId": "acct-a",
+        "botId": "dot-a"
+    });
+    let grok_a = json!({
+        "hubId": hub_id,
+        "providerId": "grok",
+        "accountId": "acct-a",
+        "botId": "grok-a"
+    });
+    for (r, name) in [(&caller_a, "Dot A"), (&grok_a, "Grok A")] {
+        let (st, b) = post_json(
+            &client,
+            &format!("{api}/directory/bots"),
+            &tok_a,
+            json!({
+                "providerId": r["providerId"],
+                "botId": r["botId"],
+                "displayName": name,
+                "executionNodeId": "node-a",
+                "locality": "desktop_local_node",
+                "onlineStatus": "online"
+            }),
+        )
+        .await;
+        assert_eq!(st, 201, "{b}");
+    }
+    let (st, conv_res) = post_json(
+        &client,
+        &format!("{api}/conversations"),
+        &tok_a,
+        json!({
+            "kind": "dm",
+            "title": "Audit B1 DM",
+            "participants": [{
+                "participantId": "hub-152-lab::dot::acct-a::dot-a",
+                "kind": "bot",
+                "role": "bot",
+                "displayName": "Dot A",
+                "route": caller_a
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{conv_res}");
+    let conv_a = conv_res["data"]["conversationId"].as_str().unwrap().to_string();
+
+    let whsec_a = format!("whsec_{}", BASE64_STD.encode(b"account-a-exclusive-signing-key-01"));
+    let whsec_b = format!("whsec_{}", BASE64_STD.encode(b"account-b-attacker-signing-key-02"));
+    let whsec_wrong = format!("whsec_{}", BASE64_STD.encode(b"completely-wrong-signing-key-9999"));
+    let cb_bearer_a = "acct_a_callback_bearer_secret_111111";
+    let cb_bearer_b = "acct_b_callback_bearer_secret_222222";
+
+    // 1. Account A registers tok-a-1 with whsec_a
+    let (st, b) = post_json(
+        &client,
+        &format!("{api}/grok-routines/callback-credentials"),
+        &tok_a,
+        json!({
+            "tokenId": "tok-a-1",
+            "bearerToken": cb_bearer_a,
+            "signingSecret": whsec_a
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{b}");
+
+    // 2. Cross-account tokenId collision -> 403 FORBIDDEN (no existence/owner leak)
+    let (st, collide_res) = post_json(
+        &client,
+        &format!("{api}/grok-routines/callback-credentials"),
+        &tok_b,
+        json!({
+            "tokenId": "tok-a-1",
+            "bearerToken": cb_bearer_b,
+            "signingSecret": whsec_b
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "{collide_res}");
+    assert_eq!(collide_res["code"], "FORBIDDEN");
+
+    // Cross-account bearer collision -> 403 FORBIDDEN
+    let (st, bearer_collide) = post_json(
+        &client,
+        &format!("{api}/grok-routines/callback-credentials"),
+        &tok_b,
+        json!({
+            "tokenId": "tok-b-steal",
+            "bearerToken": cb_bearer_a,
+            "signingSecret": whsec_b
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "{bearer_collide}");
+
+    // 3. Cross-account revoke IDOR -> 403 FORBIDDEN, IDENTICAL to non-existent tokenId (no existence oracle)
+    let (st_x, rev_x) = post_json(
+        &client,
+        &format!("{api}/grok-routines/callback-credentials/tok-a-1/revoke"),
+        &tok_b,
+        json!({}),
+    )
+    .await;
+    let (st_missing, rev_missing) = post_json(
+        &client,
+        &format!("{api}/grok-routines/callback-credentials/tok-nonexistent-999/revoke"),
+        &tok_b,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_x, 403, "{rev_x}");
+    assert_eq!(st_missing, 403, "{rev_missing}");
+    assert_eq!(rev_x["code"], rev_missing["code"]);
+    assert_eq!(rev_x["message"], rev_missing["message"]);
+
+    // 4. Account B registers its own tok-b-1 + whsec_b; MUST NOT pollute Account A's HMAC pool
+    let (st, b) = post_json(
+        &client,
+        &format!("{api}/grok-routines/callback-credentials"),
+        &tok_b,
+        json!({
+            "tokenId": "tok-b-1",
+            "bearerToken": cb_bearer_b,
+            "signingSecret": whsec_b
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{b}");
+
+    let stub_state = Arc::new(Mutex::new(RoutineWebhookStubState {
+        status_code: 202,
+        ..Default::default()
+    }));
+    let webhook_url = spawn_routine_webhook_stub(Arc::clone(&stub_state)).await;
+
+    let (st, trig1) = post_json(
+        &client,
+        &format!("{api}/grok-routines/trigger"),
+        &tok_a,
+        json!({
+            "sourceConversationId": conv_a,
+            "callerRoute": caller_a,
+            "targetRoute": grok_a,
+            "targetRoutineId": "rt-a-scoped",
+            "webhookUrl": webhook_url,
+            "idempotencyKey": "idem_b1_scoped_001",
+            "prompt": "Scoped HMAC check"
+        }),
+    )
+    .await;
+    assert_eq!(st, 202, "{trig1}");
+    let req1 = trig1["requestId"].as_str().unwrap().to_string();
+    let corr1 = trig1["correlationId"].as_str().unwrap().to_string();
+    let thread1 = trig1["collabThreadId"].as_str().unwrap().to_string();
+
+    let cb1_args = json!({
+        "requestId": req1,
+        "correlationId": corr1,
+        "accountId": "acct-a",
+        "targetRoutineId": "rt-a-scoped",
+        "callbackIdempotencyKey": "cb_b1_scoped_001",
+        "outcome": "completed",
+        "result": { "text": "Account A result" }
+    });
+
+    // Account B's whsec_b MUST FAIL HMAC verification for Account A's credential (`401 SIGNATURE_INVALID`)
+    let (st, err_b_key) = send_signed_routine_callback(
+        &client,
+        &cb_url,
+        cb_bearer_a,
+        &whsec_b,
+        "msg_b1_cross_key_01",
+        now_ms() / 1000,
+        cb1_args.clone(),
+    )
+    .await;
+    assert_eq!(st, 401, "{err_b_key}");
+    assert_eq!(err_b_key["code"], "SIGNATURE_INVALID");
+
+    // Wrong signing secret -> `401 SIGNATURE_INVALID`
+    let (st, err_wrong_key) = send_signed_routine_callback(
+        &client,
+        &cb_url,
+        cb_bearer_a,
+        &whsec_wrong,
+        "msg_b1_wrong_key_01",
+        now_ms() / 1000,
+        cb1_args.clone(),
+    )
+    .await;
+    assert_eq!(st, 401, "{err_wrong_key}");
+    assert_eq!(err_wrong_key["code"], "SIGNATURE_INVALID");
+
+    // Account B's credential + Account B's whsec_b targeting Account A's run -> `403`
+    let (st, err_b_cred) = send_signed_routine_callback(
+        &client,
+        &cb_url,
+        cb_bearer_b,
+        &whsec_b,
+        "msg_b1_cross_cred_01",
+        now_ms() / 1000,
+        cb1_args.clone(),
+    )
+    .await;
+    assert_eq!(st, 403, "{err_b_cred}");
+
+    // Account A's own credential + whsec_a succeeds!
+    let (st, ok1) = send_signed_routine_callback(
+        &client,
+        &cb_url,
+        cb_bearer_a,
+        &whsec_a,
+        "msg_b1_valid_a_01",
+        now_ms() / 1000,
+        cb1_args,
+    )
+    .await;
+    assert_eq!(st, 200, "{ok1}");
+    assert_eq!(ok1["result"]["structuredContent"]["run"]["state"], "completed");
+    assert_eq!(ok1["result"]["structuredContent"]["cursorAdvanced"], true);
+
+    // 5. Concurrent idempotency race: 2 identical callbacks simultaneously -> 1 commits, 1 deduplicates
+    let (st, trig2) = post_json(
+        &client,
+        &format!("{api}/grok-routines/trigger"),
+        &tok_a,
+        json!({
+            "sourceConversationId": conv_a,
+            "callerRoute": caller_a,
+            "targetRoute": grok_a,
+            "targetRoutineId": "rt-a-race",
+            "webhookUrl": webhook_url,
+            "idempotencyKey": "idem_b1_race_002",
+            "prompt": "Concurrent idempotency test"
+        }),
+    )
+    .await;
+    assert_eq!(st, 202, "{trig2}");
+    let req2 = trig2["requestId"].as_str().unwrap().to_string();
+    let corr2 = trig2["correlationId"].as_str().unwrap().to_string();
+    let cb2_args = json!({
+        "requestId": req2,
+        "correlationId": corr2,
+        "accountId": "acct-a",
+        "targetRoutineId": "rt-a-race",
+        "callbackIdempotencyKey": "cb_b1_race_002",
+        "outcome": "completed",
+        "result": { "text": "Idempotent race result" }
+    });
+    let ts_now = now_ms() / 1000;
+    let ((st_r1, res_r1), (st_r2, res_r2)) = tokio::join!(
+        send_signed_routine_callback(
+            &client,
+            &cb_url,
+            cb_bearer_a,
+            &whsec_a,
+            "msg_b1_race_wid_01",
+            ts_now,
+            cb2_args.clone(),
+        ),
+        send_signed_routine_callback(
+            &client,
+            &cb_url,
+            cb_bearer_a,
+            &whsec_a,
+            "msg_b1_race_wid_02",
+            ts_now,
+            cb2_args.clone(),
+        )
+    );
+    assert_eq!(st_r1, 200, "{res_r1}");
+    assert_eq!(st_r2, 200, "{res_r2}");
+    let dedup_count = [&res_r1, &res_r2]
+        .iter()
+        .filter(|r| r["result"]["structuredContent"]["deduplicated"] == true)
+        .count();
+    let adv_count = [&res_r1, &res_r2]
+        .iter()
+        .filter(|r| r["result"]["structuredContent"]["cursorAdvanced"] == true)
+        .count();
+    assert_eq!(dedup_count, 1, "exactly 1 concurrent callback must deduplicate");
+    assert_eq!(adv_count, 1, "exactly 1 concurrent callback must advance cursor");
+
+    // Conflicting payload on same requestId -> 409 IDEMPOTENCY_CONFLICT
+    let (st_conf, conf_res) = send_signed_routine_callback(
+        &client,
+        &cb_url,
+        cb_bearer_a,
+        &whsec_a,
+        "msg_b1_conflict_wid_01",
+        now_ms() / 1000,
+        json!({
+            "requestId": req2,
+            "correlationId": corr2,
+            "accountId": "acct-a",
+            "targetRoutineId": "rt-a-race",
+            "callbackIdempotencyKey": "cb_b1_race_002_alt",
+            "outcome": "completed",
+            "result": { "text": "CONFLICTING_PAYLOAD" }
+        }),
+    )
+    .await;
+    assert_eq!(st_conf, 409, "{conf_res}");
+    assert_eq!(conf_res["code"], "IDEMPOTENCY_CONFLICT");
+
+    // 6. Live pre-commit revocation race + duplicate callback retry MUST BOTH return 403 (never 200 dedup)
+    let cursor_key = format!("default::{}::hub-152-lab::grok::acct-a::grok-a", thread1);
+    let seq_before_rev = hub
+        .inner
+        .read()
+        .unwrap()
+        .event_log
+        .bot_cursors
+        .get(&cursor_key)
+        .unwrap()
+        .last_processed_seq;
+
+    let (st, trig3) = post_json(
+        &client,
+        &format!("{api}/grok-routines/trigger"),
+        &tok_a,
+        json!({
+            "sourceConversationId": conv_a,
+            "callerRoute": caller_a,
+            "targetRoute": grok_a,
+            "targetRoutineId": "rt-a-revrace",
+            "webhookUrl": webhook_url,
+            "idempotencyKey": "idem_b1_revrace_003",
+            "prompt": "Revocation race check"
+        }),
+    )
+    .await;
+    assert_eq!(st, 202, "{trig3}");
+    let req3 = trig3["requestId"].as_str().unwrap().to_string();
+    let corr3 = trig3["correlationId"].as_str().unwrap().to_string();
+
+    // Revoke the initiating device `dev_a1` via `tok_a2` mid-flight
+    let (st, rev_dev_res) = post_json(
+        &client,
+        &format!("{api}/auth/devices/{dev_a1}/revoke"),
+        &tok_a2,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200, "{rev_dev_res}");
+
+    let cb3_args = json!({
+        "requestId": req3,
+        "correlationId": corr3,
+        "accountId": "acct-a",
+        "targetRoutineId": "rt-a-revrace",
+        "callbackIdempotencyKey": "cb_b1_revrace_003",
+        "outcome": "completed",
+        "result": { "text": "Must not commit after device revoke" }
+    });
+    let (st_rev1, rev_cb1) = send_signed_routine_callback(
+        &client,
+        &cb_url,
+        cb_bearer_a,
+        &whsec_a,
+        "msg_b1_revrace_01",
+        now_ms() / 1000,
+        cb3_args.clone(),
+    )
+    .await;
+    assert_eq!(st_rev1, 403, "{rev_cb1}");
+    assert_eq!(rev_cb1["code"], "COLLAB_PERMISSION_REVOKED");
+
+    // Retrying the identical callback MUST STILL return `403 COLLAB_PERMISSION_REVOKED` (never 200 dedup!)
+    let (st_rev2, rev_cb2) = send_signed_routine_callback(
+        &client,
+        &cb_url,
+        cb_bearer_a,
+        &whsec_a,
+        "msg_b1_revrace_02",
+        now_ms() / 1000,
+        cb3_args,
+    )
+    .await;
+    assert_eq!(st_rev2, 403, "{rev_cb2}");
+    assert_eq!(rev_cb2["code"], "COLLAB_PERMISSION_REVOKED");
+    assert_eq!(
+        hub.inner
+            .read()
+            .unwrap()
+            .event_log
+            .bot_cursors
+            .get(&cursor_key)
+            .unwrap()
+            .last_processed_seq,
+        seq_before_rev,
+        "revocation race MUST NOT advance cursor"
+    );
+
+    // Owner Account A CAN revoke its own credential (`200 OK`) -> subsequent callback returns `401`
+    let (st_own_rev, own_rev) = post_json(
+        &client,
+        &format!("{api}/grok-routines/callback-credentials/tok-a-1/revoke"),
+        &tok_a2,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_own_rev, 200, "{own_rev}");
+    assert_eq!(own_rev["revoked"], true);
+    let (st_after_cred_rev, _) = send_signed_routine_callback(
+        &client,
+        &cb_url,
+        cb_bearer_a,
+        &whsec_a,
+        "msg_b1_after_cred_rev_01",
+        now_ms() / 1000,
+        json!({
+            "requestId": req2,
+            "correlationId": corr2,
+            "accountId": "acct-a",
+            "targetRoutineId": "rt-a-race",
+            "callbackIdempotencyKey": "cb_after_rev",
+            "outcome": "completed",
+            "result": { "text": "Revoked token" }
+        }),
+    )
+    .await;
+    assert_eq!(st_after_cred_rev, 401);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Audit Block #2: Callback TLS Trust Invariant (Loopback Proxy + Single X-Forwarded-Proto)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rhea_700_audit_block2_callback_tls_loopback_proxy_trust_invariant() {
+    let build_app = |trust_proxy: bool| {
+        let dir = temp_dir("rhea700-audit-b2");
+        let master = generate_master_key_base64url();
+        let storage =
+            Arc::new(EncryptedFileStorageBackend::new(&dir, &master, "hub-tls-test").unwrap());
+        let mut cfg = HubConfig::default();
+        cfg.hub_id = "hub-tls-test".to_string();
+        cfg.master_key_base64url = master;
+        cfg.bind_policy = BindPolicy::All;
+        cfg.trust_proxy = trust_proxy;
+        let hub = HubEngine::new(cfg, storage).unwrap();
+        let app = build_router(AppState {
+            hub,
+            delegation: DelegationEngine::new(),
+        });
+        (app, dir)
+    };
+
+    async fn send_req(
+        app: Router,
+        peer: SocketAddr,
+        host: &str,
+        protos: &[&str],
+    ) -> (u16, Value) {
+        let rpc_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/mcp/grok-routine-callback")
+            .header("content-type", "application/json")
+            .header("host", host);
+        for p in protos {
+            builder = builder.header("x-forwarded-proto", *p);
+        }
+        let mut req = builder.body(axum::body::Body::from(rpc_body)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    let loopback_peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+    let remote_peer: SocketAddr = "203.0.113.10:54321".parse().unwrap();
+
+    // 1. trust_proxy = true:
+    let (app_tp, dir1) = build_app(true);
+
+    // (a) Non-loopback peer spoofing X-Forwarded-Proto: https MUST be rejected `403 TLS_REQUIRED`
+    let (st, val) = send_req(app_tp.clone(), remote_peer, "hub.example.com", &["https"]).await;
+    assert_eq!(st, 403, "{val}");
+    assert_eq!(val["code"], "TLS_REQUIRED");
+
+    // Even if remote peer spoofs Host: 127.0.0.1 + X-Forwarded-Proto: https -> `403 TLS_REQUIRED`
+    let (st, val) = send_req(app_tp.clone(), remote_peer, "127.0.0.1:18851", &["https"]).await;
+    assert_eq!(st, 403, "{val}");
+    assert_eq!(val["code"], "TLS_REQUIRED");
+
+    // (b) Loopback proxy with duplicate X-Forwarded-Proto headers MUST be rejected `403 TLS_REQUIRED`
+    let (st, val) =
+        send_req(app_tp.clone(), loopback_peer, "hub.example.com", &["https", "http"]).await;
+    assert_eq!(st, 403, "{val}");
+    assert_eq!(val["code"], "TLS_REQUIRED");
+
+    let (st, val) =
+        send_req(app_tp.clone(), loopback_peer, "hub.example.com", &["https", "https"]).await;
+    assert_eq!(st, 403, "{val}");
+    assert_eq!(val["code"], "TLS_REQUIRED");
+
+    // (c) Loopback proxy with comma-separated multi-value X-Forwarded-Proto MUST be rejected `403 TLS_REQUIRED`
+    let (st, val) =
+        send_req(app_tp.clone(), loopback_peer, "hub.example.com", &["https, http"]).await;
+    assert_eq!(st, 403, "{val}");
+    assert_eq!(val["code"], "TLS_REQUIRED");
+
+    // (d) Loopback proxy with single X-Forwarded-Proto: http MUST be rejected `403 TLS_REQUIRED`
+    let (st, val) = send_req(app_tp.clone(), loopback_peer, "hub.example.com", &["http"]).await;
+    assert_eq!(st, 403, "{val}");
+    assert_eq!(val["code"], "TLS_REQUIRED");
+
+    // (e) ONLY loopback proxy with single X-Forwarded-Proto: https is allowed (`200 OK`)
+    let (st, val) = send_req(app_tp.clone(), loopback_peer, "hub.example.com", &["https"]).await;
+    assert_eq!(st, 200, "{val}");
+    assert_eq!(
+        val["result"]["tools"][0]["name"],
+        GROK_ROUTINE_MCP_CALLBACK_TOOL_NAME
+    );
+
+    // 2. trust_proxy = false: even loopback peer + X-Forwarded-Proto: https with non-loopback Host -> `403 TLS_REQUIRED`
+    let (app_no_tp, dir2) = build_app(false);
+    let (st, val) = send_req(app_no_tp, loopback_peer, "hub.example.com", &["https"]).await;
+    assert_eq!(st, 403, "{val}");
+    assert_eq!(val["code"], "TLS_REQUIRED");
+
+    let _ = std::fs::remove_dir_all(&dir1);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+// ---------------------------------------------------------------------------
+// Audit Block #3: `/mcp/friends` `allowedTargetRouteKeys` on `get_status` & `cancel` + Mixed Batches
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rhea_700_audit_block3_mcp_target_scope_enforcement_and_mixed_batches() {
+    let dir = temp_dir("rhea700-audit-b3");
+    let master = generate_master_key_base64url();
+    let hub_id = "hub-152-lab";
+    let (base, hub, _) = start_hub(&dir, &master, hub_id).await;
+    let gemini_stub = spawn_gemini_stub().await;
+    let client = reqwest::Client::new();
+    let api = format!("{base}/api/hub/v1");
+    let mcp_url = format!("{base}/mcp/friends");
+
+    hub.create_user(
+        "alice",
+        "AlicePass123!",
+        Some("Alice"),
+        Some("default"),
+        Some("acct-owner"),
+        Some("usr-owner"),
+        Some("owner"),
+    )
+    .unwrap();
+    let (tok, _) = login_device(&client, &base, "alice", "AlicePass123!", "MacB3").await;
+
+    let caller_route = json!({
+        "hubId": hub_id,
+        "providerId": "dot",
+        "accountId": "acct-owner",
+        "botId": "dot-main-a"
+    });
+    let gemini_route = json!({
+        "hubId": hub_id,
+        "providerId": "gemini",
+        "accountId": "acct-owner",
+        "botId": "gemini-api-e"
+    });
+    let muse_route = json!({
+        "hubId": hub_id,
+        "providerId": "meta-muse",
+        "accountId": "acct-owner",
+        "botId": "muse-friend-b"
+    });
+    let gemini_key = "hub-152-lab::gemini::acct-owner::gemini-api-e";
+    let muse_key = "hub-152-lab::meta-muse::acct-owner::muse-friend-b";
+
+    // Enroll Gemini T1 + register Dot & Meta Muse + bring local node online
+    assert_eq!(
+        post_json(
+            &client,
+            &format!("{api}/connectors"),
+            &tok,
+            json!({
+                "providerId": "gemini",
+                "displayName": "Gemini API E",
+                "botId": "gemini-api-e",
+                "secret": { "apiKey": "AIzaSyAuditB3SyntheticKey000001" },
+                "config": { "baseUrl": gemini_stub, "model": "gemini-2.5-flash" }
+            }),
+        )
+        .await
+        .0,
+        201
+    );
+    for (r, name) in [(&caller_route, "Dot Main"), (&muse_route, "Muse B")] {
+        assert_eq!(
+            post_json(
+                &client,
+                &format!("{api}/directory/bots"),
+                &tok,
+                json!({
+                    "providerId": r["providerId"],
+                    "botId": r["botId"],
+                    "displayName": name,
+                    "executionNodeId": "node-b3",
+                    "locality": "desktop_local_node",
+                    "onlineStatus": "online"
+                }),
+            )
+            .await
+            .0,
+            201
+        );
+    }
+    assert_eq!(
+        post_json(
+            &client,
+            &format!("{api}/nodes/status"),
+            &tok,
+            json!({
+                "nodeId": "node-b3",
+                "displayName": "Node B3",
+                "platform": "linux",
+                "status": "online",
+                "exposedBotKeys": [muse_key]
+            }),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (st, conv_res) = post_json(
+        &client,
+        &format!("{api}/conversations"),
+        &tok,
+        json!({
+            "kind": "dm",
+            "title": "Audit B3 DM",
+            "participants": [{
+                "participantId": "hub-152-lab::dot::acct-owner::dot-main-a",
+                "kind": "bot",
+                "role": "bot",
+                "displayName": "Dot Main",
+                "route": caller_route
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{conv_res}");
+    let conv_id = conv_res["data"]["conversationId"].as_str().unwrap().to_string();
+
+    // Issue unrestricted MCP token + Gemini-only target-scoped MCP token
+    let (st, full_res) = post_json(
+        &client,
+        &format!("{api}/mcp/friends/tokens"),
+        &tok,
+        json!({
+            "callerRoute": caller_route,
+            "defaultSourceConversationId": conv_id
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{full_res}");
+    let full_tok = full_res["token"]["accessToken"].as_str().unwrap().to_string();
+
+    let (st, gem_tok_res) = post_json(
+        &client,
+        &format!("{api}/mcp/friends/tokens"),
+        &tok,
+        json!({
+            "callerRoute": caller_route,
+            "defaultSourceConversationId": conv_id,
+            "allowedTargetRouteKeys": [gemini_key]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{gem_tok_res}");
+    let gemini_only_tok = gem_tok_res["token"]["accessToken"].as_str().unwrap().to_string();
+
+    let jobs_base = format!("{api}/nodes/node-b3/collab-jobs");
+
+    // 1. Create a pure Meta Muse batch (in-flight) via full_tok
+    let (c1, url1, ft1, mr1) = (
+        client.clone(),
+        mcp_url.clone(),
+        full_tok.clone(),
+        muse_route.clone(),
+    );
+    let muse_only_fut = tokio::spawn(async move {
+        mcp_call(
+            &c1,
+            &url1,
+            &ft1,
+            "tools/call",
+            json!({
+                "name": "botark.friends.delegate_parallel",
+                "arguments": {
+                    "batchId": "batch_b3_muse_only",
+                    "instruction": "Muse-only task",
+                    "writeBackToOrigin": false,
+                    "targets": [{ "taskId": "t_muse_only", "targetRoute": mr1 }]
+                }
+            }),
+            true,
+        )
+        .await
+    });
+
+    let (st, claim1) = post_json(
+        &client,
+        &format!("{jobs_base}/claim"),
+        &tok,
+        json!({ "waitMs": 5000, "exposedBotKeys": [muse_key] }),
+    )
+    .await;
+    assert_eq!(st, 200, "{claim1}");
+    let lease1 = claim1["leases"][0]["leaseId"].as_str().unwrap().to_string();
+    let muse_only_run_id = claim1["leases"][0]["runId"].as_str().unwrap().to_string();
+    post_json(
+        &client,
+        &format!("{jobs_base}/{lease1}/heartbeat"),
+        &tok,
+        json!({ "phase": "accepted_by_platform", "acceptedAtMs": now_ms() }),
+    )
+    .await;
+
+    // Gemini-only token MUST NOT inspect or cancel Meta Muse runId or batchId (`403 TARGET_SCOPE_DENIED`)
+    let (st, err) = mcp_call(
+        &client,
+        &mcp_url,
+        &gemini_only_tok,
+        "tools/call",
+        json!({ "name": "botark.friends.get_status", "arguments": { "runId": muse_only_run_id } }),
+        false,
+    )
+    .await;
+    assert_eq!(st, 403, "{err}");
+    assert_eq!(err["code"], "TARGET_SCOPE_DENIED");
+
+    let (st, err) = mcp_call(
+        &client,
+        &mcp_url,
+        &gemini_only_tok,
+        "tools/call",
+        json!({ "name": "botark.friends.get_status", "arguments": { "batchId": "batch_b3_muse_only" } }),
+        false,
+    )
+    .await;
+    assert_eq!(st, 403, "{err}");
+    assert_eq!(err["code"], "TARGET_SCOPE_DENIED");
+
+    let (st, err) = mcp_call(
+        &client,
+        &mcp_url,
+        &gemini_only_tok,
+        "tools/call",
+        json!({ "name": "botark.friends.cancel", "arguments": { "runId": muse_only_run_id } }),
+        true,
+    )
+    .await;
+    assert_eq!(st, 403, "{err}");
+    assert_eq!(err["code"], "TARGET_SCOPE_DENIED");
+
+    let (st, err) = mcp_call(
+        &client,
+        &mcp_url,
+        &gemini_only_tok,
+        "tools/call",
+        json!({ "name": "botark.friends.cancel", "arguments": { "batchId": "batch_b3_muse_only" } }),
+        true,
+    )
+    .await;
+    assert_eq!(st, 403, "{err}");
+    assert_eq!(err["code"], "TARGET_SCOPE_DENIED");
+
+    // Verify Meta Muse run was NOT cancelled by the denied attempts and completes cleanly
+    let (st, hb1) = post_json(
+        &client,
+        &format!("{jobs_base}/{lease1}/heartbeat"),
+        &tok,
+        json!({ "phase": "streaming" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(hb1["cancelRequested"], false);
+    assert_eq!(
+        post_json(
+            &client,
+            &format!("{jobs_base}/{lease1}/complete"),
+            &tok,
+            json!({
+                "outcome": "completed",
+                "replyText": "Muse finished undisturbed",
+                "providerSessionId": "muse_b3_sess_1"
+            }),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(muse_only_fut.await.unwrap().0, 200);
+
+    // 2. Create a MIXED batch (Gemini T1 + Meta Muse T4) via full_tok while Meta Muse stays in-flight
+    let (c2, url2, ft2, gr2, mr2) = (
+        client.clone(),
+        mcp_url.clone(),
+        full_tok.clone(),
+        gemini_route.clone(),
+        muse_route.clone(),
+    );
+    let mixed_fut = tokio::spawn(async move {
+        mcp_call(
+            &c2,
+            &url2,
+            &ft2,
+            "tools/call",
+            json!({
+                "name": "botark.friends.delegate_parallel",
+                "arguments": {
+                    "batchId": "batch_b3_mixed",
+                    "instruction": "Mixed batch scope test",
+                    "writeBackToOrigin": false,
+                    "targets": [
+                        { "taskId": "t_gem", "targetRoute": gr2 },
+                        { "taskId": "t_muse", "targetRoute": mr2 }
+                    ]
+                }
+            }),
+            true,
+        )
+        .await
+    });
+
+    let (st, claim2) = post_json(
+        &client,
+        &format!("{jobs_base}/claim"),
+        &tok,
+        json!({ "waitMs": 5000, "exposedBotKeys": [muse_key] }),
+    )
+    .await;
+    assert_eq!(st, 200, "{claim2}");
+    let lease2 = claim2["leases"][0]["leaseId"].as_str().unwrap().to_string();
+    let mixed_muse_run_id = claim2["leases"][0]["runId"].as_str().unwrap().to_string();
+    post_json(
+        &client,
+        &format!("{jobs_base}/{lease2}/heartbeat"),
+        &tok,
+        json!({ "phase": "accepted_by_platform", "acceptedAtMs": now_ms() }),
+    )
+    .await;
+
+    // Gemini-only token calling `get_status(batchId: batch_b3_mixed)` returns ONLY visible Gemini item!
+    let (st, mixed_status) = mcp_call(
+        &client,
+        &mcp_url,
+        &gemini_only_tok,
+        "tools/call",
+        json!({ "name": "botark.friends.get_status", "arguments": { "batchId": "batch_b3_mixed" } }),
+        false,
+    )
+    .await;
+    assert_eq!(st, 200, "{mixed_status}");
+    let data = &mixed_status["result"]["structuredContent"]["data"];
+    let vis_tasks = data["batch"]["tasks"].as_array().unwrap();
+    let vis_runs = data["runs"].as_array().unwrap();
+    assert_eq!(vis_tasks.len(), 1, "only authorized gemini task should be visible");
+    assert_eq!(vis_tasks[0]["targetRouteKey"], gemini_key);
+    assert_eq!(data["batch"]["totalTasks"], 1);
+    assert!(vis_runs.iter().all(|r| r["attribution"]["targetRouteKey"] == gemini_key));
+    assert!(!mixed_status.to_string().contains("muse-friend-b"));
+
+    // Gemini-only token calling `cancel(batchId: batch_b3_mixed)` on a MIXED batch MUST reject write `403 TARGET_SCOPE_DENIED`!
+    let (st, err_mixed_cancel) = mcp_call(
+        &client,
+        &mcp_url,
+        &gemini_only_tok,
+        "tools/call",
+        json!({ "name": "botark.friends.cancel", "arguments": { "batchId": "batch_b3_mixed" } }),
+        true,
+    )
+    .await;
+    assert_eq!(st, 403, "{err_mixed_cancel}");
+    assert_eq!(err_mixed_cancel["code"], "TARGET_SCOPE_DENIED");
+
+    // Gemini-only token calling `cancel(batchId, taskId: "t_muse")` MUST reject `403 TARGET_SCOPE_DENIED`!
+    let (st, err_task_cancel) = mcp_call(
+        &client,
+        &mcp_url,
+        &gemini_only_tok,
+        "tools/call",
+        json!({
+            "name": "botark.friends.cancel",
+            "arguments": { "batchId": "batch_b3_mixed", "taskId": "t_muse" }
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(st, 403, "{err_task_cancel}");
+    assert_eq!(err_task_cancel["code"], "TARGET_SCOPE_DENIED");
+
+    // Gemini-only token calling `cancel(runId: mixed_muse_run_id)` MUST reject `403 TARGET_SCOPE_DENIED`!
+    let (st, err_run_cancel) = mcp_call(
+        &client,
+        &mcp_url,
+        &gemini_only_tok,
+        "tools/call",
+        json!({ "name": "botark.friends.cancel", "arguments": { "runId": mixed_muse_run_id } }),
+        true,
+    )
+    .await;
+    assert_eq!(st, 403, "{err_run_cancel}");
+    assert_eq!(err_run_cancel["code"], "TARGET_SCOPE_DENIED");
+
+    // Confirm Meta Muse run was NEVER cancelled by any of the rejected writes
+    let (st, hb2) = post_json(
+        &client,
+        &format!("{jobs_base}/{lease2}/heartbeat"),
+        &tok,
+        json!({ "phase": "streaming" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(hb2["cancelRequested"], false);
+
+    // Cleanly complete Meta Muse task to finish mixed batch
+    assert_eq!(
+        post_json(
+            &client,
+            &format!("{jobs_base}/{lease2}/complete"),
+            &tok,
+            json!({
+                "outcome": "completed",
+                "replyText": "Mixed batch Muse complete",
+                "providerSessionId": "muse_b3_sess_1"
+            }),
+        )
+        .await
+        .0,
+        200
+    );
+    let (st_mix, mix_val) = mixed_fut.await.unwrap();
+    assert_eq!(st_mix, 200, "{mix_val}");
+
+    // Verify Gemini-only token CAN inspect Gemini's runId from the mixed batch (`200 OK`)
+    let mixed_gem_run_id = mix_val["result"]["structuredContent"]["data"]["batch"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["taskId"] == "t_gem")
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap();
+    let (st, gem_run_ok) = mcp_call(
+        &client,
+        &mcp_url,
+        &gemini_only_tok,
+        "tools/call",
+        json!({ "name": "botark.friends.get_status", "arguments": { "runId": mixed_gem_run_id } }),
+        false,
+    )
+    .await;
+    assert_eq!(st, 200, "{gem_run_ok}");
+    assert_eq!(
+        gem_run_ok["result"]["structuredContent"]["data"]["run"]["state"],
+        "completed"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -562,7 +562,7 @@ impl DelegationEngine {
         }
     }
 
-    fn recompute_counts(snap: &mut ParallelBatchSnapshot) {
+    pub(crate) fn recompute_counts(snap: &mut ParallelBatchSnapshot) {
         snap.total_tasks = snap.tasks.len();
         snap.completed_count = snap.tasks.iter().filter(|t| t.status == "completed").count();
         snap.running_count = snap.tasks.iter().filter(|t| t.status == "running").count();

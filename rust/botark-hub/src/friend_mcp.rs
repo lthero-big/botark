@@ -546,6 +546,26 @@ fn is_mutating_tool(tool_name: &str) -> bool {
     )
 }
 
+fn check_target_route_allowed(
+    principal: &FriendMcpPrincipal,
+    target_route_key: &str,
+) -> HubResult<()> {
+    if let Some(ref allowed) = principal.allowed_target_route_keys {
+        if !allowed.contains(target_route_key) {
+            return Err(HubError::with_details(
+                "TARGET_SCOPE_DENIED",
+                format!(
+                    "Token '{}' is not authorized to access target '{}'",
+                    principal.token_id, target_route_key
+                ),
+                StatusCode::FORBIDDEN,
+                json!({ "targetRouteKey": target_route_key, "tokenId": principal.token_id }),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn format_run_status_view(run: &FriendCollabRun) -> Value {
     let redacted_summary = run
         .reply_summary
@@ -995,15 +1015,31 @@ async fn execute_friend_mcp_tool(
             }
             if let Some(rid) = run_id {
                 let run = hub.get_collab_run_for_ctx(&principal.ctx, rid)?;
+                check_target_route_allowed(principal, &run.target_route_key)?;
                 return Ok(json!({ "run": format_run_status_view(&run) }));
             }
             let bid = batch_id.unwrap();
-            let batch = delegation.get_batch_status_live(hub, &principal.ctx, bid)?;
-            let runs: Vec<Value> = hub
-                .list_collab_runs_for_batch(&principal.ctx, bid)
-                .iter()
-                .map(format_run_status_view)
-                .collect();
+            let mut batch = delegation.get_batch_status_live(hub, &principal.ctx, bid)?;
+            let mut raw_runs = hub.list_collab_runs_for_batch(&principal.ctx, bid);
+            if let Some(ref allowed) = principal.allowed_target_route_keys {
+                batch
+                    .tasks
+                    .retain(|t| allowed.contains(&t.target_route_key));
+                raw_runs.retain(|r| allowed.contains(&r.target_route_key));
+                if batch.tasks.is_empty() && raw_runs.is_empty() {
+                    return Err(HubError::with_details(
+                        "TARGET_SCOPE_DENIED",
+                        format!(
+                            "Token '{}' is not authorized to inspect any targets in batch '{}'",
+                            principal.token_id, bid
+                        ),
+                        StatusCode::FORBIDDEN,
+                        json!({ "batchId": bid, "tokenId": principal.token_id }),
+                    ));
+                }
+                DelegationEngine::recompute_counts(&mut batch);
+            }
+            let runs: Vec<Value> = raw_runs.iter().map(format_run_status_view).collect();
             Ok(json!({ "batch": batch, "runs": runs }))
         }
         TOOL_CANCEL | TOOL_CANCEL_BATCH | TOOL_CANCEL_TASK => {
@@ -1030,6 +1066,8 @@ async fn execute_friend_mcp_tool(
                 ));
             }
             if let Some(rid) = run_id {
+                let target_run = hub.get_collab_run_for_ctx(&principal.ctx, rid)?;
+                check_target_route_allowed(principal, &target_run.target_route_key)?;
                 let (run, already_terminal, aborted_upstream) =
                     hub.cancel_collab_run(&principal.ctx, rid, reason)?;
                 return Ok(json!({
@@ -1042,20 +1080,55 @@ async fn execute_friend_mcp_tool(
                 }));
             }
             let bid = batch_id.unwrap();
+            let current_batch = delegation.get_batch_status_live(hub, &principal.ctx, bid)?;
             if let Some(tid) = task_id {
-                let batch =
+                let target_task = current_batch
+                    .tasks
+                    .iter()
+                    .find(|t| t.task_id == tid)
+                    .ok_or_else(|| HubError::not_found(format!("Task '{}' not found", tid)))?;
+                check_target_route_allowed(principal, &target_task.target_route_key)?;
+                let mut batch =
                     delegation.cancel_task_with_hub(hub, &principal.ctx, bid, tid, reason)?;
                 let outcome = batch
                     .tasks
                     .iter()
                     .find(|t| t.task_id == tid)
                     .and_then(|t| t.cancellation_outcome.clone());
+                if let Some(ref allowed) = principal.allowed_target_route_keys {
+                    batch
+                        .tasks
+                        .retain(|t| allowed.contains(&t.target_route_key));
+                    DelegationEngine::recompute_counts(&mut batch);
+                }
                 return Ok(json!({
                     "batchId": bid,
                     "taskId": tid,
                     "cancellationOutcome": outcome,
                     "batch": batch
                 }));
+            }
+            if principal.allowed_target_route_keys.is_some() {
+                let live_runs = hub.list_collab_runs_for_batch(&principal.ctx, bid);
+                if current_batch.tasks.is_empty() && live_runs.is_empty() {
+                    return Err(HubError::with_details(
+                        "TARGET_SCOPE_DENIED",
+                        format!(
+                            "Token '{}' is not authorized to cancel batch '{}'",
+                            principal.token_id, bid
+                        ),
+                        StatusCode::FORBIDDEN,
+                        json!({ "batchId": bid, "tokenId": principal.token_id }),
+                    ));
+                }
+                // Fail-closed on mixed or unauthorized batches: EVERY target must be in scope
+                // before any task/run is cancelled.
+                for task in &current_batch.tasks {
+                    check_target_route_allowed(principal, &task.target_route_key)?;
+                }
+                for run in &live_runs {
+                    check_target_route_allowed(principal, &run.target_route_key)?;
+                }
             }
             let batch = delegation.cancel_batch_with_hub(hub, &principal.ctx, bid, reason)?;
             let outcomes: Vec<Value> = batch

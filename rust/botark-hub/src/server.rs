@@ -5451,7 +5451,13 @@ async fn handle_grok_routine_register_callback_cred(
         .transpose()
         .map_err(|e| HubError::invalid_input(format!("Invalid allowedRoutineIds: {}", e)))?;
 
-    state.hub.grok_routine.register_callback_credential(
+    let signing_secret = obj
+        .get("signingSecret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    state.hub.grok_routine.register_callback_credential_owned(
         crate::grok_routine::McpCallbackCredentialInput {
             token_id: token_id.clone(),
             tenant_id: ctx.tenant_id.clone(),
@@ -5459,15 +5465,9 @@ async fn handle_grok_routine_register_callback_cred(
             allowed_account_ids: scoped_accounts,
             allowed_routine_ids,
         },
+        &ctx.account_id,
+        signing_secret,
     )?;
-    if let Some(secret) = obj
-        .get("signingSecret")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        state.hub.grok_routine.add_callback_signing_secret(secret)?;
-    }
     Ok(json_ok(
         StatusCode::CREATED,
         json!({ "ok": true, "tokenId": token_id }),
@@ -5487,7 +5487,11 @@ async fn handle_grok_routine_revoke_callback_cred(
         header_str(&headers, "x-hub-nonce"),
         header_str(&headers, "x-hub-client-seq"),
     )?;
-    let revoked = state.hub.grok_routine.revoke_callback_credential(&token_id);
+    let revoked = state.hub.grok_routine.revoke_callback_credential_owned(
+        &ctx.tenant_id,
+        &ctx.account_id,
+        &token_id,
+    )?;
     Ok(json_ok(
         StatusCode::OK,
         json!({ "ok": true, "tokenId": token_id, "revoked": revoked }),
@@ -5628,6 +5632,18 @@ fn is_strict_loopback_host_header(raw_host: Option<&str>) -> bool {
     matches!(host, "127.0.0.1" | "::1")
 }
 
+fn has_single_https_forwarded_proto(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("x-forwarded-proto").iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .is_some_and(|s| !s.contains(',') && s.eq_ignore_ascii_case("https")),
+        _ => false,
+    }
+}
+
 async fn handle_grok_routine_mcp_callback(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -5635,14 +5651,17 @@ async fn handle_grok_routine_mcp_callback(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // Aligned with RHEA-697 proxy trust invariant: only trust a single overwriting
+    // X-Forwarded-Proto=https header from an explicit loopback proxy when trust_proxy=true.
+    let peer_is_loopback = peer.ip().is_loopback();
     let is_tls = state.hub.config.trust_proxy
-        && header_str(&headers, "x-forwarded-proto")
-            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
+        && peer_is_loopback
+        && has_single_https_forwarded_proto(&headers);
     let host_loopback = is_strict_loopback_host_header(header_str(&headers, "host"));
-    if (!peer.ip().is_loopback() || !host_loopback) && !is_tls {
+    if (!peer_is_loopback || !host_loopback) && !is_tls {
         return HubError::with_details(
             "TLS_REQUIRED",
-            "Grok routine callback endpoint requires loopback (127.0.0.1 / ::1) or TLS",
+            "Grok routine callback endpoint requires loopback (127.0.0.1 / ::1) or trusted loopback TLS proxy",
             StatusCode::FORBIDDEN,
             json!({ "bridgeCode": "TLS_REQUIRED" }),
         )

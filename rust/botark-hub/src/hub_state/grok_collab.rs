@@ -542,36 +542,20 @@ impl HubEngine {
             }));
         };
 
-        if cb_res.deduplicated {
-            let existing = {
-                let inner = self.inner.read().unwrap();
-                inner
-                    .event_log
-                    .collab_runs
-                    .iter()
-                    .find(|r| r.tenant_id == link.tenant_id && r.run_id == link.run_id)
-                    .cloned()
-            };
-            return Ok(json!({
-                "ok": true,
-                "deduplicated": true,
-                "cursorAdvanced": false,
-                "run": existing,
-                "routineRun": cb_res.run
-            }));
-        }
-
-        // Check linked FriendCollabRun state BEFORE applying transition
-        let linked_state = {
+        let linked_run = {
             let inner = self.inner.read().unwrap();
             inner
                 .event_log
                 .collab_runs
                 .iter()
                 .find(|r| r.tenant_id == link.tenant_id && r.run_id == link.run_id)
-                .map(|r| r.state)
+                .cloned()
         };
+        let linked_state = linked_run.as_ref().map(|r| r.state);
+
+        // Always enforce revocation/terminal precedence even on idempotent duplicate callbacks
         if linked_state == Some(FriendCollabRunState::RevokedCancelled) {
+            self.grok_routine.mark_run_revoked(&req_id);
             return Err(HubError::with_details(
                 "COLLAB_PERMISSION_REVOKED",
                 "Late Grok Routine callback rejected: collaboration permission was revoked",
@@ -579,6 +563,28 @@ impl HubEngine {
                 json!({ "runId": link.run_id }),
             ));
         }
+
+        if cb_res.deduplicated {
+            if matches!(
+                linked_state,
+                Some(FriendCollabRunState::Cancelled) | Some(FriendCollabRunState::Timeout)
+            ) {
+                return Err(HubError::with_details(
+                    "RUN_ALREADY_TERMINAL",
+                    "Linked FriendCollabRun is already terminal",
+                    StatusCode::CONFLICT,
+                    json!({ "runId": link.run_id }),
+                ));
+            }
+            return Ok(json!({
+                "ok": true,
+                "deduplicated": true,
+                "cursorAdvanced": false,
+                "run": linked_run,
+                "routineRun": cb_res.run
+            }));
+        }
+
         if linked_state.is_some_and(|s| s.is_terminal()) {
             return Err(HubError::with_details(
                 "RUN_ALREADY_TERMINAL",
@@ -628,12 +634,15 @@ impl HubEngine {
                         "collabThread": updated_thread,
                         "routineRun": cb_res.run
                     })),
-                    None => Err(HubError::with_details(
-                        "COLLAB_PERMISSION_REVOKED",
-                        "Live permission verification failed before committing Grok Routine callback",
-                        StatusCode::FORBIDDEN,
-                        json!({ "runId": link.run_id }),
-                    )),
+                    None => {
+                        self.grok_routine.mark_run_revoked(&req_id);
+                        Err(HubError::with_details(
+                            "COLLAB_PERMISSION_REVOKED",
+                            "Live permission verification failed before committing Grok Routine callback",
+                            StatusCode::FORBIDDEN,
+                            json!({ "runId": link.run_id }),
+                        ))
+                    }
                 }
             }
             GrokRoutineCallbackOutcome::Failed => {
