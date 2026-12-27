@@ -392,8 +392,8 @@ jobs:
             ]
             stageGroup('botark-windows-update-metadata', metaFiles, true)
           } else if (matrixOs === 'ubuntu-latest') {
-            stageGroup('botark-linux-x64-appimage', findMatching(/^BotArk-.*-linux-x64\.AppImage$/, 1, 1))
-            stageGroup('botark-linux-x64-deb', findMatching(/^BotArk-.*-linux-x64\.deb$/, 1, 1))
+            stageGroup('botark-linux-x64-appimage', findMatching(/^BotArk-.*-linux-(?:x86_64|x64)\.AppImage$/, 1, 1))
+            stageGroup('botark-linux-x64-deb', findMatching(/^BotArk-.*-linux-(?:amd64|x64)\.deb$/, 1, 1))
             const metaFiles = [
               ...findMatching(/^latest-linux\.yml$/, 1, 1),
               ...findMatching(/\.blockmap$/, 0)
