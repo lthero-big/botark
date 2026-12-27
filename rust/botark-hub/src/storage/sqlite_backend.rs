@@ -5,8 +5,8 @@
 //! alongside non-secret relational metadata index tables for fast verification & auditing.
 
 use crate::crypto::{
-    decode_master_key, decrypt_at_rest, derive_tz2b_vault_key_base64url, encrypt_at_rest, now_ms,
-    sha256_hex,
+    decode_master_key, decrypt_at_rest, decrypt_attachment_blob, derive_attachment_key_base64url,
+    derive_tz2b_vault_key_base64url, encrypt_at_rest, encrypt_attachment_blob, now_ms, sha256_hex,
 };
 use crate::error::{HubError, HubResult};
 use crate::models::{
@@ -14,7 +14,7 @@ use crate::models::{
     VaultSnapshotFile,
 };
 use crate::storage::encrypted_files::{enforce_file_0600, ensure_dir_0700};
-use crate::storage::StorageBackend;
+use crate::storage::{validate_attachment_id, StorageBackend};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -29,6 +29,7 @@ pub struct SqliteStorageBackend {
     conn: Mutex<Connection>,
     master_key: Zeroizing<String>,
     vault_key: Zeroizing<String>,
+    attachment_key: Zeroizing<String>,
 }
 
 impl SqliteStorageBackend {
@@ -39,6 +40,7 @@ impl SqliteStorageBackend {
     ) -> HubResult<Self> {
         let _ = decode_master_key(master_key_base64url)?;
         let vault_key = derive_tz2b_vault_key_base64url(master_key_base64url, hub_id)?;
+        let attachment_key = derive_attachment_key_base64url(master_key_base64url, hub_id)?;
         let dir = dir_path.as_ref();
         ensure_dir_0700(dir)?;
         let db_path = dir.join(SQLITE_FILENAME);
@@ -95,6 +97,12 @@ impl SqliteStorageBackend {
                 bot_id TEXT NOT NULL,
                 revoked INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS attachment_blobs (
+                attachment_id TEXT PRIMARY KEY,
+                envelope_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
             "#,
         )
         .map_err(|e| HubError::internal(format!("SQLite schema init failed: {}", e)))?;
@@ -105,6 +113,7 @@ impl SqliteStorageBackend {
             conn: Mutex::new(conn),
             master_key: Zeroizing::new(master_key_base64url.trim().to_string()),
             vault_key: Zeroizing::new(vault_key),
+            attachment_key: Zeroizing::new(attachment_key),
         })
     }
 
@@ -302,6 +311,97 @@ impl StorageBackend for SqliteStorageBackend {
         }
         tx.commit()
             .map_err(|e| HubError::internal(format!("SQLite commit error: {}", e)))?;
+        Ok(())
+    }
+
+    fn put_attachment_blob(&self, attachment_id: &str, aad: &str, bytes: &[u8]) -> HubResult<()> {
+        validate_attachment_id(attachment_id)?;
+        let envelope = encrypt_attachment_blob(bytes, self.attachment_key.as_str(), aad)?;
+        let ts = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO attachment_blobs (attachment_id, envelope_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(attachment_id) DO UPDATE SET
+               envelope_json = excluded.envelope_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![attachment_id, envelope, ts],
+        )
+        .map_err(|e| HubError::internal(format!("SQLite attachment write failed: {}", e)))?;
+        enforce_file_0600(&self.db_path);
+        Ok(())
+    }
+
+    fn get_attachment_blob(&self, attachment_id: &str, aad: &str) -> HubResult<Option<Vec<u8>>> {
+        validate_attachment_id(attachment_id)?;
+        let conn = self.conn.lock().unwrap();
+        let envelope: Option<String> = conn
+            .query_row(
+                "SELECT envelope_json FROM attachment_blobs WHERE attachment_id = ?1",
+                params![attachment_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| HubError::internal(format!("SQLite attachment read failed: {}", e)))?;
+        let Some(raw) = envelope else {
+            return Ok(None);
+        };
+        let bytes = decrypt_attachment_blob(&raw, self.attachment_key.as_str(), aad)?;
+        Ok(Some(bytes))
+    }
+
+    fn delete_attachment_blob(&self, attachment_id: &str) -> HubResult<()> {
+        validate_attachment_id(attachment_id)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM attachment_blobs WHERE attachment_id = ?1",
+            params![attachment_id],
+        )
+        .map_err(|e| HubError::internal(format!("SQLite attachment delete failed: {}", e)))?;
+        Ok(())
+    }
+
+    fn list_attachment_blob_ids(&self) -> HubResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT attachment_id FROM attachment_blobs ORDER BY attachment_id ASC")
+            .map_err(|e| HubError::internal(format!("SQLite list attachments failed: {}", e)))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| HubError::internal(format!("SQLite list attachments query failed: {}", e)))?;
+        let mut ids = Vec::new();
+        for r in rows.flatten() {
+            ids.push(r);
+        }
+        Ok(ids)
+    }
+
+    fn export_attachment_envelope(&self, attachment_id: &str) -> HubResult<Option<String>> {
+        validate_attachment_id(attachment_id)?;
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT envelope_json FROM attachment_blobs WHERE attachment_id = ?1",
+            params![attachment_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| HubError::internal(format!("SQLite export attachment failed: {}", e)))
+    }
+
+    fn import_attachment_envelope(&self, attachment_id: &str, envelope_json: &str) -> HubResult<()> {
+        validate_attachment_id(attachment_id)?;
+        let ts = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO attachment_blobs (attachment_id, envelope_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(attachment_id) DO UPDATE SET
+               envelope_json = excluded.envelope_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![attachment_id, envelope_json, ts],
+        )
+        .map_err(|e| HubError::internal(format!("SQLite import attachment failed: {}", e)))?;
+        enforce_file_0600(&self.db_path);
         Ok(())
     }
 }

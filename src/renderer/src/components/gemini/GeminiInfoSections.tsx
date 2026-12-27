@@ -67,6 +67,7 @@ export function HubGeminiConfigSection({
   )
   const [instruction, setInstruction] = useState('')
   const [manualModel, setManualModel] = useState('')
+  const [temperatureInput, setTemperatureInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [refreshingModels, setRefreshingModels] = useState(false)
   const [error, setError] = useState('')
@@ -117,14 +118,20 @@ export function HubGeminiConfigSection({
     if (!connector) return
     setInstruction(connector.config?.systemInstruction ?? '')
     setManualModel(connector.config?.model ?? '')
+    setTemperatureInput(
+      typeof connector.config?.temperature === 'number'
+        ? String(connector.config.temperature)
+        : ''
+    )
     if (Array.isArray(connector.config?.models) && connector.config.models.length > 0) {
       setModels([...connector.config.models])
     }
-  }, [connector?.connectorId, connector?.updatedAtMs, connector?.config?.systemInstruction, connector?.config?.model])
+  }, [connector?.connectorId, connector?.updatedAtMs, connector?.config?.systemInstruction, connector?.config?.model, connector?.config?.temperature])
 
   const savePatch = async (patch: {
     model?: string
     systemInstruction?: string
+    temperature?: number | null
     enableSearchGrounding?: boolean
     showThinking?: boolean
     thinkingLevel?: 'low' | 'medium' | 'high' | null
@@ -331,6 +338,58 @@ export function HubGeminiConfigSection({
           </label>
         </>
       )}
+
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-2 text-ink-secondary">
+          <span>温度 (Temperature)</span>
+          <span className="font-mono text-[10.5px] text-ink-muted">
+            {temperatureInput !== '' ? temperatureInput : '模型默认'}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <input
+            type="range"
+            min={0}
+            max={2}
+            step={0.1}
+            aria-label="Temperature"
+            data-testid={`inspector-provider-temperature-${connector.connectorId}`}
+            value={temperatureInput !== '' ? Number(temperatureInput) : 1}
+            onChange={(e) => setTemperatureInput(e.target.value)}
+            onMouseUp={() => {
+              const parsed = Number(temperatureInput)
+              if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
+                void savePatch({ temperature: parsed })
+              }
+            }}
+            onTouchEnd={() => {
+              const parsed = Number(temperatureInput)
+              if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
+                void savePatch({ temperature: parsed })
+              }
+            }}
+            onKeyUp={() => {
+              const parsed = Number(temperatureInput)
+              if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
+                void savePatch({ temperature: parsed })
+              }
+            }}
+            className="h-1.5 min-w-0 flex-1 accent-accent-600"
+          />
+          {temperatureInput !== '' && (
+            <button
+              type="button"
+              onClick={() => {
+                setTemperatureInput('')
+                void savePatch({ temperature: null })
+              }}
+              className="shrink-0 rounded border border-line bg-surface px-1.5 py-0.5 text-[10.5px] text-ink-muted hover:bg-hover hover:text-ink"
+            >
+              默认
+            </button>
+          )}
+        </div>
+      </div>
 
       <label className="block">
         <span className="text-ink-secondary">{t('System instruction')}</span>

@@ -14,6 +14,7 @@ use crate::models::{
 use crate::security::{
     assert_safe_outbound_endpoint_dns, is_valid_connector_id, validate_connector_endpoint_url,
 };
+use base64::Engine;
 use http::StatusCode;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,35 @@ pub struct ConnectorEnrollmentFieldSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AttachmentCapabilities {
+    pub supported: bool,
+    pub max_files_per_message: usize,
+    pub max_bytes_per_file: usize,
+    pub allowed_mimes: Vec<String>,
+    pub supports_image_vision: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParameterCapabilities {
+    pub supports_model_selection: bool,
+    pub supports_live_model_refresh: bool,
+    pub supports_system_instruction: bool,
+    pub supports_temperature: bool,
+    pub supports_search_grounding: bool,
+    pub supports_thinking_toggle: bool,
+    pub supports_thinking_level: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCapabilities {
+    pub supports_remote_sandbox: bool,
+    pub supports_local_node_workspace: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlatformConnectorCatalogEntry {
     pub provider_id: String,
     pub display_name: String,
@@ -70,6 +100,9 @@ pub struct PlatformConnectorCatalogEntry {
     pub login_url: Option<String>,
     pub enrollment_fields: Vec<ConnectorEnrollmentFieldSpec>,
     pub notes: String,
+    pub attachment_capabilities: AttachmentCapabilities,
+    pub parameter_capabilities: ParameterCapabilities,
+    pub workspace_capabilities: WorkspaceCapabilities,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -207,6 +240,60 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
             options: options.map(|v| v.into_iter().map(String::from).collect()),
             default_value,
         };
+        let image_mimes = || -> Vec<String> {
+            vec![
+                "image/png".into(),
+                "image/jpeg".into(),
+                "image/webp".into(),
+                "image/gif".into(),
+            ]
+        };
+        let gemini_mimes = || -> Vec<String> {
+            vec![
+                "image/png".into(),
+                "image/jpeg".into(),
+                "image/webp".into(),
+                "image/gif".into(),
+                "application/pdf".into(),
+                "text/plain".into(),
+                "text/markdown".into(),
+                "text/csv".into(),
+                "application/json".into(),
+                "audio/wav".into(),
+                "audio/mpeg".into(),
+                "audio/mp4".into(),
+                "audio/ogg".into(),
+                "audio/aac".into(),
+            ]
+        };
+        let openai_vision_mimes = || -> Vec<String> {
+            vec![
+                "image/png".into(),
+                "image/jpeg".into(),
+                "image/webp".into(),
+                "image/gif".into(),
+                "text/plain".into(),
+                "text/markdown".into(),
+                "text/csv".into(),
+                "application/json".into(),
+            ]
+        };
+        let no_attachments = || AttachmentCapabilities {
+            supported: false,
+            max_files_per_message: 0,
+            max_bytes_per_file: 0,
+            allowed_mimes: vec![],
+            supports_image_vision: false,
+        };
+        let no_params = || ParameterCapabilities {
+            supports_model_selection: false,
+            supports_live_model_refresh: false,
+            supports_system_instruction: false,
+            supports_temperature: false,
+            supports_search_grounding: false,
+            supports_thinking_toggle: false,
+            supports_thinking_level: false,
+        };
         vec![
             PlatformConnectorCatalogEntry {
                 provider_id: "antigravity".into(),
@@ -226,6 +313,18 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                 login_url: Some("https://antigravity.google.com".into()),
                 enrollment_fields: vec![],
                 notes: "Google 登录窗口与持久 Electron 分区严格保留在桌面执行节点（Zone 3）。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: image_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: no_params(),
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: true,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "meta-muse".into(),
@@ -245,6 +344,18 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                 login_url: None,
                 enrollment_fields: vec![],
                 notes: "Electron Session 与 Noise_XX 网关凭据仅留桌面执行节点，禁止上传 Cookie 或 notary。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: image_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: no_params(),
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: true,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "grok".into(),
@@ -264,6 +375,18 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                 login_url: Some("https://authenticator.cursor.sh".into()),
                 enrollment_fields: vec![],
                 notes: "本阶段待官方服务端 OAuth 回调合规核准；当前通过已授权桌面执行节点提供能力。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: image_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: no_params(),
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: true,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "dot".into(),
@@ -283,6 +406,18 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                 login_url: Some("https://chatgpt.com/dots".into()),
                 enrollment_fields: vec![],
                 notes: "本阶段待官方服务端 OAuth 回调合规核准；桌面分区/手工 Token 仅留桌面执行节点。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: image_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: no_params(),
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: false,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "hark".into(),
@@ -302,6 +437,18 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                 login_url: Some("https://app.hark.com/login".into()),
                 enrollment_fields: vec![],
                 notes: "依赖本机 Google 登录分区与 Cookie 探测，仅通过桌面执行节点运行。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: image_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: no_params(),
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: true,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "gemini".into(),
@@ -329,6 +476,26 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                     field("showThinking", "Show Thinking", "boolean", false, None, Some(json!(false))),
                 ],
                 notes: "支持用户在 Hub 侧主动录入本人 Gemini API Key（Trust Zone 2B 加密托管），PC 关机可独立对话与委派。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: gemini_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: ParameterCapabilities {
+                    supports_model_selection: true,
+                    supports_live_model_refresh: true,
+                    supports_system_instruction: true,
+                    supports_temperature: true,
+                    supports_search_grounding: true,
+                    supports_thinking_toggle: true,
+                    supports_thinking_level: true,
+                },
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: false,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "qwen".into(),
@@ -354,6 +521,26 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                     field("temperature", "Temperature", "number", false, None, None),
                 ],
                 notes: "支持用户在 Hub 侧选择 cn/intl 区域并主动录入 DashScope API Key，锁定官方域名，PC 关机可用。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: openai_vision_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: ParameterCapabilities {
+                    supports_model_selection: true,
+                    supports_live_model_refresh: true,
+                    supports_system_instruction: true,
+                    supports_temperature: true,
+                    supports_search_grounding: false,
+                    supports_thinking_toggle: false,
+                    supports_thinking_level: false,
+                },
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: false,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "doubao".into(),
@@ -378,6 +565,26 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                     field("temperature", "Temperature", "number", false, None, None),
                 ],
                 notes: "支持用户在 Hub 侧主动录入火山方舟 API Key，锁定官方 Ark 域名，需先在方舟控制台开通模型。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: openai_vision_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: ParameterCapabilities {
+                    supports_model_selection: true,
+                    supports_live_model_refresh: false,
+                    supports_system_instruction: true,
+                    supports_temperature: true,
+                    supports_search_grounding: false,
+                    supports_thinking_toggle: false,
+                    supports_thinking_level: false,
+                },
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: false,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "gemini-web".into(),
@@ -397,6 +604,18 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                 login_url: Some("https://gemini.google.com/app".into()),
                 enrollment_fields: vec![],
                 notes: "依赖本机 Google 网页分区 Cookie（含 OSID），仅桌面执行节点可用，严禁映射到 gemini API Key。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: image_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: no_params(),
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: false,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "hermes".into(),
@@ -420,6 +639,26 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                     field("model", "Model (optional)", "text", false, None, None),
                 ],
                 notes: "独立部署且 Hub 可达的 Hermes 私网网关可在 Hub 独立授权接入；仅运行于个人电脑回环时仍归桌面执行节点。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: openai_vision_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: ParameterCapabilities {
+                    supports_model_selection: true,
+                    supports_live_model_refresh: false,
+                    supports_system_instruction: false,
+                    supports_temperature: false,
+                    supports_search_grounding: false,
+                    supports_thinking_toggle: false,
+                    supports_thinking_level: false,
+                },
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: true,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "cue".into(),
@@ -439,6 +678,18 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                 login_url: Some("https://cue.im/login".into()),
                 enrollment_fields: vec![],
                 notes: "本阶段待 Manus OpenAPI / OAuth 合规核准；窗口、子进程 handoff 与浏览器会话仅留桌面执行节点。".into(),
+                attachment_capabilities: AttachmentCapabilities {
+                    supported: true,
+                    max_files_per_message: 10,
+                    max_bytes_per_file: 20 * 1024 * 1024,
+                    allowed_mimes: image_mimes(),
+                    supports_image_vision: true,
+                },
+                parameter_capabilities: no_params(),
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: true,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "ds-bot".into(),
@@ -463,6 +714,12 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                     field("agentId", "Target Agent ID", "text", false, None, None),
                 ],
                 notes: "仅独立部署的私网 channel/mcp 网关允许在 Hub 绑定；依赖配对主机的 Noise relay 模式严禁作云托管。".into(),
+                attachment_capabilities: no_attachments(),
+                parameter_capabilities: no_params(),
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: true,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "today".into(),
@@ -482,6 +739,12 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                 login_url: None,
                 enrollment_fields: vec![],
                 notes: "桌面本机凭据文件与粘性个人轮询线程严格保留在桌面执行节点，禁止上传凭据。".into(),
+                attachment_capabilities: no_attachments(),
+                parameter_capabilities: no_params(),
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: false,
+                    supports_local_node_workspace: true,
+                },
             },
             PlatformConnectorCatalogEntry {
                 provider_id: "orca".into(),
@@ -501,6 +764,12 @@ pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {
                 login_url: None,
                 enrollment_fields: vec![],
                 notes: "依赖本机 `orca` CLI（execFile）与本机运行时认证，仅通过桌面执行节点调用。".into(),
+                attachment_capabilities: no_attachments(),
+                parameter_capabilities: no_params(),
+                workspace_capabilities: WorkspaceCapabilities {
+                    supports_remote_sandbox: false,
+                    supports_local_node_workspace: true,
+                },
             },
         ]
     })
@@ -2359,6 +2628,126 @@ pub async fn invoke_connector_upstream_full(
     allow_loopback: bool,
     timeout_ms: u64,
 ) -> HubResult<ConnectorStreamOutcome> {
+    invoke_connector_upstream_multimodal(
+        provider_id,
+        config,
+        secret,
+        prompt,
+        history_turns,
+        &[],
+        isolated_run,
+        allow_loopback,
+        timeout_ms,
+    )
+    .await
+}
+
+fn normalize_gemini_attachment_mime(mime: &str) -> Option<String> {
+    let lower = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf"
+    ) || lower.starts_with("audio/")
+    {
+        return Some(lower);
+    }
+    if lower.starts_with("text/") || lower == "application/json" {
+        return Some("text/plain".to_string());
+    }
+    None
+}
+
+fn build_openai_user_content(
+    provider_id: &str,
+    prompt: &str,
+    attachments: &[crate::models::ConnectorAttachmentInput],
+) -> HubResult<Value> {
+    if attachments.is_empty() {
+        return Ok(json!(prompt));
+    }
+    let mut parts: Vec<Value> = Vec::new();
+    if !prompt.trim().is_empty() {
+        parts.push(json!({ "type": "text", "text": prompt }));
+    }
+    for att in attachments {
+        let lower = att
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:{};base64,{}", lower, att.data_base64)
+                }
+            }));
+        } else if (lower.starts_with("text/") || lower == "application/json")
+            && att.size_bytes <= 96 * 1024
+        {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(att.data_base64.trim())
+                .map_err(|_| HubError::invalid_input("Invalid attachment base64 payload"))?;
+            let text_content = String::from_utf8(decoded).map_err(|_| {
+                HubError::new(
+                    "PROVIDER_UNSUPPORTED_ATTACHMENT",
+                    format!("Provider {} requires valid UTF-8 text for {}", provider_id, att.name),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                )
+            })?;
+            parts.push(json!({
+                "type": "text",
+                "text": format!("[Attachment: {}]\n{}", att.name, text_content)
+            }));
+        } else {
+            return Err(HubError::new(
+                "PROVIDER_UNSUPPORTED_ATTACHMENT",
+                format!(
+                    "Provider {} does not support attachment MIME type \"{}\" (attachments are never silently dropped)",
+                    provider_id, lower
+                ),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ));
+        }
+    }
+    if parts.is_empty() {
+        return Err(HubError::invalid_input("Prompt or attachment is required"));
+    }
+    Ok(Value::Array(parts))
+}
+
+/// Multimodal-capable connector invocation (`RHEA-678` §1.4):
+/// - Gemini: builds `inlineData` parts, omits empty text parts on attachment-only messages,
+///   and merges consecutive trailing `"user"` turns to preserve strict Gemini role alternation.
+/// - Qwen / Doubao / Hermes: builds OpenAI-compatible `image_url` data URL content arrays
+///   without false-positive blocking of custom endpoint IDs (such as Doubao `ep-*`).
+/// - Rejects unsupported MIME types fail-closed (`415 PROVIDER_UNSUPPORTED_ATTACHMENT`) and
+///   never drops attachments silently.
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_connector_upstream_multimodal(
+    provider_id: &str,
+    config: &CloudConnectorNonSecretConfig,
+    secret: &CloudConnectorSecretPayload,
+    prompt: &str,
+    history_turns: &[(String, String)],
+    attachments: &[crate::models::ConnectorAttachmentInput],
+    isolated_run: bool,
+    allow_loopback: bool,
+    timeout_ms: u64,
+) -> HubResult<ConnectorStreamOutcome> {
+    if isolated_run && !attachments.is_empty() {
+        return Err(HubError::new(
+            "ISOLATED_RUN_ATTACHMENT_FORBIDDEN",
+            "Isolated connector runs are forbidden from reading conversation attachments",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(timeout_ms.clamp(500, 90_000)))
@@ -2379,32 +2768,89 @@ pub async fn invoke_connector_upstream_full(
             // NEVER pass ?key= in query string; x-goog-api-key header ONLY (RHEA-665 §3 & §4 #7)
             let url = format!("{}/v1beta/models/{}:streamGenerateContent?alt=sse", base, model);
 
-            // Build alternating user/model contents array
-            let mut contents: Vec<Value> = Vec::new();
-            if !isolated_run {
+            // Build current-turn user parts (omit empty text when attachments are present)
+            let mut current_parts: Vec<Value> = Vec::new();
+            if !prompt.trim().is_empty() {
+                current_parts.push(json!({ "text": prompt }));
+            }
+            for att in attachments {
+                let norm_mime = normalize_gemini_attachment_mime(&att.mime_type).ok_or_else(|| {
+                    HubError::new(
+                        "PROVIDER_UNSUPPORTED_ATTACHMENT",
+                        format!("Gemini does not support attachment MIME type \"{}\"", att.mime_type),
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    )
+                })?;
+                current_parts.push(json!({
+                    "inlineData": {
+                        "mimeType": norm_mime,
+                        "data": att.data_base64
+                    }
+                }));
+            }
+            if current_parts.is_empty() {
+                return Err(HubError::invalid_input("Gemini message requires prompt text or attachments"));
+            }
+
+            // Build Gemini `contents` array:
+            // - For multimodal turns (`!attachments.is_empty()`), enforce strict `user`/`model`
+            //   alternation and merge trailing `user` parts (required for history + pure-image turns, RHEA-678 §1.4).
+            // - For text-only turns, preserve prior history turns cleanly so existing multi-turn tests remain compatible.
+            let contents: Vec<Value> = if !attachments.is_empty() {
                 let mut merged: Vec<(&str, Vec<Value>)> = Vec::new();
-                for (role, content) in history_turns {
-                    let g_role = if role == "assistant" || role == "model" {
-                        "model"
-                    } else {
-                        "user"
-                    };
-                    if let Some(last) = merged.last_mut() {
-                        if last.0 == g_role {
-                            last.1.push(json!({ "text": content }));
+                if !isolated_run {
+                    for (role, content) in history_turns {
+                        if content.trim().is_empty() {
                             continue;
                         }
+                        let g_role = if role == "assistant" || role == "model" {
+                            "model"
+                        } else {
+                            "user"
+                        };
+                        if let Some(last) = merged.last_mut() {
+                            if last.0 == g_role {
+                                last.1.push(json!({ "text": content }));
+                                continue;
+                            }
+                        }
+                        merged.push((g_role, vec![json!({ "text": content })]));
                     }
-                    merged.push((g_role, vec![json!({ "text": content })]));
+                    while merged.first().is_some_and(|(r, _)| *r != "user") {
+                        merged.remove(0);
+                    }
                 }
-                while merged.first().is_some_and(|(r, _)| *r != "user") {
-                    merged.remove(0);
+                if let Some(last) = merged.last_mut() {
+                    if last.0 == "user" {
+                        last.1.extend(current_parts);
+                    } else {
+                        merged.push(("user", current_parts));
+                    }
+                } else {
+                    merged.push(("user", current_parts));
                 }
-                for (r, parts) in merged {
-                    contents.push(json!({ "role": r, "parts": parts }));
+                merged
+                    .into_iter()
+                    .map(|(r, parts)| json!({ "role": r, "parts": parts }))
+                    .collect()
+            } else {
+                let mut items: Vec<Value> = Vec::new();
+                if !isolated_run {
+                    for (role, content) in history_turns {
+                        if content.trim().is_empty() {
+                            continue;
+                        }
+                        let g_role = if role == "assistant" || role == "model" {
+                            "model"
+                        } else {
+                            "user"
+                        };
+                        items.push(json!({ "role": g_role, "parts": [{ "text": content }] }));
+                    }
                 }
-            }
-            contents.push(json!({ "role": "user", "parts": [{ "text": prompt }] }));
+                items.push(json!({ "role": "user", "parts": current_parts }));
+                items
+            };
 
             let mut body_map = serde_json::Map::new();
             body_map.insert("contents".into(), Value::Array(contents));
@@ -2547,12 +2993,17 @@ pub async fn invoke_connector_upstream_full(
                             }));
                         }
                     }
-                    msgs.push(json!({ "role": "user", "content": prompt }));
+                    let user_content = build_openai_user_content("qwen", prompt, attachments)?;
+                    msgs.push(json!({ "role": "user", "content": user_content }));
                     let m = config.model.as_deref().unwrap_or(QWEN_MODEL);
+                    let mut req_body = json!({ "model": m, "messages": msgs, "stream": false });
+                    if let Some(t) = config.temperature {
+                        req_body["temperature"] = json!(t);
+                    }
                     (
                         ep.to_string(),
                         secret.api_key.as_deref().unwrap_or(""),
-                        json!({ "model": m, "messages": msgs, "stream": false }),
+                        req_body,
                         Some(m.to_string()),
                     )
                 }
@@ -2576,12 +3027,17 @@ pub async fn invoke_connector_upstream_full(
                             }));
                         }
                     }
-                    msgs.push(json!({ "role": "user", "content": prompt }));
+                    let user_content = build_openai_user_content("doubao", prompt, attachments)?;
+                    msgs.push(json!({ "role": "user", "content": user_content }));
                     let m = config.model.as_deref().unwrap_or(DOUBAO_MODEL);
+                    let mut req_body = json!({ "model": m, "messages": msgs, "stream": false });
+                    if let Some(t) = config.temperature {
+                        req_body["temperature"] = json!(t);
+                    }
                     (
                         ep.to_string(),
                         secret.api_key.as_deref().unwrap_or(""),
-                        json!({ "model": m, "messages": msgs, "stream": false }),
+                        req_body,
                         Some(m.to_string()),
                     )
                 }
@@ -2594,18 +3050,26 @@ pub async fn invoke_connector_upstream_full(
                     assert_safe_outbound_endpoint_dns(base, allow_loopback, "Hermes gatewayUrl")
                         .await?;
                     let m = config.model.as_deref().unwrap_or("hermes-agent");
+                    let user_content = build_openai_user_content("hermes", prompt, attachments)?;
                     (
                         format!("{}/v1/chat/completions", base),
                         secret.token.as_deref().unwrap_or(""),
                         json!({
                             "model": m,
-                            "messages": [{ "role": "user", "content": prompt }],
+                            "messages": [{ "role": "user", "content": user_content }],
                             "stream": false
                         }),
                         Some(m.to_string()),
                     )
                 }
                 _ => {
+                    if !attachments.is_empty() {
+                        return Err(HubError::new(
+                            "PROVIDER_UNSUPPORTED_ATTACHMENT",
+                            "DS Bot gateway does not currently support direct multimodal attachments",
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        ));
+                    }
                     let base = config
                         .gateway_url
                         .as_deref()

@@ -5,6 +5,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -16,7 +18,9 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   CornerUpLeft,
   Edit3,
@@ -30,9 +34,12 @@ import {
   Minimize2,
   MonitorOff,
   MoreHorizontal,
+  Paperclip,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
+  Square,
   Trash2,
   Users,
   WifiOff,
@@ -48,9 +55,12 @@ import {
   type NativeWebFallback,
   type RichMessageEnvelope
 } from '@shared/richMessage'
+import type { TranscriptDocument } from '@shared/transcriptExport'
 import { ContextInspectorDrawer } from '@/components/hub/ContextInspectorDrawer'
 import type { BotContextInspection } from '@/components/hub/types'
 import { MarkdownText } from '@/components/chat/MarkdownText'
+import { usePromptSlashMenu } from '@/components/chat/PromptSlashMenu'
+import { TranscriptExportMenu } from '@/components/chat/TranscriptExportMenu'
 import { formatSafeGroupDisambiguationTag } from '@/components/rich/BotIdentityHeader'
 import { LongMessageInlineView } from '@/components/rich/LongMessageInlineView'
 import { RichMessageCard } from '@/components/rich/RichMessageCard'
@@ -65,6 +75,7 @@ import {
   resolveLiveBotDisplayName,
   resolveLiveConversationTitle
 } from '@/lib/botDisplayName'
+import { formatBytes } from '@/lib/format'
 import { getHubBotAppearance, useHubBotAppearanceVersion } from '@/lib/hubBotAppearance'
 import { platformDisplayName } from '@/lib/conversationExport'
 import {
@@ -84,7 +95,7 @@ import {
   setPersistedComposerDraft
 } from '@/lib/webBuildUpdate'
 import { normalizeMentionName } from '@/rooms/model'
-import type { HubDelegationView, HubMessageView } from '@/services/hubClient'
+import type { HubAuthParams, HubDelegationView, HubMessageView } from '@/services/hubClient'
 import {
   useHubConnectionStore,
   type ActiveHubBotRun
@@ -103,6 +114,20 @@ import {
   type ActiveMentionSpan,
   type GroupMentionCandidate
 } from './groupMentionUtils'
+import {
+  clearHubComposerDraftsForTests,
+  createInitialHubDraftAttachment,
+  extractClipboardAttachmentFiles,
+  getHubComposerDraft,
+  HUB_IMAGE_MIMES,
+  isProviderAttachmentSupported,
+  readBrowserFileToBase64,
+  setHubComposerDraft,
+  validateHubDraftFile,
+  type HubDraftAttachment
+} from './hubAttachmentDraft'
+import { HubMessageAttachments } from './HubMessageAttachments'
+import { HubWorkspacePopover } from './HubWorkspacePopover'
 import { ParallelDelegationInlineSlot } from './ParallelDelegationBatchCard'
 
 export interface LunaChatPaneProps {
@@ -114,6 +139,7 @@ export interface LunaChatPaneProps {
 
 export function clearLunaChatDraftsForTests(): void {
   clearPersistedComposerDraftsForTests()
+  clearHubComposerDraftsForTests()
 }
 
 export function clearLunaReadingPositionsForTests(): void {
@@ -274,6 +300,8 @@ export function LunaChatPane({
   const activeBotRunsByConversationId = useHubConnectionStore((s) => s.activeBotRunsByConversationId)
 
   const sendMessage = useHubConnectionStore((s) => s.sendMessage)
+  const uploadAttachment = useHubConnectionStore((s) => s.uploadAttachment)
+  const cancelConversationRuns = useHubConnectionStore((s) => s.cancelConversationRuns)
   const editMessage = useHubConnectionStore((s) => s.editMessage)
   const deleteMessage = useHubConnectionStore((s) => s.deleteMessage)
   const dispatchRichCardAction = useHubConnectionStore((s) => s.dispatchRichCardAction)
@@ -295,6 +323,10 @@ export function LunaChatPane({
       : null
 
   const [draft, setDraftState] = useState(() => (draftKey ? getPersistedComposerDraft(draftKey) : ''))
+  const [draftAttachments, setDraftAttachmentsState] = useState<readonly HubDraftAttachment[]>(() =>
+    draftKey ? getHubComposerDraft(draftKey).attachments : []
+  )
+  const [dragOverComposer, setDragOverComposer] = useState(false)
   const [composerExpanded, setComposerExpanded] = useState(false)
   const [sending, setSending] = useState(false)
   const [selectedMentions, setSelectedMentions] = useState<BotRouteTuple[]>([])
@@ -302,6 +334,7 @@ export function LunaChatPane({
   const [editingMsg, setEditingMsg] = useState<{ messageId: string; version: number } | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
+  const [searchMatchIndex, setSearchMatchIndex] = useState(0)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [canvasDoc, setCanvasDoc] = useState<{ title: string; markdown: string } | null>(null)
   const [editingOutboxKey, setEditingOutboxKey] = useState<string | null>(null)
@@ -333,9 +366,26 @@ export function LunaChatPane({
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null)
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
   const composingRef = useRef(false)
   const draftKeyRef = useRef<string | null>(draftKey)
   draftKeyRef.current = draftKey
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const draftAttachmentsRef = useRef(draftAttachments)
+  draftAttachmentsRef.current = draftAttachments
+  const activeConvIdRef = useRef(activeConvId)
+  activeConvIdRef.current = activeConvId
+
+  const activeAuth = useMemo<HubAuthParams | null>(() => {
+    if (!profile?.endpointUrl || !session?.accessToken) return null
+    return {
+      endpointUrl: profile.endpointUrl,
+      accessToken: session.accessToken,
+      clockOffsetMs: profile.clockOffsetMs
+    }
+  }, [profile?.endpointUrl, profile?.clockOffsetMs, session?.accessToken])
 
   const contextInspectorOpen = useUnifiedSurfaceStore((s) => s.contextInspectorOpen)
   const setContextInspectorOpen = useUnifiedSurfaceStore((s) => s.setContextInspectorOpen)
@@ -353,8 +403,33 @@ export function LunaChatPane({
     setDraftState(next)
     if (persist && draftKeyRef.current) {
       setPersistedComposerDraft(draftKeyRef.current, next)
+      setHubComposerDraft(draftKeyRef.current, {
+        text: next,
+        attachments: draftAttachmentsRef.current
+      })
     }
   }, [])
+
+  const updateDraftAttachmentsForScope = useCallback(
+    (
+      scopeKey: string | null,
+      updater: (prev: readonly HubDraftAttachment[]) => readonly HubDraftAttachment[]
+    ) => {
+      if (!scopeKey) return
+      if (draftKeyRef.current === scopeKey) {
+        setDraftAttachmentsState((prev) => {
+          const next = updater(prev)
+          setHubComposerDraft(scopeKey, { text: draftRef.current, attachments: next })
+          return next
+        })
+      } else {
+        const stored = getHubComposerDraft(scopeKey)
+        const next = updater(stored.attachments)
+        setHubComposerDraft(scopeKey, { text: stored.text, attachments: next })
+      }
+    },
+    []
+  )
 
   const scrollTimelineToBottom = useCallback((forceInstant = false) => {
     const el = timelineRef.current
@@ -390,6 +465,8 @@ export function LunaChatPane({
   // Restore conversation-scoped draft & reset transient overlays synchronously BEFORE scroll restore
   useLayoutEffect(() => {
     setDraftState(draftKey ? getPersistedComposerDraft(draftKey) : '')
+    setDraftAttachmentsState(draftKey ? getHubComposerDraft(draftKey).attachments : [])
+    setDragOverComposer(false)
     setReplyTarget(null)
     setEditingMsg(null)
     setSelectedMentions([])
@@ -507,20 +584,7 @@ export function LunaChatPane({
       }
     }
 
-    const q = searchQuery.trim().toLowerCase()
-    const filtered = parsedItems.filter((entry) => {
-      if (entry.parsed?.kind === 'rich_receipt') return false
-      if (!q) return true
-      if (entry.parsed?.kind === 'collaboration_event') {
-        const ev = entry.parsed.event
-        return (
-          ev.targetDisplayName.toLowerCase().includes(q) ||
-          (ev.question ?? '').toLowerCase().includes(q) ||
-          (ev.rawReply ?? '').toLowerCase().includes(q)
-        )
-      }
-      return entry.msg.text.toLowerCase().includes(q) || entry.msg.authorId.toLowerCase().includes(q)
-    })
+    const filtered = parsedItems.filter((entry) => entry.parsed?.kind !== 'rich_receipt')
 
     return {
       receiptsByEnvelopeId: receipts,
@@ -528,7 +592,58 @@ export function LunaChatPane({
       visibleTimeline: filtered,
       renderedDelegationIds: delIds
     }
-  }, [rawMessages, scoped?.offlineOutbox, searchQuery])
+  }, [rawMessages, scoped?.offlineOutbox])
+
+  const searchMatchIds = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return [] as string[]
+    const ids: string[] = []
+    for (const entry of visibleTimeline) {
+      if (entry.parsed?.kind === 'collaboration_event') {
+        const ev = entry.parsed.event
+        if (
+          ev.targetDisplayName.toLowerCase().includes(q) ||
+          (ev.question ?? '').toLowerCase().includes(q) ||
+          (ev.rawReply ?? '').toLowerCase().includes(q)
+        ) {
+          ids.push(entry.msg.messageId)
+        }
+        continue
+      }
+      const attMatch = (entry.msg.attachments ?? []).some((a) =>
+        a.name.toLowerCase().includes(q)
+      )
+      if (
+        entry.msg.text.toLowerCase().includes(q) ||
+        entry.msg.authorId.toLowerCase().includes(q) ||
+        attMatch
+      ) {
+        ids.push(entry.msg.messageId)
+      }
+    }
+    return ids
+  }, [visibleTimeline, searchQuery])
+
+  const searchMatchSet = useMemo(() => new Set(searchMatchIds), [searchMatchIds])
+
+  useEffect(() => {
+    setSearchMatchIndex(0)
+  }, [searchQuery, activeConvId])
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: globalThis.KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f' && !e.shiftKey && !e.altKey) {
+        e.preventDefault()
+        setSearchOpen(true)
+        requestAnimationFrame(() => searchInputRef.current?.focus())
+      } else if (e.key === 'Escape' && searchOpen) {
+        setSearchOpen(false)
+        setSearchQuery('')
+      }
+    }
+    window.addEventListener('keydown', onGlobalKeyDown)
+    return () => window.removeEventListener('keydown', onGlobalKeyDown)
+  }, [searchOpen])
 
   const conversationBots = useMemo(() => {
     return (activeConv?.participants ?? [])
@@ -814,6 +929,17 @@ export function LunaChatPane({
     return { text: '重连实时推送中 · HTTP 可用', tone: 'attention' }
   }, [wsStatus, wsManualDisconnected, profile?.connectionState])
 
+  const promptSlashTitle = activeConv?.title ?? activePreview?.title ?? activeConvId ?? ''
+  const promptSlash = usePromptSlashMenu(
+    textareaRef,
+    draft,
+    (next) => updateDraft(next, !editingMsg),
+    syncTextareaHeight,
+    promptSlashTitle,
+    Boolean(activeMentionSpan) || !canWriteMessages,
+    draftKey ?? undefined
+  )
+
   if (!profile || !session || !scoped || !activeConvId) {
     return (
       <div className="flex h-full flex-col items-center justify-center bg-main p-8 text-center">
@@ -944,9 +1070,226 @@ export function LunaChatPane({
     setSelectedMentions((prev) => prev.filter((r) => buildBotRouteKey(r) !== routeKey))
   }
 
+  const providerAttachmentCap = isProviderAttachmentSupported(
+    convKind === 'dm' ? primaryPlatformId : undefined
+  )
+  const readyDraftAttachments = draftAttachments.filter(
+    (a): a is HubDraftAttachment & { uploaded: NonNullable<HubDraftAttachment['uploaded']> } =>
+      a.status === 'ready' && Boolean(a.uploaded)
+  )
+  const hasBlockingAttachments = draftAttachments.some((a) => a.status !== 'ready')
+  const canSubmitCurrentDraft =
+    canWriteMessages &&
+    !sending &&
+    !hasBlockingAttachments &&
+    (draft.trim().length > 0 || (!editingMsg && readyDraftAttachments.length > 0))
+
+  const uploadSingleDraftItem = async (
+    scopeKey: string,
+    convId: string,
+    item: HubDraftAttachment,
+    dataBase64: string
+  ) => {
+    updateDraftAttachmentsForScope(scopeKey, (prev) =>
+      prev.map((a) =>
+        a.localId === item.localId
+          ? { ...a, status: 'uploading', errorMessage: undefined, dataBase64 }
+          : a
+      )
+    )
+    const res = await uploadAttachment(convId, {
+      name: item.name,
+      mimeType: item.mimeType,
+      dataBase64,
+      idempotencyKey: item.idempotencyKey,
+      origin: item.origin
+    })
+    if (res.ok) {
+      updateDraftAttachmentsForScope(scopeKey, (prev) =>
+        prev.map((a) =>
+          a.localId === item.localId
+            ? {
+                ...a,
+                status: 'ready',
+                uploaded: res.attachment,
+                errorMessage: undefined,
+                // Free raw base64 once uploaded; thumbnail previewDataUrl stays compact for UI
+                dataBase64: undefined
+              }
+            : a
+        )
+      )
+    } else {
+      updateDraftAttachmentsForScope(scopeKey, (prev) =>
+        prev.map((a) =>
+          a.localId === item.localId
+            ? {
+                ...a,
+                status: 'failed',
+                errorMessage: res.error,
+                dataBase64
+              }
+            : a
+        )
+      )
+    }
+  }
+
+  const enqueueDraftFiles = async (files: readonly File[]) => {
+    if (!draftKey || !activeConvId || files.length === 0 || !canWriteMessages) return
+    const scopeKey = draftKey
+    const convId = activeConvId
+    let existingCount = draftAttachmentsRef.current.length
+
+    for (const file of files) {
+      const initial = createInitialHubDraftAttachment(file)
+      const check = validateHubDraftFile({
+        name: initial.name,
+        mimeType: initial.mimeType,
+        sizeBytes: initial.sizeBytes,
+        existingCount,
+        providerId: convKind === 'dm' ? primaryPlatformId : undefined
+      })
+      if (!check.ok) {
+        updateDraftAttachmentsForScope(scopeKey, (prev) => [
+          ...prev,
+          { ...initial, status: check.status, errorMessage: check.errorMessage }
+        ])
+        continue
+      }
+      existingCount += 1
+      updateDraftAttachmentsForScope(scopeKey, (prev) => [...prev, initial])
+      try {
+        const base64 = await readBrowserFileToBase64(file)
+        const previewDataUrl = HUB_IMAGE_MIMES.has(initial.mimeType)
+          ? `data:${initial.mimeType};base64,${base64}`
+          : undefined
+        updateDraftAttachmentsForScope(scopeKey, (prev) =>
+          prev.map((a) =>
+            a.localId === initial.localId ? { ...a, previewDataUrl, dataBase64: base64 } : a
+          )
+        )
+        void uploadSingleDraftItem(scopeKey, convId, initial, base64)
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '读取文件失败'
+        updateDraftAttachmentsForScope(scopeKey, (prev) =>
+          prev.map((a) =>
+            a.localId === initial.localId ? { ...a, status: 'failed', errorMessage: message } : a
+          )
+        )
+      }
+    }
+  }
+
+  const handleRetryDraftAttachment = (localId: string) => {
+    if (!draftKey || !activeConvId) return
+    const item = draftAttachments.find((a) => a.localId === localId)
+    if (!item || !item.dataBase64) return
+    void uploadSingleDraftItem(draftKey, activeConvId, item, item.dataBase64)
+  }
+
+  const handleRemoveDraftAttachment = (localId: string) => {
+    if (!draftKey) return
+    updateDraftAttachmentsForScope(draftKey, (prev) => prev.filter((a) => a.localId !== localId))
+  }
+
+  const handleComposerPaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    if (!canWriteMessages || editingMsg) return
+    const files = extractClipboardAttachmentFiles(e.clipboardData)
+    if (files.length === 0) return
+    e.preventDefault()
+    void enqueueDraftFiles(files)
+  }
+
+  const handleComposerDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!canWriteMessages || editingMsg) return
+    if (Array.from(e.dataTransfer.types ?? []).includes('Files')) {
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+      if (!dragOverComposer) setDragOverComposer(true)
+    }
+  }
+
+  const handleComposerDragLeave = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDragOverComposer(false)
+    }
+  }
+
+  const handleComposerDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    setDragOverComposer(false)
+    if (!canWriteMessages || editingMsg) return
+    const files = Array.from(e.dataTransfer.files ?? [])
+    if (files.length > 0) {
+      void enqueueDraftFiles(files)
+    }
+  }
+
+  const handleJumpSearchMatch = (delta: number) => {
+    if (searchMatchIds.length === 0) return
+    const nextIdx = (searchMatchIndex + delta + searchMatchIds.length) % searchMatchIds.length
+    setSearchMatchIndex(nextIdx)
+    const targetId = searchMatchIds[nextIdx]
+    if (targetId) handleJumpToMessage(targetId)
+  }
+
+  const buildHubTranscriptDocument = (): TranscriptDocument => {
+    const participants = (activeConv?.participants ?? []).map((p) => ({
+      name:
+        p.kind === 'bot' && p.route
+          ? resolveLiveBotDisplayName(scoped, p.route, p.displayName)
+          : p.displayName,
+      role: (p.kind === 'bot' ? 'bot' : 'user') as 'bot' | 'user',
+      platform: p.route?.providerId ?? p.platformId
+    }))
+    const messages = visibleTimeline
+      .filter((entry) => entry.msg.status !== 'deleted')
+      .map(({ msg }) => {
+        const isBot = isLegacyOrAuthorBotMessage(msg)
+        const sender =
+          msg.authorDisplayName ??
+          (activeConv?.participants ?? []).find((p) => p.participantId === msg.authorId)?.displayName ??
+          (isBot ? convTitle : '我')
+        const quoted = msg.replyToMessageId
+          ? rawMessages.find((m) => m.messageId === msg.replyToMessageId)
+          : undefined
+        return {
+          sender,
+          role: (isBot ? 'assistant' : 'user') as 'assistant' | 'user',
+          timestamp: msg.createdAtMs,
+          text: msg.text,
+          ...(quoted ? { quote: quoted.text.slice(0, 140) } : {}),
+          ...(msg.attachments && msg.attachments.length > 0
+            ? {
+                attachments: msg.attachments.map((att) => ({
+                  kind: (att.mimeType.startsWith('image/') ? 'image' : 'file') as 'image' | 'file',
+                  name: att.name,
+                  mimeType: att.mimeType,
+                  size: att.sizeBytes
+                }))
+              }
+            : {})
+        }
+      })
+    return {
+      kind: convKind === 'dm' ? 'bot' : 'room',
+      title: convTitle,
+      exportedAt: Date.now(),
+      ...(convKind === 'dm'
+        ? { platform: { id: primaryPlatformId, name: platformDisplayName(primaryPlatformId) } }
+        : {}),
+      participants,
+      messages
+    }
+  }
+
   const submitCurrentDraft = async () => {
     const clean = draft.trim()
-    if (!clean || sending) return
+    const attachmentIds = !editingMsg
+      ? readyDraftAttachments.map((a) => a.uploaded.attachmentId)
+      : []
+    if ((!clean && attachmentIds.length === 0) || sending || hasBlockingAttachments) return
     setSending(true)
     setActiveMentionSpan(null)
     try {
@@ -961,10 +1304,14 @@ export function LunaChatPane({
           conversationId: activeConvId,
           text: clean,
           replyToMessageId: replyTarget?.messageId,
-          mentions: selectedMentions.length > 0 ? selectedMentions : undefined
+          mentions: selectedMentions.length > 0 ? selectedMentions : undefined,
+          attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined
         })
         if (res.ok) {
           updateDraft('')
+          if (draftKey) {
+            updateDraftAttachmentsForScope(draftKey, () => [])
+          }
           setReplyTarget(null)
           setSelectedMentions([])
           setComposerExpanded(false)
@@ -991,6 +1338,8 @@ export function LunaChatPane({
 
     // IME composition safety: never submit or swallow characters while composing
     if (isImeComposing) return
+
+    if (!activeMentionSpan && promptSlash.handleKey(e)) return
 
     if (activeMentionSpan && mentionCandidates.length > 0) {
       if (e.key === 'ArrowDown') {
@@ -1534,12 +1883,22 @@ export function LunaChatPane({
             label="搜索"
             active={searchOpen}
             onClick={() => {
-              setSearchOpen((v) => !v)
-              if (searchOpen) setSearchQuery('')
+              setSearchOpen((v) => {
+                const next = !v
+                if (!next) setSearchQuery('')
+                else requestAnimationFrame(() => searchInputRef.current?.focus())
+                return next
+              })
             }}
           >
             <Search />
           </IconButton>
+          <span className="hidden sm:inline-flex" data-testid="hub-transcript-export-menu">
+            <TranscriptExportMenu
+              disabled={visibleTimeline.length === 0}
+              getDocument={buildHubTranscriptDocument}
+            />
+          </span>
           <IconButton
             label="刷新消息"
             onClick={() => void selectConversation(activeConvId)}
@@ -1561,26 +1920,75 @@ export function LunaChatPane({
         </div>
       </header>
 
-      {/* In-chat Search Bar */}
+      {/* Upgraded In-chat Search Bar (i / N jump-to-match, keeps full timeline visible) */}
       {searchOpen && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-line bg-canvas px-4 py-2">
+        <div
+          data-testid="hub-search-bar"
+          className="flex shrink-0 items-center gap-2 border-b border-line bg-canvas px-4 py-2"
+        >
           <Search className="size-3.5 text-ink-muted" aria-hidden />
           <input
+            ref={searchInputRef}
             type="search"
             value={searchQuery}
+            data-testid="hub-search-input"
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="搜索消息…"
-            className="h-8 flex-1 bg-transparent text-[13px] text-ink placeholder:text-ink-faint"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                handleJumpSearchMatch(e.shiftKey ? -1 : 1)
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                setSearchOpen(false)
+                setSearchQuery('')
+              }
+            }}
+            placeholder="搜索消息与附件名（Enter 下一条，Esc 关闭）…"
+            className="h-8 flex-1 bg-transparent text-[13px] text-ink placeholder:text-ink-faint outline-none"
           />
-          {searchQuery && (
+          {searchQuery.trim().length > 0 && (
+            <span
+              data-testid="hub-search-match-counter"
+              className="shrink-0 font-mono text-[11.5px] tabular-nums text-ink-muted"
+            >
+              {searchMatchIds.length === 0
+                ? '0 / 0'
+                : `${Math.min(searchMatchIndex + 1, searchMatchIds.length)} / ${searchMatchIds.length}`}
+            </span>
+          )}
+          <div className="flex shrink-0 items-center gap-0.5">
             <button
               type="button"
-              onClick={() => setSearchQuery('')}
-              className="text-[11.5px] text-ink-muted hover:text-ink"
+              aria-label="上一条匹配"
+              data-testid="hub-search-prev"
+              disabled={searchMatchIds.length === 0}
+              onClick={() => handleJumpSearchMatch(-1)}
+              className="grid size-7 place-items-center rounded-lg text-ink-muted hover:bg-hover hover:text-ink disabled:opacity-35"
             >
-              清空
+              <ChevronUp className="size-3.5" aria-hidden />
             </button>
-          )}
+            <button
+              type="button"
+              aria-label="下一条匹配"
+              data-testid="hub-search-next"
+              disabled={searchMatchIds.length === 0}
+              onClick={() => handleJumpSearchMatch(1)}
+              className="grid size-7 place-items-center rounded-lg text-ink-muted hover:bg-hover hover:text-ink disabled:opacity-35"
+            >
+              <ChevronDown className="size-3.5" aria-hidden />
+            </button>
+            <button
+              type="button"
+              aria-label="关闭搜索"
+              onClick={() => {
+                setSearchOpen(false)
+                setSearchQuery('')
+              }}
+              className="grid size-7 place-items-center rounded-lg text-ink-muted hover:bg-hover hover:text-ink"
+            >
+              <X className="size-3.5" aria-hidden />
+            </button>
+          </div>
         </div>
       )}
 
@@ -2010,7 +2418,8 @@ export function LunaChatPane({
 
               const showUnreadDividerHere =
                 firstUnreadMessageId !== null && msg.messageId === firstUnreadMessageId
-              const isHighlightedTarget = highlightedMsgId === msg.messageId
+              const isHighlightedTarget =
+                highlightedMsgId === msg.messageId || searchMatchSet.has(msg.messageId)
 
               return (
                 <div key={msg.messageId} className="space-y-2">
@@ -2110,10 +2519,18 @@ export function LunaChatPane({
                           引用：{quotedMsg.text.slice(0, 72)}
                         </button>
                       )}
-                      {isBotMessage ? (
-                        <MarkdownText text={msg.text} />
-                      ) : (
-                        <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                      {msg.text.trim().length > 0 &&
+                        (isBotMessage ? (
+                          <MarkdownText text={msg.text} />
+                        ) : (
+                          <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                        ))}
+                      {msg.attachments && msg.attachments.length > 0 && (
+                        <HubMessageAttachments
+                          auth={activeAuth}
+                          conversationId={activeConvId}
+                          attachments={msg.attachments}
+                        />
                       )}
                     </div>
 
@@ -2367,6 +2784,23 @@ export function LunaChatPane({
         )}
 
         <form onSubmit={(e) => void handleSubmit(e)} data-testid="chat-composer-form">
+          {promptSlash.menu}
+
+          {/* Hidden unified file picker for attachments */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept={providerAttachmentCap.accept || undefined}
+            data-testid="composer-file-input"
+            className="hidden"
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? [])
+              e.target.value = ''
+              if (files.length > 0) void enqueueDraftFiles(files)
+            }}
+          />
+
           {/* Selected exact BotRouteTuple mention pills (multi-select & disambiguated) */}
           {convKind !== 'dm' && selectedMentions.length > 0 && (
             <div
@@ -2431,79 +2865,231 @@ export function LunaChatPane({
             </div>
           )}
 
+          {/* Draft Attachment Strip (thumbnail / file chip / status / single retry / single remove) */}
+          {draftAttachments.length > 0 && (
+            <div
+              data-testid="composer-attachment-strip"
+              className="mb-2 flex flex-wrap items-stretch gap-2"
+            >
+              {draftAttachments.map((att) => {
+                const isErr =
+                  att.status === 'failed' ||
+                  att.status === 'too-large' ||
+                  att.status === 'empty' ||
+                  att.status === 'unsupported'
+                const isBusy = att.status === 'reading' || att.status === 'uploading'
+                return (
+                  <div
+                    key={att.localId}
+                    data-testid={`draft-attachment-${att.localId}`}
+                    data-attachment-status={att.status}
+                    data-attachment-id={att.uploaded?.attachmentId}
+                    className={cn(
+                      'group/att relative flex max-w-[240px] items-center gap-2 rounded-xl border px-2 py-1.5 text-[11.5px]',
+                      isErr
+                        ? 'border-status-error/40 bg-status-error/8 text-status-error-ink'
+                        : 'border-line bg-main text-ink'
+                    )}
+                  >
+                    {att.previewDataUrl ? (
+                      <img
+                        src={att.previewDataUrl}
+                        alt={att.name}
+                        className="size-10 shrink-0 rounded-lg object-cover"
+                      />
+                    ) : (
+                      <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-sunken text-ink-muted">
+                        <FileText className="size-4" aria-hidden />
+                      </span>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-medium text-ink">{att.name}</p>
+                      <p className="truncate text-[10.5px] text-ink-muted">
+                        {isBusy
+                          ? att.status === 'reading'
+                            ? '读取中…'
+                            : '上传中…'
+                          : isErr
+                            ? att.errorMessage ?? '上传失败'
+                            : `${formatBytes(att.sizeBytes)} · 已就绪`}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {isBusy && (
+                        <Loader2
+                          className="size-3.5 animate-spin text-ink-muted motion-reduce:animate-none"
+                          aria-hidden
+                        />
+                      )}
+                      {att.status === 'failed' && att.dataBase64 && (
+                        <button
+                          type="button"
+                          aria-label={`重试上传 ${att.name}`}
+                          data-testid={`draft-attachment-retry-${att.localId}`}
+                          onClick={() => handleRetryDraftAttachment(att.localId)}
+                          className="grid size-6 place-items-center rounded-md text-status-error-ink hover:bg-status-error/15"
+                        >
+                          <RotateCcw className="size-3.5" aria-hidden />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`移除附件 ${att.name}`}
+                        data-testid={`draft-attachment-remove-${att.localId}`}
+                        onClick={() => handleRemoveDraftAttachment(att.localId)}
+                        className="grid size-6 place-items-center rounded-md text-ink-muted hover:bg-hover hover:text-ink"
+                      >
+                        <X className="size-3.5" aria-hidden />
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
           <div
             data-testid="chat-composer-box"
             data-expanded={composerExpanded ? 'true' : 'false'}
-            className="flex items-end gap-2 rounded-2xl border border-line-strong bg-main p-2 shadow-soft focus-within:border-accent-500"
+            data-drag-over={dragOverComposer ? 'true' : 'false'}
+            onDragOver={handleComposerDragOver}
+            onDragLeave={handleComposerDragLeave}
+            onDrop={handleComposerDrop}
+            className={cn(
+              'flex flex-col gap-1.5 rounded-2xl border bg-main p-2 shadow-soft transition-colors focus-within:border-accent-500 motion-reduce:transition-none',
+              dragOverComposer
+                ? 'border-accent-500 bg-accent-500/5 ring-2 ring-accent-500/20'
+                : 'border-line-strong'
+            )}
           >
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              value={draft}
-              onChange={(e) => {
-                const val = e.target.value
-                updateDraft(val, !editingMsg)
-                if (!composingRef.current) {
-                  refreshMentionSpan(val, e.target.selectionStart ?? val.length)
-                }
-              }}
-              onClick={(e) => {
-                if (!composingRef.current) {
-                  refreshMentionSpan(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length)
-                }
-              }}
-              onCompositionStart={() => {
-                composingRef.current = true
-              }}
-              onCompositionEnd={(e) => {
-                composingRef.current = false
-                refreshMentionSpan(
-                  e.currentTarget.value,
-                  e.currentTarget.selectionStart ?? e.currentTarget.value.length
-                )
-              }}
-              onKeyDown={handleComposerKeyDown}
-              placeholder={
-                profile.connectionState === 'offline'
-                  ? '当前离线，消息将进入待发队列…'
-                  : convKind === 'group'
-                    ? `给 ${convTitle} 发消息（输入 @ 提及成员）…`
-                    : `给 ${convTitle} 发消息…`
-              }
-              aria-label="消息输入框"
-              data-testid="chat-composer-input"
-              style={{
-                minHeight: composerExpanded ? 160 : DEFAULT_MIN_TEXTAREA_PX,
-                maxHeight: composerExpanded ? EXPANDED_MAX_TEXTAREA_PX : COMPACT_MAX_TEXTAREA_PX
-              }}
-              className="min-w-0 flex-1 resize-none bg-transparent px-1.5 py-2 text-[13.5px] leading-5 text-ink placeholder:text-ink-faint outline-none"
-            />
-            <div className="flex shrink-0 items-center gap-1">
-              <button
-                type="button"
-                onClick={handleToggleComposerExpand}
-                data-testid="composer-expand-toggle"
-                aria-label={composerExpanded ? '收起大编辑区' : '展开大编辑区'}
-                aria-pressed={composerExpanded}
-                title={composerExpanded ? '收起大编辑区' : '展开大编辑区'}
-                className="press-icon grid size-9 place-items-center rounded-xl text-ink-muted hover:bg-hover hover:text-ink"
+            {dragOverComposer && (
+              <div
+                data-testid="composer-drop-hint"
+                className="pointer-events-none flex items-center justify-center rounded-xl border border-dashed border-accent-500/60 bg-accent-500/5 py-1 text-[11.5px] font-medium text-accent-600"
               >
-                {composerExpanded ? (
-                  <Minimize2 className="size-4" aria-hidden />
-                ) : (
-                  <Maximize2 className="size-4" aria-hidden />
+                松开即可添加附件（支持图片、PDF、文本与音频）
+              </div>
+            )}
+            <div className="flex items-end gap-1.5">
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={draft}
+                onPaste={handleComposerPaste}
+                onSelect={promptSlash.textareaProps.onSelect}
+                onBlur={promptSlash.textareaProps.onBlur}
+                aria-autocomplete={promptSlash.textareaProps['aria-autocomplete']}
+                aria-controls={promptSlash.textareaProps['aria-controls']}
+                aria-activedescendant={promptSlash.textareaProps['aria-activedescendant']}
+                onChange={(e) => {
+                  const val = e.target.value
+                  updateDraft(val, !editingMsg)
+                  if (!composingRef.current) {
+                    refreshMentionSpan(val, e.target.selectionStart ?? val.length)
+                    const el = e.currentTarget ?? e.target
+                    if (el) promptSlash.sync(el)
+                  }
+                }}
+                onClick={(e) => {
+                  if (!composingRef.current) {
+                    const el = e.currentTarget ?? e.target
+                    if (el) refreshMentionSpan(el.value, el.selectionStart ?? el.value.length)
+                  }
+                }}
+                onCompositionStart={() => {
+                  composingRef.current = true
+                  promptSlash.textareaProps.onCompositionStart()
+                }}
+                onCompositionEnd={(e) => {
+                  composingRef.current = false
+                  const el = e.currentTarget ?? (e.target as HTMLTextAreaElement | null)
+                  if (el) {
+                    promptSlash.textareaProps.onCompositionEnd({
+                      ...e,
+                      currentTarget: el
+                    })
+                    refreshMentionSpan(el.value, el.selectionStart ?? el.value.length)
+                  }
+                }}
+                onKeyDown={handleComposerKeyDown}
+                placeholder={
+                  profile.connectionState === 'offline'
+                    ? '当前离线，消息将进入待发队列…'
+                    : convKind === 'group'
+                      ? `给 ${convTitle} 发消息（@ 提及、/ 模板、粘贴或拖拽附件）…`
+                      : `给 ${convTitle} 发消息（/ 模板、粘贴或拖拽附件）…`
+                }
+                aria-label="消息输入框"
+                data-testid="chat-composer-input"
+                style={{
+                  minHeight: composerExpanded ? 160 : DEFAULT_MIN_TEXTAREA_PX,
+                  maxHeight: composerExpanded ? EXPANDED_MAX_TEXTAREA_PX : COMPACT_MAX_TEXTAREA_PX
+                }}
+                className="min-w-0 flex-1 resize-none bg-transparent px-1.5 py-2 text-[13.5px] leading-5 text-ink placeholder:text-ink-faint outline-none"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  data-testid="composer-attach-btn"
+                  disabled={!canWriteMessages || Boolean(editingMsg) || !providerAttachmentCap.supported}
+                  title={
+                    providerAttachmentCap.supported
+                      ? '添加附件（支持粘贴图片与拖拽文件）'
+                      : providerAttachmentCap.reason
+                  }
+                  aria-label="添加附件"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="press-icon grid size-8 place-items-center rounded-xl text-ink-muted hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Paperclip className="size-4" aria-hidden />
+                </button>
+                {promptSlash.button}
+                <HubWorkspacePopover conversationId={activeConvId} />
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleToggleComposerExpand}
+                  data-testid="composer-expand-toggle"
+                  aria-label={composerExpanded ? '收起大编辑区' : '展开大编辑区'}
+                  aria-pressed={composerExpanded}
+                  title={composerExpanded ? '收起大编辑区' : '展开大编辑区'}
+                  className="press-icon grid size-8 place-items-center rounded-xl text-ink-muted hover:bg-hover hover:text-ink"
+                >
+                  {composerExpanded ? (
+                    <Minimize2 className="size-4" aria-hidden />
+                  ) : (
+                    <Maximize2 className="size-4" aria-hidden />
+                  )}
+                </button>
+                {activeRuns.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    data-testid="chat-stop-btn"
+                    onClick={() => void cancelConversationRuns(activeConvId)}
+                    className="min-h-[34px] shrink-0 rounded-xl px-3"
+                  >
+                    <Square className="size-3 fill-current" aria-hidden />
+                    停止
+                  </Button>
                 )}
-              </button>
-              <Button
-                type="submit"
-                size="sm"
-                disabled={sending || !draft.trim() || !canWriteMessages}
-                data-testid="chat-send-btn"
-                className="min-h-[38px] shrink-0 rounded-xl px-3.5"
-              >
-                <Send className="size-3.5" aria-hidden />
-                {editingMsg ? '保存' : profile.connectionState === 'offline' ? '存待发' : '发送'}
-              </Button>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={!canSubmitCurrentDraft}
+                  data-testid="chat-send-btn"
+                  className="min-h-[34px] shrink-0 rounded-xl px-3.5"
+                >
+                  <Send className="size-3.5" aria-hidden />
+                  {editingMsg ? '保存' : profile.connectionState === 'offline' ? '存待发' : '发送'}
+                </Button>
+              </div>
             </div>
           </div>
         </form>

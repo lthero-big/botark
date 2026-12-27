@@ -33,6 +33,7 @@ import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { selectBatchesForConversation, useParallelDelegationStore } from '@/store/parallelDelegationStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { BotAvailabilityBadge } from './BotAvailabilityBadge'
+import { HubWorkspaceBoundaryContent } from './HubWorkspacePopover'
 import { ParallelDelegationInspectorSection } from './ParallelDelegationBatchCard'
 
 /**
@@ -144,7 +145,9 @@ export function HubConversationInspector() {
               {title}
             </p>
             <p className="mt-0.5 flex items-center gap-1.5 truncate text-[12px] text-ink-muted">
-              <span>{kind === 'delegation' ? '协作会话' : '群聊'}</span>
+              <span>
+                {kind === 'delegation' ? '协作会话' : kind === 'dm' ? '私聊' : '群聊'}
+              </span>
               <span>·</span>
               <span>{participants.length || 2} 位成员</span>
               <span>·</span>
@@ -155,9 +158,9 @@ export function HubConversationInspector() {
           </div>
         </div>
 
-        {/* Group Members with disambiguation & exception-only badges */}
+        {/* Group/DM Members with disambiguation & exception-only badges */}
         <Section
-          title="当前群成员"
+          title={kind === 'dm' ? '会话对象与模型参数' : '当前群成员'}
           count={participants.length || undefined}
           data-testid="hub-group-members-section"
         >
@@ -395,6 +398,11 @@ export function HubConversationInspector() {
               })}
             </ul>
           )}
+        </Section>
+
+        {/* Local Authorized Node vs Remote Workspace Boundary (RHEA-678) */}
+        <Section title="工作区与来源边界" data-testid="inspector-workspace-boundary-section">
+          <HubWorkspaceBoundaryContent conversationId={activeConvId} compact />
         </Section>
 
         {/* Conversation Collaboration Boundary & Context */}

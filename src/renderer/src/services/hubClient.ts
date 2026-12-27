@@ -210,6 +210,105 @@ export interface HubConversationView {
   readonly participants: readonly HubParticipantView[]
 }
 
+export interface WorkspaceOriginMetadata {
+  readonly sourceKind:
+    | 'local_authorized_node'
+    | 'remote_hub_artifact'
+    | 'remote_provider_sandbox'
+    | 'client_upload'
+  readonly hubId?: string
+  readonly nodeId?: string
+  readonly nodeDisplayName?: string
+  readonly workspaceId?: string
+  readonly workspaceLabel?: string
+  readonly conversationId?: string
+  readonly accessMode: 'read_only' | 'read_write'
+  readonly relativePath?: string
+  readonly trustBoundary:
+    | 'desktop_local_node'
+    | 'hub_server'
+    | 'provider_remote'
+    | 'client_ephemeral'
+}
+
+export interface AuthorizedNodeWorkspace {
+  readonly workspaceId: string
+  readonly label: string
+  readonly rootDisplayHint: string
+  readonly accessMode: 'read_only' | 'read_write'
+  readonly allowedTools: readonly string[]
+  readonly boundConversationIds: readonly string[]
+  readonly authorizedAtMs: number
+  readonly expiresAtMs?: number
+}
+
+export interface HubAttachmentSummary {
+  readonly attachmentId: string
+  readonly tenantId: string
+  readonly accountId: string
+  readonly conversationId: string
+  readonly parentMessageId: string
+  readonly name: string
+  readonly mimeType: string
+  readonly sniffedMimeType?: string
+  readonly sizeBytes: number
+  readonly sha256?: string
+  readonly width?: number
+  readonly height?: number
+  readonly status?: 'staged' | 'bound' | 'shredded'
+  readonly origin?: WorkspaceOriginMetadata
+  readonly createdAtMs: number
+  readonly createdBy: string
+}
+
+export interface HubAttachmentView extends HubAttachmentSummary {
+  readonly data: string
+}
+
+export interface LocalWorkspaceEntry {
+  readonly workspaceId: string
+  readonly label: string
+  readonly rootDisplayHint: string
+  readonly nodeId: string
+  readonly nodeDisplayName: string
+  readonly nodePlatform: string
+  readonly nodeOnline: boolean
+  readonly nodeStatus: string
+  readonly nodeOfflineReason?: string
+  readonly accessMode: 'read_only' | 'read_write'
+  readonly allowedTools: readonly string[]
+  readonly authorizedAtMs: number
+  readonly expiresAtMs?: number
+  readonly origin: WorkspaceOriginMetadata
+}
+
+export interface RemoteWorkspaceEntry {
+  readonly workspaceId: string
+  readonly label: string
+  readonly sourceKind: 'remote_hub_artifact' | 'remote_provider_sandbox'
+  readonly trustBoundary: 'hub_server' | 'provider_remote'
+  readonly accessMode: 'read_only' | 'read_write'
+  readonly providerId?: string
+  readonly attachmentCount?: number
+  readonly origin: WorkspaceOriginMetadata
+}
+
+export interface ConversationWorkspacesView {
+  readonly conversationId: string
+  readonly hubId: string
+  readonly localWorkspaces: readonly LocalWorkspaceEntry[]
+  readonly remoteWorkspaces: readonly RemoteWorkspaceEntry[]
+}
+
+export interface WorkspaceOpAuthorizationResult {
+  readonly authorized: boolean
+  readonly workspaceId: string
+  readonly conversationId: string
+  readonly op: string
+  readonly relativePath?: string
+  readonly origin: WorkspaceOriginMetadata
+}
+
 export interface HubMessageView {
   readonly tenantId: string
   readonly messageId: string
@@ -227,6 +326,7 @@ export interface HubMessageView {
   readonly version: number
   readonly status: 'active' | 'deleted'
   readonly metadata?: Record<string, unknown>
+  readonly attachments?: readonly HubAttachmentSummary[]
   readonly createdAtMs: number
   readonly updatedAtMs: number
   readonly deletedAtMs?: number
@@ -358,6 +458,36 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
       return '当前设备授权已被撤销，本机凭据已清理，请使用新配对码重新连接服务器。'
     case 'CANNOT_REVOKE_CURRENT_DEVICE':
       return '不能通过远程设备踢出按钮撤销当前会话，请使用「退出登录」流程安全退出本机。'
+    case 'ATTACHMENT_TOO_LARGE':
+      return '附件体积超过单文件 20 MB 上限，请压缩或拆分后再试。'
+    case 'TOO_MANY_ATTACHMENTS':
+      return '单条消息最多附加 10 个文件，请移除部分附件后再发送。'
+    case 'EMPTY_ATTACHMENT':
+      return '附件内容为空，无法上传。'
+    case 'UNSUPPORTED_MEDIA_TYPE':
+      return rawMessage || '该文件类型不在允许的附件白名单内（禁止 SVG 等含主动脚本格式）。'
+    case 'MIME_MISMATCH':
+      return '文件实际二进制头与声明的 MIME 类型不匹配，已安全拦截。'
+    case 'INVALID_ATTACHMENT_ID':
+      return '附件标识格式无效。'
+    case 'ATTACHMENT_UNAUTHORIZED':
+      return '无权访问或引用该附件（跨会话、跨账号或受限消息附件已隔离）。'
+    case 'STAGED_QUOTA_EXCEEDED':
+      return '当前账号待发送附件草稿过多或总容量超限，请先发送或移除部分草稿附件。'
+    case 'UPLOAD_CONCURRENCY_LIMIT':
+      return '当前上传并发繁忙，请稍候点击重试。'
+    case 'ISOLATED_RUN_ATTACHMENT_FORBIDDEN':
+      return '隔离执行模式禁止读取会话附件。'
+    case 'PROVIDER_UNSUPPORTED_ATTACHMENT':
+      return rawMessage || '当前 Bot / Provider 不支持该类型附件，已明确拒绝且未丢弃附件。'
+    case 'WORKSPACE_ROOT_UNAUTHORIZED':
+      return '工作区目录未授权、已过期或未绑定到当前会话，已 fail-closed 拦截。'
+    case 'WORKSPACE_PATH_OUT_OF_BOUNDS':
+      return '路径超出已授权工作区边界（禁止绝对路径或 .. 越界），已安全拦截。'
+    case 'WORKSPACE_READ_ONLY':
+      return '当前工作区仅授权只读访问，禁止写入或修改文件。'
+    case 'INVALID_WORKSPACE_ORIGIN':
+      return '工作区来源元数据无效（本地授权节点与远端来源不可混淆）。'
     case 'CLOUD_CONNECTOR_NOT_ENABLED':
       return rawMessage || '当前中央服务器尚未启用云端连接器 API，请确认服务端版本后再试。'
     case 'CONNECTOR_AUTH_FAILED':
@@ -1084,6 +1214,7 @@ export async function postHubMessage(
     readonly text: string
     readonly replyToMessageId?: string
     readonly mentions?: readonly BotRouteTuple[]
+    readonly attachmentIds?: readonly string[]
     readonly idempotencyKey?: string
   }
 ): Promise<{
@@ -1106,8 +1237,154 @@ export async function postHubMessage(
         text: input.text,
         ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
         ...(input.mentions && input.mentions.length > 0 ? { mentions: input.mentions } : {}),
+        ...(input.attachmentIds && input.attachmentIds.length > 0
+          ? { attachmentIds: input.attachmentIds }
+          : {}),
         idempotencyKey: idem
       })
+    }
+  )
+}
+
+export async function uploadHubAttachment(
+  auth: HubAuthParams,
+  conversationId: string,
+  input: {
+    readonly name: string
+    readonly mimeType: string
+    readonly dataBase64: string
+    readonly width?: number
+    readonly height?: number
+    readonly origin?: WorkspaceOriginMetadata
+    readonly idempotencyKey?: string
+  }
+): Promise<{ ok: boolean; deduplicated: boolean; attachment: HubAttachmentSummary }> {
+  const idem = input.idempotencyKey ?? createIdempotencyKey('att')
+  return requestJson<{ ok: boolean; deduplicated: boolean; attachment: HubAttachmentSummary }>(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/attachments`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': idem,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({
+        name: input.name,
+        mimeType: input.mimeType,
+        dataBase64: input.dataBase64,
+        ...(typeof input.width === 'number' ? { width: input.width } : {}),
+        ...(typeof input.height === 'number' ? { height: input.height } : {}),
+        ...(input.origin ? { origin: input.origin } : {}),
+        idempotencyKey: idem
+      })
+    }
+  )
+}
+
+export async function fetchHubAttachment(
+  auth: HubAuthParams,
+  conversationId: string,
+  attachmentId: string
+): Promise<HubAttachmentView> {
+  const res = await requestJson<{ ok: boolean; attachment: HubAttachmentView }>(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return res.attachment
+}
+
+/**
+ * Fetches raw attachment binary via Authorization header (NEVER URL query token)
+ * and returns a Blob for safe objectURL rendering / download.
+ */
+export async function fetchHubAttachmentBlob(
+  auth: HubAuthParams,
+  conversationId: string,
+  attachmentId: string
+): Promise<{ blob: Blob; contentType: string }> {
+  let response: Response
+  try {
+    response = await fetch(
+      `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}?download=1`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${auth.accessToken}`,
+          'X-Client-Version': WEB_HUB_CLIENT_VERSION
+        }
+      }
+    )
+  } catch (err) {
+    throw new HubClientError(
+      0,
+      'NETWORK_ERROR',
+      err instanceof Error ? err.message : 'Network error'
+    )
+  }
+  if (!response.ok) {
+    const raw = await response.text().catch(() => '')
+    let code = `HTTP_${response.status}`
+    let message = response.statusText || 'Attachment download failed'
+    try {
+      const parsed = JSON.parse(raw) as { error?: { code?: string; message?: string }; code?: string; message?: string }
+      code = parsed.error?.code ?? parsed.code ?? code
+      message = parsed.error?.message ?? parsed.message ?? message
+    } catch {
+      /* keep fallback */
+    }
+    throw new HubClientError(response.status, code, message)
+  }
+  const contentType = response.headers.get('content-type') || 'application/octet-stream'
+  const blob = await response.blob()
+  return { blob, contentType }
+}
+
+export async function fetchConversationWorkspaces(
+  auth: HubAuthParams,
+  conversationId: string
+): Promise<ConversationWorkspacesView> {
+  return requestJson<ConversationWorkspacesView>(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/workspaces`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+}
+
+export async function authorizeHubWorkspaceOp(
+  auth: HubAuthParams,
+  conversationId: string,
+  workspaceId: string,
+  input: {
+    readonly op: 'list' | 'read' | 'search' | 'write' | 'patch'
+    readonly relativePath?: string
+    readonly origin?: WorkspaceOriginMetadata
+  }
+): Promise<WorkspaceOpAuthorizationResult> {
+  return requestJson<WorkspaceOpAuthorizationResult>(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/workspaces/${encodeURIComponent(workspaceId)}/authorize-op`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify(input)
     }
   )
 }
@@ -1983,6 +2260,7 @@ export async function executeHubConnectorRun(
     readonly requestId?: string
     readonly messageId?: string
     readonly replyToMessageId?: string
+    readonly attachmentIds?: readonly string[]
     readonly isolatedRun?: boolean
   }
 ): Promise<HubConnectorRunResult> {
@@ -2000,6 +2278,28 @@ export async function executeHubConnectorRun(
     body: JSON.stringify({
       action: 'execute',
       ...input
+    })
+  })
+}
+
+export async function cancelHubConnectorRun(
+  auth: HubAuthParams,
+  requestId: string
+): Promise<{ ok: boolean; accepted: boolean; cancelled: boolean; alreadyFinished: boolean }> {
+  const normalized = normalizeServerUrl(auth.endpointUrl)
+  if (!normalized.ok) {
+    throw new HubClientError(400, 'INVALID_SERVER_URL', normalized.error)
+  }
+  return requestJson(`${normalized.endpointUrl}/api/hub/v1/connector-runs`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      ...buildReplayHeaders(auth.clockOffsetMs)
+    },
+    body: JSON.stringify({
+      action: 'cancel',
+      requestId
     })
   })
 }

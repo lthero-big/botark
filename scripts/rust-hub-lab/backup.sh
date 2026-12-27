@@ -51,6 +51,26 @@ for fname in "${STATE_FILES[@]}"; do
   fi
 done
 
+ATT_COUNT=0
+if [[ -d "${DATA_DIR}/attachments" ]]; then
+  while IFS= read -r -d '' att_file; do
+    base="$(basename "$att_file")"
+    if [[ ! "$base" =~ ^att_[a-f0-9]{16,32}\.bin\.enc$ ]]; then
+      echo "[rust-backup] FATAL: refusing to archive unexpected attachment entry: $att_file" >&2
+      exit 1
+    fi
+    if ! grep -q '"format"[[:space:]]*:[[:space:]]*"botark-hub-att-v1"' "$att_file" || ! grep -q '"cipher"[[:space:]]*:[[:space:]]*"AES-256-GCM"' "$att_file"; then
+      echo "[rust-backup] FATAL: refusing to archive unencrypted attachment blob: $att_file" >&2
+      exit 1
+    fi
+    mkdir -p "${STAGE_DIR}/attachments"
+    chmod 0700 "${STAGE_DIR}/attachments"
+    cp -p "$att_file" "${STAGE_DIR}/attachments/${base}"
+    chmod 0600 "${STAGE_DIR}/attachments/${base}"
+    ATT_COUNT=$((ATT_COUNT + 1))
+  done < <(find "${DATA_DIR}/attachments" -maxdepth 1 -type f -print0)
+fi
+
 if [[ "$FOUND_COUNT" -eq 0 ]]; then
   echo "[rust-backup] ERROR: no encrypted state files found in $DATA_DIR" >&2
   exit 1
@@ -66,4 +86,4 @@ chmod 0600 "$ARCHIVE"
 (cd "$BACKUP_DIR" && sha256sum "$(basename "$ARCHIVE")" > "$(basename "$CHECKSUM")")
 chmod 0600 "$CHECKSUM"
 
-echo "[rust-backup] OK archive=${ARCHIVE} files=${FOUND_COUNT} sha256=$(awk '{print $1}' "$CHECKSUM")"
+echo "[rust-backup] OK archive=${ARCHIVE} files=${FOUND_COUNT} attachments=${ATT_COUNT} sha256=$(awk '{print $1}' "$CHECKSUM")"

@@ -58,10 +58,12 @@ while IFS= read -r entry; do
   clean="${entry#./}"
   [[ -z "$clean" || "$clean" == "." ]] && continue
   case "$clean" in
-    event-log.json|content-slots.json|security-state.json|users-state.json|connectors-vault.json) ;;
+    event-log.json|content-slots.json|security-state.json|users-state.json|connectors-vault.json|attachments|attachments/) ;;
     *)
-      echo "[rust-restore] FATAL: unexpected archive entry rejected: $entry" >&2
-      exit 1
+      if [[ ! "$clean" =~ ^attachments/att_[a-f0-9]{16,32}\.bin\.enc$ ]]; then
+        echo "[rust-restore] FATAL: unexpected archive entry rejected: $entry" >&2
+        exit 1
+      fi
       ;;
   esac
 done < <(tar -tzf "$ARCHIVE")
@@ -82,6 +84,24 @@ for fname in event-log.json content-slots.json security-state.json users-state.j
     RESTORED_COUNT=$((RESTORED_COUNT + 1))
   fi
 done
+
+RESTORED_ATT_COUNT=0
+if [[ -d "${TARGET_DIR}/attachments" ]]; then
+  chmod 0700 "${TARGET_DIR}/attachments"
+  while IFS= read -r -d '' att_file; do
+    base="$(basename "$att_file")"
+    if [[ ! "$base" =~ ^att_[a-f0-9]{16,32}\.bin\.enc$ ]]; then
+      echo "[rust-restore] FATAL: unexpected restored attachment entry: $att_file" >&2
+      exit 1
+    fi
+    chmod 0600 "$att_file"
+    if ! grep -q '"format"[[:space:]]*:[[:space:]]*"botark-hub-att-v1"' "$att_file" || ! grep -q '"cipher"[[:space:]]*:[[:space:]]*"AES-256-GCM"' "$att_file"; then
+      echo "[rust-restore] FATAL: restored attachment missing AES-256-GCM envelope: ${base}" >&2
+      exit 1
+    fi
+    RESTORED_ATT_COUNT=$((RESTORED_ATT_COUNT + 1))
+  done < <(find "${TARGET_DIR}/attachments" -maxdepth 1 -type f -print0)
+fi
 
 if [[ "$RESTORED_COUNT" -eq 0 ]]; then
   echo "[rust-restore] FATAL: archive contained zero valid encrypted state files" >&2
