@@ -55,6 +55,10 @@ struct Cli {
     #[arg(long)]
     web_dist: Option<PathBuf>,
 
+    /// Controlled canonical public origin (e.g. https://bots.example.test) for message permalinks
+    #[arg(long)]
+    public_origin: Option<String>,
+
     /// Storage backend: encrypted-files (default) | sqlite
     #[arg(long)]
     storage_backend: Option<String>,
@@ -109,6 +113,8 @@ enum Commands {
         data_dir: Option<PathBuf>,
         #[arg(long)]
         web_dist: Option<PathBuf>,
+        #[arg(long)]
+        public_origin: Option<String>,
         #[arg(long)]
         storage_backend: Option<String>,
     },
@@ -342,6 +348,7 @@ async fn main() {
             web_port,
             data_dir,
             web_dist,
+            public_origin,
             storage_backend,
         }) => {
             run_serve(
@@ -351,6 +358,7 @@ async fn main() {
                 web_port,
                 data_dir,
                 web_dist,
+                public_origin,
                 storage_backend,
                 policy,
                 cli.trust_proxy,
@@ -366,6 +374,7 @@ async fn main() {
                 cli.web_port,
                 cli.data_dir,
                 cli.web_dist,
+                cli.public_origin,
                 cli.storage_backend,
                 policy,
                 cli.trust_proxy,
@@ -384,6 +393,7 @@ async fn run_serve(
     proxy_port_arg: Option<u16>,
     data_dir_arg: Option<PathBuf>,
     web_dist_arg: Option<PathBuf>,
+    public_origin_arg: Option<String>,
     storage_backend_arg: Option<String>,
     bind_policy: BindPolicy,
     trust_proxy: bool,
@@ -443,6 +453,8 @@ async fn run_serve(
         .unwrap_or_else(|| PathBuf::from("./botark-rust-hub-data"));
     let web_dist_dir = web_dist_arg
         .or_else(|| env_or(&file_env, "BOTARK_WEB_DIST").map(PathBuf::from));
+    let public_origin = public_origin_arg
+        .or_else(|| env_or(&file_env, "BOTARK_HUB_PUBLIC_ORIGIN"));
     let backend_kind = storage_backend_arg
         .or_else(|| env_or(&file_env, "BOTARK_HUB_STORAGE_BACKEND"))
         .unwrap_or_else(|| "encrypted-files".to_string());
@@ -538,6 +550,7 @@ async fn run_serve(
         allow_synthetic_relay: env_or(&file_env, "BOTARK_HUB_ALLOW_SYNTHETIC_RELAY").as_deref()
             == Some("true"),
         allowed_origins,
+        public_origin,
         web_dist_dir,
         oauth,
         ..HubConfig::default()

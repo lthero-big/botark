@@ -820,6 +820,7 @@ mod tests {
             },
             external_ref: None,
             attachments: vec![],
+            references: vec![],
         };
 
         let res = render_whitelisted_export(&conv, &[msg], ExportFormat::Json, 1_700_000_000_000, 2048);
