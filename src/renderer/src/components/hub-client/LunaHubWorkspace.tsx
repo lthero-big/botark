@@ -18,6 +18,7 @@ import {
   WifiOff,
   X
 } from 'lucide-react'
+import { resolveConversationSurface } from '@shared/hub/friendCollab'
 import type { BotRouteTuple, ConversationKind } from '@shared/hub/types'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { GrokBotMark } from '@/components/ui/GrokBotMark'
@@ -126,7 +127,14 @@ export function LunaHubWorkspace({
     const list = activeScope?.previews ?? []
     const q = inboxQuery.trim().toLowerCase()
     return list.filter((p) => {
-      if (inboxFilter !== 'all' && p.kind !== inboxFilter) return false
+      const surface = resolveConversationSurface(p.kind, p.surface)
+      // Ordinary inbox tabs (`all`/`dm`/`group`) NEVER display internal_collab/delegation clutter.
+      if (inboxFilter === 'delegation') {
+        if (surface !== 'internal_collab') return false
+      } else {
+        if (surface !== 'inbox') return false
+        if (inboxFilter !== 'all' && p.kind !== inboxFilter) return false
+      }
       if (!q) return true
       return (
         p.title.toLowerCase().includes(q) ||

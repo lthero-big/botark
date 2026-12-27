@@ -2,6 +2,7 @@ import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useMemo, useRef, useState, type DragEvent } from 'react'
 import { AlertTriangle, ChevronRight, FolderInput, MoreHorizontal, Palette, Pencil, Pin, PinOff, Plus, SlidersHorizontal, Sparkles, Trash2, Users, UsersRound } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
+import { resolveConversationSurface } from '@shared/hub/friendCollab'
 import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
@@ -696,6 +697,9 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
     void hubConvPrefsVersion
     const list = hubScope?.previews ?? []
     return list
+      // RHEA-680 / RHEA-686: Strictly keep internal_collab & legacy delegation sessions
+      // out of the ordinary inbox list (both Rust 18852 and legacy TS 18842 Hub).
+      .filter((p) => resolveConversationSurface(p.kind, p.surface) === 'inbox')
       .filter((p) => !isHubConversationDeleted(hubScopeKey, p.conversationId))
       .map((p) => {
         const fullConv = hubScope?.conversationsById[p.conversationId]
