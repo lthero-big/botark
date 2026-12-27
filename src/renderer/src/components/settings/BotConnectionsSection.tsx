@@ -12,6 +12,7 @@ import { OrcaAccountsSettingsPanel } from '@/components/orca/OrcaAccountsSetting
 import { TodayAccountsSettingsPanel } from '@/components/today/TodayAccountsSettingsPanel'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
+import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { Select } from '@/components/ui/Select'
 import { StatusBadge } from '@/components/ui/Status'
@@ -34,6 +35,8 @@ import {
 } from './PlatformAccountsSection'
 import {
   PLATFORM_SETTINGS_ENTRIES,
+  formatPlatformCapabilityTag,
+  formatSessionGroupName,
   isPlatformSettingsTab,
   platformSettingsEntryForTab
 } from './settingsTabs'
@@ -120,7 +123,9 @@ export function BotConnectionsSection({
 
   const platformCards = (
     <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-3">
-      {platformEntries.map((platform) => (
+      {platformEntries.map((platform) => {
+        const capTag = formatPlatformCapabilityTag(platform.id)
+        return (
         <button
           key={platform.id}
           type="button"
@@ -141,14 +146,26 @@ export function BotConnectionsSection({
               <span className="block truncate text-[13.5px] font-semibold tracking-tight text-ink">
                 {PLATFORM_LABELS[platform.id]}
               </span>
-              <span className="block truncate text-[11px] text-ink-muted">{tr(platform.desc)}</span>
+              <span className="mt-0.5 inline-flex items-center gap-1 text-[10.5px] text-ink-muted">
+                <span
+                  className={cn(
+                    'rounded px-1 py-0.2 text-[10px]',
+                    capTag.tone === 'accent'
+                      ? 'bg-accent-50 text-accent-700'
+                      : 'bg-sunken text-ink-secondary'
+                  )}
+                >
+                  {capTag.label}
+                </span>
+              </span>
             </div>
           </div>
           <span className="shrink-0 rounded-full bg-sunken px-2 py-0.5 font-mono text-[11px] font-medium text-ink-secondary tabular-nums">
             {platform.onlineCount}/{platform.accounts.length}
           </span>
         </button>
-      ))}
+        )
+      })}
     </div>
   )
 
@@ -356,6 +373,11 @@ export function BotConnectionsSection({
                                 </span>
                               )}
                               <span
+                                title={
+                                  isSharedMode
+                                    ? desktopCopy('协作空间权限：同空间 Bot 可按授权互问', 'Collaboration space: authorized bots can consult each other')
+                                    : desktopCopy('协作空间权限：账号独立隔离', 'Collaboration space: isolated account')
+                                }
                                 className={cn(
                                   'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium',
                                   isSharedMode
@@ -365,7 +387,7 @@ export function BotConnectionsSection({
                               >
                                 {isSharedMode ? <Users className="size-2.5" aria-hidden /> : <Lock className="size-2.5" aria-hidden />}
                                 {isSharedMode
-                                  ? desktopCopy('共享协作空间', 'Shared workspace')
+                                  ? desktopCopy('共享协作空间', 'Shared space')
                                   : desktopCopy('隔离账号', 'Isolated account')}
                               </span>
                               {acc && <StatusBadge status={acc.status} />}
@@ -377,15 +399,11 @@ export function BotConnectionsSection({
                             </div>
                             <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-ink-muted">
                               <span className="font-medium text-ink-secondary">{identity.accountAlias}</span>
-                              <span>·</span>
-                              <span className="font-mono text-[11px]">
-                                {acc?.handle || dotMeta?.handle || PLATFORM_LABELS[bot.platformId]}
-                              </span>
                               {identity.showHubBadge && (
                                 <>
                                   <span>·</span>
-                                  <span className="rounded bg-sunken px-1.5 py-0.2 font-mono text-[10.5px] text-ink-secondary">
-                                    Hub: {identity.hubLabel}
+                                  <span className="rounded bg-sunken px-1.5 py-0.2 text-[10.5px] text-ink-secondary">
+                                    {desktopCopy('服务器：{0}', 'Server: {0}', [identity.hubLabel])}
                                   </span>
                                 </>
                               )}
@@ -406,9 +424,13 @@ export function BotConnectionsSection({
                               variant="pill"
                               value={bot.groupId}
                               onValueChange={(next) => moveBotToGroup(bot.id, next)}
-                              title={tr('Change group')}
-                              className="max-w-32"
-                              options={groups.map((g) => ({ value: g.id, label: g.name }))}
+                              aria-label={desktopCopy('会话分组（仅本设备侧栏）', 'Session group (this device)')}
+                              title={desktopCopy('会话分组（仅本设备侧栏）', 'Session group (this device)')}
+                              className="max-w-36"
+                              options={groups.map((g) => ({
+                                value: g.id,
+                                label: formatSessionGroupName(g.name)
+                              }))}
                             />
                           )}
                           <Button
@@ -483,23 +505,20 @@ export function BotConnectionsSection({
             </div>
           </div>
 
-          {/* AC-8A Account Identity Alias & Collaboration Isolation Matrix */}
+          {/* AC-8A Account Identity Alias, Server Ownership & Collaboration Space Matrix (collapsed by default to reduce raw ID noise) */}
           {allAccountList.length > 0 && (
-            <div className="flex flex-col gap-2.5" data-settings-section="account-identity-isolation">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-[13px] font-semibold text-ink-secondary">
-                  {desktopCopy('多账号身份别名与隔离边界', 'Account aliases & isolation boundaries')}
-                </h3>
-                <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
-                  <ShieldCheck className="size-3.5 text-status-online-ink" aria-hidden />
-                  {desktopCopy(
-                    '按 (hubId, providerId, accountId, botId) 路由，绝不按重名合并凭据或私有记忆',
-                    'Routed by 4-tuple (hubId, providerId, accountId, botId); credentials and memory remain isolated'
-                  )}
-                </span>
-              </div>
-              <div className="overflow-hidden rounded-2xl border border-line bg-surface shadow-soft">
-                <ul className="divide-y divide-line">
+            <CollapsibleSection
+              id="settings:account-identity-isolation"
+              defaultOpen={false}
+              dataAttributes={{ 'data-settings-section': 'account-identity-isolation' }}
+              title={desktopCopy('高级：账号别名、所属服务器与协作空间', 'Advanced: Account aliases, server & collaboration space')}
+              subtitle={desktopCopy(
+                '区分会话分组（侧栏展示）、协作空间（跨号授权）与所属服务器/节点；技术 ID 默认折叠。',
+                'Separate sidebar groups, collaboration permissions, and server/node ownership; technical IDs stay tucked away.'
+              )}
+              leading={<ShieldCheck className="size-4 text-status-online-ink" aria-hidden />}
+            >
+              <ul className="divide-y divide-line">
                   {allAccountList.map((account) => {
                     const meta = identityEntries[account.id] ?? DEFAULT_ACCOUNT_IDENTITY_META
                     const resolvedAlias = resolveAccountAlias(account, meta, account.id)
@@ -523,11 +542,11 @@ export function BotConnectionsSection({
                               />
                             )}
                             <span className="text-[13.5px] font-medium text-ink">{resolvedAlias}</span>
-                            <span className="rounded bg-sunken px-1.5 py-0.2 font-mono text-[10.5px] text-ink-muted">
-                              {account.id}
+                            <span className="rounded bg-sunken px-1.5 py-0.2 text-[10.5px] text-ink-secondary">
+                              {desktopCopy('服务器：{0}', 'Server: {0}', [hubDisplay.hubLabel])}
                             </span>
-                            <span className="rounded bg-sunken px-1.5 py-0.2 font-mono text-[10.5px] text-ink-secondary">
-                              Hub: {hubDisplay.hubLabel}
+                            <span className="rounded bg-sunken px-1.5 py-0.2 font-mono text-[10px] text-ink-faint">
+                              {account.id}
                             </span>
                           </div>
                           <p className="mt-0.5 truncate text-[11.5px] text-ink-muted">
@@ -540,15 +559,15 @@ export function BotConnectionsSection({
                           <input
                             type="text"
                             aria-label={desktopCopy('{0} 账号别名', 'Alias for {0}', [account.displayName || account.id])}
-                            placeholder={desktopCopy('自定义账号别名…', 'Custom alias…')}
+                            placeholder={desktopCopy('账号别名…', 'Account alias…')}
                             value={meta.alias ?? ''}
                             onChange={(e) => updateAccountIdentity(account.id, { alias: e.target.value })}
-                            className="h-7 w-36 rounded-lg border border-line bg-canvas px-2 text-[12px] text-ink outline-none placeholder:text-ink-muted focus:border-accent-600"
+                            className="h-7 w-32 rounded-lg border border-line bg-canvas px-2 text-[12px] text-ink outline-none placeholder:text-ink-muted focus:border-accent-600"
                           />
                           <input
                             type="text"
-                            aria-label={desktopCopy('{0} Hub 标识', 'Hub label for {0}', [account.displayName || account.id])}
-                            placeholder="Hub ID / Label"
+                            aria-label={desktopCopy('{0} 所属服务器或节点名称', 'Server / node label for {0}', [account.displayName || account.id])}
+                            placeholder={desktopCopy('所属服务器…', 'Server / node…')}
                             value={meta.hubLabel ?? ''}
                             onChange={(e) =>
                               updateAccountIdentity(account.id, {
@@ -567,19 +586,18 @@ export function BotConnectionsSection({
                                 collaborationMode: next as AccountCollaborationMode
                               })
                             }
-                            aria-label={desktopCopy('{0} 协作模式', 'Collaboration mode for {0}', [account.displayName || account.id])}
+                            aria-label={desktopCopy('{0} 协作空间权限', 'Collaboration space for {0}', [account.displayName || account.id])}
                             options={[
                               { value: 'isolated_account', label: desktopCopy('隔离账号', 'Isolated account') },
-                              { value: 'shared_workspace', label: desktopCopy('共享协作空间', 'Shared workspace') }
+                              { value: 'shared_workspace', label: desktopCopy('共享协作空间', 'Shared space') }
                             ]}
                           />
                         </div>
                       </li>
                     )
                   })}
-                </ul>
-              </div>
-            </div>
+              </ul>
+            </CollapsibleSection>
           )}
         </>
       ) : (

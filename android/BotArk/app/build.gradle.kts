@@ -173,6 +173,9 @@ dependencies {
     // Encrypted Local Keystore Vault
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
+    // Chrome Custom Tabs for optional PKCE OAuth
+    implementation("androidx.browser:browser:1.8.0")
+
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

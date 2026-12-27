@@ -64,6 +64,8 @@ import com.qybaihe.botark.viewmodel.BotArkUiState
 fun SyncSettingsScreen(
     expandHub: Boolean,
     state: BotArkUiState,
+    pendingOAuthCallbackUri: String? = null,
+    onConsumeOAuthCallback: () -> Unit = {},
     onReconnect: () -> Unit,
     onUnpair: () -> Unit,
     onOpenAddHermes: () -> Unit,
@@ -136,7 +138,11 @@ fun SyncSettingsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 92.dp)
         ) {
-            HubPanel(initiallyExpanded = expandHub)
+            HubPanel(
+                initiallyExpanded = expandHub,
+                pendingOAuthCallbackUri = pendingOAuthCallbackUri,
+                onConsumeOAuthCallback = onConsumeOAuthCallback
+            )
             UpdatePanel()
             ReadingSettings(state)
             state.pairedDesktop?.let { desktop ->

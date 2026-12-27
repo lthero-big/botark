@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { testDoc, findAll } from '@/components/chat/_stage4aTestDom'
+import { testDoc, findAll, findByTestId } from '@/components/chat/_stage4aTestDom'
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -484,11 +484,13 @@ describe('RHEA-654 Unified Workspace & AC-7 Zero-Regression Verification', () =>
     expect(drawerContainer.textContent).toContain('Bot 通讯录与委派')
     expect(drawerContainer.textContent).toContain('可发现 Bot 好友网络')
 
-    // SettingsView hosts unified Server & Sync without legacy Mobile Sync or Peer Sync nav items
+    // SettingsView hosts unified 5-category functional nav + scope banner without legacy Mobile Sync or Peer Sync nav items
     useBotStore.setState({ settingsOpen: true, settingsTab: 'server-connection' })
     const settingsContainer = mount(createElement(SettingsView))
-    expect(settingsContainer.textContent).toContain('服务器与同步')
-    expect(settingsContainer.textContent).toContain('统一中央服务器同步（唯一跨端同步机制）')
+    expect(findByTestId(settingsContainer, 'settings-functional-nav')).toBeDefined()
+    expect(findByTestId(settingsContainer, 'settings-scope-banner')).toBeDefined()
+    expect(findByTestId(settingsContainer, 'settings-nav-server-sync')).toBeDefined()
+    expect(findByTestId(settingsContainer, 'settings-nav-directory-collab')).toBeDefined()
     expect(settingsContainer.textContent).not.toContain('Mobile Sync')
     expect(settingsContainer.textContent).not.toContain('Peer Sync')
   })
