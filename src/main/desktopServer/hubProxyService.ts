@@ -26,6 +26,34 @@ interface TrackedInFlightRequest {
   readonly controller: AbortController
 }
 
+interface CachedClockOffset {
+  readonly endpointUrl: string
+  readonly offsetMs: number
+  readonly updatedAtMs: number
+}
+
+const MAX_CLOCK_OFFSET_MS = 5 * 60_000
+const CLOCK_OFFSET_TTL_MS = 5 * 60_000
+
+function extractTrustedServerTimeMs(hubId: string, body: Record<string, unknown>): number | null {
+  const topHubId = typeof body['hubId'] === 'string' ? body['hubId'].trim() : ''
+  if (topHubId && topHubId !== hubId) return null
+  const handshake =
+    body['handshake'] && typeof body['handshake'] === 'object' && !Array.isArray(body['handshake'])
+      ? (body['handshake'] as Record<string, unknown>)
+      : undefined
+  const handshakeHubId = typeof handshake?.['hubId'] === 'string' ? handshake['hubId'].trim() : ''
+  if (handshakeHubId && handshakeHubId !== hubId) return null
+  const raw =
+    typeof body['serverTimeMs'] === 'number'
+      ? body['serverTimeMs']
+      : typeof handshake?.['serverTimeMs'] === 'number'
+        ? handshake['serverTimeMs']
+        : undefined
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null
+  return raw
+}
+
 function extractErrorEnvelope(
   statusCode: number,
   body: Record<string, unknown>
@@ -72,6 +100,7 @@ export class DesktopHubProxyService {
   private readonly store: DesktopServerProfileStore
   private readonly now: () => number
   private readonly inFlight = new Set<TrackedInFlightRequest>()
+  private readonly clockOffsets = new Map<string, CachedClockOffset>()
 
   constructor(options: {
     readonly store: DesktopServerProfileStore
@@ -79,6 +108,81 @@ export class DesktopHubProxyService {
   }) {
     this.store = options.store
     this.now = options.now ?? Date.now
+  }
+
+  getClockOffsetMs(hubId: string): number {
+    const cleanHubId = hubId.trim()
+    if (!cleanHubId) return 0
+    const profile = this.store.getProfile(cleanHubId)
+    const entry = this.clockOffsets.get(cleanHubId)
+    if (!profile || !entry || entry.endpointUrl !== profile.endpointUrl) {
+      if (entry) this.clockOffsets.delete(cleanHubId)
+      return 0
+    }
+    const ageMs = this.now() - entry.updatedAtMs
+    if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > CLOCK_OFFSET_TTL_MS) {
+      this.clockOffsets.delete(cleanHubId)
+      return 0
+    }
+    return entry.offsetMs
+  }
+
+  private replayTimestampMs(hubId: string): number {
+    return Math.round(this.now() + this.getClockOffsetMs(hubId))
+  }
+
+  private recordClockOffsetFromBody(
+    hubId: string,
+    endpointUrl: string,
+    body: Record<string, unknown>
+  ): number | null {
+    const cleanHubId = hubId.trim()
+    const currentProfile = cleanHubId ? this.store.getProfile(cleanHubId) : undefined
+    if (!currentProfile || currentProfile.endpointUrl !== endpointUrl) {
+      if (cleanHubId) this.clockOffsets.delete(cleanHubId)
+      return null
+    }
+    const serverTimeMs = extractTrustedServerTimeMs(cleanHubId, body)
+    if (serverTimeMs === null) return null
+    const nowMs = this.now()
+    const offsetMs = Math.round(serverTimeMs - nowMs)
+    if (!Number.isFinite(offsetMs) || Math.abs(offsetMs) > MAX_CLOCK_OFFSET_MS) {
+      return null
+    }
+    this.clockOffsets.set(cleanHubId, {
+      endpointUrl,
+      offsetMs,
+      updatedAtMs: nowMs
+    })
+    return offsetMs
+  }
+
+  async syncClockOffset(
+    hubId: string,
+    signal?: AbortSignal,
+    expectedEndpoint?: string
+  ): Promise<number | null> {
+    const cleanHubId = hubId.trim()
+    const profile = cleanHubId ? this.store.getProfile(cleanHubId) : undefined
+    if (!profile || (expectedEndpoint !== undefined && profile.endpointUrl !== expectedEndpoint)) {
+      return null
+    }
+    const previous = this.clockOffsets.get(cleanHubId)
+    const res = await this.request(
+      {
+        hubId: cleanHubId,
+        method: 'GET',
+        path: '/api/hub/v1/health',
+        requireAuth: false
+      },
+      false,
+      profile.endpointUrl,
+      signal
+    )
+    if (!res.ok) return null
+    const updated = this.clockOffsets.get(cleanHubId)
+    if (!updated || updated === previous) return null
+    return updated.offsetMs
   }
 
   abortScope(input: DesktopServerAbortScopeInput = {}): number {
@@ -126,8 +230,13 @@ export class DesktopHubProxyService {
       item === provider || (item && typeof item === 'object' && item.enabled === true &&
         (item.id ?? item.provider) === provider)
     )) return authFailure('OAUTH_DISABLED')
-    return desktopOAuth(profile.endpointUrl, provider, signal, (exchange_code, app_code_verifier) =>
-      this.submitDesktopAuth(hubId, { kind: 'oauth/exchange', exchange_code, app_code_verifier }, profile.endpointUrl, signal)
+    return desktopOAuth(
+      profile.endpointUrl,
+      provider,
+      signal,
+      (exchange_code, app_code_verifier) =>
+        this.submitDesktopAuth(hubId, { kind: 'oauth/exchange', exchange_code, app_code_verifier }, profile.endpointUrl, signal),
+      { allowIsolatedLoopback: profile.allowIsolatedLoopback === true }
     )
   }
 
@@ -136,21 +245,37 @@ export class DesktopHubProxyService {
       return authFailure('safe_storage_unavailable')
     }
     const { kind, ...fields } = action
-    const response = await this.request({
-      hubId,
-      method: 'POST',
-      path: '/api/hub/v1/auth/' + kind,
-      accountId: action.kind === 'logout' ? action.accountId : undefined,
-      requireAuth: kind === 'logout',
-      headers: {
-        'content-type': 'application/json',
-        'x-hub-timestamp': String(this.now()),
-        'x-hub-nonce': 'hubn_' + randomBytes(16).toString('hex')
-      },
-      body: kind === 'logout' ? {} : kind === 'oauth/exchange' ? {
-        ...fields, platform: process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'windows' : 'linux'
-      } : fields
-    }, true, expectedEndpoint, signal)
+    const sendAttempt = (): Promise<DesktopHubProxyResponse> =>
+      this.request({
+        hubId,
+        method: 'POST',
+        path: '/api/hub/v1/auth/' + kind,
+        accountId: action.kind === 'logout' ? action.accountId : undefined,
+        requireAuth: kind === 'logout',
+        headers: {
+          'content-type': 'application/json',
+          'x-hub-timestamp': String(this.replayTimestampMs(hubId)),
+          'x-hub-nonce': 'hubn_' + randomBytes(16).toString('hex')
+        },
+        body: kind === 'logout' ? {} : kind === 'oauth/exchange' ? {
+          ...fields, platform: process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'windows' : 'linux'
+        } : fields
+      }, true, expectedEndpoint, signal)
+
+    let response = await sendAttempt()
+    // Never auto-retry potentially single-use OAuth exchange or invite register actions.
+    if (
+      !response.ok &&
+      response.statusCode === 401 &&
+      response.errorCode === 'REPLAY_DETECTED' &&
+      kind !== 'oauth/exchange' &&
+      kind !== 'register'
+    ) {
+      const synced = await this.syncClockOffset(hubId, signal, expectedEndpoint)
+      if (synced !== null) {
+        response = await sendAttempt()
+      }
+    }
     if (!response.ok) return authFailure(response.errorCode)
     if (kind === 'oauth/exchange') {
       const device = response.data?.device as Record<string, unknown>
@@ -331,6 +456,8 @@ export class DesktopHubProxyService {
         }
       }
 
+      this.recordClockOffsetFromBody(hubId, profile.endpointUrl, response.body)
+
       // Intercept auth responses (`/pairing/complete`, `/auth/login`): store raw tokens directly
       // into `safeStorage` inside main process and NEVER forward raw tokens back across IPC.
       // Fail closed (`invalid_auth_response`) if a 2xx auth response omits required token/device fields.
@@ -499,36 +626,62 @@ export class DesktopHubProxyService {
       }
     }
 
-    const nowMs = this.now()
-    const nonce = `hubn_${randomBytes(16).toString('hex')}`
     const path = input.useUserAuthEndpoint ? '/api/hub/v1/auth/refresh' : '/api/hub/v1/sessions/refresh'
-    const tracked = this.trackRequest(hubId, accountId)
+
+    const sendRefresh = async (): Promise<{
+      readonly nowMs: number
+      readonly response: Awaited<ReturnType<typeof sendSecureHubJsonRequest>>
+    }> => {
+      const nowMs = this.replayTimestampMs(hubId)
+      const nonce = `hubn_${randomBytes(16).toString('hex')}`
+      const tracked = this.trackRequest(hubId, accountId)
+      try {
+        const response = await sendSecureHubJsonRequest({
+          endpointUrl: profile.endpointUrl,
+          kind: profile.kind,
+          allowIsolatedLoopback: profile.allowIsolatedLoopback,
+          legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed,
+          trustedCertPinSha256: profile.trustedCertPinSha256,
+          path,
+          method: 'POST',
+          headers: {
+            'X-Hub-Timestamp': String(nowMs),
+            'X-Hub-Nonce': nonce
+          },
+          jsonBody: {
+            refreshToken: secret.refreshToken,
+            deviceId: secret.deviceId,
+            publicKeyFingerprint: secret.deviceKeyFingerprint
+          },
+          signal: tracked.controller.signal,
+          timeoutMs: input.timeoutMs
+        })
+        return { nowMs, response }
+      } finally {
+        tracked.release()
+      }
+    }
 
     try {
-      const response = await sendSecureHubJsonRequest({
-        endpointUrl: profile.endpointUrl,
-        kind: profile.kind,
-        allowIsolatedLoopback: profile.allowIsolatedLoopback,
-        legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed,
-        trustedCertPinSha256: profile.trustedCertPinSha256,
-        path,
-        method: 'POST',
-        headers: {
-          'X-Hub-Timestamp': String(nowMs),
-          'X-Hub-Nonce': nonce
-        },
-        jsonBody: {
-          refreshToken: secret.refreshToken,
-          deviceId: secret.deviceId,
-          publicKeyFingerprint: secret.deviceKeyFingerprint
-        },
-        signal: tracked.controller.signal,
-        timeoutMs: input.timeoutMs
-      })
+      let attempt = await sendRefresh()
+      if (attempt.response.statusCode === 401) {
+        const firstErr = extractErrorEnvelope(attempt.response.statusCode, attempt.response.body)
+        if (firstErr.code === 'REPLAY_DETECTED') {
+          const synced = await this.syncClockOffset(hubId, undefined, profile.endpointUrl)
+          if (synced !== null && this.store.getProfile(hubId)?.endpointUrl === profile.endpointUrl) {
+            attempt = await sendRefresh()
+          }
+        }
+      }
+      const { nowMs, response } = attempt
 
       if (response.statusCode < 200 || response.statusCode >= 300 || response.body['ok'] === false) {
         const err = extractErrorEnvelope(response.statusCode, response.body)
-        if (response.statusCode === 401 || err.code === 'DEVICE_REVOKED' || err.code === 'USER_DISABLED') {
+        if (
+          (response.statusCode === 401 && err.code !== 'REPLAY_DETECTED') ||
+          err.code === 'DEVICE_REVOKED' ||
+          err.code === 'USER_DISABLED'
+        ) {
           await this.store.clearSession({ hubId, accountId }, secret.sessionId)
         }
         return {
@@ -538,6 +691,8 @@ export class DesktopHubProxyService {
           errorMessage: err.message
         }
       }
+
+      this.recordClockOffsetFromBody(hubId, profile.endpointUrl, response.body)
 
       const nextAccessToken =
         typeof response.body['accessToken'] === 'string' ? response.body['accessToken'].trim() : ''
@@ -610,8 +765,6 @@ export class DesktopHubProxyService {
         errorCode: 'network_error',
         errorMessage: error instanceof Error ? error.message : String(error)
       }
-    } finally {
-      tracked.release()
     }
   }
 
@@ -659,27 +812,48 @@ export class DesktopHubProxyService {
       }
     }
 
-    const nowMs = this.now()
-    const nonce = `hubn_${randomBytes(16).toString('hex')}`
-    const tracked = this.trackRequest(hubId, accountId)
+    const sendTicket = async (): Promise<{
+      readonly nowMs: number
+      readonly response: Awaited<ReturnType<typeof sendSecureHubJsonRequest>>
+    }> => {
+      const nowMs = this.replayTimestampMs(hubId)
+      const nonce = `hubn_${randomBytes(16).toString('hex')}`
+      const tracked = this.trackRequest(hubId, accountId)
+      try {
+        const response = await sendSecureHubJsonRequest({
+          endpointUrl: profile.endpointUrl,
+          kind: profile.kind,
+          allowIsolatedLoopback: profile.allowIsolatedLoopback,
+          legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed,
+          trustedCertPinSha256: profile.trustedCertPinSha256,
+          path: '/api/hub/v1/ws/tickets',
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${secret.accessToken}`,
+            'X-Hub-Timestamp': String(nowMs),
+            'X-Hub-Nonce': nonce
+          },
+          jsonBody: {},
+          signal: tracked.controller.signal
+        })
+        return { nowMs, response }
+      } finally {
+        tracked.release()
+      }
+    }
 
     try {
-      const response = await sendSecureHubJsonRequest({
-        endpointUrl: profile.endpointUrl,
-        kind: profile.kind,
-        allowIsolatedLoopback: profile.allowIsolatedLoopback,
-        legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed,
-        trustedCertPinSha256: profile.trustedCertPinSha256,
-        path: '/api/hub/v1/ws/tickets',
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${secret.accessToken}`,
-          'X-Hub-Timestamp': String(nowMs),
-          'X-Hub-Nonce': nonce
-        },
-        jsonBody: {},
-        signal: tracked.controller.signal
-      })
+      let attempt = await sendTicket()
+      if (attempt.response.statusCode === 401) {
+        const firstErr = extractErrorEnvelope(attempt.response.statusCode, attempt.response.body)
+        if (firstErr.code === 'REPLAY_DETECTED') {
+          const synced = await this.syncClockOffset(hubId, undefined, profile.endpointUrl)
+          if (synced !== null && this.store.getProfile(hubId)?.endpointUrl === profile.endpointUrl) {
+            attempt = await sendTicket()
+          }
+        }
+      }
+      const { nowMs, response } = attempt
 
       if (response.statusCode < 200 || response.statusCode >= 300 || response.body['ok'] === false) {
         const err = extractErrorEnvelope(response.statusCode, response.body)
@@ -691,6 +865,8 @@ export class DesktopHubProxyService {
           errorMessage: err.message
         }
       }
+
+      this.recordClockOffsetFromBody(hubId, profile.endpointUrl, response.body)
 
       const ticketId = typeof response.body['ticketId'] === 'string' ? response.body['ticketId'] : ''
       const ticket = typeof response.body['ticket'] === 'string' ? response.body['ticket'] : ''
@@ -732,8 +908,6 @@ export class DesktopHubProxyService {
         errorCode: 'network_error',
         errorMessage: error instanceof Error ? error.message : String(error)
       }
-    } finally {
-      tracked.release()
     }
   }
 }

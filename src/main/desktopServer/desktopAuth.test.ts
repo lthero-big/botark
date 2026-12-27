@@ -340,3 +340,65 @@ it.each([{ mustChangePassword: true }, { hubId: 'unrelated' }, { user: { disable
   expect(await result).toMatchObject({ ok: false })
   expect(encrypted).not.toHaveBeenCalled()
 })
+
+it.each(['VERIFIED_EMAIL_REQUIRED', 'OAUTH_STATE_INVALID', 'RATE_LIMITED'])(
+  'preserves allowlisted callback and exchange error code %s',
+  async (code) => {
+    const { callback, result } = await begin()
+    callback.searchParams.delete('exchange_code')
+    callback.searchParams.set('auth_error', code)
+    await fetch(callback)
+    expect(await result).toEqual({ ok: false, errorCode: code })
+    expect(send).not.toHaveBeenCalled()
+
+    open.mockClear()
+    respond({ ok: false, code, message: 'mock-detail' }, 403)
+    const exchangeCase = await begin()
+    await fetch(exchangeCase.callback)
+    expect(await exchangeCase.result).toEqual({ ok: false, errorCode: code })
+  }
+)
+
+it('keeps desktopOAuth strictly https by default and limits isolated http exclusively to explicit loopback hosts', async () => {
+  const { desktopOAuth } = await import('./desktopAuth')
+  const exchange = vi.fn(async () => ({ ok: true as const }))
+
+  // Default (production): rejects loopback HTTP fail-closed
+  expect(await desktopOAuth('http://127.0.0.1:18852', 'github', controller.signal, exchange)).toEqual({
+    ok: false,
+    errorCode: 'AUTH_FAILED'
+  })
+  expect(await desktopOAuth('http://localhost:18852', 'github', controller.signal, exchange)).toEqual({
+    ok: false,
+    errorCode: 'AUTH_FAILED'
+  })
+
+  // Even with allowIsolatedLoopback: true, non-loopback HTTP & embedded credentials remain strictly rejected
+  for (const forbiddenOrigin of [
+    'http://192.168.1.152:18852',
+    'http://0.0.0.0:18852',
+    'http://hub.example.invalid',
+    'http://user:pass@127.0.0.1:18852'
+  ]) {
+    expect(
+      await desktopOAuth(forbiddenOrigin, 'github', controller.signal, exchange, {
+        allowIsolatedLoopback: true
+      })
+    ).toEqual({ ok: false, errorCode: 'AUTH_FAILED' })
+  }
+  expect(open).not.toHaveBeenCalled()
+
+  // With explicit allowIsolatedLoopback: true on 127.0.0.1, opens RFC 8252 loopback flow
+  const loopbackFlow = desktopOAuth('http://127.0.0.1:18852', 'github', controller.signal, exchange, {
+    allowIsolatedLoopback: true
+  })
+  await vi.waitFor(() => expect(open).toHaveBeenCalledOnce())
+  const start = new URL(open.mock.calls[0][0])
+  expect(start.origin + start.pathname).toBe('http://127.0.0.1:18852/api/hub/v1/auth/oauth/github/start')
+  const cb = new URL(start.searchParams.get('redirect_uri')!)
+  cb.searchParams.set('app_state', start.searchParams.get('app_state')!)
+  cb.searchParams.set('exchange_code', 'loopback-code')
+  await fetch(cb)
+  expect(await loopbackFlow).toEqual({ ok: true })
+  expect(exchange).toHaveBeenCalledOnce()
+})
