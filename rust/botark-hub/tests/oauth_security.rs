@@ -1705,3 +1705,98 @@ async fn pos_oauth_rhea710_cookie_dual_track_and_disabled_user_rejected() {
     // Ensure port field used cleanly
     assert!(srv.port > 0);
 }
+
+// ===========================================================================
+// 7. RHEA-748: Native clients (desktop/ios/android) MUST provide S256 appCodeChallenge
+// ===========================================================================
+
+#[tokio::test]
+async fn native_oauth_clients_require_pkce_app_code_challenge() {
+    let idp = SyntheticIdpProcess::spawn();
+    let srv =
+        TestHubServer::start(enabled_oauth_config(&idp.base_url, CookieRefreshMode::Disabled))
+            .await;
+
+    let native_cases = [
+        ("desktop", "http://127.0.0.1:49152/botark-oauth/callback"),
+        ("ios", "botark://auth/callback"),
+        ("android", "botark://auth/callback"),
+    ];
+
+    for (client_kind, redirect_uri) in native_cases {
+        // Omitted appCodeChallenge -> 400 OAUTH_PKCE_MISMATCH
+        let resp = srv
+            .http
+            .post(format!("{}/api/hub/v1/auth/oauth/google/start", srv.base_url))
+            .json(&json!({
+                "clientKind": client_kind,
+                "redirectUri": redirect_uri
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            400,
+            "{client_kind} without appCodeChallenge must be rejected with 400"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "OAUTH_PKCE_MISMATCH");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("appCodeChallenge (S256) is required for native clients"),
+            "unexpected error for {client_kind}: {body}"
+        );
+
+        // Blank/whitespace appCodeChallenge -> 400 OAUTH_PKCE_MISMATCH
+        let blank_resp = srv
+            .http
+            .post(format!("{}/api/hub/v1/auth/oauth/google/start", srv.base_url))
+            .json(&json!({
+                "clientKind": client_kind,
+                "redirectUri": redirect_uri,
+                "appCodeChallenge": "   "
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blank_resp.status().as_u16(), 400);
+        assert_eq!(
+            blank_resp.json::<Value>().await.unwrap()["code"],
+            "OAUTH_PKCE_MISMATCH"
+        );
+
+        // Supplying a valid S256 appCodeChallenge succeeds (200)
+        let verifier = format!("rhea748_valid_verifier_{client_kind}_0123456789ABCDEF");
+        let challenge = pkce_s256_challenge(&verifier);
+        let ok_resp = srv
+            .http
+            .post(format!("{}/api/hub/v1/auth/oauth/google/start", srv.base_url))
+            .json(&json!({
+                "clientKind": client_kind,
+                "redirectUri": redirect_uri,
+                "appCodeChallenge": challenge,
+                "appCodeChallengeMethod": "S256"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_resp.status().as_u16(),
+            200,
+            "{client_kind} with valid S256 appCodeChallenge must succeed"
+        );
+    }
+
+    // Web client continues to work without appCodeChallenge
+    let web_resp = srv
+        .http
+        .post(format!("{}/api/hub/v1/auth/oauth/google/start", srv.base_url))
+        .json(&json!({"clientKind": "web"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_resp.status().as_u16(), 200);
+}

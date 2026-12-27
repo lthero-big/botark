@@ -29,6 +29,9 @@ export interface InviteActivationViewProps {
   readonly className?: string
 }
 
+const MIN_PASSWORD_LENGTH = 10
+const MAX_PASSWORD_LENGTH = 128
+
 function formatExpirySummary(expiresAtMs: number): string {
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) return '有限期有效'
   const diffMs = expiresAtMs - Date.now()
@@ -115,8 +118,19 @@ export function InviteActivationView({
       setFormError(describeHubAuthError('unknown', '请输入有效的邮箱地址。'))
       return
     }
-    if (password.length < 8) {
-      setFormError(describeHubAuthError('unknown', '密码长度不能少于 8 位。'))
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      setFormError(
+        describeHubAuthError(
+          'unknown',
+          `密码长度不能少于 ${MIN_PASSWORD_LENGTH} 位（${MIN_PASSWORD_LENGTH}-${MAX_PASSWORD_LENGTH} 位）。`
+        )
+      )
+      return
+    }
+    if (password.length > MAX_PASSWORD_LENGTH) {
+      setFormError(
+        describeHubAuthError('unknown', `密码长度不能超过 ${MAX_PASSWORD_LENGTH} 位。`)
+      )
       return
     }
     if (password !== confirmPassword) {
@@ -310,17 +324,18 @@ export function InviteActivationView({
 
                     <label className="block space-y-1">
                       <span className="text-[12px] font-medium text-ink-secondary">
-                        设置密码（至少 8 位）
+                        设置密码（至少 {MIN_PASSWORD_LENGTH} 位）
                       </span>
                       <div className="relative flex items-center">
                         <input
                           type={showPassword ? 'text' : 'password'}
                           autoComplete="new-password"
                           required
-                          minLength={8}
+                          minLength={MIN_PASSWORD_LENGTH}
+                          maxLength={MAX_PASSWORD_LENGTH}
                           value={password}
                           onChange={(e) => setPassword(e.target.value)}
-                          placeholder="输入登录密码"
+                          placeholder="输入登录密码（10-128 位）"
                           data-testid="invite-password-input"
                           className={cn(AUTH_INPUT_CLASS, 'pr-9')}
                         />
@@ -345,7 +360,8 @@ export function InviteActivationView({
                         type={showPassword ? 'text' : 'password'}
                         autoComplete="new-password"
                         required
-                        minLength={8}
+                        minLength={MIN_PASSWORD_LENGTH}
+                        maxLength={MAX_PASSWORD_LENGTH}
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
                         placeholder="再次输入密码"

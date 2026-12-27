@@ -550,6 +550,8 @@ pub struct HubEngine {
     pub active_runs: RwLock<HashMap<String, ActiveRunEntry>>,
     pub connector_run_flights:
         std::sync::Mutex<connector_dedup::ConnectorRunFlightRegistry>,
+    pub(crate) invite_preview_limiter: std::sync::Mutex<RateLimiter>,
+    pub(crate) invite_preview_audit_throttle: std::sync::Mutex<HashMap<String, i64>>,
     pub collab_cancel_tokens: RwLock<HashMap<String, ActiveCollabRunHandle>>,
     pub inner: RwLock<HubInner>,
 }
@@ -668,6 +670,8 @@ impl HubEngine {
             upload_semaphore: Arc::new(Semaphore::new(upload_permits)),
             active_runs: RwLock::new(HashMap::new()),
             connector_run_flights: Default::default(),
+            invite_preview_limiter: std::sync::Mutex::new(RateLimiter::new(5, 60_000)),
+            invite_preview_audit_throttle: std::sync::Mutex::new(HashMap::new()),
             relay: Default::default(),
             friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry::new(),
             grok_routine,

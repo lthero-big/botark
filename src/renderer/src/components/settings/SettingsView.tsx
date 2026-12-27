@@ -84,11 +84,14 @@ export function SettingsView() {
   const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
   const hubSession = useHubConnectionStore((s) => s.getActiveSession())
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
-  const hasHubSession = Boolean(hubProfile?.hubId && hubSession && hubScope)
+  const passwordChangePending = Boolean(
+    hubSession?.mustChangePassword || hubSession?.user?.mustChangePassword
+  )
+  const hasHubSession = Boolean(hubProfile?.hubId && hubSession && hubScope && !passwordChangePending)
   const currentHubUser = hubScope?.authMe?.user ?? hubSession?.user ?? null
   const canViewAdmin = hasHubSession && isAdminRole(currentHubUser?.role)
   const activeAuthParams =
-    hubProfile && hubSession
+    hubProfile && hubSession && !passwordChangePending
       ? {
           endpointUrl: hubProfile.endpointUrl,
           accessToken: hubSession.accessToken,

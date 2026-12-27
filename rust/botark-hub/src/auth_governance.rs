@@ -388,14 +388,92 @@ impl HubEngine {
             }
         }
     }
-    pub fn preview_invite(&self, token: &str) -> HubResult<Value> {
-        let mut i = self.inner.write().unwrap();
-        let idx = self.checked_invite(&mut i, &json!({"inviteToken":token}), true)?;
-        let v = &i.users_state.invites[idx];
-        let oauth_providers = self.oauth_enabled_providers();
-        Ok(
-            json!({"ok":true,"valid":true,"status":"valid","role":v.role,"uses":v.uses,"maxUses":v.max_uses,"expiresAtMs":v.expires_at_ms,"oauthProviders":oauth_providers}),
-        )
+    fn should_record_preview_audit(&self, bucket_key: &str, now: i64) -> bool {
+        let mut guard = self.invite_preview_audit_throttle.lock().unwrap();
+        guard.retain(|_, ts| now - *ts < 60_000);
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        if guard.contains_key(bucket_key) {
+            return false;
+        }
+        guard.insert(bucket_key.to_string(), now);
+        true
+    }
+    pub fn preview_invite(&self, ip: &str, token: &str) -> HubResult<Value> {
+        let now = now_ms();
+        if let Err(e) = self.invite_preview_limiter.lock().unwrap().consume(ip, now) {
+            tracing::warn!(
+                ip = %ip,
+                reason_code = "RATE_LIMITED",
+                "Anonymous invite preview rate-limited"
+            );
+            if self.should_record_preview_audit(&format!("rl:{ip}"), now) {
+                if let Ok(mut i) = self.inner.try_write() {
+                    audit(
+                        &mut i,
+                        "rate_limited",
+                        DEFAULT_TENANT_ID,
+                        None,
+                        None,
+                        Some("RATE_LIMITED"),
+                    );
+                }
+            }
+            return Err(e);
+        }
+
+        let body = json!({"inviteToken": token});
+        let outcome = {
+            let i = self.inner.read().unwrap();
+            match invite_index(&i.users_state, &body, now, true) {
+                Ok(idx) => {
+                    let v = &i.users_state.invites[idx];
+                    let oauth_providers = self.oauth_enabled_providers();
+                    Ok(json!({
+                        "ok": true,
+                        "valid": true,
+                        "status": "valid",
+                        "role": v.role,
+                        "uses": v.uses,
+                        "maxUses": v.max_uses,
+                        "expiresAtMs": v.expires_at_ms,
+                        "oauthProviders": oauth_providers
+                    }))
+                }
+                Err(e) => {
+                    let hash = sha256_hex(token);
+                    let tenant = i
+                        .users_state
+                        .invites
+                        .iter()
+                        .find(|v| safe_equal_str(&v.token_hash, &hash))
+                        .map(|v| v.tenant_id.clone())
+                        .unwrap_or_else(|| DEFAULT_TENANT_ID.into());
+                    Err((e, tenant))
+                }
+            }
+        };
+
+        match outcome {
+            Ok(resp) => Ok(resp),
+            Err((e, tenant)) => {
+                tracing::warn!(
+                    ip = %ip,
+                    tenant_id = %tenant,
+                    reason_code = %e.code,
+                    "Anonymous invite preview rejected"
+                );
+                // Throttled in-memory deny audit (reason_code != "OK"): never triggers synchronous
+                // full-file encrypted security-state.json rewrite on anonymous invalid probes.
+                if self.should_record_preview_audit(&format!("deny:{ip}:{}", e.code), now) {
+                    if let Ok(mut i) = self.inner.try_write() {
+                        audit(&mut i, "invite.rejected", &tenant, None, None, Some(&e.code));
+                    }
+                }
+                Err(e)
+            }
+        }
     }
     pub fn register_governed(&self, b: &Value, bootstrap: bool) -> HubResult<HubUserView> {
         {
