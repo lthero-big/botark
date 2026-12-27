@@ -412,7 +412,14 @@ export function LunaChatPane({
 
   const canWriteMessages = useMemo(() => {
     if (!profile || !session) return false
-    if (profile.connectionState === 'revoked' || wsStatus === 'revoked') return false
+    if (
+      profile.connectionState === 'revoked' ||
+      profile.connectionState === 'reauth_required' ||
+      session.authState === 'reauth_required' ||
+      wsStatus === 'revoked'
+    ) {
+      return false
+    }
     const scopes = session.scopes ?? []
     if (scopes.length === 0) return true
     return scopes.includes('sync:write') || scopes.includes('messages:write') || scopes.includes('*')
@@ -1043,6 +1050,9 @@ export function LunaChatPane({
     if (wsStatus === 'revoked' || profile?.connectionState === 'revoked') {
       return { text: '授权已撤销', tone: 'error' }
     }
+    if (profile?.connectionState === 'reauth_required' || session?.authState === 'reauth_required') {
+      return { text: '需重新验证 · 草稿与队列已保留', tone: 'attention' }
+    }
     if (wsManualDisconnected) {
       return { text: '同步已暂停', tone: 'muted' }
     }
@@ -1050,7 +1060,7 @@ export function LunaChatPane({
       return { text: '离线模式', tone: 'attention' }
     }
     return { text: '重连实时推送中 · HTTP 可用', tone: 'attention' }
-  }, [wsStatus, wsManualDisconnected, profile?.connectionState])
+  }, [wsStatus, wsManualDisconnected, profile?.connectionState, session?.authState])
 
   const promptSlashTitle = activeConv?.title ?? activePreview?.title ?? activeConvId ?? ''
   const promptSlash = usePromptSlashMenu(

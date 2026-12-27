@@ -69,6 +69,7 @@ export function LunaHubWorkspace({
   const selectConversation = useHubConnectionStore((s) => s.selectConversation)
   const createConversation = useHubConnectionStore((s) => s.createConversation)
   const reconnectActive = useHubConnectionStore((s) => s.reconnectActive)
+  const clearReauthScopeAndSwitch = useHubConnectionStore((s) => s.clearReauthScopeAndSwitch)
   const clearNotice = useHubConnectionStore((s) => s.clearNotice)
 
   const activeProfile = useMemo(
@@ -108,7 +109,12 @@ export function LunaHubWorkspace({
   // Auto-sync + live WS when reopening browser with an already-paired session
   useEffect(() => {
     if (!activeProfile?.hubId || !activeSession) return
-    if (activeProfile.connectionState === 'offline' || activeProfile.connectionState === 'revoked') {
+    if (
+      activeProfile.connectionState === 'offline' ||
+      activeProfile.connectionState === 'revoked' ||
+      activeProfile.connectionState === 'reauth_required' ||
+      activeSession.authState === 'reauth_required'
+    ) {
       return
     }
     void syncActiveHub().then(() => {
@@ -534,6 +540,47 @@ export function LunaHubWorkspace({
           </button>
         </div>
       </header>
+
+      {(activeSession.authState === 'reauth_required' ||
+        activeProfile.connectionState === 'reauth_required') && (
+        <div
+          role="alert"
+          data-testid="workspace-reauth-required-banner"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-status-attention/35 bg-status-attention/10 px-4 py-2 text-[12px]"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0 text-status-attention-ink" aria-hidden />
+            <p className="text-ink">
+              <span className="font-semibold text-status-attention-ink">
+                需要重新验证身份（{activeSession.reauthReason ?? 'REAUTH_REQUIRED'}）
+              </span>
+              <span className="ml-1.5 text-ink-secondary">
+                草稿、阅读位置与 {activeScope.offlineOutbox.length} 条离线待发消息已安全保留（当前锁定只读，同账号重登后自动幂等补发）。
+              </span>
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              size="sm"
+              data-testid="workspace-reauth-login-btn"
+              onClick={() => setServerModalOpen(true)}
+            >
+              重新验证身份
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="workspace-reauth-clear-switch-btn"
+              onClick={() => {
+                clearReauthScopeAndSwitch(activeProfile.id, activeSession.accountId)
+                setServerModalOpen(true)
+              }}
+            >
+              切换账号并清除本机数据
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* Desktop 3-Pane Luna Layout (>= md) */}
       <div className="hidden min-h-0 flex-1 overflow-hidden md:flex">
