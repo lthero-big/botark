@@ -78,6 +78,7 @@ export interface LongMessageInlineViewProps {
   readonly onDispatchRichAction?: RichMessageCardProps['onDispatchAction']
   readonly onEditOfflineDraft?: RichMessageCardProps['onEditOfflineDraft']
   readonly onRevokeOfflineDraft?: RichMessageCardProps['onRevokeOfflineDraft']
+  readonly onContentWidthChange?: (width: 'comfortable' | 'wide') => void
   readonly className?: string
 }
 
@@ -153,6 +154,7 @@ function LongMessageInlineViewInner({
   onDispatchRichAction,
   onEditOfflineDraft,
   onRevokeOfflineDraft,
+  onContentWidthChange,
   className
 }: LongMessageInlineViewProps) {
   const isMobile = viewport === 'mobile'
@@ -247,6 +249,7 @@ function LongMessageInlineViewInner({
       data-route-key={routeKey}
       data-expanded={String(expansion.isExpanded)}
       data-viewport={viewport}
+      data-content-width={contentWidth}
       data-scroll-anchor={activeAnchor ?? ''}
       className={cn(
         'flex w-full flex-col gap-3 rounded-2xl border border-line bg-surface shadow-soft',
@@ -333,8 +336,13 @@ function LongMessageInlineViewInner({
             {!isMobile && (
               <button
                 type="button"
+                data-toggle-width
                 onClick={() =>
-                  setContentWidth((prev) => (prev === 'comfortable' ? 'wide' : 'comfortable'))
+                  setContentWidth((prev) => {
+                    const next = prev === 'comfortable' ? 'wide' : 'comfortable'
+                    onContentWidthChange?.(next)
+                    return next
+                  })
                 }
                 className={controlPillCls}
               >

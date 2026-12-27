@@ -18,7 +18,12 @@ import { resolveBotIdentity } from '@/lib/botIdentity'
 import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { buildBotTranscript, platformDisplayName } from '@/lib/conversationExport'
-import type { ConversationCollapseMode, ReadingFontSize, ReadingWidth } from '@/lib/longMessageReading'
+import {
+  resolveLongMessageAlignment,
+  type ConversationCollapseMode,
+  type ReadingFontSize,
+  type ReadingWidth
+} from '@/lib/longMessageReading'
 import { resolveExecutionBadge } from '@/lib/platformCapabilities'
 import { platformIcon } from '@/lib/platformIcons'
 import { getBotAccounts } from '@/lib/selectors'
@@ -107,6 +112,7 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
   const contextInspectorOpen = useUnifiedSurfaceStore((s) => s.contextInspectorOpen)
   const toggleContextInspector = useUnifiedSurfaceStore((s) => s.toggleContextInspector)
   const globalReadingPrefs = useReadingPrefsStore((s) => s.global)
+  const setGlobalReadingPrefs = useReadingPrefsStore((s) => s.setGlobalPrefs)
   const conversationReadingPref = useReadingPrefsStore((s) => s.conversationPrefs[bot.id])
   const setConversationReadingPref = useReadingPrefsStore((s) => s.setConversationPref)
   const clearConversationReadingPref = useReadingPrefsStore((s) => s.clearConversationPref)
@@ -122,6 +128,7 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
   const activeCollapseMode: ConversationCollapseMode = conversationReadingPref?.mode ?? 'inherit'
   const activeFontSize: ReadingFontSize = conversationReadingPref?.fontSize ?? globalReadingPrefs.fontSize
   const activeReadingWidth: ReadingWidth = conversationReadingPref?.readingWidth ?? globalReadingPrefs.readingWidth
+  const activeLongMessageAlignment = resolveLongMessageAlignment(globalReadingPrefs.longMessageAlignment)
 
   const handleNewConversation = async () => {
     setStartingFresh(true)
@@ -334,6 +341,23 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
                       : desktopCopy('舒适 (14.5px)', 'Comfortable (14.5px)')}
                 </span>
                 {activeFontSize === size && <Check className="size-3.5 text-accent-600" aria-hidden />}
+              </MenuItem>
+            ))}
+            <MenuSeparator />
+            <MenuLabel>{desktopCopy('长文对齐', 'Long-message alignment')}</MenuLabel>
+            {(['left', 'center'] as const).map((alignment) => (
+              <MenuItem
+                key={alignment}
+                onSelect={() => setGlobalReadingPrefs({ longMessageAlignment: alignment })}
+              >
+                <span className="flex-1">
+                  {alignment === 'center'
+                    ? desktopCopy('居中', 'Centered')
+                    : desktopCopy('左对齐', 'Left')}
+                </span>
+                {activeLongMessageAlignment === alignment && (
+                  <Check className="size-3.5 text-accent-600" aria-hidden />
+                )}
               </MenuItem>
             ))}
             <MenuSeparator />

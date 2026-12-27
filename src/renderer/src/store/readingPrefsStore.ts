@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware'
 import {
   DEFAULT_GLOBAL_READING_PREFS,
+  resolveLongMessageAlignment,
   type ConversationReadingPref,
   type GlobalReadingPrefs,
   type MessageExpandOverride
@@ -86,7 +87,13 @@ export const useReadingPrefsStore = create<ReadingPrefsState>()(
       messageOverrideOrder: [],
       setGlobalPrefs: (patch) =>
         set((state) => ({
-          global: { ...state.global, ...patch }
+          global: {
+            ...state.global,
+            ...patch,
+            longMessageAlignment: resolveLongMessageAlignment(
+              patch.longMessageAlignment ?? state.global.longMessageAlignment
+            )
+          }
         })),
       setConversationPref: (conversationId, patch) =>
         set((state) => {
@@ -138,6 +145,19 @@ export const useReadingPrefsStore = create<ReadingPrefsState>()(
     {
       name: STORAGE_KEY,
       storage: createJSONStorage(() => safeStorage),
+      merge: (persisted, current) => {
+        const snapshot = (persisted ?? {}) as Partial<ReadingPrefsState>
+        const persistedGlobal = snapshot.global
+        return {
+          ...current,
+          ...snapshot,
+          global: {
+            ...DEFAULT_GLOBAL_READING_PREFS,
+            ...(persistedGlobal ?? {}),
+            longMessageAlignment: resolveLongMessageAlignment(persistedGlobal?.longMessageAlignment)
+          }
+        }
+      },
       partialize: (state) => ({
         global: state.global,
         conversationPrefs: state.conversationPrefs,

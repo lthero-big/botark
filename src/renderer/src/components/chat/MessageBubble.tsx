@@ -1088,9 +1088,13 @@ export const MessageBubble = memo(function MessageBubble({
             ref={articleContainerRef}
             data-long-message-state={longDisplayState.expanded ? 'expanded' : 'collapsed'}
             data-long-message-reason={longDisplayState.reason}
+            data-long-message-alignment={longDisplayState.effectiveAlignment}
             className={cn(
               'w-full min-w-0 max-w-full overflow-hidden rounded-2xl border border-line/80 bg-surface shadow-soft [overflow-anchor:auto]',
-              readingWidthClass(longDisplayState.effectiveReadingWidth)
+              readingWidthClass(longDisplayState.effectiveReadingWidth),
+              longDisplayState.effectiveAlignment === 'center' &&
+                longDisplayState.effectiveReadingWidth !== 'full' &&
+                'mx-auto'
             )}
           >
             {/* Quiet Inline Reading Header (Canvas explicitly demoted to optional secondary action) */}

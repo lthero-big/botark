@@ -22,6 +22,8 @@ import {
 } from '@/lib/webBuildUpdate'
 import {
   AUTO_COLLAPSE_THRESHOLD_PRESETS,
+  resolveLongMessageAlignment,
+  type LongMessageAlignment,
   type ReadingFontSize,
   type ReadingWidth
 } from '@/lib/longMessageReading'
@@ -576,6 +578,26 @@ export function GeneralSettingsSection({
         dataAttributes={{ 'data-settings-section': 'reading-prefs' }}
         bodyClassName="divide-y divide-line"
       >
+        <div
+          data-testid="setting-long-message-alignment"
+          className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+        >
+          <p className="text-[13.5px] font-medium text-ink">
+            {desktopCopy('长文对齐', 'Long-message alignment')}
+          </p>
+          <SegmentedControl<LongMessageAlignment>
+            size="sm"
+            aria-label={desktopCopy('长文对齐', 'Long-message alignment')}
+            value={resolveLongMessageAlignment(readingPrefs.longMessageAlignment)}
+            onValueChange={(longMessageAlignment) =>
+              setGlobalReadingPrefs({ longMessageAlignment })
+            }
+            options={[
+              { value: 'left', label: desktopCopy('左对齐', 'Left') },
+              { value: 'center', label: desktopCopy('居中', 'Centered') }
+            ]}
+          />
+        </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="min-w-0">

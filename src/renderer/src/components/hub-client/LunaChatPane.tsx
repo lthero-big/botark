@@ -90,6 +90,7 @@ import {
   type HubCollaborationEventData,
   type HubRichActionReceipt
 } from '@/lib/hubMessageParser'
+import { resolveLongMessageAlignment } from '@/lib/longMessageReading'
 import { getOfficialHttpsUrl, isKnownPlatformId } from '@/lib/platformCapabilities'
 import { platformIcon } from '@/lib/platformIcons'
 import { shortcutLabel } from '@/lib/shortcuts'
@@ -107,6 +108,7 @@ import {
   useHubConnectionStore,
   type ActiveHubBotRun
 } from '@/store/hubConnectionStore'
+import { useReadingPrefsStore } from '@/store/readingPrefsStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import {
   getLocalHubConversationRenamedTitle,
@@ -329,6 +331,9 @@ export function LunaChatPane({
   const retryFriendCollabRun = useHubConnectionStore((s) => s.retryFriendCollabRun)
   const setConversationCollabTopic = useHubConnectionStore((s) => s.setConversationCollabTopic)
   const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
+  const longMessageAlignment = useReadingPrefsStore((s) =>
+    resolveLongMessageAlignment(s.global.longMessageAlignment)
+  )
   const hubConvPrefsVersion = useHubConversationPrefsVersion()
   const hubAppearanceVersion = useHubBotAppearanceVersion()
   void hubAppearanceVersion
@@ -353,6 +358,21 @@ export function LunaChatPane({
   const [searchQuery, setSearchQuery] = useState('')
   const [searchMatchIndex, setSearchMatchIndex] = useState(0)
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [wideLongMessageIds, setWideLongMessageIds] = useState<ReadonlySet<string>>(() => new Set())
+  const handleLongContentWidthChange = useCallback(
+    (messageId: string, nextWidth: 'comfortable' | 'wide') => {
+      setWideLongMessageIds((prev) => {
+        const has = prev.has(messageId)
+        if (nextWidth === 'wide' && has) return prev
+        if (nextWidth !== 'wide' && !has) return prev
+        const next = new Set(prev)
+        if (nextWidth === 'wide') next.add(messageId)
+        else next.delete(messageId)
+        return next
+      })
+    },
+    []
+  )
   const [canvasDoc, setCanvasDoc] = useState<{ title: string; markdown: string } | null>(null)
   const [editingOutboxKey, setEditingOutboxKey] = useState<string | null>(null)
   const [editingOutboxText, setEditingOutboxText] = useState('')
@@ -488,6 +508,7 @@ export function LunaChatPane({
     setDragOverComposer(false)
     setReplyTarget(null)
     setEditingMsg(null)
+    setWideLongMessageIds(new Set())
     setSelectedMentions([])
     setActiveMentionSpan(null)
     setMentionCursor(0)
@@ -2548,19 +2569,36 @@ export function LunaChatPane({
                   isDuplicateName: isDuplicateInGroup
                 }
                 const longDocAppearance = isBotMessage ? getHubBotAppearance(hubScopeKey, botSeed) : undefined
+                const isWideLongCard = wideLongMessageIds.has(msg.messageId)
+                const effectiveLongAlignment = isOwn ? 'right' : longMessageAlignment
+                const isHighlightedLongTarget =
+                  highlightedMsgId === msg.messageId || searchMatchSet.has(msg.messageId)
 
                 return (
                   <div
                     key={msg.messageId}
                     data-testid={`long-msg-${msg.messageId}`}
+                    data-long-alignment={effectiveLongAlignment}
                     onContextMenu={(e) => handleBubbleContextMenu(e, contextPayload)}
                     onPointerDown={(e) => handleBubblePointerDown(e, contextPayload)}
                     onPointerMove={handleBubblePointerMove}
                     onPointerUp={clearLongPressTimer}
                     onPointerCancel={clearLongPressTimer}
                     className={cn(
-                      'mx-auto flex w-full max-w-[820px] items-start gap-2.5',
-                      isOwn && 'justify-end'
+                      'flex w-full items-start gap-2.5 rounded-2xl transition-colors motion-reduce:transition-none',
+                      isOwn
+                        ? cn(
+                            'ml-auto justify-end',
+                            viewport !== 'mobile' &&
+                              (isWideLongCard ? 'max-w-[920px]' : 'max-w-[720px]')
+                          )
+                        : longMessageAlignment === 'center' &&
+                            cn(
+                              'mx-auto',
+                              viewport !== 'mobile' &&
+                                (isWideLongCard ? 'max-w-[960px]' : 'max-w-[760px]')
+                            ),
+                      isHighlightedLongTarget && 'bg-accent-500/10 p-1'
                     )}
                   >
                     {!isOwn && isBotMessage && (
@@ -2577,7 +2615,12 @@ export function LunaChatPane({
                         />
                       </div>
                     )}
-                    <div className="min-w-0 flex-1 space-y-1.5">
+                    <div
+                      className={cn(
+                        'min-w-0 flex-1 space-y-1.5',
+                        isOwn && 'flex flex-col items-end'
+                      )}
+                    >
                       <LongMessageInlineView
                         route={resolvedRoute}
                         conversationId={activeConvId}
@@ -2595,6 +2638,9 @@ export function LunaChatPane({
                         }
                         onOpenCanvas={({ title, markdown }) => setCanvasDoc({ title, markdown })}
                         onOpenNativeSession={(fb) => handleOpenNativeSession(fb)}
+                        onContentWidthChange={(nextWidth) =>
+                          handleLongContentWidthChange(msg.messageId, nextWidth)
+                        }
                       />
                       <ParallelDelegationInlineSlot
                         conversationId={activeConvId}
