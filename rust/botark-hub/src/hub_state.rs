@@ -37,6 +37,9 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::{mpsc, watch, Semaphore};
 use zeroize::Zeroizing;
 
+#[path = "auth_governance.rs"]
+pub mod auth_governance;
+use auth_governance::*;
 pub(crate) mod grok_collab;
 pub(crate) mod relay;
 
@@ -63,6 +66,10 @@ const DEFAULT_PULL_LIMIT: usize = 50;
 const MAX_PULL_LIMIT: usize = 200;
 
 pub const USER_AUTH_ENDPOINTS: &[&str] = &[
+    "/api/hub/v1/auth/methods",
+    "/api/hub/v1/auth/bootstrap",
+    "/api/hub/v1/auth/password/change",
+    "/api/hub/v1/auth/pairing/challenges",
     "/api/hub/v1/auth/register",
     "/api/hub/v1/auth/login",
     "/api/hub/v1/auth/refresh",
@@ -101,6 +108,25 @@ const ALLOWED_BOT_PLATFORMS: &[&str] = &[
 const ALLOWED_WORKSPACE_ACTIONS: &[&str] = &["DIRECTORY", "MESSAGE", "GROUP", "DELEGATE"];
 
 const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
+    "user.created",
+    "user.updated",
+    "user.disabled",
+    "user.enabled",
+    "user.role_changed",
+    "user.password_reset",
+    "invite.rejected",
+    "admin.bootstrap_completed",
+    "user.promoted",
+    "user.password_changed",
+    "user.force_logout",
+    "admin.access_denied",
+    "invite.created",
+    "invite.revoked",
+    "invite.consumed",
+    "policy.updated",
+    "bootstrap.issued",
+    "bootstrap.failed",
+    "admin.read",
     "pairing.issued",
     "pairing.completed",
     "pairing.rejected",
@@ -162,6 +188,20 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
 ];
 
 const ALLOWED_AUDIT_REASONS: &[&str] = &[
+    "ADMIN_REQUIRED",
+    "USER_DISABLED",
+    "ACCOUNT_PENDING",
+    "MUST_CHANGE_PASSWORD",
+    "INVITATION_REQUIRED",
+    "INVITE_INVALID",
+    "INVITE_EXPIRED",
+    "INVITE_EXHAUSTED",
+    "INVITE_REVOKED",
+    "BOOTSTRAP_INVALID",
+    "BOOTSTRAP_ALREADY_DONE",
+    "LAST_ADMIN",
+    "LAST_LOGIN_METHOD",
+    "UNKNOWN_DENY",
     "OK",
     "UNAUTHORIZED",
     "TOKEN_EXPIRED",
@@ -342,7 +382,7 @@ impl Default for HubConfig {
     fn default() -> Self {
         Self {
             hub_id: "hub-rust-local".to_string(),
-            bootstrap_token: "bootstrap-rust-hub-default-token-123456".to_string(),
+            bootstrap_token: random_base64url(32),
             master_key_base64url: crate::crypto::generate_master_key_base64url(),
             build_commit: option_env!("BOTARK_BUILD_COMMIT")
                 .unwrap_or("dev")
@@ -452,6 +492,7 @@ pub struct HubInner {
     pub vault: ConnectorVaultState,
     pub replay_guard: ReplayGuard,
     pub auth_replay_guard: ReplayGuard,
+    pub bootstrap_limiter: RateLimiter,
     pub pre_auth_limiter: RateLimiter,
     pub device_limiter: RateLimiter,
     pub login_failures: LoginFailureTracker,
@@ -500,42 +541,23 @@ pub fn normalize_audit_action(raw: &str) -> String {
 }
 
 pub fn normalize_audit_reason(raw: Option<&str>) -> String {
-    if let Some(r) = raw {
-        if ALLOWED_AUDIT_REASONS.contains(&r) {
-            return r.to_string();
-        }
-        return match r {
-            "LOCAL_NODE_ONLY" | "APPROVAL_REQUIRED" | "APPROVAL_REJECTED" => {
-                "FORBIDDEN".to_string()
-            }
-            "APPROVAL_GRANTED" => "OK".to_string(),
-            // Never silently fold an unknown reason into "OK"
-            _ => "FORBIDDEN".to_string(),
-        };
-    }
-    "OK".to_string()
+    normalize_audit_reason_for_outcome(
+        raw,
+        if raw.is_none() || matches!(raw, Some("OK" | "APPROVAL_GRANTED")) {
+            "allow"
+        } else {
+            "deny"
+        },
+    )
 }
 
 pub fn normalize_audit_reason_for_outcome(raw: Option<&str>, outcome: &str) -> String {
     match raw {
-        Some(r) => {
-            if ALLOWED_AUDIT_REASONS.contains(&r) {
-                r.to_string()
-            } else if r == "APPROVAL_GRANTED" && outcome == "allow" {
-                "OK".to_string()
-            } else if outcome == "allow" {
-                "OK".to_string()
-            } else {
-                "FORBIDDEN".to_string()
-            }
+        Some(r) if ALLOWED_AUDIT_REASONS.contains(&r) && (outcome == "allow" || r != "OK") => {
+            r.into()
         }
-        None => {
-            if outcome == "allow" {
-                "OK".to_string()
-            } else {
-                "FORBIDDEN".to_string()
-            }
-        }
+        _ if outcome == "allow" => "OK".into(),
+        _ => "UNKNOWN_DENY".into(),
     }
 }
 
@@ -564,7 +586,8 @@ impl HubEngine {
         if security_state.cursor_secret_base64_url.len() < 16 {
             security_state.cursor_secret_base64_url = random_base64url(32);
         }
-        let users_state = storage.load_users_state()?.unwrap_or_default();
+        let mut users_state = storage.load_users_state()?.unwrap_or_default();
+        upgrade_users(&mut users_state, storage.as_ref())?;
         let vault_snap = storage.load_connectors_vault()?;
         let vault = ConnectorVaultState::new(
             config.hub_id.clone(),
@@ -602,7 +625,7 @@ impl HubEngine {
         let mut receipt_seal_key = Zeroizing::new([0u8; 32]);
         receipt_seal_key.copy_from_slice(&random_bytes(32));
 
-        Ok(Arc::new(Self {
+        let hub = Arc::new(Self {
             config,
             storage,
             context_governance: ContextGovernanceEngine::new(),
@@ -624,6 +647,7 @@ impl HubEngine {
                 vault,
                 replay_guard,
                 auth_replay_guard,
+                bootstrap_limiter: RateLimiter::new(5, 60000),
                 pre_auth_limiter,
                 device_limiter,
                 login_failures,
@@ -631,7 +655,9 @@ impl HubEngine {
                 run_chunks: HashMap::new(),
                 pending_cookie_receipts: HashMap::new(),
             }),
-        }))
+        });
+        let _ = hub.grok_routine.hub.set(Arc::downgrade(&hub));
+        Ok(hub)
     }
 
     fn persist_event_log(&self, inner: &HubInner) -> HubResult<()> {
@@ -827,7 +853,9 @@ impl HubEngine {
             "auth": {
                 "enabled": true,
                 "protocol": "botark-user-auth/1.0",
-                "selfRegistrationEnabled": self.config.allow_self_registration,
+                "selfRegistrationEnabled": false,
+                "registrationPolicy": self.inner.read().unwrap().users_state.registration_policy,
+                "oauthProviders": [],
                 "endpoints": USER_AUTH_ENDPOINTS
             }
         });
@@ -896,6 +924,9 @@ impl HubEngine {
     ) {
         let ts = now_ms();
         let entry = SecurityAuditEntry {
+            target_user_id: resource_id
+                .filter(|_| resource_kind == Some("user"))
+                .map(String::from),
             audit_id: format!("aud_{}", generate_uuid_v7(ts)),
             at_ms: ts,
             action: normalize_audit_action(action),
@@ -1120,6 +1151,7 @@ impl HubEngine {
             .position(|d| d.device_id == envelope.device_id)
             .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
 
+        ensure_principal_active_locked(&inner, &inner.security_state.devices[idx], false)?;
         let (
             tenant_id,
             account_id,
@@ -1235,91 +1267,20 @@ impl HubEngine {
         user_id_raw: Option<&str>,
         role_raw: Option<&str>,
     ) -> HubResult<HubUserView> {
-        let username = username_raw.trim().to_ascii_lowercase();
-        if !is_valid_username(&username) {
-            return Err(HubError::invalid_input(
-                "Username must be 3-32 lowercase alphanumeric characters (., _, - allowed after first char)",
-            ));
-        }
-        let tenant_id = normalize_tenant(tenant_id_raw);
-        if !is_valid_entity_id(&tenant_id) {
-            return Err(HubError::invalid_input("Invalid tenantId"));
-        }
-        let display: String = display_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&username)
-            .chars()
-            .take(64)
-            .collect();
-        assert_no_secrets(&display, Some(&json!({ "username": username, "tenantId": tenant_id })))?;
-
-        let ts = now_ms();
-        let user_id = match user_id_raw.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(id) => id.to_string(),
-            None => format!("usr_{}", generate_uuid_v7(ts)),
-        };
-        if !is_valid_entity_id(&user_id) {
-            return Err(HubError::invalid_input("Invalid userId"));
-        }
-        let account_id = account_id_raw
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&user_id)
-            .to_string();
-        if !is_valid_entity_id(&account_id) {
-            return Err(HubError::invalid_input("Invalid accountId"));
-        }
-        let role = if role_raw == Some("admin") {
-            "admin".to_string()
-        } else {
-            "user".to_string()
-        };
-        let password_hash = hash_password_scrypt(password)?;
-
+        let rec = prepare_user(
+            username_raw,
+            password,
+            display_name,
+            tenant_id_raw,
+            account_id_raw,
+            user_id_raw,
+            role_raw.filter(|r| *r == "admin"),
+            None,
+        )?;
         let mut inner = self.inner.write().unwrap();
-        if inner
-            .users_state
-            .users
-            .iter()
-            .any(|u| u.tenant_id == tenant_id && u.username == username)
-        {
-            return Err(HubError::conflict(
-                "CONFLICT",
-                format!(
-                    "User \"{}\" already exists in tenant \"{}\"",
-                    username, tenant_id
-                ),
-            ));
-        }
-        if inner
-            .users_state
-            .users
-            .iter()
-            .any(|u| u.tenant_id == tenant_id && u.user_id == user_id)
-        {
-            return Err(HubError::conflict(
-                "CONFLICT",
-                format!("User ID \"{}\" already exists", user_id),
-            ));
-        }
-
-        let rec = HubUserRecord {
-            user_id,
-            username,
-            display_name: display,
-            tenant_id,
-            account_id,
-            role,
-            password_hash,
-            disabled: false,
-            created_at_ms: ts,
-            updated_at_ms: ts,
-            last_login_at_ms: None,
-        };
-        let view = HubUserView::from(&rec);
-        inner.users_state.users.push(rec);
-        self.persist_users_state(&mut inner)?;
+        let before = inner.users_state.clone();
+        let view = insert_user(&mut inner, rec, None)?;
+        self.commit_users(&mut inner, before)?;
         Ok(view)
     }
 
@@ -1401,17 +1362,20 @@ impl HubEngine {
                 .users_state
                 .users
                 .iter()
-                .find(|u| u.tenant_id == tenant_id && u.username == username)
-                .map(|u| (u.password_hash.clone(), u.disabled))
+                .find(|u| {
+                    u.tenant_id == tenant_id
+                        && (u.username == username || u.email.as_deref() == Some(username.as_str()))
+                })
+                .and_then(|u| u.password_hash.clone().map(|hash| (hash, u.token_version)))
         };
 
         // Run scrypt outside write lock to avoid blocking concurrent requests!
-        let valid = match stored_hash_opt {
+        let valid = match &stored_hash_opt {
             None => {
                 let _ = verify_password_scrypt(password, "invalid-placeholder");
                 false
             }
-            Some((hash, disabled)) => verify_password_scrypt(password, &hash) && !disabled,
+            Some((hash, _)) => verify_password_scrypt(password, hash),
         };
 
         if !valid {
@@ -1449,9 +1413,16 @@ impl HubEngine {
                 .users_state
                 .users
                 .iter_mut()
-                .find(|u| u.tenant_id == tenant_id && u.username == username)
+                .find(|u| {
+                    u.tenant_id == tenant_id
+                        && (u.username == username || u.email.as_deref() == Some(username.as_str()))
+                })
                 .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
             let ts = now_ms();
+            check_status(rec, true)?;
+            if stored_hash_opt.as_ref().map(|x| x.1) != Some(rec.token_version) {
+                return Err(HubError::unauthorized("Login changed"));
+            }
             rec.last_login_at_ms = Some(ts);
             rec.updated_at_ms = ts;
             HubUserView::from(&*rec)
@@ -1534,16 +1505,19 @@ impl HubEngine {
                 .users_state
                 .users
                 .iter()
-                .find(|u| u.tenant_id == tenant_id && u.username == username)
-                .map(|u| (u.password_hash.clone(), u.disabled))
+                .find(|u| {
+                    u.tenant_id == tenant_id
+                        && (u.username == username || u.email.as_deref() == Some(username.as_str()))
+                })
+                .and_then(|u| u.password_hash.clone().map(|hash| (hash, u.token_version)))
         };
 
-        let valid = match stored_hash_opt {
+        let valid = match &stored_hash_opt {
             None => {
                 let _ = verify_password_scrypt(password, "invalid-placeholder");
                 false
             }
-            Some((hash, disabled)) => verify_password_scrypt(password, &hash) && !disabled,
+            Some((hash, _)) => verify_password_scrypt(password, hash),
         };
 
         if !valid {
@@ -1581,9 +1555,16 @@ impl HubEngine {
                 .users_state
                 .users
                 .iter_mut()
-                .find(|u| u.tenant_id == tenant_id && u.username == username)
+                .find(|u| {
+                    u.tenant_id == tenant_id
+                        && (u.username == username || u.email.as_deref() == Some(username.as_str()))
+                })
                 .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
             let ts = now_ms();
+            check_status(rec, true)?;
+            if stored_hash_opt.as_ref().map(|x| x.1) != Some(rec.token_version) {
+                return Err(HubError::unauthorized("Login changed"));
+            }
             rec.last_login_at_ms = Some(ts);
             rec.updated_at_ms = ts;
             HubUserView::from(&*rec)
@@ -1699,7 +1680,10 @@ impl HubEngine {
             None => (RefreshTransport::Json, None, None),
         };
 
+        let user = principal(inner, tenant_id, owner_id, account_id, true)?;
         let rec = DeviceGrantRecord {
+            user_token_version: user.token_version,
+            auth_method: Some("local".into()),
             device_id: device_id.clone(),
             tenant_id: tenant_id.to_string(),
             account_id: account_id.to_string(),
@@ -1781,6 +1765,15 @@ impl HubEngine {
         raw_token: &str,
         required_scope: Option<&str>,
     ) -> HubResult<(DeviceGrantView, RequestContext)> {
+        self.authenticate_session(raw_token, required_scope, false)
+    }
+
+    pub(crate) fn authenticate_session(
+        &self,
+        raw_token: &str,
+        required_scope: Option<&str>,
+        allow_change: bool,
+    ) -> HubResult<(DeviceGrantView, RequestContext)> {
         let clean = raw_token.trim();
         if clean.is_empty() {
             return Err(HubError::unauthorized("Authentication failed"));
@@ -1812,6 +1805,7 @@ impl HubEngine {
             return Err(HubError::unauthorized("Authentication failed"));
         };
 
+        ensure_principal_active_locked(&inner, &inner.security_state.devices[idx], allow_change)?;
         let (tenant_id, account_id, owner_id, device_id, revoked, expired, has_scope) = {
             let d = &inner.security_state.devices[idx];
             (
@@ -2062,6 +2056,7 @@ impl HubEngine {
             return Err(HubError::unauthorized("Authentication failed"));
         };
 
+        upgrade_device(&mut inner, idx)?;
         let (tenant_id, owner_id, device_id, fp, revoked, expired) = {
             let d = &inner.security_state.devices[idx];
             (
@@ -2167,6 +2162,21 @@ impl HubEngine {
         ))
     }
 
+    fn visible_audit_count(inner: &HubInner, current: &DeviceGrantView) -> usize {
+        let admin = inner.users_state.users.iter().any(|u| {
+            u.tenant_id == current.tenant_id && u.user_id == current.owner_id && u.role == "admin"
+        });
+        inner
+            .security_state
+            .audit_log
+            .iter()
+            .filter(|e| {
+                e.tenant_id.as_deref() == Some(&current.tenant_id)
+                    && (admin || e.actor_id.as_ref() == Some(&current.owner_id))
+            })
+            .count()
+    }
+
     pub fn list_managed_devices(
         &self,
         current: &DeviceGrantView,
@@ -2236,12 +2246,7 @@ impl HubEngine {
             .take(limit)
             .collect();
         let has_more = offset + page.len() < total;
-        let audit_count = inner
-            .security_state
-            .audit_log
-            .iter()
-            .filter(|e| e.tenant_id.as_deref() == Some(current.tenant_id.as_str()))
-            .count();
+        let audit_count = Self::visible_audit_count(&inner, current);
 
         Ok(json!({
             "ok": true,
@@ -2511,12 +2516,7 @@ impl HubEngine {
 
         let dev_view = DeviceGrantView::from(&inner.security_state.devices[idx]);
         let (_, counts) = self.classify_owner_devices_locked(&inner, current, now, false);
-        let audit_count = inner
-            .security_state
-            .audit_log
-            .iter()
-            .filter(|e| e.tenant_id.as_deref() == Some(current.tenant_id.as_str()))
-            .count();
+        let audit_count = Self::visible_audit_count(&inner, current);
         Ok(json!({
             "ok": true,
             "device": dev_view,
@@ -2556,12 +2556,7 @@ impl HubEngine {
             self.persist_security_state(&mut inner)?;
         }
         let (_, counts) = self.classify_owner_devices_locked(&inner, current, now, false);
-        let audit_count = inner
-            .security_state
-            .audit_log
-            .iter()
-            .filter(|e| e.tenant_id.as_deref() == Some(current.tenant_id.as_str()))
-            .count();
+        let audit_count = Self::visible_audit_count(&inner, current);
         Ok(json!({
             "ok": true,
             "archivedCount": archived_ids.len(),
@@ -2577,6 +2572,45 @@ impl HubEngine {
 
     pub fn issue_pairing_challenge(
         &self,
+        tenant_id: Option<&str>,
+        account_id: Option<&str>,
+        owner_id: &str,
+        bound_peer_id: Option<&str>,
+        allowed_scopes: Option<Vec<String>>,
+        ttl_ms: Option<i64>,
+    ) -> HubResult<PairingChallengeView> {
+        self.pairing_challenge(
+            None,
+            tenant_id,
+            account_id,
+            owner_id,
+            bound_peer_id,
+            allowed_scopes,
+            ttl_ms,
+        )
+    }
+
+    pub fn issue_owned_challenge(
+        &self,
+        c: &RequestContext,
+        scopes: Vec<String>,
+        peer: Option<&str>,
+        ttl: Option<i64>,
+    ) -> HubResult<PairingChallengeView> {
+        self.pairing_challenge(
+            Some(c),
+            Some(&c.tenant_id),
+            Some(&c.account_id),
+            &c.actor_id,
+            peer,
+            Some(scopes),
+            ttl,
+        )
+    }
+
+    fn pairing_challenge(
+        &self,
+        caller: Option<&RequestContext>,
         tenant_id: Option<&str>,
         account_id: Option<&str>,
         owner_id: &str,
@@ -2601,18 +2635,36 @@ impl HubEngine {
         let expires_at_ms = now + bounded_ttl;
 
         let mut inner = self.inner.write().unwrap();
-        inner.security_state.pairing_challenges.push(PersistedPairingChallenge {
-            challenge_id: challenge_id.clone(),
-            tenant_id: tenant.clone(),
-            account_id: account.clone(),
-            owner_id: owner_id.to_string(),
-            bound_peer_id: bound_peer_id.map(String::from),
-            token_hash: sha256_hex(&pairing_token),
-            allowed_scopes: scopes.clone(),
-            created_at_ms: now,
-            expires_at_ms,
-            consumed_at_ms: None,
-        });
+        if let Some(c) = caller {
+            Self::ensure_device_active_locked(&inner, &tenant, &c.device_id, true)?;
+            if !inner.security_state.devices.iter().any(|d| {
+                d.device_id == c.device_id
+                    && d.owner_id == owner_id
+                    && d.tenant_id == tenant
+                    && d.scopes.iter().any(|s| s == "device:manage")
+                    && scopes.iter().all(|s| d.scopes.contains(s))
+            }) {
+                return Err(HubError::forbidden("Pairing scope exceeds caller"));
+            }
+        }
+        let user_token_version =
+            principal(&inner, &tenant, owner_id, &account, false)?.token_version;
+        inner
+            .security_state
+            .pairing_challenges
+            .push(PersistedPairingChallenge {
+                user_token_version,
+                challenge_id: challenge_id.clone(),
+                tenant_id: tenant.clone(),
+                account_id: account.clone(),
+                owner_id: owner_id.to_string(),
+                bound_peer_id: bound_peer_id.map(String::from),
+                token_hash: sha256_hex(&pairing_token),
+                allowed_scopes: scopes.clone(),
+                created_at_ms: now,
+                expires_at_ms,
+                consumed_at_ms: None,
+            });
         Self::push_audit(
             &mut inner,
             "pairing.issued",
@@ -2689,6 +2741,14 @@ impl HubEngine {
             }
             None => allowed,
         };
+        let user = principal(&inner, &tenant_id, &owner_id, &account_id, false)?;
+        if inner.security_state.pairing_challenges[idx]
+            .user_token_version
+            .max(1)
+            != user.token_version
+        {
+            return Err(HubError::unauthorized("Pairing expired"));
+        }
         inner.security_state.pairing_challenges[idx].consumed_at_ms = Some(now);
         self.register_device_locked(
             &mut inner,
@@ -2773,6 +2833,14 @@ impl HubEngine {
             }
             None => allowed,
         };
+        let user = principal(&inner, &tenant_id, &owner_id, &account_id, false)?;
+        if inner.security_state.pairing_challenges[idx]
+            .user_token_version
+            .max(1)
+            != user.token_version
+        {
+            return Err(HubError::unauthorized("Pairing expired"));
+        }
         inner.security_state.pairing_challenges[idx].consumed_at_ms = Some(now);
         let issued = self.register_device_locked(
             &mut inner,
@@ -3224,6 +3292,10 @@ impl HubEngine {
                     )));
                 }
 
+                if let Err(err) = upgrade_device(&mut inner, idx) {
+                    inner.pending_cookie_receipts.remove(&device_id);
+                    return Err(err_with_clear(err));
+                }
                 // Already in Cookie track? Only `UpgradeJsonToCookie` <=15s single-use receipt can match.
                 if transport == RefreshTransport::Cookie {
                     if let Some(receipt) = inner.pending_cookie_receipts.get(&device_id) {
@@ -3879,6 +3951,10 @@ impl HubEngine {
         }
 
         // -----------------------------------------------------------------
+        if let Err(err) = upgrade_device(&mut inner, idx) {
+            inner.pending_cookie_receipts.remove(device_id);
+            return Err(err_with_clear(err));
+        }
         // Step 9: Capability Switch Circuit-Breaker Gate (active devices only)
         // -----------------------------------------------------------------
         if self.config.cookie_refresh_mode == CookieRefreshMode::Disabled {
@@ -4263,6 +4339,7 @@ impl HubEngine {
             .position(|d| d.tenant_id == tenant_id && d.device_id == device_id)
             .ok_or_else(|| HubError::unauthorized("Authentication failed"))?;
 
+        ensure_principal_active_locked(&inner, &inner.security_state.devices[dev_idx], false)?;
         let d = &mut inner.security_state.devices[dev_idx];
         if d.revoked_at_ms.is_some() {
             return Err(HubError::new(
@@ -4306,6 +4383,7 @@ impl HubEngine {
             .iter()
             .find(|d| d.tenant_id == tenant_id && d.device_id == device_id)
         {
+            ensure_principal_active_locked(inner, dev, false)?;
             if dev.revoked_at_ms.is_some() {
                 return Err(HubError::new(
                     "DEVICE_REVOKED",
@@ -4354,6 +4432,17 @@ impl HubEngine {
     ) -> String {
         let mut inner = self.inner.write().unwrap();
         let ws_id = format!("ws_{}", random_hex(6));
+        if Self::ensure_device_active_locked(&inner, &device.tenant_id, &device.device_id, true)
+            .is_err()
+        {
+            let _ = tx.send(WsOutgoingSignal::RevokeAndClose {
+                code: 4401,
+                reason: "device_revoked".into(),
+                frame_json: json!({"type":"session.revoked","reason":"device_revoked"}).to_string(),
+            });
+            revoke_tx.send_replace(true);
+            return ws_id;
+        }
         inner.ws_sessions.insert(
             ws_id.clone(),
             ActiveWsSession {
@@ -8368,6 +8457,13 @@ impl HubEngine {
         cancel_tx: watch::Sender<bool>,
         abort_handle: tokio::task::AbortHandle,
     ) {
+        let inner = self.inner.read().unwrap();
+        if Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false).is_err()
+        {
+            cancel_tx.send_replace(true);
+            abort_handle.abort();
+            return;
+        }
         self.active_runs.write().unwrap().insert(
             request_id,
             ActiveRunEntry {
@@ -12995,6 +13091,18 @@ impl HubEngine {
     }
 
     pub fn register_collab_cancel_handle(&self, handle: ActiveCollabRunHandle) {
+        let inner = self.inner.read().unwrap();
+        if Self::ensure_device_active_locked(
+            &inner,
+            &handle.tenant_id,
+            &handle.initiated_device_id,
+            false,
+        )
+        .is_err()
+        {
+            handle.cancel_tx.send_replace(true);
+            return;
+        }
         self.collab_cancel_tokens
             .write()
             .unwrap()
