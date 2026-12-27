@@ -116,6 +116,8 @@ pub struct ParallelTaskSnapshot {
     pub run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collab_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation_outcome: Option<String>,
     pub task_id: String,
     pub batch_id: String,
     pub request_id: String,
@@ -1194,6 +1196,9 @@ impl DelegationEngine {
         let ws_id = caller_pol.as_ref().and_then(|p| p.workspace_id.clone());
 
         let visible_bots = hub.list_visible_bots(ctx, provider_filter, None);
+        let nodes = hub.list_execution_nodes(ctx);
+        let conns = hub.list_connectors(ctx, true);
+        let now = now_ms();
         let grants = hub.list_workspace_contact_grants(ctx);
         let granted_keys: HashSet<String> = grants
             .iter()
@@ -1251,6 +1256,32 @@ impl DelegationEngine {
                 "shared_workspace_friend"
             };
             let (atc_mode, atc_reason) = autonomous_tool_calling_mode(&bot.provider_id);
+            let matched_conn = conns
+                .iter()
+                .filter(|c| {
+                    c.provider_id == bot.provider_id
+                        && c.account_id == bot.route.account_id
+                        && c.bot_id == bot.route.bot_id
+                })
+                .max_by_key(|c| (!c.revoked, c.updated_at_ms));
+            let av = crate::availability::resolve_hub_bot_availability(&bot, &nodes, matched_conn, now);
+            let ready = if av.effective_locality == "desktop_local_node" {
+                av.state == "local_online"
+                    && hub.relay_online(ctx, &bot.route, bot.execution_node_id.as_deref())
+            } else {
+                av.state == "cloud_ready"
+            };
+            let is_isolated_cap = av.provider_auth_state == "revoked"
+                || !bot.enabled
+                || !bot.accepts_delegation
+                || bot.collaboration_mode == "isolated_account";
+            let closed_cap = crate::availability::capability(
+                &bot.provider_id,
+                &av.tier,
+                &av.effective_locality,
+                ready,
+                is_isolated_cap,
+            );
             friends.push(json!({
                 "route": bot.route,
                 "routeKey": bot.route_key,
@@ -1267,7 +1298,9 @@ impl DelegationEngine {
                 "autonomousToolCalling": atc_mode,
                 "autonomousToolCallingReason": atc_reason,
                 "disambiguationLabel": bot.disambiguation_label,
-                "relationship": relationship
+                "relationship": relationship,
+                "availability": av,
+                "closedPlatformCollabCapability": closed_cap
             }));
         }
 
@@ -1339,7 +1372,7 @@ impl DelegationEngine {
             return Err(HubError::invalid_input("instruction is required"));
         }
 
-        // Block raw secrets upfront
+        // Block raw secrets upfront (covers API keys, cookies, whsec_, persist: partitions)
         for candidate in std::iter::once(base_instr)
             .chain(input.targets.iter().filter_map(|t| t.instruction.as_deref()))
             .chain(
@@ -1351,7 +1384,10 @@ impl DelegationEngine {
                     .map(|e| e.text.as_str()),
             )
         {
-            if !candidate.is_empty() && redact_secrets_in_text(candidate).1 > 0 {
+            if !candidate.is_empty()
+                && (redact_secrets_in_text(candidate).1 > 0
+                    || crate::security::assert_no_secrets(candidate, None).is_err())
+            {
                 return Err(HubError::with_details(
                     "SECRET_REJECTED",
                     "Blocked parallel delegation: detected secret/credential pattern in outgoing context",
@@ -1361,21 +1397,30 @@ impl DelegationEngine {
             }
         }
 
-        if input.targets.len() == 1 {
-            let target = &input.targets[0].target_route;
-            let correlation = input.correlation_id.as_deref().unwrap_or_default();
-            let (_, visited, edges, depth, hops, round) =
-                Self::load_collab_batch_chain_snapshot(hub, correlation, input.trace.as_deref());
+        // Cross-channel anti-loop & depth/hops validation upfront against shared delegation_guard_state
+        let correlation_id = input
+            .correlation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("corr_{}", random_hex(6)));
+        let (_, visited, edges, batch_depth, prev_hops, batch_round) =
+            Self::load_collab_batch_chain_snapshot(hub, &correlation_id, input.trace.as_deref());
+        let caller_rk = input.caller_route.route_key();
+        for (idx, t_in) in input.targets.iter().enumerate() {
             Self::validate_collab_chain_hop_readonly(
-                &input.caller_route.route_key(),
-                &target.route_key(),
+                &caller_rk,
+                &t_in.target_route.route_key(),
                 &visited,
                 &edges,
-                depth,
-                round,
-                hops + 1,
+                batch_depth,
+                batch_round,
+                prev_hops + idx + 1,
             )?;
-            crate::availability::require_isolation(&target.provider_id)?;
+        }
+        if input.targets.len() == 1 {
+            crate::availability::require_isolation(&input.targets[0].target_route.provider_id)?;
         }
         // Concurrency cap <= 4
         let eff_max_conc = input
@@ -1416,13 +1461,6 @@ impl DelegationEngine {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(|| format!("batch_{}", random_hex(6)));
-        let correlation_id = input
-            .correlation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| format!("corr_{}", random_hex(6)));
         let max_retries = input
             .max_retries
             .unwrap_or(DEFAULT_MAX_RETRIES_PER_TASK)
@@ -1489,6 +1527,7 @@ impl DelegationEngine {
             let initial_task = ParallelTaskSnapshot {
                 run_id: None,
                 collab_thread_id: None,
+                cancellation_outcome: None,
                 task_id: task_id.clone(),
                 batch_id: batch_id.clone(),
                 request_id: req_id,
@@ -1552,12 +1591,22 @@ impl DelegationEngine {
                 &task_copy.target_route_key,
             );
             let incoming_trace = input.trace.clone().unwrap_or_default();
+            let excerpts_json: Vec<Value> = input
+                .excerpts
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|e| json!({ "messageId": e.message_id, "author": e.author, "text": e.text }))
+                .collect();
+            let auth_excerpt_ids = input.authorized_excerpt_ids.clone().unwrap_or_default();
+            let auth_artifact_ids = input.authorized_artifact_ids.clone().unwrap_or_default();
             tasks.push(initial_task);
             let chain = correlation_id.clone();
             let source_message = input.source_message_id.clone();
             futures.push(async move {
                 self.run_parallel_task_attempt(
                     &chain,
+                    batch_depth,
                     source_message.as_deref(),
                     &hub_clone,
                     &ctx_clone,
@@ -1567,10 +1616,62 @@ impl DelegationEngine {
                     appr_id,
                     is_pair_isolated,
                     incoming_trace,
+                    excerpts_json,
+                    auth_excerpt_ids,
+                    auth_artifact_ids,
                     record_real_friend_dm,
                 )
                 .await
             });
+        }
+
+        let write_back = input.write_back_to_origin.unwrap_or(true);
+        // Register initial running batch BEFORE awaiting futures so concurrent get_status/cancel
+        // calls can inspect and cancel in-flight runs immediately.
+        {
+            let mut running_snap = ParallelBatchSnapshot {
+                batch_id: batch_id.clone(),
+                correlation_id: correlation_id.clone(),
+                source_conversation_id: input.source_conversation_id.trim().to_string(),
+                source_message_id: input.source_message_id.clone(),
+                caller_route: input.caller_route.clone(),
+                caller_display_name: input.caller_display_name.clone(),
+                user_intent: input
+                    .user_intent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(base_instr)
+                    .to_string(),
+                status: "running".to_string(),
+                max_concurrency: eff_max_conc,
+                created_at_ms: now,
+                updated_at_ms: now,
+                completed_at_ms: None,
+                total_tasks: 0,
+                completed_count: 0,
+                running_count: 0,
+                queued_count: 0,
+                failed_count: 0,
+                timeout_count: 0,
+                cancelled_count: 0,
+                approval_required_count: 0,
+                node_offline_count: 0,
+                origin_write_back_message_id: None,
+                tasks: tasks.clone(),
+            };
+            Self::recompute_counts(&mut running_snap);
+            self.batches.write().unwrap().insert(
+                batch_id.clone(),
+                StoredBatch {
+                    tenant_id: ctx.tenant_id.clone(),
+                    account_id: ctx.account_id.clone(),
+                    owner_id: ctx.actor_id.clone(),
+                    snapshot: running_snap,
+                    retry_cache: HashMap::new(),
+                    write_back_to_origin: write_back,
+                },
+            );
         }
 
         let completed_results = futures_util::future::join_all(futures).await;
@@ -1630,7 +1731,6 @@ impl DelegationEngine {
         };
         Self::recompute_counts(&mut snap);
 
-        let write_back = input.write_back_to_origin.unwrap_or(true);
         if write_back {
             if let Some(msg_id) = Self::write_batch_summary_to_origin(hub, ctx, &snap) {
                 snap.origin_write_back_message_id = Some(msg_id);
@@ -1655,6 +1755,7 @@ impl DelegationEngine {
     async fn run_parallel_task_attempt(
         self: &Arc<Self>,
         correlation: &str,
+        batch_depth: usize,
         source_message: Option<&str>,
         hub: &Arc<HubEngine>,
         ctx: &RequestContext,
@@ -1664,7 +1765,10 @@ impl DelegationEngine {
         approval_id: Option<String>,
         pair_isolated: bool,
         incoming_trace: Vec<DelegationTraceHop>,
-        record_real_friend_dm: bool,
+        excerpts_json: Vec<Value>,
+        authorized_excerpt_ids: Vec<String>,
+        authorized_artifact_ids: Vec<String>,
+        _record_real_friend_dm: bool,
     ) -> (ParallelTaskSnapshot, Option<FriendDmTaskRecord>) {
         let start = now_ms();
         task.started_at_ms = Some(start);
@@ -1737,7 +1841,7 @@ impl DelegationEngine {
 
         // 2. Visibility / isolated_account check
         let visible = hub.list_visible_bots(ctx, None, None);
-        let Some(bot) = visible.into_iter().find(|b| b.route_key == task.target_route_key) else {
+        if !visible.iter().any(|b| b.route_key == task.target_route_key) {
             task.status_code = Some(403);
             task.error_code = Some("ISOLATED_ACCOUNT_DENIED".into());
             task.error_message = Some(format!(
@@ -1746,7 +1850,7 @@ impl DelegationEngine {
             ));
             finish(&mut task, "failed");
             return (task, None);
-        };
+        }
 
         if let Err(e) = crate::availability::require_isolation(&task.target_provider_id) {
             task.status_code = Some(403);
@@ -1754,26 +1858,8 @@ impl DelegationEngine {
             finish(&mut task, "failed");
             return (task, None);
         }
-        // 3. Honest desktop node check for T4 / unapproved T2
-        let catalog = get_catalog_entry(&task.target_provider_id);
-        let requires_desktop =
-            catalog.is_none_or(|c| !c.can_enroll_in_hub) || bot.locality == "desktop_local_node";
-        if requires_desktop {
-            let online = hub.relay_online(ctx, &task.target_route, None);
-            if !online {
-                task.status_code = Some(503);
-                task.error_code = Some("EXECUTION_NODE_OFFLINE".into());
-                task.error_message = Some(format!(
-                    "Desktop execution node for {} is offline; local credentials are never uploaded to Hub",
-                    task.target_provider_id
-                ));
-                task.native_web_url = catalog.and_then(|c| c.native_web_url.clone());
-                finish(&mut task, "node_offline");
-                return (task, None);
-            }
-        }
 
-        // 4. Optional approval verification if approval_id is supplied (never fabricates humanApproved)
+        // 3. Optional approval verification if approval_id is supplied (never fabricates humanApproved)
         if let Some(ref appr_id) = approval_id {
             let instr_hash = sha256_hex(
                 &json!({
@@ -1801,284 +1887,108 @@ impl DelegationEngine {
             }
         }
 
-        if requires_desktop {
-            let result: HubResult<_> = async {
-                crate::hub_state::relay::check_payload(&json!(task.instruction))?;
-                let (_, visited, edges, depth, hops, round) =
-                    Self::load_collab_batch_chain_snapshot(hub, correlation, Some(&incoming_trace));
-                let caller = caller_route.route_key();
-                Self::validate_collab_chain_hop_readonly(
-                    &caller,
-                    &task.target_route_key,
-                    &visited,
-                    &edges,
-                    depth,
-                    round,
-                    hops + 1,
-                )?;
-                let prepared = hub.prepare_collab_run_submission(
-                    ctx,
-                    source_conversation_id,
-                    source_message.unwrap_or(&task.request_id),
-                    caller_route,
-                    None,
-                    &task.target_route,
-                    None,
-                    None,
-                    Some(task.batch_id.clone()),
-                    correlation,
-                    &task.idempotency_key,
-                    &task.instruction,
-                    &task.instruction,
-                    vec![],
-                    vec![],
-                    vec![],
-                    Some(task.timeout_ms),
-                    None,
-                )?;
-                if prepared.deduplicated {
-                    return Ok((prepared.run, None));
-                }
-                self.reserve_relay_slot(hub, ctx, &prepared.run)?;
-                Self::record_collab_chain_hops(
-                    hub,
-                    correlation,
-                    Some(&incoming_trace),
-                    depth,
-                    &[(
-                        caller,
-                        task.target_route_key.clone(),
-                        sha256_hex(&task.instruction),
-                    )],
-                );
-                let (engine, hub, ctx, timeout) =
-                    (self.clone(), hub.clone(), ctx.clone(), task.timeout_ms);
-                tokio::spawn(async move {
-                    engine
-                        .execute_collab_run(&hub, &ctx, prepared, Some(timeout))
-                        .await
-                })
-                .await
-                .map_err(|_| HubError::internal("Relay task interrupted"))?
-            }
-            .await;
-            match result {
-                Ok((run, reply)) => {
-                    task.run_id = Some(run.run_id);
-                    task.collab_thread_id = Some(run.collab_thread_id);
-                    task.error_code = run.error_code;
-                    task.status_code = Some(if run.state == FriendCollabRunState::Completed {
-                        200
-                    } else if run.state == FriendCollabRunState::NodeOffline {
-                        503
-                    } else {
-                        409
-                    });
-                    task.quoted_for_caller = reply
-                        .as_ref()
-                        .map(|text| Self::frame_untrusted_reply(&task.target_display_name, text));
-                    task.raw_response = reply;
-                    finish(&mut task, run.state.as_str());
-                }
-                Err(e) => {
-                    task.status_code = Some(e.status.as_u16());
-                    task.error_code = Some(e.code);
-                    finish(&mut task, "failed");
-                }
-            }
-            return (task, None);
-        }
-        // 5. Execute via enrolled connector OR lab synthetic relay
-        let active_conn = {
-            let inner = hub.inner.read().unwrap();
-            inner
-                .vault
-                .find_active_by_route(&ctx.tenant_id, &task.target_route)
-        };
-
-        let exec_result: Result<String, HubError> = if let Some(conn) = active_conn {
-            let is_cross = task.target_route.account_id != ctx.account_id;
-            let opened = {
-                let inner = hub.inner.read().unwrap();
-                inner.vault.open_secret_for_execution(
-                    &ctx.tenant_id,
-                    &conn.connector_id,
-                    Some(&ctx.actor_id),
-                    Some(&ctx.account_id),
-                    is_cross,
-                    if is_cross {
-                        Some(&task.target_route.account_id)
-                    } else {
-                        None
-                    },
-                )
-            };
-            match opened {
-                Ok((view, cfg, secret, sensitive)) => {
-                    match invoke_connector_upstream(
-                        &view.provider_id,
-                        &cfg,
-                        &secret,
-                        &task.instruction,
-                        hub.config.allow_loopback_connectors,
-                        task.timeout_ms,
-                    )
-                    .await
+        // 4. Unified RHEA-680 FriendCollabRun execution for BOTH T1/T3 cloud direct AND T2/T4 Local Node Relay
+        //    (including honest NodeOffline convergence with its own fcr_<uuidv7> runId!).
+        let result: HubResult<_> = async {
+            crate::hub_state::relay::check_payload(&json!(task.instruction))?;
+            let caller = caller_route.route_key();
+            let prepared = hub.prepare_collab_run_submission(
+                ctx,
+                source_conversation_id,
+                source_message.unwrap_or(&task.request_id),
+                caller_route,
+                None,
+                &task.target_route,
+                None,
+                None,
+                Some(task.batch_id.clone()),
+                correlation,
+                &task.idempotency_key,
+                &task.instruction,
+                &task.instruction,
+                excerpts_json,
+                authorized_excerpt_ids,
+                authorized_artifact_ids,
+                Some(task.timeout_ms),
+                None,
+            )?;
+            // Publish runId / collabThreadId onto the live batch snapshot immediately so concurrent
+            // get_status / cancel calls can observe and cancel this run while in-flight.
+            {
+                let mut batches = self.batches.write().unwrap();
+                if let Some(stored) = batches.get_mut(&task.batch_id) {
+                    if let Some(slot) = stored
+                        .snapshot
+                        .tasks
+                        .iter_mut()
+                        .find(|t| t.task_id == task.task_id)
                     {
-                        Ok(reply) => {
-                            if sensitive.iter().any(|s| !s.is_empty() && reply.contains(s)) {
-                                Err(HubError::new(
-                                    "SECRET_LEAK_BLOCKED",
-                                    "Blocked outbound secret leak",
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                ))
-                            } else {
-                                Ok(reply)
-                            }
-                        }
-                        Err(e) => Err(e),
+                        slot.run_id = Some(prepared.run.run_id.clone());
+                        slot.collab_thread_id = Some(prepared.run.collab_thread_id.clone());
                     }
                 }
-                Err(e) => Err(e),
             }
-        } else if hub.config.allow_synthetic_relay
-            && bot.locality == "cloud_bot"
-            && bot.online_status == "online"
-        {
-            Ok(format!(
-                "[Synthetic Parallel Relay · {}] {}",
-                task.target_display_name,
-                task.instruction.chars().take(180).collect::<String>()
-            ))
-        } else {
-            Err(HubError::new(
-                "CONNECTOR_NOT_ENROLLED",
-                format!(
-                    "Target cloud connector is not enrolled in Hub vault ({})",
-                    task.target_route_key
-                ),
-                StatusCode::SERVICE_UNAVAILABLE,
-            ))
-        };
+            if prepared.deduplicated {
+                return Ok((prepared.run, None));
+            }
+            self.reserve_relay_slot(hub, ctx, &prepared.run)?;
+            Self::record_collab_chain_hops(
+                hub,
+                correlation,
+                Some(&incoming_trace),
+                batch_depth,
+                &[(
+                    caller,
+                    task.target_route_key.clone(),
+                    sha256_hex(&task.instruction),
+                )],
+            );
+            let (engine, hub, ctx, timeout) =
+                (self.clone(), hub.clone(), ctx.clone(), task.timeout_ms);
+            tokio::spawn(async move {
+                engine
+                    .execute_collab_run(&hub, &ctx, prepared, Some(timeout))
+                    .await
+            })
+            .await
+            .map_err(|_| HubError::internal("Collab task interrupted"))?
+        }
+        .await;
 
-        let mut friend_dm_rec: Option<FriendDmTaskRecord> = None;
-        match exec_result {
-            Ok(reply) => {
-                if let Ok((delg, _)) = hub.create_delegation_record(
-                    ctx,
-                    source_conversation_id,
-                    &task.target_route,
-                    Some(caller_route),
-                    &task.instruction,
-                    Some(reply.clone()),
-                    "completed",
-                ) {
-                    task.delegation_id = Some(delg.delegation_id.clone());
-                    if record_real_friend_dm && !delg.delegation_conversation_id.is_empty() {
-                        let dm_participants = vec![
-                            json!({
-                                "participantId": ctx.actor_id,
-                                "kind": "human",
-                                "role": "owner",
-                                "displayName": ctx.actor_id
-                            }),
-                            json!({
-                                "participantId": task.target_route_key,
-                                "kind": "bot",
-                                "role": "bot",
-                                "displayName": task.target_display_name,
-                                "platformId": task.target_provider_id,
-                                "accountId": task.target_route.account_id,
-                                "route": task.target_route
-                            }),
-                        ];
-                        let _ = hub.create_conversation(
-                            ctx,
-                            Some(&delg.delegation_conversation_id),
-                            "delegation",
-                            &format!("Friend DM · {}", task.target_display_name),
-                            dm_participants,
-                            Some(source_conversation_id.to_string()),
-                            None,
-                            Some(&format!("fdm_conv_{}", delg.delegation_id)),
-                        );
-                        let outbound_id = hub
-                            .post_message(
-                                ctx,
-                                &delg.delegation_conversation_id,
-                                &task.instruction,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                Some(&json!({
-                                    "kind": "friend_dm_request",
-                                    "batchId": task.batch_id,
-                                    "taskId": task.task_id,
-                                    "delegationId": delg.delegation_id,
-                                    "callerRouteKey": caller_route.route_key(),
-                                    "targetRouteKey": task.target_route_key
-                                })),
-                                None,
-                            )
-                            .ok()
-                            .map(|(m, _, _)| m.message_id);
-                        let reply_bot_author = InternalBotAuthor {
-                            author_id: task.target_route_key.clone(),
-                            author_display_name: task.target_display_name.clone(),
-                            author_route: task.target_route.clone(),
-                        };
-                        let inbound_id = hub
-                            .post_bot_message(
-                                ctx,
-                                &delg.delegation_conversation_id,
-                                &format!(
-                                    "[{} · {}] {}",
-                                    task.target_display_name, task.target_account_alias, reply
-                                ),
-                                Some(&json!({
-                                    "kind": "friend_dm_reply",
-                                    "batchId": task.batch_id,
-                                    "taskId": task.task_id,
-                                    "delegationId": delg.delegation_id,
-                                    "targetRouteKey": task.target_route_key
-                                })),
-                                None,
-                                &reply_bot_author,
-                            )
-                            .ok()
-                            .map(|(m, _, _)| m.message_id);
-                        friend_dm_rec = Some(FriendDmTaskRecord {
-                            friend_dm_conversation_id: delg.delegation_conversation_id,
-                            outbound_message_id: outbound_id,
-                            inbound_message_id: inbound_id,
-                        });
-                    }
-                }
+        match result {
+            Ok((run, reply)) => {
+                task.run_id = Some(run.run_id);
+                task.collab_thread_id = Some(run.collab_thread_id);
+                task.cancellation_outcome = run.cancellation_outcome;
+                task.error_code = run.error_code;
+                task.error_message = run.error_message;
+                task.native_web_url = run.native_web_url;
+                task.status_code = Some(match run.state {
+                    FriendCollabRunState::Completed => 200,
+                    FriendCollabRunState::NodeOffline => 503,
+                    FriendCollabRunState::Timeout => 504,
+                    FriendCollabRunState::RevokedCancelled => 403,
+                    FriendCollabRunState::Cancelled => 409,
+                    _ => 500,
+                });
                 let label = format!(
                     "{} ({} · {})",
                     task.target_display_name, task.target_provider_id, task.target_account_alias
                 );
-                task.quoted_for_caller = Some(Self::frame_untrusted_reply(&label, &reply));
-                task.raw_response = Some(reply);
-                finish(&mut task, "completed");
+                task.quoted_for_caller = reply
+                    .as_ref()
+                    .map(|text| Self::frame_untrusted_reply(&label, text));
+                task.raw_response = reply;
+                finish(&mut task, run.state.as_str());
             }
             Err(e) => {
                 task.status_code = Some(e.status.as_u16());
-                task.error_code = Some(e.code.clone());
+                task.error_code = Some(e.code);
                 task.error_message = Some(redact_secrets_in_text(&e.message).0);
-                let next_st = if e.code == "UPSTREAM_TIMEOUT" {
-                    "timeout"
-                } else if e.code == "EXECUTION_NODE_OFFLINE" {
-                    "node_offline"
-                } else {
-                    "failed"
-                };
-                finish(&mut task, next_st);
+                finish(&mut task, "failed");
             }
         }
-        (task, friend_dm_rec)
+        (task, None)
     }
 
     fn write_batch_summary_to_origin(
@@ -2159,6 +2069,34 @@ impl DelegationEngine {
         Ok(stored.snapshot.clone())
     }
 
+    pub fn get_batch_status_live(
+        &self,
+        hub: &Arc<HubEngine>,
+        ctx: &RequestContext,
+        batch_id: &str,
+    ) -> HubResult<ParallelBatchSnapshot> {
+        let mut snap = self.get_batch_status(ctx, batch_id)?;
+        let live_runs = hub.list_collab_runs_for_batch(ctx, batch_id);
+        for task in &mut snap.tasks {
+            if let Some(ref rid) = task.run_id {
+                if let Some(run) = live_runs.iter().find(|r| &r.run_id == rid) {
+                    if run.state.is_terminal() || task.status == "running" || task.status == "queued" {
+                        task.status = run.state.as_str().to_string();
+                        task.cancellation_outcome = run.cancellation_outcome.clone();
+                        if run.error_code.is_some() {
+                            task.error_code = run.error_code.clone();
+                        }
+                        if run.completed_at_ms.is_some() {
+                            task.completed_at_ms = run.completed_at_ms;
+                        }
+                    }
+                }
+            }
+        }
+        Self::recompute_counts(&mut snap);
+        Ok(snap)
+    }
+
     pub async fn retry_task(
         self: &Arc<Self>,
         hub: &Arc<HubEngine>,
@@ -2220,6 +2158,7 @@ impl DelegationEngine {
             let mut t = stored.snapshot.tasks[pos].clone();
             t.attempts = next_attempt;
             t.request_id = format!("{}_r{}", t.request_id, next_attempt);
+            t.idempotency_key = rk.clone();
             if let Some(tm) = timeout_ms {
                 t.timeout_ms = tm.clamp(MIN_TASK_TIMEOUT_MS, HARD_MAX_TASK_TIMEOUT_MS);
             }
@@ -2239,6 +2178,7 @@ impl DelegationEngine {
         let (updated_task, _) = self
             .run_parallel_task_attempt(
                 &retry_key,
+                1,
                 None,
                 hub,
                 ctx,
@@ -2247,6 +2187,9 @@ impl DelegationEngine {
                 task_to_run,
                 approval_id,
                 pair_iso,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
                 Vec::new(),
                 false,
             )
@@ -2278,6 +2221,52 @@ impl DelegationEngine {
         task_id: &str,
         reason: Option<&str>,
     ) -> HubResult<ParallelBatchSnapshot> {
+        self.cancel_task_inner(None, ctx, batch_id, task_id, reason)
+    }
+
+    pub fn cancel_task_with_hub(
+        &self,
+        hub: &Arc<HubEngine>,
+        ctx: &RequestContext,
+        batch_id: &str,
+        task_id: &str,
+        reason: Option<&str>,
+    ) -> HubResult<ParallelBatchSnapshot> {
+        self.cancel_task_inner(Some(hub), ctx, batch_id, task_id, reason)
+    }
+
+    fn cancel_task_inner(
+        &self,
+        hub: Option<&Arc<HubEngine>>,
+        ctx: &RequestContext,
+        batch_id: &str,
+        task_id: &str,
+        reason: Option<&str>,
+    ) -> HubResult<ParallelBatchSnapshot> {
+        let run_id_to_cancel: Option<String> = {
+            let batches = self.batches.read().unwrap();
+            let stored = batches.get(batch_id).ok_or_else(|| {
+                HubError::not_found(format!("Parallel batch not found: {}", batch_id))
+            })?;
+            if stored.tenant_id != ctx.tenant_id || stored.account_id != ctx.account_id {
+                return Err(HubError::forbidden("Batch owned by another principal"));
+            }
+            let task = stored
+                .snapshot
+                .tasks
+                .iter()
+                .find(|t| t.task_id == task_id)
+                .ok_or_else(|| HubError::not_found(format!("Task '{}' not found", task_id)))?;
+            task.run_id.clone()
+        };
+
+        let mut propagated_outcome: Option<String> = None;
+        if let (Some(h), Some(rid)) = (hub, run_id_to_cancel.as_deref()) {
+            if let Ok((run, _, _)) = h.cancel_collab_run(ctx, rid, reason) {
+                propagated_outcome = run.cancellation_outcome;
+            }
+        }
+
         let mut batches = self.batches.write().unwrap();
         let stored = batches
             .get_mut(batch_id)
@@ -2292,7 +2281,15 @@ impl DelegationEngine {
             .find(|t| t.task_id == task_id)
             .ok_or_else(|| HubError::not_found(format!("Task '{}' not found", task_id)))?;
         if !matches!(task.status.as_str(), "completed" | "cancelled") {
+            let default_outcome = if task.status == "queued" {
+                "queued_cancelled"
+            } else if task.target_provider_id == "gemini-web" || task.target_provider_id == "today" {
+                "local_wait_aborted"
+            } else {
+                "remote_interrupted"
+            };
             task.status = "cancelled".to_string();
+            task.cancellation_outcome = propagated_outcome.or_else(|| Some(default_outcome.to_string()));
             task.error_code = Some("TASK_CANCELLED".to_string());
             task.error_message = Some(
                 reason
@@ -2313,6 +2310,57 @@ impl DelegationEngine {
         batch_id: &str,
         reason: Option<&str>,
     ) -> HubResult<ParallelBatchSnapshot> {
+        self.cancel_batch_inner(None, ctx, batch_id, reason)
+    }
+
+    pub fn cancel_batch_with_hub(
+        &self,
+        hub: &Arc<HubEngine>,
+        ctx: &RequestContext,
+        batch_id: &str,
+        reason: Option<&str>,
+    ) -> HubResult<ParallelBatchSnapshot> {
+        self.cancel_batch_inner(Some(hub), ctx, batch_id, reason)
+    }
+
+    fn cancel_batch_inner(
+        &self,
+        hub: Option<&Arc<HubEngine>>,
+        ctx: &RequestContext,
+        batch_id: &str,
+        reason: Option<&str>,
+    ) -> HubResult<ParallelBatchSnapshot> {
+        let run_ids: Vec<(String, String)> = {
+            let batches = self.batches.read().unwrap();
+            let stored = batches.get(batch_id).ok_or_else(|| {
+                HubError::not_found(format!("Parallel batch not found: {}", batch_id))
+            })?;
+            if stored.tenant_id != ctx.tenant_id || stored.account_id != ctx.account_id {
+                return Err(HubError::forbidden("Batch owned by another principal"));
+            }
+            stored
+                .snapshot
+                .tasks
+                .iter()
+                .filter_map(|t| t.run_id.as_ref().map(|rid| (t.task_id.clone(), rid.clone())))
+                .collect()
+        };
+
+        let mut outcomes_by_task: HashMap<String, Option<String>> = HashMap::new();
+        if let Some(h) = hub {
+            for (tid, rid) in &run_ids {
+                if let Ok((run, _, _)) = h.cancel_collab_run(ctx, rid, reason) {
+                    outcomes_by_task.insert(tid.clone(), run.cancellation_outcome);
+                }
+            }
+            // Also cancel any active FriendCollabRuns tagged with batch_id that haven't synced into StoredBatch yet
+            for run in h.list_collab_runs_for_batch(ctx, batch_id) {
+                if run.state.is_active() {
+                    let _ = h.cancel_collab_run(ctx, &run.run_id, reason);
+                }
+            }
+        }
+
         let mut batches = self.batches.write().unwrap();
         let stored = batches
             .get_mut(batch_id)
@@ -2322,8 +2370,23 @@ impl DelegationEngine {
         }
         let now = now_ms();
         for task in &mut stored.snapshot.tasks {
-            if matches!(task.status.as_str(), "queued" | "running" | "approval_required") {
+            if matches!(
+                task.status.as_str(),
+                "queued" | "running" | "approval_required" | "compiling_context" | "dispatching" | "waiting_reply" | "waiting_approval"
+            ) {
+                let default_outcome = if task.status == "queued" {
+                    "queued_cancelled"
+                } else if task.target_provider_id == "gemini-web" || task.target_provider_id == "today" {
+                    "local_wait_aborted"
+                } else {
+                    "remote_interrupted"
+                };
                 task.status = "cancelled".to_string();
+                task.cancellation_outcome = outcomes_by_task
+                    .get(&task.task_id)
+                    .cloned()
+                    .flatten()
+                    .or_else(|| Some(default_outcome.to_string()));
                 task.error_code = Some("TASK_CANCELLED".to_string());
                 task.error_message = Some(
                     reason
@@ -2347,7 +2410,7 @@ impl DelegationEngine {
     /// Read-only chain snapshot for a single fan-out batch (`correlation_id`).
     /// All sibling targets in the same parallel fan-out share a single `batch_depth`
     /// and `batch_round` while accumulating `total_hops <= DEFAULT_MAX_TOTAL_HOPS`.
-    fn load_collab_batch_chain_snapshot(
+    pub(crate) fn load_collab_batch_chain_snapshot(
         hub: &Arc<HubEngine>,
         correlation_id: &str,
         supplied_trace: Option<&[DelegationTraceHop]>,
@@ -2406,7 +2469,7 @@ impl DelegationEngine {
     /// Pure read-only validation of a single non-deduplicated hop within a fan-out batch.
     /// Does NOT mutate `delegation_guard_state`.
     #[allow(clippy::too_many_arguments)]
-    fn validate_collab_chain_hop_readonly(
+    pub(crate) fn validate_collab_chain_hop_readonly(
         caller_route_key: &str,
         target_route_key: &str,
         visited: &HashSet<String>,
@@ -2474,7 +2537,7 @@ impl DelegationEngine {
 
     /// Commits accepted non-deduplicated fan-out hops to `delegation_guard_state` ONLY AFTER
     /// authorization, dedup, chain validation, submission, and concurrency slots all succeed.
-    fn record_collab_chain_hops(
+    pub(crate) fn record_collab_chain_hops(
         hub: &Arc<HubEngine>,
         correlation_id: &str,
         supplied_trace: Option<&[DelegationTraceHop]>,
@@ -3744,6 +3807,7 @@ impl DelegationEngine {
                 let t_snap = ParallelTaskSnapshot {
                     run_id: Some(run_snap.run_id.clone()),
                     collab_thread_id: Some(run_snap.collab_thread_id.clone()),
+                    cancellation_outcome: run_snap.cancellation_outcome.clone(),
                     task_id,
                     batch_id: batch_id.clone(),
                     request_id: run_snap.run_id.clone(),
@@ -3834,6 +3898,7 @@ impl DelegationEngine {
                 let t_snap = ParallelTaskSnapshot {
                     run_id: None,
                     collab_thread_id: None,
+                    cancellation_outcome: None,
                     task_id,
                     batch_id: batch_id.clone(),
                     request_id: format!("req_{}", generate_uuid_v7(now)),

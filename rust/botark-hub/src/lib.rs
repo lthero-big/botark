@@ -7,6 +7,7 @@ pub mod crypto;
 pub mod delegation;
 pub mod error;
 pub mod export;
+pub mod friend_mcp;
 pub mod grok_routine;
 pub mod hub_state;
 pub mod models;
