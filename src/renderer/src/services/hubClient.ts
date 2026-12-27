@@ -1,7 +1,8 @@
 import type { GeminiModel, GeminiUsage } from '@shared/gemini'
 import {
   ALLOWED_HUB_PROXY_HEADERS,
-  type DesktopHubProxyMethod
+  type DesktopHubProxyMethod,
+  type DesktopServerSessionStatusView
 } from '@shared/desktopServerBridge'
 import {
   DESKTOP_VAULT_TOKEN_SENTINEL,
@@ -1140,6 +1141,44 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
     userAuthEnabled,
     compatibility,
     handshake
+  }
+}
+
+interface DesktopHubOAuthBridge {
+  start(hubId: string, provider: 'google' | 'github'): Promise<
+    { ok: true; session: DesktopServerSessionStatusView } | { ok: false; errorCode: string }
+  >
+  cancel(hubId: string): Promise<void>
+}
+
+// Only the registered Hub ID and provider cross into main. No renderer-supplied redirect URL.
+export async function loginWithDesktopOAuth(
+  hubId: string,
+  provider: 'google' | 'github',
+  signal?: AbortSignal
+) {
+  const bridge = (globalThis as { window?: { desktopHubOAuth?: DesktopHubOAuthBridge } }).window?.desktopHubOAuth
+  if (!bridge || !getDesktopServerProfilesBridge()) {
+    throw new HubClientError(403, 'OAUTH_DISABLED', '桌面 OAuth 不可用。')
+  }
+  if (signal?.aborted) throw new HubClientError(400, 'OAUTH_CANCELLED', '登录已取消。')
+  const cancel = (): void => { void bridge.cancel(hubId).catch(() => undefined) }
+  signal?.addEventListener('abort', cancel, { once: true })
+  try {
+    const result = await bridge.start(hubId, provider)
+    if (!result.ok) throw new HubClientError(403, result.errorCode, '桌面 OAuth 登录失败。')
+    const session = result.session
+    if (!session?.hasSession || !session.encryptedAtRest || session.hubId !== hubId || !session.accountId) {
+      throw new HubClientError(502, 'INVALID_AUTH_RESPONSE', '未找到当前服务器的加密会话。')
+    }
+    markScopeVerifiedInDesktopVault(hubId, session.accountId)
+    return {
+      session,
+      accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+      refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL
+    }
+  } finally {
+    signal?.removeEventListener('abort', cancel)
   }
 }
 
@@ -2773,6 +2812,10 @@ export function connectHubWebSocket(options: {
       }),
     ping: () => sendJson({ type: 'ping' }),
     close: (code = 1000, reason = 'client_close') => {
+      // Ignore a superseded desktop socket's late 4401 after a new login.
+      if (reason === 'client_switch_or_disconnect' && getDesktopServerProfilesBridge()) {
+        ws.onmessage = ws.onclose = ws.onerror = null
+      }
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close(code, reason)
       }

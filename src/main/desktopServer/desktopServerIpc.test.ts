@@ -120,3 +120,13 @@ describe('desktopServerIpc sender isolation & bridge handlers', () => {
     expect(stopMobileSyncMock).toHaveBeenCalledOnce()
   })
 })
+
+it('restricts OAuth to the main frame and rejects renderer-supplied URLs', async () => {
+  const start = handlers.get('desktop-hub:oauth-start')!
+  const cancel = handlers.get('desktop-hub:oauth-cancel')!
+  await expect(start(subframeEvent, 'hub-main', 'github')).rejects.toThrow(/Unauthorized IPC sender/)
+  expect(() => cancel(webviewEvent, 'hub-main')).toThrow(/Unauthorized IPC sender/)
+  await expect(start(validEvent, 'hub-main', 'https://redirect.invalid')).resolves.toEqual({
+    ok: false, errorCode: 'AUTH_FAILED'
+  })
+})

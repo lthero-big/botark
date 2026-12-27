@@ -79,8 +79,15 @@ afterEach(() => {
 })
 
 async function begin() {
+  send.mockClear()
+  send.mockResolvedValueOnce({
+    latencyMs: 1, statusCode: 200, contentType: 'application/json',
+    body: { ok: true, oauthProviders: ['github'] }
+  })
   const result = proxy.startDesktopOAuth(hubId, 'github', controller.signal)
   await vi.waitFor(() => expect(open).toHaveBeenCalledOnce())
+  expect(send.mock.calls[0][0]).toMatchObject({ method: 'GET', path: '/api/hub/v1/auth/methods' })
+  send.mockClear()
   const start = new URL(open.mock.calls[0][0])
   expect(start.origin + start.pathname).toBe('https://hub.example.invalid/api/hub/v1/auth/oauth/github/start')
   const callback = new URL(start.searchParams.get('redirect_uri')!)
@@ -244,4 +251,53 @@ it('rejects incomplete exchange before overwriting an existing session', async (
   await fetch(callback)
   expect(await result).toEqual({ ok: false, errorCode: 'AUTH_FAILED' })
   expect(await store.readSessionSecretForMain(ref)).toMatchObject(tokens)
+})
+
+it('keeps external login closed on a 723 Hub without enabled providers', async () => {
+  respond({ ok: true, oauthProviders: [] })
+  expect(await proxy.startDesktopOAuth(hubId, 'github', controller.signal)).toEqual({
+    ok: false, errorCode: 'OAUTH_DISABLED'
+  })
+  expect(open).not.toHaveBeenCalled()
+  expect(send).toHaveBeenCalledOnce()
+})
+
+const invitePath = '/api/hub/v1/auth/invites/hubinv_' + 'a'.repeat(43)
+
+it('previews and activates a 723 invite through the public JSON bridge without leaking credentials', async () => {
+  respond({ ok: true, valid: true, oauthProviders: [] })
+  const preview = await proxy.executeProxyRequest({ hubId, method: 'GET', path: invitePath, requireAuth: false })
+  expect(preview.data?.valid).toBe(true)
+  respond({ ok: true, device, ...tokens, credential: 'mock-credential' })
+  const result = await proxy.executeProxyRequest({
+    hubId, method: 'POST', path: invitePath + '/activate', requireAuth: false,
+    body: { email: invite.email, password: invite.password }
+  })
+  expect(result.sessionUpdated).toMatchObject(ref)
+  expect(result.data?.accessToken).toBe('__botark_desktop_safe_storage__')
+  expect(JSON.stringify(result)).not.toContain('mock-')
+  expect(await store.readSessionSecretForMain(ref)).toMatchObject(tokens)
+})
+
+it('rejects binary session responses and malformed public paths before network access', async () => {
+  for (const path of [invitePath + '/activate', '/api/hub/v1/auth/login']) {
+    expect((await proxy.executeProxyRequest({
+      hubId, method: 'POST', path, requireAuth: false, responseType: 'binary'
+    })).ok).toBe(false)
+  }
+  for (const path of [invitePath + '/extra', invitePath + '?debug=1', '/api/hub/v1/auth/methods']) {
+    expect((await proxy.executeProxyRequest({ hubId, method: 'POST', path, requireAuth: false })).ok).toBe(false)
+  }
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('invalidates only the requesting Hub on an authenticated USER_DISABLED error', async () => {
+  await store.upsertProfile({ hubId: 'other', displayName: 'Other', endpointUrl: 'https://other.invalid' })
+  await proxy.submitDesktopAuth('other', login)
+  await proxy.submitDesktopAuth(hubId, login)
+  respond({ ok: false, code: 'USER_DISABLED' }, 403)
+  const result = await proxy.executeProxyRequest({ ...ref, method: 'GET', path: '/api/hub/v1/auth/me' })
+  expect(result.errorCode).toBe('USER_DISABLED')
+  expect(await store.readSessionSecretForMain(ref)).toBeNull()
+  expect(await store.readSessionSecretForMain({ ...ref, hubId: 'other' })).toMatchObject(tokens)
 })
