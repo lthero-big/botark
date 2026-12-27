@@ -48,6 +48,9 @@
 		B1A70000000000000000020B /* HubStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000020C /* HubStore.swift */; };
 		B1A70000000000000000020D /* HubConnectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000020E /* HubConnectionView.swift */; };
 		B1A70000000000000000020F /* HubClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000210 /* HubClientTests.swift */; };
+		B1A700000000000000000211 /* HubCollabModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000212 /* HubCollabModels.swift */; };
+		B1A700000000000000000213 /* HubNotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000214 /* HubNotificationService.swift */; };
+		B1A700000000000000000215 /* HubCollabViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000216 /* HubCollabViews.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -111,6 +114,9 @@
 		B1A70000000000000000020C /* HubStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubStore.swift; sourceTree = "<group>"; };
 		B1A70000000000000000020E /* HubConnectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubConnectionView.swift; sourceTree = "<group>"; };
 		B1A700000000000000000210 /* HubClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubClientTests.swift; sourceTree = "<group>"; };
+		B1A700000000000000000212 /* HubCollabModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubCollabModels.swift; sourceTree = "<group>"; };
+		B1A700000000000000000214 /* HubNotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubNotificationService.swift; sourceTree = "<group>"; };
+		B1A700000000000000000216 /* HubCollabViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubCollabViews.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -122,6 +128,7 @@
 				5789E36DE6128E8D47A28888 /* DirectHermesClient.swift */,
 				B1A700000000000000000208 /* HubApiClient.swift */,
 				B1A700000000000000000206 /* HubKeychainStore.swift */,
+				B1A700000000000000000214 /* HubNotificationService.swift */,
 				B1A70000000000000000020C /* HubStore.swift */,
 				B1A700000000000000000204 /* HubTransportSecurity.swift */,
 				B1A70000000000000000020A /* HubWebSocketClient.swift */,
@@ -160,6 +167,7 @@
 				6C926A7C489C17FB34A432FA /* BotListView.swift */,
 				0D421E4D33505238D2C84C35 /* ChatView.swift */,
 				B1A700000000000000000104 /* ComposerTextView.swift */,
+				B1A700000000000000000216 /* HubCollabViews.swift */,
 				B1A70000000000000000020E /* HubConnectionView.swift */,
 				B1A700000000000000000106 /* LiveRunsSection.swift */,
 				A1C9998F25E8CAF5F0B3DE9C /* PlatformBadgeView.swift */,
@@ -221,6 +229,7 @@
 		FEF165AB4494412C3257214C /* Models */ = {
 			isa = PBXGroup;
 			children = (
+				B1A700000000000000000212 /* HubCollabModels.swift */,
 				B1A700000000000000000202 /* HubProtocolModels.swift */,
 				B1A700000000000000000102 /* PromptTemplateEngine.swift */,
 				9BED8010708C71AD4DDBD184 /* SyncProtocol.swift */,
@@ -334,8 +343,11 @@
 				EEACECD7D25DF2FEDFD26B71 /* DesktopBridgeClient.swift in Sources */,
 				4C7ACF35171F48BB1F1DF925 /* DirectHermesClient.swift in Sources */,
 				B1A700000000000000000207 /* HubApiClient.swift in Sources */,
+				B1A700000000000000000211 /* HubCollabModels.swift in Sources */,
+				B1A700000000000000000215 /* HubCollabViews.swift in Sources */,
 				B1A70000000000000000020D /* HubConnectionView.swift in Sources */,
 				B1A700000000000000000205 /* HubKeychainStore.swift in Sources */,
+				B1A700000000000000000213 /* HubNotificationService.swift in Sources */,
 				B1A700000000000000000201 /* HubProtocolModels.swift in Sources */,
 				B1A70000000000000000020B /* HubStore.swift in Sources */,
 				B1A700000000000000000203 /* HubTransportSecurity.swift in Sources */,

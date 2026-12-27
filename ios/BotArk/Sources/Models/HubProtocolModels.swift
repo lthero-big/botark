@@ -37,8 +37,13 @@ public enum HubProtocolConstants {
 
     /// Least-privilege scopes requested during standard device pairing.
     public static let minimalPairingScopes: [String] = ["sync:read", "sync:write"]
+    public static let syncWriteScope = "sync:write"
     /// Optional scope requested on-demand when the user opts into attachment download/preview.
     public static let attachmentReadScope = "attachment:read"
+    /// Bounded FIFO caps for persisted notification deduplication ledgers inside Keychain domain state.
+    public static let maxNotifiedCollabRunIds = 500
+    public static let maxNotifiedCollabEventIds = 500
+    public static let maxWsCollabEventDedupEntries = 512
 
     public static let nodeOfflineNotice = "桌面本地执行节点离线，云端 Bot 可继续使用。"
 }
@@ -411,6 +416,10 @@ public struct HubGrant: Codable, Equatable, Sendable {
         grantedScopes.contains(HubProtocolConstants.attachmentReadScope)
     }
 
+    public var hasSyncWrite: Bool {
+        grantedScopes.contains(HubProtocolConstants.syncWriteScope)
+    }
+
     public init(
         deviceId: String,
         fingerprint: String,
@@ -611,14 +620,32 @@ public struct HubConversationPreview: Codable, Equatable, Identifiable, Sendable
     public let conversationId: String
     public let title: String
     public let kind: String
+    public let surface: String?
     public let unreadCount: Int
     public let lastMessagePreview: String?
     public let updatedAtMs: Int64?
+
+    /// Deterministic surface resolution matching Rust Hub `resolve_conversation_surface` (`rhea-680` §1.1).
+    public var resolvedSurface: String {
+        if let surface {
+            let trimmed = surface.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if trimmed == "inbox" || trimmed == "internal_collab" {
+                return trimmed
+            }
+        }
+        return kind.lowercased() == "delegation" ? "internal_collab" : "inbox"
+    }
+
+    /// True ONLY for ordinary DM/group inbox conversations (never internal collaboration or legacy delegation).
+    public var isOrdinaryPreview: Bool {
+        resolvedSurface != "internal_collab" && kind.lowercased() != "delegation"
+    }
 
     public init(
         conversationId: String,
         title: String,
         kind: String = "group",
+        surface: String? = nil,
         unreadCount: Int = 0,
         lastMessagePreview: String? = nil,
         updatedAtMs: Int64? = nil
@@ -626,9 +653,31 @@ public struct HubConversationPreview: Codable, Equatable, Identifiable, Sendable
         self.conversationId = conversationId
         self.title = title
         self.kind = kind
+        self.surface = surface
         self.unreadCount = unreadCount
         self.lastMessagePreview = lastMessagePreview
         self.updatedAtMs = updatedAtMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationId
+        case title
+        case kind
+        case surface
+        case unreadCount
+        case lastMessagePreview
+        case updatedAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        conversationId = try c.decode(String.self, forKey: .conversationId)
+        title = try c.decode(String.self, forKey: .title)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "group"
+        surface = try c.decodeIfPresent(String.self, forKey: .surface)
+        unreadCount = try c.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0
+        lastMessagePreview = try c.decodeIfPresent(String.self, forKey: .lastMessagePreview)
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
     }
 }
 
@@ -649,6 +698,18 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
     public var isDeleted: Bool
     public var deletedBy: String?
     public var attachments: [HubAttachmentSummary]
+    /// Structured server `metadata.kind` (e.g. `friend_collab_request`, `friend_collab_reply`).
+    public let metadataKind: String?
+    public let metadataCollabRunId: String?
+    public let metadataCollabThreadId: String?
+
+    /// True ONLY for server-structured internal collaboration protocol rows (never plain user text).
+    public var isInternalCollabProtocolMessage: Bool {
+        HubCollabProtocolFilter.isInternalProtocolMessage(
+            metadataKind: metadataKind,
+            authorRole: role
+        )
+    }
 
     public init(
         messageId: String,
@@ -664,7 +725,10 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         version: Int? = nil,
         isDeleted: Bool = false,
         deletedBy: String? = nil,
-        attachments: [HubAttachmentSummary] = []
+        attachments: [HubAttachmentSummary] = [],
+        metadataKind: String? = nil,
+        metadataCollabRunId: String? = nil,
+        metadataCollabThreadId: String? = nil
     ) {
         self.messageId = messageId
         self.conversationId = conversationId
@@ -680,6 +744,9 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         self.isDeleted = isDeleted
         self.deletedBy = deletedBy
         self.attachments = attachments
+        self.metadataKind = metadataKind
+        self.metadataCollabRunId = metadataCollabRunId
+        self.metadataCollabThreadId = metadataCollabThreadId
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -697,6 +764,9 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         case isDeleted
         case deletedBy
         case attachments
+        case metadataKind
+        case metadataCollabRunId
+        case metadataCollabThreadId
     }
 
     public init(from decoder: Decoder) throws {
@@ -715,6 +785,9 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
         deletedBy = try c.decodeIfPresent(String.self, forKey: .deletedBy)
         attachments = try c.decodeIfPresent([HubAttachmentSummary].self, forKey: .attachments) ?? []
+        metadataKind = try c.decodeIfPresent(String.self, forKey: .metadataKind)
+        metadataCollabRunId = try c.decodeIfPresent(String.self, forKey: .metadataCollabRunId)
+        metadataCollabThreadId = try c.decodeIfPresent(String.self, forKey: .metadataCollabThreadId)
     }
 }
 
@@ -830,6 +903,18 @@ public struct HubDomainState: Codable, Equatable, Sendable {
     public var lastReadSeqByConversation: [String: UInt64]
     /// Last top-visible reading anchor message ID per conversation.
     public var readAnchors: [String: String]
+    /// Per-domain collaboration notification mute toggle (isolated per `(hubId, accountId)`).
+    public var collabNotificationsMuted: Bool
+    /// True once the initial collaboration terminal-run baseline has been recorded (prevents cold-start floods).
+    public var hasInitializedCollabNotificationBaseline: Bool
+    /// Bounded FIFO ledger of terminal `runId`s already handled (baseline, muted, or delivered).
+    public var notifiedCollabRunIds: [String]
+    /// Bounded FIFO ledger of processed collaboration `eventId`s for cross-reconnect deduplication.
+    public var notifiedCollabEventIds: [String]
+
+    public var ordinaryPreviews: [HubConversationPreview] {
+        previews.filter(\.isOrdinaryPreview)
+    }
 
     public var isCrossAccountAuthorized: Bool {
         guard !blocked,
@@ -863,7 +948,11 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         lastConfigSeq: UInt64 = 0,
         lastReadMessageId: [String: String] = [:],
         lastReadSeqByConversation: [String: UInt64] = [:],
-        readAnchors: [String: String] = [:]
+        readAnchors: [String: String] = [:],
+        collabNotificationsMuted: Bool = false,
+        hasInitializedCollabNotificationBaseline: Bool = false,
+        notifiedCollabRunIds: [String] = [],
+        notifiedCollabEventIds: [String] = []
     ) {
         self.profile = profile
         self.grant = grant
@@ -879,6 +968,10 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         self.lastReadMessageId = lastReadMessageId
         self.lastReadSeqByConversation = lastReadSeqByConversation
         self.readAnchors = readAnchors
+        self.collabNotificationsMuted = collabNotificationsMuted
+        self.hasInitializedCollabNotificationBaseline = hasInitializedCollabNotificationBaseline
+        self.notifiedCollabRunIds = notifiedCollabRunIds
+        self.notifiedCollabEventIds = notifiedCollabEventIds
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -896,6 +989,10 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         case lastReadMessageId
         case lastReadSeqByConversation
         case readAnchors
+        case collabNotificationsMuted
+        case hasInitializedCollabNotificationBaseline
+        case notifiedCollabRunIds
+        case notifiedCollabEventIds
     }
 
     public init(from decoder: Decoder) throws {
@@ -914,6 +1011,10 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         lastReadMessageId = try c.decodeIfPresent([String: String].self, forKey: .lastReadMessageId) ?? [:]
         lastReadSeqByConversation = try c.decodeIfPresent([String: UInt64].self, forKey: .lastReadSeqByConversation) ?? [:]
         readAnchors = try c.decodeIfPresent([String: String].self, forKey: .readAnchors) ?? [:]
+        collabNotificationsMuted = try c.decodeIfPresent(Bool.self, forKey: .collabNotificationsMuted) ?? false
+        hasInitializedCollabNotificationBaseline = try c.decodeIfPresent(Bool.self, forKey: .hasInitializedCollabNotificationBaseline) ?? false
+        notifiedCollabRunIds = try c.decodeIfPresent([String].self, forKey: .notifiedCollabRunIds) ?? []
+        notifiedCollabEventIds = try c.decodeIfPresent([String].self, forKey: .notifiedCollabEventIds) ?? []
     }
 }
 
@@ -936,6 +1037,11 @@ public enum HubClientError: Error, LocalizedError, Equatable, Sendable {
     case roomNotFound(String)
     case attachmentScopeRequired
     case attachmentAccessDenied(code: String?, message: String?)
+    case syncWriteScopeRequired
+    case collabUnsupported
+    case collabPermissionDenied(code: String?, message: String?)
+    case collabConflict(code: String?, message: String?)
+    case collabOwnershipRequired(String)
     case invalidAttachment(String)
     case attachmentBudgetExceeded(String)
     case attachmentBlobMissing(uploadKey: String)
@@ -984,6 +1090,22 @@ public enum HubClientError: Error, LocalizedError, Equatable, Sendable {
             return extra.isEmpty
                 ? "服务端拒绝附件访问（HTTP 403，当前会话凭据已保留）"
                 : "服务端拒绝附件访问（HTTP 403，当前会话凭据已保留）：\(extra)"
+        case .syncWriteScopeRequired:
+            return "当前设备缺少 sync:write 权限，仅支持只读查看协作状态"
+        case .collabUnsupported:
+            return "当前 Hub 基线暂不支持后台好友协作 API（已优雅降级）"
+        case .collabPermissionDenied(let code, let message):
+            let extra = [code, message].compactMap { $0 }.joined(separator: ": ")
+            return extra.isEmpty
+                ? "协作操作未获服务端授权（当前会话与凭据已保留）"
+                : "协作操作未获服务端授权（当前会话与凭据已保留）：\(extra)"
+        case .collabConflict(let code, let message):
+            let extra = [code, message].compactMap { $0 }.joined(separator: ": ")
+            return extra.isEmpty
+                ? "协作状态已变更，请刷新后重试"
+                : "协作状态冲突（\(extra)）"
+        case .collabOwnershipRequired(let detail):
+            return "当前账号仅具只读权限，无法修改他人协作主题：\(detail)"
         case .invalidAttachment(let reason):
             return "Invalid attachment: \(reason)"
         case .attachmentBudgetExceeded(let reason):

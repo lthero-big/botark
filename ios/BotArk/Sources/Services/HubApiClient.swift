@@ -22,6 +22,18 @@ public actor HubApiClient {
     private let nowMs: @Sendable () -> Int64
     private let baseURL: URL
     private var clockOffsetMs: Int64?
+    /// Monotonically incremented on domain revocation so late in-flight responses can NEVER restore revoked cache.
+    private var domainEpoch: UInt64 = 0
+    /// Per-conversation revocation epoch so late room/collab responses can NEVER restore a revoked room.
+    private var revokedRoomEpochs: [String: UInt64] = [:]
+
+    public struct CollabNotificationEvaluation: Equatable, Sendable {
+        public let pendingRunIds: [String]
+        public let isBaselineInitialization: Bool
+        public let isMuted: Bool
+        public let isDuplicateEvent: Bool
+        public let domainEpoch: UInt64
+    }
 
     private enum DeltaFallbackTrigger: Error {
         case requiresSnapshot(String)
@@ -451,6 +463,7 @@ public actor HubApiClient {
         if state.blocked {
             throw HubClientError.hubBlocked(state.blockReason ?? "Incompatible Hub")
         }
+        let startDomainEpoch = domainEpoch
         let response = try await authorizedRequest(
             path: "conversations/previews",
             method: "GET",
@@ -459,6 +472,7 @@ public actor HubApiClient {
             idempotencyKey: nil,
             scopedConversationId: nil
         )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch)
         try checkResponseOwnership(response)
 
         guard let rawPreviews = response["previews"] as? [Any] else {
@@ -498,6 +512,7 @@ public actor HubApiClient {
                     conversationId: conversationId,
                     title: title,
                     kind: (obj["kind"] as? String) ?? "group",
+                    surface: obj["surface"] as? String,
                     unreadCount: unread,
                     lastMessagePreview: obj["lastMessagePreview"] as? String,
                     updatedAtMs: lastActivityAtMs ?? fallbackUpdatedAtMs
@@ -562,10 +577,13 @@ public actor HubApiClient {
         conversationId: String,
         base: HubConversationSnapshot
     ) async throws -> HubConversationSnapshot {
+        let startDomainEpoch = domainEpoch
+        let startRoomEpoch = revokedRoomEpochs[conversationId] ?? 0
         var view = base
 
         for _ in 0..<HubProtocolConstants.maxConversationEventPages {
             try Task.checkCancellation()
+            try ensureNotRevoked(domainEpoch: startDomainEpoch, conversationId: conversationId, roomEpoch: startRoomEpoch)
             guard let cursor = view.resumeCursor, !cursor.isEmpty else {
                 throw DeltaFallbackTrigger.requiresSnapshot("Missing resumeCursor")
             }
@@ -580,6 +598,7 @@ public actor HubApiClient {
                 scopedConversationId: conversationId
             )
 
+            try ensureNotRevoked(domainEpoch: startDomainEpoch, conversationId: conversationId, roomEpoch: startRoomEpoch)
             try checkResponseOwnership(page, expectedConversationId: conversationId)
             guard (page["ok"] as? Bool) == true,
                   let requiresSnapshot = page["requiresSnapshot"] as? Bool,
@@ -674,6 +693,7 @@ public actor HubApiClient {
                 }
                 let payloadCreatedAt = int64Value(payload["createdAtMs"])
                 let eventOccurredAt = int64Value(eventObj["occurredAtMs"])
+                let metadata = parseMessageMetadata(payload["metadata"])
                 let incoming = HubMessageRecord(
                     messageId: msgId,
                     conversationId: conversationId,
@@ -689,7 +709,10 @@ public actor HubApiClient {
                     version: intValue(payload["version"]) ?? 1,
                     isDeleted: false,
                     deletedBy: nil,
-                    attachments: parseAttachmentSummaries(payload["attachments"], fallbackConversationId: conversationId)
+                    attachments: parseAttachmentSummaries(payload["attachments"], fallbackConversationId: conversationId),
+                    metadataKind: metadata.kind,
+                    metadataCollabRunId: metadata.collabRunId,
+                    metadataCollabThreadId: metadata.collabThreadId
                 )
                 if let existingIdx = indexById[msgId] {
                     let existing = messages[existingIdx]
@@ -746,7 +769,7 @@ public actor HubApiClient {
                 existing.attachments = []
                 messages[existingIdx] = existing
 
-            case "cursor.acked":
+            case "cursor.acked", "collab_run.updated", "collab_thread.updated":
                 break
 
             default:
@@ -771,6 +794,8 @@ public actor HubApiClient {
         guard HubProfile.isValidConversationId(conversationId) else {
             throw HubClientError.roomNotFound(conversationId)
         }
+        let startDomainEpoch = domainEpoch
+        let startRoomEpoch = revokedRoomEpochs[conversationId] ?? 0
         let response = try await authorizedRequest(
             path: "conversations/\(conversationId)/snapshot",
             method: "GET",
@@ -779,6 +804,7 @@ public actor HubApiClient {
             idempotencyKey: nil,
             scopedConversationId: conversationId
         )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch, conversationId: conversationId, roomEpoch: startRoomEpoch)
         try checkResponseOwnership(response, expectedConversationId: conversationId)
 
         var resolvedTitle = response["title"] as? String
@@ -831,6 +857,7 @@ public actor HubApiClient {
             let authorRole = (obj["authorKind"] as? String) ?? (obj["role"] as? String)
             let isDeleted = (obj["status"] as? String) == "deleted" || obj["deletedAtMs"] != nil
             let attachments = parseAttachmentSummaries(obj["attachments"], fallbackConversationId: conversationId)
+            let metadata = parseMessageMetadata(obj["metadata"])
             messages.append(
                 HubMessageRecord(
                     messageId: msgId,
@@ -846,7 +873,10 @@ public actor HubApiClient {
                     version: intValue(obj["version"]),
                     isDeleted: isDeleted,
                     deletedBy: obj["deletedBy"] as? String,
-                    attachments: attachments
+                    attachments: attachments,
+                    metadataKind: metadata.kind,
+                    metadataCollabRunId: metadata.collabRunId,
+                    metadataCollabThreadId: metadata.collabThreadId
                 )
             )
         }
@@ -1167,11 +1197,12 @@ public actor HubApiClient {
                 throw HubClientError.malformedResponse("Missing attachment object in upload response")
             }
 
-            // Uploads ALWAYS belong strictly to the authenticated account (never cross-account).
+            // Uploads ALWAYS belong strictly to the authenticated account (never cross-account, accountId required).
             try checkResourceOwnership(
                 attObj,
                 expectedConversationId: latestItem.conversationId,
-                allowCrossAccountCreator: false
+                allowCrossAccountCreator: false,
+                requireAccountId: true
             )
             guard let returnedId = attObj["attachmentId"] as? String,
                   HubProfile.isValidResourceId(returnedId)
@@ -1266,7 +1297,8 @@ public actor HubApiClient {
         try checkResourceOwnership(
             attObj,
             expectedConversationId: conversationId,
-            allowCrossAccountCreator: allowShared
+            allowCrossAccountCreator: allowShared,
+            requireAccountId: true
         )
 
         guard let returnedId = attObj["attachmentId"] as? String, returnedId == attachmentId else {
@@ -1415,7 +1447,590 @@ public actor HubApiClient {
         return didSendAck
     }
 
-    // MARK: - 9. WebSocket Ticket & Revocation Handling
+    // MARK: - 9. Background Friend Collaboration APIs (Rust Hub v1 / RHEA-680 / RHEA-686)
+
+    /// Reconciles authorized background collaboration runs, source-room threads, and optional thread detail.
+    /// Enforces four-tuple `(hubId, providerId, accountId, botId)` ownership, shared-group read boundaries,
+    /// graceful degradation on legacy Hub baselines, and revocation epoch checks against late responses.
+    public func loadCollabFeed(
+        selectedConversationId: String?,
+        selectedThreadId: String?
+    ) async throws -> HubCollabFeed? {
+        guard !state.blocked, state.grant != nil else {
+            return nil
+        }
+        if let runtime = state.serverInfo?.runtime, runtime != "rust" {
+            throw HubClientError.collabUnsupported
+        }
+
+        let startDomainEpoch = domainEpoch
+        let startRoomEpoch = selectedConversationId.map { revokedRoomEpochs[$0] ?? 0 }
+        let ordinaryRoomIds = Set(state.ordinaryPreviews.map(\.conversationId))
+
+        let recentResponse = try await authorizedRequest(
+            path: "collab/runs",
+            method: "GET",
+            queryItems: [URLQueryItem(name: "limit", value: "200")],
+            body: nil,
+            idempotencyKey: nil,
+            isCollabEndpoint: true,
+            isCollabDiscoveryEndpoint: true,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch)
+        try checkResponseOwnership(recentResponse)
+        guard (recentResponse["ok"] as? Bool) == true else {
+            throw HubClientError.malformedResponse("Malformed collab/runs response")
+        }
+
+        let recentRuns = try parseCollabRuns(recentResponse["runs"], allowedRooms: ordinaryRoomIds)
+        let activeCount = intValue(recentResponse["activeCount"]) ?? recentRuns.filter(\.isActive).count
+        let serverTimeMs = int64Value(recentResponse["serverTimeMs"])
+
+        var activeRuns = recentRuns.filter(\.isActive)
+        if activeCount > activeRuns.count {
+            let activeResponse = try await authorizedRequest(
+                path: "collab/runs",
+                method: "GET",
+                queryItems: [
+                    URLQueryItem(name: "activeOnly", value: "true"),
+                    URLQueryItem(name: "limit", value: "200")
+                ],
+                body: nil,
+                idempotencyKey: nil,
+                isCollabEndpoint: true,
+                isCollabDiscoveryEndpoint: true,
+                scopedConversationId: nil
+            )
+            try ensureNotRevoked(domainEpoch: startDomainEpoch)
+            try checkResponseOwnership(activeResponse)
+            guard (activeResponse["ok"] as? Bool) == true else {
+                throw HubClientError.malformedResponse("Malformed collab/runs activeOnly response")
+            }
+            activeRuns = try parseCollabRuns(activeResponse["runs"], allowedRooms: ordinaryRoomIds)
+                .filter(\.isActive)
+        }
+
+        let terminalRuns = recentRuns.filter(\.isTerminal)
+        var combinedRuns = mergeCollabRuns(primary: activeRuns, secondary: terminalRuns)
+
+        guard let room = selectedConversationId,
+              ordinaryRoomIds.contains(room),
+              HubProfile.isValidConversationId(room)
+        else {
+            try ensureNotRevoked(domainEpoch: startDomainEpoch)
+            return HubCollabFeed(runs: combinedRuns, threads: [], detail: nil, serverTimeMs: serverTimeMs)
+        }
+
+        let scopedRunsResponse = try await authorizedRequest(
+            path: "collab/runs",
+            method: "GET",
+            queryItems: [
+                URLQueryItem(name: "sourceConversationId", value: room),
+                URLQueryItem(name: "limit", value: "200")
+            ],
+            body: nil,
+            idempotencyKey: nil,
+            isCollabEndpoint: true,
+            isCollabDiscoveryEndpoint: true,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch, conversationId: room, roomEpoch: startRoomEpoch)
+        try checkResponseOwnership(scopedRunsResponse)
+        guard (scopedRunsResponse["ok"] as? Bool) == true else {
+            throw HubClientError.malformedResponse("Malformed room-scoped collab/runs response")
+        }
+        let scopedRuns = try parseCollabRuns(scopedRunsResponse["runs"], allowedRooms: [room])
+
+        let threadsResponse = try await authorizedRequest(
+            path: "collab/threads",
+            method: "GET",
+            queryItems: [
+                URLQueryItem(name: "sourceConversationId", value: room),
+                URLQueryItem(name: "includeLegacy", value: "true"),
+                URLQueryItem(name: "limit", value: "200")
+            ],
+            body: nil,
+            idempotencyKey: nil,
+            isCollabEndpoint: true,
+            isCollabDiscoveryEndpoint: true,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch, conversationId: room, roomEpoch: startRoomEpoch)
+        try checkResponseOwnership(threadsResponse)
+        guard (threadsResponse["ok"] as? Bool) == true else {
+            throw HubClientError.malformedResponse("Malformed collab/threads response")
+        }
+        let threads = try parseCollabThreads(threadsResponse["threads"], allowedRooms: [room])
+
+        let labelsByThreadId = Dictionary(uniqueKeysWithValues: threads.compactMap { thread in
+            thread.topicLabel.map { (thread.collabThreadId, $0) }
+        })
+        let otherOrActiveRuns = combinedRuns.filter { $0.sourceConversationId != room || $0.isActive }
+        combinedRuns = mergeCollabRuns(primary: scopedRuns, secondary: otherOrActiveRuns).map { run in
+            var copy = run
+            if copy.topicLabel == nil, let label = labelsByThreadId[run.collabThreadId] {
+                copy.topicLabel = label
+            }
+            return copy
+        }
+
+        var detail: HubCollabThreadDetail?
+        if let selectedThreadId,
+           let expectedThread = threads.first(where: { $0.collabThreadId == selectedThreadId })
+        {
+            detail = try await fetchCollabThreadDetailInternal(
+                expectedThread: expectedThread,
+                startDomainEpoch: startDomainEpoch,
+                startRoomEpoch: startRoomEpoch
+            )
+        }
+
+        try ensureNotRevoked(domainEpoch: startDomainEpoch, conversationId: room, roomEpoch: startRoomEpoch)
+        return HubCollabFeed(
+            runs: combinedRuns,
+            threads: threads,
+            detail: detail,
+            serverTimeMs: serverTimeMs
+        )
+    }
+
+    public func fetchCollabThreadDetail(expectedThread: HubCollabThread) async throws -> HubCollabThreadDetail {
+        let startDomainEpoch = domainEpoch
+        let startRoomEpoch = revokedRoomEpochs[expectedThread.sourceConversationId] ?? 0
+        return try await fetchCollabThreadDetailInternal(
+            expectedThread: expectedThread,
+            startDomainEpoch: startDomainEpoch,
+            startRoomEpoch: startRoomEpoch
+        )
+    }
+
+    private func fetchCollabThreadDetailInternal(
+        expectedThread: HubCollabThread,
+        startDomainEpoch: UInt64,
+        startRoomEpoch: UInt64?
+    ) async throws -> HubCollabThreadDetail {
+        guard HubProfile.isValidResourceId(expectedThread.collabThreadId) else {
+            throw HubClientError.malformedResponse("Invalid collabThreadId")
+        }
+        let response = try await authorizedRequest(
+            path: "collab/threads/\(expectedThread.collabThreadId)",
+            method: "GET",
+            queryItems: [
+                URLQueryItem(name: "includeTurns", value: "true"),
+                URLQueryItem(name: "runsLimit", value: "200")
+            ],
+            body: nil,
+            idempotencyKey: nil,
+            isCollabEndpoint: true,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(
+            domainEpoch: startDomainEpoch,
+            conversationId: expectedThread.sourceConversationId,
+            roomEpoch: startRoomEpoch
+        )
+        try checkResponseOwnership(response)
+        guard (response["ok"] as? Bool) == true,
+              let threadObj = response["thread"] as? [String: Any],
+              let parsedThread = parseCollabThreadObject(
+                threadObj,
+                allowedRooms: [expectedThread.sourceConversationId]
+              ),
+              parsedThread.topic == expectedThread.topic,
+              parsedThread.backingConversationId == expectedThread.backingConversationId
+        else {
+            throw HubClientError.malformedResponse("Collab thread detail ownership or topic mismatch")
+        }
+
+        let runs = try parseCollabRuns(
+            response["runs"],
+            allowedRooms: [parsedThread.sourceConversationId]
+        ).map { run -> HubCollabRun in
+            guard run.topic == parsedThread.topic else {
+                throw HubClientError.malformedResponse("Collab thread detail contains foreign run topic")
+            }
+            var copy = run
+            if copy.topicLabel == nil {
+                copy.topicLabel = parsedThread.topicLabel
+            }
+            return copy
+        }
+
+        var targetAnswers: [String: String] = [:]
+        var legacyArchiveTurns: [HubCollabArchiveTurn] = []
+        if let rawMessages = response["messages"] as? [Any] {
+            for item in rawMessages {
+                guard let msgObj = item as? [String: Any],
+                      let convId = msgObj["conversationId"] as? String,
+                      convId == parsedThread.backingConversationId
+                else {
+                    continue
+                }
+                let status = (msgObj["status"] as? String)?.lowercased() ?? "active"
+                guard status == "active" else { continue }
+                guard let msgId = msgObj["messageId"] as? String, !msgId.isEmpty,
+                      let text = msgObj["text"] as? String
+                else {
+                    continue
+                }
+                if let authorRoute = parseBotRoute(msgObj["authorRoute"]),
+                   authorRoute == parsedThread.targetRoute
+                {
+                    targetAnswers[msgId] = text
+                }
+                if parsedThread.isLegacy && runs.isEmpty {
+                    let authorName = (msgObj["authorDisplayName"] as? String)
+                        ?? (msgObj["authorId"] as? String)
+                        ?? "Bot"
+                    let metadata = parseMessageMetadata(msgObj["metadata"])
+                    let authorRole = (msgObj["authorKind"] as? String) ?? (msgObj["role"] as? String)
+                    let displayText = HubCollabProtocolFilter.isInternalProtocolMessage(
+                        metadataKind: metadata.kind,
+                        authorRole: authorRole
+                    ) ? HubCollabProtocolFilter.redactedProtocolPlaceholder : text
+                    legacyArchiveTurns.append(
+                        HubCollabArchiveTurn(
+                            id: msgId,
+                            authorDisplayName: authorName,
+                            text: displayText,
+                            createdAtMs: int64Value(msgObj["createdAtMs"])
+                        )
+                    )
+                }
+            }
+        }
+
+        var validatedMemory: HubCollabThreadMemory?
+        if let memObj = response["memory"] as? [String: Any] {
+            if let parsedMemory = parseCollabThreadMemory(memObj),
+               parsedMemory.collabThreadId == parsedThread.collabThreadId,
+               parsedMemory.collabScopeKey == parsedThread.collabScopeKey,
+               parsedMemory.entries.allSatisfy({ $0.collabThreadId == parsedThread.collabThreadId })
+            {
+                validatedMemory = parsedMemory
+            }
+        }
+
+        return HubCollabThreadDetail(
+            thread: parsedThread,
+            runs: runs,
+            targetAnswersByMessageId: targetAnswers,
+            legacyArchiveTurns: legacyArchiveTurns,
+            memory: validatedMemory
+        )
+    }
+
+    /// Server-authorized cancellation of an active collaboration run.
+    /// Never mutates local state optimistically; requires `sync:write` and server confirmation first.
+    @discardableResult
+    public func cancelCollabRun(
+        run: HubCollabRun,
+        reason: String? = nil,
+        idempotencyKey: String = UUID().uuidString
+    ) async throws -> HubCollabRun {
+        try requireCollabWriteCapability(sourceConversationId: run.sourceConversationId)
+        guard HubProfile.isValidResourceId(run.runId) else {
+            throw HubClientError.malformedResponse("Invalid runId")
+        }
+        guard run.isActive else {
+            throw HubClientError.collabConflict(code: "RUN_ALREADY_TERMINAL", message: "Run is already terminal")
+        }
+        let startDomainEpoch = domainEpoch
+        var body: [String: Any] = ["idempotencyKey": idempotencyKey]
+        if let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            body["reason"] = reason
+        }
+        let response = try await authorizedRequest(
+            path: "collab/runs/\(run.runId)/cancel",
+            method: "POST",
+            queryItems: [],
+            body: body,
+            idempotencyKey: idempotencyKey,
+            isCollabEndpoint: true,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch)
+        try checkResponseOwnership(response)
+        guard (response["ok"] as? Bool) == true,
+              let runObj = response["run"] as? [String: Any],
+              let parsed = parseCollabRunObject(runObj, allowedRooms: [run.sourceConversationId])
+        else {
+            throw HubClientError.malformedResponse("Malformed cancel collab run response")
+        }
+        return parsed
+    }
+
+    /// Server-authorized retry of a retryable terminal collaboration run.
+    /// Requires `sync:write` and a fresh `retryIdempotencyKey`; never mutates local state before server confirms.
+    @discardableResult
+    public func retryCollabRun(
+        run: HubCollabRun,
+        retryIdempotencyKey: String = UUID().uuidString,
+        topicKey: String? = nil
+    ) async throws -> HubCollabRun {
+        try requireCollabWriteCapability(sourceConversationId: run.sourceConversationId)
+        guard HubProfile.isValidResourceId(run.runId) else {
+            throw HubClientError.malformedResponse("Invalid runId")
+        }
+        guard run.canRetry else {
+            throw HubClientError.collabConflict(code: "RUN_NOT_RETRYABLE", message: "Run is not retryable")
+        }
+        let trimmedKey = retryIdempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw HubClientError.malformedResponse("retryIdempotencyKey is required")
+        }
+        let startDomainEpoch = domainEpoch
+        var body: [String: Any] = ["retryIdempotencyKey": trimmedKey]
+        if let topicKey = topicKey?.trimmingCharacters(in: .whitespacesAndNewlines), !topicKey.isEmpty {
+            body["topicKey"] = topicKey
+        }
+        let response = try await authorizedRequest(
+            path: "collab/runs/\(run.runId)/retry",
+            method: "POST",
+            queryItems: [],
+            body: body,
+            idempotencyKey: trimmedKey,
+            isCollabEndpoint: true,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch)
+        try checkResponseOwnership(response)
+        guard (response["ok"] as? Bool) == true,
+              let runObj = response["run"] as? [String: Any],
+              let parsed = parseCollabRunObject(runObj, allowedRooms: [run.sourceConversationId])
+        else {
+            throw HubClientError.malformedResponse("Malformed retry collab run response")
+        }
+        return parsed
+    }
+
+    @discardableResult
+    public func archiveCollabThread(
+        thread: HubCollabThread,
+        reason: String? = nil,
+        idempotencyKey: String = UUID().uuidString
+    ) async throws -> HubCollabThread {
+        try requireCollabWriteCapability(sourceConversationId: thread.sourceConversationId)
+        guard !thread.isLegacy else {
+            throw HubClientError.collabConflict(code: "LEGACY_THREAD_READ_ONLY", message: "Legacy archive is read-only")
+        }
+        guard thread.ownsTopic(accountId: state.profile.accountId) else {
+            throw HubClientError.collabOwnershipRequired("仅主题发起账号可归档协作主题")
+        }
+        guard thread.status == .active else {
+            throw HubClientError.collabConflict(code: "INVALID_THREAD_STATE", message: "Thread is not active")
+        }
+        guard HubProfile.isValidResourceId(thread.collabThreadId) else {
+            throw HubClientError.malformedResponse("Invalid collabThreadId")
+        }
+        let startDomainEpoch = domainEpoch
+        var body: [String: Any] = ["idempotencyKey": idempotencyKey]
+        if let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            body["reason"] = reason
+        }
+        let response = try await authorizedRequest(
+            path: "collab/threads/\(thread.collabThreadId)/archive",
+            method: "POST",
+            queryItems: [],
+            body: body,
+            idempotencyKey: idempotencyKey,
+            isCollabEndpoint: true,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch)
+        try checkResponseOwnership(response)
+        guard (response["ok"] as? Bool) == true,
+              let threadObj = response["thread"] as? [String: Any],
+              let parsed = parseCollabThreadObject(threadObj, allowedRooms: [thread.sourceConversationId])
+        else {
+            throw HubClientError.malformedResponse("Malformed archive collab thread response")
+        }
+        return parsed
+    }
+
+    @discardableResult
+    public func reopenCollabThread(
+        thread: HubCollabThread,
+        idempotencyKey: String = UUID().uuidString
+    ) async throws -> HubCollabThread {
+        try requireCollabWriteCapability(sourceConversationId: thread.sourceConversationId)
+        guard !thread.isLegacy else {
+            throw HubClientError.collabConflict(code: "LEGACY_THREAD_READ_ONLY", message: "Legacy archive is read-only")
+        }
+        guard thread.ownsTopic(accountId: state.profile.accountId) else {
+            throw HubClientError.collabOwnershipRequired("仅主题发起账号可重开协作主题")
+        }
+        guard thread.status == .archived else {
+            throw HubClientError.collabConflict(code: "INVALID_THREAD_STATE", message: "Only archived threads can be reopened")
+        }
+        guard HubProfile.isValidResourceId(thread.collabThreadId) else {
+            throw HubClientError.malformedResponse("Invalid collabThreadId")
+        }
+        let startDomainEpoch = domainEpoch
+        let response = try await authorizedRequest(
+            path: "collab/threads/\(thread.collabThreadId)/reopen",
+            method: "POST",
+            queryItems: [],
+            body: [:],
+            idempotencyKey: idempotencyKey,
+            isCollabEndpoint: true,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch)
+        try checkResponseOwnership(response)
+        guard (response["ok"] as? Bool) == true,
+              let threadObj = response["thread"] as? [String: Any],
+              let parsed = parseCollabThreadObject(threadObj, allowedRooms: [thread.sourceConversationId])
+        else {
+            throw HubClientError.malformedResponse("Malformed reopen collab thread response")
+        }
+        return parsed
+    }
+
+    @discardableResult
+    public func createCollabThread(
+        sourceConversationId: String,
+        callerRoute: HubBotRoute,
+        targetRoute: HubBotRoute,
+        topicKey: String? = nil,
+        topicLabel: String,
+        idempotencyKey: String = UUID().uuidString
+    ) async throws -> HubCollabThread {
+        try requireCollabWriteCapability(sourceConversationId: sourceConversationId)
+        let trimmedLabel = topicLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedLabel.isEmpty, trimmedLabel.count <= 80 else {
+            throw HubClientError.malformedResponse("topicLabel must be 1...80 characters")
+        }
+        guard callerRoute.isValid, targetRoute.isValid,
+              callerRoute.hubId == state.profile.hubId,
+              targetRoute.hubId == state.profile.hubId
+        else {
+            throw HubClientError.invalidProfile("Collab thread route hubId mismatch")
+        }
+        guard callerRoute.accountId == state.profile.accountId else {
+            throw HubClientError.collabOwnershipRequired("不能以他人账号身份创建协作主题")
+        }
+        let resolvedTopicKey = (topicKey?.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "topic_\(UUID().uuidString.lowercased())"
+        let startDomainEpoch = domainEpoch
+        let body: [String: Any] = [
+            "sourceConversationId": sourceConversationId,
+            "callerRoute": [
+                "hubId": callerRoute.hubId,
+                "providerId": callerRoute.providerId,
+                "accountId": callerRoute.accountId,
+                "botId": callerRoute.botId
+            ],
+            "targetRoute": [
+                "hubId": targetRoute.hubId,
+                "providerId": targetRoute.providerId,
+                "accountId": targetRoute.accountId,
+                "botId": targetRoute.botId
+            ],
+            "topicKey": resolvedTopicKey,
+            "topicLabel": trimmedLabel,
+            "idempotencyKey": idempotencyKey
+        ]
+        let response = try await authorizedRequest(
+            path: "collab/threads",
+            method: "POST",
+            queryItems: [],
+            body: body,
+            idempotencyKey: idempotencyKey,
+            isCollabEndpoint: true,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch)
+        try checkResponseOwnership(response)
+        guard (response["ok"] as? Bool) == true,
+              let threadObj = response["thread"] as? [String: Any],
+              let parsed = parseCollabThreadObject(threadObj, allowedRooms: [sourceConversationId])
+        else {
+            throw HubClientError.malformedResponse("Malformed create collab thread response")
+        }
+        return parsed
+    }
+
+    // MARK: - 10. Collaboration Notification Deduplication & Mute State
+
+    public func setCollabNotificationsMuted(_ muted: Bool) throws {
+        var next = state
+        next.collabNotificationsMuted = muted
+        try persist(next)
+    }
+
+    public func evaluateCollabNotificationCandidates(
+        feed: HubCollabFeed,
+        eventId: String?
+    ) -> CollabNotificationEvaluation {
+        let trimmedEventId = eventId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isDupEvent: Bool
+        if let trimmedEventId, !trimmedEventId.isEmpty {
+            isDupEvent = state.notifiedCollabEventIds.contains(trimmedEventId)
+        } else {
+            isDupEvent = false
+        }
+
+        let terminalIds = feed.runs
+            .filter(\.isTerminal)
+            .map(\.runId)
+        let knownRunIds = Set(state.notifiedCollabRunIds)
+        let unseenTerminalIds = terminalIds.filter { !knownRunIds.contains($0) }
+
+        return CollabNotificationEvaluation(
+            pendingRunIds: unseenTerminalIds,
+            isBaselineInitialization: !state.hasInitializedCollabNotificationBaseline,
+            isMuted: state.collabNotificationsMuted,
+            isDuplicateEvent: isDupEvent,
+            domainEpoch: domainEpoch
+        )
+    }
+
+    /// Commits notification deduplication ledger ONLY when delivery succeeded, baseline initialized,
+    /// or domain is muted. When permission is denied or system delivery fails, `runIds` are intentionally
+    /// NOT recorded as delivered so the client never pretends delivery succeeded.
+    public func commitCollabNotificationOutcome(
+        runIds: [String],
+        eventId: String?,
+        didDeliver: Bool,
+        isBaselineInitialization: Bool,
+        isMuted: Bool,
+        expectedDomainEpoch: UInt64
+    ) {
+        guard domainEpoch == expectedDomainEpoch, state.grant != nil else { return }
+        guard didDeliver || isBaselineInitialization || isMuted else { return }
+
+        var next = state
+        if isBaselineInitialization {
+            next.hasInitializedCollabNotificationBaseline = true
+        }
+        if !runIds.isEmpty {
+            var existingSet = Set(next.notifiedCollabRunIds)
+            for runId in runIds where !runId.isEmpty && existingSet.insert(runId).inserted {
+                next.notifiedCollabRunIds.append(runId)
+            }
+            if next.notifiedCollabRunIds.count > HubProtocolConstants.maxNotifiedCollabRunIds {
+                next.notifiedCollabRunIds.removeFirst(
+                    next.notifiedCollabRunIds.count - HubProtocolConstants.maxNotifiedCollabRunIds
+                )
+            }
+        }
+        if let trimmedEvent = eventId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedEvent.isEmpty,
+           !next.notifiedCollabEventIds.contains(trimmedEvent)
+        {
+            next.notifiedCollabEventIds.append(trimmedEvent)
+            if next.notifiedCollabEventIds.count > HubProtocolConstants.maxNotifiedCollabEventIds {
+                next.notifiedCollabEventIds.removeFirst(
+                    next.notifiedCollabEventIds.count - HubProtocolConstants.maxNotifiedCollabEventIds
+                )
+            }
+        }
+        try? persist(next)
+    }
+
+    // MARK: - 11. WebSocket Ticket & Revocation Handling
 
     public func issueWebSocketTicket(ttlMs: Int64 = 15_000) async throws -> String {
         if clockOffsetMs == nil {
@@ -1448,12 +2063,13 @@ public actor HubApiClient {
             if let convId = subscribedConversationId {
                 invalidateRevokedRoom(convId)
             }
-        case .ready, .configRefreshRequired, .pong, .pingReceived, .roomEvent, .ignored, .disconnected:
+        case .ready, .configRefreshRequired, .pong, .pingReceived, .roomEvent, .collabEvent, .ignored, .disconnected:
             break
         }
     }
 
     public func invalidateCurrentDomainCredentials() {
+        domainEpoch &+= 1
         lastNodeNotice = nil
         store.clearCredentials(hubId: state.profile.hubId, accountId: state.profile.accountId)
         if let reloaded = store.loadDomain(hubId: state.profile.hubId, accountId: state.profile.accountId) {
@@ -1466,6 +2082,7 @@ public actor HubApiClient {
     }
 
     public func invalidateRevokedRoom(_ conversationId: String) {
+        revokedRoomEpochs[conversationId, default: 0] &+= 1
         for pending in state.queue where pending.conversationId == conversationId {
             deleteBlobs(for: pending)
         }
@@ -1479,7 +2096,55 @@ public actor HubApiClient {
         try? persist(next)
     }
 
+    /// Exposes current revocation epoch so `HubStore` can drop stale async/WS callbacks.
+    public func currentDomainEpoch() -> UInt64 {
+        domainEpoch
+    }
+
     // MARK: - Internal Transport & Ownership Helpers
+
+    private func ensureNotRevoked(
+        domainEpoch expectedDomainEpoch: UInt64,
+        conversationId: String? = nil,
+        roomEpoch expectedRoomEpoch: UInt64? = nil
+    ) throws {
+        guard domainEpoch == expectedDomainEpoch, state.grant != nil else {
+            throw HubClientError.deviceRevoked(code: "stale_after_revocation")
+        }
+        if let conversationId, let expectedRoomEpoch {
+            let currentRoomEpoch = revokedRoomEpochs[conversationId] ?? 0
+            guard currentRoomEpoch == expectedRoomEpoch else {
+                throw HubClientError.membershipRevoked(conversationId: conversationId)
+            }
+        }
+    }
+
+    private func requireCollabWriteCapability(sourceConversationId: String) throws {
+        guard !state.blocked else {
+            throw HubClientError.hubBlocked(state.blockReason ?? "Blocked")
+        }
+        guard let grant = state.grant else {
+            throw HubClientError.notAuthenticated
+        }
+        guard grant.hasSyncWrite else {
+            throw HubClientError.syncWriteScopeRequired
+        }
+        guard HubProfile.isValidConversationId(sourceConversationId),
+              state.ordinaryPreviews.contains(where: { $0.conversationId == sourceConversationId })
+        else {
+            throw HubClientError.roomNotFound(sourceConversationId)
+        }
+    }
+
+    private func isAuthorizedSharedGroupRoom(_ conversationId: String) -> Bool {
+        if let snapshot = state.snapshots[conversationId] {
+            return isSharedGroupAuthorized(kind: snapshot.conversationKind)
+        }
+        if let preview = state.ordinaryPreviews.first(where: { $0.conversationId == conversationId }) {
+            return isSharedGroupAuthorized(kind: preview.kind)
+        }
+        return false
+    }
 
     private func isSharedGroupAuthorized(kind: String?) -> Bool {
         state.isCrossAccountAuthorized && kind == "group"
@@ -1500,7 +2165,8 @@ public actor HubApiClient {
     private func checkResourceOwnership(
         _ object: [String: Any],
         expectedConversationId: String,
-        allowCrossAccountCreator: Bool
+        allowCrossAccountCreator: Bool,
+        requireAccountId: Bool = false
     ) throws {
         if let rawHubId = object["hubId"] {
             guard let hubId = rawHubId as? String, !hubId.isEmpty, hubId == state.profile.hubId else {
@@ -1523,6 +2189,8 @@ public actor HubApiClient {
             if !allowCrossAccountCreator && accountId != state.profile.accountId {
                 throw HubClientError.malformedResponse("Resource accountId mismatch (cross-account denied)")
             }
+        } else if requireAccountId {
+            throw HubClientError.malformedResponse("Missing required resource accountId")
         }
     }
 
@@ -1569,6 +2237,8 @@ public actor HubApiClient {
         body: [String: Any]?,
         idempotencyKey: String?,
         isAttachmentEndpoint: Bool = false,
+        isCollabEndpoint: Bool = false,
+        isCollabDiscoveryEndpoint: Bool = false,
         maxResponseBytes: Int = HubProtocolConstants.maxPayloadBytes,
         scopedConversationId: String?
     ) async throws -> [String: Any] {
@@ -1585,6 +2255,8 @@ public actor HubApiClient {
                 isRefreshEndpoint: false,
                 isPairingEndpoint: false,
                 isAttachmentEndpoint: isAttachmentEndpoint,
+                isCollabEndpoint: isCollabEndpoint,
+                isCollabDiscoveryEndpoint: isCollabDiscoveryEndpoint,
                 maxResponseBytes: maxResponseBytes,
                 scopedConversationId: scopedConversationId
             )
@@ -1602,6 +2274,8 @@ public actor HubApiClient {
                 isRefreshEndpoint: false,
                 isPairingEndpoint: false,
                 isAttachmentEndpoint: isAttachmentEndpoint,
+                isCollabEndpoint: isCollabEndpoint,
+                isCollabDiscoveryEndpoint: isCollabDiscoveryEndpoint,
                 maxResponseBytes: maxResponseBytes,
                 scopedConversationId: scopedConversationId
             )
@@ -1634,6 +2308,8 @@ public actor HubApiClient {
         isRefreshEndpoint: Bool,
         isPairingEndpoint: Bool,
         isAttachmentEndpoint: Bool,
+        isCollabEndpoint: Bool = false,
+        isCollabDiscoveryEndpoint: Bool = false,
         maxResponseBytes: Int,
         scopedConversationId: String?
     ) async throws -> [String: Any] {
@@ -1655,7 +2331,8 @@ public actor HubApiClient {
         _ = try HubTransportSecurity.validateRequestURL(url, allowLoopback: state.profile.allowLoopbackHttp)
 
         var request = URLRequest(url: url)
-        request.httpMethod = method
+        let upperMethod = method.uppercased()
+        request.httpMethod = upperMethod
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let bearer {
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
@@ -1666,10 +2343,13 @@ public actor HubApiClient {
         for (k, v) in extraHeaders {
             request.setValue(v, forHTTPHeaderField: k)
         }
-        if let body {
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // Always attach HTTP replay protection headers on mutating endpoints (even empty-body POSTs like /reopen).
+        if upperMethod != "GET" && upperMethod != "HEAD" {
             request.setValue(String(currentServerNowMs()), forHTTPHeaderField: "X-Hub-Timestamp")
             request.setValue(UUID().uuidString, forHTTPHeaderField: "X-Hub-Nonce")
+        }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
         }
 
@@ -1682,9 +2362,12 @@ public actor HubApiClient {
         }
 
         let parsed = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any]
-        let code = (parsed?["code"] as? String)
+        let nestedError = parsed?["error"] as? [String: Any]
+        let code = (parsed?["code"] as? String) ?? (nestedError?["code"] as? String)
         let lowerCode = code?.lowercased()
-        let message = parsed?["message"] as? String ?? parsed?["error"] as? String
+        let message = (parsed?["message"] as? String)
+            ?? (nestedError?["message"] as? String)
+            ?? (parsed?["error"] as? String)
 
         // Explicit device/credential revocation always clears ONLY current (hubId, accountId) domain.
         if lowerCode == "device_revoked" || lowerCode == "credential_revoked" {
@@ -1706,10 +2389,15 @@ public actor HubApiClient {
             throw HubClientError.unauthorized
         }
 
+        // Graceful degradation when connecting to an older Hub baseline that lacks /api/hub/v1/collab/* routes.
+        if isCollabDiscoveryEndpoint && (http.statusCode == 404 || http.statusCode == 405 || http.statusCode == 501) {
+            throw HubClientError.collabUnsupported
+        }
+
         // 403 / 4403 handling:
         // - Explicit `membership_revoked` clears ONLY the revoked room.
-        // - Attachment endpoints with non-membership 403 (e.g. missing `attachment:read` scope) degrade gracefully
-        //   and NEVER clear session grant or room state.
+        // - Attachment and collaboration endpoints with non-membership 403 degrade gracefully
+        //   and NEVER clear session grant or origin room state.
         if http.statusCode == 403 || http.statusCode == 4403
             || lowerCode == "forbidden" || lowerCode == "membership_revoked"
         {
@@ -1721,11 +2409,23 @@ public actor HubApiClient {
                 }
                 throw HubClientError.attachmentAccessDenied(code: code, message: message)
             }
+            if isCollabEndpoint && lowerCode != "membership_revoked" {
+                if lowerCode == "insufficient_scope"
+                    || (message?.lowercased().contains("sync:write") == true)
+                {
+                    throw HubClientError.syncWriteScopeRequired
+                }
+                throw HubClientError.collabPermissionDenied(code: code, message: message)
+            }
             if let convId = scopedConversationId {
                 invalidateRevokedRoom(convId)
                 throw HubClientError.membershipRevoked(conversationId: convId)
             }
             throw HubClientError.httpRejected(status: http.statusCode, code: code, message: message)
+        }
+
+        if isCollabEndpoint && http.statusCode == 409 {
+            throw HubClientError.collabConflict(code: code, message: message)
         }
 
         if http.statusCode == 503 && code == "EXECUTION_NODE_OFFLINE" {
@@ -1923,6 +2623,262 @@ public actor HubApiClient {
                 target = nil
             }
             return HubRoutingReceipt(target: target, deliveryStatus: status, reason: obj["reason"] as? String)
+        }
+    }
+
+    private func parseMessageMetadata(_ raw: Any?) -> (kind: String?, collabRunId: String?, collabThreadId: String?) {
+        guard let meta = raw as? [String: Any] else {
+            return (nil, nil, nil)
+        }
+        return (
+            kind: meta["kind"] as? String,
+            collabRunId: (meta["collabRunId"] as? String) ?? (meta["runId"] as? String),
+            collabThreadId: meta["collabThreadId"] as? String
+        )
+    }
+
+    private func parseBotRoute(_ raw: Any?) -> HubBotRoute? {
+        guard let obj = raw as? [String: Any],
+              let hubId = obj["hubId"] as? String,
+              let providerId = obj["providerId"] as? String,
+              let accountId = obj["accountId"] as? String,
+              let botId = obj["botId"] as? String
+        else {
+            return nil
+        }
+        let route = HubBotRoute(hubId: hubId, providerId: providerId, accountId: accountId, botId: botId)
+        return route.isValid ? route : nil
+    }
+
+    private func parseCollabRuns(_ raw: Any?, allowedRooms: Set<String>) throws -> [HubCollabRun] {
+        guard let arr = raw as? [Any] else {
+            throw HubClientError.malformedResponse("Missing runs array")
+        }
+        var result: [HubCollabRun] = []
+        result.reserveCapacity(arr.count)
+        for item in arr {
+            guard let obj = item as? [String: Any] else { continue }
+            if let parsed = parseCollabRunObject(obj, allowedRooms: allowedRooms) {
+                result.append(parsed)
+            }
+        }
+        return result
+    }
+
+    private func parseCollabRunObject(_ obj: [String: Any], allowedRooms: Set<String>) -> HubCollabRun? {
+        guard let hubId = obj["hubId"] as? String, hubId == state.profile.hubId,
+              let runId = obj["runId"] as? String, HubProfile.isValidResourceId(runId),
+              let threadId = obj["collabThreadId"] as? String, HubProfile.isValidResourceId(threadId),
+              let scopeKey = obj["collabScopeKey"] as? String, !scopeKey.isEmpty,
+              let sourceConvId = obj["sourceConversationId"] as? String,
+              HubProfile.isValidConversationId(sourceConvId),
+              allowedRooms.contains(sourceConvId),
+              let topicKey = obj["topicKey"] as? String, !topicKey.isEmpty,
+              let stateRaw = obj["state"] as? String,
+              let runState = HubCollabRunState(wireValue: stateRaw),
+              let callerRoute = parseBotRoute(obj["callerRoute"]),
+              let targetRoute = parseBotRoute(obj["targetRoute"])
+        else {
+            return nil
+        }
+
+        // Four-tuple Hub boundary + cross-account shared group read boundary.
+        guard callerRoute.hubId == state.profile.hubId,
+              targetRoute.hubId == state.profile.hubId,
+              callerRoute.accountId == state.profile.accountId || isAuthorizedSharedGroupRoom(sourceConvId)
+        else {
+            return nil
+        }
+
+        return HubCollabRun(
+            runId: runId,
+            hubId: hubId,
+            collabThreadId: threadId,
+            collabScopeKey: scopeKey,
+            batchId: obj["batchId"] as? String,
+            correlationId: obj["correlationId"] as? String,
+            sourceConversationId: sourceConvId,
+            sourceMessageId: (obj["sourceMessageId"] as? String) ?? "",
+            callerRoute: callerRoute,
+            callerDisplayName: (obj["callerDisplayName"] as? String) ?? callerRoute.botId,
+            targetRoute: targetRoute,
+            targetDisplayName: (obj["targetDisplayName"] as? String) ?? targetRoute.botId,
+            targetAccountAlias: obj["targetAccountAlias"] as? String,
+            topicKey: topicKey,
+            topicLabel: obj["topicLabel"] as? String,
+            turnIndex: uint64Value(obj["turnIndex"]) ?? 1,
+            state: runState,
+            stageLabel: (obj["stageLabel"] as? String) ?? runState.rawValue,
+            retryOfRunId: obj["retryOfRunId"] as? String,
+            retryable: (obj["retryable"] as? Bool) ?? false,
+            errorCode: obj["errorCode"] as? String,
+            errorMessage: obj["errorMessage"] as? String,
+            recoveryAction: obj["recoveryAction"] as? String,
+            nativeWebUrl: obj["nativeWebUrl"] as? String,
+            coreQuestion: (obj["coreQuestion"] as? String) ?? "",
+            replySummary: obj["replySummary"] as? String,
+            outboundMessageId: obj["outboundMessageId"] as? String,
+            inboundMessageId: obj["inboundMessageId"] as? String,
+            contextAudit: parseCollabContextAudit(obj["contextAudit"]),
+            createdAtMs: int64Value(obj["createdAtMs"]) ?? 0,
+            startedAtMs: int64Value(obj["startedAtMs"]),
+            updatedAtMs: int64Value(obj["updatedAtMs"]) ?? 0,
+            completedAtMs: int64Value(obj["completedAtMs"])
+        )
+    }
+
+    private func parseCollabThreads(_ raw: Any?, allowedRooms: Set<String>) throws -> [HubCollabThread] {
+        guard let arr = raw as? [Any] else {
+            throw HubClientError.malformedResponse("Missing threads array")
+        }
+        var result: [HubCollabThread] = []
+        result.reserveCapacity(arr.count)
+        for item in arr {
+            guard let obj = item as? [String: Any] else { continue }
+            if let parsed = parseCollabThreadObject(obj, allowedRooms: allowedRooms) {
+                result.append(parsed)
+            }
+        }
+        return result
+    }
+
+    private func parseCollabThreadObject(_ obj: [String: Any], allowedRooms: Set<String>) -> HubCollabThread? {
+        guard obj["runId"] == nil,
+              let hubId = obj["hubId"] as? String, hubId == state.profile.hubId,
+              let threadId = obj["collabThreadId"] as? String, HubProfile.isValidResourceId(threadId),
+              let scopeKey = obj["collabScopeKey"] as? String, !scopeKey.isEmpty,
+              let sourceConvId = obj["sourceConversationId"] as? String,
+              HubProfile.isValidConversationId(sourceConvId),
+              allowedRooms.contains(sourceConvId),
+              let backingConvId = obj["backingConversationId"] as? String,
+              HubProfile.isValidConversationId(backingConvId),
+              let topicKey = obj["topicKey"] as? String, !topicKey.isEmpty,
+              let statusRaw = obj["status"] as? String,
+              let status = HubCollabThreadStatus(rawValue: statusRaw),
+              let callerRoute = parseBotRoute(obj["callerRoute"]),
+              let targetRoute = parseBotRoute(obj["targetRoute"])
+        else {
+            return nil
+        }
+
+        guard callerRoute.hubId == state.profile.hubId,
+              targetRoute.hubId == state.profile.hubId,
+              callerRoute.accountId == state.profile.accountId || isAuthorizedSharedGroupRoom(sourceConvId)
+        else {
+            return nil
+        }
+
+        return HubCollabThread(
+            collabThreadId: threadId,
+            hubId: hubId,
+            collabScopeKey: scopeKey,
+            sourceConversationId: sourceConvId,
+            backingConversationId: backingConvId,
+            callerRoute: callerRoute,
+            callerDisplayName: (obj["callerDisplayName"] as? String) ?? callerRoute.botId,
+            targetRoute: targetRoute,
+            targetDisplayName: (obj["targetDisplayName"] as? String) ?? targetRoute.botId,
+            targetAccountAlias: obj["targetAccountAlias"] as? String,
+            topicKey: topicKey,
+            topicLabel: obj["topicLabel"] as? String,
+            status: status,
+            turnCount: uint64Value(obj["turnCount"]) ?? 0,
+            memoryVersion: uint64Value(obj["memoryVersion"]) ?? 0,
+            lastRunId: obj["lastRunId"] as? String,
+            legacyDelegation: (obj["legacyDelegation"] as? Bool) ?? false,
+            createdAtMs: int64Value(obj["createdAtMs"]) ?? 0,
+            updatedAtMs: int64Value(obj["updatedAtMs"]) ?? 0,
+            archivedAtMs: int64Value(obj["archivedAtMs"]),
+            revokedAtMs: int64Value(obj["revokedAtMs"]),
+            revokedReason: obj["revokedReason"] as? String
+        )
+    }
+
+    private func parseCollabContextAudit(_ raw: Any?) -> HubCollabContextAudit? {
+        guard let obj = raw as? [String: Any],
+              let modeUsed = obj["modeUsed"] as? String,
+              let memoryVersion = uint64Value(obj["memoryVersion"]),
+              let recentTurnsIncluded = intValue(obj["recentTurnsIncluded"]),
+              let estimatedTokens = intValue(obj["estimatedTokens"])
+        else {
+            return nil
+        }
+        let includedRunIds = (obj["includedRunIds"] as? [Any])?.compactMap { $0 as? String } ?? []
+        return HubCollabContextAudit(
+            modeUsed: modeUsed,
+            includedRunIds: includedRunIds,
+            memoryVersion: memoryVersion,
+            recentTurnsIncluded: recentTurnsIncluded,
+            estimatedTokens: estimatedTokens,
+            transmittedBytes: intValue(obj["transmittedBytes"]) ?? 0,
+            droppedExcerptCount: intValue(obj["droppedExcerptCount"]) ?? 0,
+            droppedArtifactCount: intValue(obj["droppedArtifactCount"]) ?? 0,
+            redactedSecretCount: intValue(obj["redactedSecretCount"]) ?? 0,
+            includesFullUserDm: (obj["includesFullUserDm"] as? Bool) ?? false
+        )
+    }
+
+    private func parseCollabThreadMemory(_ obj: [String: Any]) -> HubCollabThreadMemory? {
+        guard let threadId = obj["collabThreadId"] as? String,
+              let scopeKey = obj["collabScopeKey"] as? String,
+              let version = uint64Value(obj["version"]),
+              let coveredTurnCount = uint64Value(obj["coveredTurnCount"])
+        else {
+            return nil
+        }
+        let rawEntries = (obj["entries"] as? [Any]) ?? []
+        var entries: [HubCollabThreadMemoryEntry] = []
+        for item in rawEntries {
+            guard let e = item as? [String: Any],
+                  let entryId = e["entryId"] as? String,
+                  let eThreadId = e["collabThreadId"] as? String,
+                  let runId = e["runId"] as? String,
+                  let turnIndex = uint64Value(e["turnIndex"]),
+                  let coreAnswer = e["coreAnswer"] as? String
+            else {
+                continue
+            }
+            entries.append(
+                HubCollabThreadMemoryEntry(
+                    entryId: entryId,
+                    collabThreadId: eThreadId,
+                    runId: runId,
+                    turnIndex: turnIndex,
+                    coreQuestion: (e["coreQuestion"] as? String) ?? "",
+                    coreAnswer: coreAnswer,
+                    constraints: (e["constraints"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                    decisions: (e["decisions"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                    version: uint64Value(e["version"]) ?? 1,
+                    updatedAtMs: int64Value(e["updatedAtMs"]) ?? 0
+                )
+            )
+        }
+        return HubCollabThreadMemory(
+            version: version,
+            collabThreadId: threadId,
+            collabScopeKey: scopeKey,
+            coveredTurnCount: coveredTurnCount,
+            coveredSeq: uint64Value(obj["coveredSeq"]) ?? 0,
+            entries: entries,
+            updatedAtMs: int64Value(obj["updatedAtMs"]) ?? 0
+        )
+    }
+
+    private func mergeCollabRuns(primary: [HubCollabRun], secondary: [HubCollabRun]) -> [HubCollabRun] {
+        var seen = Set<String>()
+        var merged: [HubCollabRun] = []
+        merged.reserveCapacity(primary.count + secondary.count)
+        for run in primary where seen.insert(run.runId).inserted {
+            merged.append(run)
+        }
+        for run in secondary where seen.insert(run.runId).inserted {
+            merged.append(run)
+        }
+        return merged.sorted { lhs, rhs in
+            if lhs.updatedAtMs != rhs.updatedAtMs {
+                return lhs.updatedAtMs > rhs.updatedAtMs
+            }
+            return lhs.runId > rhs.runId
         }
     }
 }
