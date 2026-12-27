@@ -554,4 +554,74 @@ describe('RHEA-722 AdminGovernancePanel role gate, governance flows, responsive 
 
     docEl.dataset = { theme: 'light' }
   })
+
+  it('RHEA-748: warns clearly when resetting password on a pending account and allows enabling it directly', async () => {
+    const pendingUser: HubAdminUserRecord = {
+      userId: 'usr_pending_748',
+      username: 'pending748',
+      email: 'pending748@example.test',
+      displayName: 'Pending User',
+      role: 'member',
+      disabled: false,
+      status: 'pending',
+      mustChangePassword: true,
+      hasPassword: true,
+      oauthProviders: [],
+      createdAtMs: Date.now() - 10_000,
+      lastLoginAtMs: null
+    }
+    const client = makeSyntheticAdminClient({
+      fetchAdminUsers: vi.fn().mockResolvedValue([
+        {
+          userId: ADMIN_USER.userId,
+          username: ADMIN_USER.username,
+          email: 'admin@example.test',
+          displayName: ADMIN_USER.displayName,
+          role: 'admin',
+          disabled: false,
+          status: 'active',
+          mustChangePassword: false,
+          hasPassword: true,
+          oauthProviders: [],
+          createdAtMs: Date.now() - 100_000,
+          lastLoginAtMs: Date.now()
+        },
+        pendingUser
+      ])
+    })
+    const container = mount(
+      createElement(AdminGovernancePanel, {
+        currentUser: ADMIN_USER,
+        auth: SYNTH_AUTH,
+        client
+      })
+    )
+    await flushMicrotasks()
+
+    // Toggle button for pending user offers "启用"
+    const toggleBtn = findByTestId(container, 'admin-user-toggle-usr_pending_748')
+    expect(toggleBtn?.textContent).toContain('启用')
+
+    // Reset password on pending user shows explicit pending activation guidance
+    act(() => clickNode(findByTestId(container, 'admin-user-reset-password-usr_pending_748')))
+    await act(async () => {
+      clickNode(findByTestId(container, 'admin-user-confirm-reset-usr_pending_748'))
+    })
+    await flushMicrotasks()
+
+    expect(client.resetAdminUserPassword).toHaveBeenCalledWith(SYNTH_AUTH, 'usr_pending_748')
+    const noticeText = findByTestId(container, 'admin-users-notice')?.textContent ?? ''
+    const bannerText = findByTestId(container, 'admin-one-time-password-banner')?.textContent ?? ''
+    expect(noticeText).toContain('该账号当前仍为待激活（pending）状态，请点击启用后用户方可使用临时密码登录')
+    expect(bannerText).toContain('该账号当前仍为待激活（pending）状态，请点击启用后用户方可使用临时密码登录')
+
+    // Clicking "启用" activates the pending user (disabled: false)
+    await act(async () => {
+      clickNode(findByTestId(container, 'admin-user-toggle-usr_pending_748'))
+    })
+    await flushMicrotasks()
+    expect(client.updateAdminUser).toHaveBeenCalledWith(SYNTH_AUTH, 'usr_pending_748', {
+      disabled: false
+    })
+  })
 })

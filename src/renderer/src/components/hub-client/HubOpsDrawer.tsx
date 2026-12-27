@@ -33,12 +33,17 @@ export function HubOpsDrawer() {
 
   if (!activeTab) return null
 
-  const hasConnectedSession = Boolean(activeProfile?.hubId && activeSession && activeScope)
+  const passwordChangePending = Boolean(
+    activeSession?.mustChangePassword || activeSession?.user?.mustChangePassword
+  )
+  const hasConnectedSession = Boolean(
+    activeProfile?.hubId && activeSession && activeScope && !passwordChangePending
+  )
   const currentUser = activeScope?.authMe?.user ?? activeSession?.user ?? null
   const canViewAdmin = hasConnectedSession && isAdminRole(currentUser?.role)
   const showAdminPanel = canViewAdmin && adminViewActive
   const activeAuthParams =
-    activeProfile && activeSession
+    activeProfile && activeSession && !passwordChangePending
       ? {
           endpointUrl: activeProfile.endpointUrl,
           accessToken: activeSession.accessToken,
