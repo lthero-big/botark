@@ -1596,6 +1596,7 @@ public actor HubApiClient {
                     isDeleted: false,
                     deletedBy: nil,
                     attachments: parseAttachmentSummaries(payload["attachments"], fallbackConversationId: conversationId),
+                    references: parseMessageReferences(payload["references"]),
                     metadataKind: metadata.kind,
                     metadataCollabRunId: metadata.collabRunId,
                     metadataCollabThreadId: metadata.collabThreadId
@@ -1653,6 +1654,7 @@ public actor HubApiClient {
                 existing.text = ""
                 existing.deletedBy = payload["deletedBy"] as? String
                 existing.attachments = []
+                existing.references = []
                 messages[existingIdx] = existing
 
             case "cursor.acked", "collab_run.updated", "collab_thread.updated":
@@ -1726,45 +1728,14 @@ public actor HubApiClient {
         var messages: [HubMessageRecord] = []
         messages.reserveCapacity(rawMessages.count)
         for item in rawMessages {
-            guard let obj = item as? [String: Any],
-                  let msgId = obj["messageId"] as? String, !msgId.isEmpty,
-                  let msgConvId = obj["conversationId"] as? String, msgConvId == conversationId,
-                  let authorId = obj["authorId"] as? String, !authorId.isEmpty,
-                  let text = obj["text"] as? String, text.count <= 1_000_000
-            else {
+            guard let obj = item as? [String: Any] else {
                 throw HubClientError.malformedResponse("Invalid message in snapshot")
             }
-            try checkResponseOwnership(obj, expectedConversationId: conversationId)
-            guard seenMessageIds.insert(msgId).inserted else {
+            let record = try parseMessageRecord(obj, expectedConversationId: conversationId)
+            guard seenMessageIds.insert(record.messageId).inserted else {
                 throw HubClientError.malformedResponse("Duplicate messageId in snapshot")
             }
-            let mentions = parseMentions(obj["mentions"])
-            let authorName = (obj["authorDisplayName"] as? String) ?? (obj["authorName"] as? String)
-            let authorRole = (obj["authorKind"] as? String) ?? (obj["role"] as? String)
-            let isDeleted = (obj["status"] as? String) == "deleted" || obj["deletedAtMs"] != nil
-            let attachments = parseAttachmentSummaries(obj["attachments"], fallbackConversationId: conversationId)
-            let metadata = parseMessageMetadata(obj["metadata"])
-            messages.append(
-                HubMessageRecord(
-                    messageId: msgId,
-                    conversationId: msgConvId,
-                    authorId: authorId,
-                    authorName: authorName,
-                    role: authorRole,
-                    text: text,
-                    createdAtMs: int64Value(obj["createdAtMs"]),
-                    replyToMessageId: obj["replyToMessageId"] as? String,
-                    mentions: mentions,
-                    seq: uint64Value(obj["seq"]),
-                    version: intValue(obj["version"]),
-                    isDeleted: isDeleted,
-                    deletedBy: obj["deletedBy"] as? String,
-                    attachments: attachments,
-                    metadataKind: metadata.kind,
-                    metadataCollabRunId: metadata.collabRunId,
-                    metadataCollabThreadId: metadata.collabThreadId
-                )
-            )
+            messages.append(record)
         }
 
         let snapshot = HubConversationSnapshot(
@@ -1783,6 +1754,317 @@ public actor HubApiClient {
         return snapshot
     }
 
+    // MARK: - 5B. Message Context Window, Bidirectional History Pagination & Cross-Session References (RHEA-736 / RHEA-739)
+
+    /// Fetches a bounded context window around a target message (`GET .../messages/{messageId}/context`).
+    /// Enforces `rhea-736` anti-enumeration: `404 MESSAGE_UNAVAILABLE` never leaks metadata and never clears active grants.
+    public func fetchMessageContext(
+        conversationId: String,
+        messageId: String,
+        before: Int = HubPermalinkConstants.contextDefaultBefore,
+        after: Int = HubPermalinkConstants.contextDefaultAfter
+    ) async throws -> HubMessageContextResponse {
+        guard !state.blocked else {
+            throw HubClientError.hubBlocked(state.blockReason ?? "Blocked")
+        }
+        guard state.grant != nil else {
+            throw HubClientError.notAuthenticated
+        }
+        guard HubPermalinkCodec.isValidEntityId(conversationId),
+              HubPermalinkCodec.isValidEntityId(messageId)
+        else {
+            throw HubPermalinkError.invalidIdentifier("conversationId or messageId")
+        }
+        guard (0...HubPermalinkConstants.contextMaxWindow).contains(before),
+              (0...HubPermalinkConstants.contextMaxWindow).contains(after)
+        else {
+            throw HubClientError.malformedResponse("Context before/after out of 0...\(HubPermalinkConstants.contextMaxWindow) bounds")
+        }
+
+        let startDomainEpoch = domainEpoch
+        let response = try await authorizedRequest(
+            path: "conversations/\(conversationId)/messages/\(messageId)/context",
+            method: "GET",
+            queryItems: [
+                URLQueryItem(name: "before", value: String(before)),
+                URLQueryItem(name: "after", value: String(after))
+            ],
+            body: nil,
+            idempotencyKey: nil,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch)
+        try checkResponseOwnership(response, expectedConversationId: conversationId)
+
+        guard let targetId = response["targetMessageId"] as? String,
+              targetId == messageId,
+              let targetSeq = uint64Value(response["targetSeq"]),
+              let rawMessages = response["messages"] as? [Any],
+              let winObj = response["window"] as? [String: Any]
+        else {
+            throw HubClientError.malformedResponse("Malformed message context response")
+        }
+
+        var messages: [HubMessageRecord] = []
+        messages.reserveCapacity(rawMessages.count)
+        var seen = Set<String>()
+        for item in rawMessages {
+            guard let obj = item as? [String: Any] else {
+                throw HubClientError.malformedResponse("Invalid message entry in context window")
+            }
+            let record = try parseMessageRecord(obj, expectedConversationId: conversationId)
+            if seen.insert(record.messageId).inserted {
+                messages.append(record)
+            }
+        }
+        messages.sort { ($0.seq ?? 0) < ($1.seq ?? 0) }
+
+        let window = HubMessageContextWindow(
+            beforeRequested: intValue(winObj["beforeRequested"]) ?? before,
+            afterRequested: intValue(winObj["afterRequested"]) ?? after,
+            firstSeq: uint64Value(winObj["firstSeq"]),
+            lastSeq: uint64Value(winObj["lastSeq"]),
+            hasBefore: (winObj["hasBefore"] as? Bool) ?? false,
+            hasAfter: (winObj["hasAfter"] as? Bool) ?? false,
+            beforeCursor: winObj["beforeCursor"] as? String,
+            afterCursor: winObj["afterCursor"] as? String,
+            latestVisibleSeq: uint64Value(winObj["latestVisibleSeq"])
+        )
+
+        return HubMessageContextResponse(
+            ok: true,
+            hubId: (response["hubId"] as? String) ?? state.profile.hubId,
+            conversationId: conversationId,
+            conversationTitle: response["conversationTitle"] as? String,
+            conversationKind: response["conversationKind"] as? String,
+            targetMessageId: targetId,
+            targetSeq: targetSeq,
+            targetDeleted: (response["targetDeleted"] as? Bool) ?? false,
+            messages: messages,
+            window: window
+        )
+    }
+
+    /// Paginates conversation history strictly before (`beforeSeq`) or after (`afterSeq`) a sequence boundary
+    /// (`GET /api/hub/v1/conversations/{conversation_id}/messages`).
+    public func fetchConversationMessagesPage(
+        conversationId: String,
+        beforeSeq: UInt64? = nil,
+        afterSeq: UInt64? = nil,
+        limit: Int = HubPermalinkConstants.historyDefaultLimit
+    ) async throws -> HubMessagesPageResponse {
+        guard !state.blocked else {
+            throw HubClientError.hubBlocked(state.blockReason ?? "Blocked")
+        }
+        guard state.grant != nil else {
+            throw HubClientError.notAuthenticated
+        }
+        guard HubPermalinkCodec.isValidEntityId(conversationId) else {
+            throw HubPermalinkError.invalidIdentifier("conversationId")
+        }
+        guard !(beforeSeq != nil && afterSeq != nil) else {
+            throw HubClientError.malformedResponse("beforeSeq and afterSeq are mutually exclusive")
+        }
+        guard (1...HubPermalinkConstants.historyMaxLimit).contains(limit) else {
+            throw HubClientError.malformedResponse("limit must be in 1...\(HubPermalinkConstants.historyMaxLimit)")
+        }
+
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        if let beforeSeq {
+            queryItems.append(URLQueryItem(name: "beforeSeq", value: String(beforeSeq)))
+        } else if let afterSeq {
+            queryItems.append(URLQueryItem(name: "afterSeq", value: String(afterSeq)))
+        }
+
+        let startDomainEpoch = domainEpoch
+        let response = try await authorizedRequest(
+            path: "conversations/\(conversationId)/messages",
+            method: "GET",
+            queryItems: queryItems,
+            body: nil,
+            idempotencyKey: nil,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch)
+        try checkResponseOwnership(response, expectedConversationId: conversationId)
+
+        guard let rawMessages = response["messages"] as? [Any],
+              let pageObj = response["pagination"] as? [String: Any]
+        else {
+            throw HubClientError.malformedResponse("Malformed conversation messages page response")
+        }
+
+        var messages: [HubMessageRecord] = []
+        messages.reserveCapacity(rawMessages.count)
+        var seen = Set<String>()
+        for item in rawMessages {
+            guard let obj = item as? [String: Any] else {
+                throw HubClientError.malformedResponse("Invalid message entry in history page")
+            }
+            let record = try parseMessageRecord(obj, expectedConversationId: conversationId)
+            if seen.insert(record.messageId).inserted {
+                messages.append(record)
+            }
+        }
+        messages.sort { ($0.seq ?? 0) < ($1.seq ?? 0) }
+
+        let pagination = HubMessagesPagination(
+            limit: intValue(pageObj["limit"]) ?? limit,
+            firstSeq: uint64Value(pageObj["firstSeq"]),
+            lastSeq: uint64Value(pageObj["lastSeq"]),
+            hasBefore: (pageObj["hasBefore"] as? Bool) ?? false,
+            hasAfter: (pageObj["hasAfter"] as? Bool) ?? false,
+            beforeCursor: pageObj["beforeCursor"] as? String,
+            afterCursor: pageObj["afterCursor"] as? String,
+            latestVisibleSeq: uint64Value(pageObj["latestVisibleSeq"])
+        )
+
+        return HubMessagesPageResponse(
+            ok: true,
+            hubId: (response["hubId"] as? String) ?? state.profile.hubId,
+            conversationId: conversationId,
+            messages: messages,
+            pagination: pagination
+        )
+    }
+
+    /// Resolves structured cross-conversation message references on demand (`POST /api/hub/v1/messages/references/resolve`).
+    /// Automatically chunks requests to `<= 20` per batch, clamps `maxPreviewChars` to `32...300`,
+    /// strips unsafe non-authenticated attachment URLs, and preserves strict anti-enumeration semantics.
+    public func resolveMessageReferences(
+        _ references: [HubMessageReference],
+        maxPreviewChars: Int = 240
+    ) async throws -> [HubResolvedMessageReferenceItem] {
+        guard !references.isEmpty else { return [] }
+        guard !state.blocked else {
+            throw HubClientError.hubBlocked(state.blockReason ?? "Blocked")
+        }
+        guard state.grant != nil else {
+            throw HubClientError.notAuthenticated
+        }
+
+        for ref in references {
+            try ref.validate()
+        }
+
+        let clampedChars = min(max(maxPreviewChars, 32), 300)
+        let startDomainEpoch = domainEpoch
+        var allResolved: [HubResolvedMessageReferenceItem] = []
+        allResolved.reserveCapacity(references.count)
+
+        var idx = 0
+        while idx < references.count {
+            try Task.checkCancellation()
+            let end = min(idx + HubPermalinkConstants.maxResolveBatchSize, references.count)
+            let batch = Array(references[idx..<end])
+            idx = end
+
+            let refPayloads: [[String: Any]] = batch.map { ref in
+                var entry: [String: Any] = [
+                    "sourceHubId": ref.sourceHubId,
+                    "sourceConversationId": ref.sourceConversationId,
+                    "sourceMessageId": ref.sourceMessageId
+                ]
+                if let attIds = ref.sourceAttachmentIds, !attIds.isEmpty {
+                    entry["sourceAttachmentIds"] = attIds
+                }
+                return entry
+            }
+
+            let response = try await authorizedRequest(
+                path: "messages/references/resolve",
+                method: "POST",
+                queryItems: [],
+                body: [
+                    "references": refPayloads,
+                    "maxPreviewChars": clampedChars
+                ],
+                idempotencyKey: nil,
+                scopedConversationId: nil
+            )
+            try ensureNotRevoked(domainEpoch: startDomainEpoch)
+            try checkResponseOwnership(response)
+
+            guard let rawResults = response["results"] as? [Any] else {
+                throw HubClientError.malformedResponse("Missing results array in references/resolve response")
+            }
+            let decoded = try HubResolvedMessageReferenceItem.decode(fromArray: rawResults)
+            allResolved.append(contentsOf: decoded)
+        }
+
+        return allResolved
+    }
+
+    private func parseMessageRecord(
+        _ obj: [String: Any],
+        expectedConversationId: String
+    ) throws -> HubMessageRecord {
+        guard let msgId = obj["messageId"] as? String, !msgId.isEmpty,
+              let msgConvId = obj["conversationId"] as? String, msgConvId == expectedConversationId,
+              let authorId = obj["authorId"] as? String, !authorId.isEmpty,
+              let text = obj["text"] as? String, text.count <= 1_000_000
+        else {
+            throw HubClientError.malformedResponse("Invalid message record payload")
+        }
+        try checkResponseOwnership(obj, expectedConversationId: expectedConversationId)
+        let mentions = parseMentions(obj["mentions"])
+        let authorName = (obj["authorDisplayName"] as? String) ?? (obj["authorName"] as? String)
+        let authorRole = (obj["authorKind"] as? String) ?? (obj["role"] as? String)
+        let isDeleted = (obj["status"] as? String) == "deleted" || obj["deletedAtMs"] != nil
+        let attachments = parseAttachmentSummaries(obj["attachments"], fallbackConversationId: expectedConversationId)
+        let references = isDeleted ? [] : parseMessageReferences(obj["references"])
+        let metadata = parseMessageMetadata(obj["metadata"])
+        return HubMessageRecord(
+            messageId: msgId,
+            conversationId: msgConvId,
+            authorId: authorId,
+            authorName: authorName,
+            role: authorRole,
+            text: text,
+            createdAtMs: int64Value(obj["createdAtMs"]),
+            replyToMessageId: obj["replyToMessageId"] as? String,
+            mentions: mentions,
+            seq: uint64Value(obj["seq"]),
+            version: intValue(obj["version"]),
+            isDeleted: isDeleted,
+            deletedBy: obj["deletedBy"] as? String,
+            attachments: attachments,
+            references: references,
+            metadataKind: metadata.kind,
+            metadataCollabRunId: metadata.collabRunId,
+            metadataCollabThreadId: metadata.collabThreadId
+        )
+    }
+
+    private func parseMessageReferences(_ raw: Any?) -> [HubMessageReference] {
+        guard let arr = raw as? [Any] else { return [] }
+        var parsed: [HubMessageReference] = []
+        parsed.reserveCapacity(min(arr.count, HubPermalinkConstants.maxReferencesPerMessage))
+        for item in arr {
+            guard parsed.count < HubPermalinkConstants.maxReferencesPerMessage,
+                  let obj = item as? [String: Any],
+                  let hubId = obj["sourceHubId"] as? String,
+                  let convId = obj["sourceConversationId"] as? String,
+                  let msgId = obj["sourceMessageId"] as? String
+            else {
+                continue
+            }
+            let attIds = (obj["sourceAttachmentIds"] as? [Any])?.compactMap { $0 as? String }
+            let ref = HubMessageReference(
+                sourceHubId: hubId,
+                sourceConversationId: convId,
+                sourceMessageId: msgId,
+                sourceAttachmentIds: (attIds?.isEmpty == false) ? attIds : nil
+            )
+            if (try? ref.validate()) != nil {
+                parsed.append(ref)
+            }
+        }
+        return parsed
+    }
+
     // MARK: - 6. Offline Idempotent Queue, Protected Blob Uploads & Cancellation
 
     /// Enqueues an outbound message with idempotent `clientMessageId` deduplication, four-tuple `mentions`,
@@ -1797,7 +2079,8 @@ public actor HubApiClient {
         clientMessageId: String? = nil,
         mentions: [HubBotRoute] = [],
         replyToMessageId: String? = nil,
-        attachments: [HubAttachmentUploadInput] = []
+        attachments: [HubAttachmentUploadInput] = [],
+        references: [HubMessageReference] = []
     ) throws -> HubPendingMessage {
         guard state.grant != nil else { throw HubClientError.notAuthenticated }
         guard !state.blocked else { throw HubClientError.hubBlocked(state.blockReason ?? "Blocked") }
@@ -1868,6 +2151,16 @@ public actor HubApiClient {
             )
         }
 
+        // Validate structured cross-conversation references (zero-copy pointer contract).
+        guard references.count <= HubPermalinkConstants.maxReferencesPerMessage else {
+            throw HubPermalinkError.referenceLimitExceeded(
+                "Message references count \(references.count) exceeds \(HubPermalinkConstants.maxReferencesPerMessage)"
+            )
+        }
+        for ref in references {
+            try ref.validate()
+        }
+
         // Write blobs to protected per-domain blob storage FIRST (rolling back on error).
         var savedKeys: [String] = []
         var pendingAttachments: [HubPendingAttachment] = []
@@ -1900,6 +2193,7 @@ public actor HubApiClient {
                 mentions: dedupedMentions,
                 replyToMessageId: replyToMessageId,
                 attachments: pendingAttachments,
+                references: references,
                 createdAtMs: nowMs()
             )
             var next = state
@@ -1977,6 +2271,19 @@ public actor HubApiClient {
                             "accountId": route.accountId,
                             "botId": route.botId
                         ]
+                    }
+                }
+                if !readyItem.references.isEmpty {
+                    body["references"] = readyItem.references.map { ref in
+                        var obj: [String: Any] = [
+                            "sourceHubId": ref.sourceHubId,
+                            "sourceConversationId": ref.sourceConversationId,
+                            "sourceMessageId": ref.sourceMessageId
+                        ]
+                        if let attIds = ref.sourceAttachmentIds, !attIds.isEmpty {
+                            obj["sourceAttachmentIds"] = attIds
+                        }
+                        return obj
                     }
                 }
 
@@ -2127,7 +2434,8 @@ public actor HubApiClient {
     /// On missing scope or server `403`, degrades gracefully while preserving `state.grant` and room state.
     public func fetchAttachment(
         conversationId: String,
-        attachmentId: String
+        attachmentId: String,
+        allowAuthorizedReference: Bool = false
     ) async throws -> HubDownloadedAttachment {
         guard !state.blocked else {
             throw HubClientError.hubBlocked(state.blockReason ?? "Blocked")
@@ -2147,20 +2455,25 @@ public actor HubApiClient {
             throw HubClientError.attachmentScopeRequired
         }
 
-        guard let snapshot = state.snapshots[conversationId] else {
+        let allowShared: Bool
+        if let snapshot = state.snapshots[conversationId] {
+            // Re-verify cross-account policy on cached snapshot before any network call.
+            try validateCachedSnapshotPolicy(snapshot)
+            if !allowAuthorizedReference {
+                let attachmentReferenced = snapshot.messages.contains { msg in
+                    !msg.isDeleted && msg.attachments.contains(where: { $0.attachmentId == attachmentId })
+                }
+                guard attachmentReferenced else {
+                    throw HubClientError.invalidAttachment("Attachment \(attachmentId) is not referenced by current room messages")
+                }
+            }
+            allowShared = isSharedGroupAuthorized(kind: snapshot.conversationKind)
+        } else if allowAuthorizedReference {
+            // Authorized cross-conversation reference preview (server still re-authorizes on GET /attachments/{id}).
+            allowShared = state.isCrossAccountAuthorized
+        } else {
             throw HubClientError.invalidAttachment("Conversation snapshot not loaded for attachment verification")
         }
-        // Re-verify cross-account policy on cached snapshot before any network call.
-        try validateCachedSnapshotPolicy(snapshot)
-
-        let attachmentReferenced = snapshot.messages.contains { msg in
-            !msg.isDeleted && msg.attachments.contains(where: { $0.attachmentId == attachmentId })
-        }
-        guard attachmentReferenced else {
-            throw HubClientError.invalidAttachment("Attachment \(attachmentId) is not referenced by current room messages")
-        }
-
-        let allowShared = isSharedGroupAuthorized(kind: snapshot.conversationKind)
 
         let response = try await authorizedRequest(
             path: "conversations/\(conversationId)/attachments/\(attachmentId)",
@@ -3361,6 +3674,16 @@ public actor HubApiClient {
 
         if isCollabEndpoint && http.statusCode == 409 {
             throw HubClientError.collabConflict(code: code, message: message)
+        }
+
+        if http.statusCode == 404 && lowerCode == "message_unavailable" {
+            throw HubClientError.messageUnavailable
+        }
+
+        if http.statusCode == 429 || lowerCode == "rate_limited" {
+            let retryAfterHeader = http.value(forHTTPHeaderField: "Retry-After")
+            let retrySeconds = retryAfterHeader.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            throw HubClientError.rateLimited(retryAfterSeconds: retrySeconds)
         }
 
         if http.statusCode == 503 && code == "EXECUTION_NODE_OFFLINE" {

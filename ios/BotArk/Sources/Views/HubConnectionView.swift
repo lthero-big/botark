@@ -28,6 +28,7 @@ struct HubConnectionSheet: View {
     @Bindable var hubStore: HubStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showAddHubSheet = false
     @State private var showPairSheet = false
@@ -39,6 +40,7 @@ struct HubConnectionSheet: View {
     @State private var stagedAttachments: [HubAttachmentUploadInput] = []
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var localAttachmentError: String?
+    @State private var copyFeedbackNotice: String?
 
     @State private var previewAttachment: HubDownloadedAttachment?
     @State private var returnAnchorMessageId: String?
@@ -61,6 +63,12 @@ struct HubConnectionSheet: View {
                     }
                     if let deepLinkNotice = hubStore.lastDeepLinkNotice {
                         bannerLabel(deepLinkNotice, color: ArkTheme.accent, icon: "link.circle.fill")
+                    }
+                    if !hubStore.ambiguousPermalinkDomains.isEmpty {
+                        ambiguousPermalinkPickerCard
+                    }
+                    if let permalinkNotice = hubStore.permalinkNotice ?? copyFeedbackNotice {
+                        bannerLabel(permalinkNotice, color: ArkTheme.accent, icon: "link")
                     }
                     domainsCard
                     if let active = hubStore.activeDomain, active.grant != nil {
@@ -488,7 +496,8 @@ struct HubConnectionSheet: View {
 
     private func activeRoomCard(conversationId: String, domain: HubDomainState) -> some View {
         let snapshot = domain.snapshots[conversationId]
-        let allMessages = snapshot?.messages ?? []
+        let windowState = hubStore.activeWindowState?.conversationId == conversationId ? hubStore.activeWindowState : nil
+        let allMessages = hubStore.activeDisplayMessages(for: conversationId)
         // Hide ONLY server-structured internal collaboration protocol rows (never plain user text).
         let messages = allMessages.filter { !$0.isInternalCollabProtocolMessage }
         let roomPending = domain.queue.filter { $0.conversationId == conversationId }
@@ -500,12 +509,14 @@ struct HubConnectionSheet: View {
         let unanchoredRuns = roomCollabRuns.filter { $0.sourceMessageId.isEmpty || !visibleMessageIdSet.contains($0.sourceMessageId) }
         let activeAccountId = domain.profile.accountId
         let roomThreadsCount = (hubStore.collabFeed?.threads ?? []).filter { $0.sourceConversationId == conversationId }.count
+        let roomTitle = windowState?.conversationTitle ?? snapshot?.title ?? conversationId
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("当前会话：\(snapshot?.title ?? conversationId)")
+                Text("当前会话：\(roomTitle)")
                     .font(ArkFont.semibold(11.5))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
                 if hubStore.collabCapability != .unsupported {
                     Button {
@@ -533,7 +544,9 @@ struct HubConnectionSheet: View {
                     canReadAttachments: canReadAttachments,
                     runsBySourceMessageId: runsBySourceMessageId,
                     unanchoredRuns: unanchoredRuns,
-                    activeAccountId: activeAccountId
+                    activeAccountId: activeAccountId,
+                    windowState: windowState,
+                    allowLoopbackHttp: domain.profile.allowLoopbackHttp
                 )
 
                 if !roomPending.isEmpty {
@@ -554,6 +567,9 @@ struct HubConnectionSheet: View {
             .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(ArkTheme.hairline, lineWidth: 0.8))
         }
+        .task(id: "\(conversationId)::\(messages.count)::\(messages.last?.messageId ?? "")") {
+            await hubStore.resolveReferences(for: messages)
+        }
     }
 
     private func roomMessageTimeline(
@@ -564,10 +580,28 @@ struct HubConnectionSheet: View {
         canReadAttachments: Bool,
         runsBySourceMessageId: [String: [HubCollabRun]],
         unanchoredRuns: [HubCollabRun],
-        activeAccountId: String
+        activeAccountId: String,
+        windowState: HubConversationWindowState?,
+        allowLoopbackHttp: Bool
     ) -> some View {
         ScrollViewReader { scrollProxy in
-            if let anchorId = returnAnchorMessageId {
+            if let returnEntry = hubStore.navigationReturnStack.last {
+                HStack {
+                    Button {
+                        Task { await hubStore.popNavigationReturnStack() }
+                    } label: {
+                        let label = returnEntry.conversationId == conversationId
+                            ? "返回原阅读位置"
+                            : "返回 · \(returnEntry.conversationTitle ?? returnEntry.conversationId)"
+                        Label(label, systemImage: "arrow.uturn.backward")
+                            .font(ArkFont.semibold(11.5))
+                            .foregroundStyle(ArkTheme.accent)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
+            } else if let anchorId = returnAnchorMessageId {
                 HStack {
                     Button {
                         jumpToMessage(
@@ -589,6 +623,10 @@ struct HubConnectionSheet: View {
                 }
             }
 
+            if let windowState {
+                windowPaginationHeader(conversationId: conversationId, windowState: windowState)
+            }
+
             if messages.isEmpty {
                 Text("暂无消息快照")
                     .font(ArkFont.regular(12.5))
@@ -606,6 +644,7 @@ struct HubConnectionSheet: View {
                                 savedAnchor: savedAnchor,
                                 attachedRuns: runsBySourceMessageId[msg.messageId] ?? [],
                                 activeAccountId: activeAccountId,
+                                allowLoopbackHttp: allowLoopbackHttp,
                                 scrollProxy: scrollProxy
                             )
                         }
@@ -636,14 +675,29 @@ struct HubConnectionSheet: View {
                 .onChange(of: scenePhase) { _, _ in
                     scheduleVisibilityAck(conversationId: conversationId, messages: messages)
                 }
+                .onChange(of: hubStore.scrollToMessageNonce) { _, _ in
+                    if let targetId = hubStore.scrollToMessageRequestId,
+                       messages.contains(where: { $0.messageId == targetId })
+                    {
+                        scrollToTargetRespectingReduceMotion(targetId: targetId, proxy: scrollProxy)
+                    }
+                }
                 .onAppear {
-                    if let anchor = savedAnchor,
-                       messages.contains(where: { $0.messageId == anchor })
+                    if let targetId = hubStore.scrollToMessageRequestId,
+                       messages.contains(where: { $0.messageId == targetId })
+                    {
+                        scrollToTargetRespectingReduceMotion(targetId: targetId, proxy: scrollProxy)
+                    } else if let anchor = savedAnchor,
+                              messages.contains(where: { $0.messageId == anchor })
                     {
                         // Direct positioning without long animation when restoring reading anchor.
                         scrollProxy.scrollTo(anchor, anchor: .top)
                     }
                 }
+            }
+
+            if let windowState {
+                windowPaginationFooter(conversationId: conversationId, windowState: windowState)
             }
         }
     }
@@ -656,6 +710,7 @@ struct HubConnectionSheet: View {
         savedAnchor: String?,
         attachedRuns: [HubCollabRun],
         activeAccountId: String,
+        allowLoopbackHttp: Bool,
         scrollProxy: ScrollViewProxy
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -665,6 +720,7 @@ struct HubConnectionSheet: View {
                 conversationId: conversationId,
                 canReadAttachments: canReadAttachments,
                 savedAnchorId: savedAnchor,
+                allowLoopbackHttp: allowLoopbackHttp,
                 scrollProxy: scrollProxy
             )
             if !attachedRuns.isEmpty {
@@ -841,9 +897,16 @@ struct HubConnectionSheet: View {
         conversationId: String,
         canReadAttachments: Bool,
         savedAnchorId: String?,
+        allowLoopbackHttp: Bool,
         scrollProxy: ScrollViewProxy
     ) -> some View {
-        let isHighlighted = highlightedMessageId == msg.messageId
+        let isHighlighted = highlightedMessageId == msg.messageId || hubStore.highlightedMessageId == msg.messageId
+        let permalinkResult = hubStore.buildPermalink(for: msg)
+        let embeddedLinks = msg.isDeleted
+            ? []
+            : HubPermalinkCodec.extractPermalinks(from: msg.text, allowLoopbackHttp: allowLoopbackHttp)
+        let currentAnchor = currentTopVisibleMessageId(messages: allMessages) ?? savedAnchorId
+
         return VStack(alignment: .leading, spacing: 5) {
             if let replyId = msg.replyToMessageId, !replyId.isEmpty {
                 if let original = allMessages.first(where: { $0.messageId == replyId }) {
@@ -851,7 +914,7 @@ struct HubConnectionSheet: View {
                         jumpToMessage(
                             targetId: replyId,
                             messages: allMessages,
-                            currentAnchorId: currentTopVisibleMessageId(messages: allMessages) ?? savedAnchorId,
+                            currentAnchorId: currentAnchor,
                             proxy: scrollProxy,
                             recordReturnAnchor: true
                         )
@@ -870,9 +933,21 @@ struct HubConnectionSheet: View {
                     }
                     .buttonStyle(.plain)
                 } else {
-                    Text("↪ 引用原文不在当前窗口或不可见")
-                        .font(ArkFont.regular(11))
-                        .foregroundStyle(.secondary)
+                    Button {
+                        Task {
+                            _ = await hubStore.jumpToMessage(
+                                conversationId: conversationId,
+                                messageId: replyId,
+                                recordReturnFromOrigin: true,
+                                originAnchorMessageId: currentAnchor
+                            )
+                        }
+                    } label: {
+                        Text("↪ 跳至远距离引用原文")
+                            .font(ArkFont.regular(11))
+                            .foregroundStyle(ArkTheme.accent)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -905,6 +980,25 @@ struct HubConnectionSheet: View {
                 Text(msg.text)
                     .font(ArkFont.regular(13))
                     .foregroundStyle(.primary)
+            }
+
+            if !embeddedLinks.isEmpty {
+                embeddedPermalinkLinksSection(
+                    links: embeddedLinks,
+                    originAnchorMessageId: currentAnchor
+                )
+            }
+
+            if !msg.isDeleted && !msg.references.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(msg.references, id: \.cacheKey) { ref in
+                        crossSessionReferenceCard(
+                            ref: ref,
+                            canReadAttachments: canReadAttachments,
+                            originAnchorMessageId: currentAnchor
+                        )
+                    }
+                }
             }
 
             if !msg.isDeleted && !msg.attachments.isEmpty {
@@ -942,9 +1036,355 @@ struct HubConnectionSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)
         .background(
-            isHighlighted ? ArkTheme.accent.opacity(0.12) : ArkTheme.subtleFill,
+            isHighlighted ? ArkTheme.accent.opacity(0.14) : ArkTheme.subtleFill,
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(isHighlighted ? ArkTheme.accent : Color.clear, lineWidth: isHighlighted ? 1.5 : 0)
+        )
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isHighlighted)
+        .contextMenu {
+            if !msg.isDeleted && !msg.text.isEmpty {
+                Button {
+                    #if canImport(UIKit)
+                    UIPasteboard.general.string = msg.text
+                    #endif
+                    showCopyFeedback("已复制消息正文")
+                } label: {
+                    Label("复制正文", systemImage: "doc.on.doc")
+                }
+            }
+
+            switch permalinkResult {
+            case .success(let permalink):
+                Button {
+                    #if canImport(UIKit)
+                    UIPasteboard.general.string = permalink
+                    #endif
+                    showCopyFeedback("已复制消息链接")
+                } label: {
+                    Label("复制消息链接", systemImage: "link")
+                }
+            case .failure(let reason):
+                Button {
+                    // Never write a fake permalink to clipboard for unsynced/offline messages (NEG-13).
+                    showCopyFeedback(reason.localizedDescription)
+                } label: {
+                    Label("复制消息链接（待同步）", systemImage: "link.badge.plus")
+                }
+                .disabled(true)
+            }
+
+            if !msg.isDeleted {
+                Button {
+                    replyTarget = msg
+                } label: {
+                    Label("回复引用", systemImage: "arrowshape.turn.up.left")
+                }
+            }
+        }
+    }
+
+    private var ambiguousPermalinkPickerCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("选择目标 Hub 域", systemImage: "server.rack")
+                    .font(ArkFont.semibold(12.5))
+                    .foregroundStyle(ArkTheme.accent)
+                Spacer()
+                Button("取消") {
+                    hubStore.dismissAmbiguousPermalinkSelection()
+                }
+                .font(ArkFont.medium(11.5))
+                .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+            }
+            Text("该链接匹配多个同源已保存 Hub 域，请手动选择（系统不会自动跨 Hub 探测）。")
+                .font(ArkFont.regular(11.5))
+                .foregroundStyle(.secondary)
+            ForEach(hubStore.ambiguousPermalinkDomains, id: \.profile.domainKey) { candidate in
+                Button {
+                    Task { _ = await hubStore.selectAmbiguousPermalinkDomain(candidate.profile.domainKey) }
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(candidate.profile.displayName)
+                                .font(ArkFont.semibold(12.5))
+                                .foregroundStyle(.primary)
+                            Text("\(candidate.profile.hubId) · \(candidate.profile.accountId)")
+                                .font(ArkFont.mono(10))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(ArkTheme.accent.opacity(0.4), lineWidth: 1))
+    }
+
+    private func windowPaginationHeader(
+        conversationId: String,
+        windowState: HubConversationWindowState
+    ) -> some View {
+        HStack(spacing: 8) {
+            if windowState.hasBefore {
+                Button {
+                    Task { _ = await hubStore.loadOlderMessagesPage(conversationId: conversationId) }
+                } label: {
+                    Label("加载更早历史", systemImage: "arrow.up.circle")
+                        .font(ArkFont.medium(11))
+                        .foregroundStyle(ArkTheme.accent)
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+            Button {
+                Task { await hubStore.exitWindowedHistoryAndSyncLatest(conversationId: conversationId) }
+            } label: {
+                Label("回到最新消息", systemImage: "arrow.down.to.line")
+                    .font(ArkFont.medium(11))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private func windowPaginationFooter(
+        conversationId: String,
+        windowState: HubConversationWindowState
+    ) -> some View {
+        if windowState.hasAfter {
+            HStack {
+                Spacer()
+                Button {
+                    Task { _ = await hubStore.loadNewerMessagesPage(conversationId: conversationId) }
+                } label: {
+                    Label("加载更新历史", systemImage: "arrow.down.circle")
+                        .font(ArkFont.medium(11))
+                        .foregroundStyle(ArkTheme.accent)
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+        }
+    }
+
+    private func embeddedPermalinkLinksSection(
+        links: [HubExtractedPermalink],
+        originAnchorMessageId: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(links) { item in
+                Button {
+                    Task {
+                        _ = await hubStore.handleRoutedDeepLink(
+                            .messagePermalink(item.target),
+                            originAnchorMessageId: originAnchorMessageId
+                        )
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "link")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("跳至消息：\(item.target.conversationId) / \(item.target.messageId)")
+                            .font(ArkFont.mono(10.5))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(ArkTheme.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(ArkTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func crossSessionReferenceCard(
+        ref: HubMessageReference,
+        canReadAttachments: Bool,
+        originAnchorMessageId: String?
+    ) -> some View {
+        if let resolvedItem = hubStore.resolvedReferencesByKey[ref.cacheKey] {
+            switch resolvedItem {
+            case .resolved(_, let preview):
+                VStack(alignment: .leading, spacing: 5) {
+                    Button {
+                        Task {
+                            _ = await hubStore.jumpToMessage(
+                                conversationId: preview.conversationId,
+                                messageId: preview.messageId,
+                                recordReturnFromOrigin: true,
+                                originAnchorMessageId: originAnchorMessageId
+                            )
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "quote.opening")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(ArkTheme.accent)
+                                Text(preview.conversationTitle)
+                                    .font(ArkFont.semibold(11))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text("· \(preview.authorDisplayName ?? preview.authorId)")
+                                    .font(ArkFont.mono(9.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(ArkTheme.accent)
+                            }
+                            Text(preview.hasMoreText ? "\(preview.textPreview)…" : preview.textPreview)
+                                .font(ArkFont.regular(11.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                                .multilineTextAlignment(.leading)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    if !preview.attachments.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(preview.attachments) { att in
+                                if !att.hasSafeFetchPath {
+                                    Text("已忽略不安全附件路径")
+                                        .font(ArkFont.mono(9.5))
+                                        .foregroundStyle(.secondary)
+                                } else if att.isSupportedImage {
+                                    if canReadAttachments {
+                                        Button {
+                                            Task {
+                                                if let downloaded = await hubStore.fetchReferencedAttachmentPreview(
+                                                    sourceConversationId: preview.conversationId,
+                                                    attachment: att
+                                                ) {
+                                                    previewAttachment = downloaded
+                                                }
+                                            }
+                                        } label: {
+                                            Label("预览引用图片 · \(String(att.name.prefix(28)))", systemImage: "photo")
+                                                .font(ArkFont.medium(10.5))
+                                                .foregroundStyle(ArkTheme.accent)
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        Text("预览引用图片需授权 attachment:read · \(att.name)")
+                                            .font(ArkFont.mono(9.5))
+                                            .foregroundStyle(ArkTheme.amber)
+                                    }
+                                } else {
+                                    Label("\(att.name) (\(att.mimeType), \(formattedBytes(att.sizeBytes)))", systemImage: "doc")
+                                        .font(ArkFont.mono(10))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ArkTheme.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(ArkTheme.accent.opacity(0.22), lineWidth: 0.8)
+                )
+
+            case .deleted:
+                Label("原消息已删除，正文与附件已不可访问", systemImage: "trash")
+                    .font(ArkFont.regular(11))
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            case .unavailable:
+                // Anti-enumeration: identical neutral card for deleted-without-auth, revoked, cross-tenant, isolated, or missing.
+                Label("引用消息不可用或无访问权限", systemImage: "lock.slash")
+                    .font(ArkFont.regular(11))
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            case .crossHub(let crossRef, _):
+                HStack(spacing: 8) {
+                    Label("来自其他 Hub（\(crossRef.sourceHubId)）的引用", systemImage: "network.slash")
+                        .font(ArkFont.regular(11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    if hubStore.domains.contains(where: { $0.profile.hubId == crossRef.sourceHubId }) {
+                        Button("切换 Hub") {
+                            Task {
+                                _ = await hubStore.switchToPairedHub(
+                                    hubId: crossRef.sourceHubId,
+                                    targetConversationId: crossRef.sourceConversationId,
+                                    targetMessageId: crossRef.sourceMessageId
+                                )
+                            }
+                        }
+                        .font(ArkFont.semibold(10.5))
+                        .foregroundStyle(ArkTheme.accent)
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+        } else {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("正在校验跨会话引用权限…")
+                    .font(ArkFont.regular(11))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+    }
+
+    private func showCopyFeedback(_ message: String) {
+        copyFeedbackNotice = message
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            if copyFeedbackNotice == message {
+                copyFeedbackNotice = nil
+            }
+        }
+    }
+
+    private func scrollToTargetRespectingReduceMotion(targetId: String, proxy: ScrollViewProxy) {
+        isJumpingToQuote = true
+        if reduceMotion {
+            proxy.scrollTo(targetId, anchor: .center)
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) {
+                proxy.scrollTo(targetId, anchor: .center)
+            }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            isJumpingToQuote = false
+        }
     }
 
     private func pendingQueueSection(_ pendingMessages: [HubPendingMessage]) -> some View {
@@ -982,6 +1422,24 @@ struct HubConnectionSheet: View {
                     .foregroundStyle(ArkTheme.rose)
                     .buttonStyle(.plain)
                 }
+                .contextMenu {
+                    if !item.text.isEmpty {
+                        Button {
+                            #if canImport(UIKit)
+                            UIPasteboard.general.string = item.text
+                            #endif
+                            showCopyFeedback("已复制待发正文")
+                        } label: {
+                            Label("复制正文", systemImage: "doc.on.doc")
+                        }
+                    }
+                    Button {
+                        showCopyFeedback(HubPermalinkError.offlineMessageNotSynced.localizedDescription)
+                    } label: {
+                        Label("复制消息链接（消息未同步至 Hub）", systemImage: "link.badge.plus")
+                    }
+                    .disabled(true)
+                }
             }
         }
         .padding(8)
@@ -1005,8 +1463,8 @@ struct HubConnectionSheet: View {
         isJumpingToQuote = true
         highlightedMessageId = targetId
 
-        // Distant quote jumps skip long scroll animations to avoid jank and intermediate visibility triggers.
-        if HubMessageVisibilityPolicy.shouldAnimateJump(from: currentIndex, to: targetIndex) {
+        // Distant quote jumps and Reduce Motion skip long scroll animations to avoid jank and motion discomfort.
+        if !reduceMotion && HubMessageVisibilityPolicy.shouldAnimateJump(from: currentIndex, to: targetIndex) {
             withAnimation(.easeOut(duration: 0.18)) {
                 proxy.scrollTo(targetId, anchor: .center)
             }

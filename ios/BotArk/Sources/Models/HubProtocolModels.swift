@@ -344,13 +344,7 @@ public struct HubProfile: Codable, Equatable, Identifiable, Sendable {
     }
 
     public static func isValidConversationId(_ value: String) -> Bool {
-        guard !value.isEmpty, value.count <= 128 else { return false }
-        return value.unicodeScalars.allSatisfy { scalar in
-            (scalar.value >= 0x30 && scalar.value <= 0x39)
-                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
-                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
-                || scalar == "_" || scalar == ":" || scalar == "-"
-        }
+        HubPermalinkCodec.isValidEntityId(value)
     }
 
     public static func isValidResourceId(_ value: String) -> Bool {
@@ -617,6 +611,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
     public let mentions: [HubBotRoute]
     public let replyToMessageId: String?
     public var attachments: [HubPendingAttachment]
+    public var references: [HubMessageReference]
     public let createdAtMs: Int64
 
     /// Remaining un-uploaded byte footprint held in local protected blob storage.
@@ -633,6 +628,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
         mentions: [HubBotRoute] = [],
         replyToMessageId: String? = nil,
         attachments: [HubPendingAttachment] = [],
+        references: [HubMessageReference] = [],
         createdAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
         self.clientMessageId = clientMessageId
@@ -641,6 +637,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
         self.mentions = mentions
         self.replyToMessageId = replyToMessageId
         self.attachments = attachments
+        self.references = references
         self.createdAtMs = createdAtMs
     }
 
@@ -651,6 +648,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
         case mentions
         case replyToMessageId
         case attachments
+        case references
         case createdAtMs
     }
 
@@ -662,6 +660,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
         mentions = try c.decodeIfPresent([HubBotRoute].self, forKey: .mentions) ?? []
         replyToMessageId = try c.decodeIfPresent(String.self, forKey: .replyToMessageId)
         attachments = try c.decodeIfPresent([HubPendingAttachment].self, forKey: .attachments) ?? []
+        references = try c.decodeIfPresent([HubMessageReference].self, forKey: .references) ?? []
         createdAtMs = try c.decode(Int64.self, forKey: .createdAtMs)
     }
 }
@@ -749,6 +748,7 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
     public var isDeleted: Bool
     public var deletedBy: String?
     public var attachments: [HubAttachmentSummary]
+    public var references: [HubMessageReference]
     /// Structured server `metadata.kind` (e.g. `friend_collab_request`, `friend_collab_reply`).
     public let metadataKind: String?
     public let metadataCollabRunId: String?
@@ -777,6 +777,7 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         isDeleted: Bool = false,
         deletedBy: String? = nil,
         attachments: [HubAttachmentSummary] = [],
+        references: [HubMessageReference] = [],
         metadataKind: String? = nil,
         metadataCollabRunId: String? = nil,
         metadataCollabThreadId: String? = nil
@@ -795,6 +796,7 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         self.isDeleted = isDeleted
         self.deletedBy = deletedBy
         self.attachments = attachments
+        self.references = references
         self.metadataKind = metadataKind
         self.metadataCollabRunId = metadataCollabRunId
         self.metadataCollabThreadId = metadataCollabThreadId
@@ -815,6 +817,7 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         case isDeleted
         case deletedBy
         case attachments
+        case references
         case metadataKind
         case metadataCollabRunId
         case metadataCollabThreadId
@@ -836,6 +839,7 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
         deletedBy = try c.decodeIfPresent(String.self, forKey: .deletedBy)
         attachments = try c.decodeIfPresent([HubAttachmentSummary].self, forKey: .attachments) ?? []
+        references = try c.decodeIfPresent([HubMessageReference].self, forKey: .references) ?? []
         metadataKind = try c.decodeIfPresent(String.self, forKey: .metadataKind)
         metadataCollabRunId = try c.decodeIfPresent(String.self, forKey: .metadataCollabRunId)
         metadataCollabThreadId = try c.decodeIfPresent(String.self, forKey: .metadataCollabThreadId)
@@ -1132,6 +1136,8 @@ public enum HubClientError: Error, LocalizedError, Equatable, Sendable {
     case hubBlocked(String)
     case authRestricted(HubAuthErrorDescriptor)
     case oauthCancelled
+    case messageUnavailable
+    case rateLimited(retryAfterSeconds: Int?)
 
     public var errorDescription: String? {
         switch self {
@@ -1209,6 +1215,13 @@ public enum HubClientError: Error, LocalizedError, Equatable, Sendable {
             return "\(descriptor.title)：\(descriptor.message)"
         case .oauthCancelled:
             return "已取消外部 OAuth 登录"
+        case .messageUnavailable:
+            return "引用消息不可用或无访问权限"
+        case .rateLimited(let retryAfterSeconds):
+            if let seconds = retryAfterSeconds, seconds > 0 {
+                return "请求过于频繁，请 \(seconds) 秒后重试"
+            }
+            return "请求过于频繁，请稍后重试"
         }
     }
 }

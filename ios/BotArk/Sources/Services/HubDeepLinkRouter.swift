@@ -109,7 +109,7 @@ public enum BotArkDeepLinkRouter {
         }
 
         if scheme == "botark" {
-            return routeCustomScheme(url: url, components: components)
+            return routeCustomScheme(url: url, components: components, allowLoopbackHttp: allowLoopbackHttp)
         }
 
         if scheme == "https" || (scheme == "http" && allowLoopbackHttp) {
@@ -119,7 +119,11 @@ public enum BotArkDeepLinkRouter {
         return .rejected(reason: "Unsupported deep-link scheme '\(scheme)'")
     }
 
-    private static func routeCustomScheme(url: URL, components: URLComponents) -> BotArkDeepLinkRoute {
+    private static func routeCustomScheme(
+        url: URL,
+        components: URLComponents,
+        allowLoopbackHttp: Bool
+    ) -> BotArkDeepLinkRoute {
         let host = components.host?.lowercased() ?? ""
         let pathSegments = components.path
             .split(separator: "/", omittingEmptySubsequences: true)
@@ -137,7 +141,7 @@ public enum BotArkDeepLinkRouter {
 
         // 3. Native message permalink mapping: `botark://c/<conversationId>/m/<messageId>[?hub=<hubId>&origin=<encoded>]`
         if host == "c" {
-            if let parsed = HubPermalinkCodec.parseNativeSchemeURL(url) {
+            if let parsed = HubPermalinkCodec.parseNativeSchemeURL(url, allowLoopbackHttp: allowLoopbackHttp) {
                 return .messagePermalink(parsed)
             }
             return .rejected(reason: "Invalid botark://c message permalink")

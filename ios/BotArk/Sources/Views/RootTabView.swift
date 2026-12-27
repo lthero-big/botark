@@ -28,6 +28,7 @@ enum BotArkTab: Hashable, CaseIterable {
 
 struct RootTabView: View {
     @Bindable var store: BotArkStore
+    @State private var hubStore = HubStore.shared
     @State private var selectedTab: BotArkTab = .chats
     @State private var activeChatBotId: String? = nil
     @State private var activeRoomId: String? = nil
@@ -156,6 +157,9 @@ struct RootTabView: View {
                     .padding(.bottom, 10)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+        }
+        .sheet(isPresented: $hubStore.shouldPresentHubSheet) {
+            HubConnectionSheet(hubStore: hubStore)
         }
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheet(store: store)

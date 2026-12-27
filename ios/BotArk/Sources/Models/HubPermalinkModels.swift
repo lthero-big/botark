@@ -92,6 +92,12 @@ public struct HubMessageReference: Codable, Equatable, Hashable, Sendable {
     public let sourceMessageId: String
     public let sourceAttachmentIds: [String]?
 
+    /// Stable per-reference lookup key for per-domain resolved cache deduplication.
+    public var cacheKey: String {
+        let atts = (sourceAttachmentIds ?? []).joined(separator: ",")
+        return "\(sourceHubId)::\(sourceConversationId)::\(sourceMessageId)::\(atts)"
+    }
+
     public init(
         sourceHubId: String,
         sourceConversationId: String,
@@ -150,6 +156,10 @@ public struct HubResolvedReferenceAttachment: Codable, Equatable, Identifiable, 
             && !fetchPath.contains("?")
             && !fetchPath.contains("#")
             && !fetchPath.contains("..")
+    }
+
+    public var isSupportedImage: Bool {
+        HubProtocolConstants.allowedImageMimeTypes.contains(mimeType.lowercased())
     }
 
     public init(
@@ -263,6 +273,10 @@ public enum HubResolvedMessageReferenceItem: Equatable, Sendable {
         else {
             throw HubClientError.malformedResponse("Missing results array in references/resolve response")
         }
+        return try decode(fromArray: results)
+    }
+
+    public static func decode(fromArray results: [Any]) throws -> [HubResolvedMessageReferenceItem] {
         return try results.map { rawItem in
             guard let obj = rawItem as? [String: Any],
                   let refObj = obj["ref"] as? [String: Any],
@@ -287,7 +301,25 @@ public enum HubResolvedMessageReferenceItem: Equatable, Sendable {
                     throw HubClientError.malformedResponse("Resolved reference missing preview")
                 }
                 let previewData = try JSONSerialization.data(withJSONObject: previewObj, options: [])
-                let preview = try JSONDecoder().decode(HubResolvedMessageReferencePreview.self, from: previewData)
+                let rawPreview = try JSONDecoder().decode(HubResolvedMessageReferencePreview.self, from: previewData)
+                // Enforce NEG-18: never accept anonymous public URLs or credential-bearing attachment paths.
+                let safeAttachments = rawPreview.attachments.filter(\.hasSafeFetchPath)
+                let preview = HubResolvedMessageReferencePreview(
+                    hubId: rawPreview.hubId,
+                    conversationId: rawPreview.conversationId,
+                    conversationTitle: rawPreview.conversationTitle,
+                    conversationKind: rawPreview.conversationKind,
+                    messageId: rawPreview.messageId,
+                    seq: rawPreview.seq,
+                    authorId: rawPreview.authorId,
+                    authorKind: rawPreview.authorKind,
+                    authorDisplayName: rawPreview.authorDisplayName,
+                    createdAtMs: rawPreview.createdAtMs,
+                    textPreview: rawPreview.textPreview,
+                    hasMoreText: rawPreview.hasMoreText,
+                    permalink: rawPreview.permalink,
+                    attachments: safeAttachments
+                )
                 return .resolved(ref: ref, preview: preview)
             case "deleted":
                 let deletedAt = (obj["deletedAtMs"] as? NSNumber)?.int64Value
@@ -315,6 +347,28 @@ public struct HubMessageContextWindow: Codable, Equatable, Sendable {
     public let beforeCursor: String?
     public let afterCursor: String?
     public let latestVisibleSeq: UInt64?
+
+    public init(
+        beforeRequested: Int,
+        afterRequested: Int,
+        firstSeq: UInt64?,
+        lastSeq: UInt64?,
+        hasBefore: Bool,
+        hasAfter: Bool,
+        beforeCursor: String?,
+        afterCursor: String?,
+        latestVisibleSeq: UInt64?
+    ) {
+        self.beforeRequested = beforeRequested
+        self.afterRequested = afterRequested
+        self.firstSeq = firstSeq
+        self.lastSeq = lastSeq
+        self.hasBefore = hasBefore
+        self.hasAfter = hasAfter
+        self.beforeCursor = beforeCursor
+        self.afterCursor = afterCursor
+        self.latestVisibleSeq = latestVisibleSeq
+    }
 }
 
 public struct HubMessageContextResponse: Codable, Equatable, Sendable {
@@ -328,6 +382,30 @@ public struct HubMessageContextResponse: Codable, Equatable, Sendable {
     public let targetDeleted: Bool
     public let messages: [HubMessageRecord]
     public let window: HubMessageContextWindow
+
+    public init(
+        ok: Bool,
+        hubId: String,
+        conversationId: String,
+        conversationTitle: String?,
+        conversationKind: String?,
+        targetMessageId: String,
+        targetSeq: UInt64,
+        targetDeleted: Bool,
+        messages: [HubMessageRecord],
+        window: HubMessageContextWindow
+    ) {
+        self.ok = ok
+        self.hubId = hubId
+        self.conversationId = conversationId
+        self.conversationTitle = conversationTitle
+        self.conversationKind = conversationKind
+        self.targetMessageId = targetMessageId
+        self.targetSeq = targetSeq
+        self.targetDeleted = targetDeleted
+        self.messages = messages
+        self.window = window
+    }
 }
 
 public struct HubMessagesPagination: Codable, Equatable, Sendable {
@@ -339,6 +417,26 @@ public struct HubMessagesPagination: Codable, Equatable, Sendable {
     public let beforeCursor: String?
     public let afterCursor: String?
     public let latestVisibleSeq: UInt64?
+
+    public init(
+        limit: Int,
+        firstSeq: UInt64?,
+        lastSeq: UInt64?,
+        hasBefore: Bool,
+        hasAfter: Bool,
+        beforeCursor: String?,
+        afterCursor: String?,
+        latestVisibleSeq: UInt64?
+    ) {
+        self.limit = limit
+        self.firstSeq = firstSeq
+        self.lastSeq = lastSeq
+        self.hasBefore = hasBefore
+        self.hasAfter = hasAfter
+        self.beforeCursor = beforeCursor
+        self.afterCursor = afterCursor
+        self.latestVisibleSeq = latestVisibleSeq
+    }
 }
 
 public struct HubMessagesPageResponse: Codable, Equatable, Sendable {
@@ -347,6 +445,84 @@ public struct HubMessagesPageResponse: Codable, Equatable, Sendable {
     public let conversationId: String
     public let messages: [HubMessageRecord]
     public let pagination: HubMessagesPagination
+
+    public init(
+        ok: Bool,
+        hubId: String,
+        conversationId: String,
+        messages: [HubMessageRecord],
+        pagination: HubMessagesPagination
+    ) {
+        self.ok = ok
+        self.hubId = hubId
+        self.conversationId = conversationId
+        self.messages = messages
+        self.pagination = pagination
+    }
+}
+
+/// Cross-conversation / long-history return stack entry (capped at `HubPermalinkConstants.returnStackMaxDepth`).
+public struct HubNavigationReturnEntry: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let domainKey: String
+    public let hubId: String
+    public let conversationId: String
+    public let conversationTitle: String?
+    public let anchorMessageId: String?
+    public let pushedAtMs: Int64
+
+    public init(
+        id: String = UUID().uuidString,
+        domainKey: String,
+        hubId: String,
+        conversationId: String,
+        conversationTitle: String? = nil,
+        anchorMessageId: String? = nil,
+        pushedAtMs: Int64
+    ) {
+        self.id = id
+        self.domainKey = domainKey
+        self.hubId = hubId
+        self.conversationId = conversationId
+        self.conversationTitle = conversationTitle
+        self.anchorMessageId = anchorMessageId
+        self.pushedAtMs = pushedAtMs
+    }
+}
+
+/// Active windowed history state for a conversation opened via distant permalink or context jump.
+public struct HubConversationWindowState: Equatable, Sendable {
+    public let conversationId: String
+    public let conversationTitle: String?
+    public let targetMessageId: String
+    public let targetDeleted: Bool
+    public var firstSeq: UInt64?
+    public var lastSeq: UInt64?
+    public var hasBefore: Bool
+    public var hasAfter: Bool
+    public var latestVisibleSeq: UInt64?
+
+    public init(
+        conversationId: String,
+        conversationTitle: String?,
+        targetMessageId: String,
+        targetDeleted: Bool,
+        firstSeq: UInt64?,
+        lastSeq: UInt64?,
+        hasBefore: Bool,
+        hasAfter: Bool,
+        latestVisibleSeq: UInt64?
+    ) {
+        self.conversationId = conversationId
+        self.conversationTitle = conversationTitle
+        self.targetMessageId = targetMessageId
+        self.targetDeleted = targetDeleted
+        self.firstSeq = firstSeq
+        self.lastSeq = lastSeq
+        self.hasBefore = hasBefore
+        self.hasAfter = hasAfter
+        self.latestVisibleSeq = latestVisibleSeq
+    }
 }
 
 // MARK: - Domain Match Result (Strict Cross-Hub Credential Isolation)
@@ -357,8 +533,18 @@ public enum HubPermalinkDomainMatch: Equatable, Sendable {
     case unpairedHub(label: String)
 }
 
-// MARK: - Pure Permalink Codec & Security Validator (`rhea-736` §4)
+public struct HubExtractedPermalink: Equatable, Identifiable, Sendable {
+    public var id: String { rawURL }
+    public let rawURL: String
+    public let target: HubMessagePermalinkTarget
 
+    public init(rawURL: String, target: HubMessagePermalinkTarget) {
+        self.rawURL = rawURL
+        self.target = target
+    }
+}
+
+/// Pure Permalink Codec & Security Validator (`rhea-736` §4)
 public enum HubPermalinkCodec {
     public static func isValidEntityId(_ raw: String) -> Bool {
         guard !raw.isEmpty, raw.count <= 128 else { return false }
@@ -565,7 +751,7 @@ public enum HubPermalinkCodec {
     }
 
     /// Parses native `botark://c/<conversationId>/m/<messageId>[?hub=<hubId>&origin=<encodedOrigin>]`.
-    public static func parseNativeSchemeURL(_ url: URL) -> HubMessagePermalinkTarget? {
+    public static func parseNativeSchemeURL(_ url: URL, allowLoopbackHttp: Bool = false) -> HubMessagePermalinkTarget? {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme?.lowercased() == "botark",
               components.host?.lowercased() == "c",
@@ -607,7 +793,7 @@ public enum HubPermalinkCodec {
                 case "origin":
                     guard origin == nil,
                           let val = item.value,
-                          let normalized = try? normalizeOrigin(val, allowLoopbackHttp: false)
+                          let normalized = try? normalizeOrigin(val, allowLoopbackHttp: allowLoopbackHttp)
                     else {
                         return nil
                     }
@@ -625,6 +811,85 @@ public enum HubPermalinkCodec {
             messageId: messageId,
             isNativeScheme: true
         )
+    }
+
+    /// Resolves the canonical origin for a domain (server-controlled `publicOrigin` preferred, falling back
+    /// to validated `endpointUrl` origin) and builds a canonical permalink, appending `?hub=<hubId>` when
+    /// multiple distinct Hubs share the same origin.
+    public static func buildPermalinkForDomain(
+        _ domain: HubDomainState,
+        conversationId: String,
+        messageId: String,
+        seq: UInt64?,
+        isSynced: Bool = true,
+        allDomains: [HubDomainState] = []
+    ) throws -> String {
+        let preferredOrigin = domain.serverInfo?.publicOrigin
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? domain.profile.endpointUrl
+
+        let normalizedOrigin = try normalizeOrigin(
+            preferredOrigin,
+            allowLoopbackHttp: domain.profile.allowLoopbackHttp
+        )
+
+        let distinctHubIdsSharingOrigin = Set(
+            allDomains.compactMap { candidate -> String? in
+                let raw = candidate.serverInfo?.publicOrigin
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .flatMap { $0.isEmpty ? nil : $0 }
+                    ?? candidate.profile.endpointUrl
+                guard let candidateOrigin = try? normalizeOrigin(
+                    raw,
+                    allowLoopbackHttp: candidate.profile.allowLoopbackHttp
+                ), candidateOrigin == normalizedOrigin else {
+                    return nil
+                }
+                return candidate.profile.hubId
+            }
+        )
+        let disambiguateHubId: String? = distinctHubIdsSharingOrigin.count > 1 ? domain.profile.hubId : nil
+
+        return try buildCanonicalPermalink(
+            origin: normalizedOrigin,
+            conversationId: conversationId,
+            messageId: messageId,
+            hubId: disambiguateHubId,
+            isSynced: isSynced,
+            seq: seq,
+            allowLoopbackHttp: domain.profile.allowLoopbackHttp
+        )
+    }
+
+    /// Safely extracts validated canonical HTTPS or `botark://c/...` permalinks embedded in message text.
+    /// Rejects malformed URLs, forbidden query keys, fragments, and credential-like values silently.
+    public static func extractPermalinks(
+        from text: String,
+        allowLoopbackHttp: Bool = false
+    ) -> [HubExtractedPermalink] {
+        guard text.contains("/c/") || text.contains("botark://c/") else { return [] }
+        let tokens = text.split { ch in
+            ch.isWhitespace || ch == "(" || ch == ")" || ch == "[" || ch == "]" || ch == "<" || ch == ">" || ch == "\"" || ch == "'"
+        }
+        var seen = Set<String>()
+        var results: [HubExtractedPermalink] = []
+        for rawToken in tokens {
+            let candidate = String(rawToken).trimmingCharacters(in: CharacterSet(charactersIn: ".,;!?"))
+            guard candidate.hasPrefix("https://") || candidate.hasPrefix("botark://c/") || (allowLoopbackHttp && candidate.hasPrefix("http://")) else {
+                continue
+            }
+            guard seen.insert(candidate).inserted else { continue }
+            if candidate.hasPrefix("botark://c/"),
+               let url = URL(string: candidate),
+               let parsed = parseNativeSchemeURL(url, allowLoopbackHttp: allowLoopbackHttp)
+            {
+                results.append(HubExtractedPermalink(rawURL: candidate, target: parsed))
+            } else if let parsed = try? parseCanonicalPermalink(candidate, allowLoopbackHttp: allowLoopbackHttp) {
+                results.append(HubExtractedPermalink(rawURL: candidate, target: parsed))
+            }
+        }
+        return results
     }
 
     /// Hard whitelist Open Redirect defense matching `docs/architecture/rhea-736-message-permalink-and-cross-ref-contract.md` §4.6.
