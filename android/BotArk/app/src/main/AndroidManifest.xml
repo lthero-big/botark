@@ -43,6 +43,18 @@
                     android:host="auth"
                     android:pathPrefix="/callback" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="botark" android:host="c" />
+            </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="${messageLinkHost}" android:pathPrefix="/c/" />
+            </intent-filter>
         </activity>
 
         <service android:name=".service.UpdateJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="true" />
