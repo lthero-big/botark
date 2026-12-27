@@ -29,7 +29,7 @@ internal fun versionNumber(value: String): Long {
     val key get() = "$hubId::$accountId"
 }
 @Serializable internal data class Grant(val deviceId: String, val fingerprint: String, val token: String,
-    val refresh: String, val expires: Long, val attachmentRead: Boolean = false)
+    val refresh: String, val expires: Long, val attachmentRead: Boolean = false, val syncWrite: Boolean? = null)
 @Serializable internal data class Pending(val room: String, val text: String, val id: String = UUID.randomUUID().toString(),
     val mentions: List<BotRoute> = emptyList(), val reply: String? = null, val files: List<Upload> = emptyList())
 @Serializable internal data class HubState(
@@ -37,6 +37,8 @@ internal fun versionNumber(value: String): Long {
     val previews: JsonArray = JsonArray(emptyList()), val history: Map<String, JsonObject> = emptyMap(),
     val cachedAt: Long = 0, val blocked: Boolean = false, val appliedRevision: String? = null,
     val lastConfigSeq: Long = 0,
+    val notifiedRuns: Set<String>? = null,
+    val collabMuted: Boolean = false,
     val lastReadMessageId: Map<String,String> = emptyMap(),
     val anchors: Map<String,String> = emptyMap(),
     val expanded: Map<String, Map<String, Boolean>> = emptyMap()
@@ -109,6 +111,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     private var stream: HubStream? = null
 
     private fun invalidate(room: String? = null, membership: Boolean = false) {
+        collab = null
         stream?.close()
         stream = null
         nodeNotice = null
@@ -120,6 +123,62 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             history = state.history.filterKeys { it != room },
             queue = state.queue.filterNot { it.room == room })
         persist(state)
+    }
+
+    @Volatile private var snapshotFeed: CollabFeed? = null
+    // Re-check the current membership and workspace even when a refresh failed.
+    var collab: CollabFeed?
+        get() {
+            val feed = snapshotFeed ?: return null
+            val rooms = state.previews.map { it.jsonObject.id("conversationId") }.toSet()
+            fun visible(item: Collaboration) = item.topic.room in rooms &&
+                (item.topic.caller.account == profile.accountId || sharedRoom(item.topic.room))
+            return feed.copy(runs = feed.runs.filter(::visible),threads = feed.threads.filter(::visible),
+                detail = feed.detail?.takeIf { visible(it.thread) })
+        }
+        private set(value) { snapshotFeed = value }
+    private fun sharedRoom(room: String): Boolean {
+        val conversation = state.history[room]?.get("conversation") as? JsonObject ?: return false
+        return conversation.string("conversationId") == room && isSharedGroup(conversation)
+    }
+
+    private val collaborationApi get() = CollabApi(profile,::sharedRoom) { path, body, key ->
+        val bearer = token()
+        if (body != null) check(state.grant?.syncWrite == true)
+        call(path,bearer,body,key)
+    }
+
+    @Synchronized fun muteCollab(value: Boolean) = save(state.copy(collabMuted = value))
+
+    @Synchronized fun refreshCollab(room: String?, selected: Topic?, notify: () -> Unit) {
+        if (state.blocked || state.grant == null || build.runtime != "rust") {
+            collab = null
+            return
+        }
+        val rooms = state.previews.map { it.jsonObject.id("conversationId") }.toSet()
+        val feed = try {
+            if (state.grant?.syncWrite == null) token(force = true)
+            collaborationApi.load(rooms,room,selected)
+        } catch (e: Exception) {
+            if (e is Revoked || e is Unauthorized || state.grant == null) throw e
+            collab = if (e is HubRejected && e.status in setOf(404,405,501)) null
+                else (collab ?: CollabFeed()).copy(error = "协作暂不可用，请刷新或检查权限")
+            return
+        }
+        val previous = state.notifiedRuns
+        val finished = terminalIds(feed)
+        val seen = previous.orEmpty() + finished
+        if (previous != seen) save(state.copy(notifiedRuns = seen))
+        collab = feed
+        if (previous != null && !state.collabMuted && finished.any { it !in previous }) notify()
+    }
+
+    @Synchronized fun changeCollab(item: Collaboration, action: CollabAction, label: String) {
+        check(!state.blocked && state.grant?.syncWrite == true)
+        val feed = checkNotNull(collab)
+        require(item in feed.runs || item in feed.threads || item in feed.detail?.runs.orEmpty())
+        require(state.previews.any { it.jsonObject.id("conversationId") == item.topic.room })
+        collaborationApi.change(item,action,label)
     }
 
     @Synchronized fun setExpanded(room: String, messageId: String, value: Boolean) {
@@ -210,7 +269,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         require(device.field("accountId") == profile.accountId)
         val grant = Grant(device.field("deviceId"), device.field("deviceKeyFingerprint"),
             data.field("accessToken"), data.field("refreshToken"), device.field("accessExpiresAtMs").toLong(),
-            (device["scopes"] as? JsonArray)?.contains(JsonPrimitive("attachment:read")) == true)
+            (device["scopes"] as? JsonArray)?.contains(JsonPrimitive("attachment:read")) == true,
+            (device["scopes"] as? JsonArray)?.contains(JsonPrimitive("sync:write")) == true)
         val issued = device.field(if (previous == null) "createdAtMs" else "lastSeenAtMs").toLong()
         require(grant.expires - issued in 1..900_000)
         require(grant.expires - serverNow() in 1..900_000 && grant.token.isNotBlank() && grant.refresh.isNotBlank())
@@ -334,7 +394,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val list = call("conversations/previews", token())
         list.checkOwner(profile)
         if (build.runtime == "rust") require(list["ok"] == JsonPrimitive(true))
-        val previews = list.getValue("previews").jsonArray
+        val previews = JsonArray(list.getValue("previews").jsonArray.filter { it.jsonObject.ordinaryPreview() })
         require(previews.size <= 2000)
         val ids = previews.map { item ->
             val preview = item.jsonObject
