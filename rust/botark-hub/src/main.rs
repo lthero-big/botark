@@ -11,8 +11,9 @@
 use botark_hub::crypto::decode_master_key;
 use botark_hub::delegation::DelegationEngine;
 use botark_hub::hub_state::{HubConfig, HubEngine, DEFAULT_ACCESS_TTL_MS};
+use botark_hub::models::CookieRefreshMode;
 use botark_hub::security::BindPolicy;
-use botark_hub::server::{build_router, AppState};
+use botark_hub::server::{build_router, AppState, LocalListenPort};
 use botark_hub::storage::{
     export_backend_to_ts_dir, migrate_ts_dir_to_backend, EncryptedFileStorageBackend,
     SqliteStorageBackend, StorageBackend,
@@ -320,6 +321,14 @@ async fn run_serve(
     });
     let trust_proxy = trust_proxy
         || env_or(&file_env, "BOTARK_HUB_TRUST_PROXY").as_deref() == Some("true");
+    // Opt-in only: BOTARK_HUB_COOKIE_REFRESH_MODE MUST strictly default to `disabled`.
+    let cookie_refresh_mode = match env_or(&file_env, "BOTARK_HUB_COOKIE_REFRESH_MODE") {
+        None => CookieRefreshMode::Disabled,
+        Some(raw) => CookieRefreshMode::parse(&raw).unwrap_or_else(|e| {
+            eprintln!("[botark-hub] FATAL: {}", e);
+            std::process::exit(1);
+        }),
+    };
 
     let master_key = match env_or(&file_env, "BOTARK_HUB_MASTER_KEY") {
         Some(k) if decode_master_key(&k).is_ok() => k,
@@ -406,6 +415,7 @@ async fn run_serve(
     let config = HubConfig {
         bind_policy,
         trust_proxy,
+        cookie_refresh_mode,
         hub_id: hub_id.clone(),
         bootstrap_token,
         master_key_base64url: master_key,
@@ -466,18 +476,24 @@ async fn run_serve(
     };
     let app = build_router(state);
 
+    let primary_port = actual_addr.port();
     tracing::info!(
         listen = %actual_addr,
         hub_id = %hub_id,
         build_commit = %build_commit,
         backend = %backend_kind,
+        cookie_refresh_mode = %cookie_refresh_mode.as_str(),
         web_dist_mounted = hub.web_dist_mounted(),
         "BotArk Rust Hub listening"
     );
 
     let secondary = secondary_listener.map(|p_listener| {
-        tracing::info!(listen = %p_listener.local_addr().unwrap(), "BotArk Rust Hub secondary same-origin listener active");
-        let app_clone = app.clone();
+        let secondary_addr = p_listener.local_addr().unwrap();
+        let secondary_port = secondary_addr.port();
+        tracing::info!(listen = %secondary_addr, "BotArk Rust Hub secondary same-origin listener active");
+        let app_clone = app
+            .clone()
+            .layer(axum::Extension(LocalListenPort(secondary_port)));
         tokio::spawn(async move {
             let _ = axum::serve(
                 p_listener,
@@ -488,9 +504,10 @@ async fn run_serve(
         })
     });
 
+    let primary_app = app.layer(axum::Extension(LocalListenPort(primary_port)));
     if let Err(e) = axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        primary_app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await

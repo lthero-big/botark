@@ -23,8 +23,14 @@ import { clearHubConversationPrefsForScope } from './hubConversationPrefs'
 
 export const WEB_AUTH_BROADCAST_CHANNEL_NAME = 'botark.auth.v1' as const
 export const WEB_AUTH_REFRESH_LOCK_PREFIX = 'botark.auth.refresh.v1:' as const
+export const WEB_AUTH_STORAGE_SIGNAL_KEY = 'botark.auth.signal.v1' as const
+export const WEB_AUTH_PENDING_REFRESH_PREFIX = 'botark.auth.pendingRefreshAttempt.v1:' as const
+export const PENDING_REFRESH_ATTEMPT_TTL_MS = 15_000
+export const REFRESH_IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_-]{22,128}$/
 export const WEB_AUTH_PROTOCOL_VERSION = 1 as const
 export const DEFAULT_ACCESS_REFRESH_LEAD_MS = 60_000
+const WEB_LOCKS_PEER_BROADCAST_WAIT_THRESHOLD_MS = 5
+const WEB_LOCKS_PEER_BROADCAST_SETTLE_MAX_MS = 50
 
 export const WEB_AUTH_SCOPED_STORAGE_KEYS = {
   composerDrafts: 'botark.hub.composerDrafts.v1',
@@ -70,6 +76,17 @@ export interface ForbiddenBroadcastCredentialFields {
   readonly secret?: never
   readonly clientSecret?: never
   readonly client_secret?: never
+  readonly idempotencyKey?: never
+  readonly idempotency_key?: never
+  readonly refreshAttemptId?: never
+  readonly refresh_attempt_id?: never
+  readonly attemptId?: never
+  readonly attempt_id?: never
+  readonly csrfToken?: never
+  readonly csrf_token?: never
+  readonly csrfBindingId?: never
+  readonly csrf_binding_id?: never
+  readonly xHubCsrfToken?: never
 }
 
 interface WebAuthBroadcastBase extends ForbiddenBroadcastCredentialFields {
@@ -97,10 +114,21 @@ export interface WebAuthLogoutEvent extends WebAuthBroadcastBase {
   readonly reason?: string
 }
 
+export interface WebAuthReauthRequiredEvent extends WebAuthBroadcastBase {
+  readonly type: 'auth.reauth_required'
+  readonly reason: string
+}
+
 export type WebAuthBroadcastEvent =
   | WebAuthRefreshedEvent
   | WebAuthRevokedEvent
   | WebAuthLogoutEvent
+  | WebAuthReauthRequiredEvent
+
+export type WebAuthZeroCredentialSignalEvent =
+  | WebAuthRevokedEvent
+  | WebAuthLogoutEvent
+  | WebAuthReauthRequiredEvent
 
 export interface WebAuthRefreshedInput extends WebAuthScope, ForbiddenBroadcastCredentialFields {
   readonly accessToken: string
@@ -206,10 +234,16 @@ export interface RunSerializedRefreshResult<TLocal = undefined> extends WebAuthA
   readonly localResult?: TLocal
 }
 
+export interface StorageEventLike {
+  readonly key: string | null
+  readonly newValue: string | null
+}
+
 export interface WebAuthScopeHandlers {
   readonly onRefreshed?: (event: WebAuthRefreshedEvent) => void
   readonly onRevoked?: (event: WebAuthRevokedEvent) => void
   readonly onLogout?: (event: WebAuthLogoutEvent) => void
+  readonly onReauthRequired?: (event: WebAuthReauthRequiredEvent) => void
 }
 
 export interface CreateWebAuthTabCoordinatorOptions extends WebAuthScopeHandlers {
@@ -218,6 +252,17 @@ export interface CreateWebAuthTabCoordinatorOptions extends WebAuthScopeHandlers
   readonly createChannel?: (name: string) => BroadcastChannelLike | null
   readonly lockManager?: WebLockManagerLike | null
   readonly storage?: StorageLike | null
+  /**
+   * Optional override for subscribing to cross-tab `storage` events when
+   * `BroadcastChannel` is unavailable (used by tests and fallback mode).
+   */
+  readonly addStorageListener?: (listener: (event: StorageEventLike) => void) => () => void
+  /**
+   * Enable zero-credential `localStorage` fallback signal channel when
+   * `BroadcastChannel` is unavailable. Defaults to `true`.
+   * NEVER writes `accessToken`, `refreshToken`, `csrfToken`, or `Idempotency-Key`.
+   */
+  readonly enableStorageFallback?: boolean
   readonly syncModuleCaches?: boolean
   readonly autoPurgeLocalDataOnRevokeOrLogout?: boolean
   readonly onScopePurged?: (scopeKey: string) => void
@@ -229,6 +274,7 @@ export interface WebAuthCoordinatorCapabilities {
   readonly tabId: string
   readonly channelName: string
   readonly broadcastAvailable: boolean
+  readonly storageFallbackActive: boolean
   readonly lockMode: 'web-locks' | 'in-memory-fallback'
 }
 
@@ -249,6 +295,9 @@ export interface WebAuthTabCoordinator {
     readonly event: WebAuthLogoutEvent
     readonly purgeResult: ScopedLocalPurgeResult | null
   }
+  notifyReauthRequired(scope: WebAuthScope, reason: string): {
+    readonly event: WebAuthReauthRequiredEvent
+  }
   notifyProfileRemoved(
     hubId: string,
     accountIds?: readonly string[],
@@ -258,6 +307,8 @@ export interface WebAuthTabCoordinator {
     readonly purgeResult: ScopedLocalPurgeResult
   }
   subscribeScope(scope: WebAuthScope, handlers: WebAuthScopeHandlers): () => void
+  clearScopeState(scope: WebAuthScope): void
+  clearAllScopeStateForTests(): void
   dispose(): void
 }
 
@@ -298,6 +349,19 @@ export class WebAuthScopeRevokedError extends Error {
   }
 }
 
+export class WebAuthScopeReauthRequiredError extends Error {
+  readonly code = 'WEB_AUTH_SCOPE_REAUTH_REQUIRED' as const
+  readonly scopeKey: string
+  readonly reason: string
+
+  constructor(scopeKey: string, reason: string) {
+    super(`Auth scope "${scopeKey}" requires re-authentication (${reason})`)
+    this.name = 'WebAuthScopeReauthRequiredError'
+    this.scopeKey = scopeKey
+    this.reason = reason
+  }
+}
+
 const FORBIDDEN_CREDENTIAL_KEY_NORMALIZED = new Set<string>([
   'refreshtoken',
   'signingkey',
@@ -314,11 +378,17 @@ const FORBIDDEN_CREDENTIAL_KEY_NORMALIZED = new Set<string>([
   'secret',
   'clientsecret',
   'sessioncookie',
-  'authcookie'
+  'authcookie',
+  'idempotencykey',
+  'refreshattemptid',
+  'attemptid',
+  'csrftoken',
+  'csrfbindingid',
+  'xhubcsrftoken'
 ])
 
 const FORBIDDEN_CREDENTIAL_KEY_PATTERN =
-  /(refresh.?token|signing.?key|master.?key|private.?key|password|passwd|api.?key|cookie|client.?secret)/i
+  /(refresh.?token|signing.?key|master.?key|private.?key|password|passwd|api.?key|cookie|client.?secret|idempotency.?key|refresh.?attempt.?id|attempt.?id|csrf.?token|csrf.?binding)/i
 
 const ALLOWED_REFRESHED_KEYS = new Set<string>([
   'version',
@@ -344,6 +414,17 @@ const ALLOWED_REVOKED_KEYS = new Set<string>([
 ])
 
 const ALLOWED_LOGOUT_KEYS = new Set<string>([
+  'version',
+  'type',
+  'senderTabId',
+  'hubId',
+  'accountId',
+  'scopeKey',
+  'reason',
+  'sentAtMs'
+])
+
+const ALLOWED_REAUTH_REQUIRED_KEYS = new Set<string>([
   'version',
   'type',
   'senderTabId',
@@ -487,6 +568,9 @@ export function assertSafeAuthBroadcastPayload(payload: unknown): WebAuthBroadca
   if (type === 'auth.refreshed') {
     assertAllowedKeysOnly(record, ALLOWED_REFRESHED_KEYS, type)
     const accessToken = assertNonEmptyString(record.accessToken, 'accessToken')
+    if (/^hubref_/i.test(accessToken.trim()) || /^rt1\./i.test(accessToken.trim())) {
+      throw new ForbiddenAuthBroadcastCredentialError('refreshToken', 'payload.accessToken')
+    }
     const accessExpiresAtMs = assertFiniteNumber(record.accessExpiresAtMs, 'accessExpiresAtMs')
     return {
       version: WEB_AUTH_PROTOCOL_VERSION,
@@ -534,7 +618,248 @@ export function assertSafeAuthBroadcastPayload(payload: unknown): WebAuthBroadca
     }
   }
 
+  if (type === 'auth.reauth_required') {
+    assertAllowedKeysOnly(record, ALLOWED_REAUTH_REQUIRED_KEYS, type)
+    const reason = assertNonEmptyString(record.reason, 'reason')
+    return {
+      version: WEB_AUTH_PROTOCOL_VERSION,
+      type: 'auth.reauth_required',
+      senderTabId,
+      hubId: hubId.trim(),
+      accountId: accountId.trim(),
+      scopeKey,
+      reason,
+      sentAtMs
+    }
+  }
+
   throw new InvalidAuthBroadcastPayloadError(`Unsupported auth broadcast event type: ${String(type)}`)
+}
+
+const STORAGE_SIGNAL_FORBIDDEN_VALUE_PATTERN =
+  /(hubacc_|hubref_|csrf1\.|rt1\.|accessToken|refreshToken|csrfToken|idempotencyKey|signingKey)/i
+
+/**
+ * Fail-closed validator for the `localStorage` fallback signal channel (RHEA-708 v2 §3.3, NV-ISO-05).
+ * ONLY zero-credential control signals (`auth.revoked`, `auth.logout`, `auth.reauth_required`)
+ * are permitted; short-lived `accessToken` (`auth.refreshed`) and all long-lived credentials
+ * are strictly rejected.
+ */
+export function assertZeroCredentialStorageSignalPayload(
+  payload: unknown
+): WebAuthZeroCredentialSignalEvent {
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const rec = payload as Record<string, unknown>
+    if ('accessToken' in rec || 'access_token' in rec) {
+      throw new ForbiddenAuthBroadcastCredentialError('accessToken', 'storageSignal.accessToken')
+    }
+  }
+  const validated = assertSafeAuthBroadcastPayload(payload)
+  if (validated.type === 'auth.refreshed') {
+    throw new ForbiddenAuthBroadcastCredentialError('accessToken', 'storageSignal.auth.refreshed')
+  }
+  const serialized = JSON.stringify(validated)
+  if (STORAGE_SIGNAL_FORBIDDEN_VALUE_PATTERN.test(serialized)) {
+    throw new ForbiddenAuthBroadcastCredentialError('credentialValue', 'storageSignal')
+  }
+  return validated
+}
+
+// ---------------------------------------------------------------------------
+// CSPRNG Refresh Idempotency-Key & Tab-Local sessionStorage Slot (RHEA-708 / RHEA-710)
+// ---------------------------------------------------------------------------
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]!)
+  }
+  const base64 =
+    typeof btoa === 'function'
+      ? btoa(binary)
+      : Buffer.from(bytes).toString('base64')
+  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+/**
+ * Generates a cryptographically strong >=128-bit CSPRNG `Idempotency-Key`
+ * via `crypto.getRandomValues(new Uint8Array(16))` encoded as unpadded base64url
+ * (22 chars, matching `^[A-Za-z0-9_-]{22,128}$`).
+ *
+ * Fail-closed: NEVER falls back to `Math.random`, timestamps, or counters.
+ */
+export function generateCsprngRefreshIdempotencyKey(): string {
+  const cryptoObj = globalThis.crypto
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+    throw new Error(
+      'Cryptographically secure RNG (crypto.getRandomValues) is required to generate refresh Idempotency-Key'
+    )
+  }
+  const bytes = new Uint8Array(16)
+  cryptoObj.getRandomValues(bytes)
+  const encoded = bytesToBase64Url(bytes)
+  if (!REFRESH_IDEMPOTENCY_KEY_PATTERN.test(encoded)) {
+    throw new Error('Generated refresh Idempotency-Key failed format validation')
+  }
+  return encoded
+}
+
+export interface PendingRefreshAttemptRecord {
+  readonly attemptId: string
+  readonly mode: 'cookie' | 'upgrade'
+  readonly deviceId: string
+  readonly createdAtMs: number
+  readonly reuseCount: number
+}
+
+const tabMemoryPendingRefreshSlots = new Map<string, PendingRefreshAttemptRecord>()
+
+function resolveDefaultSessionStorage(): StorageLike | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.sessionStorage ?? null
+  } catch {
+    return null
+  }
+}
+
+export function makePendingRefreshSlotKey(scope: WebAuthScope): string {
+  const scopeKey = makeWebAuthScopeKey(scope.hubId, scope.accountId)
+  return `${WEB_AUTH_PENDING_REFRESH_PREFIX}${encodeURIComponent(scopeKey)}`
+}
+
+export function readPendingRefreshAttempt(
+  scope: WebAuthScope,
+  options?: { readonly sessionStorage?: StorageLike | null }
+): PendingRefreshAttemptRecord | null {
+  const slotKey = makePendingRefreshSlotKey(scope)
+  const storage =
+    options?.sessionStorage !== undefined
+      ? options.sessionStorage
+      : resolveDefaultSessionStorage()
+  if (storage) {
+    try {
+      const raw = storage.getItem(slotKey)
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<PendingRefreshAttemptRecord>
+        if (
+          typeof parsed.attemptId === 'string' &&
+          REFRESH_IDEMPOTENCY_KEY_PATTERN.test(parsed.attemptId) &&
+          (parsed.mode === 'cookie' || parsed.mode === 'upgrade') &&
+          typeof parsed.deviceId === 'string' &&
+          parsed.deviceId.trim() !== '' &&
+          typeof parsed.createdAtMs === 'number' &&
+          Number.isFinite(parsed.createdAtMs)
+        ) {
+          return {
+            attemptId: parsed.attemptId,
+            mode: parsed.mode,
+            deviceId: parsed.deviceId,
+            createdAtMs: parsed.createdAtMs,
+            reuseCount:
+              typeof parsed.reuseCount === 'number' && Number.isFinite(parsed.reuseCount)
+                ? parsed.reuseCount
+                : 0
+          }
+        }
+      }
+    } catch {
+      /* ignore corrupted sessionStorage slot */
+    }
+  }
+  return tabMemoryPendingRefreshSlots.get(slotKey) ?? null
+}
+
+function writePendingRefreshAttempt(
+  slotKey: string,
+  record: PendingRefreshAttemptRecord,
+  storage: StorageLike | null
+): void {
+  tabMemoryPendingRefreshSlots.set(slotKey, record)
+  if (storage) {
+    try {
+      storage.setItem(slotKey, JSON.stringify(record))
+    } catch {
+      /* ignore sessionStorage quota / restricted context */
+    }
+  }
+}
+
+/**
+ * Acquires or reuses a tab-local `sessionStorage` CSPRNG `Idempotency-Key` for
+ * `POST /api/hub/v1/auth/refresh` (Cookie refresh or `Json -> Cookie` upgrade).
+ *
+ * Reuses an existing unexpired (<=15s) key at most once after a lost-response
+ * `NETWORK_ERROR`; otherwise mints a fresh CSPRNG key. NEVER persisted to
+ * `localStorage` and NEVER broadcast across tabs.
+ */
+export function getOrCreatePendingRefreshAttempt(
+  scope: WebAuthScope,
+  params: {
+    readonly mode: 'cookie' | 'upgrade'
+    readonly deviceId: string
+    readonly sessionStorage?: StorageLike | null
+    readonly now?: () => number
+  }
+): { readonly attemptId: string; readonly isRetry: boolean } {
+  const slotKey = makePendingRefreshSlotKey(scope)
+  const nowMs = (params.now ?? Date.now)()
+  const storage =
+    params.sessionStorage !== undefined
+      ? params.sessionStorage
+      : resolveDefaultSessionStorage()
+  const existing = readPendingRefreshAttempt(scope, { sessionStorage: storage })
+  if (
+    existing &&
+    existing.mode === params.mode &&
+    existing.deviceId === params.deviceId &&
+    nowMs - existing.createdAtMs <= PENDING_REFRESH_ATTEMPT_TTL_MS &&
+    existing.reuseCount < 1
+  ) {
+    const updated: PendingRefreshAttemptRecord = {
+      ...existing,
+      reuseCount: existing.reuseCount + 1
+    }
+    writePendingRefreshAttempt(slotKey, updated, storage)
+    return { attemptId: existing.attemptId, isRetry: true }
+  }
+
+  const fresh: PendingRefreshAttemptRecord = {
+    attemptId: generateCsprngRefreshIdempotencyKey(),
+    mode: params.mode,
+    deviceId: params.deviceId,
+    createdAtMs: nowMs,
+    reuseCount: 0
+  }
+  writePendingRefreshAttempt(slotKey, fresh, storage)
+  return { attemptId: fresh.attemptId, isRetry: false }
+}
+
+/**
+ * Immediately wipes the tab-local `sessionStorage` pending refresh attempt slot
+ * upon HTTP 200 success or any terminal HTTP error (401/403/409/400/431).
+ */
+export function clearPendingRefreshAttempt(
+  scope: WebAuthScope,
+  options?: { readonly sessionStorage?: StorageLike | null }
+): void {
+  const slotKey = makePendingRefreshSlotKey(scope)
+  tabMemoryPendingRefreshSlots.delete(slotKey)
+  const storage =
+    options?.sessionStorage !== undefined
+      ? options.sessionStorage
+      : resolveDefaultSessionStorage()
+  if (storage) {
+    try {
+      storage.removeItem(slotKey)
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function clearAllPendingRefreshAttemptsForTests(): void {
+  tabMemoryPendingRefreshSlots.clear()
 }
 
 function resolveDefaultStorage(): StorageLike | null {
@@ -773,6 +1098,59 @@ export function purgeHubProfileLocalWebState(
   }
 }
 
+const RAW_NATIVE_SET_TIMEOUT = globalThis.setTimeout
+const NATIVE_SET_TIMEOUT = RAW_NATIVE_SET_TIMEOUT.bind(globalThis)
+const NATIVE_CLEAR_TIMEOUT = globalThis.clearTimeout.bind(globalThis)
+
+/**
+ * Yields one genuine macrotask turn so Chromium's IPC thread can flush an
+ * outbound `BroadcastChannel.postMessage` frame before the exclusive
+ * `navigator.locks` lock is released.
+ *
+ * Uses `MessageChannel` (posted-message macrotask source, never frozen by
+ * Vitest/Sinon `vi.useFakeTimers()` and immune to 4ms nested-timer clamping),
+ * closing both ports immediately on settlement to avoid open-handle leaks.
+ * Falls back to the unpatched native `setTimeout(..., 0)` if `MessageChannel`
+ * is unavailable.
+ */
+function yieldMacrotaskBeforeLockRelease(): Promise<void> {
+  const MC = (
+    globalThis as {
+      MessageChannel?: new () => {
+        port1: { onmessage: (() => void) | null; close: () => void }
+        port2: { postMessage: (value: unknown) => void; close: () => void }
+      }
+    }
+  ).MessageChannel
+  if (typeof MC === 'function') {
+    return new Promise<void>((resolve) => {
+      const mc = new MC()
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        mc.port1.onmessage = null
+        try {
+          mc.port1.close()
+        } catch {
+          /* ignore */
+        }
+        try {
+          mc.port2.close()
+        } catch {
+          /* ignore */
+        }
+        resolve()
+      }
+      mc.port1.onmessage = finish
+      mc.port2.postMessage(undefined)
+    })
+  }
+  return new Promise<void>((resolve) => {
+    NATIVE_SET_TIMEOUT(resolve, 0)
+  })
+}
+
 function generateTabId(): string {
   const cryptoObj = globalThis.crypto as { randomUUID?: () => string } | undefined
   if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
@@ -809,12 +1187,33 @@ interface RevocationRecord {
   readonly reason: string
 }
 
+interface ReauthRequiredRecord {
+  readonly occurredAtMs: number
+  readonly reason: string
+}
+
+function subscribeDefaultStorageListener(
+  listener: (event: StorageEventLike) => void
+): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => undefined
+  }
+  const handler = (event: StorageEvent) => {
+    listener({ key: event.key, newValue: event.newValue })
+  }
+  window.addEventListener('storage', handler)
+  return () => {
+    window.removeEventListener('storage', handler)
+  }
+}
+
 /**
  * Creates a per-tab Web Auth Coordinator that serializes token refreshes per
  * `(hubId, accountId)` across browser tabs, propagates non-sensitive auth state
- * transitions via `BroadcastChannel('botark.auth.v1')`, enforces fail-closed
- * zero-credential broadcasting, and cleans up scoped local storage on
- * revocation/logout/profile removal.
+ * transitions via `BroadcastChannel('botark.auth.v1')` (or zero-credential
+ * `storage` fallback signals when `BroadcastChannel` is unavailable), enforces
+ * fail-closed zero-credential broadcasting, and cleans up scoped local storage
+ * on revocation/logout/profile removal.
  */
 export function createWebAuthTabCoordinator(
   options: CreateWebAuthTabCoordinatorOptions = {}
@@ -834,11 +1233,18 @@ export function createWebAuthTabCoordinator(
       ? options.createChannel(channelName)
       : createDefaultBroadcastChannel(channelName)
 
+  const resolvedStorage: StorageLike | null =
+    options.storage !== undefined ? options.storage : resolveDefaultStorage()
+  const storageFallbackActive =
+    !channel && (options.enableStorageFallback ?? true) && Boolean(resolvedStorage)
+
   const cachedAccessByScope = new Map<string, CachedPeerAccessEntry>()
   const revocationByScope = new Map<string, RevocationRecord>()
+  const reauthRequiredByScope = new Map<string, ReauthRequiredRecord>()
   const inTabRefreshPromises = new Map<string, Promise<RunSerializedRefreshResult<unknown>>>()
   const fallbackLockTails = new Map<string, Promise<void>>()
   const scopeListeners = new Map<string, Set<WebAuthScopeHandlers>>()
+  const activeSettleCleanups = new Set<() => void>()
   let disposed = false
 
   function purgeOptions(): ScopedLocalPurgeOptions {
@@ -859,6 +1265,7 @@ export function createWebAuthTabCoordinator(
 
     if (event.type === 'auth.refreshed') {
       revocationByScope.delete(event.scopeKey)
+      reauthRequiredByScope.delete(event.scopeKey)
       cachedAccessByScope.set(event.scopeKey, {
         accessToken: event.accessToken,
         accessExpiresAtMs: event.accessExpiresAtMs,
@@ -871,8 +1278,24 @@ export function createWebAuthTabCoordinator(
       return
     }
 
+    if (event.type === 'auth.reauth_required') {
+      // Branch 1 (reauth_required): clear in-memory access token ONLY.
+      // STRICTLY preserve local drafts, reading positions, convPrefs, botAppearance, and offlineOutbox.
+      cachedAccessByScope.delete(event.scopeKey)
+      reauthRequiredByScope.set(event.scopeKey, {
+        occurredAtMs: Math.max(now(), event.sentAtMs),
+        reason: event.reason
+      })
+      options.onReauthRequired?.(event)
+      if (scopedSet) {
+        for (const handler of scopedSet) handler.onReauthRequired?.(event)
+      }
+      return
+    }
+
     // auth.revoked or auth.logout: immediately drop memory state and purge exact scope local data
     cachedAccessByScope.delete(event.scopeKey)
+    reauthRequiredByScope.delete(event.scopeKey)
     revocationByScope.set(event.scopeKey, {
       revokedAtMs: Math.max(now(), event.sentAtMs),
       reason: event.type === 'auth.revoked' ? event.reason : (event.reason ?? 'logout')
@@ -913,6 +1336,25 @@ export function createWebAuthTabCoordinator(
     channel.addEventListener('message', handleChannelMessage)
   }
 
+  let unsubscribeStorageFallback: (() => void) | null = null
+  if (storageFallbackActive) {
+    const handleStorageSignal = (event: StorageEventLike): void => {
+      if (disposed) return
+      if (event.key !== WEB_AUTH_STORAGE_SIGNAL_KEY || !event.newValue) return
+      try {
+        const parsed = JSON.parse(event.newValue) as unknown
+        const validated = assertZeroCredentialStorageSignalPayload(parsed)
+        dispatchInboundEvent(validated)
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'Invalid storage signal payload'
+        options.onRejectedMessage?.(reason, event.newValue)
+      }
+    }
+    unsubscribeStorageFallback = options.addStorageListener
+      ? options.addStorageListener(handleStorageSignal)
+      : subscribeDefaultStorageListener(handleStorageSignal)
+  }
+
   async function withExclusiveScopeLock<T>(
     scope: WebAuthScope,
     fn: () => Promise<T>
@@ -944,8 +1386,21 @@ export function createWebAuthTabCoordinator(
 
   function postValidatedEvent(rawEvent: WebAuthBroadcastEvent): WebAuthBroadcastEvent {
     const safeEvent = assertSafeAuthBroadcastPayload(rawEvent)
-    if (channel && !disposed) {
+    if (disposed) return safeEvent
+    if (channel) {
       channel.postMessage(safeEvent)
+    } else if (storageFallbackActive && resolvedStorage) {
+      // RHEA-708 v2 §3.3 / NV-ISO-05: `storage` fallback MUST NEVER write or
+      // relay short-lived `accessToken` (`auth.refreshed`) or any credential.
+      if (safeEvent.type !== 'auth.refreshed') {
+        const zeroCredEvent = assertZeroCredentialStorageSignalPayload(safeEvent)
+        try {
+          resolvedStorage.setItem(WEB_AUTH_STORAGE_SIGNAL_KEY, JSON.stringify(zeroCredEvent))
+          resolvedStorage.removeItem(WEB_AUTH_STORAGE_SIGNAL_KEY)
+        } catch {
+          /* ignore restricted storage errors */
+        }
+      }
     }
     return safeEvent
   }
@@ -975,6 +1430,7 @@ export function createWebAuthTabCoordinator(
 
     const validated = postValidatedEvent(event) as WebAuthRefreshedEvent
     revocationByScope.delete(scopeKey)
+    reauthRequiredByScope.delete(scopeKey)
     cachedAccessByScope.set(scopeKey, {
       accessToken: validated.accessToken,
       accessExpiresAtMs: validated.accessExpiresAtMs,
@@ -1047,6 +1503,47 @@ export function createWebAuthTabCoordinator(
     return null
   }
 
+  function waitForPeerBroadcastForScope(scope: WebAuthScope, timeoutMs: number): Promise<void> {
+    if (disposed || !channel || timeoutMs <= 0) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      let nativeGuardTimer: ReturnType<typeof setTimeout> | null = null
+      let unsubscribe: (() => void) | null = null
+      const finish = () => {
+        if (settled) return
+        settled = true
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (nativeGuardTimer !== null) {
+          NATIVE_CLEAR_TIMEOUT(nativeGuardTimer)
+          nativeGuardTimer = null
+        }
+        if (unsubscribe) {
+          unsubscribe()
+          unsubscribe = null
+        }
+        activeSettleCleanups.delete(finish)
+        resolve()
+      }
+      activeSettleCleanups.add(finish)
+      unsubscribe = subscribeScope(scope, {
+        onRefreshed: finish,
+        onRevoked: finish,
+        onLogout: finish,
+        onReauthRequired: finish
+      })
+      timer = setTimeout(finish, timeoutMs)
+      // Under fake timers (`vi.useFakeTimers()`), `globalThis.setTimeout` is frozen;
+      // arm a bounded native wall-clock fallback so contended waiters never deadlock.
+      if (globalThis.setTimeout !== RAW_NATIVE_SET_TIMEOUT) {
+        nativeGuardTimer = NATIVE_SET_TIMEOUT(finish, timeoutMs)
+      }
+    })
+  }
+
   async function runSerializedRefresh<TLocal = undefined>(
     runOptions: RunSerializedRefreshOptions<TLocal>
   ): Promise<RunSerializedRefreshResult<TLocal>> {
@@ -1061,35 +1558,76 @@ export function createWebAuthTabCoordinator(
     }
 
     const waitStartedAtMs = now()
+    const waitStartedWallMs = Date.now()
     const forceRefresh = Boolean(runOptions.forceRefresh)
     const minRemainingTtlMs = runOptions.minRemainingTtlMs ?? DEFAULT_ACCESS_REFRESH_LEAD_MS
 
     const execution = withExclusiveScopeLock({ hubId, accountId }, async () => {
+      const lockAcquiredAtMs = now()
+      const lockAcquiredWallMs = Date.now()
+      const lockWaitElapsedMs = Math.max(
+        lockAcquiredAtMs - waitStartedAtMs,
+        lockAcquiredWallMs - waitStartedWallMs
+      )
+
       // Allow any already-queued microtask BroadcastChannel events from the
       // previous lock holder to land before inspecting cached state.
       await Promise.resolve()
 
-      const rev = revocationByScope.get(scopeKey)
-      if (rev && rev.revokedAtMs >= waitStartedAtMs) {
-        throw new WebAuthScopeRevokedError(scopeKey, rev.reason)
+      const inspectPeerState = (): RunSerializedRefreshResult<TLocal> | null => {
+        const rev = revocationByScope.get(scopeKey)
+        if (rev && rev.revokedAtMs >= waitStartedAtMs) {
+          throw new WebAuthScopeRevokedError(scopeKey, rev.reason)
+        }
+
+        const reauth = reauthRequiredByScope.get(scopeKey)
+        if (reauth && reauth.occurredAtMs >= waitStartedAtMs) {
+          throw new WebAuthScopeReauthRequiredError(scopeKey, reauth.reason)
+        }
+
+        const reusable = findReusablePeerToken(
+          scopeKey,
+          runOptions.staleAccessToken,
+          forceRefresh,
+          minRemainingTtlMs,
+          waitStartedAtMs,
+          runOptions.getCurrentAccessState
+        )
+        if (reusable) {
+          return {
+            scopeKey,
+            accessToken: reusable.accessToken,
+            accessExpiresAtMs: reusable.accessExpiresAtMs,
+            reusedFromPeer: true,
+            lockMode
+          } satisfies RunSerializedRefreshResult<TLocal>
+        }
+        return null
       }
 
-      const reusable = findReusablePeerToken(
-        scopeKey,
-        runOptions.staleAccessToken,
-        forceRefresh,
-        minRemainingTtlMs,
-        waitStartedAtMs,
-        runOptions.getCurrentAccessState
-      )
-      if (reusable) {
-        return {
-          scopeKey,
-          accessToken: reusable.accessToken,
-          accessExpiresAtMs: reusable.accessExpiresAtMs,
-          reusedFromPeer: true,
-          lockMode
-        } satisfies RunSerializedRefreshResult<TLocal>
+      const immediatePeer = inspectPeerState()
+      if (immediatePeer) {
+        return immediatePeer
+      }
+
+      // Chromium dispatches `navigator.locks` handoffs and `BroadcastChannel` IPC on
+      // independent queues. When this tab actually queued behind another lock holder
+      // in `web-locks` mode, wait briefly (event-driven, bounded at 50ms) for the
+      // holder's `BroadcastChannel` frame before issuing a redundant upstream refresh.
+      // Uncontended single-tab refreshes pay 0ms overhead.
+      if (
+        lockMode === 'web-locks' &&
+        Boolean(channel) &&
+        lockWaitElapsedMs >= WEB_LOCKS_PEER_BROADCAST_WAIT_THRESHOLD_MS
+      ) {
+        await waitForPeerBroadcastForScope(
+          { hubId, accountId },
+          WEB_LOCKS_PEER_BROADCAST_SETTLE_MAX_MS
+        )
+        const settledPeer = inspectPeerState()
+        if (settledPeer) {
+          return settledPeer
+        }
       }
 
       const refreshed = await runOptions.performRefresh()
@@ -1113,9 +1651,13 @@ export function createWebAuthTabCoordinator(
         accessExpiresAtMs: refreshed.accessExpiresAtMs
       })
 
-      // Flush one microtask so peer tabs listening on async BroadcastChannel
-      // observe the refreshed token before we release the exclusive Web Lock.
+      // Flush one microtask (and one macrotask turn under real `web-locks`) so the browser
+      // dispatches the BroadcastChannel IPC frame before releasing the exclusive Web Lock.
+      // Uses `MessageChannel` (never frozen by `vi.useFakeTimers()`).
       await Promise.resolve()
+      if (lockMode === 'web-locks' && Boolean(channel)) {
+        await yieldMacrotaskBeforeLockRelease()
+      }
 
       return {
         scopeKey,
@@ -1197,6 +1739,31 @@ export function createWebAuthTabCoordinator(
     return { event, purgeResult }
   }
 
+  function notifyReauthRequired(scope: WebAuthScope, reason: string) {
+    const hubId = normalizeScopeSegment(scope.hubId, 'hubId')
+    const accountId = normalizeScopeSegment(scope.accountId, 'accountId')
+    const scopeKey = `${hubId}::${accountId}`
+    const safeReason = assertNonEmptyString(reason, 'reason')
+    const sentAtMs = now()
+
+    cachedAccessByScope.delete(scopeKey)
+    reauthRequiredByScope.set(scopeKey, { occurredAtMs: sentAtMs, reason: safeReason })
+
+    // Branch 1 (reauth_required): NEVER purge local drafts, reading positions, or offline outbox!
+    const event = postValidatedEvent({
+      version: WEB_AUTH_PROTOCOL_VERSION,
+      type: 'auth.reauth_required',
+      senderTabId: tabId,
+      hubId,
+      accountId,
+      scopeKey,
+      reason: safeReason,
+      sentAtMs
+    }) as WebAuthReauthRequiredEvent
+
+    return { event }
+  }
+
   function notifyProfileRemoved(
     hubIdInput: string,
     accountIds: readonly string[] = [],
@@ -1261,20 +1828,43 @@ export function createWebAuthTabCoordinator(
       tabId,
       channelName,
       broadcastAvailable: Boolean(channel),
+      storageFallbackActive,
       lockMode
     }
+  }
+
+  function clearScopeState(scope: WebAuthScope): void {
+    const scopeKey = makeWebAuthScopeKey(scope.hubId, scope.accountId)
+    cachedAccessByScope.delete(scopeKey)
+    revocationByScope.delete(scopeKey)
+    reauthRequiredByScope.delete(scopeKey)
+  }
+
+  function clearAllScopeStateForTests(): void {
+    cachedAccessByScope.clear()
+    revocationByScope.clear()
+    reauthRequiredByScope.clear()
   }
 
   function dispose(): void {
     if (disposed) return
     disposed = true
+    for (const cleanup of [...activeSettleCleanups]) {
+      cleanup()
+    }
+    activeSettleCleanups.clear()
     if (channel) {
       channel.removeEventListener('message', handleChannelMessage)
       channel.close()
     }
+    if (unsubscribeStorageFallback) {
+      unsubscribeStorageFallback()
+      unsubscribeStorageFallback = null
+    }
     scopeListeners.clear()
     cachedAccessByScope.clear()
     revocationByScope.clear()
+    reauthRequiredByScope.clear()
   }
 
   return {
@@ -1286,8 +1876,11 @@ export function createWebAuthTabCoordinator(
     broadcastEvent,
     notifyRevoked,
     notifyLogout,
+    notifyReauthRequired,
     notifyProfileRemoved,
     subscribeScope,
+    clearScopeState,
+    clearAllScopeStateForTests,
     dispose
   }
 }
