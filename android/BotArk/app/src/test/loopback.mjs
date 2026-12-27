@@ -24,7 +24,14 @@ for await (const line of lines) {
     console.log(challenge.pairingToken)
   } else {
     // Inject an ambiguous auth close without revoking the actual device.
-    if (cmd === 'disconnect') {
+    if (cmd === 'frame') {
+      const [conversationId, type, field = 'type', source = hubId, inner = conversationId] = arg.split(',')
+      for (const client of old.server.wsClients) client.conn.sendJson({
+        type: 'event', kind: 'event', hubId: source, conversationId, opaqueCursor: '',
+        event: { conversationId: inner, [field]: type, eventId: randomUUID(), visibleSeq: 1,
+          actorId: 'tester', occurredAtMs: Date.now(), payload: {} }
+      })
+    } else if (cmd === 'disconnect') {
       for (const client of old.server.wsClients) client.conn.close(4401, 'unauthorized')
     } else if (cmd === 'revoke') old.store.revokeDevice('tester', arg, 'admin', 'test')
     else if (cmd === 'stop') await old.server.stop()
