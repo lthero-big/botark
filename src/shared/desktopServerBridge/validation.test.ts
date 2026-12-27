@@ -5,6 +5,7 @@ import {
   deriveAllowedConnectOrigins,
   isValidDesktopHubId,
   normalizeCertFingerprintSha256,
+  validateHubProxyPath,
   validateDesktopServerEndpoint
 } from './validation'
 
@@ -23,6 +24,11 @@ function makeProfile(overrides: Partial<HubProfile>): HubProfile {
 }
 
 describe('desktopServerBridge validation & CSP builder', () => {
+  it('reserves WS tickets for the native transport', () => {
+    expect(validateHubProxyPath('/api/hub/v1/ws/tickets///').ok).toBe(false)
+    expect(validateHubProxyPath('/api/hub/v1/ws/tickets?x=1').ok).toBe(false)
+  })
+
   it('validates safe hub IDs and SHA-256 certificate pins', () => {
     expect(isValidDesktopHubId('hub-work_01.local')).toBe(true)
     expect(isValidDesktopHubId('a')).toBe(false)

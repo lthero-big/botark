@@ -1,3 +1,4 @@
+import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   AlertTriangle,
@@ -800,6 +801,7 @@ export function ServerConnectionPanel({
                         const outboxCount = scopeKey
                           ? (scopedData[scopeKey]?.offlineOutbox.length ?? 0)
                           : 0
+                        const scope = scopeKey ? scopedData[scopeKey] : undefined
                         const authMe = scopeKey ? scopedData[scopeKey]?.authMe : null
                         const authDevices = scopeKey ? (scopedData[scopeKey]?.authDevices ?? []) : []
                         const userInfo = authMe?.user ?? acc.user ?? null
@@ -835,7 +837,7 @@ export function ServerConnectionPanel({
                                           : 'rounded-full bg-status-attention/15 px-2 py-0.5 font-medium text-status-attention-ink'
                                       )}
                                     >
-                                      {wsStatus === 'connected' ? '· 实时在线' : `WS: ${wsStatus}`}
+                                      {wsStatus === 'connected' ? '· 实时在线' : `WS · ${hubRealtimeLabel(wsStatus)}`}
                                     </span>
                                   )}
                                   {outboxCount > 0 && (
@@ -845,6 +847,13 @@ export function ServerConnectionPanel({
                                   )}
                                 </div>
                                 <p className="mt-0.5 text-[11px] text-ink-muted">
+                                  {isCurrent && (
+                                    <span className="block">
+                                      HTTP 最近同步 {scope?.lastSyncedAtMs ? new Date(scope.lastSyncedAtMs).toLocaleTimeString() : '未知'}
+                                      {' · '}认证 {acc.authState === 'active' ? '已登录' : acc.authState === 'reauth_required' ? '需重新验证' : '未知'}
+                                      {' · '}节点 {scope?.nodes?.length ? `${scope.nodes.filter(n => n.status === 'online').length}/${scope.nodes.length} 在线` : '未知'}
+                                    </span>
+                                  )}
                                   账号 {acc.accountId} · 设备「{acc.deviceName}」· 短期令牌剩余{' '}
                                   {formatExpiryCountdown(acc.accessExpiresAtMs, profile.clockOffsetMs)}
                                 </p>

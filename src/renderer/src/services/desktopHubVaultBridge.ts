@@ -111,6 +111,7 @@ export function resetDesktopVaultBridgeStateForTest(): void {
   verifiedVaultScopes.clear()
   endpointToHubId.clear()
   activeAccountByHubId.clear()
+  latestSelection = undefined
 }
 
 /**
@@ -403,16 +404,41 @@ export function abortDesktopHubScope(
   void bridge.abortScope(input).catch(() => undefined)
 }
 
+type PersistedSelection = { readonly hubId: string | null; readonly accountId: string | null }
+let latestSelection: Promise<PersistedSelection | null> | undefined
+
+export async function waitForDesktopSelection(expected?: {
+  readonly hubId: string
+  readonly accountId: string
+}): Promise<boolean> {
+  // A second hydration can supersede the write without changing the requested scope.
+  while (latestSelection) {
+    const pending = latestSelection
+    const active = await pending
+    if (pending !== latestSelection) continue
+    return !!active && (!expected ||
+      (active.hubId === expected.hubId && active.accountId === expected.accountId))
+  }
+  return !expected
+}
+
 export function setDesktopActiveSelection(
   input: { readonly hubId: string | null; readonly accountId?: string | null },
   bridgeOverride?: DesktopServerProfilesBridge
-): void {
+): Promise<boolean> {
   if (input.hubId?.trim() && input.accountId?.trim()) {
     activeAccountByHubId.set(input.hubId.trim(), input.accountId.trim())
   }
   const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
-  if (!bridge) return
-  void bridge.setActive(input).catch(() => undefined)
+  if (!bridge) return Promise.resolve(true)
+  // Main serializes writes. A superseded acknowledgement cannot authorize an older connection.
+  const pending = bridge.setActive(input).then(result =>
+    result.ok && result.active.hubId === input.hubId &&
+    (input.accountId == null || result.active.accountId === input.accountId)
+      ? result.active : null
+  ).catch(() => null)
+  latestSelection = pending
+  return pending.then(active => latestSelection === pending && !!active)
 }
 
 export function clearDesktopSessionFromMain(

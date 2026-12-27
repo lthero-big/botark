@@ -1,3 +1,4 @@
+import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import {
   useCallback,
   useEffect,
@@ -1505,6 +1506,9 @@ export function LunaChatPane({
     }
     if (profile?.connectionState === 'offline') {
       return { text: '离线模式', tone: 'attention' }
+    }
+    if (wsStatus !== 'reconnecting' || profile?.connectionState !== 'connected') {
+      return { text: `实时推送 · ${hubRealtimeLabel(wsStatus)}`, tone: 'attention' }
     }
     return { text: '重连实时推送中 · HTTP 可用', tone: 'attention' }
   }, [wsStatus, wsManualDisconnected, profile?.connectionState, session?.authState])

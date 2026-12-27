@@ -225,6 +225,16 @@ export type DesktopHubRefreshSessionResult =
       readonly errorMessage: string
     }
 
+export interface DesktopSocketCommand {
+  readonly action: 'open' | 'send' | 'close'
+  readonly id: string
+  readonly conversationId?: string
+  readonly afterCursor?: string
+  readonly data?: string
+}
+
+export type DesktopSocketEvent = { id: string; data: string } | { id: string; code: number }
+
 export type DesktopHubWsTicketResult =
   | {
       readonly ok: true
@@ -273,7 +283,11 @@ export interface DesktopServerProfilesBridge {
   clearSession(ref: DesktopServerNamespaceRef): Promise<{ ok: true; namespaceKey: HubAccountNamespaceKey }>
   proxyRequest(input: DesktopHubProxyRequestInput): Promise<DesktopHubProxyResponse>
   refreshSession(input: DesktopHubRefreshSessionInput): Promise<DesktopHubRefreshSessionResult>
-  issueWsTicket(ref: DesktopServerNamespaceRef): Promise<DesktopHubWsTicketResult>
+  issueWsTicket(ref: DesktopServerNamespaceRef): Promise<
+    { ok: true; id: string } | Extract<DesktopHubWsTicketResult, { ok: false }>
+  >
+  socket?(command: DesktopSocketCommand): Promise<boolean>
+  onSocketEvent?(listener: (event: DesktopSocketEvent) => void): () => void
   abortScope(input?: DesktopServerAbortScopeInput): Promise<{ ok: true; abortedCount: number }>
   getStorageHealth(): Promise<DesktopSafeStorageHealthView>
   getLegacyLanMigration(): Promise<LegacyLanMigrationStatus>
