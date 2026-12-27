@@ -52,7 +52,7 @@ export class HermesAdapter implements PlatformAdapter {
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
   private bridgeUnsub: Unsubscribe | null = null
-  private readonly pendingAcceptances = new Map<string, () => void>()
+  private readonly pendingAcceptances = new Map<string, (sessionId?: string) => void>()
   private readonly approvalFirstSeenAt = new Map<string, number>()
 
   private stampApproval(accountId: string, approval: MuseApproval): MuseApproval {
@@ -87,7 +87,7 @@ export class HermesAdapter implements PlatformAdapter {
     const send = this.activeSends.get(event.accountId)
     if (event.requestId && send?.requestId !== event.requestId) return
     if (event.type === 'accepted') {
-      this.pendingAcceptances.get(event.requestId)?.()
+      this.pendingAcceptances.get(event.requestId)?.(event.sessionId)
       return
     }
     if (event.type === 'activity') {
@@ -297,10 +297,13 @@ export class HermesAdapter implements PlatformAdapter {
     })
 
     let accepted = false
-    const markAccepted = () => {
+    let acceptedSessionId = sessionId
+    const markAccepted = (resolvedSessionId?: string) => {
+      const nextSessionId = resolvedSessionId?.trim() || undefined
+      if (nextSessionId) acceptedSessionId = nextSessionId
       if (accepted) return
       accepted = true
-      message.onAccepted?.()
+      message.onAccepted?.(acceptedSessionId)
     }
     const onAbort = () => {
       void invokeHermesRpc({ accountId, op: 'stopRun', requestId }).catch(() => undefined)
@@ -334,12 +337,13 @@ export class HermesAdapter implements PlatformAdapter {
 
       if (finishTyping()) this.setStatus(message.accountId, 'online')
 
-      markAccepted()
+      const finalSessionId = res?.sessionId?.trim() || acceptedSessionId
+      markAccepted(finalSessionId)
       const hasPayload = Boolean(res?.text?.trim() || res?.tools?.length || res?.media?.length)
       return {
         messageId: createId('msg'),
         acceptedAt: Date.now(),
-        sessionId: res?.sessionId || sessionId,
+        sessionId: finalSessionId,
         ...(hasPayload ? {} : { noReply: true })
       }
     } catch (error) {
@@ -361,7 +365,7 @@ export class HermesAdapter implements PlatformAdapter {
       const detail = error instanceof Error ? error.message : String(error)
       if (accepted && error instanceof Error && error.name === 'AbortError') {
         if (current) this.setStatus(message.accountId, 'online')
-        return { messageId: createId('msg'), acceptedAt: Date.now(), sessionId, noReply: true }
+        return { messageId: createId('msg'), acceptedAt: Date.now(), sessionId: acceptedSessionId, noReply: true }
       }
       const next = statusAfterSendFailure(error)
       if (current) this.setStatus(message.accountId, next, next === 'error' ? detail : undefined)

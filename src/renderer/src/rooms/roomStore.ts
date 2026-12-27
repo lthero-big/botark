@@ -1569,6 +1569,45 @@ async function memberReply(
     signal.addEventListener('abort', cancel, { once: true })
     dispatched = true
     requestedSessionId = sessionId
+    let persistedSessionId = requestedSessionId
+    let persistedHermesKey = member.hermesSessionKey
+    const persistAcceptedSession = (acceptedSessionId?: string) => {
+      if (signal.aborted) return
+      const nextSessionId = acceptedSessionId?.trim() || undefined
+      if (!nextSessionId && !hermesSessionKey) return
+      if (nextSessionId) sessionId = nextSessionId
+      const rotated = Boolean(requestedSessionId && nextSessionId && nextSessionId !== requestedSessionId)
+      update(room.id, (r) => {
+        let changed = false
+        const members = r.members.map((m) => {
+          if (m.botId !== member.botId) return m
+          if (m.sessionId !== persistedSessionId || m.hermesSessionKey !== persistedHermesKey) return m
+          const updatedSessionId = nextSessionId ?? m.sessionId
+          const updatedHermesKey = hermesSessionKey ?? m.hermesSessionKey
+          const nextCursor = rotated ? 0 : m.cursor
+          const nextBriefKey = rotated ? undefined : m.briefKey
+          persistedSessionId = updatedSessionId
+          persistedHermesKey = updatedHermesKey
+          if (
+            m.sessionId === updatedSessionId &&
+            m.hermesSessionKey === updatedHermesKey &&
+            m.cursor === nextCursor &&
+            m.briefKey === nextBriefKey
+          ) {
+            return m
+          }
+          changed = true
+          return {
+            ...m,
+            sessionId: updatedSessionId,
+            hermesSessionKey: updatedHermesKey,
+            cursor: nextCursor,
+            briefKey: nextBriefKey
+          }
+        })
+        return changed ? { ...r, members } : r
+      })
+    }
     const receipt = await withTimeout(new Promise<SendReceipt>((resolve, reject) => {
       if (signal.aborted) {
         reject(signal.reason ?? new Error('Aborted'))
@@ -1586,7 +1625,10 @@ async function memberReply(
           agentId: member.agentId,
           hermesSessionKey,
           text: prompt,
-          onAccepted: () => {
+          onAccepted: (acceptedSessionId) => {
+            if (signal.aborted) return
+            persistAcceptedSession(acceptedSessionId)
+            if (accepted) return
             accepted = true
             hooks?.onAccepted?.()
           },
@@ -1594,7 +1636,10 @@ async function memberReply(
         })
         .then(
           (res) => {
-            if (!accepted) {
+            if (!signal.aborted && res.sessionId) {
+              persistAcceptedSession(res.sessionId)
+            }
+            if (!accepted && !signal.aborted) {
               accepted = true
               hooks?.onAccepted?.()
             }
