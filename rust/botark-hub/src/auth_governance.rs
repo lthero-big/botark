@@ -514,6 +514,10 @@ impl HubEngine {
             .values()
             .filter(|r| r.tenant_id == t && r.actor_id == id)
         {
+            r.abort_reason.store(
+                crate::hub_state::connector_dedup::ABORT_REASON_REVOKED,
+                std::sync::atomic::Ordering::SeqCst,
+            );
             r.cancel_tx.send_replace(true);
             r.abort_handle.abort();
         }

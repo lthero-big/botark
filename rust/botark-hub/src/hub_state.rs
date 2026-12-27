@@ -33,6 +33,7 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{mpsc, watch, Semaphore};
 use zeroize::Zeroizing;
@@ -40,6 +41,7 @@ use zeroize::Zeroizing;
 #[path = "auth_governance.rs"]
 pub mod auth_governance;
 use auth_governance::*;
+pub mod connector_dedup;
 pub(crate) mod grok_collab;
 pub(crate) mod relay;
 
@@ -320,6 +322,9 @@ pub struct ActiveRunEntry {
     pub device_id: String,
     pub connector_id: String,
     pub conversation_id: String,
+    pub source_message_id: Option<String>,
+    pub caller_route_key: Option<String>,
+    pub abort_reason: Arc<AtomicU8>,
     pub cancel_tx: watch::Sender<bool>,
     pub abort_handle: tokio::task::AbortHandle,
 }
@@ -516,6 +521,8 @@ pub struct HubEngine {
     pub context_governance: Arc<ContextGovernanceEngine>,
     pub upload_semaphore: Arc<Semaphore>,
     pub active_runs: RwLock<HashMap<String, ActiveRunEntry>>,
+    pub connector_run_flights:
+        std::sync::Mutex<connector_dedup::ConnectorRunFlightRegistry>,
     pub collab_cancel_tokens: RwLock<HashMap<String, ActiveCollabRunHandle>>,
     pub inner: RwLock<HubInner>,
 }
@@ -575,7 +582,9 @@ fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
 impl HubEngine {
     pub fn new(config: HubConfig, storage: Arc<dyn StorageBackend>) -> HubResult<Arc<Self>> {
         let mut event_log = storage.load_event_log()?.unwrap_or_default();
-        let reconciled = Self::reconcile_collab_runs_on_startup_locked(&mut event_log, now_ms());
+        let startup_now = now_ms();
+        let reconciled = Self::reconcile_collab_runs_on_startup_locked(&mut event_log, startup_now)
+            + Self::reconcile_connector_run_dedup_on_startup_locked(&mut event_log, startup_now);
         if reconciled > 0 {
             storage.save_event_log(&event_log)?;
         }
@@ -631,6 +640,7 @@ impl HubEngine {
             context_governance: ContextGovernanceEngine::new(),
             upload_semaphore: Arc::new(Semaphore::new(upload_permits)),
             active_runs: RwLock::new(HashMap::new()),
+            connector_run_flights: Default::default(),
             relay: Default::default(),
             friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry::new(),
             grok_routine,
@@ -5822,6 +5832,7 @@ impl HubEngine {
         }
         self.persist_event_log(&inner)?;
         drop(inner);
+        self.abort_runs_for_participant(&ctx.tenant_id, conversation_id, target_participant_id);
         let _ = self.revoke_collab_runs_matching(
             &ctx.tenant_id,
             "participant_removed",
@@ -8457,6 +8468,32 @@ impl HubEngine {
         cancel_tx: watch::Sender<bool>,
         abort_handle: tokio::task::AbortHandle,
     ) {
+        self.register_active_run_with_meta(
+            request_id,
+            ctx,
+            conversation_id,
+            connector_id,
+            None,
+            None,
+            Arc::new(AtomicU8::new(connector_dedup::ABORT_REASON_NONE)),
+            cancel_tx,
+            abort_handle,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_active_run_with_meta(
+        &self,
+        request_id: String,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        connector_id: &str,
+        source_message_id: Option<String>,
+        caller_route_key: Option<String>,
+        abort_reason: Arc<AtomicU8>,
+        cancel_tx: watch::Sender<bool>,
+        abort_handle: tokio::task::AbortHandle,
+    ) {
         let inner = self.inner.read().unwrap();
         if Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false).is_err()
         {
@@ -8473,6 +8510,9 @@ impl HubEngine {
                 device_id: ctx.device_id.clone(),
                 connector_id: connector_id.to_string(),
                 conversation_id: conversation_id.to_string(),
+                source_message_id,
+                caller_route_key,
+                abort_reason,
                 cancel_tx,
                 abort_handle,
             },
@@ -8493,6 +8533,9 @@ impl HubEngine {
         let count = to_abort.len();
         for rid in to_abort {
             if let Some(entry) = guard.remove(&rid) {
+                entry
+                    .abort_reason
+                    .store(connector_dedup::ABORT_REASON_REVOKED, Ordering::SeqCst);
                 let _ = entry.cancel_tx.send(true);
                 entry.abort_handle.abort();
             }
@@ -8510,6 +8553,39 @@ impl HubEngine {
         let count = to_abort.len();
         for rid in to_abort {
             if let Some(entry) = guard.remove(&rid) {
+                entry
+                    .abort_reason
+                    .store(connector_dedup::ABORT_REASON_REVOKED, Ordering::SeqCst);
+                let _ = entry.cancel_tx.send(true);
+                entry.abort_handle.abort();
+            }
+        }
+        count
+    }
+
+    pub fn abort_runs_for_participant(
+        &self,
+        tenant_id: &str,
+        conversation_id: &str,
+        participant_id: &str,
+    ) -> usize {
+        let mut guard = self.active_runs.write().unwrap();
+        let to_abort: Vec<String> = guard
+            .iter()
+            .filter(|(_, e)| {
+                e.tenant_id == tenant_id
+                    && e.conversation_id == conversation_id
+                    && (e.actor_id == participant_id
+                        || e.caller_route_key.as_deref() == Some(participant_id))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = to_abort.len();
+        for rid in to_abort {
+            if let Some(entry) = guard.remove(&rid) {
+                entry
+                    .abort_reason
+                    .store(connector_dedup::ABORT_REASON_REVOKED, Ordering::SeqCst);
                 let _ = entry.cancel_tx.send(true);
                 entry.abort_handle.abort();
             }
@@ -8752,9 +8828,10 @@ impl HubEngine {
         ctx: &RequestContext,
         request_id: &str,
     ) -> HubResult<(bool, bool)> {
+        let resolved_request_id = self.resolve_connector_run_request_alias(request_id);
         let entry = {
             let guard = self.active_runs.read().unwrap();
-            let Some(e) = guard.get(request_id) else {
+            let Some(e) = guard.get(&resolved_request_id) else {
                 return Ok((false, true));
             };
             if e.tenant_id != ctx.tenant_id || e.account_id != ctx.account_id {
@@ -8780,9 +8857,48 @@ impl HubEngine {
             true
         };
         let _ = entry;
-        if let Some(removed) = self.active_runs.write().unwrap().remove(request_id) {
+        if let Some(removed) = self
+            .active_runs
+            .write()
+            .unwrap()
+            .remove(&resolved_request_id)
+        {
+            removed
+                .abort_reason
+                .store(connector_dedup::ABORT_REASON_CANCELLED, Ordering::SeqCst);
             let _ = removed.cancel_tx.send(true);
             removed.abort_handle.abort();
+            // Also cancel any active FriendCollabRun associated with this connector run so
+            // Active Runs drains cleanly to 0 when cancelled mid-collaboration.
+            if let (Some(src_mid), Some(caller_rk)) = (
+                removed.source_message_id.as_deref(),
+                removed.caller_route_key.as_deref(),
+            ) {
+                let active_collab_ids: Vec<String> = {
+                    let inner = self.inner.read().unwrap();
+                    inner
+                        .event_log
+                        .collab_runs
+                        .iter()
+                        .filter(|r| {
+                            r.tenant_id == removed.tenant_id
+                                && r.source_conversation_id == removed.conversation_id
+                                && r.source_message_id == src_mid
+                                && r.caller_route_key == caller_rk
+                                && r.initiated_by_actor_id == removed.actor_id
+                                && r.state.is_active()
+                        })
+                        .map(|r| r.run_id.clone())
+                        .collect()
+                };
+                for collab_rid in active_collab_ids {
+                    let _ = self.cancel_collab_run(
+                        ctx,
+                        &collab_rid,
+                        Some("connector_run_cancelled"),
+                    );
+                }
+            }
             return Ok((true, false));
         }
         Ok((false, true))
