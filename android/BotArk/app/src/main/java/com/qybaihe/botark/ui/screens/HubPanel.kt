@@ -1,5 +1,7 @@
 package com.qybaihe.botark.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -28,7 +30,7 @@ private fun hubFailure(error: Exception, client: HubClient): String = when {
     error is Revoked -> "账号或设备授权已撤销，已清除该账号本机数据。"
     error is NodeOffline -> NODE_NOTICE + if (error.queueable) "本地任务可排队，尚未提交。" else "请在桌面上线后重试。"
     error is Unauthorized -> "认证失败，请检查账号权限。"
-    error is HubRejected && error.status == 403 -> "没有此操作的权限。"
+    error is HubRejected && error.status == 403 -> "权限不足。读取图片需配对码允许 attachment:read，可关闭附件授权后仅配对文字。"
     error is HubRejected -> "服务器拒绝请求或协议不兼容（HTTP ${error.status}）。"
     error is javax.net.ssl.SSLException -> "安全连接失败，请核对服务器地址与证书。"
     error is java.io.IOException -> "网络不可达或连接中断，已保留待发队列。"
@@ -177,6 +179,10 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
             }) { Text("添加或更新名称") }
         } else key(current) {
             val state = remember(revision) { current.state }
+            var requestImages by remember { mutableStateOf(false) }
+            Text("Android ${BuildConfig.VERSION_NAME} · SHA ${BuildConfig.GIT_SHA}")
+            val build = current.build
+            if (online) Text("Hub ${build.runtime ?: "未知"} ${build.hubVersion ?: "版本未知"} · SHA ${build.buildCommit ?: "未知"} · ${build.builtAt.orEmpty()}")
             var ticket by remember { mutableStateOf("") }
             var room by remember { mutableStateOf<String?>(null) }
             var draft by remember(room) { mutableStateOf("") }
@@ -196,6 +202,10 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                 run(current, probeOnly = true, work = work)
             }
             if (state.grant == null) {
+                Row {
+                    Checkbox(requestImages, { requestImages = it }, enabled = !busy)
+                    Text("允许按需读取附件（attachment:read）")
+                }
                 OutlinedTextField(ticket, { ticket = it }, singleLine = true,
                     visualTransformation = PasswordVisualTransformation(), label = { Text("一次性配对码") })
                 Text("配对将向支持协作的服务器提交已选通讯范围。请先核对账号和空间。")
@@ -204,7 +214,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                     ticket = ""
                     run(current, probeOnly = true) {
                         // Pairing alone does not establish connectivity.
-                        current.pair(code)
+                        current.pair(code,requestImages)
                         val policy = current.state.profile
                         val applied = current.setWorkspace(policy.workspace, policy.denied)
                         // The grant starts the foreground sync effect below.
@@ -304,27 +314,23 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                         Text("${preview.field("title")} · 未读 ${preview.field("unreadCount")}")
                     }
                 }
-                room?.let { target ->
+                room?.takeIf { id -> state.previews.any { it.jsonObject.field("conversationId") == id } }?.let { target ->
                     val limit = vault.prefs.getInt("foldAt", 3000)
                     val autoFold = vault.prefs.getBoolean("autoFold", false)
-                    state.history[target]?.get("messages")?.jsonArray?.takeLast(50)?.forEach {
-                        val message = it.jsonObject
-                        val body = message.field("text")
-                        val id = message["messageId"]?.jsonPrimitive?.content
-                        val full = expandedByDefault(body.length, limit, autoFold,
-                            id?.let { state.expanded[target]?.get(it) })
-                        val canFold = id != null && body.length > limit
-                        Text(message.field("authorId") + " · " +
-                            if (full || !canFold) body else body.take(limit) + "…")
-                        if (id != null && canFold) {
-                            TextButton(enabled = !busy, onClick = {
-                                run(current, probeOnly = true) {
-                                    current.setExpanded(target, id, !full)
-                                    if (full) "已折叠" else "已展开"
-                                }
-                            }) { Text(if (full) "折叠" else "展开全文") }
+                    var reply by remember(target) { mutableStateOf<String?>(null) }
+                    var selectedImages by remember(target) { mutableStateOf(emptyList<android.net.Uri>()) }
+                    var selectionError by remember(target) { mutableStateOf("") }
+                    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { result ->
+                        if (result.isNotEmpty()) {
+                            selectedImages = result.distinct()
+                            selectionError = if (selectedImages.size > 10) "最多 10 张，请重新选择。" else ""
                         }
-                        if ("richMessage" in message || "interactiveAction" in message) RichFallback(null)
+                    }
+                    key(target) {
+                        HubMessages(current,state,target,busy,limit,autoFold,{ reply = it },{ revision++ }) {
+                            notice = hubFailure(it,current)
+                            revision++
+                        }
                     }
                     state.queue.filter { it.room == target }.forEach { Text("待发 · " + it.text) }
                     val participants = (state.history[target]?.get("conversation") as? JsonObject)
@@ -350,14 +356,49 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                                 "@$name · $alias (${route.account}) · ${route.provider} · ${route.hub} · ${route.bot}")
                         }
                     }
+                    reply?.let { id ->
+                        val original = state.messages(target).getOrNull(state.indexOfMessage(target,id))
+                        TextButton(onClick = { reply = null }, enabled = !busy) {
+                            Text("取消引用 · " + (original?.field("text")?.take(64) ?: "原文未加载"))
+                        }
+                    }
+                    if (state.grant.attachmentRead) {
+                        TextButton(enabled = !busy,onClick = { picker.launch(imageTypes.toTypedArray()) }) {
+                            Text("选择图片 · 待发图片合计最多 20 MiB · 已选 ${selectedImages.size}")
+                        }
+                        if (selectedImages.isNotEmpty()) TextButton(enabled = !busy,onClick = {
+                            selectedImages = emptyList()
+                            selectionError = ""
+                        }) { Text("移除所选图片") }
+                        if (selectionError.isNotEmpty()) Text(selectionError)
+                    } else Text("图片功能需重新配对并授权 attachment:read，文字可继续发送。")
                     OutlinedTextField(draft, { draft = it.take(16000) }, enabled = !busy, label = { Text("消息") })
-                    Button(enabled = !busy && draft.isNotBlank() && !state.blocked, onClick = {
+                    Button(enabled = !busy && draft.isNotBlank() && !state.blocked &&
+                        selectedImages.size <= 10 && (selectedImages.isEmpty() || state.grant.attachmentRead) &&
+                        (reply == null || state.indexOfMessage(target,reply!!) >= 0), onClick = {
                         val text = draft
                         run(current) {
-                            current.enqueue(target, text, mentions)
+                            val uploads = try {
+                                var used = current.state.queue.sumOf { pending ->
+                                    pending.files.sumOf { it.data.length.toLong() * 3 / 4 }
+                                }
+                                selectedImages.map { uri ->
+                                    context.contentResolver.readUpload(uri,used).also {
+                                        used += it.data.length.toLong() * 3 / 4
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                selectionError = "图片无法读取、格式不支持或待发图片合计超过 20 MiB，已保留选择，可重试或重选。"
+                                return@run selectionError
+                            }
+                            current.enqueue(target, text, mentions,reply,uploads)
                             androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
                                 if (draft == text) draft = ""
                                 mentions = emptyList()
+                                reply = null
+                                selectedImages = emptyList()
+                                selectionError = ""
                             }
                             current.sync(target)
                             if (current.state.blocked) "需升级，保留待发" else "已同步"
