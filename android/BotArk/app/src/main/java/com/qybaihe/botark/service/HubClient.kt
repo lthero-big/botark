@@ -29,7 +29,7 @@ internal fun versionNumber(value: String): Long {
     val key get() = "$hubId::$accountId"
 }
 @Serializable internal data class Grant(val deviceId: String, val fingerprint: String, val token: String,
-    val refresh: String, val expires: Long, val attachmentRead: Boolean = false, val syncWrite: Boolean = false)
+    val refresh: String, val expires: Long, val attachmentRead: Boolean = false, val syncWrite: Boolean? = null)
 @Serializable internal data class Pending(val room: String, val text: String, val id: String = UUID.randomUUID().toString(),
     val mentions: List<BotRoute> = emptyList(), val reply: String? = null, val files: List<Upload> = emptyList())
 @Serializable internal data class HubState(
@@ -125,9 +125,24 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         persist(state)
     }
 
-    @Volatile var collab: CollabFeed? = null
-        private set
-    private val collaborationApi get() = CollabApi(profile) { path, body, key ->
+    @Volatile private var snapshotFeed: CollabFeed? = null
+    // Re-check the current membership and workspace even when a refresh failed.
+    var collab: CollabFeed?
+        get() {
+            val feed = snapshotFeed ?: return null
+            val rooms = state.previews.map { it.jsonObject.id("conversationId") }.toSet()
+            fun visible(item: Collaboration) = item.topic.room in rooms &&
+                (item.topic.caller.account == profile.accountId || sharedRoom(item.topic.room))
+            return feed.copy(runs = feed.runs.filter(::visible),threads = feed.threads.filter(::visible),
+                detail = feed.detail?.takeIf { visible(it.thread) })
+        }
+        private set(value) { snapshotFeed = value }
+    private fun sharedRoom(room: String): Boolean {
+        val conversation = state.history[room]?.get("conversation") as? JsonObject ?: return false
+        return conversation.string("conversationId") == room && isSharedGroup(conversation)
+    }
+
+    private val collaborationApi get() = CollabApi(profile,::sharedRoom) { path, body, key ->
         val bearer = token()
         if (body != null) check(state.grant?.syncWrite == true)
         call(path,bearer,body,key)
@@ -136,15 +151,18 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     @Synchronized fun muteCollab(value: Boolean) = save(state.copy(collabMuted = value))
 
     @Synchronized fun refreshCollab(room: String?, selected: Topic?, notify: () -> Unit) {
-        collab = null
-        if (state.blocked || state.grant == null || build.runtime != "rust") return
+        if (state.blocked || state.grant == null || build.runtime != "rust") {
+            collab = null
+            return
+        }
         val rooms = state.previews.map { it.jsonObject.id("conversationId") }.toSet()
         val feed = try {
+            if (state.grant?.syncWrite == null) token(force = true)
             collaborationApi.load(rooms,room,selected)
         } catch (e: Exception) {
             if (e is Revoked || e is Unauthorized || state.grant == null) throw e
-            if (e !is HubRejected || e.status !in setOf(404,405,501))
-                collab = CollabFeed(error = "协作暂不可用，请刷新或检查权限")
+            collab = if (e is HubRejected && e.status in setOf(404,405,501)) null
+                else (collab ?: CollabFeed()).copy(error = "协作暂不可用，请刷新或检查权限")
             return
         }
         val previous = state.notifiedRuns

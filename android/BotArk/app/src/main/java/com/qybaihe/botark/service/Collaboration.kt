@@ -1,6 +1,8 @@
 package com.qybaihe.botark.service
 
+import java.net.URLEncoder
 import java.util.UUID
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
 private val activeStages = setOf("queued", "compiling_context", "waiting_approval",
@@ -12,14 +14,18 @@ internal data class Topic(val room: String, val id: String, val caller: BotRoute
     val key: String, val scope: String)
 
 internal data class Collaboration(val topic: Topic, val caller: String, val target: String,
-    val data: JsonObject) {
+    val data: JsonObject, val topicLabel: String? = data.string("topicLabel")) {
+    val legacy get() = data["legacyDelegation"] == JsonPrimitive(true) || topic.id.startsWith("cth_legacy_")
+    val errorSummary get() = data.string("errorMessage")?.takeIf { it.isNotBlank() } ?: data.string("errorCode")
+    val audit = (data["contextAudit"] as? JsonObject)?.let { wire.decodeFromJsonElement<ContextAudit>(it) }
+    fun ownsTopic(account: String) = !legacy && topic.caller.account == account
     val runId get() = data.string("runId")
     val stage get() = data.string("state")
     val active get() = stage in activeStages
     val terminal get() = stage in terminalStages
     val retryable get() = terminal && data["retryable"] == JsonPrimitive(true)
     val label get() = data.string("stageLabel") ?: stage.orEmpty()
-    val title get() = data.string("topicLabel") ?: topic.key
+    val title get() = topicLabel ?: topic.key
     val status get() = data.string("status")
 }
 
@@ -27,7 +33,7 @@ private fun JsonObject.pathId(name: String) = id(name).also {
     require(it.matches(Regex("[A-Za-z0-9_:-]{1,256}")))
 }
 
-internal fun JsonObject.collaboration(profile: HubProfile, run: Boolean): Collaboration? {
+internal fun JsonObject.collaboration(profile: HubProfile, run: Boolean, shared: (String) -> Boolean = { false }): Collaboration? {
     if (id("hubId") != profile.hubId) return null
     fun route(name: String): BotRoute {
         val r = getValue(name).jsonObject
@@ -35,7 +41,8 @@ internal fun JsonObject.collaboration(profile: HubProfile, run: Boolean): Collab
     }
     val caller = route("callerRoute")
     val target = route("targetRoute")
-    if (caller.hub != profile.hubId || target.hub != caller.hub || caller.account != profile.accountId) return null
+    if (caller.hub != profile.hubId || target.hub != caller.hub ||
+        (caller.account != profile.accountId && !shared(pathId("sourceConversationId")))) return null
     if (run) {
         pathId("runId")
         id("state")
@@ -50,8 +57,21 @@ internal fun JsonObject.collaboration(profile: HubProfile, run: Boolean): Collab
         string("targetDisplayName") ?: target.bot,this)
 }
 
+private val wire = Json { ignoreUnknownKeys = true }
+
+@Serializable internal data class ContextAudit(val modeUsed: String, val memoryVersion: Long,
+    val recentTurnsIncluded: Int, val estimatedTokens: Long)
+
+@Serializable internal data class MemoryEntry(val collabThreadId: String, val turnIndex: Long,
+    val coreAnswer: String, val constraints: List<String> = emptyList(), val decisions: List<String> = emptyList())
+
+@Serializable internal data class ThreadMemory(val collabThreadId: String, val collabScopeKey: String,
+    val version: Long, val coveredTurnCount: Long, val entries: List<MemoryEntry> = emptyList())
+
+internal data class ArchiveTurn(val author: String, val text: String)
+
 internal data class CollabDetail(val thread: Collaboration, val runs: List<Collaboration>,
-    val answers: Map<String,String>)
+    val answers: Map<String,String>, val archive: List<ArchiveTurn>, val memory: ThreadMemory?)
 
 internal data class CollabFeed(val runs: List<Collaboration> = emptyList(),
     val threads: List<Collaboration> = emptyList(), val detail: CollabDetail? = null,
@@ -60,6 +80,7 @@ internal data class CollabFeed(val runs: List<Collaboration> = emptyList(),
 internal enum class CollabAction { CANCEL, RETRY, ARCHIVE, REOPEN, CREATE }
 
 internal class CollabApi(private val profile: HubProfile,
+    private val shared: (String) -> Boolean = { false },
     private val request: (String,JsonObject?,String?) -> JsonObject) {
     private fun get(path: String, body: JsonObject? = null, key: String? = null) =
         request("collab/$path",body,key).also {
@@ -69,7 +90,7 @@ internal class CollabApi(private val profile: HubProfile,
 
     private fun JsonObject.rows(runs: Boolean) =
         getValue(if (runs) "runs" else "threads").jsonArray.mapNotNull {
-            it.jsonObject.collaboration(profile,runs)
+            it.jsonObject.collaboration(profile,runs,shared)
         }
 
     fun load(rooms: Set<String>, room: String?, selected: Topic?): CollabFeed {
@@ -79,31 +100,40 @@ internal class CollabApi(private val profile: HubProfile,
             get("runs?activeOnly=true&limit=200").rows(true) else all.filter { it.active }
         val visible = (active + all.filterNot { it.active }).filter { it.topic.room in rooms }
         if (room == null || room !in rooms) return CollabFeed(visible)
-        val filter = "sourceConversationId=$room&limit=200"
+        val filter = "sourceConversationId=${URLEncoder.encode(room,"UTF-8")}&limit=200"
         val scoped = get("runs?$filter").rows(true).filter { it.topic.room == room }
         val threads = get("threads?$filter").rows(false).filter { it.topic.room == room }
         val detail = threads.firstOrNull { it.topic == selected }?.let { detail(it) }
+        val titles = threads.associate { it.topic to it.topicLabel }
         return CollabFeed((scoped + visible.filter { it.topic.room != room || it.active })
-            .distinctBy { it.runId },threads,detail)
+            .distinctBy { it.runId }.map { it.copy(topicLabel = it.topicLabel ?: titles[it.topic]) },threads,detail)
     }
 
     private fun detail(expected: Collaboration): CollabDetail {
         val response = get("threads/${expected.topic.id}?includeTurns=true&runsLimit=200")
-        val thread = requireNotNull(response.getValue("thread").jsonObject.collaboration(profile,false))
+        val thread = requireNotNull(response.getValue("thread").jsonObject.collaboration(profile,false,shared))
         val backing = thread.data.id("backingConversationId")
         require(thread.topic == expected.topic && backing == expected.data.id("backingConversationId"))
-        val runs = response.rows(true)
+        val runs = response.rows(true).map { it.copy(topicLabel = it.topicLabel ?: thread.topicLabel) }
         require(runs.all { it.topic == thread.topic })
-        val answers = response["messages"]?.jsonArray.orEmpty().map { it.jsonObject }
-            .filter { it.string("conversationId") == backing && it.string("status") == "active" &&
-                it["authorRoute"] == Json.encodeToJsonElement(thread.topic.target) }
+        val messages = response["messages"]?.jsonArray.orEmpty().map { it.jsonObject }
+            .filter { it.string("conversationId") == backing && it.string("status") == "active" }
+        val answers = messages.filter { it["authorRoute"] == Json.encodeToJsonElement(thread.topic.target) }
             .associate { it.id("messageId") to it.field("text") }
-        return CollabDetail(thread,runs,answers)
+        val archive = if (thread.legacy && runs.isEmpty()) messages.map {
+            ArchiveTurn(it.string("authorDisplayName") ?: it.id("authorId"),it.displayBody())
+        } else emptyList()
+        val memory = (response["memory"] as? JsonObject)?.let { wire.decodeFromJsonElement<ThreadMemory>(it) }
+            ?.takeIf { it.collabThreadId == thread.topic.id && it.collabScopeKey == thread.topic.scope &&
+                it.entries.all { entry -> entry.collabThreadId == thread.topic.id } }
+        return CollabDetail(thread,runs,answers,archive,memory)
     }
 
     fun change(item: Collaboration, action: CollabAction, label: String = "") {
         val id = UUID.randomUUID().toString()
         val topic = item.topic
+        require(!item.legacy)
+        if (action == CollabAction.CREATE || action == CollabAction.REOPEN) require(item.ownsTopic(profile.accountId))
         val body = buildJsonObject {
             when (action) {
                 CollabAction.CANCEL -> require(item.active)

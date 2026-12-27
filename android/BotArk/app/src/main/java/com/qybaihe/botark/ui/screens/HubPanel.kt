@@ -319,7 +319,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                     snapshot.copy(threads = snapshot.threads.filter { it.topic.room == room },
                         detail = snapshot.detail?.takeIf { it.thread.topic.room == room })
                 }
-                val writable = !busy && state.grant.syncWrite
+                val writable = !busy && state.grant.syncWrite == true
                 fun showSheet(open: Boolean, selection: Topic?) {
                     sheet = open
                     topic = selection
@@ -340,7 +340,8 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                         }
                     }
                 }
-                if (feed != null) CollabPanel(feed,room,state.collabMuted,writable,sheet,topic,
+                if (feed != null) CollabPanel(feed,room,state.collabMuted,writable,state.grant.syncWrite,
+                    state.profile.accountId,sheet,topic,
                     notice,::showSheet,{
                         run(current) {
                             current.muteCollab(!state.collabMuted)

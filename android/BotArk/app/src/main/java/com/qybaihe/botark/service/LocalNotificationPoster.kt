@@ -50,7 +50,8 @@ class LocalNotificationPoster(private val context: Context) {
         val channel = "hub_collab"
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         nm.createNotificationChannel(NotificationChannel(channel,"后台协作",NotificationManager.IMPORTANCE_DEFAULT))
-        val intent = PendingIntent.getActivity(context, 703, Intent(context,MainActivity::class.java),
+        val intent = PendingIntent.getActivity(context, 703, Intent(context,MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val notification = NotificationCompat.Builder(context,channel)
             .setSmallIcon(R.drawable.ic_stat_botark)
