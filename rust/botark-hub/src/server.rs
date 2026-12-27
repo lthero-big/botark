@@ -32,7 +32,8 @@ use crate::models::{
     RelayMediaCapabilities, RequestContext, WorkspaceOriginMetadata,
 };
 use crate::security::{
-    assert_no_auth_payload_secrets, assert_no_local_credential_upload, assert_no_url_query_token,
+    assert_directory_minimal_metadata, assert_no_auth_payload_secrets,
+    assert_no_local_credential_upload, assert_no_url_query_token,
     build_clear_refresh_cookie_header, canonicalize_origin_header, expected_refresh_cookie_name,
     is_valid_idempotency_key, parse_client_capabilities_header, resolve_allowed_cors_origin,
     resolve_effective_scheme, scan_cookie_headers, validate_sec_fetch_site_same_origin,
@@ -184,6 +185,14 @@ pub fn build_router(state: AppState) -> Router {
             post(handle_dispatch_bots),
         )
         .route(
+            "/api/hub/v1/conversations/{conversation_id}/relay-jobs",
+            get(handle_list_group_relay_jobs),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/relay-jobs/{job_id}/cancel",
+            post(handle_cancel_group_relay_job),
+        )
+        .route(
             "/api/hub/v1/conversations/{conversation_id}/messages",
             get(handle_list_conversation_messages).post(handle_post_message),
         )
@@ -290,7 +299,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/hub/v1/directory/bots/{route_key}",
-            patch(handle_patch_bot_metadata),
+            patch(handle_patch_bot_metadata).delete(handle_revoke_bot),
+        )
+        .route(
+            "/api/hub/v1/directory/bots/{route_key}/revoke",
+            post(handle_revoke_bot),
         )
         .route(
             "/api/hub/v1/directory/bots/availability",
@@ -3218,6 +3231,7 @@ async fn handle_dispatch_bots(
         header_str(&headers, "x-hub-client-seq"),
     )?;
     let obj = parse_json_object(body)?;
+    assert_no_local_credential_upload(&obj)?;
     let routes: Vec<BotRouteTuple> = obj
         .get("targetRoutes")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -3226,10 +3240,56 @@ async fn handle_dispatch_bots(
         .get("failOnAllOffline")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let resp = state
-        .hub
-        .dispatch_to_bots(&ctx, &conversation_id, routes, fail_all)?;
+    let prompt_opt = obj
+        .get("prompt")
+        .or_else(|| obj.get("text"))
+        .and_then(|v| v.as_str());
+    let source_msg_opt = obj
+        .get("sourceMessageId")
+        .or_else(|| obj.get("messageId"))
+        .and_then(|v| v.as_str());
+    let enqueue_local_relay = obj.get("enqueueLocalRelay").and_then(|v| v.as_bool());
+    let timeout_ms = obj.get("timeoutMs").and_then(|v| v.as_u64());
+    let resp = state.hub.dispatch_to_bots_with_options(
+        &ctx,
+        &conversation_id,
+        routes,
+        fail_all,
+        prompt_opt,
+        source_msg_opt,
+        enqueue_local_relay,
+        timeout_ms,
+    )?;
     Ok(json_ok(StatusCode::OK, resp))
+}
+
+async fn handle_list_group_relay_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let jobs = state.hub.list_group_relay_jobs(&ctx, &conversation_id)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "jobs": jobs })))
+}
+
+async fn handle_cancel_group_relay_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((conversation_id, job_id)): Path<(String, String)>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let job = state
+        .hub
+        .cancel_group_relay_job(&ctx, &conversation_id, &job_id)?;
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "job": job })))
 }
 
 async fn handle_post_message(
@@ -3929,10 +3989,11 @@ async fn handle_list_bots(
     Query(q): Query<HashMap<String, String>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
-    let bots = state.hub.list_visible_bots(
+    let bots = state.hub.list_visible_bots_with_scope(
         &ctx,
         q.get("providerId").map(String::as_str),
         q.get("displayName").map(String::as_str),
+        q.get("scope").map(String::as_str),
     );
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "bots": bots })))
 }
@@ -3943,7 +4004,12 @@ async fn handle_bots_availability(
     headers: HeaderMap,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
-    let bots = state.hub.list_visible_bots(&ctx, None, None);
+    let bots = state.hub.list_visible_bots_with_scope(
+        &ctx,
+        None,
+        None,
+        query.get("scope").map(String::as_str),
+    );
     let nodes = state.hub.list_execution_nodes(&ctx);
     let conns = state.hub.list_connectors(&ctx, true);
     let now = now_ms();
@@ -3959,6 +4025,22 @@ async fn handle_bots_availability(
                         && c.bot_id == b.route.bot_id
                 })
                 .max_by_key(|c| (!c.revoked, c.updated_at_ms));
+            let matched_node = b
+                .execution_node_id
+                .as_deref()
+                .and_then(|nid| {
+                    nodes.iter().find(|n| {
+                        n.node_id == nid
+                            && n.account_id == b.route.account_id
+                            && n.exposed_bot_keys.contains(&b.route_key)
+                    })
+                })
+                .or_else(|| {
+                    nodes.iter().find(|n| {
+                        n.account_id == b.route.account_id
+                            && n.exposed_bot_keys.contains(&b.route_key)
+                    })
+                });
             let av = resolve_hub_bot_availability(b, &nodes, matched_conn, now);
             let pair_isolated = query.get("callerRouteKey").is_some_and(|key| {
                 state
@@ -3974,18 +4056,24 @@ async fn handle_bots_availability(
                 av.state == "cloud_ready"
             };
             let mut view = json!(av);
-            view["closedPlatformCollabCapability"] = json!(crate::availability::capability(
-                &b.provider_id,
-                &av.tier,
-                &av.effective_locality,
-                ready,
-                pair_isolated
-                    || av.provider_auth_state == "revoked"
-                    || !b.enabled
-                    || !b.accepts_delegation
-                    || b.collaboration_mode == "isolated_account"
-            ));
-            json!({"routeKey":b.route_key,"bot":b,"availability":view
+            view["closedPlatformCollabCapability"] =
+                json!(crate::availability::capability_with_node_media(
+                    &b.provider_id,
+                    &av.tier,
+                    &av.effective_locality,
+                    ready,
+                    pair_isolated
+                        || av.provider_auth_state == "revoked"
+                        || !b.enabled
+                        || !b.accepts_delegation
+                        || b.collaboration_mode == "isolated_account",
+                    matched_node,
+                    Some(&b.route_key),
+                ));
+            json!({
+                "routeKey": b.route_key,
+                "bot": b,
+                "availability": view
             })
         })
         .collect();
@@ -4007,7 +4095,7 @@ async fn handle_patch_bot_metadata(
         header_str(&headers, "x-hub-client-seq"),
     )?;
     let obj = parse_json_object(body)?;
-    assert_no_local_credential_upload(&obj)?;
+    assert_directory_minimal_metadata(&obj)?;
     let decoded_key = percent_encoding::percent_decode_str(&route_key)
         .decode_utf8()
         .map(|s| s.into_owned())
@@ -4019,6 +4107,40 @@ async fn handle_patch_bot_metadata(
         StatusCode::OK,
         json!({ "ok": true, "bot": bot, "configSeq": cfg_seq }),
     ))
+}
+
+async fn handle_revoke_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(route_key): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let reason_opt = if let Some(Json(v)) = body {
+        if v.is_object() {
+            assert_directory_minimal_metadata(&v)?;
+            v.get("reason").and_then(|r| r.as_str()).map(String::from)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let decoded_key = percent_encoding::percent_decode_str(&route_key)
+        .decode_utf8()
+        .map(|s| s.into_owned())
+        .unwrap_or(route_key);
+    let resp = state
+        .hub
+        .revoke_bot_directory_entry(&ctx, &decoded_key, reason_opt.as_deref())?;
+    Ok(json_ok(StatusCode::OK, resp))
 }
 
 async fn handle_list_bot_groups(
@@ -4126,12 +4248,13 @@ async fn handle_register_bot(
         header_str(&headers, "x-hub-client-seq"),
     )?;
     let obj = parse_json_object(body)?;
+    assert_directory_minimal_metadata(&obj)?;
     let caps = obj.get("capabilities").and_then(|v| v.as_array()).map(|a| {
         a.iter()
             .filter_map(|x| x.as_str().map(String::from))
             .collect()
     });
-    let bot = state.hub.register_bot(
+    let (bot, cfg_seq) = state.hub.register_bot_with_options(
         &ctx,
         obj.get("providerId").and_then(|v| v.as_str()).unwrap_or(""),
         obj.get("botId").and_then(|v| v.as_str()).unwrap_or(""),
@@ -4144,8 +4267,13 @@ async fn handle_register_bot(
         caps,
         obj.get("acceptsDelegation").and_then(|v| v.as_bool()),
         obj.get("enabled").and_then(|v| v.as_bool()),
+        obj.get("visibilityScope").and_then(|v| v.as_str()),
+        obj.get("workspaceId").and_then(|v| v.as_str()),
     )?;
-    Ok(json_ok(StatusCode::CREATED, json!({ "ok": true, "bot": bot })))
+    Ok(json_ok(
+        StatusCode::CREATED,
+        json!({ "ok": true, "bot": bot, "configSeq": cfg_seq }),
+    ))
 }
 
 async fn handle_list_nodes(
@@ -4256,7 +4384,7 @@ async fn handle_report_node(
         header_str(&headers, "x-hub-client-seq"),
     )?;
     let obj = parse_json_object(body)?;
-    assert_no_local_credential_upload(&obj)?;
+    assert_directory_minimal_metadata(&obj)?;
     let keys = obj
         .get("exposedBotKeys")
         .and_then(|v| v.as_array())
