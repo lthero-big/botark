@@ -1422,9 +1422,10 @@ fn replay(hub: &HubEngine, headers: &HeaderMap, key: &str) -> HubResult<()> {
 }
 async fn handle_preview(
     State(state): State<AppState>,
+    axum::Extension(ClientIp(ip)): axum::Extension<ClientIp>,
     Path(token): Path<String>,
 ) -> HubResult<Response> {
-    Ok(json_ok(StatusCode::OK, state.hub.preview_invite(&token)?))
+    Ok(json_ok(StatusCode::OK, state.hub.preview_invite(&ip, &token)?))
 }
 async fn handle_activation(
     State(state): State<AppState>,

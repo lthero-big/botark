@@ -883,6 +883,14 @@ impl HubEngine {
             input.return_to.as_deref(),
         )?;
 
+        let purpose_raw = input
+            .purpose
+            .as_deref()
+            .unwrap_or("login")
+            .trim()
+            .to_ascii_lowercase();
+        let is_link_purpose = purpose_raw == "link" || input.link_code.is_some();
+
         if let Some(method) = input.app_code_challenge_method.as_deref() {
             if !method.trim().is_empty() && method.trim() != "S256" {
                 return Err(HubError::new(
@@ -892,7 +900,20 @@ impl HubEngine {
                 ));
             }
         }
-        if let Some(ch) = input.app_code_challenge.as_deref() {
+        let app_code_challenge = input
+            .app_code_challenge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if client_kind != OAuthClientKind::Web && !is_link_purpose && app_code_challenge.is_none() {
+            return Err(HubError::new(
+                "OAUTH_PKCE_MISMATCH",
+                "appCodeChallenge (S256) is required for native clients",
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+        if let Some(ch) = app_code_challenge.as_deref() {
             if ch.len() < 32 || ch.len() > 128 {
                 return Err(HubError::invalid_input("Invalid appCodeChallenge"));
             }
@@ -910,13 +931,6 @@ impl HubEngine {
             .security_state
             .oauth_link_tickets
             .retain(|t| t.expires_at_ms > now && t.consumed_at_ms.is_none());
-
-        let purpose_raw = input
-            .purpose
-            .as_deref()
-            .unwrap_or("login")
-            .trim()
-            .to_ascii_lowercase();
 
         let (purpose, invite_id, link_user_id, link_device_id, link_token_version, tenant_id) =
             if purpose_raw == "link" || input.link_code.is_some() {
@@ -1051,7 +1065,7 @@ impl HubEngine {
             link_user_id: link_user_id.clone(),
             link_device_id,
             link_token_version,
-            app_pkce_challenge: input.app_code_challenge,
+            app_pkce_challenge: app_code_challenge,
             app_state: input.app_state,
             created_at_ms: now,
             expires_at_ms: now + OAUTH_FLOW_TTL_MS,
@@ -1987,6 +2001,14 @@ impl HubEngine {
             entry.consumed_at_ms.get_or_insert(now);
             let _ = self.persist_security_state(&mut inner);
             return Err(oauth_state_invalid_err("Exchange code expired or already used"));
+        }
+
+        if entry.client_kind != "web" && entry.app_pkce_challenge.is_none() {
+            return Err(HubError::new(
+                "OAUTH_PKCE_MISMATCH",
+                "appCodeChallenge (S256) is required for native clients",
+                StatusCode::UNAUTHORIZED,
+            ));
         }
 
         if let Some(expected_challenge) = entry.app_pkce_challenge.as_deref() {
