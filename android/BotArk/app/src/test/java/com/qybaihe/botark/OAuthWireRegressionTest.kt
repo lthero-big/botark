@@ -478,6 +478,7 @@ class OAuthWireRegressionTest {
                 timestamp = System.currentTimeMillis()
             ).field("ticket")
             val observerCodes = LinkedBlockingQueue<Int>()
+            val observerFailure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
             val observerWs = hubPort.http.newWebSocket(
                 Request.Builder()
                     .url(clientA.state.profile.endpointUrl.trimEnd('/') + "/api/hub/v1/ws")
@@ -494,10 +495,16 @@ class OAuthWireRegressionTest {
                         observerCodes.offer(code)
                         webSocket.close(code, reason)
                     }
+
+                    override fun onFailure(webSocket: okhttp3.WebSocket, t: Throwable, response: okhttp3.Response?) {
+                        observerFailure.compareAndSet(null, t)
+                        observerCodes.offer(-1)
+                    }
                 }
             )
             try {
-                assertEquals(0, observerCodes.poll(10, TimeUnit.SECONDS))
+                val readyCode = observerCodes.poll(10, TimeUnit.SECONDS)
+                assertEquals("Observer WS failed before ws.ready: ${observerFailure.get()}", 0, readyCode)
                 clientA.listen(null, signals::offer).use {
                     awaitSignal(signals, StreamSignal.PONG)
 
@@ -1178,7 +1185,7 @@ class OAuthWireRegressionTest {
             val wsKey = headers["sec-websocket-key"].orEmpty()
             val accept = Base64.getEncoder().encodeToString(
                 MessageDigest.getInstance("SHA-1")
-                    .digest((wsKey + "258EAFA5-E914-47CF-95CA-C5AB0DC85B11").toByteArray(Charsets.US_ASCII))
+                    .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.US_ASCII))
             )
             val handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
                 "Upgrade: websocket\r\n" +
