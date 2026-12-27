@@ -9,10 +9,13 @@ import { fileURLToPath } from 'node:url'
 import {
   MAX_SAFE_FILE_COUNT,
   SCHEDULE_LOOKBACK_MS,
+  VALID_DESKTOP_PACKAGE_TARGETS,
+  buildDesktopPackageMatrix,
   classifyChangedFiles,
   classifyEvent,
   formatGitHubOutputs,
   hasRecentCommitsWithin24h,
+  resolveDesktopPackageTargets,
   resolveEventFromEnv
 } from '../../scripts/ci-classify-changes.mjs'
 import {
@@ -338,6 +341,22 @@ test('workflow/classifier changes trigger full cross-platform verification, whil
   })
   assert.equal(electronMainEntry.run_desktop_package, true)
   assert.equal(electronMainEntry.run_android, false)
+  assert.equal(electronMainEntry.desktop_package_targets, 'all')
+  assert.equal(JSON.parse(electronMainEntry.desktop_matrix_json).length, 3)
+
+  for (const pkgFile of [
+    'src/main/updateCheck.ts',
+    'scripts/mac-adhoc-sign.mjs',
+    'scripts/verify-mac-dmg.mjs'
+  ]) {
+    const pkgRes = classifyEvent({
+      eventName: 'pull_request',
+      headRef: 'fix/mac-dmg-signing',
+      files: [pkgFile]
+    })
+    assert.equal(pkgRes.run_desktop_package, true, pkgFile)
+    assert.equal(pkgRes.desktop_package_targets, 'all', pkgFile)
+  }
 
   const hubBackendOnly = classifyEvent({
     eventName: 'pull_request',
@@ -431,6 +450,43 @@ test('resolveEventFromEnv handles PR, push GITHUB_REF_NAME, schedule, and malfor
   assert.equal(rustDispatchEnv.run_rust_hub, true)
   assert.equal(rustDispatchEnv.run_web, false)
   assert.equal(rustDispatchEnv.run_desktop_package, false)
+
+  // workflow_dispatch optional desktop_package_targets filter (with fail-closed default to 'all')
+  const macArm64Dispatch = resolveEventFromEnv({
+    EVENT_NAME: 'workflow_dispatch',
+    INPUT_WEB: 'false',
+    INPUT_ANDROID: 'false',
+    INPUT_DESKTOP: 'true',
+    INPUT_DESKTOP_TARGETS: 'macos-arm64-dmg',
+    INPUT_RUST_HUB: 'false'
+  })
+  assert.equal(macArm64Dispatch.run_desktop_package, true)
+  assert.equal(macArm64Dispatch.desktop_package_targets, 'macos-arm64-dmg')
+  assert.deepEqual(JSON.parse(macArm64Dispatch.desktop_matrix_json), [
+    { os: 'macos-latest', target: '--mac --arm64', arch_mode: 'arm64', update_file: 'latest-mac.yml' }
+  ])
+
+  const macArm64AndWin = resolveEventFromEnv({
+    EVENT_NAME: 'workflow_dispatch',
+    INPUT_WEB: 'false',
+    INPUT_ANDROID: 'true',
+    INPUT_DESKTOP: 'true',
+    INPUT_DESKTOP_TARGETS: 'macos-arm64-and-windows',
+    INPUT_RUST_HUB: 'false'
+  })
+  assert.equal(macArm64AndWin.desktop_package_targets, 'macos-arm64-and-windows')
+  assert.deepEqual(
+    JSON.parse(macArm64AndWin.desktop_matrix_json).map((e) => `${e.os}:${e.arch_mode}`),
+    ['macos-latest:arm64', 'windows-latest:x64']
+  )
+
+  // Unknown target fails closed to full 3-OS matrix
+  assert.equal(resolveDesktopPackageTargets('invalid-target'), 'all')
+  assert.equal(buildDesktopPackageMatrix('invalid-target').length, 3)
+  assert.ok(VALID_DESKTOP_PACKAGE_TARGETS.includes('macos-arm64-dmg'))
+  const formattedDispatch = formatGitHubOutputs(macArm64Dispatch)
+  assert.match(formattedDispatch, /^desktop_package_targets=macos-arm64-dmg$/m)
+  assert.match(formattedDispatch, /^desktop_matrix_json=\[\{"os":"macos-latest"/m)
 })
 
 test('ci.yml structure removes transition verify bridge, wires changes + schedule + rust-hub, and keeps required check names', () => {
@@ -463,7 +519,29 @@ test('ci.yml structure removes transition verify bridge, wires changes + schedul
   assert.match(ciYaml, /schedule:\n(?:[ \t]*#.*\n)*[ \t]*- cron:/)
   assert.match(ciYaml, /node scripts\/ci-classify-changes\.mjs/)
   assert.match(ciYaml, /botark-android-debug-test-only/)
+  assert.match(ciYaml, /app-debug\.apk\.sha256/)
   assert.match(ciYaml, /cancel-in-progress:\s*\$\{\{\s*github\.ref != 'refs\/heads\/main'\s*\}\}/)
+
+  // Per-architecture/per-format split desktop artifacts (legacy monolithic botark-${{ matrix.os }} removed)
+  assert.doesNotMatch(ciYaml, /name:\s*botark-\$\{\{\s*matrix\.os\s*\}\}/)
+  for (const artifactName of [
+    'botark-macos-arm64-dmg',
+    'botark-macos-x64-dmg',
+    'botark-macos-arm64-zip',
+    'botark-macos-x64-zip',
+    'botark-macos-update-metadata',
+    'botark-windows-x64-setup',
+    'botark-windows-x64-portable',
+    'botark-windows-update-metadata',
+    'botark-linux-x64-appimage',
+    'botark-linux-x64-deb',
+    'botark-linux-update-metadata'
+  ]) {
+    assert.match(ciYaml, new RegExp(`name:\\s*${artifactName}`), `Missing split artifact ${artifactName}`)
+  }
+  assert.match(ciYaml, /node scripts\/verify-mac-dmg\.mjs --dmg/)
+  assert.match(ciYaml, /INPUT_DESKTOP_TARGETS:\s*\$\{\{\s*inputs\.desktop_package_targets\s*\}\}/)
+  assert.match(ciYaml, /fromJSON\(needs\.changes\.outputs\.desktop_matrix_json\)/)
 
   // Core verify must have NO conditional `if:` skip
   const coreBlockMatch = ciYaml.match(/^  core-verify:\n([\s\S]*?)(?=^  [a-z-]+:|\Z)/m)

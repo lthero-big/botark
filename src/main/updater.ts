@@ -1,16 +1,28 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { autoUpdater, type UpdateInfo } from 'electron-updater'
 import { UPDATE_CHANNELS, type UpdateStatusEvent } from '@shared/ipc'
-import { checkFailedMessage, interpretLatestRelease, canPlatformAutoInstall, isNewerVersion } from './updateCheck'
+import {
+  FORK_GITHUB_OWNER,
+  FORK_GITHUB_REPO,
+  ISOLATED_TRIAL_UPDATE_MESSAGE,
+  canPlatformAutoInstall,
+  checkFailedMessage,
+  interpretLatestRelease,
+  isNewerVersion,
+  resolveAutoUpdatePolicy,
+  type AutoUpdatePolicyResolution,
+  type PackagedUpdatePolicy
+} from './updateCheck'
 import { inspectMacCodeSignature } from './securityVault'
 
 const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
-const GITHUB_OWNER = 'qybaihe'
-const GITHUB_REPO = 'botark'
+const GITHUB_OWNER = FORK_GITHUB_OWNER
+const GITHUB_REPO = FORK_GITHUB_REPO
 const RELEASES_LATEST = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`
 const GITHUB_API_LATEST = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`
+const UPDATE_POLICY_FILE = 'update-policy.json'
 
 let started = false
 let configured: Promise<void> | undefined
@@ -28,19 +40,38 @@ interface UpdateCheck {
 let activeCheck: UpdateCheck | undefined
 const SIGNING_ERROR = /ShipIt|code signature|代码不含资源|did not pass validation/i
 
+function readPackagedUpdatePolicy(): PackagedUpdatePolicy | null {
+  try {
+    const policyPath = join(process.resourcesPath, UPDATE_POLICY_FILE)
+    if (!existsSync(policyPath)) return null
+    const parsed: unknown = JSON.parse(readFileSync(policyPath, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed as PackagedUpdatePolicy
+  } catch {
+    return null
+  }
+}
+
+function getUpdatePolicy(): AutoUpdatePolicyResolution {
+  return resolveAutoUpdatePolicy(process.env, readPackagedUpdatePolicy())
+}
+
 /**
  * ShipIt (Squirrel.Mac) requires a valid Developer ID Application signature on macOS.
  * Unsigned/ad-hoc builds fall back to opening the GitHub Release download page;
  * Developer ID signed + notarized builds support native Squirrel auto-install.
  * On Linux, only AppImage builds (which define `APPIMAGE`) support in-place updates;
  * `.deb` and other non-AppImage installs fall back to the release page.
+ * Isolated trial builds disable auto-update by default across all platforms.
  */
 async function canAutoInstall(): Promise<boolean> {
   if (!app.isPackaged) return false
+  const policy = getUpdatePolicy()
+  if (!policy.autoUpdateEnabled) return false
   const macCodeSigned = process.platform === 'darwin'
     ? (await inspectMacCodeSignature()).codeSigned
     : false
-  return canPlatformAutoInstall(process.platform, process.env, macCodeSigned)
+  return canPlatformAutoInstall(process.platform, process.env, macCodeSigned, policy.autoUpdateEnabled)
 }
 
 function hasAppUpdateConfig(): boolean {
@@ -172,6 +203,13 @@ async function configure(): Promise<void> {
 
 async function runCheck(attempt: UpdateCheck): Promise<void> {
   await configured
+  const policy = getUpdatePolicy()
+  if (!policy.autoUpdateEnabled) {
+    if (attempt.manual) {
+      broadcast({ type: 'error', message: ISOLATED_TRIAL_UPDATE_MESSAGE })
+    }
+    return
+  }
   if ((await canAutoInstall()) && hasAppUpdateConfig()) {
     nativeCheckInFlight = true
     try {
@@ -194,6 +232,13 @@ async function runCheck(attempt: UpdateCheck): Promise<void> {
 }
 
 function check(manual = false): Promise<void> {
+  const policy = getUpdatePolicy()
+  if (!policy.autoUpdateEnabled) {
+    if (manual) {
+      broadcast({ type: 'error', message: ISOLATED_TRIAL_UPDATE_MESSAGE })
+    }
+    return Promise.resolve()
+  }
   if (activeCheck) {
     if (manual && !activeCheck.manual) {
       activeCheck.manual = true
@@ -245,6 +290,10 @@ export function startAutoUpdater(): void {
   if (started) return
   started = true
   configured = configure()
+
+  if (!getUpdatePolicy().autoUpdateEnabled) {
+    return
+  }
 
   // Delay first background check so the window can load.
   setTimeout(() => {
