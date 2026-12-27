@@ -1079,6 +1079,34 @@ async fn rhea_736_cross_refs_zero_copy_attachments_deletion_and_viewer_isolation
     assert_eq!(st_ref_post, 201, "POS-04 post failed: {}", txt_ref_post);
     let post_json: Value = serde_json::from_str(&txt_ref_post).unwrap();
     assert_eq!(post_json["data"]["references"].as_array().unwrap().len(), 1);
+    let ref_post_msg_id = post_json["data"]["messageId"].as_str().unwrap().to_string();
+
+    // Verify GET /events projected `message.created` event retains `references`
+    let (st_dm_ev, _, txt_dm_ev) = h
+        .get_raw(
+            "/api/hub/v1/conversations/conv_synth_dm_alice/events?limit=50",
+            Some(&alice_tok),
+        )
+        .await;
+    assert_eq!(st_dm_ev, 200, "GET /events failed: {}", txt_dm_ev);
+    let dm_ev_json: Value = serde_json::from_str(&txt_dm_ev).unwrap();
+    let created_ev = dm_ev_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ev| {
+            ev["type"] == "message.created"
+                && ev["payload"]["messageId"].as_str() == Some(ref_post_msg_id.as_str())
+        })
+        .expect("message.created projected event must exist for ref message");
+    let ev_refs = created_ev["payload"]["references"]
+        .as_array()
+        .expect("projected message.created event MUST retain references");
+    assert_eq!(ev_refs.len(), 1);
+    assert_eq!(ev_refs[0]["sourceHubId"], "hub-alpha");
+    assert_eq!(ev_refs[0]["sourceConversationId"], "conv_synth_group_long");
+    assert_eq!(ev_refs[0]["sourceMessageId"], "msg_synth_0042");
+    assert_eq!(ev_refs[0]["sourceAttachmentIds"], json!([png_id, pdf_id]));
 
     // Verify ZERO encrypted blob copies were created!
     let blobs_after: HashSet<String> = h
@@ -1184,6 +1212,33 @@ async fn rhea_736_cross_refs_zero_copy_attachments_deletion_and_viewer_isolation
     let both_json: Value = serde_json::from_str(&txt_both).unwrap();
     assert_eq!(both_json["data"]["replyToMessageId"], "msg_synth_0042");
     assert_eq!(both_json["data"]["references"].as_array().unwrap().len(), 1);
+    let both_msg_id = both_json["data"]["messageId"].as_str().unwrap().to_string();
+
+    // Verify `message.created` projected event in group carries `references` before deletion
+    let (st_grp_ev_pre, _, txt_grp_ev_pre) = h
+        .get_raw(
+            "/api/hub/v1/conversations/conv_synth_group_long/events?limit=50",
+            Some(&alice_tok),
+        )
+        .await;
+    assert_eq!(st_grp_ev_pre, 200);
+    let grp_ev_pre: Value = serde_json::from_str(&txt_grp_ev_pre).unwrap();
+    let both_created_ev_pre = grp_ev_pre["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ev| {
+            ev["type"] == "message.created"
+                && ev["payload"]["messageId"].as_str() == Some(both_msg_id.as_str())
+        })
+        .expect("group message.created event must exist before delete");
+    assert_eq!(
+        both_created_ev_pre["payload"]["references"]
+            .as_array()
+            .expect("references present in projected event before delete")
+            .len(),
+        1
+    );
 
     // NEG-17: Group viewer isolation on cross-ref to Alice's private DM!
     // Writer Alice sees `resolved`, same-group non-DM-member Bob sees `unavailable / MESSAGE_UNAVAILABLE`.
@@ -1213,6 +1268,133 @@ async fn rhea_736_cross_refs_zero_copy_attachments_deletion_and_viewer_isolation
     assert!(!txt_br.contains("Synthetic Private DM"));
     assert!(!txt_br.contains("Synthetic private DM message"));
     assert!(!txt_br.contains("private-synthetic-notes.txt"));
+
+    // Delete the group message carrying cross-conversation `references` (pointing to Alice's private DM)
+    // and verify /context, /messages, /snapshot, and /events ALL scrub `references` completely.
+    let (st_del_both, txt_del_both) = h
+        .delete_json(
+            &format!(
+                "/api/hub/v1/conversations/conv_synth_group_long/messages/{}",
+                both_msg_id
+            ),
+            &alice_tok,
+            json!({ "reason": "retract_cross_ref" }),
+        )
+        .await;
+    assert_eq!(st_del_both, 200, "delete cross-ref message failed: {}", txt_del_both);
+    let del_both_json: Value = serde_json::from_str(&txt_del_both).unwrap();
+    assert_eq!(
+        del_both_json["data"]
+            .get("references")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0),
+        0,
+        "DELETE response hydrated message MUST not retain references"
+    );
+
+    // 1. /context must scrub references on deleted message
+    let (st_del_ctx, _, txt_del_ctx) = h
+        .get_raw(
+            &format!(
+                "/api/hub/v1/conversations/conv_synth_group_long/messages/{}/context",
+                both_msg_id
+            ),
+            Some(&bob_tok),
+        )
+        .await;
+    assert_eq!(st_del_ctx, 200);
+    let del_ctx_json: Value = serde_json::from_str(&txt_del_ctx).unwrap();
+    let ctx_deleted_ref_msg = del_ctx_json["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["messageId"].as_str() == Some(both_msg_id.as_str()))
+        .expect("deleted ref message present in /context");
+    assert_eq!(ctx_deleted_ref_msg["status"], "deleted");
+    assert_eq!(
+        ctx_deleted_ref_msg
+            .get("references")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0),
+        0,
+        "/context MUST scrub references on deleted message"
+    );
+
+    // 2. /messages pagination must scrub references on deleted message
+    let (st_del_pg, _, txt_del_pg) = h
+        .get_raw(
+            "/api/hub/v1/conversations/conv_synth_group_long/messages?limit=50",
+            Some(&bob_tok),
+        )
+        .await;
+    assert_eq!(st_del_pg, 200);
+    let del_pg_json: Value = serde_json::from_str(&txt_del_pg).unwrap();
+    let pg_deleted_ref_msg = del_pg_json["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["messageId"].as_str() == Some(both_msg_id.as_str()))
+        .expect("deleted ref message present in /messages");
+    assert_eq!(
+        pg_deleted_ref_msg
+            .get("references")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0),
+        0,
+        "/messages MUST scrub references on deleted message"
+    );
+
+    // 3. /snapshot must scrub references on deleted message
+    let (st_del_snap, _, txt_del_snap) = h
+        .get_raw(
+            "/api/hub/v1/conversations/conv_synth_group_long/snapshot",
+            Some(&bob_tok),
+        )
+        .await;
+    assert_eq!(st_del_snap, 200);
+    let del_snap_json: Value = serde_json::from_str(&txt_del_snap).unwrap();
+    let snap_deleted_ref_msg = del_snap_json["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["messageId"].as_str() == Some(both_msg_id.as_str()))
+        .expect("deleted ref message present in /snapshot");
+    assert_eq!(
+        snap_deleted_ref_msg
+            .get("references")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0),
+        0,
+        "/snapshot MUST scrub references on deleted message"
+    );
+
+    // 4. /events must scrub `references` from the original `message.created` event payload
+    let (st_del_ev, _, txt_del_ev) = h
+        .get_raw(
+            "/api/hub/v1/conversations/conv_synth_group_long/events?limit=50",
+            Some(&bob_tok),
+        )
+        .await;
+    assert_eq!(st_del_ev, 200);
+    let del_ev_json: Value = serde_json::from_str(&txt_del_ev).unwrap();
+    let ev_deleted_ref = del_ev_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ev| {
+            ev["type"] == "message.created"
+                && ev["payload"]["messageId"].as_str() == Some(both_msg_id.as_str())
+        })
+        .expect("original message.created event still present in /events");
+    assert!(
+        ev_deleted_ref["payload"].get("references").is_none(),
+        "/events MUST remove references from message.created payload after delete: {}",
+        ev_deleted_ref
+    );
 
     // POS-06 & NEG-07: Real HTTP DELETE of msg_synth_deleted_0150 shreds content & blob immediately!
     let (st_del, txt_del) = h

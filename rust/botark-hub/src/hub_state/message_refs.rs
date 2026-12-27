@@ -330,6 +330,7 @@ impl HubEngine {
             msg.text.clear();
             msg.revisions.clear();
             msg.attachments.clear();
+            msg.references.clear();
         }
         msg
     }

@@ -5180,7 +5180,11 @@ impl HubEngine {
             } else {
                 rec.attachments.clone()
             },
-            references: rec.references.clone(),
+            references: if rec.status == "deleted" {
+                Vec::new()
+            } else {
+                rec.references.clone()
+            },
         }
     }
 
@@ -5250,6 +5254,7 @@ impl HubEngine {
                 "mentions",
                 "routingReceipts",
                 "attachments",
+                "references",
             ],
             "message.edited" => &[
                 "messageId",
@@ -7129,10 +7134,21 @@ impl HubEngine {
             rec.deleted_at_ms = Some(now);
             rec.deleted_by = Some(ctx.actor_id.clone());
             rec.updated_at_ms = now;
+            rec.references.clear();
             rec.audit.last_event_id = event.event_id.clone();
             rec.audit.deleted_audit_reason = reason.map(String::from);
             rec.clone()
         };
+        for ev in &mut inner.event_log.events {
+            if ev.tenant_id == ctx.tenant_id
+                && ev.conversation_id == conversation_id
+                && ev.event_type == "message.created"
+                && ev.payload.get("messageId").and_then(|v| v.as_str())
+                    == Some(msg_id_owned.as_str())
+            {
+                ev.payload.remove("references");
+            }
+        }
 
         let hydrated = Self::hydrate_message(&inner, &rec_clone);
         Self::push_audit(
