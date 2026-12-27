@@ -23,12 +23,14 @@ import { Button } from '@/components/ui/Button'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
 import { formatBuildTimestamp, getClientWebBuildInfo } from '@/lib/webBuildUpdate'
-import { detectSameOriginServerUrl, normalizeServerUrl } from '@/services/hubClient'
+import { extractAuthErrorFromUnknown } from '@/services/hubAdminClient'
+import { detectSameOriginServerUrl, normalizeServerUrl, WEB_HUB_CLIENT_VERSION } from '@/services/hubClient'
 import {
   makeHubScopeKey,
   useHubConnectionStore,
   type HubServerProfile
 } from '@/store/hubConnectionStore'
+import { DynamicHubLoginForm } from './auth'
 import { UnifiedDeviceManager } from './UnifiedDeviceManager'
 
 export interface ServerConnectionPanelProps {
@@ -141,8 +143,6 @@ export function ServerConnectionPanel({
 
   const [pairingProfileId, setPairingProfileId] = useState<string | null>(null)
   const [authMode, setAuthMode] = useState<'password' | 'pairing'>('password')
-  const [authUsername, setAuthUsername] = useState('')
-  const [authPassword, setAuthPassword] = useState('')
   const [pairingToken, setPairingToken] = useState('')
   const [deviceName, setDeviceName] = useState('BotArk Web 浏览器')
   const [pairingError, setPairingError] = useState<string | null>(null)
@@ -173,7 +173,7 @@ export function ServerConnectionPanel({
     if (useHubConnectionStore.getState().profiles.length > 0) return
 
     let cancelled = false
-    void fetch(`${sameOriginUrl}/api/hub/v1/health?clientVersion=0.27.0`, {
+    void fetch(`${sameOriginUrl}/api/hub/v1/health?clientVersion=${encodeURIComponent(WEB_HUB_CLIENT_VERSION)}`, {
       method: 'GET',
       cache: 'no-store'
     })
@@ -244,29 +244,6 @@ export function ServerConnectionPanel({
     setDisplayName(profile.displayName)
     setEndpointUrl(profile.endpointUrl)
     setFormError(null)
-  }
-
-  const handleCompleteUserLogin = async (e: FormEvent, profileId: string) => {
-    e.preventDefault()
-    if (!authUsername.trim() || !authPassword) {
-      setPairingError('请输入 BotArk 用户名与密码')
-      return
-    }
-    setPairingBusy(true)
-    setPairingError(null)
-    const res = await loginWithPassword(profileId, {
-      username: authUsername.trim(),
-      password: authPassword,
-      deviceName: deviceName.trim() || 'BotArk Web 浏览器'
-    })
-    setPairingBusy(false)
-    if (!res.ok) {
-      setPairingError(res.error)
-      return
-    }
-    setAuthPassword('')
-    setPairingProfileId(null)
-    onConnected?.()
   }
 
   const handleCompletePairing = async (e: FormEvent, profileId: string) => {
@@ -698,64 +675,30 @@ export function ServerConnectionPanel({
                       </div>
 
                       {authMode === 'password' ? (
-                        <form
-                          onSubmit={(e) => void handleCompleteUserLogin(e, profile.id)}
-                          data-testid="user-login-form"
-                          className="space-y-2.5"
-                        >
-                          <div className="grid gap-2 sm:grid-cols-3">
-                            <input
-                              type="text"
-                              autoComplete="username"
-                              value={authUsername}
-                              onChange={(e) => setAuthUsername(e.target.value)}
-                              placeholder="BotArk 用户名（如 lab_tester）"
-                              data-testid="auth-username-input"
-                              className="h-9 rounded-lg border border-line bg-main px-2.5 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent-500"
-                            />
-                            <input
-                              type="password"
-                              autoComplete="current-password"
-                              value={authPassword}
-                              onChange={(e) => setAuthPassword(e.target.value)}
-                              placeholder="登录密码"
-                              data-testid="auth-password-input"
-                              className="h-9 rounded-lg border border-line bg-main px-2.5 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent-500"
-                            />
-                            <input
-                              type="text"
-                              value={deviceName}
-                              onChange={(e) => setDeviceName(e.target.value)}
-                              placeholder="设备名称（如 Chrome Web）"
-                              data-testid="auth-device-name-input"
-                              className="h-9 rounded-lg border border-line bg-main px-2.5 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent-500"
-                            />
-                          </div>
-                          {pairingError && (
-                            <p role="alert" data-testid="auth-form-error" className="text-[12px] text-status-error-ink">
-                              {pairingError}
-                            </p>
-                          )}
-                          <div className="flex items-center justify-end gap-2">
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="secondary"
-                              onClick={() => setPairingProfileId(null)}
-                            >
-                              取消
-                            </Button>
-                            <Button
-                              type="submit"
-                              size="sm"
-                              disabled={pairingBusy}
-                              data-testid="submit-user-login-btn"
-                            >
-                              <LogIn className="size-3.5" aria-hidden />
-                              {pairingBusy ? '登录中…' : '登录并连接'}
-                            </Button>
-                          </div>
-                        </form>
+                        <DynamicHubLoginForm
+                          compact
+                          endpointUrl={profile.endpointUrl}
+                          clockOffsetMs={profile.clockOffsetMs}
+                          serverDisplayName={profile.displayName}
+                          defaultDeviceName={deviceName}
+                          onSubmitCredentials={async ({ identifier, password, deviceName: nextDevice }) => {
+                            const res = await loginWithPassword(profile.id, {
+                              username: identifier,
+                              password,
+                              deviceName: nextDevice
+                            })
+                            if (!res.ok) {
+                              const { rawCode } = extractAuthErrorFromUnknown(res)
+                              return { ok: false, error: res.error, code: rawCode }
+                            }
+                            return { ok: true }
+                          }}
+                          onAuthenticated={() => {
+                            setPairingProfileId(null)
+                            onConnected?.()
+                          }}
+                          onCancel={() => setPairingProfileId(null)}
+                        />
                       ) : (
                         <form
                           onSubmit={(e) => void handleCompletePairing(e, profile.id)}

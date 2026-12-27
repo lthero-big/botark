@@ -70,7 +70,24 @@ pub struct HubUserRecord {
     pub tenant_id: String,
     pub account_id: String,
     pub role: String,
-    pub password_hash: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: bool,
+    #[serde(default)]
+    pub must_change_password: bool,
+    #[serde(default = "active_status")]
+    pub status: String,
+    #[serde(default)]
+    pub password_hash: Option<String>,
+    #[serde(default)]
+    pub password_updated_at_ms: Option<i64>,
+    #[serde(default)]
+    pub disabled_at_ms: Option<i64>,
+    #[serde(default)]
+    pub disabled_by: Option<String>,
+    #[serde(default = "initial_version")]
+    pub token_version: u64,
     pub disabled: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -87,6 +104,14 @@ pub struct HubUserView {
     pub tenant_id: String,
     pub account_id: String,
     pub role: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: bool,
+    #[serde(default)]
+    pub must_change_password: bool,
+    #[serde(default = "active_status")]
+    pub status: String,
     pub disabled: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -103,6 +128,10 @@ impl From<&HubUserRecord> for HubUserView {
             tenant_id: r.tenant_id.clone(),
             account_id: r.account_id.clone(),
             role: r.role.clone(),
+            email: r.email.clone(),
+            email_verified: r.email_verified,
+            status: r.status.clone(),
+            must_change_password: r.must_change_password,
             disabled: r.disabled,
             created_at_ms: r.created_at_ms,
             updated_at_ms: r.updated_at_ms,
@@ -121,6 +150,13 @@ pub struct PersistedNonceEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserAuthStateSnapshot {
+    #[serde(default)]
+    pub invites: Vec<InviteRecord>,
+    #[serde(default)]
+    pub bootstrap: Option<BootstrapChallengeRecord>,
+    #[serde(default)]
+    pub registration_policy: RegistrationPolicy,
+
     pub schema_version: u32,
     #[serde(default)]
     pub users: Vec<HubUserRecord>,
@@ -131,7 +167,10 @@ pub struct UserAuthStateSnapshot {
 impl Default for UserAuthStateSnapshot {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
+            invites: vec![],
+            bootstrap: None,
+            registration_policy: RegistrationPolicy::default(),
             users: Vec::new(),
             seen_nonces: Vec::new(),
         }
@@ -200,6 +239,11 @@ pub enum RefreshTransport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceGrantRecord {
+    #[serde(default)]
+    pub user_token_version: u64,
+    #[serde(default)]
+    pub auth_method: Option<String>,
+
     pub device_id: String,
     pub tenant_id: String,
     pub account_id: String,
@@ -371,6 +415,8 @@ pub struct BoundCursorPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedPairingChallenge {
+    #[serde(default)]
+    pub user_token_version: u64,
     pub challenge_id: String,
     pub tenant_id: String,
     pub account_id: String,
@@ -461,6 +507,9 @@ pub struct PersistedIdempotencyEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecurityAuditEntry {
+    #[serde(default)]
+    pub target_user_id: Option<String>,
+
     pub audit_id: String,
     pub at_ms: i64,
     pub action: String,
@@ -2448,4 +2497,42 @@ pub struct ClosedPlatformCollabCapability<'a> {
     pub ui_badge_mode: &'static str,
     pub caller_support: Value,
     pub target_support: Value,
+}
+
+fn initial_version() -> u64 {
+    1
+}
+fn active_status() -> String {
+    "active".into()
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationPolicy {
+    Closed,
+    #[default]
+    InviteOnly,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteRecord {
+    pub invite_id: String,
+    pub tenant_id: String,
+    pub token_hash: String,
+    pub role: String,
+    pub target_email: Option<String>,
+    pub max_uses: u64,
+    pub uses: u64,
+    pub expires_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+    pub revoked_by: Option<String>,
+    pub created_by: String,
+    pub created_at_ms: i64,
+    pub note: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapChallengeRecord {
+    pub token_hash: String,
+    pub expires_at_ms: i64,
+    pub failures: u8,
 }

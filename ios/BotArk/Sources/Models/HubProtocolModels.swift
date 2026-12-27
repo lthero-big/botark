@@ -4,7 +4,7 @@ import Foundation
 
 public enum HubProtocolConstants {
     public static let protocolVersion = "hub-protocol/1.0"
-    public static let clientVersion = "0.27.0"
+    public static let clientVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.27.1"
     public static let workspaceCapability = "workspace-contacts/1"
     public static let globalConfigConversationId = "__hub__"
     public static let maxClockSkewMs: Int64 = 60_000

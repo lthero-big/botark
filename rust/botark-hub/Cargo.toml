@@ -1,6 +1,6 @@
 [package]
 name = "botark-hub"
-version = "0.27.0"
+version = "0.27.1"
 edition = "2021"
 description = "BotArk Standalone Rust Hub Core Server (Tokio + Axum) with AES-256-GCM / HKDF TZ2B encrypted storage, unified auth/device governance, event log, WS push, 14-platform cloud connectors, and autonomous parallel delegation."
 license = "MIT"

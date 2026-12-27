@@ -300,9 +300,9 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
       expect(preloadSource).toContain(token)
     }
 
-    // Phase 1 version gate: keep package.json at 0.27.0 until unified 0.27.1 release PR
+    // Isolated trial 0.27.1 version gate (PR-B)
     const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as { version: string }
-    expect(pkg.version).toBe('0.27.0')
+    expect(pkg.version).toBe('0.27.1')
 
     // Electron Vite config injects __BOTARK_APP_VERSION__ & __BOTARK_BUILD_COMMIT__
     const electronViteCfg = readFileSync(resolve('electron.vite.config.ts'), 'utf8')

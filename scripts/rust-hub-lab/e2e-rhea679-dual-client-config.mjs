@@ -388,10 +388,17 @@ async function main() {
     }).then((r) => r.json())
     const tokA = loginA.accessToken
 
+    const invite = await fetch(`${hubUrl}/api/hub/v1/admin/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokA}`, ...replayHeaders() },
+      body: JSON.stringify({ maxUses: 1 })
+    })
+    assert.equal(invite.status, 201)
+    const { inviteToken } = await invite.json()
     const regC = await fetch(`${hubUrl}/api/hub/v1/auth/register`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bootstrapToken}`, ...replayHeaders() },
-      body: JSON.stringify({ username: userC, password: passC, displayName: 'User C', tenantId: 'default', accountId: 'acct_rhea679_c' })
+      headers: { 'Content-Type': 'application/json', ...replayHeaders() },
+      body: JSON.stringify({ username: userC, password: passC, displayName: 'User C', inviteToken })
     })
     assert.equal(regC.status, 201)
     const loginC = await fetch(`${hubUrl}/api/hub/v1/auth/login`, {

@@ -21,6 +21,7 @@ export interface SensitiveContentCheck {
 
 export type ReadingFontSize = 'compact' | 'comfortable' | 'large'
 export type ReadingWidth = 'standard' | 'wide' | 'full'
+export type LongMessageAlignment = 'left' | 'center'
 export type ConversationCollapseMode = 'inherit' | 'always_expand' | 'auto_collapse'
 export type MessageExpandOverride = 'expanded' | 'collapsed'
 
@@ -31,6 +32,8 @@ export interface GlobalReadingPrefs {
   autoCollapseThreshold: number
   fontSize: ReadingFontSize
   readingWidth: ReadingWidth
+  /** Default 'left': bot long-form cards align left with standard bot messages; user may opt into 'center'. */
+  longMessageAlignment: LongMessageAlignment
   showInlineToc: boolean
 }
 
@@ -46,7 +49,12 @@ export const DEFAULT_GLOBAL_READING_PREFS: GlobalReadingPrefs = {
   autoCollapseThreshold: 2400,
   fontSize: 'comfortable',
   readingWidth: 'standard',
+  longMessageAlignment: 'left',
   showInlineToc: true
+}
+
+export function resolveLongMessageAlignment(value: unknown): LongMessageAlignment {
+  return value === 'center' ? 'center' : 'left'
 }
 
 export const AUTO_COLLAPSE_THRESHOLD_PRESETS = [1200, 2400, 4000, 8000] as const
@@ -215,6 +223,7 @@ export interface LongMessageDisplayResolution {
   readonly canCollapse: boolean
   readonly effectiveFontSize: ReadingFontSize
   readonly effectiveReadingWidth: ReadingWidth
+  readonly effectiveAlignment: LongMessageAlignment
   readonly effectiveThreshold: number
 }
 
@@ -229,6 +238,7 @@ export function resolveLongMessageDisplayState(input: {
   const sensitive = detectSensitiveContent(text)
   const effectiveFontSize = conversationPref?.fontSize ?? globalPrefs.fontSize
   const effectiveReadingWidth = conversationPref?.readingWidth ?? globalPrefs.readingWidth
+  const effectiveAlignment = resolveLongMessageAlignment(globalPrefs.longMessageAlignment)
   const effectiveThreshold = Math.max(
     400,
     conversationPref?.threshold ?? globalPrefs.autoCollapseThreshold
@@ -244,6 +254,7 @@ export function resolveLongMessageDisplayState(input: {
       canCollapse,
       effectiveFontSize,
       effectiveReadingWidth,
+      effectiveAlignment,
       effectiveThreshold
     }
   }
@@ -255,6 +266,7 @@ export function resolveLongMessageDisplayState(input: {
       canCollapse,
       effectiveFontSize,
       effectiveReadingWidth,
+      effectiveAlignment,
       effectiveThreshold
     }
   }
@@ -268,6 +280,7 @@ export function resolveLongMessageDisplayState(input: {
       canCollapse: true,
       effectiveFontSize,
       effectiveReadingWidth,
+      effectiveAlignment,
       effectiveThreshold
     }
   }
@@ -281,6 +294,7 @@ export function resolveLongMessageDisplayState(input: {
       canCollapse,
       effectiveFontSize,
       effectiveReadingWidth,
+      effectiveAlignment,
       effectiveThreshold
     }
   }
@@ -294,6 +308,7 @@ export function resolveLongMessageDisplayState(input: {
       canCollapse,
       effectiveFontSize,
       effectiveReadingWidth,
+      effectiveAlignment,
       effectiveThreshold
     }
   }
@@ -306,6 +321,7 @@ export function resolveLongMessageDisplayState(input: {
       canCollapse,
       effectiveFontSize,
       effectiveReadingWidth,
+      effectiveAlignment,
       effectiveThreshold
     }
   }
@@ -322,6 +338,7 @@ export function resolveLongMessageDisplayState(input: {
       canCollapse,
       effectiveFontSize,
       effectiveReadingWidth,
+      effectiveAlignment,
       effectiveThreshold
     }
   }
@@ -334,6 +351,7 @@ export function resolveLongMessageDisplayState(input: {
     canCollapse,
     effectiveFontSize,
     effectiveReadingWidth,
+    effectiveAlignment,
     effectiveThreshold
   }
 }
