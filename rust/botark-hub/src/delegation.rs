@@ -730,14 +730,28 @@ impl DelegationEngine {
             ))[..24]
         );
 
+        let auth_attachment_ids = input.authorized_attachment_ids.clone().unwrap_or_default();
+        let auth_artifact_ids = input.authorized_artifact_ids.clone().unwrap_or_default();
+
         // Anti-loop & hop budget checks against persisted trace
         let caller_id_str = caller_key_opt
             .clone()
             .unwrap_or_else(|| ctx.actor_id.clone());
-        let task_fp = sha256_hex(&format!(
-            "{}|{}|{}|{}|{}",
-            ctx.tenant_id, ctx.account_id, caller_id_str, target_key, minimal_prompt
-        ));
+        let task_fp = if auth_attachment_ids.is_empty() && auth_artifact_ids.is_empty() {
+            sha256_hex(&format!(
+                "{}|{}|{}|{}|{}",
+                ctx.tenant_id, ctx.account_id, caller_id_str, target_key, minimal_prompt
+            ))
+        } else {
+            let (_, media_fp) = crate::models::compute_collab_media_selection_fingerprint(
+                &auth_attachment_ids,
+                &auth_artifact_ids,
+            )?;
+            sha256_hex(&format!(
+                "{}|{}|{}|{}|{}|m:{}",
+                ctx.tenant_id, ctx.account_id, caller_id_str, target_key, minimal_prompt, media_fp
+            ))
+        };
         let scoped_idem_key = format!(
             "{}:{}:{}:{}",
             ctx.tenant_id,
@@ -1045,6 +1059,33 @@ impl DelegationEngine {
             }
         };
 
+        // RHEA-735 P1: Resolve explicitly authorized attachments/artifacts for cloud controlled
+        // delegations via the 8-layer fail-closed zero-copy pipeline & validate provider media
+        // capabilities BEFORE upstream invocation (never silently drop attachments!).
+        let resolved_media = if !auth_attachment_ids.is_empty() || !auth_artifact_ids.is_empty() {
+            let media = hub
+                .resolve_collab_attachments_for_run(
+                    ctx,
+                    &input.source_conversation_id,
+                    &auth_attachment_ids,
+                    &auth_artifact_ids,
+                    false,
+                )
+                .await?;
+            crate::connectors::validate_provider_collab_attachments(
+                &input.target_route.provider_id,
+                &media.connector_inputs,
+            )?;
+            media
+        } else {
+            crate::hub_state::ResolvedCollabMedia {
+                connector_inputs: Vec::new(),
+                summaries: Vec::new(),
+                digest_bindings: Vec::new(),
+                total_bytes: 0,
+            }
+        };
+
         let (output_text, attribution_name) = if let Some(conn) = active_conn {
             let is_cross = input.target_route.account_id != ctx.account_id;
             let (view, cfg, secret, sensitive) = {
@@ -1062,15 +1103,36 @@ impl DelegationEngine {
                     },
                 )?
             };
-            let reply = invoke_connector_upstream(
-                &view.provider_id,
-                &cfg,
-                &secret,
-                &minimal_prompt,
-                hub.config.allow_loopback_connectors,
-                30_000,
-            )
-            .await?;
+            let reply = if !resolved_media.connector_inputs.is_empty() {
+                let outcome = invoke_connector_upstream_collab(
+                    &view.provider_id,
+                    &cfg,
+                    &secret,
+                    None,
+                    &minimal_prompt,
+                    &[],
+                    &resolved_media.connector_inputs,
+                    None,
+                    hub.config.allow_loopback_connectors,
+                    30_000,
+                )
+                .await?;
+                if outcome.text.trim().is_empty() && !outcome.output_artifacts.is_empty() {
+                    format!("[已生成 {} 个安全回传产物]", outcome.output_artifacts.len())
+                } else {
+                    outcome.text
+                }
+            } else {
+                invoke_connector_upstream(
+                    &view.provider_id,
+                    &cfg,
+                    &secret,
+                    &minimal_prompt,
+                    hub.config.allow_loopback_connectors,
+                    30_000,
+                )
+                .await?
+            };
             for s in &sensitive {
                 if !s.is_empty() && reply.contains(s) {
                     return Err(HubError::new(
@@ -1123,6 +1185,12 @@ impl DelegationEngine {
             author_display_name: attribution_name.clone(),
             author_route: input.target_route.clone(),
         };
+        let fwd_att_count = resolved_media.summaries.len();
+        let media_delivery_status = if fwd_att_count > 0 {
+            CollabMediaDeliveryStatus::Forwarded
+        } else {
+            CollabMediaDeliveryStatus::None
+        };
         let (reply_msg, _, _) = hub.post_bot_message(
             ctx,
             &input.source_conversation_id,
@@ -1136,6 +1204,8 @@ impl DelegationEngine {
                 "targetAccountId": input.target_route.account_id,
                 "targetBotId": input.target_route.bot_id,
                 "auditId": audit_id,
+                "forwardedAttachmentCount": fwd_att_count,
+                "mediaDeliveryStatus": media_delivery_status.as_str(),
                 "status": "completed"
             })),
             None,
@@ -1157,6 +1227,10 @@ impl DelegationEngine {
             "transmittedBytes": transmitted_bytes,
             "droppedExcerptCount": dropped_excerpt_count,
             "redactedSecretCount": redacted_count,
+            "forwardedAttachmentCount": fwd_att_count,
+            "forwardedAttachments": resolved_media.summaries,
+            "mediaDeliveryStatus": media_delivery_status.as_str(),
+            "zeroCopyBlobReused": fwd_att_count > 0,
             "auditId": audit_id
         });
 

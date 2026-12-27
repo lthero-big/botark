@@ -1303,6 +1303,75 @@ async fn rhea_735_multi_image_pdf_audio_openai_compat_and_group_minimal_sharing(
     .await;
     assert_eq!(st_hwav, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert_eq!(v_hwav["error"]["code"].as_str(), Some("PROVIDER_UNSUPPORTED_ATTACHMENT"));
+
+    // RHEA-735 P1 regression: `POST /api/hub/v1/delegations` cloud path MUST forward authorized
+    // attachments (zero blob copy) AND fail-closed 415 when target provider does not support the MIME!
+    let blobs_before_del: HashSet<String> =
+        hub.storage.list_attachment_blob_ids().unwrap().into_iter().collect();
+    gemini_reqs.lock().unwrap().clear();
+    let (st_del_ok, v_del_ok) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/delegations", base_url),
+        Some(&token),
+        &replay_headers(),
+        json!({
+            "sourceConversationId": conv_id,
+            "targetRoute": route_b,
+            "instruction": "直接通过 /delegations 分析这张双色图",
+            "authorizedAttachmentIds": [att_bi],
+            "requestId": "del_cloud_img_pos_1"
+        }),
+    )
+    .await;
+    assert_eq!(st_del_ok, StatusCode::CREATED, "POST /delegations cloud multimodal failed: {}", v_del_ok);
+    assert_eq!(v_del_ok["forwardedAttachmentCount"].as_u64(), Some(1));
+    assert_eq!(v_del_ok["mediaDeliveryStatus"].as_str(), Some("forwarded"));
+    assert_eq!(v_del_ok["zeroCopyBlobReused"].as_bool(), Some(true));
+    {
+        let greqs = gemini_reqs.lock().unwrap();
+        assert_eq!(greqs.len(), 1, "Gemini B must receive the controlled delegation call");
+        let parts_del = extract_gemini_inline_data_parts(&greqs[0]);
+        assert_eq!(parts_del.len(), 1, "POST /delegations must forward raw inlineData PNG");
+        assert_eq!(parts_del[0].0, "image/png");
+        assert_eq!(parts_del[0].1, BASE64_STD.encode(&bicolor));
+    }
+    let blobs_after_del: HashSet<String> =
+        hub.storage.list_attachment_blob_ids().unwrap().into_iter().collect();
+    assert_eq!(
+        blobs_after_del, blobs_before_del,
+        "POST /delegations cloud multimodal must NEVER duplicate persisted blobs"
+    );
+
+    let qwen_before_del = qwen_reqs.lock().unwrap().len();
+    let (st_del_unsup, v_del_unsup) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/delegations", base_url),
+        Some(&token),
+        &replay_headers(),
+        json!({
+            "sourceConversationId": conv_id,
+            "targetRoute": route_qwen,
+            "instruction": "尝试向 Qwen 传 PDF",
+            "authorizedAttachmentIds": [att_pdf],
+            "requestId": "del_cloud_pdf_neg_1"
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_del_unsup,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "POST /delegations cloud PDF to Qwen must fail-closed 415 (never silently dropped): {}",
+        v_del_unsup
+    );
+    assert_eq!(
+        v_del_unsup["error"]["code"].as_str(),
+        Some("PROVIDER_UNSUPPORTED_ATTACHMENT")
+    );
+    assert_eq!(
+        qwen_reqs.lock().unwrap().len(),
+        qwen_before_del,
+        "Qwen upstream must NOT be invoked when PDF attachment is unsupported"
+    );
 }
 
 // ============================================================================
@@ -1616,8 +1685,40 @@ async fn rhea_735_local_relay_media_gate_scoped_grants_and_lifecycle_negatives()
     assert_eq!(run_obj["forwardedAttachments"][0]["deliveryMode"].as_str(), Some("scoped_relay_grant"));
     assert_eq!(run_obj["outputArtifactCount"].as_u64(), Some(1));
 
-    // neg_18.2 (expired -> 410), neg_18.3 (cancelled -> 403), neg_18.4 (permission revoked -> 403), neg_18.5 (shredded -> 404)!
+    // neg_18.2 (expired -> 410), neg_18.3 (cancelled -> 403), neg_18.5 (REAL HTTP DELETE -> 404), neg_18.4 (permission revoked -> 403)!
+    // Also exercise concurrent heartbeat + grant fetch to verify zero AB-BA lock-order deadlock (P0 fix).
     for case in ["expire", "cancel", "shred", "revoke"] {
+        // Use a dedicated uploaded attachment + bound message for "shred" so we test the REAL
+        // `DELETE /api/hub/v1/conversations/{conv}/messages/{msg_id}` HTTP endpoint without
+        // mutating Hub memory directly or disturbing the subsequent "revoke" sub-case!
+        let (case_msg_id, case_att_id) = if case == "shred" {
+            let (st_u, u_shred) = upload_attachment(
+                &client,
+                &base_url,
+                &token,
+                &conv_id,
+                "bicolor-shred.png",
+                "image/png",
+                &bicolor,
+            )
+            .await;
+            assert_eq!(st_u, StatusCode::CREATED);
+            let a_s = u_shred["attachment"]["attachmentId"].as_str().unwrap().to_string();
+            let (st_m, m_shred) = post_json(
+                &client,
+                &format!("{}/api/hub/v1/conversations/{}/messages", base_url, conv_id),
+                Some(&token),
+                &replay_headers(),
+                json!({ "text": "待真实删除的源消息", "attachmentIds": [a_s] }),
+            )
+            .await;
+            assert_eq!(st_m, StatusCode::CREATED);
+            let m_s = m_shred["data"]["messageId"].as_str().unwrap().to_string();
+            (m_s, a_s)
+        } else {
+            (msg_id.clone(), att_id.clone())
+        };
+
         let (_, r2) = post_json(
             &client,
             &format!("{}/api/hub/v1/delegations/autonomous-friend-dm", base_url),
@@ -1625,11 +1726,11 @@ async fn rhea_735_local_relay_media_gate_scoped_grants_and_lifecycle_negatives()
             &replay_headers(),
             json!({
                 "sourceConversationId": conv_id,
-                "sourceMessageId": msg_id,
+                "sourceMessageId": case_msg_id,
                 "callerRoute": route_a,
                 "userPrompt": format!("grant lifecycle {}", case),
                 "explicitTargetRoutes": [muse_route],
-                "authorizedAttachmentIds": [att_id],
+                "authorizedAttachmentIds": [case_att_id],
                 "idempotencyKey": format!("idem_relay_neg18_{}", case),
                 "asyncMode": true
             }),
@@ -1665,14 +1766,24 @@ async fn rhea_735_local_relay_media_gate_scoped_grants_and_lifecycle_negatives()
                 (StatusCode::FORBIDDEN, "RELAY_GRANT_INVALID")
             }
             "shred" => {
-                // Simulate source attachment shredded before relay node fetches grant -> 404 ATTACHMENT_SHREDDED
-                {
-                    let mut inner = hub.inner.write().unwrap();
-                    if let Some(a) = inner.event_log.attachments.iter_mut().find(|a| a.attachment_id == att_id) {
-                        a.status = Some("shredded".into());
-                    }
-                    let _ = hub.storage.delete_attachment_blob(&att_id);
-                }
+                // REAL HTTP DELETE on source message -> must physically shred blob & cause
+                // relay grant fetch to return 404 ATTACHMENT_SHREDDED (NOT 403 RELAY_GRANT_INVALID)!
+                let del_resp = client
+                    .delete(format!(
+                        "{}/api/hub/v1/conversations/{}/messages/{}",
+                        base_url, conv_id, case_msg_id
+                    ))
+                    .bearer_auth(&token)
+                    .header("X-Hub-Timestamp", now_ms().to_string())
+                    .header("X-Hub-Nonce", format!("r735_del_{}", random_hex(8)))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(del_resp.status(), StatusCode::OK, "REAL DELETE source message must succeed");
+                assert!(
+                    !hub.storage.list_attachment_blob_ids().unwrap().contains(&case_att_id),
+                    "REAL DELETE must physically shred the encrypted attachment blob"
+                );
                 (StatusCode::NOT_FOUND, "ATTACHMENT_SHREDDED")
             }
             _ => {
@@ -1687,16 +1798,34 @@ async fn rhea_735_local_relay_media_gate_scoped_grants_and_lifecycle_negatives()
             }
         };
 
-        let resp = client
+        // Run grant fetch concurrently with a relay heartbeat to verify zero AB-BA lock-order deadlock
+        let hb_url = format!(
+            "{}/api/hub/v1/nodes/node_mac_01/collab-jobs/{}/heartbeat",
+            base_url, l2
+        );
+        let hb_headers = replay_headers();
+        let hb_fut = post_json(
+            &client,
+            &hb_url,
+            Some(&token),
+            &hb_headers,
+            json!({ "phase": "dispatching" }),
+        );
+        let fetch_fut = client
             .get(format!(
                 "{}/api/hub/v1/nodes/node_mac_01/collab-jobs/{}/attachments/{}",
-                base_url, l2, att_id
+                base_url, l2, case_att_id
             ))
             .bearer_auth(&token)
             .header("X-BotArk-Relay-Grant", &g2)
-            .send()
-            .await
-            .unwrap();
+            .send();
+        let (_hb_res, fetch_res) = tokio::time::timeout(
+            Duration::from_secs(5),
+            async { tokio::join!(hb_fut, fetch_fut) },
+        )
+        .await
+        .expect("Concurrent relay heartbeat + grant fetch must NEVER deadlock");
+        let resp = fetch_res.unwrap();
         assert_eq!(resp.status(), expected_status, "neg_18 case {} status mismatch", case);
         let rv: Value = resp.json().await.unwrap();
         assert_eq!(rv["error"]["code"].as_str(), Some(expected_code));
@@ -1722,17 +1851,33 @@ async fn rhea_735_local_relay_media_gate_scoped_grants_and_lifecycle_negatives()
         )
         .await;
         tokio::time::sleep(Duration::from_millis(120)).await;
-
-        // Restore source attachment after "shred" sub-case so "revoke" sub-case can test revocation cleanly
-        if case == "shred" {
-            let aad = build_attachment_aad("default", &conv_id, &att_id);
-            hub.storage.put_attachment_blob(&att_id, &aad, &bicolor).unwrap();
-            let mut inner = hub.inner.write().unwrap();
-            if let Some(a) = inner.event_log.attachments.iter_mut().find(|a| a.attachment_id == att_id) {
-                a.status = Some("bound".into());
-            }
-        }
     }
+
+    // Verify `relay.grant_denied` audit events were recorded for live denials (shred + revoke/cancel + expire)
+    let (st_aud, aud_v) = get_json(&client, &format!("{}/api/hub/v1/audit?limit=100", base_url), &token).await;
+    assert_eq!(st_aud, StatusCode::OK);
+    let grant_denied_reasons: HashSet<String> = aud_v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"].as_str() == Some("relay.grant_denied"))
+        .filter_map(|e| e["reasonCode"].as_str().map(String::from))
+        .collect();
+    assert!(
+        grant_denied_reasons.contains("ATTACHMENT_SHREDDED"),
+        "Audit must record relay.grant_denied(ATTACHMENT_SHREDDED): {:?}",
+        grant_denied_reasons
+    );
+    assert!(
+        grant_denied_reasons.contains("RELAY_GRANT_INVALID"),
+        "Audit must record relay.grant_denied(RELAY_GRANT_INVALID): {:?}",
+        grant_denied_reasons
+    );
+    assert!(
+        grant_denied_reasons.contains("RELAY_GRANT_EXPIRED"),
+        "Audit must record relay.grant_denied(RELAY_GRANT_EXPIRED): {:?}",
+        grant_denied_reasons
+    );
 }
 
 // ============================================================================

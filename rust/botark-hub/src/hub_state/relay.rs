@@ -26,6 +26,7 @@ pub(crate) struct RelayAttachmentGrant {
     pub max_fetches: u32,
     pub fetch_count: u32,
     pub invalidated: bool,
+    pub source_shredded: bool,
 }
 
 pub(super) struct Job {
@@ -101,6 +102,7 @@ impl HubEngine {
             if g.tenant_id == tenant_id
                 && attachment_ids.iter().any(|id| id == &g.attachment_id)
             {
+                g.source_shredded = true;
                 g.invalidated = true;
             }
         }
@@ -464,6 +466,7 @@ impl HubEngine {
                         max_fetches: 1,
                         fetch_count: 0,
                         invalidated: false,
+                        source_shredded: false,
                     };
                     grant_views.push(json!({
                         "grantId": grant.grant_id,
@@ -534,8 +537,7 @@ impl HubEngine {
             g.clone()
         };
 
-        if grant.invalidated
-            || grant.tenant_id != ctx.tenant_id
+        if grant.tenant_id != ctx.tenant_id
             || grant.device_id != ctx.device_id
             || grant.node_id != nid
             || grant.lease_id != lease
@@ -543,7 +545,7 @@ impl HubEngine {
         {
             return Err(deny_grant(
                 "RELAY_GRANT_INVALID",
-                "Relay attachment grant does not match active lease or was invalidated",
+                "Relay attachment grant does not match active lease",
                 StatusCode::FORBIDDEN,
             ));
         }
@@ -562,6 +564,20 @@ impl HubEngine {
                 StatusCode::FORBIDDEN,
             ));
         }
+        if grant.source_shredded {
+            return Err(deny_grant(
+                "ATTACHMENT_SHREDDED",
+                "Source attachment was deleted or shredded",
+                StatusCode::NOT_FOUND,
+            ));
+        }
+        if grant.invalidated {
+            return Err(deny_grant(
+                "RELAY_GRANT_INVALID",
+                "Relay attachment grant was invalidated by cancel or revocation",
+                StatusCode::FORBIDDEN,
+            ));
+        }
         if now > grant.expires_at_ms {
             return Err(deny_grant(
                 "RELAY_GRANT_EXPIRED",
@@ -577,8 +593,10 @@ impl HubEngine {
             ));
         }
 
-        // Check live job lease expiry
-        {
+        // Check live job lease expiry AND extract `source_ctx` while holding `self.relay.lock()`,
+        // then release `jobs` BEFORE acquiring `self.inner` (strictly preserves `relay -> inner`
+        // lock ordering and prevents any AB-BA deadlock).
+        let source_ctx: RequestContext = {
             let jobs = self.relay.lock().unwrap();
             match jobs.get(&grant.run_id) {
                 Some(j) if j.payload["leaseId"].as_str() == Some(lease) => {
@@ -594,6 +612,7 @@ impl HubEngine {
                             StatusCode::GONE,
                         ));
                     }
+                    j.source.clone()
                 }
                 _ => {
                     drop(jobs);
@@ -604,132 +623,136 @@ impl HubEngine {
                     ));
                 }
             }
-        }
+        };
 
-        // Live state verification: node online, run active & not cancelled, permission intact, source attachment not shredded
-        let (att_rec, legacy_slot) = {
+        // Live state verification under `self.inner.read()` ONLY (never locks `self.relay` or
+        // `self.relay_attachment_grants`). Any denial returns out of this block first so the read
+        // lock is dropped before `deny_grant` writes the `relay.grant_denied` audit entry.
+        let live_res: Result<(HubAttachmentRecord, Option<String>), (&'static str, &'static str, StatusCode)> = {
             let inner = self.inner.read().unwrap();
-            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)
-                .map_err(|_| {
-                    HubError::new(
-                        "RELAY_GRANT_INVALID",
-                        "Node device is no longer active",
-                        StatusCode::FORBIDDEN,
-                    )
-                })?;
-            if node.status != "online"
+            if Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)
+                .is_err()
+            {
+                Err((
+                    "RELAY_GRANT_INVALID",
+                    "Node device is no longer active",
+                    StatusCode::FORBIDDEN,
+                ))
+            } else if node.status != "online"
                 || now - node.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS
                 || !node.exposed_bot_keys.contains(&grant.target_route_key)
             {
-                return Err(HubError::new(
+                Err((
                     "RELAY_GRANT_INVALID",
                     "Relay node is offline or no longer exposes target bot",
                     StatusCode::FORBIDDEN,
-                ));
-            }
-            let Some(run) = inner
-                .event_log
-                .collab_runs
-                .iter()
-                .find(|r| r.tenant_id == ctx.tenant_id && r.run_id == grant.run_id)
-            else {
-                return Err(HubError::new(
-                    "RELAY_GRANT_INVALID",
-                    "Collab run not found",
-                    StatusCode::FORBIDDEN,
-                ));
-            };
-            let cancel_requested = inner
-                .event_log
-                .collab_run_internals
-                .get(&grant.run_id)
-                .is_some_and(|m| m.cancel_requested);
-            if run.state.is_terminal() || cancel_requested {
-                return Err(HubError::new(
-                    "RELAY_GRANT_INVALID",
-                    "Collab run was cancelled, revoked, or already terminated",
-                    StatusCode::FORBIDDEN,
-                ));
-            }
-            let Some(thread) = inner.event_log.collab_threads.iter().find(|t| {
-                t.tenant_id == ctx.tenant_id && t.collab_thread_id == run.collab_thread_id
-            }) else {
-                return Err(HubError::new(
-                    "RELAY_GRANT_INVALID",
-                    "Collab thread not found",
-                    StatusCode::FORBIDDEN,
-                ));
-            };
-            if thread.status != FriendCollabThreadStatus::Active {
-                return Err(HubError::new(
-                    "RELAY_GRANT_INVALID",
-                    "Collab thread was revoked or archived",
-                    StatusCode::FORBIDDEN,
-                ));
-            }
-            let source_ctx = {
-                let jobs = self.relay.lock().unwrap();
-                jobs.get(&grant.run_id).map(|j| j.source.clone())
-            };
-            if let Some(ref sctx) = source_ctx {
-                let perm_ok = self
-                    .evaluate_collab_permission_locked(
-                        &inner,
-                        sctx,
-                        &run.caller_route,
-                        &run.target_route,
-                        Some(&run.caller_display_name),
-                    )
-                    .is_ok_and(|p| p.permission_boundary_hash == thread.permission_boundary_hash);
-                if !perm_ok {
-                    return Err(HubError::new(
-                        "RELAY_GRANT_INVALID",
-                        "Collaboration permission was revoked",
-                        StatusCode::FORBIDDEN,
-                    ));
-                }
-            }
-
-            let Some(att) = inner.event_log.attachments.iter().find(|a| {
-                a.tenant_id == ctx.tenant_id
-                    && a.conversation_id == grant.source_conversation_id
-                    && a.attachment_id == attachment_id
-            }) else {
-                return Err(HubError::new(
-                    "ATTACHMENT_SHREDDED",
-                    "Source attachment no longer exists",
-                    StatusCode::NOT_FOUND,
-                ));
-            };
-            if att.status.as_deref() == Some("shredded") {
-                return Err(HubError::new(
-                    "ATTACHMENT_SHREDDED",
-                    "Source attachment was shredded",
-                    StatusCode::NOT_FOUND,
-                ));
-            }
-            if !att.parent_message_id.is_empty() {
-                let key = conv_composite_key(&ctx.tenant_id, &grant.source_conversation_id);
-                if inner
-                    .event_log
-                    .messages_by_conversation
-                    .get(&key)
-                    .and_then(|list| list.iter().find(|m| m.message_id == att.parent_message_id))
-                    .is_some_and(|m| m.status == "deleted")
-                {
-                    return Err(HubError::new(
-                        "ATTACHMENT_SHREDDED",
-                        "Source message was deleted and attachment shredded",
-                        StatusCode::NOT_FOUND,
-                    ));
-                }
-            }
-            let legacy = if att.content_slot_id.starts_with("blob:") {
-                None
+                ))
             } else {
-                inner.content_slots.slots.get(&att.content_slot_id).cloned()
-            };
-            (att.clone(), legacy)
+                let run_opt = inner
+                    .event_log
+                    .collab_runs
+                    .iter()
+                    .find(|r| r.tenant_id == ctx.tenant_id && r.run_id == grant.run_id);
+                if let Some(run) = run_opt {
+                    let cancel_requested = inner
+                        .event_log
+                        .collab_run_internals
+                        .get(&grant.run_id)
+                        .is_some_and(|m| m.cancel_requested);
+                    if run.state.is_terminal() || cancel_requested {
+                        Err((
+                            "RELAY_GRANT_INVALID",
+                            "Collab run was cancelled, revoked, or already terminated",
+                            StatusCode::FORBIDDEN,
+                        ))
+                    } else if let Some(thread) = inner.event_log.collab_threads.iter().find(|t| {
+                        t.tenant_id == ctx.tenant_id && t.collab_thread_id == run.collab_thread_id
+                    }) {
+                        if thread.status != FriendCollabThreadStatus::Active {
+                            Err((
+                                "RELAY_GRANT_INVALID",
+                                "Collab thread was revoked or archived",
+                                StatusCode::FORBIDDEN,
+                            ))
+                        } else {
+                            let perm_ok = self
+                                .evaluate_collab_permission_locked(
+                                    &inner,
+                                    &source_ctx,
+                                    &run.caller_route,
+                                    &run.target_route,
+                                    Some(&run.caller_display_name),
+                                )
+                                .is_ok_and(|p| {
+                                    p.permission_boundary_hash == thread.permission_boundary_hash
+                                });
+                            if !perm_ok {
+                                Err((
+                                    "RELAY_GRANT_INVALID",
+                                    "Collaboration permission was revoked",
+                                    StatusCode::FORBIDDEN,
+                                ))
+                            } else if let Some(att) = inner.event_log.attachments.iter().find(|a| {
+                                a.tenant_id == ctx.tenant_id
+                                    && a.conversation_id == grant.source_conversation_id
+                                    && a.attachment_id == attachment_id
+                            }) {
+                                let parent_deleted = !att.parent_message_id.is_empty() && {
+                                    let key = conv_composite_key(
+                                        &ctx.tenant_id,
+                                        &grant.source_conversation_id,
+                                    );
+                                    inner
+                                        .event_log
+                                        .messages_by_conversation
+                                        .get(&key)
+                                        .and_then(|list| {
+                                            list.iter()
+                                                .find(|m| m.message_id == att.parent_message_id)
+                                        })
+                                        .is_some_and(|m| m.status == "deleted")
+                                };
+                                if att.status.as_deref() == Some("shredded") || parent_deleted {
+                                    Err((
+                                        "ATTACHMENT_SHREDDED",
+                                        "Source attachment was deleted or shredded",
+                                        StatusCode::NOT_FOUND,
+                                    ))
+                                } else {
+                                    let legacy = if att.content_slot_id.starts_with("blob:") {
+                                        None
+                                    } else {
+                                        inner.content_slots.slots.get(&att.content_slot_id).cloned()
+                                    };
+                                    Ok((att.clone(), legacy))
+                                }
+                            } else {
+                                Err((
+                                    "ATTACHMENT_SHREDDED",
+                                    "Source attachment no longer exists",
+                                    StatusCode::NOT_FOUND,
+                                ))
+                            }
+                        }
+                    } else {
+                        Err((
+                            "RELAY_GRANT_INVALID",
+                            "Collab thread not found",
+                            StatusCode::FORBIDDEN,
+                        ))
+                    }
+                } else {
+                    Err((
+                        "RELAY_GRANT_INVALID",
+                        "Collab run not found",
+                        StatusCode::FORBIDDEN,
+                    ))
+                }
+            }
+        };
+        let (att_rec, legacy_slot) = match live_res {
+            Ok(pair) => pair,
+            Err((code, msg, status)) => return Err(deny_grant(code, msg, status)),
         };
 
         let bytes = if att_rec.content_slot_id.starts_with("blob:") {
@@ -738,21 +761,22 @@ impl HubEngine {
                 &att_rec.conversation_id,
                 &att_rec.attachment_id,
             );
-            self.storage
-                .get_attachment_blob(&att_rec.attachment_id, &aad)?
-                .ok_or_else(|| {
-                    HubError::new(
+            match self.storage.get_attachment_blob(&att_rec.attachment_id, &aad)? {
+                Some(b) => b,
+                None => {
+                    return Err(deny_grant(
                         "ATTACHMENT_SHREDDED",
                         "Source attachment blob was shredded",
                         StatusCode::NOT_FOUND,
-                    )
-                })?
+                    ));
+                }
+            }
         } else if let Some(s) = legacy_slot {
             BASE64_STD
                 .decode(s.trim())
                 .unwrap_or_else(|_| s.as_bytes().to_vec())
         } else {
-            return Err(HubError::new(
+            return Err(deny_grant(
                 "ATTACHMENT_SHREDDED",
                 "Source attachment blob was shredded",
                 StatusCode::NOT_FOUND,
@@ -761,31 +785,40 @@ impl HubEngine {
 
         let actual_sha = sha256_bytes_hex(&bytes);
         if !grant.sha256.is_empty() && !safe_equal_str(&actual_sha, &grant.sha256) {
-            return Err(HubError::new(
+            return Err(deny_grant(
                 "ATTACHMENT_INTEGRITY_MISMATCH",
                 "Attachment SHA-256 digest mismatch",
                 StatusCode::INTERNAL_SERVER_ERROR,
             ));
         }
 
-        // Consume one-time fetch atomically
-        {
+        // Consume one-time fetch atomically (release `grants` lock before any `deny_grant` audit write)
+        let consume_err: Option<(&'static str, &'static str, StatusCode)> = {
             let mut grants = self.relay_attachment_grants.lock().unwrap();
-            let Some(g) = grants.get_mut(grant_id.trim()) else {
-                return Err(HubError::new(
+            match grants.get_mut(grant_id.trim()) {
+                None => Some((
                     "RELAY_GRANT_INVALID",
                     "Relay attachment grant vanished",
                     StatusCode::FORBIDDEN,
-                ));
-            };
-            if g.invalidated || g.fetch_count >= g.max_fetches {
-                return Err(HubError::new(
+                )),
+                Some(g) if g.source_shredded => Some((
+                    "ATTACHMENT_SHREDDED",
+                    "Source attachment was deleted or shredded",
+                    StatusCode::NOT_FOUND,
+                )),
+                Some(g) if g.invalidated || g.fetch_count >= g.max_fetches => Some((
                     "RELAY_GRANT_INVALID",
                     "Relay attachment grant already consumed or invalidated",
                     StatusCode::FORBIDDEN,
-                ));
+                )),
+                Some(g) => {
+                    g.fetch_count += 1;
+                    None
+                }
             }
-            g.fetch_count += 1;
+        };
+        if let Some((code, msg, status)) = consume_err {
+            return Err(deny_grant(code, msg, status));
         }
 
         let sniffed_mime = att_rec
