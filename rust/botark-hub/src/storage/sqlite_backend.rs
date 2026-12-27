@@ -189,11 +189,25 @@ impl StorageBackend for SqliteStorageBackend {
     }
 
     fn save_event_log(&self, snapshot: &EventLogSnapshot) -> HubResult<()> {
-        self.save_domain("event-log", snapshot, self.master_key.as_str())?;
+        let plaintext = serde_json::to_string_pretty(snapshot)
+            .map_err(|e| HubError::internal(format!("JSON serialize failed for event-log: {}", e)))?;
+        let digest = sha256_hex(&plaintext);
+        let envelope = encrypt_at_rest(&plaintext, self.master_key.as_str())?;
+        let ts = now_ms();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction()
             .map_err(|e| HubError::internal(format!("SQLite tx error: {}", e)))?;
+        tx.execute(
+            "INSERT INTO encrypted_domains (domain, envelope_json, plaintext_sha256, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(domain) DO UPDATE SET
+               envelope_json = excluded.envelope_json,
+               plaintext_sha256 = excluded.plaintext_sha256,
+               updated_at_ms = excluded.updated_at_ms",
+            params!["event-log", envelope, digest, ts],
+        )
+        .map_err(|e| HubError::internal(format!("SQLite write failed for event-log: {}", e)))?;
         tx.execute("DELETE FROM meta_conversations", [])
             .map_err(|e| HubError::internal(e.to_string()))?;
         for c in &snapshot.conversations {
@@ -206,6 +220,7 @@ impl StorageBackend for SqliteStorageBackend {
         }
         tx.commit()
             .map_err(|e| HubError::internal(format!("SQLite commit error: {}", e)))?;
+        enforce_file_0600(&self.db_path);
         Ok(())
     }
 

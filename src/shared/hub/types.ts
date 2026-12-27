@@ -268,6 +268,8 @@ export interface Conversation {
   tenantId: string
   accountId: string
   kind: ConversationKind
+  /** Session surface layering (`rhea-680-collab-contract/v1`): defaults to `'internal_collab'` for `delegation`, else `'inbox'`. */
+  surface?: 'inbox' | 'internal_collab'
   title: string
   topic?: string
   status: ConversationStatus
@@ -579,6 +581,8 @@ export type HubEventType =
   | 'run.updated'
   | 'cursor.advanced'
   | 'delegation.updated'
+  | 'collab_run.updated'
+  | 'collab_thread.updated'
   | 'decision.revision_created'
   | 'decision.approved'
   | 'external_task.synced'
@@ -670,6 +674,7 @@ export interface ConversationReadWatermark {
 export interface LightweightConversationPreview {
   conversationId: string
   kind: ConversationKind
+  surface?: 'inbox' | 'internal_collab'
   boardroomMode?: boolean
   title: string
   lastSeq: ConversationSeq

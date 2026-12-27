@@ -297,6 +297,32 @@ pub fn build_router(state: AppState) -> Router {
             "/api/hub/v1/friends/batches/{batch_id}/tasks/{task_id}/cancel",
             post(handle_friends_cancel_task),
         )
+        // RHEA-680 Background Friend Collaboration Runs & Persistent Collab Threads
+        .route("/api/hub/v1/collab/runs", get(handle_list_collab_runs))
+        .route(
+            "/api/hub/v1/collab/runs/{run_id}/cancel",
+            post(handle_cancel_collab_run),
+        )
+        .route(
+            "/api/hub/v1/collab/runs/{run_id}/retry",
+            post(handle_retry_collab_run),
+        )
+        .route(
+            "/api/hub/v1/collab/threads",
+            get(handle_list_collab_threads).post(handle_create_collab_thread),
+        )
+        .route(
+            "/api/hub/v1/collab/threads/{collab_thread_id}",
+            get(handle_get_collab_thread_detail),
+        )
+        .route(
+            "/api/hub/v1/collab/threads/{collab_thread_id}/archive",
+            post(handle_archive_collab_thread),
+        )
+        .route(
+            "/api/hub/v1/collab/threads/{collab_thread_id}/reopen",
+            post(handle_reopen_collab_thread),
+        )
         // Fallback: same-origin static `--web-dist` SPA or diagnostic status page / 404 JSON
         .fallback(handle_fallback)
         .with_state(state.clone());
@@ -1393,10 +1419,24 @@ fn send_ws_subscribe(
 async fn handle_conv_previews(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
-    let previews = state.hub.list_conversation_previews(&ctx)?;
-    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "previews": previews })))
+    let surface_param = q.get("surface").map(|s| s.as_str());
+    let include_internal_param = q.get("includeInternal").map(|s| s.as_str());
+    let (surface_filter, previews) = state.hub.list_conversation_previews_filtered(
+        &ctx,
+        surface_param,
+        include_internal_param,
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "surfaceFilter": surface_filter,
+            "previews": previews
+        }),
+    ))
 }
 
 async fn handle_create_conversation(
@@ -3204,6 +3244,15 @@ async fn handle_connector_run(
                     max_retries: None,
                     post_raw_batch_summary_message: Some(false),
                     trigger_mode_override: None,
+                    topic_key: None,
+                    topic_label: None,
+                    idempotency_key: None,
+                    correlation_id: None,
+                    excerpts: None,
+                    authorized_excerpt_ids: None,
+                    authorized_artifact_ids: None,
+                    includes_full_history: Some(false),
+                    async_mode: Some(false),
                 },
             )
             .await?;
@@ -3212,10 +3261,15 @@ async fn handle_connector_run(
                 effective_prompt = format!("{}\n\n{}", prompt, synth);
             }
             if let Some(ref batch) = cand.batch {
+                let first_ex = cand.friend_dm_exchanges.first();
                 friend_dm_summary = Some(json!({
                     "batchId": batch.batch_id,
                     "triggerMode": cand.trigger_mode,
                     "compactSummaryLine": cand.compact_summary_line,
+                    "collabThreadId": first_ex.and_then(|e| e.collab_thread_id.clone()),
+                    "collabRunId": first_ex.and_then(|e| e.collab_run_id.clone()),
+                    "topicKey": first_ex.and_then(|e| e.topic_key.clone()),
+                    "turnIndex": first_ex.and_then(|e| e.turn_index),
                     "friendDmExchanges": cand.friend_dm_exchanges
                 }));
             }
@@ -3342,15 +3396,29 @@ async fn handle_connector_run(
                             max_retries: None,
                             post_raw_batch_summary_message: Some(false),
                             trigger_mode_override: Some("natural_language".to_string()),
+                            topic_key: None,
+                            topic_label: None,
+                            idempotency_key: None,
+                            correlation_id: None,
+                            excerpts: None,
+                            authorized_excerpt_ids: None,
+                            authorized_artifact_ids: None,
+                            includes_full_history: Some(false),
+                            async_mode: Some(false),
                         },
                     )
                     .await?;
                 if loopback_res.triggered {
                     if let Some(ref batch) = loopback_res.batch {
+                        let first_ex = loopback_res.friend_dm_exchanges.first();
                         friend_dm_summary = Some(json!({
                             "batchId": batch.batch_id,
                             "triggerMode": loopback_res.trigger_mode,
                             "compactSummaryLine": loopback_res.compact_summary_line,
+                            "collabThreadId": first_ex.and_then(|e| e.collab_thread_id.clone()),
+                            "collabRunId": first_ex.and_then(|e| e.collab_run_id.clone()),
+                            "topicKey": first_ex.and_then(|e| e.topic_key.clone()),
+                            "turnIndex": first_ex.and_then(|e| e.turn_index),
                             "friendDmExchanges": loopback_res.friend_dm_exchanges
                         }));
                     }
@@ -3819,6 +3887,17 @@ async fn handle_friends_autonomous_dm(
         .get("trace")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
 
+    let excerpts = obj
+        .get("excerpts")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let authorized_excerpt_ids = obj
+        .get("authorizedExcerptIds")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let authorized_artifact_ids = obj
+        .get("authorizedArtifactIds")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let idem_opt = idempotency_key_from(&headers, &obj);
+
     let input = AutonomousFriendDmInput {
         source_conversation_id,
         source_message_id: obj
@@ -3844,13 +3923,31 @@ async fn handle_friends_autonomous_dm(
                 .unwrap_or(true),
         ),
         trigger_mode_override: None,
+        topic_key: obj
+            .get("topicKey")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        topic_label: obj
+            .get("topicLabel")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        idempotency_key: idem_opt,
+        correlation_id: obj
+            .get("correlationId")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        excerpts,
+        authorized_excerpt_ids,
+        authorized_artifact_ids,
+        includes_full_history: obj.get("includesFullHistory").and_then(|v| v.as_bool()),
+        async_mode: obj.get("asyncMode").and_then(|v| v.as_bool()),
     };
 
     let result = state
         .delegation
         .execute_autonomous_friend_dm_turn(&state.hub, &ctx, input)
         .await?;
-    let status = if result.triggered {
+    let status = if result.triggered && result.deduplicated != Some(true) {
         StatusCode::CREATED
     } else {
         StatusCode::OK
@@ -3858,6 +3955,20 @@ async fn handle_friends_autonomous_dm(
     let mut payload = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
     if let Some(m) = payload.as_object_mut() {
         m.insert("ok".into(), Value::Bool(true));
+        if let Some(first_ex) = result.friend_dm_exchanges.first() {
+            if let Some(ref tid) = first_ex.collab_thread_id {
+                m.insert("collabThreadId".into(), json!(tid));
+            }
+            if let Some(ref rid) = first_ex.collab_run_id {
+                m.insert("collabRunId".into(), json!(rid));
+            }
+            if let Some(ref tk) = first_ex.topic_key {
+                m.insert("topicKey".into(), json!(tk));
+            }
+            if let Some(ti) = first_ex.turn_index {
+                m.insert("turnIndex".into(), json!(ti));
+            }
+        }
     }
     Ok(json_ok(status, payload))
 }
@@ -4283,4 +4394,303 @@ fn resolve_safe_static_file(root: &StdPath, url_pathname: &str) -> Option<PathBu
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// RHEA-680 Background Friend Collaboration Runs & Persistent Collab Threads
+// ---------------------------------------------------------------------------
+
+fn parse_bool_query(q: &HashMap<String, String>, key: &str, default: bool) -> HubResult<bool> {
+    match q.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(HubError::invalid_input(format!(
+            "Invalid boolean query parameter {}={}",
+            key, other
+        ))),
+    }
+}
+
+fn parse_limit_query(q: &HashMap<String, String>, key: &str) -> HubResult<Option<usize>> {
+    match q.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => {
+            let n = raw.parse::<usize>().map_err(|_| {
+                HubError::invalid_input(format!("Invalid integer query parameter {}={}", key, raw))
+            })?;
+            if n == 0 {
+                return Err(HubError::invalid_input(format!(
+                    "{} must be a positive integer",
+                    key
+                )));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+async fn handle_list_collab_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let active_only = parse_bool_query(&q, "activeOnly", false)?;
+    let limit = parse_limit_query(&q, "limit")?;
+    let (active_count, runs) = state.hub.list_collab_runs(
+        &ctx,
+        active_only,
+        q.get("sourceConversationId").map(|s| s.as_str()),
+        q.get("collabThreadId").map(|s| s.as_str()),
+        limit,
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "activeCount": active_count,
+            "runs": runs,
+            "serverTimeMs": now_ms()
+        }),
+    ))
+}
+
+async fn handle_cancel_collab_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = body
+        .and_then(|Json(v)| v.as_object().cloned())
+        .unwrap_or_default();
+    let reason = obj.get("reason").and_then(|v| v.as_str());
+    let (run, already_terminal, aborted_upstream) =
+        state.hub.cancel_collab_run(&ctx, &run_id, reason)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "run": run,
+            "alreadyTerminal": already_terminal,
+            "abortedUpstream": aborted_upstream
+        }),
+    ))
+}
+
+async fn handle_retry_collab_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let retry_idem = obj
+        .get("retryIdempotencyKey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HubError::invalid_input("retryIdempotencyKey is required"))?;
+    let topic_override = obj.get("topicKey").and_then(|v| v.as_str());
+    let (run, deduplicated) = state
+        .delegation
+        .retry_collab_run(&state.hub, &ctx, &run_id, retry_idem, topic_override)
+        .await?;
+    let status = if deduplicated {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok(json_ok(
+        status,
+        json!({
+            "ok": true,
+            "deduplicated": deduplicated,
+            "run": run,
+            "retriedFromRunId": run_id
+        }),
+    ))
+}
+
+async fn handle_list_collab_threads(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let include_legacy = parse_bool_query(&q, "includeLegacy", true)?;
+    let limit = parse_limit_query(&q, "limit")?;
+    let threads = state.hub.list_collab_threads(
+        &ctx,
+        q.get("sourceConversationId").map(|s| s.as_str()),
+        q.get("status").map(|s| s.as_str()),
+        include_legacy,
+        limit,
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "threads": threads
+        }),
+    ))
+}
+
+async fn handle_get_collab_thread_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(collab_thread_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let include_turns = parse_bool_query(&q, "includeTurns", true)?;
+    let runs_limit = parse_limit_query(&q, "runsLimit")?;
+    let (thread, memory, runs, messages) = state.hub.get_collab_thread_detail(
+        &ctx,
+        &collab_thread_id,
+        include_turns,
+        runs_limit,
+    )?;
+    let mut payload = json!({
+        "ok": true,
+        "thread": thread,
+        "memory": memory,
+        "runs": runs
+    });
+    if let Some(msgs) = messages {
+        payload["messages"] = json!(msgs);
+    }
+    Ok(json_ok(StatusCode::OK, payload))
+}
+
+async fn handle_create_collab_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    assert_no_local_credential_upload(&obj)?;
+    let source_conversation_id = obj
+        .get("sourceConversationId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HubError::invalid_input("sourceConversationId, callerRoute, and targetRoute are required")
+        })?;
+    let caller_route: BotRouteTuple = obj
+        .get("callerRoute")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or_else(|| {
+            HubError::invalid_input("sourceConversationId, callerRoute, and targetRoute are required")
+        })?;
+    let target_route: BotRouteTuple = obj
+        .get("targetRoute")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or_else(|| {
+            HubError::invalid_input("sourceConversationId, callerRoute, and targetRoute are required")
+        })?;
+    let idem = idempotency_key_from(&headers, &obj);
+    let (thread, created) = state.hub.create_collab_thread(
+        &ctx,
+        source_conversation_id,
+        &caller_route,
+        &target_route,
+        obj.get("topicKey").and_then(|v| v.as_str()),
+        obj.get("topicLabel").and_then(|v| v.as_str()),
+        idem.as_deref(),
+    )?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok(json_ok(
+        status,
+        json!({
+            "ok": true,
+            "created": created,
+            "thread": thread
+        }),
+    ))
+}
+
+async fn handle_archive_collab_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(collab_thread_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = body
+        .and_then(|Json(v)| v.as_object().cloned())
+        .unwrap_or_default();
+    let reason = obj.get("reason").and_then(|v| v.as_str());
+    let (thread, changed) = state
+        .hub
+        .archive_collab_thread(&ctx, &collab_thread_id, reason)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "thread": thread,
+            "changed": changed
+        }),
+    ))
+}
+
+async fn handle_reopen_collab_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(collab_thread_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let (thread, changed) = state.hub.reopen_collab_thread(&ctx, &collab_thread_id)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "thread": thread,
+            "changed": changed
+        }),
+    ))
 }

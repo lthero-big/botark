@@ -1,8 +1,10 @@
 //! Canonical camelCase JSON models matching the TypeScript Hub prototype 1:1
 //! across HTTP/WS wire payloads and the 5 persisted encrypted state files.
 
+use crate::crypto::sha256_hex;
+use crate::error::{HubError, HubResult};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
@@ -551,6 +553,8 @@ pub struct HubConversation {
     pub account_id: String,
     pub conversation_id: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
     pub title: String,
     #[serde(default)]
     pub title_customized: bool,
@@ -1009,6 +1013,8 @@ pub struct ConversationReadWatermark {
 pub struct LightweightConversationPreview {
     pub conversation_id: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
     pub title: String,
     #[serde(default)]
     pub title_customized: bool,
@@ -1527,6 +1533,561 @@ pub struct OfflineQueueReplayResult {
     pub outcomes: Vec<OfflineQueueReplayItemOutcome>,
 }
 
+// ---------------------------------------------------------------------------
+// RHEA-680 Background Friend Collaboration & Persistent Collab Threads (v1)
+// ---------------------------------------------------------------------------
+
+pub const COLLAB_SURFACE_INBOX: &str = "inbox";
+pub const COLLAB_SURFACE_INTERNAL: &str = "internal_collab";
+pub const COLLAB_PERM_DOMAIN_TAG: &str = "botark.collab_perm.v1";
+pub const COLLAB_SCOPE_DOMAIN_TAG: &str = "botark.collab_scope.v1";
+pub const COLLAB_DEDUP_DOMAIN_TAG: &str = "botark.collab_dedup.v1";
+pub const COLLAB_PAYLOAD_DOMAIN_TAG: &str = "botark.collab_payload.v1";
+
+/// Deterministic conversation surface inference (`rhea-680-collab-contract/v1` §1.1).
+pub fn resolve_conversation_surface(kind: &str, surface: Option<&str>) -> &'static str {
+    match surface {
+        Some("inbox") => COLLAB_SURFACE_INBOX,
+        Some("internal_collab") => COLLAB_SURFACE_INTERNAL,
+        _ => {
+            if kind == "delegation" {
+                COLLAB_SURFACE_INTERNAL
+            } else {
+                COLLAB_SURFACE_INBOX
+            }
+        }
+    }
+}
+
+fn contains_ascii_control(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x1F || b == 0x7F)
+}
+
+fn normalize_required_segment(raw: &str, field: &str, forbid_double_colon: bool) -> HubResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HubError::invalid_input(format!("{} must not be empty", field)));
+    }
+    if contains_ascii_control(trimmed) {
+        return Err(HubError::invalid_input(format!(
+            "{} must not contain ASCII control characters",
+            field
+        )));
+    }
+    if forbid_double_colon && trimmed.contains("::") {
+        return Err(HubError::invalid_input(format!(
+            "{} must not contain \"::\"",
+            field
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_optional_segment(raw: Option<&str>, field: &str) -> HubResult<String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if contains_ascii_control(trimmed) {
+        return Err(HubError::invalid_input(format!(
+            "{} must not contain ASCII control characters",
+            field
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn normalize_collab_route_tuple(route: &BotRouteTuple) -> HubResult<(BotRouteTuple, String)> {
+    let hub_id = normalize_required_segment(&route.hub_id, "route.hubId", true)?;
+    let provider_id = normalize_required_segment(&route.provider_id, "route.providerId", true)?;
+    let account_id = normalize_required_segment(&route.account_id, "route.accountId", true)?;
+    let bot_id = normalize_required_segment(&route.bot_id, "route.botId", true)?;
+    let norm = BotRouteTuple {
+        hub_id,
+        provider_id,
+        account_id,
+        bot_id,
+    };
+    let key = norm.route_key();
+    Ok((norm, key))
+}
+
+pub fn normalize_collab_topic_key(raw: Option<&str>) -> HubResult<String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Ok("default".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err(HubError::invalid_input(
+            "topicKey must be at most 128 UTF-8 bytes",
+        ));
+    }
+    if contains_ascii_control(trimmed) {
+        return Err(HubError::invalid_input(
+            "topicKey must not contain ASCII control characters",
+        ));
+    }
+    if trimmed.contains("::") {
+        return Err(HubError::invalid_input(
+            "topicKey must not contain \"::\"",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn normalize_collab_mode(raw: &str) -> HubResult<&'static str> {
+    match raw.trim() {
+        "shared_workspace" => Ok("shared_workspace"),
+        "isolated_account" | "isolated" => Ok("isolated_account"),
+        other => Err(HubError::invalid_input(format!(
+            "Invalid collaboration mode: {}",
+            other
+        ))),
+    }
+}
+
+pub fn normalize_pair_isolation_state(raw: &str) -> HubResult<&'static str> {
+    match raw.trim() {
+        "allowed" => Ok("allowed"),
+        "isolated" => Ok("isolated"),
+        other => Err(HubError::invalid_input(format!(
+            "Invalid pairIsolationState: {}",
+            other
+        ))),
+    }
+}
+
+/// Computes `(canonicalPreimage, sha256Hex)` for `permissionBoundaryHash` (`rhea-680-collab-contract/v1` §2.3 A).
+pub fn compute_permission_boundary_hash(
+    caller_mode: &str,
+    target_mode: &str,
+    workspace_id: Option<&str>,
+    pair_isolation_state: &str,
+    grant_version: Option<&str>,
+) -> HubResult<(String, String)> {
+    let cm = normalize_collab_mode(caller_mode)?;
+    let tm = normalize_collab_mode(target_mode)?;
+    let ws = normalize_optional_segment(workspace_id, "workspaceId")?;
+    let pair = normalize_pair_isolation_state(pair_isolation_state)?;
+    let gv = normalize_optional_segment(grant_version, "grantVersion")?;
+    let preimage = serde_json::to_string(&[
+        COLLAB_PERM_DOMAIN_TAG,
+        cm,
+        tm,
+        ws.as_str(),
+        pair,
+        gv.as_str(),
+    ])
+    .map_err(|e| HubError::internal(format!("Failed to serialize permissionBoundaryHash: {}", e)))?;
+    let digest = sha256_hex(&preimage);
+    Ok((preimage, digest))
+}
+
+/// Computes `(canonicalPreimage, collabScopeKey, normCaller, normTarget, normTopic)` (`rhea-680-collab-contract/v1` §2.3 B).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_collab_scope_key(
+    tenant_id: &str,
+    hub_id: &str,
+    caller_route: &BotRouteTuple,
+    target_route: &BotRouteTuple,
+    source_conversation_id: &str,
+    topic_key: Option<&str>,
+    permission_boundary_hash: &str,
+) -> HubResult<(String, String, BotRouteTuple, BotRouteTuple, String)> {
+    let tid = normalize_required_segment(tenant_id, "tenantId", false)?;
+    let hid = normalize_required_segment(hub_id, "hubId", false)?;
+    let (norm_caller, caller_rk) = normalize_collab_route_tuple(caller_route)?;
+    let (norm_target, target_rk) = normalize_collab_route_tuple(target_route)?;
+    let src_conv = normalize_required_segment(source_conversation_id, "sourceConversationId", false)?;
+    let norm_topic = normalize_collab_topic_key(topic_key)?;
+    let perm_hash = normalize_required_segment(permission_boundary_hash, "permissionBoundaryHash", false)?;
+
+    let preimage = serde_json::to_string(&[
+        COLLAB_SCOPE_DOMAIN_TAG,
+        tid.as_str(),
+        hid.as_str(),
+        caller_rk.as_str(),
+        target_rk.as_str(),
+        src_conv.as_str(),
+        norm_topic.as_str(),
+        perm_hash.as_str(),
+    ])
+    .map_err(|e| HubError::internal(format!("Failed to serialize collabScopeKey: {}", e)))?;
+    let digest = sha256_hex(&preimage);
+    Ok((preimage, digest, norm_caller, norm_target, norm_topic))
+}
+
+/// Computes `(canonicalPreimage, dedupKey)` (`rhea-680-collab-contract/v1` §5.1).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_collab_dedup_key(
+    tenant_id: &str,
+    source_conversation_id: &str,
+    source_message_id: &str,
+    caller_route_key: &str,
+    target_route_key: &str,
+    topic_key: Option<&str>,
+    idempotency_key: &str,
+) -> HubResult<(String, String)> {
+    let tid = normalize_required_segment(tenant_id, "tenantId", false)?;
+    let src_conv = normalize_required_segment(source_conversation_id, "sourceConversationId", false)?;
+    let src_msg = normalize_required_segment(source_message_id, "sourceMessageId", false)?;
+    let caller_rk = normalize_required_segment(caller_route_key, "callerRouteKey", false)?;
+    let target_rk = normalize_required_segment(target_route_key, "targetRouteKey", false)?;
+    let norm_topic = normalize_collab_topic_key(topic_key)?;
+    let idem = normalize_required_segment(idempotency_key, "idempotencyKey", false)?;
+
+    let preimage = serde_json::to_string(&[
+        COLLAB_DEDUP_DOMAIN_TAG,
+        tid.as_str(),
+        src_conv.as_str(),
+        src_msg.as_str(),
+        caller_rk.as_str(),
+        target_rk.as_str(),
+        norm_topic.as_str(),
+        idem.as_str(),
+    ])
+    .map_err(|e| HubError::internal(format!("Failed to serialize dedupKey: {}", e)))?;
+    let digest = sha256_hex(&preimage);
+    Ok((preimage, digest))
+}
+
+/// Computes `(canonicalPreimage, payloadHash)` (`rhea-680-collab-contract/v1` §5.1).
+pub fn compute_collab_payload_hash(
+    core_question: &str,
+    authorized_excerpt_ids: &[String],
+    authorized_artifact_ids: &[String],
+) -> HubResult<(String, String)> {
+    let trimmed_q = core_question.trim();
+    let mut excerpts: Vec<String> = authorized_excerpt_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    excerpts.sort();
+    excerpts.dedup();
+    let mut artifacts: Vec<String> = authorized_artifact_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    artifacts.sort();
+    artifacts.dedup();
+
+    let preimage = serde_json::to_string(&json!([
+        COLLAB_PAYLOAD_DOMAIN_TAG,
+        trimmed_q,
+        excerpts,
+        artifacts
+    ]))
+    .map_err(|e| HubError::internal(format!("Failed to serialize payloadHash: {}", e)))?;
+    let digest = sha256_hex(&preimage);
+    Ok((preimage, digest))
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FriendCollabThreadStatus {
+    Active,
+    Archived,
+    ClosedRevoked,
+}
+
+impl FriendCollabThreadStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Archived => "archived",
+            Self::ClosedRevoked => "closed_revoked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FriendCollabRunState {
+    Queued,
+    CompilingContext,
+    WaitingApproval,
+    Dispatching,
+    WaitingReply,
+    Synthesizing,
+    Completed,
+    Failed,
+    Timeout,
+    Cancelled,
+    RevokedCancelled,
+    NodeOffline,
+}
+
+impl FriendCollabRunState {
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::CompilingContext
+                | Self::WaitingApproval
+                | Self::Dispatching
+                | Self::WaitingReply
+                | Self::Synthesizing
+        )
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !self.is_active()
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::CompilingContext => "compiling_context",
+            Self::WaitingApproval => "waiting_approval",
+            Self::Dispatching => "dispatching",
+            Self::WaitingReply => "waiting_reply",
+            Self::Synthesizing => "synthesizing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::RevokedCancelled => "revoked_cancelled",
+            Self::NodeOffline => "node_offline",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "queued" => Some(Self::Queued),
+            "compiling_context" => Some(Self::CompilingContext),
+            "waiting_approval" => Some(Self::WaitingApproval),
+            "dispatching" => Some(Self::Dispatching),
+            "waiting_reply" => Some(Self::WaitingReply),
+            "synthesizing" => Some(Self::Synthesizing),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "timeout" => Some(Self::Timeout),
+            "cancelled" => Some(Self::Cancelled),
+            "revoked_cancelled" => Some(Self::RevokedCancelled),
+            "node_offline" => Some(Self::NodeOffline),
+            _ => None,
+        }
+    }
+
+    /// Strict 12-state finite state machine transition table (`rhea-680-collab-contract/v1` §3.2).
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use FriendCollabRunState::*;
+        match self {
+            Queued => matches!(next, CompilingContext | Cancelled | RevokedCancelled | Failed),
+            CompilingContext => matches!(
+                next,
+                WaitingApproval | Dispatching | Cancelled | RevokedCancelled | Failed
+            ),
+            WaitingApproval => matches!(
+                next,
+                Dispatching | Cancelled | RevokedCancelled | Timeout | Failed
+            ),
+            Dispatching => matches!(
+                next,
+                WaitingReply | NodeOffline | Cancelled | RevokedCancelled | Timeout | Failed
+            ),
+            WaitingReply => matches!(
+                next,
+                Synthesizing | Cancelled | RevokedCancelled | Timeout | Failed | NodeOffline
+            ),
+            Synthesizing => matches!(next, Completed | Cancelled | RevokedCancelled | Failed),
+            Completed | Failed | Timeout | Cancelled | RevokedCancelled | NodeOffline => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabContextAudit {
+    pub mode_used: String,
+    #[serde(default)]
+    pub included_run_ids: Vec<String>,
+    pub memory_version: u64,
+    pub recent_turns_included: usize,
+    pub estimated_tokens: usize,
+    pub transmitted_bytes: usize,
+    pub dropped_excerpt_count: usize,
+    pub dropped_artifact_count: usize,
+    pub redacted_secret_count: usize,
+    pub includes_full_user_dm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendCollabThread {
+    pub collab_thread_id: String,
+    pub tenant_id: String,
+    pub hub_id: String,
+    pub collab_scope_key: String,
+    pub source_conversation_id: String,
+    pub backing_conversation_id: String,
+    pub caller_route: BotRouteTuple,
+    pub caller_route_key: String,
+    pub caller_display_name: String,
+    pub target_route: BotRouteTuple,
+    pub target_route_key: String,
+    pub target_display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_account_alias: Option<String>,
+    pub topic_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_label: Option<String>,
+    pub permission_boundary_hash: String,
+    pub status: FriendCollabThreadStatus,
+    pub turn_count: u64,
+    pub memory_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_provider_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_delegation: Option<bool>,
+    pub created_by_actor_id: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendCollabRun {
+    pub run_id: String,
+    pub tenant_id: String,
+    pub hub_id: String,
+    pub collab_thread_id: String,
+    pub collab_scope_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    pub correlation_id: String,
+    pub source_conversation_id: String,
+    pub source_message_id: String,
+    pub caller_route: BotRouteTuple,
+    pub caller_route_key: String,
+    pub caller_display_name: String,
+    pub target_route: BotRouteTuple,
+    pub target_route_key: String,
+    pub target_display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_account_alias: Option<String>,
+    pub initiated_by_actor_id: String,
+    pub topic_key: String,
+    pub turn_index: u64,
+    pub state: FriendCollabRunState,
+    pub stage_label: String,
+    pub idempotency_key: String,
+    pub dedup_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of_run_id: Option<String>,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_web_url: Option<String>,
+    pub core_question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_audit: Option<CollabContextAudit>,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabThreadMemoryEntry {
+    pub entry_id: String,
+    pub collab_thread_id: String,
+    pub run_id: String,
+    pub turn_index: u64,
+    pub core_question: String,
+    pub core_answer: String,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub source_message_ids: Vec<String>,
+    pub covered_seq_range: [u64; 2],
+    pub version: u64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabThreadMemoryArtifactRef {
+    #[serde(rename = "ref")]
+    pub ref_value: String,
+    pub kind: String,
+    pub run_id: String,
+    pub message_id: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabThreadMemory {
+    pub version: u64,
+    pub collab_thread_id: String,
+    pub collab_scope_key: String,
+    pub covered_turn_count: u64,
+    pub covered_seq: u64,
+    #[serde(default)]
+    pub entries: Vec<CollabThreadMemoryEntry>,
+    #[serde(default)]
+    pub artifact_refs: Vec<CollabThreadMemoryArtifactRef>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedCollabDedupEntry {
+    pub dedup_key: String,
+    pub payload_hash: String,
+    pub run_id: String,
+    pub collab_thread_id: String,
+    pub expires_at_ms: i64,
+}
+
+/// Internal server-only execution & revocation tracking metadata for a `FriendCollabRun`
+/// (persisted in EventLogSnapshot for retry/revocation checks; never exposed on WS).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedCollabRunInternal {
+    pub initiated_device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_connector_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_connector_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_boundary_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_excerpt_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_artifact_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excerpts: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_for_friend: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventLogSnapshot {
@@ -1571,6 +2132,16 @@ pub struct EventLogSnapshot {
     pub bot_cursors: HashMap<String, BotConversationCursor>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub room_memories: HashMap<String, PersistedHubRoomMemory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collab_threads: Vec<FriendCollabThread>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collab_runs: Vec<FriendCollabRun>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub collab_thread_memories: HashMap<String, CollabThreadMemory>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub collab_dedup_ledger: HashMap<String, PersistedCollabDedupEntry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub collab_run_internals: HashMap<String, PersistedCollabRunInternal>,
 }
 
 impl Default for EventLogSnapshot {
@@ -1598,6 +2169,11 @@ impl Default for EventLogSnapshot {
             delegation_guard_state: PersistedDelegationGuardState::default(),
             bot_cursors: HashMap::new(),
             room_memories: HashMap::new(),
+            collab_threads: Vec::new(),
+            collab_runs: Vec::new(),
+            collab_thread_memories: HashMap::new(),
+            collab_dedup_ledger: HashMap::new(),
+            collab_run_internals: HashMap::new(),
         }
     }
 }

@@ -8,9 +8,11 @@ use crate::crypto::now_ms;
 use crate::error::{HubError, HubResult};
 use crate::hub_state::HubEngine;
 use crate::models::{
-    BotConversationCursor, HubMessage, MessageVisibility, PersistedHubRoomMemory, RequestContext,
+    BotConversationCursor, CollabContextAudit, CollabThreadMemory, CollabThreadMemoryEntry,
+    FriendCollabThread, HubMessage, MessageVisibility, PersistedHubRoomMemory, RequestContext,
     RoomMemoryArtifactRef, TraceableSummaryEntry, VisibilityAcl,
 };
+use crate::security::{assert_no_secrets, redact_secrets_in_text};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1672,6 +1674,356 @@ const ADAPTER_SPECS: &[AdapterSpec] = &[
         autonomous_tool_calling: "unsupported",
     },
 ];
+
+// ---------------------------------------------------------------------------
+// RHEA-680 Thread-Scoped Background Friend Collaboration Context Compiler
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_COLLAB_RECENT_TURNS_K: usize = 3;
+pub const MIN_COLLAB_RECENT_TURNS_K: usize = 1;
+pub const MAX_COLLAB_RECENT_TURNS_K: usize = 6;
+pub const DEFAULT_COLLAB_MAX_CONTEXT_CHARS: usize = 8_000;
+
+pub fn is_stateful_collab_provider(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        "meta-muse" | "hark" | "hermes" | "antigravity" | "gemini-web"
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct CollabContextExcerptInput {
+    pub message_id: String,
+    pub author: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledCollabTurnContext {
+    pub mode_used: String,
+    pub system_prefix: Option<String>,
+    pub history_turns: Vec<(String, String)>,
+    pub effective_prompt: String,
+    pub provider_session_id_to_send: Option<String>,
+    pub audit: CollabContextAudit,
+}
+
+fn estimate_tokens_from_bytes(bytes: usize) -> usize {
+    (bytes.saturating_add(3)) / 4
+}
+
+/// Extracts constraints & decisions from a collab turn without silently dropping invariants.
+pub fn build_collab_memory_entry(
+    collab_thread_id: &str,
+    run_id: &str,
+    turn_index: u64,
+    core_question: &str,
+    raw_answer: &str,
+    outbound_message_id: Option<&str>,
+    inbound_message_id: Option<&str>,
+    covered_seq_range: [u64; 2],
+    next_version: u64,
+    now_ms_val: i64,
+) -> CollabThreadMemoryEntry {
+    let (clean_q, _) = redact_secrets_in_text(core_question.trim());
+    let (clean_a, _) = redact_secrets_in_text(raw_answer.trim());
+    let stripped_q = strip_accumulated_quoted_text(&clean_q, false);
+    let stripped_a = strip_accumulated_quoted_text(&clean_a, true);
+
+    let mut constraints: Vec<String> = Vec::new();
+    let mut decisions: Vec<String> = Vec::new();
+    let dec_re = decision_prefix_re();
+    let con_re = constraint_prefix_re();
+    let hum_con_re = human_constraint_re();
+
+    for line in stripped_q.lines().chain(stripped_a.lines()) {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if dec_re.is_match(t) {
+            let item: String = t.chars().take(240).collect();
+            if !decisions.contains(&item) && decisions.len() < 12 {
+                decisions.push(item);
+            }
+        } else if con_re.is_match(t) || hum_con_re.is_match(t) {
+            let item: String = t.chars().take(240).collect();
+            if !constraints.contains(&item) && constraints.len() < 12 {
+                constraints.push(item);
+            }
+        }
+    }
+
+    let mut source_message_ids = Vec::new();
+    if let Some(id) = outbound_message_id.filter(|s| !s.is_empty()) {
+        source_message_ids.push(id.to_string());
+    }
+    if let Some(id) = inbound_message_id.filter(|s| !s.is_empty()) {
+        source_message_ids.push(id.to_string());
+    }
+
+    CollabThreadMemoryEntry {
+        entry_id: format!("ctm_{}", run_id),
+        collab_thread_id: collab_thread_id.to_string(),
+        run_id: run_id.to_string(),
+        turn_index,
+        core_question: stripped_q.chars().take(600).collect(),
+        core_answer: stripped_a.chars().take(1200).collect(),
+        constraints,
+        decisions,
+        source_message_ids,
+        covered_seq_range,
+        version: next_version,
+        updated_at_ms: now_ms_val,
+    }
+}
+
+/// Compiles a thread-isolated background collaboration turn strictly from:
+/// 1. This thread's `CollabThreadMemory` (`tenantId::collabThreadId`)
+/// 2. Recent `K` completed Q&A turns from this thread's `backingConversationId`
+/// 3. Current `core_question` + explicitly authorized excerpts (strictly bounded).
+///
+/// NEVER reads the user's origin DM full history or the user's direct DM with target Bot B.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_collab_turn_context(
+    thread: &FriendCollabThread,
+    memory: Option<&CollabThreadMemory>,
+    backing_messages: &[HubMessage],
+    completed_run_ids: &HashSet<String>,
+    core_question: &str,
+    prompt_for_friend: &str,
+    excerpts: &[CollabContextExcerptInput],
+    authorized_excerpt_ids: &[String],
+    authorized_artifact_ids: &[String],
+    recent_k_opt: Option<usize>,
+    max_context_chars_opt: Option<usize>,
+    force_stateless_rebuild: bool,
+) -> HubResult<CompiledCollabTurnContext> {
+    // Fail-closed outbound secret check before compiling anything for upstream
+    assert_no_secrets(core_question, None)?;
+    assert_no_secrets(prompt_for_friend, None)?;
+    for ex in excerpts {
+        assert_no_secrets(&ex.text, None)?;
+    }
+
+    let k = recent_k_opt
+        .unwrap_or(DEFAULT_COLLAB_RECENT_TURNS_K)
+        .clamp(MIN_COLLAB_RECENT_TURNS_K, MAX_COLLAB_RECENT_TURNS_K);
+    let max_chars = max_context_chars_opt
+        .unwrap_or(DEFAULT_COLLAB_MAX_CONTEXT_CHARS)
+        .clamp(1024, 32_000);
+
+    let stateful_provider = is_stateful_collab_provider(&thread.target_route.provider_id);
+    let existing_session = thread
+        .collab_provider_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let use_stateful_delta =
+        stateful_provider && existing_session.is_some() && !force_stateless_rebuild;
+
+    let memory_version = memory.map(|m| m.version).unwrap_or(0);
+    let mut included_run_ids: Vec<String> = Vec::new();
+    let mut redacted_secret_count: usize = 0;
+
+    // 1. Build deterministic thread-scoped system prefix from CollabThreadMemory
+    let mut prefix_lines: Vec<String> = vec![format!(
+        "[BotArk Internal Collaboration Thread | threadId={} | topic={} | caller={} -> target={}]",
+        thread.collab_thread_id,
+        thread.topic_key,
+        thread.caller_display_name,
+        thread.target_display_name
+    )];
+    prefix_lines.push(
+        "Use ONLY this collaboration thread's continuity summary and recent turns. Never assume access to the user's unrelated private DMs."
+            .to_string(),
+    );
+
+    if let Some(mem) = memory {
+        if !mem.entries.is_empty() {
+            prefix_lines.push(format!("Thread Memory (v{}):", mem.version));
+            for entry in &mem.entries {
+                if !included_run_ids.contains(&entry.run_id) {
+                    included_run_ids.push(entry.run_id.clone());
+                }
+                let (q_safe, q_red) = redact_secrets_in_text(&entry.core_question);
+                let (a_safe, a_red) = redact_secrets_in_text(&entry.core_answer);
+                redacted_secret_count += q_red + a_red;
+                prefix_lines.push(format!(
+                    "- Turn {} [runId={}]: Q: {} | A: {}",
+                    entry.turn_index, entry.run_id, q_safe, a_safe
+                ));
+                for c in &entry.constraints {
+                    prefix_lines.push(format!("  [Constraint · runId={}] {}", entry.run_id, c));
+                }
+                for d in &entry.decisions {
+                    prefix_lines.push(format!("  [Decision · runId={}] {}", entry.run_id, d));
+                }
+            }
+        }
+    }
+
+    let full_system_prefix = prefix_lines.join("\n");
+
+    // 2. Gather recent K completed Q&A pairs strictly from backingConversationId
+    let mut completed_pairs: Vec<(u64, String, String, String)> = Vec::new();
+    let mut req_by_run: HashMap<String, (u64, String)> = HashMap::new();
+    let mut rep_by_run: HashMap<String, String> = HashMap::new();
+
+    for msg in backing_messages {
+        if msg.status != "active" {
+            continue;
+        }
+        let Some(meta) = msg.metadata.as_ref().and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let kind = meta.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let run_id = meta
+            .get("runId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if run_id.is_empty() || !completed_run_ids.contains(run_id) {
+            continue;
+        }
+        let turn_idx = meta.get("turnIndex").and_then(|v| v.as_u64()).unwrap_or(0);
+        let stripped = strip_accumulated_quoted_text(&msg.text, msg.reply_to_message_id.is_some());
+        let (safe_text, red) = redact_secrets_in_text(&stripped);
+        redacted_secret_count += red;
+        match kind {
+            "friend_collab_request" => {
+                req_by_run.insert(run_id.to_string(), (turn_idx, safe_text));
+            }
+            "friend_collab_reply" => {
+                rep_by_run.insert(run_id.to_string(), safe_text);
+            }
+            _ => {}
+        }
+    }
+
+    for (rid, (turn_idx, req_text)) in req_by_run {
+        if let Some(rep_text) = rep_by_run.remove(&rid) {
+            completed_pairs.push((turn_idx, rid, req_text, rep_text));
+        }
+    }
+    completed_pairs.sort_by_key(|(t, rid, _, _)| (*t, rid.clone()));
+    if completed_pairs.len() > k {
+        let start = completed_pairs.len() - k;
+        completed_pairs = completed_pairs.split_off(start);
+    }
+
+    // 3. Filter and budget-trim authorized excerpts
+    let auth_set: HashSet<&str> = authorized_excerpt_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut selected_excerpts: Vec<String> = Vec::new();
+    let mut dropped_excerpt_count: usize = 0;
+    let mut excerpt_chars: usize = 0;
+    let excerpt_budget = max_chars / 3;
+    for ex in excerpts {
+        if !auth_set.is_empty() && !auth_set.contains(ex.message_id.trim()) {
+            dropped_excerpt_count += 1;
+            continue;
+        }
+        let cleaned = strip_accumulated_quoted_text(&ex.text, false);
+        let line = format!("[Excerpt {} · {}]: {}", ex.message_id, ex.author, cleaned);
+        if excerpt_chars + line.len() > excerpt_budget {
+            dropped_excerpt_count += 1;
+            continue;
+        }
+        excerpt_chars += line.len();
+        selected_excerpts.push(line);
+    }
+
+    // Cap artifact refs count (default max 5)
+    let dropped_artifact_count = authorized_artifact_ids.len().saturating_sub(5);
+
+    let mut effective_prompt = prompt_for_friend.trim().to_string();
+    if effective_prompt.is_empty() {
+        effective_prompt = core_question.trim().to_string();
+    }
+    if !selected_excerpts.is_empty() {
+        effective_prompt = format!(
+            "{}\n\nAuthorized context excerpts:\n{}",
+            effective_prompt,
+            selected_excerpts.join("\n")
+        );
+    }
+
+    let (mode_used, system_prefix, history_turns, provider_session_id_to_send, recent_turns_included) =
+        if use_stateful_delta {
+            // Stateful continuation: send delta-only current question + excerpts over existing thread session
+            (
+                "stateful_collab_delta".to_string(),
+                None,
+                Vec::new(),
+                existing_session.map(String::from),
+                0usize,
+            )
+        } else {
+            // Stateless (or stateful first turn / rebuild): send systemPrefix + recent K turns within budget
+            let mut history: Vec<(String, String)> = Vec::new();
+            let mut used_chars = full_system_prefix.len() + effective_prompt.len();
+            let mut included_turns = 0usize;
+            for (_, rid, req_text, rep_text) in completed_pairs {
+                let pair_len = req_text.len() + rep_text.len();
+                if used_chars + pair_len > max_chars && included_turns > 0 {
+                    continue;
+                }
+                used_chars += pair_len;
+                if !included_run_ids.contains(&rid) {
+                    included_run_ids.push(rid);
+                }
+                history.push(("user".to_string(), req_text));
+                history.push(("assistant".to_string(), rep_text));
+                included_turns += 1;
+            }
+            let capped_prefix = if full_system_prefix.len() > max_chars / 2 {
+                full_system_prefix.chars().take(max_chars / 2).collect()
+            } else {
+                full_system_prefix
+            };
+            (
+                "stateless_collab_rebuilt".to_string(),
+                Some(capped_prefix),
+                history,
+                None,
+                included_turns,
+            )
+        };
+
+    let mut transmitted_bytes = effective_prompt.len();
+    if let Some(ref sp) = system_prefix {
+        transmitted_bytes += sp.len();
+    }
+    for (_, c) in &history_turns {
+        transmitted_bytes += c.len();
+    }
+
+    let audit = CollabContextAudit {
+        mode_used: mode_used.clone(),
+        included_run_ids,
+        memory_version,
+        recent_turns_included,
+        estimated_tokens: estimate_tokens_from_bytes(transmitted_bytes),
+        transmitted_bytes,
+        dropped_excerpt_count,
+        dropped_artifact_count,
+        redacted_secret_count,
+        includes_full_user_dm: false,
+    };
+
+    Ok(CompiledCollabTurnContext {
+        mode_used,
+        system_prefix,
+        history_turns,
+        effective_prompt,
+        provider_session_id_to_send,
+        audit,
+    })
+}
 
 pub fn build_bidirectional_contracts_payload() -> Value {
     let contracts: Vec<Value> = ADAPTER_SPECS

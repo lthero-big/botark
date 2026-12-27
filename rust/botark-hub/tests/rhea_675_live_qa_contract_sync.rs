@@ -760,8 +760,13 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["metadata"]["kind"] == "friend_dm_reply")
-        .expect("must persist friend_dm_reply");
+        .find(|m| {
+            matches!(
+                m["metadata"]["kind"].as_str(),
+                Some("friend_collab_reply" | "friend_dm_reply")
+            )
+        })
+        .expect("must persist friend_collab_reply or friend_dm_reply");
     assert_eq!(fdm_reply["authorKind"], "bot");
     assert_eq!(fdm_reply["authorId"], beta_route.route_key());
     assert_eq!(fdm_reply["authorDisplayName"], "Gemini Beta");

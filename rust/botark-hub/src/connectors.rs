@@ -204,6 +204,8 @@ pub struct ConnectorStreamOutcome {
     pub usage: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3226,6 +3228,7 @@ pub async fn invoke_connector_upstream_multimodal(
                 },
                 usage,
                 model: Some(model.to_string()),
+                provider_session_id: None,
             })
         }
         "qwen" | "doubao" | "hermes" | "ds-bot" => {
@@ -3394,8 +3397,23 @@ pub async fn invoke_connector_upstream_multimodal(
                 drop(resp);
                 return Err(map_upstream_error(Some(st), false));
             }
+            let header_session_id = resp
+                .headers()
+                .get("x-provider-session-id")
+                .and_then(|h| h.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             let raw = resp.text().await.unwrap_or_default();
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let body_session_id = v
+                    .get("sessionId")
+                    .or_else(|| v.get("session_id"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or(header_session_id.clone());
                 let extracted = v
                     .pointer("/choices/0/message/content")
                     .and_then(|x| x.as_str())
@@ -3410,6 +3428,7 @@ pub async fn invoke_connector_upstream_multimodal(
                         thought: None,
                         usage,
                         model: used_model,
+                        provider_session_id: body_session_id,
                     });
                 }
             }
@@ -3443,6 +3462,7 @@ pub async fn invoke_connector_upstream_multimodal(
                 thought: None,
                 usage: None,
                 model: used_model,
+                provider_session_id: header_session_id,
             })
         }
         _ => Err(HubError::new(
@@ -3450,6 +3470,151 @@ pub async fn invoke_connector_upstream_multimodal(
             "Platform cannot execute in Hub cloud",
             StatusCode::FORBIDDEN,
         )),
+    }
+}
+
+/// Invokes an enrolled connector upstream for a RHEA-680 background friend collaboration turn.
+/// - Stateless providers receive thread-scoped `system_prefix` + recent `K` thread turns + `prompt`.
+/// - Stateful providers (`hermes`) additionally receive/propagate `provider_session_id` (thread-exclusive,
+///   never reusing the user's direct DM session) and send delta-only payloads on resumed sessions.
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_connector_upstream_collab(
+    provider_id: &str,
+    config: &CloudConnectorNonSecretConfig,
+    secret: &CloudConnectorSecretPayload,
+    system_prefix: Option<&str>,
+    prompt: &str,
+    history_turns: &[(String, String)],
+    provider_session_id: Option<&str>,
+    allow_loopback: bool,
+    timeout_ms: u64,
+) -> HubResult<ConnectorStreamOutcome> {
+    let clamped_timeout = timeout_ms.clamp(50, 90_000);
+    if provider_id == "hermes" {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(clamped_timeout))
+            .build()
+            .map_err(|_| map_upstream_error(None, false))?;
+        let base = config
+            .gateway_url
+            .as_deref()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        assert_safe_outbound_endpoint_dns(base, allow_loopback, "Hermes gatewayUrl").await?;
+        let m = config.model.as_deref().unwrap_or("hermes-agent");
+        let mut msgs = Vec::new();
+        if let Some(sp) = system_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            msgs.push(json!({ "role": "system", "content": sp }));
+        }
+        for (role, content) in history_turns {
+            if content.trim().is_empty() {
+                continue;
+            }
+            msgs.push(json!({
+                "role": if role == "assistant" || role == "model" { "assistant" } else { "user" },
+                "content": content
+            }));
+        }
+        msgs.push(json!({ "role": "user", "content": prompt }));
+        let mut req_body = json!({
+            "model": m,
+            "messages": msgs,
+            "stream": false
+        });
+        if let Some(t) = config.temperature {
+            req_body["temperature"] = json!(t);
+        }
+        if let Some(sid) = provider_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req_body["session_id"] = json!(sid);
+            req_body["sessionId"] = json!(sid);
+        }
+        let mut req = client
+            .post(format!("{}/v1/chat/completions", base))
+            .bearer_auth(secret.token.as_deref().unwrap_or(""))
+            .json(&req_body);
+        if let Some(sid) = provider_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("x-botark-session-id", sid);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| map_upstream_error(None, e.is_timeout()))?;
+        if !resp.status().is_success() {
+            let st = resp.status().as_u16();
+            drop(resp);
+            return Err(map_upstream_error(Some(st), false));
+        }
+        let header_sid = resp
+            .headers()
+            .get("x-provider-session-id")
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let raw = resp.text().await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            let body_sid = v
+                .get("sessionId")
+                .or_else(|| v.get("session_id"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or(header_sid);
+            let extracted = v
+                .pointer("/choices/0/message/content")
+                .and_then(|x| x.as_str())
+                .or_else(|| v.get("text").and_then(|x| x.as_str()))
+                .or_else(|| v.get("reply").and_then(|x| x.as_str()))
+                .unwrap_or("");
+            if !extracted.trim().is_empty() {
+                return Ok(ConnectorStreamOutcome {
+                    text: extracted.to_string(),
+                    thought: None,
+                    usage: v.get("usage").cloned(),
+                    model: Some(m.to_string()),
+                    provider_session_id: body_sid,
+                });
+            }
+        }
+        return Err(HubError::new(
+            "UPSTREAM_ERROR",
+            "Hermes upstream returned empty reply",
+            StatusCode::BAD_GATEWAY,
+        ));
+    }
+
+    let mut collab_cfg = config.clone();
+    // Combine connector's base system_instruction with compiled collab thread system_prefix
+    if let Some(sp) = system_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        let merged = match config
+            .system_instruction
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(orig) => format!("{}\n\n{}", orig, sp),
+            None => sp.to_string(),
+        };
+        collab_cfg.system_instruction = Some(merged);
+    }
+    // Use isolated_run = false so thread-scoped systemInstruction & history_turns are transmitted.
+    // Attachments are empty here unless explicitly authorized, preserving strict isolation.
+    let fut = invoke_connector_upstream_multimodal(
+        provider_id,
+        &collab_cfg,
+        secret,
+        prompt,
+        history_turns,
+        &[],
+        false,
+        allow_loopback,
+        clamped_timeout.max(500),
+    );
+    match tokio::time::timeout(Duration::from_millis(clamped_timeout), fut).await {
+        Ok(res) => res,
+        Err(_) => Err(map_upstream_error(None, true)),
     }
 }
 
