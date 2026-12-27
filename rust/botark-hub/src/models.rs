@@ -149,6 +149,88 @@ pub struct PersistedNonceEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OAuthIdentityRecord {
+    pub identity_id: String,
+    pub tenant_id: String,
+    pub user_id: String,
+    pub provider: String,
+    pub provider_subject: String,
+    pub email: String,
+    #[serde(default)]
+    pub email_verified: bool,
+    pub linked_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedOAuthFlow {
+    pub state_hash: String,
+    pub browser_binding_hash: String,
+    pub tenant_id: String,
+    pub provider: String,
+    pub pkce_verifier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce_hash: Option<String>,
+    pub hub_callback_uri: String,
+    pub client_redirect_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_to: Option<String>,
+    pub client_kind: String,
+    pub purpose: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_token_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_pkce_challenge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_state: Option<String>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedOAuthExchangeCode {
+    pub code_hash: String,
+    pub tenant_id: String,
+    pub user_id: String,
+    pub user_token_version: u64,
+    pub provider: String,
+    pub client_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_pkce_challenge: Option<String>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedOAuthLinkTicket {
+    pub ticket_hash: String,
+    pub tenant_id: String,
+    pub user_id: String,
+    pub device_id: String,
+    pub user_token_version: u64,
+    pub provider: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UserAuthStateSnapshot {
     #[serde(default)]
     pub invites: Vec<InviteRecord>,
@@ -156,6 +238,8 @@ pub struct UserAuthStateSnapshot {
     pub bootstrap: Option<BootstrapChallengeRecord>,
     #[serde(default)]
     pub registration_policy: RegistrationPolicy,
+    #[serde(default)]
+    pub oauth_identities: Vec<OAuthIdentityRecord>,
 
     pub schema_version: u32,
     #[serde(default)]
@@ -171,6 +255,7 @@ impl Default for UserAuthStateSnapshot {
             invites: vec![],
             bootstrap: None,
             registration_policy: RegistrationPolicy::default(),
+            oauth_identities: Vec::new(),
             users: Vec::new(),
             seen_nonces: Vec::new(),
         }
@@ -243,6 +328,8 @@ pub struct DeviceGrantRecord {
     pub user_token_version: u64,
     #[serde(default)]
     pub auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reauth_at_ms: Option<i64>,
 
     pub device_id: String,
     pub tenant_id: String,
@@ -574,6 +661,12 @@ pub struct SecurityStateSnapshot {
     pub audit_log: Vec<SecurityAuditEntry>,
     #[serde(default)]
     pub delegation_approvals: Vec<PersistedDelegationApproval>,
+    #[serde(default)]
+    pub oauth_flows: Vec<PersistedOAuthFlow>,
+    #[serde(default)]
+    pub oauth_exchange_codes: Vec<PersistedOAuthExchangeCode>,
+    #[serde(default)]
+    pub oauth_link_tickets: Vec<PersistedOAuthLinkTicket>,
 }
 
 impl SecurityStateSnapshot {
@@ -589,6 +682,9 @@ impl SecurityStateSnapshot {
             seen_nonces: Vec::new(),
             audit_log: Vec::new(),
             delegation_approvals: Vec::new(),
+            oauth_flows: Vec::new(),
+            oauth_exchange_codes: Vec::new(),
+            oauth_link_tickets: Vec::new(),
         }
     }
 }

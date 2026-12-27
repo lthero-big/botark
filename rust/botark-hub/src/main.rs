@@ -504,6 +504,18 @@ async fn run_serve(
         }
     }
 
+    let is_loopback_bind = host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    let oauth = botark_hub::oauth::OAuthConfig::from_env_lookup(
+        |k| env_or(&file_env, k),
+        is_loopback_bind,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("[botark-hub] FATAL: invalid OAuth configuration: {}", e.message);
+        std::process::exit(1);
+    });
+
     let config = HubConfig {
         bind_policy,
         trust_proxy,
@@ -527,6 +539,7 @@ async fn run_serve(
             == Some("true"),
         allowed_origins,
         web_dist_dir,
+        oauth,
         ..HubConfig::default()
     };
 

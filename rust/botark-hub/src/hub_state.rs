@@ -69,6 +69,7 @@ const MAX_PULL_LIMIT: usize = 200;
 
 pub const USER_AUTH_ENDPOINTS: &[&str] = &[
     "/api/hub/v1/auth/methods",
+    "/api/hub/v1/auth/identities",
     "/api/hub/v1/auth/bootstrap",
     "/api/hub/v1/auth/password/change",
     "/api/hub/v1/auth/pairing/challenges",
@@ -81,6 +82,11 @@ pub const USER_AUTH_ENDPOINTS: &[&str] = &[
     "/api/hub/v1/auth/devices/:deviceId/archive",
     "/api/hub/v1/auth/devices/archive-revoked",
     "/api/hub/v1/auth/logout",
+    "/api/hub/v1/auth/oauth/:provider/start",
+    "/api/hub/v1/auth/oauth/:provider/callback",
+    "/api/hub/v1/auth/oauth/:provider/link/start",
+    "/api/hub/v1/auth/oauth/exchange",
+    "/api/hub/v1/auth/oauth/:provider",
 ];
 
 const ALLOWED_PLATFORMS: &[&str] = &["mac", "windows", "linux", "ios", "android", "web", "cli"];
@@ -110,6 +116,13 @@ const ALLOWED_BOT_PLATFORMS: &[&str] = &[
 const ALLOWED_WORKSPACE_ACTIONS: &[&str] = &["DIRECTORY", "MESSAGE", "GROUP", "DELEGATE"];
 
 const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
+    "oauth.started",
+    "oauth.login_succeeded",
+    "oauth.login_denied",
+    "oauth.identity_linked",
+    "oauth.identity_unlinked",
+    "oauth.takeover_blocked",
+    "oauth.exchange_completed",
     "user.created",
     "user.updated",
     "user.disabled",
@@ -190,6 +203,17 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
 ];
 
 const ALLOWED_AUDIT_REASONS: &[&str] = &[
+    "OAUTH_DISABLED",
+    "OAUTH_STATE_INVALID",
+    "OAUTH_PKCE_MISMATCH",
+    "OAUTH_NONCE_MISMATCH",
+    "OAUTH_REDIRECT_INVALID",
+    "OAUTH_PROVIDER_ERROR",
+    "VERIFIED_EMAIL_REQUIRED",
+    "ACCOUNT_EXISTS_EXPLICIT_LINK_REQUIRED",
+    "IDENTITY_IN_USE",
+    "PROVIDER_ALREADY_LINKED",
+    "REAUTH_REQUIRED",
     "ADMIN_REQUIRED",
     "USER_DISABLED",
     "ACCOUNT_PENDING",
@@ -381,6 +405,7 @@ pub struct HubConfig {
     pub max_staged_attachments_per_account: usize,
     pub max_staged_bytes_per_account: usize,
     pub max_concurrent_attachment_uploads: usize,
+    pub oauth: crate::oauth::OAuthConfig,
 }
 
 impl Default for HubConfig {
@@ -419,6 +444,7 @@ impl Default for HubConfig {
             max_staged_attachments_per_account: DEFAULT_MAX_STAGED_ATTACHMENTS_PER_ACCOUNT,
             max_staged_bytes_per_account: DEFAULT_MAX_STAGED_BYTES_PER_ACCOUNT,
             max_concurrent_attachment_uploads: DEFAULT_MAX_CONCURRENT_ATTACHMENT_UPLOADS,
+            oauth: crate::oauth::OAuthConfig::default(),
         }
     }
 }
@@ -516,6 +542,7 @@ pub struct HubEngine {
     pub(crate) cookie_bind_key: Zeroizing<[u8; 32]>,
     pub(crate) csrf_key: Zeroizing<[u8; 32]>,
     pub(crate) receipt_seal_key: Zeroizing<[u8; 32]>,
+    pub google_jwks: Arc<crate::google_jwks::GoogleJwksCache>,
     pub config: HubConfig,
     pub storage: Arc<dyn StorageBackend>,
     pub context_governance: Arc<ContextGovernanceEngine>,
@@ -648,6 +675,7 @@ impl HubEngine {
             cookie_bind_key,
             csrf_key,
             receipt_seal_key,
+            google_jwks: Arc::new(crate::google_jwks::GoogleJwksCache::new()),
             collab_cancel_tokens: RwLock::new(HashMap::new()),
             inner: RwLock::new(HubInner {
                 event_log,
@@ -678,12 +706,12 @@ impl HubEngine {
         self.storage.save_content_slots(&inner.content_slots)
     }
 
-    fn persist_security_state(&self, inner: &mut HubInner) -> HubResult<()> {
+    pub(crate) fn persist_security_state(&self, inner: &mut HubInner) -> HubResult<()> {
         inner.security_state.seen_nonces = inner.replay_guard.export_entries(now_ms());
         self.storage.save_security_state(&inner.security_state)
     }
 
-    fn persist_users_state(&self, inner: &mut HubInner) -> HubResult<()> {
+    pub(crate) fn persist_users_state(&self, inner: &mut HubInner) -> HubResult<()> {
         inner.users_state.seen_nonces = inner.auth_replay_guard.export_entries(now_ms());
         self.storage.save_users_state(&inner.users_state)
     }
@@ -865,7 +893,7 @@ impl HubEngine {
                 "protocol": "botark-user-auth/1.0",
                 "selfRegistrationEnabled": false,
                 "registrationPolicy": self.inner.read().unwrap().users_state.registration_policy,
-                "oauthProviders": [],
+                "oauthProviders": self.oauth_enabled_providers(),
                 "endpoints": USER_AUTH_ENDPOINTS
             }
         });
@@ -920,7 +948,7 @@ impl HubEngine {
     // Audit Logging (Strictly Allowlisted, Zero Free-Text)
     // -----------------------------------------------------------------------
 
-    fn push_audit(
+    pub(crate) fn push_audit(
         inner: &mut HubInner,
         action: &str,
         outcome: &str,
@@ -1450,6 +1478,15 @@ impl HubEngine {
             scopes,
             None,
         )?;
+        if let Some(dev) = inner
+            .security_state
+            .devices
+            .iter_mut()
+            .find(|d| d.device_id == issued.device.device_id)
+        {
+            dev.last_reauth_at_ms = Some(now_ms());
+        }
+        self.persist_security_state(&mut inner)?;
         Ok((user_view, issued))
     }
 
@@ -1592,6 +1629,15 @@ impl HubEngine {
             scopes,
             Some(spec.canonical_origin),
         )?;
+        if let Some(dev) = inner
+            .security_state
+            .devices
+            .iter_mut()
+            .find(|d| d.device_id == issued.device.device_id)
+        {
+            dev.last_reauth_at_ms = Some(now_ms());
+        }
+        self.persist_security_state(&mut inner)?;
         let csrf_binding_id = inner
             .security_state
             .devices
@@ -1646,8 +1692,18 @@ impl HubEngine {
     // Device Registration, Auth, Refresh Rotation, Revoke + WS Kick, Archive
     // -----------------------------------------------------------------------
 
+    pub(crate) fn normalize_platform_for_oauth(raw: &str) -> HubResult<String> {
+        normalize_platform(Some(raw))
+    }
+
+    pub(crate) fn resolve_scopes_for_oauth(
+        requested: Option<Vec<String>>,
+    ) -> HubResult<Vec<String>> {
+        resolve_requested_scopes(requested)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn register_device_locked(
+    pub(crate) fn register_device_locked(
         &self,
         inner: &mut HubInner,
         tenant_id: &str,
@@ -1694,6 +1750,7 @@ impl HubEngine {
         let rec = DeviceGrantRecord {
             user_token_version: user.token_version,
             auth_method: Some("local".into()),
+            last_reauth_at_ms: None,
             device_id: device_id.clone(),
             tenant_id: tenant_id.to_string(),
             account_id: account_id.to_string(),

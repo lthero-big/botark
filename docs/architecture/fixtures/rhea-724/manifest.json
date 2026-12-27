@@ -1,0 +1,31 @@
+{
+  "schemaVersion": "rhea-724-fixture-manifest/v1",
+  "privacyAttestation": {
+    "syntheticOnly": true,
+    "containsRealUserData": false,
+    "containsRealSecrets": false,
+    "containsPrivateKeyMaterial": false
+  },
+  "files": {
+    "jwks_google_synthetic.json": {
+      "relativePath": "docs/architecture/fixtures/rhea-724/jwks_google_synthetic.json",
+      "bytes": 1749,
+      "sha256": "67656364c095cd81d205bbde8f71a2703f3d3b2ce1b872f67c6f95963f56e0de"
+    },
+    "google_id_tokens_synthetic.json": {
+      "relativePath": "docs/architecture/fixtures/rhea-724/google_id_tokens_synthetic.json",
+      "bytes": 12947,
+      "sha256": "934195720cb2494109c9881fa6d201938f90bc2e8cbcc60c006be71ad50fdce2"
+    },
+    "github_idp_synthetic.json": {
+      "relativePath": "docs/architecture/fixtures/rhea-724/github_idp_synthetic.json",
+      "bytes": 2812,
+      "sha256": "75262b30c28121d0715ebe06ee8fe7ca01b2c7e7a6b257572acb1e7a6a4e45d5"
+    },
+    "rhea-724-oauth-test-vectors.json": {
+      "relativePath": "docs/architecture/rhea-724-oauth-test-vectors.json",
+      "bytes": 29499,
+      "sha256": "3cc62c6b6fba62cb6af3a2475487e1298c6cbddf526b27c5dad62cdef6c34812"
+    }
+  }
+}
