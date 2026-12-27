@@ -708,6 +708,7 @@ fn t8_golden_vectors_hashes_surfaces_fsm_ws_whitelist_and_restart_convergence() 
                     last_processed_message_id: None,
                     thread_cursors: None,
                     provider_session_id: None,
+                    provider_session_scope: None,
                     provider_session_generation: 1,
                     session_mode: "stateless".into(),
                     brief_version_seen: None,
@@ -1415,6 +1416,10 @@ async fn t1_t2_t3_t7_continuity_isolation_guards_and_legacy_lifecycle() {
             pinned: Some(false),
             group_mode: None,
             max_turns: None,
+            coordinator_id: None,
+            max_relay_hops: None,
+            max_revisits_per_member: None,
+            allow_relay_return: None,
             parent_conversation_id: Some(dm_a_id.clone()),
             parent_message_id: None,
             participants: vec![HubParticipant {

@@ -2993,6 +2993,36 @@ fn build_openai_user_content(
 ///   without false-positive blocking of custom endpoint IDs (such as Doubao `ep-*`).
 /// - Rejects unsupported MIME types fail-closed (`415 PROVIDER_UNSUPPORTED_ATTACHMENT`) and
 ///   never drops attachments silently.
+pub fn validate_provider_session_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii())
+    {
+        return None;
+    }
+    // Never accidentally persist an echoed API key or bearer secret as a provider session ID.
+    if crate::security::assert_no_secrets(trimmed, None).is_err() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_session_id_from_json(v: &Value) -> Option<String> {
+    let raw = v
+        .get("sessionId")
+        .or_else(|| v.get("session_id"))
+        .or_else(|| v.pointer("/accepted/sessionId"))
+        .or_else(|| v.pointer("/accepted/session_id"))
+        .or_else(|| v.pointer("/data/sessionId"))
+        .or_else(|| v.pointer("/data/session_id"))
+        .and_then(|x| x.as_str())?;
+    validate_provider_session_id(raw)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn invoke_connector_upstream_multimodal(
     provider_id: &str,
@@ -3002,6 +3032,36 @@ pub async fn invoke_connector_upstream_multimodal(
     history_turns: &[(String, String)],
     attachments: &[crate::models::ConnectorAttachmentInput],
     isolated_run: bool,
+    allow_loopback: bool,
+    timeout_ms: u64,
+) -> HubResult<ConnectorStreamOutcome> {
+    invoke_connector_upstream_multimodal_with_session(
+        provider_id,
+        config,
+        secret,
+        prompt,
+        history_turns,
+        attachments,
+        isolated_run,
+        None,
+        None,
+        allow_loopback,
+        timeout_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_connector_upstream_multimodal_with_session(
+    provider_id: &str,
+    config: &CloudConnectorNonSecretConfig,
+    secret: &CloudConnectorSecretPayload,
+    prompt: &str,
+    history_turns: &[(String, String)],
+    attachments: &[crate::models::ConnectorAttachmentInput],
+    isolated_run: bool,
+    provider_session_id: Option<&str>,
+    mut on_session_id: Option<Box<dyn FnMut(&str) + Send>>,
     allow_loopback: bool,
     timeout_ms: u64,
 ) -> HubResult<ConnectorStreamOutcome> {
@@ -3340,6 +3400,12 @@ pub async fn invoke_connector_upstream_multimodal(
                     if let Some(t) = config.temperature {
                         req_body["temperature"] = json!(t);
                     }
+                    if !isolated_run {
+                        if let Some(sid) = provider_session_id.and_then(validate_provider_session_id) {
+                            req_body["session_id"] = json!(sid);
+                            req_body["sessionId"] = json!(sid);
+                        }
+                    }
                     (
                         format!("{}/v1/chat/completions", base),
                         secret.token.as_deref().unwrap_or(""),
@@ -3385,10 +3451,13 @@ pub async fn invoke_connector_upstream_multimodal(
                 }
             };
 
-            let resp = client
-                .post(&url)
-                .bearer_auth(token)
-                .json(&body)
+            let mut req_builder = client.post(&url).bearer_auth(token).json(&body);
+            if provider_id == "hermes" && !isolated_run {
+                if let Some(sid) = provider_session_id.and_then(validate_provider_session_id) {
+                    req_builder = req_builder.header("x-botark-session-id", sid);
+                }
+            }
+            let resp = req_builder
                 .send()
                 .await
                 .map_err(|e| map_upstream_error(None, e.is_timeout()))?;
@@ -3400,20 +3469,70 @@ pub async fn invoke_connector_upstream_multimodal(
             let header_session_id = resp
                 .headers()
                 .get("x-provider-session-id")
+                .or_else(|| resp.headers().get("x-hermes-session-id"))
                 .and_then(|h| h.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let raw = resp.text().await.unwrap_or_default();
+                .and_then(validate_provider_session_id);
+
+            let mut discovered_session_id: Option<String> = None;
+            let mut record_early_sid = |sid: &str| {
+                if discovered_session_id.as_deref() == Some(sid) {
+                    return;
+                }
+                discovered_session_id = Some(sid.to_string());
+                if let Some(ref mut cb) = on_session_id {
+                    cb(sid);
+                }
+            };
+            if let Some(ref hsid) = header_session_id {
+                record_early_sid(hsid);
+            }
+
+            // Stream response incrementally so Hermes `accepted` / sessionId SSE frames are
+            // persisted immediately even if the upstream stream drops mid-flight.
+            let mut raw_bytes: Vec<u8> = Vec::new();
+            let mut scanned_offset: usize = 0;
+            let mut body_stream = resp.bytes_stream();
+            while let Some(chunk_res) = futures_util::StreamExt::next(&mut body_stream).await {
+                match chunk_res {
+                    Ok(chunk) => {
+                        if raw_bytes.len().saturating_add(chunk.len()) <= 4 * 1024 * 1024 {
+                            raw_bytes.extend_from_slice(&chunk);
+                        }
+                        if provider_id == "hermes" {
+                            if let Ok(full_str) = std::str::from_utf8(&raw_bytes) {
+                                while let Some(nl_rel) = full_str[scanned_offset..].find('\n') {
+                                    let line_end = scanned_offset + nl_rel;
+                                    let line = full_str[scanned_offset..line_end].trim();
+                                    scanned_offset = line_end + 1;
+                                    if let Some(data) = line.strip_prefix("data:").map(str::trim) {
+                                        if !data.is_empty() && data != "[DONE]" {
+                                            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                                                if let Some(sid) = extract_session_id_from_json(&v) {
+                                                    record_early_sid(&sid);
+                                                }
+                                            }
+                                        }
+                                    } else if line.starts_with('{') && line.ends_with('}') {
+                                        if let Ok(v) = serde_json::from_str::<Value>(line) {
+                                            if let Some(sid) = extract_session_id_from_json(&v) {
+                                                record_early_sid(&sid);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return Err(map_upstream_error(None, e.is_timeout()));
+                    }
+                }
+            }
+            let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                let body_session_id = v
-                    .get("sessionId")
-                    .or_else(|| v.get("session_id"))
-                    .and_then(|x| x.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .or(header_session_id.clone());
+                if let Some(sid) = extract_session_id_from_json(&v) {
+                    record_early_sid(&sid);
+                }
                 let extracted = v
                     .pointer("/choices/0/message/content")
                     .and_then(|x| x.as_str())
@@ -3428,7 +3547,7 @@ pub async fn invoke_connector_upstream_multimodal(
                         thought: None,
                         usage,
                         model: used_model,
-                        provider_session_id: body_session_id,
+                        provider_session_id: discovered_session_id.or(header_session_id),
                     });
                 }
             }
@@ -3439,6 +3558,9 @@ pub async fn invoke_connector_upstream_multimodal(
                         continue;
                     }
                     if let Ok(v) = serde_json::from_str::<Value>(data) {
+                        if let Some(sid) = extract_session_id_from_json(&v) {
+                            record_early_sid(&sid);
+                        }
                         if let Some(piece) = v
                             .pointer("/choices/0/delta/content")
                             .and_then(|x| x.as_str())
@@ -3462,7 +3584,7 @@ pub async fn invoke_connector_upstream_multimodal(
                 thought: None,
                 usage: None,
                 model: used_model,
-                provider_session_id: header_session_id,
+                provider_session_id: discovered_session_id.or(header_session_id),
             })
         }
         _ => Err(HubError::new(

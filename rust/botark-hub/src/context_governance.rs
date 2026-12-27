@@ -753,6 +753,7 @@ impl ContextGovernanceEngine {
                 last_processed_message_id: None,
                 thread_cursors: None,
                 provider_session_id: provider_session_id.map(String::from),
+                provider_session_scope: None,
                 provider_session_generation: 1,
                 session_mode: session_mode.to_string(),
                 brief_version_seen: None,
@@ -1108,6 +1109,7 @@ impl ContextGovernanceEngine {
             last_processed_message_id: last_msg_id,
             thread_cursors: base_cursor.thread_cursors.clone(),
             provider_session_id: base_cursor.provider_session_id.clone(),
+            provider_session_scope: base_cursor.provider_session_scope.clone(),
             provider_session_generation: if requires_session_rotation {
                 base_cursor.provider_session_generation + 1
             } else {
@@ -1298,8 +1300,21 @@ impl ContextGovernanceEngine {
         self.recovery_by_bot_conv.write().unwrap().remove(&key);
 
         let mut next = compiled.report.next_cursor.clone();
+        let persisted =
+            hub.get_bot_cursor(ctx, &compiled.conversation_id, &compiled.bot_route_key)?;
         if let Some(psid) = provider_session_id {
             next.provider_session_id = Some(psid.to_string());
+        } else if let Some(ref p) = persisted {
+            if next.provider_session_id.is_none() {
+                next.provider_session_id = p.provider_session_id.clone();
+            }
+        }
+        // Always preserve server-bound `provider_session_scope` written by `persist_provider_session_id_early`
+        // so normal Turn-1 success does NOT wipe scope back to `None`!
+        if next.provider_session_scope.is_none() {
+            if let Some(ref p) = persisted {
+                next.provider_session_scope = p.provider_session_scope.clone();
+            }
         }
         next.last_compiled_at_ms = Some(now_ms());
         hub.save_bot_cursor(ctx, &compiled.conversation_id, &compiled.bot_route_key, next)

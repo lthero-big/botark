@@ -322,6 +322,8 @@ export function LunaChatPane({
   const removeOfflineOutboxItem = useHubConnectionStore((s) => s.removeOfflineOutboxItem)
   const reconnectActive = useHubConnectionStore((s) => s.reconnectActive)
   const selectConversation = useHubConnectionStore((s) => s.selectConversation)
+  const continueConversationRelay = useHubConnectionStore((s) => s.continueConversationRelay)
+  const exportConversationFromHub = useHubConnectionStore((s) => s.exportConversationFromHub)
   const dismissOfflineNodeAlert = useHubConnectionStore((s) => s.dismissOfflineNodeAlert)
   const cancelFriendCollabRun = useHubConnectionStore((s) => s.cancelFriendCollabRun)
   const retryFriendCollabRun = useHubConnectionStore((s) => s.retryFriendCollabRun)
@@ -2047,6 +2049,18 @@ export function LunaChatPane({
             <TranscriptExportMenu
               disabled={visibleTimeline.length === 0}
               getDocument={buildHubTranscriptDocument}
+              onServerExport={async (format) => {
+                const res = await exportConversationFromHub(activeConvId, format)
+                if (!res) return false
+                const blob = new Blob([res.content], { type: res.contentType })
+                const url = URL.createObjectURL(blob)
+                const link = document.createElement('a')
+                link.href = url
+                link.download = res.filename
+                link.click()
+                setTimeout(() => URL.revokeObjectURL(url), 0)
+                return true
+              }}
             />
           </span>
           <IconButton
@@ -2069,6 +2083,26 @@ export function LunaChatPane({
           )}
         </div>
       </header>
+
+      {/* RHEA-698: Group autonomous relay loop-prevention pause banner */}
+      {convKind === 'group' && scoped.relayStateByConversationId?.[activeConvId]?.paused && (
+        <div
+          data-testid="hub-relay-paused-banner"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-sunken px-4 py-2 text-xs text-ink-secondary"
+        >
+          <span>
+            群聊自主接力已暂停（{scoped.relayStateByConversationId[activeConvId]!.paused!.reason} · 跳数{' '}
+            {scoped.relayStateByConversationId[activeConvId]!.paused!.hops}）
+          </span>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => void continueConversationRelay(activeConvId)}
+          >
+            继续接力
+          </Button>
+        </div>
+      )}
 
       {/* Upgraded In-chat Search Bar (i / N jump-to-match, keeps full timeline visible) */}
       {searchOpen && (

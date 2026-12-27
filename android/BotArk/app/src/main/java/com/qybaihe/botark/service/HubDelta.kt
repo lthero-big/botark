@@ -51,13 +51,14 @@ internal fun mergePage(profile: HubProfile, room: String, base: JsonObject, page
                     put("authorId",payload.id("authorId"))
                     put("text",requireNotNull(payload.string("text")))
                     payload.string("replyToMessageId")?.let { put("replyToMessageId",it) }
+                    payload["metadata"]?.let { put("metadata",it) }
                     payload["attachments"]?.let { put("attachments",it.jsonArray) }
                 }
                 val existing = rows[id]?.jsonObject
                 if (existing == null) rows[id] = row
                 else require(existing["text"] == row["text"] && existing["authorId"] == row["authorId"])
             }
-            "cursor.acked" -> Unit
+            "cursor.acked", "collab_run.updated", "collab_thread.updated" -> Unit
             else -> error("Refresh snapshot for mutations or membership changes")
         }
     }
