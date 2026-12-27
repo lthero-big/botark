@@ -470,12 +470,13 @@ public final class HubStore {
         lastDeepLinkNotice = nil
         switch route {
         case .hubOAuthCallback(let payload):
+            let hadActiveHealthyDomain = (activeDomain?.grant != nil && activeDomain?.authRestriction == nil)
             isBusy = true
-            lastError = nil
-            authRestriction = nil
             defer { isBusy = false }
             do {
                 let verification = try oauthCoordinator.consumeCallbackPayload(payload)
+                lastError = nil
+                authRestriction = nil
                 let result = try await HubApiClient.exchangeOAuthCode(
                     verification: verification,
                     serverInfo: discoveredServer?.serverInfo,
@@ -496,9 +497,16 @@ public final class HubStore {
                 return true
             } catch let error as HubClientError {
                 if case .authRestricted(let descriptor) = error {
-                    authRestriction = descriptor
+                    if descriptor.code == .oauthStateInvalid && hadActiveHealthyDomain {
+                        // Never allow an unmatched/spoofed external OAuth callback to pollute an active session domain.
+                        lastDeepLinkNotice = "已忽略未匹配本地活跃流程的 OAuth 回调（\(descriptor.code.rawValue)）。"
+                    } else {
+                        authRestriction = descriptor
+                        lastError = error.localizedDescription
+                    }
+                } else {
+                    lastError = error.localizedDescription
                 }
-                lastError = error.localizedDescription
                 return false
             } catch {
                 lastError = error.localizedDescription

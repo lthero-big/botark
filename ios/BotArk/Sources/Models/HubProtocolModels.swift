@@ -35,9 +35,13 @@ public enum HubProtocolConstants {
     public static let maxDomainPendingQueueBytes = 40 * 1024 * 1024
     public static let maxDomainPendingQueueCount = 100
 
-    /// Least-privilege scopes requested during standard device pairing.
+    /// Least-privilege scopes requested during standard device pairing (`pairing/complete`).
     public static let minimalPairingScopes: [String] = ["sync:read", "sync:write"]
     public static let syncWriteScope = "sync:write"
+    public static let deviceManageScope = "device:manage"
+    /// Scopes requested by interactive user-authenticated sessions (login, invite register, PKCE OAuth)
+    /// so user self-pairing (`POST /auth/pairing/challenges`) and device management succeed on Rust Hub.
+    public static let interactiveAuthScopes: [String] = ["sync:read", "sync:write", "device:manage"]
     /// Optional scope requested on-demand when the user opts into attachment download/preview.
     public static let attachmentReadScope = "attachment:read"
     /// Bounded FIFO caps for persisted notification deduplication ledgers inside Keychain domain state.

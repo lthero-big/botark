@@ -190,6 +190,7 @@ final class HubAuthAndOAuthTests: XCTestCase {
         let now: Int64 = 1_760_000_000_000
         let logoutCalled = AuthLockedBox(false)
         let seenLoginIdentifier = AuthLockedBox<String?>(nil)
+        let seenLoginScopes = AuthLockedBox<[String]>([])
 
         HubAuthMockURLProtocol.register(host: host) { request in
             let path = request.url?.path ?? ""
@@ -216,7 +217,9 @@ final class HubAuthAndOAuthTests: XCTestCase {
             }
             if path.hasSuffix("/auth/login") {
                 let body = authMockBody(from: request) ?? [:]
+                let reqScopes = (body["requestedScopes"] as? [String]) ?? []
                 seenLoginIdentifier.withLock { $0 = body["identifier"] as? String }
+                seenLoginScopes.withLock { $0 = reqScopes }
                 return try authMockJSON(url: request.url!, status: 200, body: [
                     "ok": true,
                     "hubId": "hub-prod-synth",
@@ -239,7 +242,7 @@ final class HubAuthAndOAuthTests: XCTestCase {
                         "deviceKeyFingerprint": "fp_ios_synth_1",
                         "createdAtMs": now,
                         "accessExpiresAtMs": now + 600_000,
-                        "scopes": ["sync:read", "sync:write", "device:manage"]
+                        "scopes": reqScopes
                     ]
                 ])
             }
@@ -261,11 +264,14 @@ final class HubAuthAndOAuthTests: XCTestCase {
                 ])
             }
             if path.hasSuffix("/auth/pairing/challenges") {
+                // Mirror real Rust Hub (`server.rs`) nested `{ "ok": true, "challenge": { ... } }` shape.
                 return try authMockJSON(url: request.url!, status: 201, body: [
                     "ok": true,
-                    "pairingToken": "hubpair_synth_self_01",
-                    "expiresAtMs": now + 300_000,
-                    "allowedScopes": ["sync:read", "sync:write"]
+                    "challenge": [
+                        "pairingToken": "hubpair_synth_self_01",
+                        "expiresAtMs": now + 300_000,
+                        "allowedScopes": ["sync:read", "sync:write"]
+                    ]
                 ])
             }
             if path.hasSuffix("/auth/logout") {
@@ -308,6 +314,13 @@ final class HubAuthAndOAuthTests: XCTestCase {
             nowMs: { now }
         )
         XCTAssertEqual(seenLoginIdentifier.withLock { $0 }, "alice@example.test")
+        XCTAssertEqual(
+            seenLoginScopes.withLock { $0 },
+            ["sync:read", "sync:write", "device:manage"],
+            "Interactive login must request device:manage while keeping attachment:read opt-in"
+        )
+        XCTAssertEqual(HubProtocolConstants.minimalPairingScopes, ["sync:read", "sync:write"])
+        XCTAssertEqual(loginResult.grant.grantedScopes, ["sync:read", "sync:write", "device:manage"])
         XCTAssertEqual(loginResult.profile.hubId, "hub-prod-synth")
         XCTAssertEqual(loginResult.profile.accountId, "acct_synth_alice")
         XCTAssertFalse(loginResult.mustChangePassword)
@@ -324,6 +337,8 @@ final class HubAuthAndOAuthTests: XCTestCase {
 
         let challenge = try await client.issueSelfPairingChallenge(allowedScopes: ["sync:read", "sync:write"])
         XCTAssertEqual(challenge.pairingToken, "hubpair_synth_self_01")
+        XCTAssertEqual(challenge.expiresAtMs, now + 300_000)
+        XCTAssertEqual(challenge.allowedScopes, ["sync:read", "sync:write"])
 
         await client.logout()
         XCTAssertTrue(logoutCalled.withLock { $0 })
@@ -417,6 +432,7 @@ final class HubAuthAndOAuthTests: XCTestCase {
 
         let sent = capturedRegisterBody.withLock { $0 } ?? [:]
         XCTAssertEqual(sent["inviteToken"] as? String, "hubinv_synth_valid_01")
+        XCTAssertEqual(sent["requestedScopes"] as? [String], ["sync:read", "sync:write", "device:manage"])
         XCTAssertNil(sent["accountId"], "Client must NEVER send accountId on register")
         XCTAssertNil(sent["userId"], "Client must NEVER send userId on register")
         XCTAssertNil(sent["tenantId"], "Client must NEVER send tenantId on register")
@@ -726,6 +742,7 @@ final class HubAuthAndOAuthTests: XCTestCase {
         let exchangedBody = exchangeBodyBox.withLock { $0 } ?? [:]
         XCTAssertEqual(exchangedBody["exchangeCode"] as? String, "exch_synth_60s_01")
         XCTAssertEqual(exchangedBody["appCodeVerifier"] as? String, verification.pendingSession.appCodeVerifier)
+        XCTAssertEqual(exchangedBody["requestedScopes"] as? [String], ["sync:read", "sync:write", "device:manage"])
 
         // 5c. 10-minute TTL expiry wipes pending PKCE session and rejects stale callback.
         let prepared = try coordinator.prepareAuthorization(discovered: enabledDiscovered, provider: .google)
@@ -896,5 +913,277 @@ final class HubAuthAndOAuthTests: XCTestCase {
             XCTAssertFalse(desc.title.isEmpty)
             XCTAssertFalse(desc.message.isEmpty)
         }
+    }
+
+    // MARK: - 8. Regression: Spoofed OAuth Error Callback Without Valid State Must Fail Closed & Never Pollute Active Domain
+
+    @MainActor
+    func testSpoofedOAuthErrorCallbackWithoutValidStateRejectedAndNeverPollutesActiveDomain() async throws {
+        let now: Int64 = 1_760_000_000_000
+        let secretStore = InMemoryHubSecretStore()
+        let domainStore = HubDomainStore(backend: secretStore)
+        let activeProfile = HubProfile(
+            hubId: "hub-live-synth",
+            accountId: "acct-live-alice",
+            displayName: "Active Alice Hub",
+            endpointUrl: "https://hub-live-oauth.example.test"
+        )
+        let activeGrant = HubGrant(
+            deviceId: "dev-live-1",
+            fingerprint: "fp-live-1",
+            accessToken: "live-access-1",
+            refreshToken: "live-refresh-1",
+            accessExpiresAtMs: now + 600_000,
+            grantedScopes: ["sync:read", "sync:write", "device:manage"]
+        )
+        let activeUser = HubUserView(
+            userId: "usr-live-alice",
+            username: "alice",
+            email: "alice@example.test",
+            displayName: "Alice",
+            tenantId: "tenant_a",
+            accountId: "acct-live-alice",
+            role: .member,
+            status: .active,
+            mustChangePassword: false
+        )
+        try domainStore.saveDomain(HubDomainState(profile: activeProfile, grant: activeGrant, currentUser: activeUser))
+        domainStore.setActiveDomainKey(activeProfile.domainKey)
+
+        let hubStore = HubStore(
+            domainStore: domainStore,
+            session: makeMockSession(),
+            notificationPoster: NoOpHubNotificationPoster(),
+            oauthSecretStore: secretStore,
+            nowMs: { now }
+        )
+        XCTAssertNil(hubStore.authRestriction)
+        XCTAssertEqual(hubStore.activeAccountAuthState, .authenticated(activeUser))
+
+        // 8a. External forged deep link WITHOUT state or WITH forged state MUST return OAUTH_STATE_INVALID
+        // and MUST NOT overwrite `authRestriction` with spoofed `USER_DISABLED`.
+        let forgedNoState = URL(string: "botark://auth/callback?auth_error=USER_DISABLED")!
+        let forgedWrongState = URL(string: "botark://auth/callback?auth_error=USER_DISABLED&state=forged_state_xyz")!
+        for forgedURL in [forgedNoState, forgedWrongState] {
+            XCTAssertThrowsError(try hubStore.oauthCoordinator.consumeCallbackURL(forgedURL)) { error in
+                if case HubClientError.authRestricted(let desc) = error {
+                    XCTAssertEqual(desc.code, .oauthStateInvalid, "Must NEVER trust errorCode before verifying state")
+                } else {
+                    XCTFail("Expected oauthStateInvalid, got \(error)")
+                }
+            }
+            let route = BotArkDeepLinkRouter.route(url: forgedURL)
+            let handled = await hubStore.handleRoutedDeepLink(route)
+            XCTAssertFalse(handled)
+            XCTAssertNil(hubStore.authRestriction, "Spoofed OAuth error must NOT pollute active domain authRestriction")
+            XCTAssertEqual(hubStore.activeAccountAuthState, .authenticated(activeUser))
+            XCTAssertEqual(hubStore.activeDomain?.grant?.accessToken, "live-access-1")
+            XCTAssertNotNil(hubStore.lastDeepLinkNotice)
+        }
+
+        // 8b. Legitimate locally-started OAuth flow receiving server error with matching `app_state`
+        // consumes the pending Keychain session once and maps accurately to the server error code.
+        let serverInfo = HubServerInfo(
+            runtime: "rust",
+            hubId: "hub-live-synth",
+            hubVersion: "0.27.1",
+            buildCommit: nil,
+            builtAt: nil,
+            protocolVersion: HubProtocolConstants.protocolVersion,
+            minClientVersion: "0.27.0",
+            capabilities: [],
+            wsPath: "/api/hub/v1/ws",
+            serverTimeMs: now
+        )
+        let discovered = HubDiscoveredServer(
+            endpointUrl: "https://hub-live-oauth.example.test",
+            allowLoopbackHttp: false,
+            serverInfo: serverInfo,
+            authMethods: HubAuthMethodsInfo(oauthProviders: [.google])
+        )
+        let expectedServerErrors: [(String, HubAuthErrorCode)] = [
+            ("INVITATION_REQUIRED", .invitationRequired),
+            ("ACCOUNT_EXISTS_EXPLICIT_LINK_REQUIRED", .accountExistsExplicitLinkRequired)
+        ]
+        for (rawCode, expectedCode) in expectedServerErrors {
+            let prepared = try hubStore.oauthCoordinator.prepareAuthorization(discovered: discovered, provider: .google)
+            XCTAssertEqual(hubStore.oauthCoordinator.pendingSessionCount(), 1)
+            let validErrorURL = URL(
+                string: "botark://auth/callback?auth_error=\(rawCode)&state=\(prepared.pendingSession.appState)&provider=google"
+            )!
+            XCTAssertThrowsError(try hubStore.oauthCoordinator.consumeCallbackURL(validErrorURL)) { error in
+                if case HubClientError.authRestricted(let desc) = error {
+                    XCTAssertEqual(desc.code, expectedCode)
+                } else {
+                    XCTFail("Expected \(expectedCode), got \(error)")
+                }
+            }
+            XCTAssertEqual(hubStore.oauthCoordinator.pendingSessionCount(), 0, "Pending session must be deleted on error consumption")
+            // Replay of the same error callback must now fail with OAUTH_STATE_INVALID.
+            XCTAssertThrowsError(try hubStore.oauthCoordinator.consumeCallbackURL(validErrorURL)) { error in
+                if case HubClientError.authRestricted(let desc) = error {
+                    XCTAssertEqual(desc.code, .oauthStateInvalid)
+                } else {
+                    XCTFail("Expected oauthStateInvalid on replay, got \(error)")
+                }
+            }
+        }
+    }
+
+    // MARK: - 9. Regression: Wrong Current Password Under MUST_CHANGE_PASSWORD Must Not Trigger /sessions/refresh
+
+    @MainActor
+    func testMustChangePasswordWrongCurrentPasswordReturnsInvalidCredentialsWithoutRefresh() async throws {
+        let host = "auth-mcp-wrongpw-726.example.test"
+        defer { HubAuthMockURLProtocol.unregister(host: host) }
+
+        let now: Int64 = 1_760_000_000_000
+        let refreshCallCount = AuthLockedBox(0)
+        let changePasswordCallCount = AuthLockedBox(0)
+
+        HubAuthMockURLProtocol.register(host: host) { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/health") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "runtime": "rust",
+                    "hubId": "hub-mcp-pw",
+                    "hubVersion": "0.27.1",
+                    "protocolVersion": HubProtocolConstants.protocolVersion,
+                    "minClientVersion": "0.27.0",
+                    "capabilities": [],
+                    "wsPath": "/api/hub/v1/ws",
+                    "serverTimeMs": now
+                ])
+            }
+            if path.hasSuffix("/auth/methods") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "selfRegistrationEnabled": false,
+                    "registrationPolicy": "invite_only",
+                    "oauthProviders": []
+                ])
+            }
+            if path.hasSuffix("/auth/login") {
+                let body = authMockBody(from: request) ?? [:]
+                let reqScopes = (body["requestedScopes"] as? [String]) ?? []
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "hubId": "hub-mcp-pw",
+                    "mustChangePassword": true,
+                    "accessToken": "mcp-temp-access",
+                    "refreshToken": "mcp-temp-refresh",
+                    "user": [
+                        "userId": "usr_mcp_1",
+                        "username": "mcp_user",
+                        "email": "mcp@example.test",
+                        "displayName": "MCP User",
+                        "tenantId": "tenant_a",
+                        "accountId": "acct_mcp_1",
+                        "role": "member",
+                        "status": "active",
+                        "mustChangePassword": true
+                    ],
+                    "device": [
+                        "deviceId": "dev_mcp_1",
+                        "accountId": "acct_mcp_1",
+                        "deviceKeyFingerprint": "fp_mcp_1",
+                        "createdAtMs": now,
+                        "accessExpiresAtMs": now + 600_000,
+                        "scopes": reqScopes
+                    ]
+                ])
+            }
+            if path.hasSuffix("/sessions/refresh") {
+                refreshCallCount.withLock { $0 += 1 }
+                // Real Rust backend (`hub_state.rs:2058`) rejects refresh under must_change_password.
+                return try authMockJSON(url: request.url!, status: 403, body: [
+                    "ok": false,
+                    "code": "MUST_CHANGE_PASSWORD",
+                    "message": "Password change required"
+                ])
+            }
+            if path.hasSuffix("/auth/password/change") {
+                changePasswordCallCount.withLock { $0 += 1 }
+                let body = authMockBody(from: request) ?? [:]
+                if (body["currentPassword"] as? String) != "TempPass!2026" {
+                    // Real Rust backend (`auth_governance.rs:664-666`) returns 401 UNAUTHORIZED ("Invalid password").
+                    return try authMockJSON(url: request.url!, status: 401, body: [
+                        "ok": false,
+                        "code": "UNAUTHORIZED",
+                        "message": "Invalid password"
+                    ])
+                }
+                return try authMockJSON(url: request.url!, status: 200, body: [
+                    "ok": true,
+                    "user": [
+                        "userId": "usr_mcp_1",
+                        "username": "mcp_user",
+                        "email": "mcp@example.test",
+                        "displayName": "MCP User",
+                        "tenantId": "tenant_a",
+                        "accountId": "acct_mcp_1",
+                        "role": "member",
+                        "status": "active",
+                        "mustChangePassword": false
+                    ]
+                ])
+            }
+            if path.hasSuffix("/conversations/previews") {
+                return try authMockJSON(url: request.url!, body: ["ok": true, "hubId": "hub-mcp-pw", "previews": []])
+            }
+            if path.hasSuffix("/config/events") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "hubId": "hub-mcp-pw",
+                    "latestConfigSeq": 0,
+                    "requiresFullRefresh": false,
+                    "hasMore": false,
+                    "events": []
+                ])
+            }
+            return try authMockJSON(url: request.url!, status: 404, body: ["ok": false])
+        }
+
+        let secretStore = InMemoryHubSecretStore()
+        let hubStore = HubStore(
+            domainStore: HubDomainStore(backend: secretStore),
+            session: makeMockSession(),
+            notificationPoster: NoOpHubNotificationPoster(),
+            oauthSecretStore: secretStore,
+            nowMs: { now }
+        )
+
+        let discovered = await hubStore.discoverServer(endpointUrl: "https://\(host)")
+        XCTAssertNotNil(discovered)
+        let login = await hubStore.loginWithPassword(
+            discovered: discovered!,
+            identifier: "mcp@example.test",
+            password: "TempPass!2026"
+        )
+        XCTAssertEqual(login?.mustChangePassword, true)
+        XCTAssertTrue(hubStore.isActiveDomainLockedForPasswordChange)
+
+        // Wrong current password -> maps directly to INVALID_CREDENTIALS, zero /sessions/refresh calls, grant preserved.
+        let wrongAttempt = await hubStore.changePassword(
+            currentPassword: "WrongPassword!999",
+            newPassword: "StrongNewPass!2026"
+        )
+        XCTAssertNil(wrongAttempt)
+        XCTAssertEqual(hubStore.authRestriction?.code, .invalidCredentials)
+        XCTAssertEqual(refreshCallCount.withLock { $0 }, 0, "MUST NOT call /sessions/refresh on wrong currentPassword 401")
+        XCTAssertEqual(changePasswordCallCount.withLock { $0 }, 1, "MUST NOT double-submit password change")
+        XCTAssertNotNil(hubStore.activeDomain?.grant, "Session grant must remain preserved so user can retry immediately")
+        XCTAssertTrue(hubStore.isActiveDomainLockedForPasswordChange)
+
+        // Immediately retry with correct current password -> succeeds and unlocks workspace.
+        let validAttempt = await hubStore.changePassword(
+            currentPassword: "TempPass!2026",
+            newPassword: "StrongNewPass!2026"
+        )
+        XCTAssertEqual(validAttempt?.ok, true)
+        XCTAssertEqual(refreshCallCount.withLock { $0 }, 0)
+        XCTAssertFalse(hubStore.isActiveDomainLockedForPasswordChange)
+        XCTAssertNil(hubStore.authRestriction)
     }
 }

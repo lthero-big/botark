@@ -328,7 +328,7 @@ public actor HubApiClient {
             allowLoopback: discovered.allowLoopbackHttp
         )
         let activeSession = session ?? HubTransportSecurity.makeSecureSession()
-        var requestedScopes = HubProtocolConstants.minimalPairingScopes
+        var requestedScopes = HubProtocolConstants.interactiveAuthScopes
         if includeAttachmentRead {
             requestedScopes.append(HubProtocolConstants.attachmentReadScope)
         }
@@ -397,7 +397,7 @@ public actor HubApiClient {
             allowLoopback: discovered.allowLoopbackHttp
         )
         let activeSession = session ?? HubTransportSecurity.makeSecureSession()
-        var requestedScopes = HubProtocolConstants.minimalPairingScopes
+        var requestedScopes = HubProtocolConstants.interactiveAuthScopes
         if includeAttachmentRead {
             requestedScopes.append(HubProtocolConstants.attachmentReadScope)
         }
@@ -482,7 +482,7 @@ public actor HubApiClient {
             allowLoopback: pending.allowLoopbackHttp
         )
         let activeSession = session ?? HubTransportSecurity.makeSecureSession()
-        var requestedScopes = HubProtocolConstants.minimalPairingScopes
+        var requestedScopes = HubProtocolConstants.interactiveAuthScopes
         if includeAttachmentRead {
             requestedScopes.append(HubProtocolConstants.attachmentReadScope)
         }
@@ -576,7 +576,7 @@ public actor HubApiClient {
             throw HubClientError.hubBlocked(state.blockReason ?? "Incompatible Hub")
         }
 
-        var requestedScopes = HubProtocolConstants.minimalPairingScopes
+        var requestedScopes = HubProtocolConstants.interactiveAuthScopes
         if includeAttachmentRead {
             requestedScopes.append(HubProtocolConstants.attachmentReadScope)
         }
@@ -693,17 +693,47 @@ public actor HubApiClient {
                 HubAuthErrorDescriptor.describe(rawCode: "INVALID_CREDENTIALS", rawMessage: "当前密码和新密码均不能为空")
             )
         }
-        let response = try await authorizedRequest(
-            path: "auth/password/change",
-            method: "POST",
-            queryItems: [],
-            body: [
-                "currentPassword": currentPassword,
-                "newPassword": newPassword
-            ],
-            idempotencyKey: nil,
-            scopedConversationId: nil
-        )
+        guard var grant = state.grant else {
+            throw HubClientError.notAuthenticated
+        }
+
+        // Only refresh preemptively when NOT in MUST_CHANGE_PASSWORD gate and the access token is near expiry.
+        // Rust Hub's `/sessions/refresh` rejects `must_change_password` sessions with 403 MUST_CHANGE_PASSWORD,
+        // and wrong `currentPassword` returns 401 UNAUTHORIZED — NEVER enter an automatic 401 -> refresh -> retry loop.
+        if !state.isLockedForPasswordChange,
+           grant.accessExpiresAtMs <= currentServerNowMs() + HubProtocolConstants.refreshLeewayMs
+        {
+            grant = try await refreshSession()
+        }
+
+        let response: [String: Any]
+        do {
+            response = try await rawRequest(
+                path: "auth/password/change",
+                method: "POST",
+                queryItems: [],
+                bearer: grant.accessToken,
+                body: [
+                    "currentPassword": currentPassword,
+                    "newPassword": newPassword
+                ],
+                idempotencyKey: nil,
+                extraHeaders: [:],
+                isRefreshEndpoint: false,
+                isPairingEndpoint: false,
+                isAttachmentEndpoint: false,
+                maxResponseBytes: HubProtocolConstants.maxPayloadBytes,
+                scopedConversationId: nil
+            )
+        } catch HubClientError.unauthorized {
+            // Preserve the active session grant so the user can retry immediately with the correct current password.
+            throw HubClientError.authRestricted(
+                HubAuthErrorDescriptor.describe(
+                    rawCode: "INVALID_CREDENTIALS",
+                    rawMessage: "当前密码不正确，请核对后重试"
+                )
+            )
+        }
 
         var newGrant: HubGrant?
         if response["device"] is [String: Any],
@@ -713,7 +743,7 @@ public actor HubApiClient {
             newGrant = try acceptGrant(
                 from: response,
                 previous: state.grant,
-                fallbackScopes: state.grant?.grantedScopes ?? HubProtocolConstants.minimalPairingScopes
+                fallbackScopes: state.grant?.grantedScopes ?? HubProtocolConstants.interactiveAuthScopes
             )
         }
 
@@ -752,20 +782,29 @@ public actor HubApiClient {
             idempotencyKey: nil,
             scopedConversationId: nil
         )
-        let token = (response["pairingToken"] as? String)
+        // Rust Hub (`server.rs`) returns `{ "ok": true, "challenge": { "pairingToken", "expiresAtMs", "allowedScopes" } }`.
+        // Prefer the nested `challenge` object and fall back to top-level fields for backward compatibility.
+        let challengeObj = response["challenge"] as? [String: Any]
+        let token = (challengeObj?["pairingToken"] as? String)
+            ?? (challengeObj?["token"] as? String)
+            ?? (response["pairingToken"] as? String)
             ?? (response["token"] as? String)
-            ?? ((response["challenge"] as? [String: Any])?["pairingToken"] as? String)
         guard let token, !token.isEmpty else {
             throw HubClientError.malformedResponse("Missing pairingToken in /auth/pairing/challenges response")
         }
-        let scopes = (response["allowedScopes"] as? [Any])?.compactMap { $0 as? String }
+        let scopes = (challengeObj?["allowedScopes"] as? [Any])?.compactMap { $0 as? String }
+            ?? (response["allowedScopes"] as? [Any])?.compactMap { $0 as? String }
             ?? allowedScopes
             ?? HubProtocolConstants.minimalPairingScopes
+        let expiresAtMs = int64Value(challengeObj?["expiresAtMs"])
+            ?? int64Value(response["expiresAtMs"])
+        let pairingUri = (challengeObj?["pairingUri"] as? String)
+            ?? (response["pairingUri"] as? String)
         return HubSelfPairingChallenge(
             pairingToken: token,
-            expiresAtMs: int64Value(response["expiresAtMs"]),
+            expiresAtMs: expiresAtMs,
             allowedScopes: scopes,
-            pairingUri: response["pairingUri"] as? String
+            pairingUri: pairingUri
         )
     }
 

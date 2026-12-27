@@ -367,20 +367,12 @@ public final class HubOAuthCoordinator: @unchecked Sendable {
         let now = nowMs()
         pruneExpiredPendingSessions(now: now)
 
-        // If server returned an explicit error code, consume any matching pending session and surface the mapped error.
-        if let errCode = payload.errorCode, !errCode.isEmpty {
-            if let state = payload.state, !state.isEmpty {
-                deletePendingSession(forState: state)
-            }
-            throw HubClientError.authRestricted(
-                HubAuthErrorDescriptor.describe(
-                    rawCode: errCode,
-                    rawMessage: payload.errorMessage
-                )
-            )
-        }
-
-        guard let returnedState = payload.state, !returnedState.isEmpty else {
+        // Security invariant: ALWAYS verify and consume a matching unexpired `app_state` BEFORE
+        // trusting any callback `errorCode` or `exchangeCode` so untrusted external deep links
+        // can never spoof `USER_DISABLED` or other restricted account states.
+        guard let returnedState = payload.state?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !returnedState.isEmpty
+        else {
             throw HubClientError.authRestricted(
                 HubAuthErrorDescriptor.describe(rawCode: "OAUTH_STATE_INVALID")
             )
@@ -401,6 +393,15 @@ public final class HubOAuthCoordinator: @unchecked Sendable {
         if let callbackProvider = payload.provider, callbackProvider != pending.provider {
             throw HubClientError.authRestricted(
                 HubAuthErrorDescriptor.describe(rawCode: "OAUTH_STATE_INVALID", rawMessage: "OAuth provider mismatch")
+            )
+        }
+
+        if let errCode = payload.errorCode?.trimmingCharacters(in: .whitespacesAndNewlines), !errCode.isEmpty {
+            throw HubClientError.authRestricted(
+                HubAuthErrorDescriptor.describe(
+                    rawCode: errCode,
+                    rawMessage: payload.errorMessage
+                )
             )
         }
 
