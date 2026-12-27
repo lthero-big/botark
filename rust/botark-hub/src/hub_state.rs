@@ -194,9 +194,19 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "collab.run_created",
     "collab.run_cancelled",
     "collab.run_revoked",
+    "collab.denied",
+    "collab.revoked",
+    "collab.media_unsupported",
+    "collab.idempotency_conflict",
     "collab.thread_created",
     "collab.thread_archived",
     "collab.thread_reopened",
+    "relay.media_denied",
+    "relay.artifact_denied",
+    "relay.grant_denied",
+    "attachment.integrity_error",
+    "artifact.created",
+    "artifact.shredded",
     "node.status_updated",
     "dispatch.node_offline",
     "unknown",
@@ -274,6 +284,26 @@ const ALLOWED_AUDIT_REASONS: &[&str] = &[
     "COOKIE_NOT_ALLOWED_ON_ROUTE",
     "REFRESH_COOKIE_MISSING",
     "COOKIE_REFRESH_DISABLED",
+    "INVALID_ATTACHMENT_ID",
+    "INVALID_ARTIFACT_ID",
+    "TOO_MANY_ATTACHMENTS",
+    "TOO_MANY_ARTIFACTS",
+    "ATTACHMENT_TOO_LARGE",
+    "COLLAB_ATTACHMENT_BUDGET_EXCEEDED",
+    "ATTACHMENT_SHREDDED",
+    "MIME_MISMATCH",
+    "UNSUPPORTED_MEDIA_TYPE",
+    "PROVIDER_UNSUPPORTED_ATTACHMENT",
+    "TARGET_NO_ISOLATED_SESSION",
+    "RELAY_MEDIA_CAPABILITY_UNSUPPORTED",
+    "RELAY_OUTBOUND_ARTIFACT_FORBIDDEN",
+    "RELAY_GRANT_INVALID",
+    "RELAY_GRANT_EXPIRED",
+    "IDEMPOTENCY_CONFLICT",
+    "ATTACHMENT_INTEGRITY_MISMATCH",
+    "OUTPUT_ARTIFACT_TOO_LARGE",
+    "TOO_MANY_OUTPUT_ARTIFACTS",
+    "MEDIA_CONCURRENCY_LIMIT",
 ];
 
 pub const COLLAB_RUN_WS_ALLOWLIST_KEYS: &[&str] = &[
@@ -299,6 +329,10 @@ pub const COLLAB_RUN_WS_ALLOWLIST_KEYS: &[&str] = &[
     "startedAtMs",
     "updatedAtMs",
     "completedAtMs",
+    "forwardedAttachmentCount",
+    "outputArtifactCount",
+    "mediaDeliveryStatus",
+    "unsupportedMediaReason",
 ];
 
 pub const COLLAB_THREAD_WS_ALLOWLIST_KEYS: &[&str] = &[
@@ -337,6 +371,31 @@ pub const DEFAULT_MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 pub const DEFAULT_MAX_STAGED_ATTACHMENTS_PER_ACCOUNT: usize = 20;
 pub const DEFAULT_MAX_STAGED_BYTES_PER_ACCOUNT: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_ATTACHMENT_UPLOADS: usize = 3;
+
+/// RHEA-731 Multimodal Collaboration Capacity & Memory Guardrails (`MemoryMax=256M`)
+pub const MAX_COLLAB_ATTACHMENTS: usize = 10;
+pub const MAX_COLLAB_ARTIFACTS: usize = 5;
+pub const MAX_COLLAB_ATTACHMENT_BYTES_PER_FILE: usize = 20 * 1024 * 1024;
+pub const MAX_COLLAB_AGGREGATE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_OUTPUT_ARTIFACTS_PER_RUN: usize = 4;
+pub const MAX_OUTPUT_ARTIFACT_BYTES_PER_FILE: usize = 10 * 1024 * 1024;
+pub const MAX_OUTPUT_ARTIFACTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_CONCURRENT_COLLAB_MEDIA_READS: usize = 3;
+
+pub const ALLOWED_OUTPUT_ARTIFACT_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "application/pdf",
+    "text/plain",
+    "text/markdown",
+    "text/csv",
+    "application/json",
+    "audio/wav",
+    "audio/mpeg",
+    "audio/ogg",
+];
 pub const STAGED_ATTACHMENT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 pub struct ActiveRunEntry {
@@ -535,6 +594,7 @@ pub struct HubInner {
 
 pub struct HubEngine {
     relay: std::sync::Mutex<HashMap<String, relay::Job>>,
+    pub(crate) relay_attachment_grants: std::sync::Mutex<HashMap<String, relay::RelayAttachmentGrant>>,
     pub friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry,
     pub grok_routine: Arc<crate::grok_routine::GrokRoutineBridge>,
     pub(crate) grok_routine_collab_links:
@@ -547,6 +607,7 @@ pub struct HubEngine {
     pub storage: Arc<dyn StorageBackend>,
     pub context_governance: Arc<ContextGovernanceEngine>,
     pub upload_semaphore: Arc<Semaphore>,
+    pub collab_media_semaphore: Arc<Semaphore>,
     pub active_runs: RwLock<HashMap<String, ActiveRunEntry>>,
     pub connector_run_flights:
         std::sync::Mutex<connector_dedup::ConnectorRunFlightRegistry>,
@@ -668,11 +729,13 @@ impl HubEngine {
             storage,
             context_governance: ContextGovernanceEngine::new(),
             upload_semaphore: Arc::new(Semaphore::new(upload_permits)),
+            collab_media_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_COLLAB_MEDIA_READS)),
             active_runs: RwLock::new(HashMap::new()),
             connector_run_flights: Default::default(),
             invite_preview_limiter: std::sync::Mutex::new(RateLimiter::new(5, 60_000)),
             invite_preview_audit_throttle: std::sync::Mutex::new(HashMap::new()),
             relay: Default::default(),
+            relay_attachment_grants: Default::default(),
             friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry::new(),
             grok_routine,
             grok_routine_collab_links: RwLock::new(HashMap::new()),
@@ -6017,6 +6080,28 @@ impl HubEngine {
         idempotency_key: Option<&str>,
         bot_author: &InternalBotAuthor,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
+        self.post_bot_message_with_attachments(
+            ctx,
+            conversation_id,
+            text,
+            None,
+            metadata,
+            idempotency_key,
+            bot_author,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_bot_message_with_attachments(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        text: &str,
+        attachment_ids_opt: Option<Vec<String>>,
+        metadata: Option<&Value>,
+        idempotency_key: Option<&str>,
+        bot_author: &InternalBotAuthor,
+    ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
         self.post_message_with_id_internal(
             ctx,
             conversation_id,
@@ -6027,7 +6112,7 @@ impl HubEngine {
             None,
             None,
             None,
-            None,
+            attachment_ids_opt,
             metadata,
             idempotency_key,
             Some(bot_author),
@@ -6348,11 +6433,15 @@ impl HubEngine {
             let authorized = found_idx.is_some_and(|idx| {
                 let a = &inner.event_log.attachments[idx];
                 let status = a.status.as_deref().unwrap_or("staged");
+                let is_collab_output_for_bot = bot_author.is_some()
+                    && a.collab_run_id.is_some()
+                    && a.parent_message_id.is_empty()
+                    && status == "bound";
                 a.tenant_id == ctx.tenant_id
                     && a.account_id == ctx.account_id
                     && a.conversation_id == conversation_id
                     && a.created_by == ctx.actor_id
-                    && status == "staged"
+                    && (status == "staged" || is_collab_output_for_bot)
             });
             if !authorized {
                 Self::push_audit(
@@ -6879,8 +6968,11 @@ impl HubEngine {
         for slot in slot_ids {
             inner.content_slots.slots.remove(&slot);
         }
-        for att_id in blob_ids_to_shred {
-            let _ = self.storage.delete_attachment_blob(&att_id);
+        for att_id in &blob_ids_to_shred {
+            let _ = self.storage.delete_attachment_blob(att_id);
+        }
+        if !blob_ids_to_shred.is_empty() {
+            self.invalidate_relay_grants_for_attachments(&ctx.tenant_id, &blob_ids_to_shred);
         }
 
         let seq = {
@@ -8180,6 +8272,10 @@ impl HubEngine {
             height,
             status: Some("staged".to_string()),
             origin: validated_origin,
+            artifact_id: None,
+            produced_by_route_key: None,
+            collab_run_id: None,
+            collab_thread_id: None,
             created_at_ms: now,
             created_by: ctx.actor_id.clone(),
         };
@@ -10055,6 +10151,32 @@ impl HubEngine {
         offline_reason: Option<String>,
         authorized_workspaces_opt: Option<Vec<AuthorizedNodeWorkspace>>,
     ) -> HubResult<HubExecutionNodeStatus> {
+        self.report_execution_node_status_full(
+            ctx,
+            node_id,
+            display_name,
+            platform,
+            status,
+            exposed_bot_keys,
+            offline_reason,
+            authorized_workspaces_opt,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_execution_node_status_full(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+        display_name: &str,
+        platform: &str,
+        status: &str,
+        exposed_bot_keys: Vec<String>,
+        offline_reason: Option<String>,
+        authorized_workspaces_opt: Option<Vec<AuthorizedNodeWorkspace>>,
+        relay_media_capabilities_opt: Option<RelayMediaCapabilities>,
+    ) -> HubResult<HubExecutionNodeStatus> {
         let nid = node_id.trim();
         if !is_valid_entity_id(nid) {
             return Err(HubError::invalid_input("Invalid execution nodeId"));
@@ -10080,6 +10202,11 @@ impl HubEngine {
         if let Some(ref r) = offline_reason {
             assert_no_secrets(r, None)?;
         }
+        if let Some(ref caps) = relay_media_capabilities_opt {
+            let v = serde_json::to_value(caps)
+                .map_err(|_| HubError::invalid_input("Invalid relayMediaCapabilities"))?;
+            assert_no_secrets("", Some(&v))?;
+        }
 
         let validated_workspaces = match authorized_workspaces_opt {
             Some(list) => validate_authorized_workspaces(list)?,
@@ -10089,12 +10216,18 @@ impl HubEngine {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
 
-        let existing_workspaces = inner
+        let (existing_workspaces, existing_relay_media_caps) = inner
             .event_log
             .execution_nodes
             .iter()
             .find(|n| n.tenant_id == ctx.tenant_id && n.node_id == nid)
-            .map(|n| n.authorized_workspaces.clone());
+            .map(|n| {
+                (
+                    n.authorized_workspaces.clone(),
+                    n.relay_media_capabilities.clone(),
+                )
+            })
+            .unwrap_or((Vec::new(), None));
 
         let rec = HubExecutionNodeStatus {
             device_id: ctx.device_id.clone(),
@@ -10110,10 +10243,11 @@ impl HubEngine {
             last_heartbeat_at_ms: now,
             offline_reason: offline_reason.clone(),
             authorized_workspaces: if validated_workspaces.is_empty() {
-                existing_workspaces.unwrap_or_default()
+                existing_workspaces
             } else {
                 validated_workspaces
             },
+            relay_media_capabilities: relay_media_capabilities_opt.or(existing_relay_media_caps),
         };
 
         if let Some(pos) = inner
@@ -12984,6 +13118,22 @@ pub struct PreparedCollabRun {
     pub excerpts: Vec<Value>,
     pub authorized_excerpt_ids: Vec<String>,
     pub authorized_artifact_ids: Vec<String>,
+    pub authorized_attachment_ids: Vec<String>,
+    pub forwarded_attachments: Vec<CollabMediaRefSummary>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedCollabMedia {
+    pub connector_inputs: Vec<ConnectorAttachmentInput>,
+    pub summaries: Vec<CollabMediaRefSummary>,
+    pub digest_bindings: Vec<CollabAttachmentDigestBinding>,
+    pub total_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedOutputArtifact {
+    pub record: HubAttachmentRecord,
+    pub summary: CollabMediaRefSummary,
 }
 
 #[derive(Debug, Clone)]
@@ -13051,6 +13201,14 @@ impl HubEngine {
                         v.clone()
                     }
                 }
+                "unsupportedMediaReason" => {
+                    if let Some(s) = v.as_str() {
+                        let clean = redact_secrets_in_text(s).0;
+                        Value::String(clean.chars().take(200).collect())
+                    } else {
+                        v.clone()
+                    }
+                }
                 _ => v.clone(),
             };
             out.insert(k.to_string(), sanitized);
@@ -13093,6 +13251,18 @@ impl HubEngine {
         raw.insert("updatedAtMs".into(), json!(run.updated_at_ms));
         if let Some(c) = run.completed_at_ms {
             raw.insert("completedAtMs".into(), json!(c));
+        }
+        if let Some(cnt) = run.forwarded_attachment_count {
+            raw.insert("forwardedAttachmentCount".into(), json!(cnt));
+        }
+        if let Some(cnt) = run.output_artifact_count {
+            raw.insert("outputArtifactCount".into(), json!(cnt));
+        }
+        if let Some(status) = run.media_delivery_status {
+            raw.insert("mediaDeliveryStatus".into(), json!(status.as_str()));
+        }
+        if let Some(ref reason) = run.unsupported_media_reason {
+            raw.insert("unsupportedMediaReason".into(), json!(reason));
         }
         Self::project_collab_ws_payload("collab_run.updated", &raw)
     }
@@ -13644,8 +13814,11 @@ impl HubEngine {
             }
         }
 
-        // Signal in-flight tokio tasks immediately outside the write lock
+        // Signal in-flight tokio tasks and invalidate relay attachment grants immediately outside the write lock
         if !cancelled_run_ids.is_empty() {
+            for rid in &cancelled_run_ids {
+                self.invalidate_relay_grants_for_run(tenant_id, rid);
+            }
             let handles = self.collab_cancel_tokens.read().unwrap();
             for rid in &cancelled_run_ids {
                 if let Some(h) = handles.get(rid) {
@@ -13925,7 +14098,10 @@ impl HubEngine {
                 {
                     meta.cancel_requested = true;
                     self.persist_event_log(&inner)?;
-                    return Ok((inner.event_log.collab_runs[idx].clone(), false, false));
+                    let snap = inner.event_log.collab_runs[idx].clone();
+                    drop(inner);
+                    self.invalidate_relay_grants_for_run(&ctx.tenant_id, run_id);
+                    return Ok((snap, false, false));
                 }
             }
             {
@@ -13968,6 +14144,8 @@ impl HubEngine {
             self.broadcast_event_locked(&inner, &ev);
             (updated, false, true, grok_req_id)
         };
+
+        self.invalidate_relay_grants_for_run(&ctx.tenant_id, run_id);
 
         if let Some(ref req_id) = linked_grok_req_id {
             self.abort_linked_grok_routine_best_effort(
@@ -14700,6 +14878,991 @@ impl HubEngine {
     /// and checks persisted `collabDedupLedger` (`Deduplicated` or `409 IDEMPOTENCY_CONFLICT`)
     /// with ZERO side effects on `event_log` or `delegation_guard_state`.
     #[allow(clippy::too_many_arguments)]
+    /// Validates and canonicalizes `authorized_attachment_ids` and `authorized_artifact_ids`
+    /// under an existing write/read lock (`RHEA-731` §2.2 Layers 1-5: format, count, size,
+    /// tenant/conversation/account/visibility/lifecycle ACL). Zero blob copies.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_collab_media_ids_locked(
+        &self,
+        inner: &mut HubInner,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        authorized_attachment_ids: &[String],
+        authorized_artifact_ids: &[String],
+    ) -> HubResult<(
+        Vec<String>,
+        Vec<String>,
+        Vec<CollabMediaRefSummary>,
+        Vec<CollabAttachmentDigestBinding>,
+        usize,
+    )> {
+        let mut clean_att_ids: Vec<String> = Vec::with_capacity(authorized_attachment_ids.len());
+        for raw in authorized_attachment_ids {
+            let trimmed = raw.trim();
+            if let Err(err) = validate_attachment_id(trimmed) {
+                Self::push_audit(
+                    inner,
+                    "attachment.denied",
+                    "deny",
+                    Some(&ctx.tenant_id),
+                    Some(&ctx.actor_id),
+                    Some(&ctx.device_id),
+                    Some(source_conversation_id),
+                    Some("attachment"),
+                    Some(trimmed),
+                    Some("INVALID_ATTACHMENT_ID"),
+                );
+                let _ = self.persist_security_state(inner);
+                return Err(err);
+            }
+            if !clean_att_ids.iter().any(|x| x == trimmed) {
+                clean_att_ids.push(trimmed.to_string());
+            }
+        }
+        if clean_att_ids.len() > MAX_COLLAB_ATTACHMENTS {
+            Self::push_audit(
+                inner,
+                "attachment.denied",
+                "deny",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                Some(source_conversation_id),
+                Some("attachment"),
+                None,
+                Some("TOO_MANY_ATTACHMENTS"),
+            );
+            let _ = self.persist_security_state(inner);
+            return Err(HubError::new(
+                "TOO_MANY_ATTACHMENTS",
+                format!(
+                    "A single collaboration run supports at most {} attachments (got {})",
+                    MAX_COLLAB_ATTACHMENTS,
+                    clean_att_ids.len()
+                ),
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+
+        let mut clean_art_ids: Vec<String> = Vec::with_capacity(authorized_artifact_ids.len());
+        for raw in authorized_artifact_ids {
+            let trimmed = raw.trim();
+            if let Err(err) = crate::storage::validate_artifact_id(trimmed) {
+                Self::push_audit(
+                    inner,
+                    "attachment.denied",
+                    "deny",
+                    Some(&ctx.tenant_id),
+                    Some(&ctx.actor_id),
+                    Some(&ctx.device_id),
+                    Some(source_conversation_id),
+                    Some("artifact"),
+                    Some(trimmed),
+                    Some("INVALID_ARTIFACT_ID"),
+                );
+                let _ = self.persist_security_state(inner);
+                return Err(err);
+            }
+            if !clean_art_ids.iter().any(|x| x == trimmed) {
+                clean_art_ids.push(trimmed.to_string());
+            }
+        }
+        if clean_art_ids.len() > MAX_COLLAB_ARTIFACTS {
+            Self::push_audit(
+                inner,
+                "attachment.denied",
+                "deny",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                Some(source_conversation_id),
+                Some("artifact"),
+                None,
+                Some("TOO_MANY_ARTIFACTS"),
+            );
+            let _ = self.persist_security_state(inner);
+            return Err(HubError::new(
+                "TOO_MANY_ARTIFACTS",
+                format!(
+                    "A single collaboration run supports at most {} artifacts (got {})",
+                    MAX_COLLAB_ARTIFACTS,
+                    clean_art_ids.len()
+                ),
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+
+        if clean_att_ids.is_empty() && clean_art_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0));
+        }
+
+        let mut summaries: Vec<CollabMediaRefSummary> =
+            Vec::with_capacity(clean_att_ids.len() + clean_art_ids.len());
+        let mut digests: Vec<CollabAttachmentDigestBinding> =
+            Vec::with_capacity(clean_att_ids.len() + clean_art_ids.len());
+        let mut total_bytes: usize = 0;
+
+        let inspect_one = |inner: &mut HubInner,
+                           id: &str,
+                           is_artifact: bool,
+                           total_bytes: &mut usize|
+         -> HubResult<(CollabMediaRefSummary, CollabAttachmentDigestBinding)> {
+            let att_opt = inner
+                .event_log
+                .attachments
+                .iter()
+                .find(|a| {
+                    a.tenant_id == ctx.tenant_id
+                        && if is_artifact {
+                            a.artifact_id.as_deref() == Some(id) || a.attachment_id == id
+                        } else {
+                            a.attachment_id == id
+                        }
+                })
+                .cloned();
+            let Some(att) = att_opt else {
+                Self::push_audit(
+                    inner,
+                    "attachment.denied",
+                    "deny",
+                    Some(&ctx.tenant_id),
+                    Some(&ctx.actor_id),
+                    Some(&ctx.device_id),
+                    Some(source_conversation_id),
+                    Some(if is_artifact { "artifact" } else { "attachment" }),
+                    Some(id),
+                    Some("ATTACHMENT_UNAUTHORIZED"),
+                );
+                let _ = self.persist_security_state(inner);
+                return Err(HubError::not_found("Attachment not found"));
+            };
+
+            if att.conversation_id != source_conversation_id {
+                Self::push_audit(
+                    inner,
+                    "attachment.denied",
+                    "deny",
+                    Some(&ctx.tenant_id),
+                    Some(&ctx.actor_id),
+                    Some(&ctx.device_id),
+                    Some(source_conversation_id),
+                    Some(if is_artifact { "artifact" } else { "attachment" }),
+                    Some(id),
+                    Some("ATTACHMENT_UNAUTHORIZED"),
+                );
+                let _ = self.persist_security_state(inner);
+                return Err(HubError::new(
+                    "ATTACHMENT_UNAUTHORIZED",
+                    "Cross-conversation attachment reference is forbidden",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+
+            if att.account_id != ctx.account_id
+                && !Self::can_accounts_collaborate_locked(
+                    inner,
+                    &ctx.tenant_id,
+                    &ctx.account_id,
+                    &att.account_id,
+                )
+            {
+                Self::push_audit(
+                    inner,
+                    "attachment.denied",
+                    "deny",
+                    Some(&ctx.tenant_id),
+                    Some(&ctx.actor_id),
+                    Some(&ctx.device_id),
+                    Some(source_conversation_id),
+                    Some(if is_artifact { "artifact" } else { "attachment" }),
+                    Some(id),
+                    Some("ACCOUNT_ISOLATED"),
+                );
+                let _ = self.persist_security_state(inner);
+                return Err(HubError::new(
+                    "ATTACHMENT_UNAUTHORIZED",
+                    "Cross-account isolated attachment access denied",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+
+            let status = att.status.as_deref().unwrap_or("bound");
+            if status == "shredded" {
+                Self::push_audit(
+                    inner,
+                    "attachment.denied",
+                    "deny",
+                    Some(&ctx.tenant_id),
+                    Some(&ctx.actor_id),
+                    Some(&ctx.device_id),
+                    Some(source_conversation_id),
+                    Some(if is_artifact { "artifact" } else { "attachment" }),
+                    Some(id),
+                    Some("ATTACHMENT_SHREDDED"),
+                );
+                let _ = self.persist_security_state(inner);
+                return Err(HubError::new(
+                    "ATTACHMENT_SHREDDED",
+                    "Source attachment was deleted or shredded",
+                    StatusCode::NOT_FOUND,
+                ));
+            }
+            if status == "staged" {
+                if att.created_by != ctx.actor_id {
+                    Self::push_audit(
+                        inner,
+                        "attachment.denied",
+                        "deny",
+                        Some(&ctx.tenant_id),
+                        Some(&ctx.actor_id),
+                        Some(&ctx.device_id),
+                        Some(source_conversation_id),
+                        Some(if is_artifact { "artifact" } else { "attachment" }),
+                        Some(id),
+                        Some("ATTACHMENT_UNAUTHORIZED"),
+                    );
+                    let _ = self.persist_security_state(inner);
+                    return Err(HubError::new(
+                        "ATTACHMENT_UNAUTHORIZED",
+                        "Staged attachment is private to its uploader",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+            } else if !att.parent_message_id.is_empty() {
+                let key = conv_composite_key(&ctx.tenant_id, source_conversation_id);
+                if let Some(parent_msg) = inner
+                    .event_log
+                    .messages_by_conversation
+                    .get(&key)
+                    .and_then(|list| list.iter().find(|m| m.message_id == att.parent_message_id))
+                {
+                    if parent_msg.status == "deleted" {
+                        Self::push_audit(
+                            inner,
+                            "attachment.denied",
+                            "deny",
+                            Some(&ctx.tenant_id),
+                            Some(&ctx.actor_id),
+                            Some(&ctx.device_id),
+                            Some(source_conversation_id),
+                            Some(if is_artifact { "artifact" } else { "attachment" }),
+                            Some(id),
+                            Some("ATTACHMENT_SHREDDED"),
+                        );
+                        let _ = self.persist_security_state(inner);
+                        return Err(HubError::new(
+                            "ATTACHMENT_SHREDDED",
+                            "Source message was deleted and attachment shredded",
+                            StatusCode::NOT_FOUND,
+                        ));
+                    }
+                    if !parent_msg.visibility.can_see(&ctx.actor_id) {
+                        Self::push_audit(
+                            inner,
+                            "attachment.denied",
+                            "deny",
+                            Some(&ctx.tenant_id),
+                            Some(&ctx.actor_id),
+                            Some(&ctx.device_id),
+                            Some(source_conversation_id),
+                            Some(if is_artifact { "artifact" } else { "attachment" }),
+                            Some(id),
+                            Some("ATTACHMENT_UNAUTHORIZED"),
+                        );
+                        let _ = self.persist_security_state(inner);
+                        return Err(HubError::new(
+                            "ATTACHMENT_UNAUTHORIZED",
+                            "Attachment belongs to a restricted message invisible to this actor",
+                            StatusCode::FORBIDDEN,
+                        ));
+                    }
+                }
+            }
+
+            if att.size_bytes > MAX_COLLAB_ATTACHMENT_BYTES_PER_FILE {
+                Self::push_audit(
+                    inner,
+                    "attachment.denied",
+                    "deny",
+                    Some(&ctx.tenant_id),
+                    Some(&ctx.actor_id),
+                    Some(&ctx.device_id),
+                    Some(source_conversation_id),
+                    Some("attachment"),
+                    Some(&att.attachment_id),
+                    Some("ATTACHMENT_TOO_LARGE"),
+                );
+                let _ = self.persist_security_state(inner);
+                return Err(HubError::new(
+                    "ATTACHMENT_TOO_LARGE",
+                    format!(
+                        "Attachment \"{}\" ({} bytes) exceeds collaboration single-file limit ({} bytes)",
+                        att.name, att.size_bytes, MAX_COLLAB_ATTACHMENT_BYTES_PER_FILE
+                    ),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ));
+            }
+            *total_bytes = total_bytes.saturating_add(att.size_bytes);
+            if *total_bytes > MAX_COLLAB_AGGREGATE_BYTES {
+                Self::push_audit(
+                    inner,
+                    "attachment.denied",
+                    "deny",
+                    Some(&ctx.tenant_id),
+                    Some(&ctx.actor_id),
+                    Some(&ctx.device_id),
+                    Some(source_conversation_id),
+                    Some("attachment"),
+                    Some(&att.attachment_id),
+                    Some("COLLAB_ATTACHMENT_BUDGET_EXCEEDED"),
+                );
+                let _ = self.persist_security_state(inner);
+                return Err(HubError::new(
+                    "COLLAB_ATTACHMENT_BUDGET_EXCEEDED",
+                    format!(
+                        "Total collaboration attachment size exceeds aggregate budget ({} bytes)",
+                        MAX_COLLAB_AGGREGATE_BYTES
+                    ),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ));
+            }
+
+            let eff_mime = att
+                .sniffed_mime_type
+                .clone()
+                .unwrap_or_else(|| att.mime_type.clone());
+            let sha = att.sha256.clone().unwrap_or_default();
+            let summary = CollabMediaRefSummary {
+                attachment_id: Some(att.attachment_id.clone()),
+                artifact_id: att.artifact_id.clone().or_else(|| {
+                    if is_artifact && id.starts_with("art_") {
+                        Some(id.to_string())
+                    } else {
+                        None
+                    }
+                }),
+                kind: if is_artifact {
+                    "artifact".to_string()
+                } else {
+                    "attachment".to_string()
+                },
+                name: att.name.clone(),
+                mime_type: eff_mime.clone(),
+                size_bytes: att.size_bytes,
+                sha256: sha.clone(),
+                width: att.width,
+                height: att.height,
+                delivery_mode: None,
+                produced_by_route_key: att.produced_by_route_key.clone(),
+            };
+            let binding = CollabAttachmentDigestBinding {
+                attachment_id: att.attachment_id.clone(),
+                sha256: sha,
+                mime_type: eff_mime,
+                size_bytes: att.size_bytes,
+            };
+            Ok((summary, binding))
+        };
+
+        for id in &clean_att_ids {
+            let (s, d) = inspect_one(inner, id, false, &mut total_bytes)?;
+            summaries.push(s);
+            digests.push(d);
+        }
+        for id in &clean_art_ids {
+            let (s, d) = inspect_one(inner, id, true, &mut total_bytes)?;
+            if !digests.iter().any(|x| x.attachment_id == d.attachment_id) {
+                summaries.push(s);
+                digests.push(d);
+            }
+        }
+
+        Ok((clean_att_ids, clean_art_ids, summaries, digests, total_bytes))
+    }
+
+    /// Reads and decrypts authorized collaboration attachments/artifacts in-place from encrypted
+    /// blob storage with full 8-layer fail-closed verification (zero blob copies, concurrency bounded).
+    pub async fn resolve_collab_attachments_for_run(
+        &self,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        authorized_attachment_ids: &[String],
+        authorized_artifact_ids: &[String],
+        isolated_run: bool,
+    ) -> HubResult<ResolvedCollabMedia> {
+        if isolated_run
+            && (!authorized_attachment_ids.is_empty() || !authorized_artifact_ids.is_empty())
+        {
+            return Err(HubError::new(
+                "ISOLATED_RUN_ATTACHMENT_FORBIDDEN",
+                "Isolated collaboration runs are forbidden from reading conversation attachments",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        if authorized_attachment_ids.is_empty() && authorized_artifact_ids.is_empty() {
+            return Ok(ResolvedCollabMedia {
+                connector_inputs: Vec::new(),
+                summaries: Vec::new(),
+                digest_bindings: Vec::new(),
+                total_bytes: 0,
+            });
+        }
+
+        let _permit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.collab_media_semaphore.acquire(),
+        )
+        .await
+        .map_err(|_| {
+            HubError::new(
+                "MEDIA_CONCURRENCY_LIMIT",
+                "Too many concurrent collaboration media reads; try again shortly",
+                StatusCode::TOO_MANY_REQUESTS,
+            )
+        })?
+        .map_err(|_| HubError::internal("Collab media semaphore closed"))?;
+
+        let (summaries, digests, records_to_read): (
+            Vec<CollabMediaRefSummary>,
+            Vec<CollabAttachmentDigestBinding>,
+            Vec<(HubAttachmentRecord, Option<String>)>,
+        ) = {
+            let mut inner = self.inner.write().unwrap();
+            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+            Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                source_conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            let (_, _, summaries, digests, _) = self.validate_collab_media_ids_locked(
+                &mut inner,
+                ctx,
+                source_conversation_id,
+                authorized_attachment_ids,
+                authorized_artifact_ids,
+            )?;
+            let mut recs = Vec::with_capacity(digests.len());
+            for d in &digests {
+                let rec = inner
+                    .event_log
+                    .attachments
+                    .iter()
+                    .find(|a| {
+                        a.tenant_id == ctx.tenant_id
+                            && a.conversation_id == source_conversation_id
+                            && a.attachment_id == d.attachment_id
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        HubError::new(
+                            "ATTACHMENT_SHREDDED",
+                            "Source attachment was deleted or shredded",
+                            StatusCode::NOT_FOUND,
+                        )
+                    })?;
+                let legacy_slot = if rec.content_slot_id.starts_with("blob:") {
+                    None
+                } else {
+                    inner.content_slots.slots.get(&rec.content_slot_id).cloned()
+                };
+                recs.push((rec, legacy_slot));
+            }
+            (summaries, digests, recs)
+        };
+
+        let mut connector_inputs = Vec::with_capacity(records_to_read.len());
+        let mut total_decoded_bytes: usize = 0;
+
+        for (rec, legacy_slot) in records_to_read {
+            let (bytes, b64) = if rec.content_slot_id.starts_with("blob:") {
+                let aad =
+                    build_attachment_aad(&rec.tenant_id, &rec.conversation_id, &rec.attachment_id);
+                let raw = self
+                    .storage
+                    .get_attachment_blob(&rec.attachment_id, &aad)?
+                    .ok_or_else(|| {
+                        HubError::new(
+                            "ATTACHMENT_SHREDDED",
+                            "Source attachment blob was shredded",
+                            StatusCode::NOT_FOUND,
+                        )
+                    })?;
+                let encoded = BASE64_STD.encode(&raw);
+                (raw, encoded)
+            } else if let Some(s) = legacy_slot {
+                let raw = BASE64_STD
+                    .decode(s.trim())
+                    .unwrap_or_else(|_| s.as_bytes().to_vec());
+                (raw, s)
+            } else {
+                return Err(HubError::new(
+                    "ATTACHMENT_SHREDDED",
+                    "Source attachment content was shredded",
+                    StatusCode::NOT_FOUND,
+                ));
+            };
+
+            if bytes.len() > MAX_COLLAB_ATTACHMENT_BYTES_PER_FILE {
+                return Err(HubError::new(
+                    "ATTACHMENT_TOO_LARGE",
+                    format!(
+                        "Attachment \"{}\" exceeds single-file limit ({} bytes)",
+                        rec.name, MAX_COLLAB_ATTACHMENT_BYTES_PER_FILE
+                    ),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ));
+            }
+            total_decoded_bytes = total_decoded_bytes.saturating_add(bytes.len());
+            if total_decoded_bytes > MAX_COLLAB_AGGREGATE_BYTES {
+                return Err(HubError::new(
+                    "COLLAB_ATTACHMENT_BUDGET_EXCEEDED",
+                    format!(
+                        "Decoded attachments exceed aggregate collaboration budget ({} bytes)",
+                        MAX_COLLAB_AGGREGATE_BYTES
+                    ),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ));
+            }
+
+            if let Some(ref expected_sha) = rec.sha256 {
+                let actual_sha = sha256_bytes_hex(&bytes);
+                if !safe_equal_str(&actual_sha, expected_sha) {
+                    let mut inner = self.inner.write().unwrap();
+                    Self::push_audit(
+                        &mut inner,
+                        "attachment.integrity_error",
+                        "deny",
+                        Some(&ctx.tenant_id),
+                        Some(&ctx.actor_id),
+                        Some(&ctx.device_id),
+                        Some(source_conversation_id),
+                        Some("attachment"),
+                        Some(&rec.attachment_id),
+                        Some("ATTACHMENT_INTEGRITY_MISMATCH"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Err(HubError::new(
+                        "ATTACHMENT_INTEGRITY_MISMATCH",
+                        "Encrypted attachment blob SHA-256 integrity verification failed",
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                    ));
+                }
+            }
+
+            let effective_mime = rec
+                .sniffed_mime_type
+                .clone()
+                .unwrap_or_else(|| rec.mime_type.clone());
+            let verified_mime = verify_attachment_magic_and_mime(&effective_mime, &bytes)?;
+
+            if assert_no_secrets(&rec.name, None).is_err() {
+                let mut inner = self.inner.write().unwrap();
+                Self::push_audit(
+                    &mut inner,
+                    "secret.blocked",
+                    "deny",
+                    Some(&ctx.tenant_id),
+                    Some(&ctx.actor_id),
+                    Some(&ctx.device_id),
+                    Some(source_conversation_id),
+                    Some("attachment"),
+                    Some(&rec.attachment_id),
+                    Some("SECRET_REJECTED"),
+                );
+                let _ = self.persist_security_state(&mut inner);
+                return Err(HubError::new(
+                    "SECRET_REJECTED",
+                    "Blocked attachment filename containing secret/credential pattern",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ));
+            }
+            if verified_mime.starts_with("text/") || verified_mime == "application/json" {
+                let text_body = std::str::from_utf8(&bytes).map_err(|_| {
+                    HubError::new(
+                        "MIME_MISMATCH",
+                        "Text attachment must be valid UTF-8",
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    )
+                })?;
+                if assert_no_secrets(text_body, None).is_err() {
+                    let mut inner = self.inner.write().unwrap();
+                    Self::push_audit(
+                        &mut inner,
+                        "secret.blocked",
+                        "deny",
+                        Some(&ctx.tenant_id),
+                        Some(&ctx.actor_id),
+                        Some(&ctx.device_id),
+                        Some(source_conversation_id),
+                        Some("attachment"),
+                        Some(&rec.attachment_id),
+                        Some("SECRET_REJECTED"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Err(HubError::new(
+                        "SECRET_REJECTED",
+                        "Blocked text attachment containing secret/credential pattern",
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    ));
+                }
+            }
+
+            connector_inputs.push(ConnectorAttachmentInput {
+                attachment_id: rec.attachment_id,
+                name: rec.name,
+                mime_type: verified_mime,
+                data_base64: b64,
+                size_bytes: bytes.len(),
+            });
+        }
+
+        Ok(ResolvedCollabMedia {
+            connector_inputs,
+            summaries,
+            digest_bindings: digests,
+            total_bytes: total_decoded_bytes,
+        })
+    }
+
+    /// Validates and encrypts generated collaboration output artifacts into encrypted blob storage
+    /// (not yet committed to `event_log.attachments` until `commit_collab_run_completion_with_artifacts`
+    /// passes live revocation/cancel checks). On any failure, all already-written blobs are shredded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_collab_output_artifacts(
+        &self,
+        ctx: &RequestContext,
+        run: &FriendCollabRun,
+        raw_artifacts: &[crate::connectors::ConnectorGeneratedArtifact],
+        expected_sha256s: Option<&[Option<String>]>,
+        source_kind: &str,
+        trust_boundary: &str,
+        node_id: Option<&str>,
+    ) -> HubResult<Vec<StagedOutputArtifact>> {
+        if raw_artifacts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if raw_artifacts.len() > MAX_OUTPUT_ARTIFACTS_PER_RUN {
+            return Err(HubError::new(
+                "TOO_MANY_OUTPUT_ARTIFACTS",
+                format!(
+                    "Collaboration run produced too many output artifacts (max {}, got {})",
+                    MAX_OUTPUT_ARTIFACTS_PER_RUN,
+                    raw_artifacts.len()
+                ),
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+
+        let now = now_ms();
+        let mut staged: Vec<StagedOutputArtifact> = Vec::with_capacity(raw_artifacts.len());
+        let mut total_bytes: usize = 0;
+
+        let cleanup = |staged: &[StagedOutputArtifact]| {
+            for s in staged {
+                let _ = self.storage.delete_attachment_blob(&s.record.attachment_id);
+            }
+        };
+
+        for (idx, item) in raw_artifacts.iter().enumerate() {
+            let norm_declared = item
+                .mime_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !ALLOWED_OUTPUT_ARTIFACT_MIMES.contains(&norm_declared.as_str()) {
+                cleanup(&staged);
+                return Err(HubError::new(
+                    "UNSUPPORTED_MEDIA_TYPE",
+                    format!(
+                        "Generated output artifact MIME type \"{}\" is not in the allowed whitelist",
+                        norm_declared
+                    ),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                ));
+            }
+            let clean_b64 = item.data_base64.trim();
+            let max_b64_len = (MAX_OUTPUT_ARTIFACT_BYTES_PER_FILE / 3 + 2) * 4;
+            if clean_b64.len() > max_b64_len {
+                cleanup(&staged);
+                return Err(HubError::new(
+                    "OUTPUT_ARTIFACT_TOO_LARGE",
+                    format!(
+                        "Generated output artifact exceeds per-file limit ({} bytes)",
+                        MAX_OUTPUT_ARTIFACT_BYTES_PER_FILE
+                    ),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ));
+            }
+            let decoded = match BASE64_STD.decode(clean_b64.as_bytes()) {
+                Ok(b) if !b.is_empty() => b,
+                _ => {
+                    cleanup(&staged);
+                    return Err(HubError::invalid_input(
+                        "Generated output artifact has invalid or empty base64 payload",
+                    ));
+                }
+            };
+            if decoded.len() > MAX_OUTPUT_ARTIFACT_BYTES_PER_FILE {
+                cleanup(&staged);
+                return Err(HubError::new(
+                    "OUTPUT_ARTIFACT_TOO_LARGE",
+                    format!(
+                        "Generated output artifact exceeds per-file limit ({} bytes)",
+                        MAX_OUTPUT_ARTIFACT_BYTES_PER_FILE
+                    ),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(decoded.len());
+            if total_bytes > MAX_OUTPUT_ARTIFACTS_TOTAL_BYTES {
+                cleanup(&staged);
+                return Err(HubError::new(
+                    "OUTPUT_ARTIFACT_TOO_LARGE",
+                    format!(
+                        "Total generated output artifacts exceed run limit ({} bytes)",
+                        MAX_OUTPUT_ARTIFACTS_TOTAL_BYTES
+                    ),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ));
+            }
+
+            let sniffed_mime = match verify_attachment_magic_and_mime(&norm_declared, &decoded) {
+                Ok(m) => m,
+                Err(e) => {
+                    cleanup(&staged);
+                    return Err(e);
+                }
+            };
+            let raw_name = item
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("generated-artifact");
+            let safe_name = sanitize_attachment_filename(raw_name, &sniffed_mime);
+            if assert_no_secrets(&safe_name, None).is_err() {
+                cleanup(&staged);
+                return Err(HubError::new(
+                    "SECRET_REJECTED",
+                    "Generated output artifact filename contains secret pattern",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ));
+            }
+            if sniffed_mime.starts_with("text/") || sniffed_mime == "application/json" {
+                let text = match std::str::from_utf8(&decoded) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        cleanup(&staged);
+                        return Err(HubError::new(
+                            "MIME_MISMATCH",
+                            "Generated text artifact must be valid UTF-8",
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        ));
+                    }
+                };
+                if assert_no_secrets(text, None).is_err() {
+                    cleanup(&staged);
+                    return Err(HubError::new(
+                        "SECRET_REJECTED",
+                        "Generated text output artifact blocked due to secret pattern",
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    ));
+                }
+            }
+
+            let sha256 = sha256_bytes_hex(&decoded);
+            if let Some(exp_list) = expected_sha256s {
+                if let Some(Some(expected)) = exp_list.get(idx) {
+                    if !expected.trim().is_empty() && !safe_equal_str(&sha256, expected.trim()) {
+                        cleanup(&staged);
+                        return Err(HubError::new(
+                            "ATTACHMENT_INTEGRITY_MISMATCH",
+                            "Generated output artifact SHA-256 does not match declared digest",
+                            StatusCode::BAD_REQUEST,
+                        ));
+                    }
+                }
+            }
+
+            let attachment_id = format!("att_{}", random_hex(12));
+            let artifact_id = format!("art_{}", random_hex(12));
+            let aad = build_attachment_aad(
+                &run.tenant_id,
+                &run.source_conversation_id,
+                &attachment_id,
+            );
+            if let Err(e) = self.storage.put_attachment_blob(&attachment_id, &aad, &decoded) {
+                cleanup(&staged);
+                return Err(e);
+            }
+
+            let origin = WorkspaceOriginMetadata {
+                source_kind: source_kind.to_string(),
+                hub_id: Some(self.config.hub_id.clone()),
+                node_id: node_id.map(String::from),
+                node_display_name: None,
+                workspace_id: None,
+                workspace_label: None,
+                conversation_id: Some(run.source_conversation_id.clone()),
+                access_mode: "read_only".to_string(),
+                relative_path: None,
+                trust_boundary: trust_boundary.to_string(),
+            };
+            let record = HubAttachmentRecord {
+                attachment_id: attachment_id.clone(),
+                tenant_id: run.tenant_id.clone(),
+                account_id: ctx.account_id.clone(),
+                conversation_id: run.source_conversation_id.clone(),
+                parent_message_id: String::new(),
+                name: safe_name.clone(),
+                mime_type: sniffed_mime.clone(),
+                sniffed_mime_type: Some(sniffed_mime.clone()),
+                size_bytes: decoded.len(),
+                content_slot_id: format!("blob:{}", attachment_id),
+                sha256: Some(sha256.clone()),
+                width: None,
+                height: None,
+                status: Some("bound".to_string()),
+                origin: Some(origin),
+                artifact_id: Some(artifact_id.clone()),
+                produced_by_route_key: Some(run.target_route_key.clone()),
+                collab_run_id: Some(run.run_id.clone()),
+                collab_thread_id: Some(run.collab_thread_id.clone()),
+                created_at_ms: now,
+                created_by: run.initiated_by_actor_id.clone(),
+            };
+            let summary = CollabMediaRefSummary {
+                attachment_id: Some(attachment_id),
+                artifact_id: Some(artifact_id),
+                kind: "artifact".to_string(),
+                name: safe_name,
+                mime_type: sniffed_mime,
+                size_bytes: decoded.len(),
+                sha256,
+                width: None,
+                height: None,
+                delivery_mode: None,
+                produced_by_route_key: Some(run.target_route_key.clone()),
+            };
+            staged.push(StagedOutputArtifact { record, summary });
+        }
+
+        Ok(staged)
+    }
+
+    pub fn shred_staged_output_artifacts(&self, staged: &[StagedOutputArtifact]) {
+        for s in staged {
+            let _ = self.storage.delete_attachment_blob(&s.record.attachment_id);
+        }
+    }
+
+    /// Reads an authorized committed output artifact from encrypted storage into an ephemeral
+    /// `ConnectorAttachmentInput` for Bot A's synthesis pass (zero blob copy).
+    pub fn read_collab_artifact_for_synthesis(
+        &self,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        attachment_id: &str,
+    ) -> HubResult<ConnectorAttachmentInput> {
+        let (rec, data) =
+            self.authorize_and_read_attachment(ctx, source_conversation_id, attachment_id)?;
+        let (bytes, b64) = match data {
+            AttachmentReadData::Bytes(b) => {
+                let encoded = BASE64_STD.encode(&b);
+                (b, encoded)
+            }
+            AttachmentReadData::LegacySlotString(s) => {
+                let b = BASE64_STD
+                    .decode(s.trim())
+                    .unwrap_or_else(|_| s.as_bytes().to_vec());
+                (b, s)
+            }
+        };
+        let mime = rec
+            .sniffed_mime_type
+            .clone()
+            .unwrap_or_else(|| rec.mime_type.clone());
+        Ok(ConnectorAttachmentInput {
+            attachment_id: rec.attachment_id,
+            name: rec.name,
+            mime_type: mime,
+            data_base64: b64,
+            size_bytes: bytes.len(),
+        })
+    }
+
+    /// Transitions an active `FriendCollabRun` to terminal `Failed` with honest media delivery status,
+    /// redacted `unsupportedMediaReason`, `retryable: false`, audit event, and WS broadcast.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fail_collab_run_media(
+        &self,
+        ctx: &RequestContext,
+        run_id: &str,
+        error_code: &str,
+        reason: &str,
+        media_status: CollabMediaDeliveryStatus,
+        audit_action: &str,
+    ) -> HubResult<Option<FriendCollabRun>> {
+        let now = now_ms();
+        let clean_reason = redact_secrets_in_text(reason).0;
+        let short_reason: String = clean_reason.chars().take(200).collect();
+        let mut inner = self.inner.write().unwrap();
+        let idx = inner
+            .event_log
+            .collab_runs
+            .iter()
+            .position(|r| r.tenant_id == ctx.tenant_id && r.run_id == run_id)
+            .ok_or_else(|| HubError::not_found(format!("Collab run not found: {}", run_id)))?;
+        if inner.event_log.collab_runs[idx].state.is_terminal() {
+            return Ok(None);
+        }
+        {
+            let run = &mut inner.event_log.collab_runs[idx];
+            run.state = FriendCollabRunState::Failed;
+            run.stage_label = match media_status {
+                CollabMediaDeliveryStatus::UnsupportedTarget => "目标不支持该附件格式".to_string(),
+                CollabMediaDeliveryStatus::RelayUnsupported => "本地节点未授权媒体传输".to_string(),
+                CollabMediaDeliveryStatus::SourceDeleted => "源附件已删除".to_string(),
+                _ => "附件安全拦截".to_string(),
+            };
+            run.retryable = false;
+            run.error_code = Some(error_code.to_string());
+            run.error_message = Some(clean_reason.clone());
+            run.media_delivery_status = Some(media_status);
+            run.unsupported_media_reason = Some(short_reason);
+            run.recovery_action = Some("manual_review".to_string());
+            if run.started_at_ms.is_none() {
+                run.started_at_ms = Some(now);
+            }
+            run.completed_at_ms = Some(now);
+            run.updated_at_ms = now;
+        }
+        let updated = inner.event_log.collab_runs[idx].clone();
+        let ev = Self::append_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
+        Self::push_audit(
+            &mut inner,
+            audit_action,
+            "deny",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(&updated.source_conversation_id),
+            Some("collab_run"),
+            Some(&updated.run_id),
+            Some(error_code),
+        );
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        self.broadcast_event_locked(&inner, &ev);
+        drop(inner);
+        self.invalidate_relay_grants_for_run(&ctx.tenant_id, run_id);
+        Ok(Some(updated))
+    }
+
     pub fn preflight_collab_run_submission(
         &self,
         ctx: &RequestContext,
@@ -14714,6 +15877,7 @@ impl HubEngine {
         prompt_for_friend: &str,
         authorized_excerpt_ids: &[String],
         authorized_artifact_ids: &[String],
+        authorized_attachment_ids: &[String],
     ) -> HubResult<PreflightCollabSubmission> {
         let clean_q = core_question.trim();
         if clean_q.is_empty() {
@@ -14723,7 +15887,7 @@ impl HubEngine {
         assert_no_secrets(prompt_for_friend, None)?;
 
         let now = now_ms();
-        let inner = self.inner.read().unwrap();
+        let mut inner = self.inner.write().unwrap();
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let (src_conv, caller_human) = Self::require_active_participant(
             &inner,
@@ -14762,6 +15926,14 @@ impl HubEngine {
             }
         }
 
+        let (clean_att_ids, clean_art_ids, _, _, _) = self.validate_collab_media_ids_locked(
+            &mut inner,
+            ctx,
+            source_conversation_id,
+            authorized_attachment_ids,
+            authorized_artifact_ids,
+        )?;
+
         let requested_topic = normalize_collab_topic_key(topic_key_opt)?;
         let (_, dedup_key) = compute_collab_dedup_key(
             &ctx.tenant_id,
@@ -14772,10 +15944,11 @@ impl HubEngine {
             Some(&requested_topic),
             idempotency_key,
         )?;
-        let (_, payload_hash) = compute_collab_payload_hash(
+        let (_, payload_hash) = compute_collab_payload_hash_with_attachments(
             clean_q,
             authorized_excerpt_ids,
-            authorized_artifact_ids,
+            &clean_art_ids,
+            &clean_att_ids,
         )?;
 
         if let Some(entry) = inner.event_log.collab_dedup_ledger.get(&dedup_key) {
@@ -14865,6 +16038,7 @@ impl HubEngine {
         excerpts: Vec<Value>,
         authorized_excerpt_ids: Vec<String>,
         authorized_artifact_ids: Vec<String>,
+        authorized_attachment_ids: Vec<String>,
         timeout_ms: Option<u64>,
         retry_of_run_id: Option<String>,
     ) -> HubResult<PreparedCollabRun> {
@@ -14915,6 +16089,15 @@ impl HubEngine {
             }
         }
 
+        let (clean_att_ids, clean_art_ids, media_summaries, digest_bindings, _total_media_bytes) =
+            self.validate_collab_media_ids_locked(
+                &mut inner,
+                ctx,
+                source_conversation_id,
+                &authorized_attachment_ids,
+                &authorized_artifact_ids,
+            )?;
+
         let requested_topic = normalize_collab_topic_key(topic_key_opt)?;
         let (_, dedup_key) = compute_collab_dedup_key(
             &ctx.tenant_id,
@@ -14925,10 +16108,11 @@ impl HubEngine {
             Some(&requested_topic),
             idempotency_key,
         )?;
-        let (_, payload_hash) = compute_collab_payload_hash(
+        let (_, payload_hash) = compute_collab_payload_hash_with_attachments(
             clean_q,
             &authorized_excerpt_ids,
-            &authorized_artifact_ids,
+            &clean_art_ids,
+            &clean_att_ids,
         )?;
 
         // Check persisted dedup ledger AFTER live permission verification
@@ -14943,6 +16127,19 @@ impl HubEngine {
                 || existing_run.as_ref().is_some_and(|r| r.state.is_active());
             if still_valid {
                 if !safe_equal_str(&entry.payload_hash, &payload_hash) {
+                    Self::push_audit(
+                        &mut inner,
+                        "collab.idempotency_conflict",
+                        "deny",
+                        Some(&ctx.tenant_id),
+                        Some(&ctx.actor_id),
+                        Some(&ctx.device_id),
+                        Some(source_conversation_id),
+                        Some("collab_run"),
+                        Some(&entry.run_id),
+                        Some("IDEMPOTENCY_CONFLICT"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
                     return Err(HubError::conflict(
                         "IDEMPOTENCY_CONFLICT",
                         "Idempotency key already used with a different collaboration payload",
@@ -14958,6 +16155,7 @@ impl HubEngine {
                         })
                         .cloned()
                     {
+                        let fwd = run.forwarded_attachments.clone();
                         return Ok(PreparedCollabRun {
                             run,
                             thread,
@@ -14966,7 +16164,9 @@ impl HubEngine {
                             prompt_for_friend: prompt_for_friend.to_string(),
                             excerpts,
                             authorized_excerpt_ids,
-                            authorized_artifact_ids,
+                            authorized_artifact_ids: clean_art_ids,
+                            authorized_attachment_ids: clean_att_ids,
+                            forwarded_attachments: fwd,
                         });
                     }
                 }
@@ -15073,6 +16273,7 @@ impl HubEngine {
         };
         let thread_snap = inner.event_log.collab_threads[thread_idx].clone();
 
+        let fwd_count = media_summaries.len();
         let run = FriendCollabRun {
             cancellation_outcome: None,
             run_id: run_id.clone(),
@@ -15109,6 +16310,16 @@ impl HubEngine {
             outbound_message_id: None,
             inbound_message_id: None,
             context_audit: None,
+            forwarded_attachment_count: if fwd_count > 0 { Some(fwd_count) } else { Some(0) },
+            forwarded_attachments: media_summaries.clone(),
+            output_artifact_count: None,
+            output_artifacts: Vec::new(),
+            media_delivery_status: if fwd_count == 0 {
+                Some(CollabMediaDeliveryStatus::None)
+            } else {
+                None
+            },
+            unsupported_media_reason: None,
             created_at_ms: now,
             started_at_ms: None,
             updated_at_ms: now,
@@ -15141,7 +16352,9 @@ impl HubEngine {
                 target_connector_id: perm.target_connector_id.clone(),
                 permission_boundary_hash: Some(perm.permission_boundary_hash.clone()),
                 authorized_excerpt_ids: authorized_excerpt_ids.clone(),
-                authorized_artifact_ids: authorized_artifact_ids.clone(),
+                authorized_artifact_ids: clean_art_ids.clone(),
+                authorized_attachment_ids: clean_att_ids.clone(),
+                source_attachment_digests: digest_bindings,
                 excerpts: excerpts.clone(),
                 timeout_ms,
                 prompt_for_friend: Some(prompt_for_friend.to_string()),
@@ -15181,7 +16394,9 @@ impl HubEngine {
             prompt_for_friend: prompt_for_friend.to_string(),
             excerpts,
             authorized_excerpt_ids,
-            authorized_artifact_ids,
+            authorized_artifact_ids: clean_art_ids,
+            authorized_attachment_ids: clean_att_ids,
+            forwarded_attachments: media_summaries,
         })
     }
 
@@ -15272,6 +16487,7 @@ impl HubEngine {
             internal_meta.excerpts,
             internal_meta.authorized_excerpt_ids,
             internal_meta.authorized_artifact_ids,
+            internal_meta.authorized_attachment_ids,
             internal_meta.timeout_ms,
             Some(orig_run.run_id.clone()),
         )
@@ -15634,6 +16850,34 @@ impl HubEngine {
         provider_session_id: Option<String>,
         mode_used: &str,
     ) -> HubResult<Option<(FriendCollabRun, FriendCollabThread, String)>> {
+        self.commit_collab_run_completion_with_artifacts(
+            ctx,
+            run_id,
+            raw_reply,
+            outbound_msg_id,
+            outbound_seq,
+            provider_session_id,
+            mode_used,
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_collab_run_completion_with_artifacts(
+        &self,
+        ctx: &RequestContext,
+        run_id: &str,
+        raw_reply: &str,
+        outbound_msg_id: &str,
+        outbound_seq: u64,
+        provider_session_id: Option<String>,
+        mode_used: &str,
+        staged_artifacts: Vec<StagedOutputArtifact>,
+        media_delivery_status: Option<CollabMediaDeliveryStatus>,
+        delivery_mode: Option<CollabMediaDeliveryMode>,
+    ) -> HubResult<Option<(FriendCollabRun, FriendCollabThread, String)>> {
         let now = now_ms();
         let (safe_reply, extra_redacted) = redact_secrets_in_text(raw_reply.trim());
         let mut inner = self.inner.write().unwrap();
@@ -15643,10 +16887,14 @@ impl HubEngine {
             .collab_runs
             .iter()
             .position(|r| r.tenant_id == ctx.tenant_id && r.run_id == run_id)
-            .ok_or_else(|| HubError::not_found(format!("Collab run not found: {}", run_id)))?;
+            .ok_or_else(|| {
+                self.shred_staged_output_artifacts(&staged_artifacts);
+                HubError::not_found(format!("Collab run not found: {}", run_id))
+            })?;
         let run_snap = inner.event_log.collab_runs[idx].clone();
         if run_snap.state.is_terminal() {
-            // Late reply arrived after cancel or revocation -> drop with zero mutation!
+            // Late reply arrived after cancel or revocation -> shred any uncommitted artifacts & drop!
+            self.shred_staged_output_artifacts(&staged_artifacts);
             return Ok(None);
         }
 
@@ -15669,6 +16917,7 @@ impl HubEngine {
                         && t.collab_provider_session_id == provider_session_id
                 })
             {
+                self.shred_staged_output_artifacts(&staged_artifacts);
                 return Err(HubError::conflict(
                     "NODE_LEASE_MISMATCH",
                     "Cancelled or session already bound",
@@ -15682,7 +16931,10 @@ impl HubEngine {
             .position(|t| {
                 t.tenant_id == ctx.tenant_id && t.collab_thread_id == run_snap.collab_thread_id
             })
-            .ok_or_else(|| HubError::not_found("Collab thread not found"))?;
+            .ok_or_else(|| {
+                self.shred_staged_output_artifacts(&staged_artifacts);
+                HubError::not_found("Collab thread not found")
+            })?;
         let thread_snap = inner.event_log.collab_threads[thread_idx].clone();
 
         // Pre-commit live permission re-check
@@ -15718,23 +16970,53 @@ impl HubEngine {
                         && n.exposed_bot_keys.contains(&run_snap.target_route_key)
                 })
         });
+        // Verify source attachments were not shredded/deleted in-flight before commit
+        let source_atts_still_valid = inner
+            .event_log
+            .collab_run_internals
+            .get(run_id)
+            .is_none_or(|m| {
+                m.authorized_attachment_ids.iter().all(|att_id| {
+                    inner.event_log.attachments.iter().any(|a| {
+                        a.tenant_id == ctx.tenant_id
+                            && a.conversation_id == run_snap.source_conversation_id
+                            && a.attachment_id == *att_id
+                            && a.status.as_deref() != Some("shredded")
+                    })
+                })
+            });
         let valid_boundary = relay_valid
+            && source_atts_still_valid
             && perm_ok
                 .as_ref()
                 .is_ok_and(|p| p.permission_boundary_hash == thread_snap.permission_boundary_hash)
             && thread_snap.status == FriendCollabThreadStatus::Active;
 
         if !valid_boundary {
+            self.shred_staged_output_artifacts(&staged_artifacts);
             let run = &mut inner.event_log.collab_runs[idx];
-            run.state = FriendCollabRunState::RevokedCancelled;
-            run.stage_label = "权限变更已中止".to_string();
-            run.retryable = false;
-            run.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
-            run.error_message = Some(
-                "Late collaboration reply discarded: permission boundary revoked before commit"
-                    .to_string(),
-            );
-            run.recovery_action = Some("reauthorize_connector".to_string());
+            if !source_atts_still_valid {
+                run.state = FriendCollabRunState::Failed;
+                run.stage_label = "源附件已删除".to_string();
+                run.retryable = false;
+                run.error_code = Some("ATTACHMENT_SHREDDED".to_string());
+                run.error_message = Some(
+                    "Collaboration aborted before commit: source attachment was deleted/shredded"
+                        .to_string(),
+                );
+                run.media_delivery_status = Some(CollabMediaDeliveryStatus::SourceDeleted);
+            } else {
+                run.state = FriendCollabRunState::RevokedCancelled;
+                run.stage_label = "权限变更已中止".to_string();
+                run.retryable = false;
+                run.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
+                run.error_message = Some(
+                    "Late collaboration reply discarded: permission boundary revoked before commit"
+                        .to_string(),
+                );
+                run.media_delivery_status = Some(CollabMediaDeliveryStatus::Denied);
+                run.recovery_action = Some("reauthorize_connector".to_string());
+            }
             run.completed_at_ms = Some(now);
             run.updated_at_ms = now;
             let updated = run.clone();
@@ -15742,6 +17024,8 @@ impl HubEngine {
             if self.persist_event_log(&inner).is_ok() {
                 self.broadcast_event_locked(&inner, &ev);
             }
+            drop(inner);
+            self.invalidate_relay_grants_for_run(&ctx.tenant_id, run_id);
             return Ok(None);
         }
 
@@ -15792,6 +17076,29 @@ impl HubEngine {
             next_mem_ver,
             now,
         );
+        // Commit validated output artifacts atomically to `event_log.attachments` & `CollabThreadMemory`
+        let mut committed_artifact_summaries: Vec<CollabMediaRefSummary> =
+            Vec::with_capacity(staged_artifacts.len());
+        let mut committed_artifact_ids: Vec<String> = Vec::with_capacity(staged_artifacts.len());
+        let mut new_mem_art_refs: Vec<CollabThreadMemoryArtifactRef> =
+            Vec::with_capacity(staged_artifacts.len());
+        for staged in staged_artifacts {
+            let art_ref_id = staged
+                .summary
+                .artifact_id
+                .clone()
+                .unwrap_or_else(|| staged.record.attachment_id.clone());
+            committed_artifact_ids.push(art_ref_id.clone());
+            inner.event_log.attachments.push(staged.record);
+            new_mem_art_refs.push(CollabThreadMemoryArtifactRef {
+                ref_value: art_ref_id,
+                kind: staged.summary.mime_type.clone(),
+                run_id: run_snap.run_id.clone(),
+                message_id: in_msg_id.clone(),
+                seq: in_seq,
+            });
+            committed_artifact_summaries.push(staged.summary);
+        }
         let mem = inner
             .event_log
             .collab_thread_memories
@@ -15806,6 +17113,7 @@ impl HubEngine {
                 artifact_refs: Vec::new(),
                 updated_at_ms: now,
             });
+        mem.artifact_refs.extend(new_mem_art_refs);
         mem.version = next_mem_ver;
         mem.covered_turn_count += 1;
         mem.covered_seq = in_seq;
@@ -15864,6 +17172,7 @@ impl HubEngine {
 
         // Transition run to Completed
         let summary: String = safe_reply.chars().take(400).collect();
+        let output_art_count = committed_artifact_summaries.len();
         {
             let run = &mut inner.event_log.collab_runs[idx];
             run.state = FriendCollabRunState::Completed;
@@ -15871,11 +17180,56 @@ impl HubEngine {
             run.retryable = false;
             run.reply_summary = Some(summary);
             run.inbound_message_id = Some(in_msg_id.clone());
+            if let Some(dm) = delivery_mode {
+                for fwd in &mut run.forwarded_attachments {
+                    fwd.delivery_mode = Some(dm);
+                }
+            }
+            if let Some(mds) = media_delivery_status {
+                run.media_delivery_status = Some(mds);
+            } else if run.forwarded_attachments.is_empty() {
+                run.media_delivery_status = Some(CollabMediaDeliveryStatus::None);
+            } else {
+                run.media_delivery_status = Some(CollabMediaDeliveryStatus::Forwarded);
+            }
+            if output_art_count > 0 {
+                run.output_artifact_count = Some(output_art_count);
+                run.output_artifacts = committed_artifact_summaries.clone();
+            }
             if let Some(ref mut audit) = run.context_audit {
                 audit.redacted_secret_count += extra_redacted;
+                if !run.forwarded_attachments.is_empty() {
+                    audit.forwarded_attachment_ids = run
+                        .forwarded_attachments
+                        .iter()
+                        .filter_map(|a| a.attachment_id.clone())
+                        .collect();
+                    audit.forwarded_attachment_count = Some(run.forwarded_attachments.len());
+                    audit.forwarded_attachment_bytes =
+                        Some(run.forwarded_attachments.iter().map(|a| a.size_bytes).sum());
+                    audit.zero_copy_blob_reused = Some(true);
+                }
+                if output_art_count > 0 {
+                    audit.output_artifact_ids = committed_artifact_ids.clone();
+                    audit.output_artifact_count = Some(output_art_count);
+                }
             }
             run.completed_at_ms = Some(now);
             run.updated_at_ms = now;
+        }
+        for art_id in &committed_artifact_ids {
+            Self::push_audit(
+                &mut inner,
+                "artifact.created",
+                "allow",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                Some(&run_snap.source_conversation_id),
+                Some("artifact"),
+                Some(art_id),
+                Some("OK"),
+            );
         }
         if let Some(dedup_entry) = inner
             .event_log
@@ -15901,6 +17255,8 @@ impl HubEngine {
         self.persist_event_log(&inner)?;
         self.broadcast_event_locked(&inner, &thread_ev);
         self.broadcast_event_locked(&inner, &run_ev);
+        drop(inner);
+        self.invalidate_relay_grants_for_run(&ctx.tenant_id, run_id);
         Ok(Some((updated_run, updated_thread, in_msg_id)))
     }
 

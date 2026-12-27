@@ -350,6 +350,7 @@ pub fn friend_mcp_tools_catalog() -> Vec<Value> {
                     },
                     "authorizedExcerptIds": { "type": "array", "items": { "type": "string" } },
                     "authorizedArtifactIds": { "type": "array", "items": { "type": "string" } },
+                    "authorizedAttachmentIds": { "type": "array", "items": { "type": "string" } },
                     "includesFullHistory": { "type": "boolean" }
                 },
                 "required": ["instruction", "targets"],
@@ -952,6 +953,17 @@ async fn execute_friend_mcp_tool(
                 .map_err(|e| {
                     HubError::invalid_input(format!("Invalid authorizedArtifactIds: {}", e))
                 })?;
+            let authorized_attachment_ids: Option<Vec<String>> = args
+                .get("authorizedAttachmentIds")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|e| {
+                    HubError::new(
+                        "INVALID_ATTACHMENT_ID",
+                        format!("Invalid authorizedAttachmentIds: {}", e),
+                        StatusCode::BAD_REQUEST,
+                    )
+                })?;
             let trace: Option<Vec<DelegationTraceHop>> = args
                 .get("trace")
                 .map(|v| serde_json::from_value(v.clone()))
@@ -998,6 +1010,7 @@ async fn execute_friend_mcp_tool(
                 excerpts,
                 authorized_excerpt_ids,
                 authorized_artifact_ids,
+                authorized_attachment_ids,
                 trace,
             };
 
