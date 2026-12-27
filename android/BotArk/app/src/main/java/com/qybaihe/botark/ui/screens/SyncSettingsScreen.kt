@@ -64,6 +64,8 @@ import com.qybaihe.botark.viewmodel.BotArkUiState
 fun SyncSettingsScreen(
     expandHub: Boolean,
     state: BotArkUiState,
+    messageEvent: Pair<Long, String>? = null,
+    consumeMessage: () -> Unit = {},
     pendingOAuthCallbackUri: String? = null,
     onConsumeOAuthCallback: () -> Unit = {},
     onReconnect: () -> Unit,
@@ -140,6 +142,7 @@ fun SyncSettingsScreen(
         ) {
             HubPanel(
                 initiallyExpanded = expandHub,
+                messageEvent = messageEvent, consumeMessage = consumeMessage,
                 pendingOAuthCallbackUri = pendingOAuthCallbackUri,
                 onConsumeOAuthCallback = onConsumeOAuthCallback
             )

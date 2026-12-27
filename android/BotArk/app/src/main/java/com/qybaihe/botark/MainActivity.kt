@@ -131,6 +131,7 @@ class MainActivity : ComponentActivity() {
 
     private val navReducer = NotificationNavReducer()
     private val navEventState = mutableStateOf<NotificationNavEvent?>(null)
+    private val messageEvent = mutableStateOf<Pair<Long, String>?>(null)
     private val oauthCallbackState = mutableStateOf<Pair<Long, String>?>(null)
     private val notifPermissionGranted = mutableStateOf(false)
 
@@ -175,7 +176,7 @@ class MainActivity : ComponentActivity() {
         notificationPoster.ensureChannels()
         notifPermissionGranted.value = notificationPoster.hasPermission()
         lifecycle.addObserver(foregroundObserver)
-        if (!locked) handleIncomingIntent(intent)
+        if (!locked || isMessageIntent(intent)) handleIncomingIntent(intent)
 
         setContent {
             BotArkTheme {
@@ -186,6 +187,8 @@ class MainActivity : ComponentActivity() {
                 } else BotArkRoot(
                     viewModel = viewModel,
                     navEvent = navEventState.value,
+                    messageEvent = messageEvent.value,
+                    consumeMessage = { messageEvent.value = null },
                     oauthCallbackEvent = oauthCallbackState.value,
                     onConsumeOAuthCallback = { oauthCallbackState.value = null },
                     notificationPermissionGranted = notifPermissionGranted.value,
@@ -197,7 +200,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (!unlocked || locked) return
+        if (!unlocked || (locked && !isMessageIntent(intent))) return
         setIntent(intent)
         handleIncomingIntent(intent)
     }
@@ -211,8 +214,22 @@ class MainActivity : ComponentActivity() {
         navReducer.reduce(tab, botId, roomId)?.let { navEventState.value = it }
     }
 
+    private fun isMessageIntent(intent: Intent): Boolean {
+        if (intent.action != Intent.ACTION_VIEW) return false
+        val data = intent.data ?: return false
+        return when (data.scheme?.lowercase()) {
+            "https" -> true
+            "botark" -> data.host == "c"
+            else -> false
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if (isMessageIntent(intent)) {
+            messageEvent.value = System.nanoTime() to intent.dataString.orEmpty().take(2049)
+            return
+        }
         val data = intent.data
         when (val link = classifyBotArkDeepLink(data?.toString())) {
             is BotArkDeepLink.Pair -> viewModel.pair(link.rawUri)
@@ -296,6 +313,8 @@ private fun RequestNotificationPermissionEffect(
 private fun BotArkRoot(
     viewModel: BotArkViewModel,
     navEvent: NotificationNavEvent?,
+    messageEvent: Pair<Long, String>?,
+    consumeMessage: () -> Unit,
     oauthCallbackEvent: Pair<Long, String>?,
     onConsumeOAuthCallback: () -> Unit,
     notificationPermissionGranted: Boolean,
@@ -358,8 +377,8 @@ private fun BotArkRoot(
         activeBotId = event.target.botId
         activeRoomId = event.target.roomId
     }
-    LaunchedEffect(oauthCallbackEvent) {
-        if (oauthCallbackEvent != null) {
+    LaunchedEffect(oauthCallbackEvent, messageEvent) {
+        if (oauthCallbackEvent != null || messageEvent != null) {
             activeBotId = null
             activeRoomId = null
             expandHub = true
@@ -463,6 +482,7 @@ private fun BotArkRoot(
                 MainTab.SYNC -> SyncSettingsScreen(
                     expandHub = expandHub,
                     state = state,
+                    messageEvent = messageEvent, consumeMessage = consumeMessage,
                     pendingOAuthCallbackUri = oauthCallbackEvent?.second,
                     onConsumeOAuthCallback = onConsumeOAuthCallback,
                     onReconnect = { viewModel.reconnectDesktop() },
