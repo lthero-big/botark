@@ -3,7 +3,33 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { WebSocketServer } from 'ws'
 import type { DesktopSocketEvent } from '@shared/desktopServerBridge'
-import { NativeHubSocket } from './nativeHubSocket'
+import { connect, createServer, type PeerCertificate } from 'node:tls'
+import { NativeHubSocket, socketTlsOptions } from './nativeHubSocket'
+
+test('desktop WSS rejects TLS 1.2 and checks the hostname and configured fingerprint', async () => {
+  const server = createServer({ maxVersion: 'TLSv1.2' })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    const address = server.address()
+    assert(address && typeof address === 'object')
+    const options = socketTlsOptions('ab'.repeat(32))
+    assert.equal(options.rejectUnauthorized, true)
+    const rejected = once(server, 'tlsClientError')
+    const client = connect({ ...options, host: '127.0.0.1', port: address.port })
+    const [error] = await once(client, 'error')
+    client.destroy()
+    assert.match(error.message, /protocol version/i)
+    assert.equal((await rejected)[0].code, 'ERR_SSL_UNSUPPORTED_PROTOCOL')
+    const cert = { subjectaltname: 'DNS:qa.test', fingerprint256: Array(32).fill('AB').join(':') } as PeerCertificate
+    assert.equal(options.checkServerIdentity('qa.test', cert), undefined)
+    assert(options.checkServerIdentity('other.test', cert))
+    assert(options.checkServerIdentity('qa.test', { ...cert, fingerprint256: 'cd'.repeat(32) }))
+    assert.throws(() => socketTlsOptions('invalid'))
+  } finally {
+    server.close()
+  }
+})
 
 test('desktop WS uses a scoped single-use handle, validates ready and reconnects with a fresh ticket', async () => {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
@@ -15,10 +41,12 @@ test('desktop WS uses a scoped single-use handle, validates ready and reconnects
     const endpointUrl = 'http://127.0.0.1:' + address.port
     const ref = { hubId: 'qa-hub', accountId: 'qa-account' }
     const identity = { ...ref, deviceId: 'qa-device' }
+    let authenticated = true
+    let loopback = true
     const store = {
       getActiveSelection: () => ref,
-      getProfile: () => ({ endpointUrl }),
-      getSessionStatus: async () => ({ hasSession: true, ...identity })
+      getProfile: () => ({ endpointUrl, allowIsolatedLoopback: loopback }),
+      getSessionStatus: async () => ({ hasSession: authenticated, ...identity })
     } as unknown as Parameters<typeof client.prepare>[1]
     let issued = 0
     const proxy = {
@@ -36,7 +64,12 @@ test('desktop WS uses a scoped single-use handle, validates ready and reconnects
       }
       assert.equal(events.length, count)
     }
-    assert.equal((await client.prepare({ ...ref, accountId: 'other' }, store, proxy, emit)).ok, false)
+    const inactive = await client.prepare({ ...ref, accountId: 'other' }, store, proxy, emit)
+    assert(!inactive.ok && inactive.statusCode === 409 && inactive.errorCode === 'SCOPE_NOT_ACTIVE')
+    authenticated = false
+    const missing = await client.prepare(ref, store, proxy, emit)
+    assert(!missing.ok && missing.statusCode === 401 && missing.errorCode === 'session_not_authenticated')
+    authenticated = true
     assert.equal(issued, 0)
     const open = async () => {
       const result = await client.prepare(ref, store, proxy, emit)
@@ -73,8 +106,22 @@ test('desktop WS uses a scoped single-use handle, validates ready and reconnects
     assert.deepEqual(events[3], { id, code: 4401 })
     assert(!client.command({ action: 'send', id, data: '{"type":"ping"}' }))
     const next = await open()
-    client.reset(ref)
+    client.sessionRefreshed(identity)
+    assert.equal(events.length, 4)
+    client.sessionRefreshed({ ...identity, deviceId: 'other' })
     assert.deepEqual(events[4], { id: next.id, code: 1006 })
+    const revoked = await open()
+    client.reset(ref, 4401)
+    assert.deepEqual(events[5], { id: revoked.id, code: 4401 })
+    const changed = await open()
+    loopback = false
+    await client.revalidate(store)
+    assert.deepEqual(events[6], { id: changed.id, code: 1006 })
+    const cleared = await open()
+    authenticated = false
+    await client.revalidate(store)
+    assert.deepEqual(events[7], { id: cleared.id, code: 1006 })
+    authenticated = true
     const pending = client.prepare(ref, store, proxy, emit)
     client.reset()
     assert(!(await pending).ok)

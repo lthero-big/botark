@@ -111,6 +111,7 @@ export function resetDesktopVaultBridgeStateForTest(): void {
   verifiedVaultScopes.clear()
   endpointToHubId.clear()
   activeAccountByHubId.clear()
+  latestSelection = undefined
 }
 
 /**
@@ -403,16 +404,28 @@ export function abortDesktopHubScope(
   void bridge.abortScope(input).catch(() => undefined)
 }
 
+let latestSelection: Promise<boolean> | undefined
+
+export function waitForDesktopSelection(): Promise<boolean> {
+  return latestSelection ?? Promise.resolve(true)
+}
+
 export function setDesktopActiveSelection(
   input: { readonly hubId: string | null; readonly accountId?: string | null },
   bridgeOverride?: DesktopServerProfilesBridge
-): void {
+): Promise<boolean> {
   if (input.hubId?.trim() && input.accountId?.trim()) {
     activeAccountByHubId.set(input.hubId.trim(), input.accountId.trim())
   }
   const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
-  if (!bridge) return
-  void bridge.setActive(input).catch(() => undefined)
+  if (!bridge) return Promise.resolve(true)
+  // Main serializes writes. A superseded acknowledgement cannot authorize an older connection.
+  const pending: Promise<boolean> = bridge.setActive(input).then(result =>
+    latestSelection === pending && result.ok && result.active.hubId === input.hubId &&
+    (input.accountId == null || result.active.accountId === input.accountId)
+  ).catch(() => false)
+  latestSelection = pending
+  return pending
 }
 
 export function clearDesktopSessionFromMain(

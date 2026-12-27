@@ -295,7 +295,7 @@ export function validateHubProxyPath(rawPath: unknown): HubProxyValidationResult
   if (parsed.origin !== 'https://hub-proxy.invalid' || !parsed.pathname.startsWith('/api/hub/v1/')) {
     return { ok: false, code: 'forbidden_proxy_path', message: 'Resolved proxy path escaped /api/hub/v1/.' }
   }
-  if (parsed.pathname === '/api/hub/v1/ws/tickets') {
+  if (parsed.pathname.replace(/\/+$/, '') === '/api/hub/v1/ws/tickets') {
     return { ok: false, code: 'forbidden_proxy_path', message: 'Use the native socket bridge.' }
   }
   if (parsed.hash) {
