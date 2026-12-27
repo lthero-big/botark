@@ -57,6 +57,7 @@
 		B1A700000000000000000307 /* HubOAuthCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000308 /* HubOAuthCoordinator.swift */; };
 		B1A700000000000000000309 /* HubAuthViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000030A /* HubAuthViews.swift */; };
 		B1A70000000000000000030B /* HubAuthAndOAuthTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000030C /* HubAuthAndOAuthTests.swift */; };
+		B1A70000000000000000030D /* HubPermalinkContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000030E /* HubPermalinkContractTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -129,6 +130,7 @@
 		B1A700000000000000000308 /* HubOAuthCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubOAuthCoordinator.swift; sourceTree = "<group>"; };
 		B1A70000000000000000030A /* HubAuthViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubAuthViews.swift; sourceTree = "<group>"; };
 		B1A70000000000000000030C /* HubAuthAndOAuthTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubAuthAndOAuthTests.swift; sourceTree = "<group>"; };
+		B1A70000000000000000030E /* HubPermalinkContractTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubPermalinkContractTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -237,6 +239,7 @@
 				7A292002B66B7B8C74931102 /* DesktopBridgeReconnectTests.swift */,
 				B1A70000000000000000030C /* HubAuthAndOAuthTests.swift */,
 				B1A700000000000000000210 /* HubClientTests.swift */,
+				B1A70000000000000000030E /* HubPermalinkContractTests.swift */,
 				B1A70000000000000000010C /* MobileP1Tests.swift */,
 			);
 			path = BotArkTests;
@@ -399,6 +402,7 @@
 				7A292001B66B7B8C74931101 /* DesktopBridgeReconnectTests.swift in Sources */,
 				B1A70000000000000000030B /* HubAuthAndOAuthTests.swift in Sources */,
 				B1A70000000000000000020F /* HubClientTests.swift in Sources */,
+				B1A70000000000000000030D /* HubPermalinkContractTests.swift in Sources */,
 				B1A70000000000000000010B /* MobileP1Tests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
