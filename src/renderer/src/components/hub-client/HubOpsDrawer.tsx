@@ -1,12 +1,15 @@
 import { useState, type FormEvent } from 'react'
-import { Server, ShieldCheck, Users, X } from 'lucide-react'
+import { Server, Shield, ShieldCheck, Users, X } from 'lucide-react'
 import type { BotRouteTuple, ConversationKind } from '@shared/hub/types'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
+import { isAdminRole } from '@/services/hubAdminClient'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+import { AdminGovernancePanel } from './admin'
+import { AccountAuthMethodsPanel } from './auth'
 import { LunaGovernanceInspector } from './LunaGovernanceInspector'
 import { ServerConnectionPanel } from './ServerConnectionPanel'
 
@@ -26,10 +29,24 @@ export function HubOpsDrawer() {
   const activeProfile = useHubConnectionStore((s) => s.getActiveProfile())
   const activeSession = useHubConnectionStore((s) => s.getActiveSession())
   const activeScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const [adminViewActive, setAdminViewActive] = useState(false)
 
   if (!activeTab) return null
 
   const hasConnectedSession = Boolean(activeProfile?.hubId && activeSession && activeScope)
+  const currentUser = activeScope?.authMe?.user ?? activeSession?.user ?? null
+  const canViewAdmin = hasConnectedSession && isAdminRole(currentUser?.role)
+  const showAdminPanel = canViewAdmin && adminViewActive
+  const activeAuthParams =
+    activeProfile && activeSession
+      ? {
+          endpointUrl: activeProfile.endpointUrl,
+          accessToken: activeSession.accessToken,
+          clockOffsetMs: activeProfile.clockOffsetMs,
+          hubId: activeProfile.hubId ?? undefined,
+          accountId: activeSession.accountId
+        }
+      : null
 
   return (
     <div
@@ -50,12 +67,15 @@ export function HubOpsDrawer() {
               <button
                 type="button"
                 role="tab"
-                aria-selected={activeTab === 'server'}
+                aria-selected={activeTab === 'server' && !showAdminPanel}
                 data-testid="hub-ops-tab-server"
-                onClick={() => openHubOpsDrawer('server')}
+                onClick={() => {
+                  setAdminViewActive(false)
+                  openHubOpsDrawer('server')
+                }}
                 className={cn(
                   'press inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium transition-colors',
-                  activeTab === 'server'
+                  activeTab === 'server' && !showAdminPanel
                     ? 'bg-ink text-main'
                     : 'text-ink-secondary hover:bg-hover hover:text-ink'
                 )}
@@ -66,12 +86,15 @@ export function HubOpsDrawer() {
               <button
                 type="button"
                 role="tab"
-                aria-selected={activeTab === 'directory'}
+                aria-selected={activeTab === 'directory' && !showAdminPanel}
                 data-testid="hub-ops-tab-directory"
-                onClick={() => openHubOpsDrawer('directory')}
+                onClick={() => {
+                  setAdminViewActive(false)
+                  openHubOpsDrawer('directory')
+                }}
                 className={cn(
                   'press inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium transition-colors',
-                  activeTab === 'directory'
+                  activeTab === 'directory' && !showAdminPanel
                     ? 'bg-ink text-main'
                     : 'text-ink-secondary hover:bg-hover hover:text-ink'
                 )}
@@ -84,6 +107,24 @@ export function HubOpsDrawer() {
                   </span>
                 )}
               </button>
+              {canViewAdmin && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={showAdminPanel}
+                  data-testid="hub-ops-tab-admin"
+                  onClick={() => setAdminViewActive(true)}
+                  className={cn(
+                    'press inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium transition-colors',
+                    showAdminPanel
+                      ? 'bg-ink text-main'
+                      : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                  )}
+                >
+                  <Shield className="size-3.5" aria-hidden />
+                  管理员治理
+                </button>
+              )}
             </div>
           </div>
 
@@ -112,9 +153,14 @@ export function HubOpsDrawer() {
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
-          {activeTab === 'server' ? (
+          {showAdminPanel && activeAuthParams ? (
+            <AdminGovernancePanel currentUser={currentUser} auth={activeAuthParams} />
+          ) : activeTab === 'server' ? (
             <div className="space-y-5">
               <ServerConnectionPanel onConnected={() => closeHubOpsDrawer()} />
+              {hasConnectedSession && activeAuthParams && (
+                <AccountAuthMethodsPanel auth={activeAuthParams} />
+              )}
               {hasConnectedSession && (
                 <div className="overflow-hidden rounded-2xl border border-line bg-canvas">
                   <LunaGovernanceInspector
