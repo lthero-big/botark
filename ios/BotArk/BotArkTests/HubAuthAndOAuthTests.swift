@@ -100,7 +100,7 @@ private final class NoOpHubNotificationPoster: HubNotificationPosting, @unchecke
 
     func authorizationStatus() async -> HubNotificationAuthorizationStatus { .denied }
     func requestAuthorization() async -> HubNotificationAuthorizationStatus { .denied }
-    func post(_ request: HubLocalNotificationRequest) async -> HubNotificationDeliveryResult {
+    func post(_ request: HubNotificationRequest) async -> HubNotificationDeliveryResult {
         .deniedNotAuthorized(status: .denied)
     }
     func removeNotifications(forDomainPrefix prefix: String) async {
