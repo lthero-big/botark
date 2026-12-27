@@ -2174,6 +2174,66 @@ pub struct PersistedCollabDedupEntry {
     pub expires_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorRunDedupState {
+    InFlight,
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Revoked,
+}
+
+impl ConnectorRunDedupState {
+    pub fn is_retryable_terminal(self) -> bool {
+        matches!(self, Self::Failed | Self::TimedOut | Self::Cancelled)
+    }
+}
+
+/// Authoritative persisted event-level deduplication & result-reuse ledger entry for
+/// `POST /api/hub/v1/connector-runs` (`RHEA-714`).
+/// Keyed by `(tenantId, accountId, actorId, conversationId, sourceMessageId, callerRouteKey, retryAttemptScope)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedConnectorRunDedupEntry {
+    pub dedup_key: String,
+    pub base_event_key: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub actor_id: String,
+    pub conversation_id: String,
+    pub source_message_id: String,
+    pub caller_route_key: String,
+    pub retry_attempt_scope: String,
+    pub prompt_sha256: String,
+    pub state: ConnectorRunDedupState,
+    pub request_id: String,
+    pub connector_id: String,
+    pub attempt_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_status: Option<u16>,
+    #[serde(default)]
+    pub retryable: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+    pub expires_at_ms: i64,
+}
+
 /// Internal server-only execution & revocation tracking metadata for a `FriendCollabRun`
 /// (persisted in EventLogSnapshot for retry/revocation checks; never exposed on WS).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2267,6 +2327,8 @@ pub struct EventLogSnapshot {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub collab_run_internals: HashMap<String, PersistedCollabRunInternal>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub connector_run_dedup_ledger: HashMap<String, PersistedConnectorRunDedupEntry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub room_relay_states: HashMap<String, crate::relay_caps::RoomRelayRuntimeState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_templates: Vec<crate::prompt_templates::HubPromptTemplate>,
@@ -2304,6 +2366,7 @@ impl Default for EventLogSnapshot {
             collab_thread_memories: HashMap::new(),
             collab_dedup_ledger: HashMap::new(),
             collab_run_internals: HashMap::new(),
+            connector_run_dedup_ledger: HashMap::new(),
             room_relay_states: HashMap::new(),
             prompt_templates: Vec::new(),
             prompt_templates_seeded: HashMap::new(),
