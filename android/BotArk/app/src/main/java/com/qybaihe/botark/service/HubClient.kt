@@ -29,7 +29,8 @@ internal fun versionNumber(value: String): Long {
     val key get() = "$hubId::$accountId"
 }
 @Serializable internal data class Grant(val deviceId: String, val fingerprint: String, val token: String,
-    val refresh: String, val expires: Long, val attachmentRead: Boolean = false, val syncWrite: Boolean? = null)
+    val refresh: String, val expires: Long, val attachmentRead: Boolean = false, val syncWrite: Boolean? = null,
+    val deviceManage: Boolean = false)
 @Serializable internal data class Pending(val room: String, val text: String, val id: String = UUID.randomUUID().toString(),
     val mentions: List<BotRoute> = emptyList(), val reply: String? = null, val files: List<Upload> = emptyList())
 @Serializable internal data class HubState(
@@ -41,16 +42,21 @@ internal fun versionNumber(value: String): Long {
     val collabMuted: Boolean = false,
     val lastReadMessageId: Map<String,String> = emptyMap(),
     val anchors: Map<String,String> = emptyMap(),
-    val expanded: Map<String, Map<String, Boolean>> = emptyMap()
+    val expanded: Map<String, Map<String, Boolean>> = emptyMap(),
+    val user: HubAuthUser? = null,
+    val mustChangePassword: Boolean = false
 )
 
-internal class HubRejected(val status: Int) : IOException()
+internal open class HubRejected(val status: Int, val errorCode: String? = null, val errorMessage: String? = null) :
+    IOException(errorMessage ?: "HTTP $status")
 internal class ClockSkew : IOException()
 internal class InvalidPairing : IOException()
-internal class Unauthorized : IOException()
+internal class Unauthorized(val errorCode: String? = null, val errorMessage: String? = null) :
+    IOException(errorMessage ?: "Unauthorized")
 internal class NodeOffline(val queueable: Boolean) : IOException()
 internal const val NODE_NOTICE = "桌面本地执行节点离线，云端 Bot 可继续使用。"
-internal class Revoked : IOException()
+internal class Revoked(val reason: RevocationReason = RevocationReason.DEVICE_REVOKED, val rawCode: String? = null) :
+    IOException(reason.name)
 internal fun JsonObject.field(name: String) = getValue(name).jsonPrimitive.content
 internal fun interface HubPort {
     fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject
@@ -81,13 +87,45 @@ internal class HttpsHub(
             val limit = if ("/attachments/" in path) 28L else 4L
             require(!source.request(limit * 1024 * 1024 + 1))
             val data = runCatching { Json.parseToJsonElement(source.readUtf8()).jsonObject }.getOrNull()
-            if (data?.get("code")?.jsonPrimitive?.content?.lowercase() in setOf("device_revoked", "credential_revoked")) throw Revoked()
-            if (response.code == 401) throw Unauthorized()
+            val errorObj = data?.get("error") as? JsonObject
+            val rawCode = data?.string("code") ?: errorObj?.string("code") ?: data?.string("error")
+            val rawMessage = data?.string("message") ?: errorObj?.string("message")
+            val normalizedCode = rawCode?.trim()?.lowercase()?.replace(Regex("[\\s-]+"), "_")
+            if (normalizedCode in setOf("user_disabled", "account_disabled", "account_suspended")) {
+                throw Revoked(RevocationReason.USER_DISABLED, rawCode)
+            }
+            if (normalizedCode in setOf("device_revoked", "credential_revoked")) {
+                throw Revoked(RevocationReason.DEVICE_REVOKED, rawCode)
+            }
+            if (normalizedCode in setOf("force_logout", "session_revoked")) {
+                throw Revoked(RevocationReason.FORCE_LOGOUT, rawCode)
+            }
+            if (normalizedCode in setOf("must_change_password", "password_change_required")) {
+                throw MustChangePassword()
+            }
+            if (response.code == 401) {
+                val mapped = canonicalizeAuthErrorCode(rawCode, 401)
+                if (mapped in setOf(
+                        HubAuthErrorCode.INVALID_CREDENTIALS,
+                        HubAuthErrorCode.OAUTH_STATE_INVALID,
+                        HubAuthErrorCode.OAUTH_PKCE_MISMATCH
+                    )
+                ) {
+                    throw HubAuthRejected(401, mapped, rawCode, rawMessage)
+                }
+                throw Unauthorized(rawCode, rawMessage)
+            }
             if (data == null) throw HubRejected(response.code)
             if (response.code == 503 && data["code"] == JsonPrimitive("EXECUTION_NODE_OFFLINE")) {
                 throw NodeOffline(data["details"]?.jsonObject?.get("queueable") == JsonPrimitive(true))
             }
-            if (!response.isSuccessful || data["ok"]?.jsonPrimitive?.booleanOrNull != true) throw HubRejected(response.code)
+            if (!response.isSuccessful || data["ok"]?.jsonPrimitive?.booleanOrNull != true) {
+                val mapped = canonicalizeAuthErrorCode(rawCode, response.code)
+                if (rawCode != null && mapped != HubAuthErrorCode.UNKNOWN) {
+                    throw HubAuthRejected(response.code, mapped, rawCode, rawMessage)
+                }
+                throw HubRejected(response.code, rawCode, rawMessage)
+            }
             data
         }
     }
@@ -108,13 +146,31 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     @Volatile var nodeNotice: String? = null
         private set
+    @Volatile var lastRevokedReason: RevocationReason? = null
+        private set
+    @Volatile var authMethods: HubAuthMethods = HubAuthMethods()
+        private set
     private var stream: HubStream? = null
 
-    private fun invalidate(room: String? = null, membership: Boolean = false) {
+    private fun ensurePasswordReady() {
+        if (state.mustChangePassword) throw MustChangePassword()
+    }
+
+    @Synchronized internal fun replaceState(next: HubState) {
+        require(next.profile.key == profile.key && next.profile.endpointUrl == profile.endpointUrl)
+        collab = null
+        stream?.close()
+        stream = null
+        lastRevokedReason = null
+        save(next)
+    }
+
+    private fun invalidate(room: String? = null, membership: Boolean = false, reason: RevocationReason? = null) {
         collab = null
         stream?.close()
         stream = null
         nodeNotice = null
+        if (!membership) lastRevokedReason = reason
         state = if (!membership) HubState(profile) else state.copy(
             appliedRevision = null,
             previews = JsonArray(state.previews.filterNot { it.jsonObject.field("conversationId") == room }),
@@ -151,7 +207,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     @Synchronized fun muteCollab(value: Boolean) = save(state.copy(collabMuted = value))
 
     @Synchronized fun refreshCollab(room: String?, selected: Topic?, notify: () -> Unit) {
-        if (state.blocked || state.grant == null || build.runtime != "rust") {
+        if (state.blocked || state.mustChangePassword || state.grant == null || build.runtime != "rust") {
             collab = null
             return
         }
@@ -189,6 +245,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     }
 
     @Synchronized fun listen(room: String?, notify: (StreamSignal) -> Unit): HubStream {
+        ensurePasswordReady()
         if (offsetMs == null) probe()
         check(!state.blocked && state.grant != null)
         stream?.close()
@@ -199,7 +256,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             synchronized(this) {
                 if (stream !== handle || state.grant?.deviceId != device) return@synchronized
                 when (signal) {
-                    StreamSignal.DEVICE_REVOKED -> invalidate()
+                    StreamSignal.USER_DISABLED -> invalidate(reason = RevocationReason.USER_DISABLED)
+                    StreamSignal.DEVICE_REVOKED -> invalidate(reason = RevocationReason.DEVICE_REVOKED)
                     StreamSignal.MEMBERSHIP_REVOKED -> invalidate(room, true)
                     else -> Unit
                 }
@@ -223,12 +281,18 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 request(token)
             } catch (e: Unauthorized) {
                 if (path == "pairing/complete") throw InvalidPairing()
-                if (path == "sessions/refresh") throw Revoked()
-                if (token == null) throw e
+                if (path == "sessions/refresh") throw Revoked(RevocationReason.DEVICE_REVOKED, e.errorCode)
+                if (token == null || path in setOf("auth/login", "auth/register", "auth/oauth/exchange")) throw e
                 request(token(force = true))
             }
+        } catch (e: MustChangePassword) {
+            if (state.grant != null && !state.mustChangePassword) {
+                save(state.copy(mustChangePassword = true))
+            }
+            throw e
         } catch (e: Revoked) {
-            if (state.grant != null) invalidate()
+            if (state.grant != null) invalidate(reason = e.reason)
+            else lastRevokedReason = e.reason
             throw e
         }
     }
@@ -241,6 +305,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         supportsWorkspace = false
         build = HubBuild()
         val hello = call("health")
+        authMethods = HubAuthMethods.parse(hello)
         val protocol = hello["protocolVersion"]?.jsonPrimitive?.content
         val minimum = hello["minClientVersion"]?.jsonPrimitive?.content
         val compatible = protocol == PROTOCOL && hello["hubId"]?.jsonPrimitive?.content == profile.hubId &&
@@ -263,20 +328,189 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             if (compatible) "" else " · 身份或版本不兼容，需升级（最低 ${minimum ?: "未知"}）"
     }
 
+    @Synchronized fun fetchAuthMethods(): HubAuthMethods {
+        val healthFallback = runCatching { call("health") }.getOrNull()
+        val methods = HubAuthCoordinator.fetchMethodsWithFallback(profile, healthFallback, port, serverNow())
+        authMethods = methods
+        return methods
+    }
+
     private fun accept(data: JsonObject, previous: Grant?) {
-        data.checkOwner(profile)
-        val device = data.getValue("device").jsonObject
-        require(device.field("accountId") == profile.accountId)
-        val grant = Grant(device.field("deviceId"), device.field("deviceKeyFingerprint"),
-            data.field("accessToken"), data.field("refreshToken"), device.field("accessExpiresAtMs").toLong(),
-            (device["scopes"] as? JsonArray)?.contains(JsonPrimitive("attachment:read")) == true,
-            (device["scopes"] as? JsonArray)?.contains(JsonPrimitive("sync:write")) == true)
-        val issued = device.field(if (previous == null) "createdAtMs" else "lastSeenAtMs").toLong()
-        require(grant.expires - issued in 1..900_000)
-        require(grant.expires - serverNow() in 1..900_000 && grant.token.isNotBlank() && grant.refresh.isNotBlank())
-        require(grant.deviceId.isNotBlank() && grant.fingerprint.isNotBlank())
-        if (previous != null) require(grant.deviceId == previous.deviceId && grant.fingerprint == previous.fingerprint)
-        save(state.copy(grant = grant))
+        val grant = parseValidatedGrant(data, profile, previous, serverNow())
+        val parsedUser = HubAuthUser.fromJson(data["user"] as? JsonObject) ?: state.user
+        val mustChange = when {
+            data["mustChangePassword"]?.jsonPrimitive?.booleanOrNull != null ->
+                data["mustChangePassword"]!!.jsonPrimitive.boolean
+            data["user"] is JsonObject -> parsedUser?.mustChangePassword == true
+            else -> state.mustChangePassword
+        }
+        lastRevokedReason = null
+        save(state.copy(grant = grant, user = parsedUser, mustChangePassword = mustChange))
+    }
+
+    @Synchronized fun loginWithPassword(
+        identifier: String,
+        password: String,
+        attachments: Boolean = false,
+        deviceName: String = "BotArk Android"
+    ): HubAuthUser? {
+        val trimmed = identifier.trim()
+        require(trimmed.isNotBlank() && password.isNotBlank()) { "请输入邮箱/用户名和密码" }
+        probe()
+        check(!state.blocked)
+        val response = call("auth/login", body = buildJsonObject {
+            put("username", trimmed)
+            if ('@' in trimmed) put("email", trimmed.lowercase())
+            put("password", password)
+            put("deviceName", deviceName)
+            put("platform", "android")
+            putJsonArray("requestedScopes") {
+                add("sync:read")
+                add("sync:write")
+                add("device:manage")
+                if (attachments) add("attachment:read")
+            }
+        })
+        accept(response, null)
+        return state.user
+    }
+
+    @Synchronized fun registerWithInvite(
+        inviteToken: String,
+        email: String,
+        password: String,
+        displayName: String? = null,
+        username: String? = null,
+        attachments: Boolean = false,
+        deviceName: String = "BotArk Android"
+    ): HubAuthUser? {
+        val trimmedInvite = inviteToken.trim()
+        val trimmedEmail = email.trim().lowercase()
+        require(trimmedInvite.isNotBlank() && trimmedEmail.isNotBlank() && password.isNotBlank()) {
+            "请完整填写邀请码、邮箱与密码"
+        }
+        probe()
+        check(!state.blocked)
+        val regResponse = call("auth/register", body = buildJsonObject {
+            put("inviteToken", trimmedInvite)
+            put("email", trimmedEmail)
+            put("password", password)
+            displayName?.trim()?.takeIf { it.isNotEmpty() }?.let { put("displayName", it) }
+            username?.trim()?.takeIf { it.isNotEmpty() }?.let { put("username", it) }
+        })
+        if ("device" in regResponse && "accessToken" in regResponse) {
+            accept(regResponse, null)
+            return state.user
+        }
+        val regUser = HubAuthUser.fromJson(regResponse["user"] as? JsonObject)
+        val loginId = regUser?.preferredIdentifier?.takeIf { it.isNotBlank() } ?: trimmedEmail
+        return loginWithPassword(loginId, password, attachments, deviceName) ?: regUser
+    }
+
+    @Synchronized fun exchangeOAuthCode(
+        exchangeCode: String,
+        appCodeVerifier: String,
+        provider: OAuthProvider,
+        attachments: Boolean = false,
+        deviceName: String = "BotArk Android"
+    ): HubAuthUser? {
+        require(exchangeCode.isNotBlank() && appCodeVerifier.isNotBlank())
+        probe()
+        check(!state.blocked)
+        val response = call("auth/oauth/exchange", body = buildJsonObject {
+            put("exchangeCode", exchangeCode)
+            put("appCodeVerifier", appCodeVerifier)
+            put("provider", provider.id)
+            put("deviceName", deviceName)
+            put("platform", "android")
+            putJsonArray("requestedScopes") {
+                add("sync:read")
+                add("sync:write")
+                add("device:manage")
+                if (attachments) add("attachment:read")
+            }
+        })
+        accept(response, null)
+        return state.user
+    }
+
+    @Synchronized fun fetchMe(): HubAuthUser? {
+        check(state.grant != null)
+        val response = call("auth/me", token())
+        val user = HubAuthUser.fromJson(response["user"] as? JsonObject)
+        if (user != null) {
+            save(state.copy(user = user, mustChangePassword = user.mustChangePassword))
+        }
+        return user
+    }
+
+    @Synchronized fun logout(): Boolean {
+        val currentGrant = state.grant
+        var serverAcknowledged = false
+        try {
+            if (currentGrant != null) {
+                call("auth/logout", currentGrant.token, buildJsonObject {})
+                serverAcknowledged = true
+            }
+        } catch (_: Revoked) {
+            serverAcknowledged = true
+        } catch (_: Unauthorized) {
+            serverAcknowledged = true
+        } catch (_: HubRejected) {
+            // Older hub or already invalid session; still wipe local domain below.
+        } catch (_: IOException) {
+            // Network unreachable; still wipe local domain below.
+        } finally {
+            invalidate(reason = null)
+        }
+        return serverAcknowledged
+    }
+
+    @Synchronized fun changePassword(
+        currentPassword: String,
+        newPassword: String,
+        autoRelogin: Boolean = true,
+        identifierFallback: String? = null,
+        attachments: Boolean = state.grant?.attachmentRead == true,
+        deviceName: String = "BotArk Android"
+    ): Boolean {
+        require(currentPassword.isNotBlank() && newPassword.isNotBlank()) { "请填写当前密码和新密码" }
+        require(newPassword != currentPassword) { "新密码不能与当前密码相同" }
+        check(state.grant != null)
+        val loginId = state.user?.preferredIdentifier?.takeIf { it.isNotBlank() }
+            ?: identifierFallback?.trim()?.takeIf { it.isNotBlank() }
+        val response = call("auth/password/change", token(), buildJsonObject {
+            put("currentPassword", currentPassword)
+            put("newPassword", newPassword)
+        })
+        val updatedUser = HubAuthUser.fromJson(response["user"] as? JsonObject)
+            ?.copy(mustChangePassword = false)
+            ?: state.user?.copy(mustChangePassword = false)
+        // PR #65 increments token_version and revokes all prior device tokens on password change.
+        collab = null
+        stream?.close()
+        stream = null
+        save(state.copy(grant = null, user = updatedUser, mustChangePassword = false))
+        if (autoRelogin && loginId != null) {
+            loginWithPassword(loginId, newPassword, attachments, deviceName)
+            return true
+        }
+        return false
+    }
+
+    @Synchronized fun issueSelfPairingChallenge(
+        allowedScopes: List<String>? = null,
+        ttlMs: Long = 300_000L
+    ): PairingChallengeResult {
+        ensurePasswordReady()
+        check(!state.blocked && state.grant != null)
+        val response = call("auth/pairing/challenges", token(), buildJsonObject {
+            allowedScopes?.let { scopes ->
+                putJsonArray("allowedScopes") { scopes.forEach { add(it) } }
+            }
+            put("ttlMs", ttlMs)
+        })
+        return PairingChallengeResult.fromResponse(response)
     }
 
     @Synchronized fun rename(name: String) {
@@ -370,6 +604,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     @Synchronized fun enqueue(room: String, text: String, mentions: List<BotRoute> = emptyList(),
         reply: String? = null, files: List<Upload> = emptyList()) {
+        ensurePasswordReady()
         check(state.grant != null && !state.blocked && text.isNotBlank() && text.length <= 16000)
         require(state.previews.any { it.jsonObject.field("conversationId") == room })
         require(mentions.all { it.hub == profile.hubId })
@@ -387,6 +622,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     // A configuration notification cannot select a room or flush the outbox.
     @Synchronized fun refreshPreviews(): Set<String> {
+        ensurePasswordReady()
         probe()
         if (state.blocked) return emptySet()
         val seq = if (build.runtime == "rust") recover({ configSequence() }) { state.lastConfigSeq }
@@ -413,6 +649,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     }
 
     @Synchronized fun sync(room: String? = null) {
+        ensurePasswordReady()
         val ids = refreshPreviews()
         if (state.blocked) return
         for (msg in state.queue) {
@@ -571,6 +808,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     }
 
     @Synchronized fun preview(room: String, id: String): ByteArray {
+        ensurePasswordReady()
         check(!state.blocked && state.previews.any { it.jsonObject.field("conversationId") == room })
         if (state.grant?.attachmentRead != true) throw HubRejected(403)
         require(id.matches(Regex("[A-Za-z0-9_:-]+")) && state.messages(room).any { row ->
@@ -589,7 +827,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     }
 
     @Synchronized fun visible(room: String, ids: List<String>) {
-        if (ids.isEmpty() || state.blocked || state.grant == null || build.runtime != "rust") return
+        if (ids.isEmpty() || state.blocked || state.mustChangePassword || state.grant == null || build.runtime != "rust") return
         if (state.previews.none { it.jsonObject.field("conversationId") == room }) return
         val rows = state.messages(room).associateBy { it.id("messageId") }
         val visible = ids.map { rows[it] ?: return }

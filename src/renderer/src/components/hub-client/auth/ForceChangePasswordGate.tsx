@@ -18,12 +18,13 @@ export interface ForceChangePasswordGateProps {
   readonly auth: HubAuthParams
   readonly initialCurrentPassword?: string
   readonly client?: Pick<HubAdminApiClient, 'changePassword'>
-  readonly onCompleted: () => void
+  readonly onCompleted: () => void | Promise<void>
   readonly onCancelSignOut?: () => void
   readonly className?: string
 }
 
-const MIN_PASSWORD_LENGTH = 8
+const MIN_PASSWORD_LENGTH = 10
+const MAX_PASSWORD_LENGTH = 128
 
 export function ForceChangePasswordGate({
   accountLabel,
@@ -51,7 +52,16 @@ export function ForceChangePasswordGate({
       setError(
         describeHubAuthError(
           'unknown',
-          `新密码长度不能少于 ${MIN_PASSWORD_LENGTH} 位，请使用更强的密码。`
+          `新密码长度不能少于 ${MIN_PASSWORD_LENGTH} 位（${MIN_PASSWORD_LENGTH}-${MAX_PASSWORD_LENGTH} 位），请使用更强的密码。`
+        )
+      )
+      return
+    }
+    if (newPassword.length > MAX_PASSWORD_LENGTH) {
+      setError(
+        describeHubAuthError(
+          'unknown',
+          `新密码长度不能超过 ${MAX_PASSWORD_LENGTH} 位。`
         )
       )
       return
@@ -75,7 +85,7 @@ export function ForceChangePasswordGate({
       setCurrentPassword('')
       setNewPassword('')
       setConfirmPassword('')
-      onCompleted()
+      await onCompleted()
     } catch (caught) {
       setError(extractAuthErrorFromUnknown(caught))
     } finally {
@@ -123,12 +133,15 @@ export function ForceChangePasswordGate({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[12px] font-medium text-ink-secondary">新密码（至少 8 位）</span>
+          <span className="text-[12px] font-medium text-ink-secondary">
+            新密码（至少 {MIN_PASSWORD_LENGTH} 位）
+          </span>
           <input
             type={showPasswords ? 'text' : 'password'}
             autoComplete="new-password"
             required
             minLength={MIN_PASSWORD_LENGTH}
+            maxLength={MAX_PASSWORD_LENGTH}
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
             placeholder="设置高强度新密码"
@@ -144,6 +157,7 @@ export function ForceChangePasswordGate({
             autoComplete="new-password"
             required
             minLength={MIN_PASSWORD_LENGTH}
+            maxLength={MAX_PASSWORD_LENGTH}
             value={confirmPassword}
             onChange={(e) => setConfirmPassword(e.target.value)}
             placeholder="再次输入新密码"

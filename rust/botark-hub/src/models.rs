@@ -70,7 +70,24 @@ pub struct HubUserRecord {
     pub tenant_id: String,
     pub account_id: String,
     pub role: String,
-    pub password_hash: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: bool,
+    #[serde(default)]
+    pub must_change_password: bool,
+    #[serde(default = "active_status")]
+    pub status: String,
+    #[serde(default)]
+    pub password_hash: Option<String>,
+    #[serde(default)]
+    pub password_updated_at_ms: Option<i64>,
+    #[serde(default)]
+    pub disabled_at_ms: Option<i64>,
+    #[serde(default)]
+    pub disabled_by: Option<String>,
+    #[serde(default = "initial_version")]
+    pub token_version: u64,
     pub disabled: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -87,6 +104,14 @@ pub struct HubUserView {
     pub tenant_id: String,
     pub account_id: String,
     pub role: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: bool,
+    #[serde(default)]
+    pub must_change_password: bool,
+    #[serde(default = "active_status")]
+    pub status: String,
     pub disabled: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -103,6 +128,10 @@ impl From<&HubUserRecord> for HubUserView {
             tenant_id: r.tenant_id.clone(),
             account_id: r.account_id.clone(),
             role: r.role.clone(),
+            email: r.email.clone(),
+            email_verified: r.email_verified,
+            status: r.status.clone(),
+            must_change_password: r.must_change_password,
             disabled: r.disabled,
             created_at_ms: r.created_at_ms,
             updated_at_ms: r.updated_at_ms,
@@ -120,7 +149,98 @@ pub struct PersistedNonceEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OAuthIdentityRecord {
+    pub identity_id: String,
+    pub tenant_id: String,
+    pub user_id: String,
+    pub provider: String,
+    pub provider_subject: String,
+    pub email: String,
+    #[serde(default)]
+    pub email_verified: bool,
+    pub linked_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedOAuthFlow {
+    pub state_hash: String,
+    pub browser_binding_hash: String,
+    pub tenant_id: String,
+    pub provider: String,
+    pub pkce_verifier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce_hash: Option<String>,
+    pub hub_callback_uri: String,
+    pub client_redirect_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_to: Option<String>,
+    pub client_kind: String,
+    pub purpose: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_token_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_pkce_challenge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_state: Option<String>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedOAuthExchangeCode {
+    pub code_hash: String,
+    pub tenant_id: String,
+    pub user_id: String,
+    pub user_token_version: u64,
+    pub provider: String,
+    pub client_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_pkce_challenge: Option<String>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedOAuthLinkTicket {
+    pub ticket_hash: String,
+    pub tenant_id: String,
+    pub user_id: String,
+    pub device_id: String,
+    pub user_token_version: u64,
+    pub provider: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UserAuthStateSnapshot {
+    #[serde(default)]
+    pub invites: Vec<InviteRecord>,
+    #[serde(default)]
+    pub bootstrap: Option<BootstrapChallengeRecord>,
+    #[serde(default)]
+    pub registration_policy: RegistrationPolicy,
+    #[serde(default)]
+    pub oauth_identities: Vec<OAuthIdentityRecord>,
+
     pub schema_version: u32,
     #[serde(default)]
     pub users: Vec<HubUserRecord>,
@@ -131,7 +251,11 @@ pub struct UserAuthStateSnapshot {
 impl Default for UserAuthStateSnapshot {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
+            invites: vec![],
+            bootstrap: None,
+            registration_policy: RegistrationPolicy::default(),
+            oauth_identities: Vec::new(),
             users: Vec::new(),
             seen_nonces: Vec::new(),
         }
@@ -200,6 +324,13 @@ pub enum RefreshTransport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceGrantRecord {
+    #[serde(default)]
+    pub user_token_version: u64,
+    #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reauth_at_ms: Option<i64>,
+
     pub device_id: String,
     pub tenant_id: String,
     pub account_id: String,
@@ -371,6 +502,8 @@ pub struct BoundCursorPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedPairingChallenge {
+    #[serde(default)]
+    pub user_token_version: u64,
     pub challenge_id: String,
     pub tenant_id: String,
     pub account_id: String,
@@ -461,6 +594,9 @@ pub struct PersistedIdempotencyEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecurityAuditEntry {
+    #[serde(default)]
+    pub target_user_id: Option<String>,
+
     pub audit_id: String,
     pub at_ms: i64,
     pub action: String,
@@ -525,6 +661,12 @@ pub struct SecurityStateSnapshot {
     pub audit_log: Vec<SecurityAuditEntry>,
     #[serde(default)]
     pub delegation_approvals: Vec<PersistedDelegationApproval>,
+    #[serde(default)]
+    pub oauth_flows: Vec<PersistedOAuthFlow>,
+    #[serde(default)]
+    pub oauth_exchange_codes: Vec<PersistedOAuthExchangeCode>,
+    #[serde(default)]
+    pub oauth_link_tickets: Vec<PersistedOAuthLinkTicket>,
 }
 
 impl SecurityStateSnapshot {
@@ -540,6 +682,9 @@ impl SecurityStateSnapshot {
             seen_nonces: Vec::new(),
             audit_log: Vec::new(),
             delegation_approvals: Vec::new(),
+            oauth_flows: Vec::new(),
+            oauth_exchange_codes: Vec::new(),
+            oauth_link_tickets: Vec::new(),
         }
     }
 }
@@ -852,6 +997,14 @@ pub struct HubAttachmentSummary {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<WorkspaceOriginMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produced_by_route_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_thread_id: Option<String>,
     pub created_at_ms: i64,
     pub created_by: String,
 }
@@ -880,6 +1033,14 @@ pub struct HubAttachmentRecord {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<WorkspaceOriginMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produced_by_route_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_thread_id: Option<String>,
     pub created_at_ms: i64,
     pub created_by: String,
 }
@@ -901,6 +1062,10 @@ impl From<&HubAttachmentRecord> for HubAttachmentSummary {
             height: r.height,
             status: r.status.clone(),
             origin: r.origin.clone(),
+            artifact_id: r.artifact_id.clone(),
+            produced_by_route_key: r.produced_by_route_key.clone(),
+            collab_run_id: r.collab_run_id.clone(),
+            collab_thread_id: r.collab_thread_id.clone(),
             created_at_ms: r.created_at_ms,
             created_by: r.created_by.clone(),
         }
@@ -1256,6 +1421,56 @@ pub struct HubBotDirectoryItem {
     pub disambiguation_label: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayBotMediaOverride {
+    #[serde(default)]
+    pub supports_inbound_attachments: bool,
+    #[serde(default)]
+    pub allowed_inbound_mimes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inbound_bytes_per_file: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inbound_files_per_run: Option<usize>,
+    #[serde(default)]
+    pub supports_outbound_artifacts: bool,
+    #[serde(default)]
+    pub allowed_outbound_mimes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_outbound_bytes_per_file: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_outbound_artifacts_per_run: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayMediaCapabilities {
+    #[serde(default = "default_relay_media_cap_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub supports_inbound_attachments: bool,
+    #[serde(default)]
+    pub allowed_inbound_mimes: Vec<String>,
+    #[serde(default)]
+    pub max_inbound_bytes_per_file: usize,
+    #[serde(default)]
+    pub max_inbound_files_per_run: usize,
+    #[serde(default)]
+    pub supports_outbound_artifacts: bool,
+    #[serde(default)]
+    pub allowed_outbound_mimes: Vec<String>,
+    #[serde(default)]
+    pub max_outbound_bytes_per_file: usize,
+    #[serde(default)]
+    pub max_outbound_artifacts_per_run: usize,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub per_bot_overrides: HashMap<String, RelayBotMediaOverride>,
+}
+
+fn default_relay_media_cap_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubExecutionNodeStatus {
@@ -1276,6 +1491,8 @@ pub struct HubExecutionNodeStatus {
     pub offline_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorized_workspaces: Vec<AuthorizedNodeWorkspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_media_capabilities: Option<RelayMediaCapabilities>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1602,6 +1819,9 @@ pub const COLLAB_PERM_DOMAIN_TAG: &str = "botark.collab_perm.v1";
 pub const COLLAB_SCOPE_DOMAIN_TAG: &str = "botark.collab_scope.v1";
 pub const COLLAB_DEDUP_DOMAIN_TAG: &str = "botark.collab_dedup.v1";
 pub const COLLAB_PAYLOAD_DOMAIN_TAG: &str = "botark.collab_payload.v1";
+pub const COLLAB_PAYLOAD_V2_DOMAIN_TAG: &str = "botark.collab_payload.v2";
+pub const COLLAB_MEDIA_SEL_DOMAIN_TAG: &str = "botark.collab_media_sel.v1";
+pub const RELAY_ATT_GRANT_DOMAIN_TAG: &str = "botark.relay_att_grant.v1";
 
 /// Deterministic conversation surface inference (`rhea-680-collab-contract/v1` §1.1).
 pub fn resolve_conversation_surface(kind: &str, surface: Option<&str>) -> &'static str {
@@ -1807,11 +2027,60 @@ pub fn compute_collab_dedup_key(
     Ok((preimage, digest))
 }
 
+/// Computes `(canonicalPreimage, mediaSelectionFingerprint)` (`rhea-731-multimodal-collab-contract/v1` §5.1).
+pub fn compute_collab_media_selection_fingerprint(
+    authorized_attachment_ids: &[String],
+    authorized_artifact_ids: &[String],
+) -> HubResult<(String, String)> {
+    let mut attachments: Vec<String> = authorized_attachment_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    attachments.sort();
+    attachments.dedup();
+    let mut artifacts: Vec<String> = authorized_artifact_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    artifacts.sort();
+    artifacts.dedup();
+
+    let preimage = serde_json::to_string(&json!([
+        COLLAB_MEDIA_SEL_DOMAIN_TAG,
+        attachments,
+        artifacts
+    ]))
+    .map_err(|e| HubError::internal(format!("Failed to serialize mediaSelectionFingerprint: {}", e)))?;
+    let digest = sha256_hex(&preimage);
+    Ok((preimage, digest))
+}
+
 /// Computes `(canonicalPreimage, payloadHash)` (`rhea-680-collab-contract/v1` §5.1).
+/// Preserves exact v1 hash when `authorized_attachment_ids` is empty.
 pub fn compute_collab_payload_hash(
     core_question: &str,
     authorized_excerpt_ids: &[String],
     authorized_artifact_ids: &[String],
+) -> HubResult<(String, String)> {
+    compute_collab_payload_hash_with_attachments(
+        core_question,
+        authorized_excerpt_ids,
+        authorized_artifact_ids,
+        &[],
+    )
+}
+
+/// Computes `(canonicalPreimage, payloadHash)` with optional `authorized_attachment_ids`
+/// (`rhea-731-multimodal-collab-contract/v1` §5.1):
+/// - Empty `authorized_attachment_ids` -> v1 (`botark.collab_payload.v1`, 4-element array).
+/// - Non-empty `authorized_attachment_ids` -> v2 (`botark.collab_payload.v2`, 5-element array).
+pub fn compute_collab_payload_hash_with_attachments(
+    core_question: &str,
+    authorized_excerpt_ids: &[String],
+    authorized_artifact_ids: &[String],
+    authorized_attachment_ids: &[String],
 ) -> HubResult<(String, String)> {
     let trimmed_q = core_question.trim();
     let mut excerpts: Vec<String> = authorized_excerpt_ids
@@ -1828,16 +2097,152 @@ pub fn compute_collab_payload_hash(
         .collect();
     artifacts.sort();
     artifacts.dedup();
+    let mut attachments: Vec<String> = authorized_attachment_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    attachments.sort();
+    attachments.dedup();
 
-    let preimage = serde_json::to_string(&json!([
-        COLLAB_PAYLOAD_DOMAIN_TAG,
-        trimmed_q,
-        excerpts,
-        artifacts
-    ]))
+    let preimage = if attachments.is_empty() {
+        serde_json::to_string(&json!([
+            COLLAB_PAYLOAD_DOMAIN_TAG,
+            trimmed_q,
+            excerpts,
+            artifacts
+        ]))
+    } else {
+        serde_json::to_string(&json!([
+            COLLAB_PAYLOAD_V2_DOMAIN_TAG,
+            trimmed_q,
+            excerpts,
+            artifacts,
+            attachments
+        ]))
+    }
     .map_err(|e| HubError::internal(format!("Failed to serialize payloadHash: {}", e)))?;
     let digest = sha256_hex(&preimage);
     Ok((preimage, digest))
+}
+
+/// Computes the effective idempotency key for auto-derived or explicit collab submissions (`RHEA-731` §5.1).
+pub fn compute_effective_collab_idempotency_key(
+    explicit_idempotency_key: Option<&str>,
+    source_message_id: &str,
+    authorized_attachment_ids: &[String],
+    authorized_artifact_ids: &[String],
+) -> HubResult<String> {
+    if let Some(k) = explicit_idempotency_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(k.to_string());
+    }
+    let has_media = authorized_attachment_ids.iter().any(|s| !s.trim().is_empty())
+        || authorized_artifact_ids.iter().any(|s| !s.trim().is_empty());
+    let src = source_message_id.trim();
+    if !has_media {
+        return Ok(format!("event_msg:{}", src));
+    }
+    let (_, fp) = compute_collab_media_selection_fingerprint(
+        authorized_attachment_ids,
+        authorized_artifact_ids,
+    )?;
+    Ok(format!("event_msg:{}:m:{}", src, &fp[..16]))
+}
+
+/// Computes `(canonicalPreimage, relayGrantBindingSha256)` (`rhea-731-multimodal-collab-contract/v1` §3.2).
+pub fn compute_relay_attachment_grant_binding(
+    tenant_id: &str,
+    device_id: &str,
+    node_id: &str,
+    lease_id: &str,
+    run_id: &str,
+    attachment_id: &str,
+) -> HubResult<(String, String)> {
+    let tid = normalize_required_segment(tenant_id, "tenantId", false)?;
+    let did = normalize_required_segment(device_id, "deviceId", false)?;
+    let nid = normalize_required_segment(node_id, "nodeId", false)?;
+    let lid = normalize_required_segment(lease_id, "leaseId", false)?;
+    let rid = normalize_required_segment(run_id, "runId", false)?;
+    let aid = normalize_required_segment(attachment_id, "attachmentId", false)?;
+    let preimage = serde_json::to_string(&[
+        RELAY_ATT_GRANT_DOMAIN_TAG,
+        tid.as_str(),
+        did.as_str(),
+        nid.as_str(),
+        lid.as_str(),
+        rid.as_str(),
+        aid.as_str(),
+    ])
+    .map_err(|e| HubError::internal(format!("Failed to serialize relayGrantBinding: {}", e)))?;
+    let digest = sha256_hex(&preimage);
+    Ok((preimage, digest))
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CollabMediaDeliveryStatus {
+    None,
+    Forwarded,
+    ForwardedScopedRead,
+    UnsupportedTarget,
+    RelayUnsupported,
+    SourceDeleted,
+    Denied,
+}
+
+impl CollabMediaDeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Forwarded => "forwarded",
+            Self::ForwardedScopedRead => "forwarded_scoped_read",
+            Self::UnsupportedTarget => "unsupported_target",
+            Self::RelayUnsupported => "relay_unsupported",
+            Self::SourceDeleted => "source_deleted",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CollabMediaDeliveryMode {
+    InlineEphemeral,
+    ScopedRelayGrant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabMediaRefSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    pub kind: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: usize,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mode: Option<CollabMediaDeliveryMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produced_by_route_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabAttachmentDigestBinding {
+    pub attachment_id: String,
+    pub sha256: String,
+    pub mime_type: String,
+    pub size_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1968,6 +2373,18 @@ pub struct CollabContextAudit {
     pub dropped_artifact_count: usize,
     pub redacted_secret_count: usize,
     pub includes_full_user_dm: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarded_attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_attachment_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_attachment_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_artifact_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_artifact_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_copy_blob_reused: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2061,6 +2478,18 @@ pub struct FriendCollabRun {
     pub inbound_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_audit: Option<CollabContextAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_attachment_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarded_attachments: Vec<CollabMediaRefSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_artifact_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_artifacts: Vec<CollabMediaRefSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_delivery_status: Option<CollabMediaDeliveryStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_media_reason: Option<String>,
     pub created_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
@@ -2125,6 +2554,66 @@ pub struct PersistedCollabDedupEntry {
     pub expires_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorRunDedupState {
+    InFlight,
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Revoked,
+}
+
+impl ConnectorRunDedupState {
+    pub fn is_retryable_terminal(self) -> bool {
+        matches!(self, Self::Failed | Self::TimedOut | Self::Cancelled)
+    }
+}
+
+/// Authoritative persisted event-level deduplication & result-reuse ledger entry for
+/// `POST /api/hub/v1/connector-runs` (`RHEA-714`).
+/// Keyed by `(tenantId, accountId, actorId, conversationId, sourceMessageId, callerRouteKey, retryAttemptScope)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedConnectorRunDedupEntry {
+    pub dedup_key: String,
+    pub base_event_key: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub actor_id: String,
+    pub conversation_id: String,
+    pub source_message_id: String,
+    pub caller_route_key: String,
+    pub retry_attempt_scope: String,
+    pub prompt_sha256: String,
+    pub state: ConnectorRunDedupState,
+    pub request_id: String,
+    pub connector_id: String,
+    pub attempt_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_status: Option<u16>,
+    #[serde(default)]
+    pub retryable: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+    pub expires_at_ms: i64,
+}
+
 /// Internal server-only execution & revocation tracking metadata for a `FriendCollabRun`
 /// (persisted in EventLogSnapshot for retry/revocation checks; never exposed on WS).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2155,6 +2644,10 @@ pub struct PersistedCollabRunInternal {
     pub authorized_excerpt_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorized_artifact_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_attachment_digests: Vec<CollabAttachmentDigestBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excerpts: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2218,6 +2711,8 @@ pub struct EventLogSnapshot {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub collab_run_internals: HashMap<String, PersistedCollabRunInternal>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub connector_run_dedup_ledger: HashMap<String, PersistedConnectorRunDedupEntry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub room_relay_states: HashMap<String, crate::relay_caps::RoomRelayRuntimeState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_templates: Vec<crate::prompt_templates::HubPromptTemplate>,
@@ -2255,6 +2750,7 @@ impl Default for EventLogSnapshot {
             collab_thread_memories: HashMap::new(),
             collab_dedup_ledger: HashMap::new(),
             collab_run_internals: HashMap::new(),
+            connector_run_dedup_ledger: HashMap::new(),
             room_relay_states: HashMap::new(),
             prompt_templates: Vec::new(),
             prompt_templates_seeded: HashMap::new(),
@@ -2448,4 +2944,42 @@ pub struct ClosedPlatformCollabCapability<'a> {
     pub ui_badge_mode: &'static str,
     pub caller_support: Value,
     pub target_support: Value,
+}
+
+fn initial_version() -> u64 {
+    1
+}
+fn active_status() -> String {
+    "active".into()
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationPolicy {
+    Closed,
+    #[default]
+    InviteOnly,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteRecord {
+    pub invite_id: String,
+    pub tenant_id: String,
+    pub token_hash: String,
+    pub role: String,
+    pub target_email: Option<String>,
+    pub max_uses: u64,
+    pub uses: u64,
+    pub expires_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+    pub revoked_by: Option<String>,
+    pub created_by: String,
+    pub created_at_ms: i64,
+    pub note: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapChallengeRecord {
+    pub token_hash: String,
+    pub expires_at_ms: i64,
+    pub failures: u8,
 }

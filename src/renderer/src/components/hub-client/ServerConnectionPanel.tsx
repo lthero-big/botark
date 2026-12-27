@@ -123,6 +123,9 @@ export function ServerConnectionPanel({
   const probeProfile = useHubConnectionStore((s) => s.probeProfile)
   const pairWithServer = useHubConnectionStore((s) => s.pairWithServer)
   const loginWithPassword = useHubConnectionStore((s) => s.loginWithPassword)
+  const completeMandatoryPasswordChange = useHubConnectionStore(
+    (s) => s.completeMandatoryPasswordChange
+  )
   const logoutCurrentUser = useHubConnectionStore((s) => s.logoutCurrentUser)
   const requestSwitchTarget = useHubConnectionStore((s) => s.requestSwitchTarget)
   const confirmPendingSwitch = useHubConnectionStore((s) => s.confirmPendingSwitch)
@@ -148,6 +151,7 @@ export function ServerConnectionPanel({
   const [deviceName, setDeviceName] = useState('BotArk Web 浏览器')
   const [pairingError, setPairingError] = useState<string | null>(null)
   const [pairingBusy, setPairingBusy] = useState(false)
+  const pendingPasswordChangeRef = useRef<{ profileId: string; accountId: string } | null>(null)
   const autoProbedSameOriginRef = useRef(false)
   const clientBuild = getClientWebBuildInfo()
 
@@ -690,13 +694,43 @@ export function ServerConnectionPanel({
                             })
                             if (!res.ok) {
                               const { rawCode } = extractAuthErrorFromUnknown(res)
-                              return { ok: false, error: res.error, code: rawCode }
+                              return {
+                                ok: false,
+                                error: res.error,
+                                code: res.code ?? rawCode,
+                                status: res.status
+                              }
                             }
+                            if (res.mustChangePassword && res.authForPasswordChange) {
+                              pendingPasswordChangeRef.current = {
+                                profileId: profile.id,
+                                accountId: res.accountId
+                              }
+                              return {
+                                ok: true,
+                                mustChangePassword: true,
+                                accountLabel: res.accountLabel,
+                                authForPasswordChange: res.authForPasswordChange
+                              }
+                            }
+                            pendingPasswordChangeRef.current = null
                             return { ok: true }
                           }}
-                          onAuthenticated={() => {
+                          onAuthenticated={async () => {
+                            const pending = pendingPasswordChangeRef.current
+                            pendingPasswordChangeRef.current = null
+                            if (pending) {
+                              await completeMandatoryPasswordChange(
+                                pending.profileId,
+                                pending.accountId
+                              )
+                            }
                             setPairingProfileId(null)
                             onConnected?.()
+                          }}
+                          onCancelPasswordGate={() => {
+                            pendingPasswordChangeRef.current = null
+                            void logoutCurrentUser()
                           }}
                           onCancel={() => setPairingProfileId(null)}
                         />

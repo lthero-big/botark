@@ -91,6 +91,7 @@ export function AdminUsersSection({
     readonly email: string
     readonly password: string
     readonly context: 'created' | 'reset'
+    readonly pendingActivation?: boolean
   } | null>(null)
   const [copied, setCopied] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
@@ -130,15 +131,16 @@ export function AdminUsersSection({
   }
 
   const handleToggleDisabled = async (user: HubAdminUserRecord) => {
-    if (!user.disabled && isLastActiveAdmin(users, user)) return
+    const needsEnable = user.disabled || user.status === 'pending'
+    if (!needsEnable && isLastActiveAdmin(users, user)) return
     setBusyKey(`toggle:${user.userId}`)
     setError(null)
     setNotice(null)
     try {
-      await client.updateAdminUser(auth, user.userId, { disabled: !user.disabled })
+      await client.updateAdminUser(auth, user.userId, { disabled: !needsEnable })
       setNotice(
-        user.disabled
-          ? `已重新启用账号 ${user.displayName}。`
+        needsEnable
+          ? `已启用账号 ${user.displayName}。`
           : `已停用账号 ${user.displayName}，旧会话与实时连接将即时失效。`
       )
       await onRefresh()
@@ -175,14 +177,18 @@ export function AdminUsersSection({
     setNotice(null)
     try {
       const res = await client.resetAdminUserPassword(auth, user.userId)
+      const isPending = user.status === 'pending'
       setConfirmAction(null)
       setOneTimeSecret({
         email: user.email || user.username,
         password: res.temporaryPassword,
-        context: 'reset'
+        context: 'reset',
+        pendingActivation: isPending
       })
       setNotice(
-        `已为 ${user.displayName} 生成一次性临时密码，对方全部设备已下线且下次登录须改密。`
+        isPending
+          ? `已为 ${user.displayName} 生成一次性临时密码。该账号当前仍为待激活（pending）状态，请点击启用后用户方可使用临时密码登录。`
+          : `已为 ${user.displayName} 生成一次性临时密码，对方全部设备已下线且下次登录须改密。`
       )
       await onRefresh()
     } catch (caught) {
@@ -276,18 +282,18 @@ export function AdminUsersSection({
         <Button
           size="sm"
           variant="secondary"
-          disabled={rowBusy || (!user.disabled && protectedLastAdmin)}
+          disabled={rowBusy || (!user.disabled && user.status !== 'pending' && protectedLastAdmin)}
           title={
             protectedLastAdmin
               ? '最后一位启用管理员不可停用'
-              : user.disabled
-                ? '重新启用账号'
+              : user.disabled || user.status === 'pending'
+                ? '启用账号'
                 : '停用账号'
           }
           data-testid={`admin-user-toggle-${user.userId}`}
           onClick={() => void handleToggleDisabled(user)}
         >
-          {user.disabled ? '启用' : '停用'}
+          {user.disabled || user.status === 'pending' ? '启用' : '停用'}
         </Button>
 
         {isConfirmReset ? (
@@ -396,7 +402,9 @@ export function AdminUsersSection({
               </p>
               <p className="text-[11.5px] text-ink-secondary">
                 {oneTimeSecret.context === 'reset'
-                  ? '旧会话已吊销。请通过安全渠道交付，对方首次登录将被强制修改密码。'
+                  ? oneTimeSecret.pendingActivation
+                    ? '该账号当前仍为待激活（pending）状态，请点击启用后用户方可使用临时密码登录；首次登录将被强制修改密码。'
+                    : '旧会话已吊销。请通过安全渠道交付，对方首次登录将被强制修改密码。'
                   : '请通过安全渠道交付给对方；首次登录完成改密前无法进入工作区。'}
               </p>
             </div>

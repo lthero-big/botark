@@ -3,15 +3,13 @@ import { Plus, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Dialog } from '@/components/ui/Dialog'
 import { IconButton } from '@/components/ui/IconButton'
+import { formatSessionGroupName } from '@/components/settings/settingsTabs'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
 
 /** Show localized built-in section names without changing stored values. */
 function sectionDisplayName(name: string): string {
-  if (name === 'Workspace') return t('Workspace')
-  if (name === 'New section') return t('New section')
-  if (name.startsWith('New section ')) return t('New section') + name.slice('New section'.length)
-  return name
+  return formatSessionGroupName(name)
 }
 
 interface ConfigureSectionsDialogProps {

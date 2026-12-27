@@ -33,12 +33,17 @@ export function HubOpsDrawer() {
 
   if (!activeTab) return null
 
-  const hasConnectedSession = Boolean(activeProfile?.hubId && activeSession && activeScope)
+  const passwordChangePending = Boolean(
+    activeSession?.mustChangePassword || activeSession?.user?.mustChangePassword
+  )
+  const hasConnectedSession = Boolean(
+    activeProfile?.hubId && activeSession && activeScope && !passwordChangePending
+  )
   const currentUser = activeScope?.authMe?.user ?? activeSession?.user ?? null
   const canViewAdmin = hasConnectedSession && isAdminRole(currentUser?.role)
   const showAdminPanel = canViewAdmin && adminViewActive
   const activeAuthParams =
-    activeProfile && activeSession
+    activeProfile && activeSession && !passwordChangePending
       ? {
           endpointUrl: activeProfile.endpointUrl,
           accessToken: activeSession.accessToken,
@@ -134,7 +139,12 @@ export function HubOpsDrawer() {
               variant="secondary"
               onClick={() => {
                 closeHubOpsDrawer()
-                setSettingsOpen(true, 'server-connection')
+                setSettingsOpen(
+                  true,
+                  activeTab === 'directory' || showAdminPanel
+                    ? 'directory-collab'
+                    : 'server-connection'
+                )
               }}
             >
               <ShieldCheck className="size-3.5" aria-hidden />

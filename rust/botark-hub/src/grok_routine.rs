@@ -1046,6 +1046,7 @@ struct BridgeInner {
 }
 
 pub struct GrokRoutineBridge {
+    pub(crate) hub: std::sync::OnceLock<std::sync::Weak<crate::hub_state::HubEngine>>,
     config: GrokRoutineBridgeConfig,
     inner: RwLock<BridgeInner>,
     http_client: reqwest::Client,
@@ -1085,6 +1086,7 @@ impl GrokRoutineBridge {
 
         Arc::new(Self {
             config,
+            hub: Default::default(),
             inner: RwLock::new(inner),
             http_client,
         })
@@ -1100,53 +1102,12 @@ impl GrokRoutineBridge {
     }
 
     pub fn register_callback_credential(&self, cred: McpCallbackCredentialInput) -> HubResult<()> {
-        let token_id = assert_safe_identifier(&cred.token_id, "tokenId")?;
-        let tenant_id = assert_safe_identifier(&cred.tenant_id, "tenantId")?;
-        let tok = cred.bearer_token.trim();
-        if tok.len() < 12 {
-            return Err(HubError::with_details(
-                "INVALID_INPUT",
-                "Callback bearer token must be at least 12 characters",
-                StatusCode::BAD_REQUEST,
-                json!({ "bridgeCode": "INVALID_INPUT" }),
-            ));
-        }
-        let tok_hash = sha256_hex(tok);
-        let mut inner = self.inner.write().unwrap();
-        if inner
-            .credentials
-            .iter()
-            .any(|c| c.token_id == token_id || constant_time_eq_str(&c.token_sha256_hex, &tok_hash))
-        {
-            return Err(HubError::with_details(
-                "FORBIDDEN",
-                "Callback credential identifier or token is unavailable",
-                StatusCode::FORBIDDEN,
-                json!({ "bridgeCode": "FORBIDDEN" }),
-            ));
-        }
-        if !inner
-            .known_secrets_for_redaction
-            .iter()
-            .any(|s| s == tok)
-        {
-            inner.known_secrets_for_redaction.push(tok.to_string());
-        }
-        inner.credentials.push(InternalCredential {
-            token_id,
-            tenant_id,
-            owner_account_id: None,
-            token_sha256_hex: tok_hash,
-            allowed_account_ids: cred
-                .allowed_account_ids
-                .map(|v| v.into_iter().collect()),
-            allowed_routine_ids: cred
-                .allowed_routine_ids
-                .map(|v| v.into_iter().collect()),
-            signing_secrets: Vec::new(),
-            revoked: false,
-        });
-        Ok(())
+        // A legacy standalone bridge can infer ownership only from a single account.
+        let Some([owner]) = cred.allowed_account_ids.as_deref() else {
+            return Err(HubError::invalid_input("A single callback owner is required"));
+        };
+        let owner = owner.clone();
+        self.register_callback_credential_owned(cred, &owner, None)
     }
 
     /// Registers an account-owned callback credential with optional scoped HMAC signing secret.
@@ -1235,11 +1196,35 @@ impl GrokRoutineBridge {
         Ok(())
     }
 
+    pub(crate) fn revoke_account(&self, t: &str, account: &str) {
+        let mut i = self.inner.write().unwrap();
+        for c in &mut i.credentials {
+            if c.tenant_id == t {
+                if c.owner_account_id.as_deref() == Some(account) {
+                    c.revoked = true;
+                }
+                if let Some(ids) = &mut c.allowed_account_ids {
+                    ids.remove(account);
+                }
+            }
+        }
+        i.scoped_signing_secrets
+            .retain(|(tenant, a), _| tenant != t || a != account);
+        let now = self.current_ms(&i);
+        for r in i.runs.values_mut().filter(|r| {
+            r.view.tenant_id == t
+                && r.view.account_id == account
+                && r.view.status == GrokRoutineRunStatus::Accepted
+        }) {
+            Self::cancel_revoked_run(r, now);
+        }
+    }
+
     pub fn revoke_callback_credential(&self, token_id: &str) -> bool {
         let mut inner = self.inner.write().unwrap();
         let mut changed = false;
         for c in &mut inner.credentials {
-            if c.token_id == token_id {
+            if c.token_id == token_id && !c.revoked {
                 c.revoked = true;
                 changed = true;
             }
@@ -1284,17 +1269,21 @@ impl GrokRoutineBridge {
         let mut inner = self.inner.write().unwrap();
         let now_millis = self.current_ms(&inner);
         if let Some(rec) = inner.runs.get_mut(request_id) {
-            rec.view.status = GrokRoutineRunStatus::Cancelled;
-            rec.view.awaiting_mcp_callback = false;
-            rec.view.completed_at_ms = None;
-            rec.view.cancelled_at_ms = Some(now_millis);
-            rec.view.updated_at_ms = now_millis;
-            rec.view.cancellation_mode = Some(GrokRoutineCancellationMode::LocalWaitAborted);
-            rec.view.cancel_reason = Some("COLLAB_PERMISSION_REVOKED".to_string());
-            rec.view.result = None;
-            rec.callback_idempotency_key = None;
-            rec.callback_payload_digest = None;
+            Self::cancel_revoked_run(rec, now_millis);
         }
+    }
+
+    fn cancel_revoked_run(rec: &mut InternalRunRecord, now_millis: i64) {
+        rec.view.status = GrokRoutineRunStatus::Cancelled;
+        rec.view.awaiting_mcp_callback = false;
+        rec.view.completed_at_ms = None;
+        rec.view.cancelled_at_ms = Some(now_millis);
+        rec.view.updated_at_ms = now_millis;
+        rec.view.cancellation_mode = Some(GrokRoutineCancellationMode::LocalWaitAborted);
+        rec.view.cancel_reason = Some("COLLAB_PERMISSION_REVOKED".to_string());
+        rec.view.result = None;
+        rec.callback_idempotency_key = None;
+        rec.callback_payload_digest = None;
     }
 
     pub fn add_callback_signing_secret(&self, secret: &str) -> HubResult<()> {
@@ -2132,6 +2121,16 @@ impl GrokRoutineBridge {
         input: GrokRoutineMcpCallbackInput,
         auth: &McpCallbackAuthContext,
     ) -> HubResult<HandleMcpCallbackResult> {
+        // Acquire Hub before bridge, matching account revocation lock order.
+        let hub = self
+            .hub
+            .get()
+            .map(|weak| {
+                weak.upgrade()
+                    .ok_or_else(|| HubError::unauthorized("Hub unavailable"))
+            })
+            .transpose()?;
+        let principals = hub.as_ref().map(|h| h.inner.read().unwrap());
         let mut inner = self.inner.write().unwrap();
         let now_millis = self.current_ms(&inner);
 
@@ -2213,17 +2212,27 @@ impl GrokRoutineBridge {
             }
         };
 
+        let account = cred.owner_account_id.as_ref()
+            .ok_or_else(|| HubError::unauthorized("Missing callback owner"))?;
+        if let Some(i) = principals.as_ref() {
+            let user = i
+                .users_state
+                .users
+                .iter()
+                .find(|u| u.tenant_id == cred.tenant_id && &u.account_id == account)
+                .ok_or_else(|| HubError::unauthorized("Unknown callback owner"))?;
+            crate::hub_state::auth_governance::check_status(user, false)?;
+        }
         // 3. Standard Webhooks HMAC signature & replay check (strictly scoped per credential / tenant+account)
         let scoped_secrets: Vec<String> = if !cred.signing_secrets.is_empty() {
             cred.signing_secrets.clone()
-        } else if let Some(ref owner_acc) = cred.owner_account_id {
-            inner
-                .scoped_signing_secrets
-                .get(&(cred.tenant_id.clone(), owner_acc.clone()))
+        } else if principals.is_none() {
+            inner.callback_signing_secrets.clone()
+        } else {
+            inner.scoped_signing_secrets
+                .get(&(cred.tenant_id.clone(), account.clone()))
                 .cloned()
                 .unwrap_or_default()
-        } else {
-            inner.callback_signing_secrets.clone()
         };
         let has_sig_headers = auth.webhook_id.is_some()
             || auth.webhook_timestamp.is_some()

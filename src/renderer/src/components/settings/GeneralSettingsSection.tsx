@@ -34,6 +34,7 @@ import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePrefsStore, type Locale, type ThemePref } from '@/store/prefsStore'
 import { useReadingPrefsStore } from '@/store/readingPrefsStore'
 import { errorMessage, PLATFORM_LABELS } from './PlatformAccountsSection'
+import { formatSessionGroupName } from './settingsTabs'
 import type { SettingsActivity } from './SettingsView'
 
 const PURGED_VAULT_STORES = new Set([
@@ -561,13 +562,13 @@ export function GeneralSettingsSection({
         </div>
       </CollapsibleSection>
 
-      {/* Long-Message Inline Reading Preferences (AC-8B) */}
+      {/* Long-Message Inline Reading Preferences (AC-8B · unified Local & Hub) */}
       <CollapsibleSection
         id="settings:reading-prefs"
-        title={desktopCopy('长消息阅读体验', 'Long-message reading')}
+        title={desktopCopy('阅读与消息显示（本地与云端会话共用）', 'Reading & message display (all chats)')}
         subtitle={desktopCopy(
-          '默认在聊天流内联完整展开长新闻与长文章（Canvas 仅作可选分栏查看）。',
-          'Long news and articles expand inline in the chat stream by default (Canvas stays optional).'
+          '统一作用于本地会话与服务器会话的普通消息与长文阅读（Canvas 保持可选）。',
+          'Applies to both local and server conversations (Canvas stays optional).'
         )}
         leading={
           <span className="grid size-7 place-items-center rounded-full bg-accent-50 text-accent-600">
@@ -704,7 +705,7 @@ export function GeneralSettingsSection({
       {/* Sidebar Section / Group Management */}
       <CollapsibleSection
         id="settings:sidebar-groups"
-        title={tr('Sidebar groups ({count})', { count: groups.length })}
+        title={desktopCopy('会话分组管理（{0} · 仅本设备侧栏）', 'Session groups ({0} · this device)', [groups.length])}
         defaultOpen
       >
         <div className="flex items-center justify-end border-b border-line bg-sunken/40 px-4 py-2.5">
@@ -762,7 +763,7 @@ export function GeneralSettingsSection({
                       className="h-7 rounded border border-accent-600 bg-canvas px-2 text-[13px] text-ink outline-none"
                     />
                   ) : (
-                    <span className="font-medium text-ink">{g.name}</span>
+                    <span className="font-medium text-ink">{formatSessionGroupName(g.name)}</span>
                   )}
                   <span className="rounded-full bg-sunken px-2 py-0.5 text-[11px] text-ink-muted">
                     {tr('{count} bots', { count })}

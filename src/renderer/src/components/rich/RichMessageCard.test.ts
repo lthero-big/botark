@@ -1,6 +1,6 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_LONG_MESSAGE_POLICY,
   LongMessageReadingStore,
@@ -8,6 +8,7 @@ import {
   mapDsBotSecretRequestToEnvelope,
   mapLegacyWidgetToEnvelope
 } from '@shared/richMessage'
+import { usePrefsStore } from '@/store/prefsStore'
 import { LongMessageInlineView } from './LongMessageInlineView'
 import { RichMessageCard } from './RichMessageCard'
 
@@ -286,6 +287,16 @@ describe('RichMessageCard desktop & 375/390px mobile rendering (RHEA-631)', () =
 })
 
 describe('AC-8B: LongMessageInlineView default full inline expansion, optional Canvas & privacy/media safety', () => {
+  const originalLocale = usePrefsStore.getState().locale
+
+  beforeEach(() => {
+    usePrefsStore.setState({ locale: 'zh' })
+  })
+
+  afterEach(() => {
+    usePrefsStore.setState({ locale: originalLocale })
+  })
+
   it('expands full long Markdown news inline by default alongside rich cards, blocks unsafe links & unauthorized external images, and keeps optional Canvas button', () => {
     const route = {
       hubId: 'hub_prod',
@@ -646,5 +657,40 @@ describe('AC-8B: LongMessageInlineView default full inline expansion, optional C
     expect(docA).toContain('id="msg_doc_alpha-sec-1-同名标题"')
     expect(docB).toContain('id="msg_doc_beta-sec-1-同名标题"')
     expect(docA).not.toContain('id="msg_doc_beta-sec-1-同名标题"')
+  })
+
+  it('localizes LongMessageInlineView controls and safety notices accurately in English when user locale is en', () => {
+    usePrefsStore.setState({ locale: 'en' })
+    const route = {
+      hubId: 'hub_18852',
+      providerId: 'gemini' as const,
+      accountId: 'acc_en_1',
+      botId: 'bot_en_1'
+    }
+    const enHtml = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_en_1',
+        messageId: 'msg_en_1',
+        markdown: '# Architecture Review\n\n## Section One\n\nBotArk unifies BotArk reading across BotArk surfaces.',
+        initialSearchQuery: 'BotArk',
+        externalAttachments: [
+          {
+            id: 'att_en_1',
+            name: 'banner.png',
+            url: 'https://cdn.example.com/banner.png',
+            kind: 'image',
+            authorized: false
+          }
+        ],
+        onOpenCanvas: vi.fn()
+      })
+    )
+    expect(enHtml).toContain('Contents (2)')
+    expect(enHtml).toContain('Search')
+    expect(enHtml).toContain('3 matches')
+    expect(enHtml).toContain('Wide')
+    expect(enHtml).toContain('Open in Canvas')
+    expect(enHtml).toContain('Unauthorized remote media blocked by default')
   })
 })

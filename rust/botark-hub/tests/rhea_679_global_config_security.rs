@@ -185,6 +185,7 @@ async fn start_test_hub(
 }
 
 async fn register_and_login(
+    hub: &HubEngine,
     client: &reqwest::Client,
     base: &str,
     username: &str,
@@ -192,24 +193,9 @@ async fn register_and_login(
     account_id: &str,
     device_name: &str,
 ) -> (String, String, String) {
-    let reg = with_replay(client.post(format!("{}/api/hub/v1/auth/register", base)))
-        .bearer_auth(BOOTSTRAP_TOKEN)
-        .json(&json!({
-            "username": username,
-            "password": password,
-            "displayName": username,
-            "tenantId": "default",
-            "accountId": account_id
-        }))
-        .send()
-        .await
+    // Seed synthetic identities offline. Registration now ignores client-selected accounts.
+    hub.create_user(username, password, None, None, Some(account_id), None, None)
         .unwrap();
-    assert!(
-        reg.status() == StatusCode::CREATED || reg.status() == StatusCode::CONFLICT,
-        "register failed: {}",
-        reg.status()
-    );
-
     login_device(client, base, username, password, device_name).await
 }
 
@@ -336,14 +322,30 @@ async fn collect_ws_frames(
 async fn neg_rs_01_cross_account_connector_run_strictly_forbidden() {
     let (upstream_url, upstream_st, upstream_handle) = start_synth_upstream().await;
     let storage = Arc::new(InMemoryStorageBackend::new());
-    let (base, _ws_base, _hub, server_handle) =
+    let (base, _ws_base, hub, server_handle) =
         start_test_hub(storage, generate_master_key_base64url(), None).await;
     let client = reqwest::Client::new();
 
-    let (tok_a, _dev_a, _uid_a) =
-        register_and_login(&client, &base, "iso_user_a", "SynthPass!A123", "acct_a", "DevA").await;
-    let (tok_b, _dev_b, _uid_b) =
-        register_and_login(&client, &base, "iso_user_b", "SynthPass!B123", "acct_b", "DevB").await;
+    let (tok_a, _dev_a, _uid_a) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "iso_user_a",
+        "SynthPass!A123",
+        "acct_a",
+        "DevA",
+    )
+    .await;
+    let (tok_b, _dev_b, _uid_b) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "iso_user_b",
+        "SynthPass!B123",
+        "acct_b",
+        "DevB",
+    )
+    .await;
 
     // B enrolls a Gemini connector pointing to our synthetic upstream
     let enroll_b: Value = with_replay(client.post(format!("{}/api/hub/v1/connectors", base)))
@@ -454,12 +456,20 @@ async fn neg_rs_01_cross_account_connector_run_strictly_forbidden() {
 async fn neg_rs_02_vault_secret_guard_and_atomic_no_write_on_reject() {
     let (upstream_url, _upstream_st, upstream_handle) = start_synth_upstream().await;
     let storage = Arc::new(InMemoryStorageBackend::new());
-    let (base, _ws_base, _hub, server_handle) =
+    let (base, _ws_base, hub, server_handle) =
         start_test_hub(storage, generate_master_key_base64url(), None).await;
     let client = reqwest::Client::new();
 
-    let (tok, _dev, _uid) =
-        register_and_login(&client, &base, "guard_user", "SynthPass!G123", "acct_g", "DevG").await;
+    let (tok, _dev, _uid) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "guard_user",
+        "SynthPass!G123",
+        "acct_g",
+        "DevG",
+    )
+    .await;
 
     // Enroll with secret in alias must fail and not persist
     let bad_enroll = with_replay(client.post(format!("{}/api/hub/v1/connectors", base)))
@@ -577,7 +587,7 @@ async fn neg_rs_03_zero_secret_leak_on_rename_key_rotation_health_and_build_info
     .unwrap();
 
     let storage = Arc::new(InMemoryStorageBackend::new());
-    let (base, ws_base, _hub, server_handle) = start_test_hub(
+    let (base, ws_base, hub, server_handle) = start_test_hub(
         storage,
         generate_master_key_base64url(),
         Some(web_dist.clone()),
@@ -625,12 +635,28 @@ async fn neg_rs_03_zero_secret_leak_on_rename_key_rotation_health_and_build_info
         .unwrap();
     assert_eq!(unauth_stats.status(), StatusCode::UNAUTHORIZED);
 
-    let (tok_a1, _dev_a1, _uid_a) =
-        register_and_login(&client, &base, "rot_user_a", "SynthPass!R123", "acct_ra", "DevA1").await;
+    let (tok_a1, _dev_a1, _uid_a) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "rot_user_a",
+        "SynthPass!R123",
+        "acct_ra",
+        "DevA1",
+    )
+    .await;
     let (tok_a2, _dev_a2, _) =
         login_device(&client, &base, "rot_user_a", "SynthPass!R123", "DevA2").await;
-    let (tok_b, _dev_b, _uid_b) =
-        register_and_login(&client, &base, "rot_user_b", "SynthPass!R456", "acct_rb", "DevB").await;
+    let (tok_b, _dev_b, _uid_b) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "rot_user_b",
+        "SynthPass!R456",
+        "acct_rb",
+        "DevB",
+    )
+    .await;
 
     // Authenticated GET /api/hub/v1/stats succeeds
     let auth_stats: Value = client
@@ -764,12 +790,20 @@ async fn neg_rs_03_zero_secret_leak_on_rename_key_rotation_health_and_build_info
 #[tokio::test]
 async fn neg_rs_04_half_open_ws_revoked_device_immediately_terminated() {
     let storage = Arc::new(InMemoryStorageBackend::new());
-    let (base, ws_base, _hub, server_handle) =
+    let (base, ws_base, hub, server_handle) =
         start_test_hub(storage, generate_master_key_base64url(), None).await;
     let client = reqwest::Client::new();
 
-    let (tok_a1, _dev_a1, _uid) =
-        register_and_login(&client, &base, "rev_user", "SynthPass!V123", "acct_v", "DevA1").await;
+    let (tok_a1, _dev_a1, _uid) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "rev_user",
+        "SynthPass!V123",
+        "acct_v",
+        "DevA1",
+    )
+    .await;
     let (tok_a2, dev_a2, _) =
         login_device(&client, &base, "rev_user", "SynthPass!V123", "DevA2").await;
 
@@ -869,14 +903,30 @@ async fn neg_rs_04_half_open_ws_revoked_device_immediately_terminated() {
 #[tokio::test]
 async fn neg_rs_05_isolation_policy_immediately_kicks_cross_account_group_ws_and_default_fail_closed() {
     let storage = Arc::new(InMemoryStorageBackend::new());
-    let (base, ws_base, _hub, server_handle) =
+    let (base, ws_base, hub, server_handle) =
         start_test_hub(storage, generate_master_key_base64url(), None).await;
     let client = reqwest::Client::new();
 
-    let (tok_a, _dev_a, uid_a) =
-        register_and_login(&client, &base, "ws_owner_a", "SynthPass!W123", "acct_wa", "DevA").await;
-    let (tok_b, _dev_b, uid_b) =
-        register_and_login(&client, &base, "ws_peer_b", "SynthPass!W456", "acct_wb", "DevB").await;
+    let (tok_a, _dev_a, uid_a) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "ws_owner_a",
+        "SynthPass!W123",
+        "acct_wa",
+        "DevA",
+    )
+    .await;
+    let (tok_b, _dev_b, uid_b) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "ws_peer_b",
+        "SynthPass!W456",
+        "acct_wb",
+        "DevB",
+    )
+    .await;
 
     // P1-1: Before ANY account_policies exist, A creates a group with B; B must be denied (default isolated fail-closed)
     let conv: Value = with_replay(client.post(format!("{}/api/hub/v1/conversations", base)))
@@ -987,16 +1037,56 @@ async fn neg_rs_06_patch_conversation_rbac_replay_idempotency_and_version_confli
         start_test_hub(storage, generate_master_key_base64url(), None).await;
     let client = reqwest::Client::new();
 
-    let (tok_owner, _dev_o, uid_owner) =
-        register_and_login(&client, &base, "conv_owner", "SynthPass!O123", "acct_c1", "DevO").await;
-    let (tok_member, _dev_m, uid_member) =
-        register_and_login(&client, &base, "conv_member", "SynthPass!M123", "acct_c1", "DevM").await;
-    let (tok_obs, _dev_obs, uid_obs) =
-        register_and_login(&client, &base, "conv_obs", "SynthPass!Ob12", "acct_c1", "DevObs").await;
-    let (tok_muted, _dev_mu, uid_muted) =
-        register_and_login(&client, &base, "conv_muted", "SynthPass!Mu12", "acct_c1", "DevMu").await;
-    let (tok_outsider, _dev_out, _uid_out) =
-        register_and_login(&client, &base, "conv_out", "SynthPass!Ou12", "acct_c2", "DevOut").await;
+    let (tok_owner, _dev_o, uid_owner) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "conv_owner",
+        "SynthPass!O123",
+        "acct_c1",
+        "DevO",
+    )
+    .await;
+    let (tok_member, _dev_m, uid_member) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "conv_member",
+        "SynthPass!M123",
+        "acct_member",
+        "DevM",
+    )
+    .await;
+    let (tok_obs, _dev_obs, uid_obs) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "conv_obs",
+        "SynthPass!Ob12",
+        "acct_obs",
+        "DevObs",
+    )
+    .await;
+    let (tok_muted, _dev_mu, uid_muted) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "conv_muted",
+        "SynthPass!Mu12",
+        "acct_muted",
+        "DevMu",
+    )
+    .await;
+    let (tok_outsider, _dev_out, _uid_out) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "conv_out",
+        "SynthPass!Ou12",
+        "acct_c2",
+        "DevOut",
+    )
+    .await;
 
     let conv: Value = with_replay(client.post(format!("{}/api/hub/v1/conversations", base)))
         .bearer_auth(&tok_owner)
@@ -1117,12 +1207,20 @@ async fn neg_rs_06_patch_conversation_rbac_replay_idempotency_and_version_confli
 async fn neg_rs_07_inflight_snapshot_next_request_params_and_inflight_revocation() {
     let (upstream_url, upstream_st, upstream_handle) = start_synth_upstream().await;
     let storage = Arc::new(InMemoryStorageBackend::new());
-    let (base, _ws_base, _hub, server_handle) =
+    let (base, _ws_base, hub, server_handle) =
         start_test_hub(storage, generate_master_key_base64url(), None).await;
     let client = reqwest::Client::new();
 
-    let (tok, _dev, _uid) =
-        register_and_login(&client, &base, "param_user", "SynthPass!P123", "acct_p", "DevP").await;
+    let (tok, _dev, _uid) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "param_user",
+        "SynthPass!P123",
+        "acct_p",
+        "DevP",
+    )
+    .await;
 
     // 1. Gemini: 1.5s delayed R1 while config updates v1 -> v2 mid-flight, then R2 uses v2
     *upstream_st.delay_token.lock().unwrap() = Some(("SLOW_INFLIGHT".into(), 1200));
@@ -1388,12 +1486,20 @@ async fn neg_rs_08_reconnect_catchup_custom_title_author_route_persistence_and_a
     let storage1: Arc<dyn StorageBackend> = Arc::new(
         EncryptedFileStorageBackend::new(&data_dir, &master_key, "hub-rhea679-lab").unwrap(),
     );
-    let (base, ws_base, _hub1, server_handle1) =
+    let (base, ws_base, hub, server_handle1) =
         start_test_hub(storage1, master_key.clone(), None).await;
     let client = reqwest::Client::new();
 
-    let (tok_a1, _dev_a1, uid_a) =
-        register_and_login(&client, &base, "sync_user", "SynthPass!S123", "acct_s", "DevS1").await;
+    let (tok_a1, _dev_a1, uid_a) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "sync_user",
+        "SynthPass!S123",
+        "acct_s",
+        "DevS1",
+    )
+    .await;
     let (tok_a2, _dev_a2, _) =
         login_device(&client, &base, "sync_user", "SynthPass!S123", "DevS2").await;
 
@@ -1524,9 +1630,16 @@ async fn neg_rs_08_reconnect_catchup_custom_title_author_route_persistence_and_a
 
     // Finding 1 regression guard: cross-account PATCH /api/hub/v1/bot-groups/{otherId} MUST return 403
     // with ZERO configSeq increment and ZERO bogus config_events written!
-    let (tok_outsider, _dev_out, _uid_out) =
-        register_and_login(&client, &base, "sync_outsider", "SynthPass!Out9", "acct_out", "DevOut")
-            .await;
+    let (tok_outsider, _dev_out, _uid_out) = register_and_login(
+        &hub,
+        &client,
+        &base,
+        "sync_outsider",
+        "SynthPass!Out9",
+        "acct_out",
+        "DevOut",
+    )
+    .await;
     let before_hijack_pull: Value = client
         .get(format!("{}/api/hub/v1/config/events?afterConfigSeq=0", base))
         .bearer_auth(&tok_a1)

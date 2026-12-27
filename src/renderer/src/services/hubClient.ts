@@ -117,9 +117,12 @@ export interface HubUserProfile {
   readonly userId: string
   readonly username: string
   readonly displayName: string
+  readonly email?: string | null
+  readonly status?: 'active' | 'disabled' | 'pending'
   readonly tenantId: string
   readonly accountId: string
   readonly role: 'user' | 'admin'
+  readonly mustChangePassword?: boolean
   readonly createdAtMs?: number
   readonly lastLoginAtMs?: number
 }
@@ -199,6 +202,7 @@ export interface HubAuthMeResult {
 
 export interface HubUserLoginResult extends HubIssuedSession {
   readonly user?: HubUserProfile | null
+  readonly mustChangePassword?: boolean
   readonly hubId?: string
   readonly protocolVersion?: string
   readonly minClientVersion?: string

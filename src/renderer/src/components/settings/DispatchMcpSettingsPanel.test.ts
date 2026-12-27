@@ -425,13 +425,23 @@ describe('DispatchMcpSettingsPanel render stability (#218)', () => {
       await Promise.resolve()
     })
 
-    const navButton = allNodes(container).find(
-      (node) => node.nodeName === 'BUTTON' && node.textContent.includes('跨平台调度 / MCP 连接器')
+    const workspaceNavBtn = allNodes(container).find(
+      (node) => node.nodeName === 'BUTTON' && node.attributes?.['data-testid'] === 'settings-nav-workspace-mcp'
     )
-    expect(navButton).toBeDefined()
+    expect(workspaceNavBtn).toBeDefined()
 
     await act(async () => {
-      navButton!.dispatchEvent(new Event('click', { bubbles: true }))
+      workspaceNavBtn!.dispatchEvent(new Event('click', { bubbles: true }))
+      await Promise.resolve()
+    })
+
+    const dispatchSubTab = allNodes(container).find(
+      (node) => node.nodeName === 'BUTTON' && node.attributes?.['data-testid'] === 'settings-subtab-dispatch-mcp'
+    )
+    expect(dispatchSubTab).toBeDefined()
+
+    await act(async () => {
+      dispatchSubTab!.dispatchEvent(new Event('click', { bubbles: true }))
       await Promise.resolve()
     })
 

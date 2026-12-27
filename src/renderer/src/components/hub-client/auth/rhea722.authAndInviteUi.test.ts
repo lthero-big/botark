@@ -290,8 +290,21 @@ describe('RHEA-722 DynamicHubLoginForm, ForceChangePasswordGate, InviteActivatio
     expect(changePassword).not.toHaveBeenCalled()
     expect(findByTestId(container, 'force-change-password-error')).toBeTruthy()
 
-    // Valid matching new password completes gate and calls onAuthenticated
+    // Password shorter than 10 characters (e.g. 9 chars) is rejected client-side to match Rust backend
+    expect(findByTestId(container, 'force-change-password-gate')?.textContent).toContain('至少 10 位')
     act(() => {
+      changeInputValue(findByTestId(container, 'force-new-password-input'), 'Short9Pwd')
+      changeInputValue(findByTestId(container, 'force-confirm-password-input'), 'Short9Pwd')
+    })
+    await act(async () => {
+      submitForm(findByTestId(container, 'force-change-password-form'))
+    })
+    expect(changePassword).not.toHaveBeenCalled()
+    expect(findByTestId(container, 'force-change-password-error')?.textContent).toContain('10 位')
+
+    // Valid matching 10+ char new password completes gate and calls onAuthenticated
+    act(() => {
+      changeInputValue(findByTestId(container, 'force-new-password-input'), 'NewStrongPass!99')
       changeInputValue(findByTestId(container, 'force-confirm-password-input'), 'NewStrongPass!99')
     })
     await act(async () => {
@@ -374,10 +387,22 @@ describe('RHEA-722 DynamicHubLoginForm, ForceChangePasswordGate, InviteActivatio
 
     expect(findByTestId(container, 'invite-valid-summary')?.textContent).toContain('Admin Alice')
     expect(findByTestId(container, 'invite-oauth-section')).toBeUndefined()
+    expect(findByTestId(container, 'invite-password-form')?.textContent).toContain('至少 10 位')
 
+    // Reject 8-9 char password client-side (aligned with Rust backend 10-128 requirement)
     act(() => {
       changeInputValue(findByTestId(container, 'invite-email-input'), 'newuser@example.test')
       changeInputValue(findByTestId(container, 'invite-display-name-input'), 'New Member')
+      changeInputValue(findByTestId(container, 'invite-password-input'), 'Only9Char')
+      changeInputValue(findByTestId(container, 'invite-confirm-password-input'), 'Only9Char')
+    })
+    await act(async () => {
+      submitForm(findByTestId(container, 'invite-password-form'))
+    })
+    expect(activateInvite).not.toHaveBeenCalled()
+    expect(findByTestId(container, 'invite-form-error')?.textContent).toContain('10 位')
+
+    act(() => {
       changeInputValue(findByTestId(container, 'invite-password-input'), 'StrongPass!2026')
       changeInputValue(findByTestId(container, 'invite-confirm-password-input'), 'StrongPass!2026')
     })

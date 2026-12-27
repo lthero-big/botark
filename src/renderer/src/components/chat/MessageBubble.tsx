@@ -1,18 +1,14 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
-import { memo, useCallback, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   AlertCircle,
-  ArrowUp,
   Check,
   ChevronDown,
   ChevronUp,
   Clock3,
-  Copy,
-  CornerDownRight,
   ExternalLink,
   FileText,
   Globe,
-  ListTree,
   Loader2,
   Maximize2,
   RotateCw,
@@ -23,17 +19,18 @@ import type { DsBotSecretRequestView } from '@shared/ipc'
 import {
   isSafeActionUrl,
   mapLegacyWidgetToEnvelope,
+  type BotRouteTuple,
   type EnvelopeScopeContext,
   type LegacyWidgetInput,
   type RichMessagePlatformId
 } from '@shared/richMessage'
 import { DsBotSecretRequestCard } from '@/components/dsbot/DsBotSecretCard'
+import { LongMessageInlineView } from '@/components/rich/LongMessageInlineView'
 import { resolveBotIdentity, type ResolvedBotIdentity } from '@/lib/botIdentity'
 import { cn } from '@/lib/cn'
 import { formatClock } from '@/lib/format'
 import {
   estimateReadingMetrics,
-  extractMarkdownHeadings,
   readingFontSizeClass,
   readingWidthClass,
   resolveLongMessageDisplayState
@@ -46,21 +43,24 @@ import { SEND_STILL_PENDING_TEXT } from '@/store/delivery'
 import { readingMessageKey, useReadingPrefsStore } from '@/store/readingPrefsStore'
 import type { Bot, ChatMessage, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
 import { getBridge } from '@/lib/bridge'
-import { ArkExportDocSvg, ArkHandoffCurveSvg, ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
+import { ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
 import { DesktopRichCardHost } from './DesktopRichCardHost'
 import { MarkdownText } from './MarkdownText'
 import { getMessageMedia, MediaPreview, UserAttachmentItem, WorkspaceImage } from './MediaPreview'
 import type { NativeDocumentTarget } from './NativeDocumentDialog'
 import { SessionInteractiveCard } from './SessionInteractiveCard'
 import { triggerShareConversation } from './ShareConversationDialog'
+import {
+  MessageActionBar,
+  MessageContextMenu,
+  MessageDetailModal,
+  UnifiedMessageBubbleFrame,
+  UnifiedQuoteBlock,
+  useMessageLongPress,
+  type MessageActionCapabilities,
+  type MessageDetailPayload
+} from './unified'
 import { t } from '@/lib/i18n'
-
-const ARTICLE_ICON = <FileText className="size-4" aria-hidden />
-const OPEN_PANEL_ICON = <Maximize2 className="size-3" />
-const OPEN_PANEL_SMALL_ICON = <Maximize2 className="size-3 shrink-0" />
-const QUOTE_ICON = <ArkHandoffCurveSvg className="size-3 shrink-0" />
-const COPY_ICON = <Copy className="size-3 shrink-0" />
-const SHARE_ICON = <ArkExportDocSvg className="size-3 shrink-0" />
 
 interface MessageBubbleProps {
   bot?: Bot
@@ -863,10 +863,17 @@ export const MessageBubble = memo(function MessageBubble({
   const mediaAgentId = message.agentId ?? botMeta?.selectedAgentId
   const mediaSessionId = botMeta?.activeSessionId
   const mediaScope = useMemo(() => ({ agentId: mediaAgentId, sessionId: mediaSessionId }), [mediaAgentId, mediaSessionId])
-  const articleContainerRef = useRef<HTMLDivElement>(null)
-  const [tocOpen, setTocOpen] = useState(false)
+  const deleteMessages = useBotStore((s) => s.deleteMessages)
+  const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
   const [copiedMsg, setCopiedMsg] = useState(false)
   const [reactedEmoji, setReactedEmoji] = useState<string | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
+  const [detailPayload, setDetailPayload] = useState<MessageDetailPayload | null>(null)
+  const { clearLongPress, handlePointerDown, handlePointerMove } = useMessageLongPress<null>(
+    useCallback((_payload, x, y) => {
+      setContextMenu({ x, y })
+    }, [])
+  )
 
   const supportsInAppWeb =
     botMeta?.platformId === 'meta-muse' ||
@@ -959,26 +966,65 @@ export const MessageBubble = memo(function MessageBubble({
       }),
     [message.text, isStreaming, globalReadingPrefs, conversationReadingPref, messageExpandOverride]
   )
-  const headings = useMemo(
-    () => (isLongMarkdownReport ? extractMarkdownHeadings(message.text) : []),
-    [isLongMarkdownReport, message.text]
-  )
   const reportTitleMatch = !mine ? /^(?:---[\s\S]*?---\s*)?#+\s+(.+)$/m.exec(message.text) : null
   const reportTitle =
     reportTitleMatch?.[1]?.replace(/[*`]/g, '').trim() ||
     desktopCopy('文章 / 报告文档', 'Article / Report')
 
-  const scrollToHeading = useCallback((slug: string, occurrence: number) => {
-    const container = articleContainerRef.current
-    if (!container) return
-    const matches = container.querySelectorAll<HTMLElement>(`[data-heading-anchor="${slug.replace(/"/g, '\\"')}"]`)
-    const target = matches[occurrence] ?? matches[0]
-    target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  const longRouteTuple = useMemo<BotRouteTuple>(() => {
+    if (resolvedIdentity?.routeTuple) {
+      return {
+        hubId: resolvedIdentity.routeTuple.hubId,
+        providerId: resolvedIdentity.routeTuple.providerId,
+        accountId: resolvedIdentity.routeTuple.accountId,
+        botId: resolvedIdentity.routeTuple.botId
+      }
+    }
+    return {
+      hubId: DEFAULT_LOCAL_HUB_ID,
+      providerId: (botMeta?.platformId ?? 'meta-muse') as RichMessagePlatformId,
+      accountId: message.accountId || 'unbound',
+      botId: message.botId
+    }
+  }, [resolvedIdentity, botMeta?.platformId, message.accountId, message.botId])
+
+  const longBotIdentity = useMemo(
+    () => (resolvedIdentity ? toBotIdentityBadge(botMeta, resolvedIdentity) : undefined),
+    [resolvedIdentity, botMeta]
+  )
+
+  const handleBubbleContextMenu = useCallback((e: ReactMouseEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setContextMenu({ x: e.clientX, y: e.clientY })
   }, [])
 
-  const scrollToArticleTop = useCallback(() => {
-    articleContainerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
-  }, [])
+  const openMessageDetails = useCallback(() => {
+    setDetailPayload({
+      messageId: message.id,
+      authorLabel: mine ? desktopCopy('我', 'You') : (botMeta?.name ?? message.botId),
+      isBotMessage: !mine,
+      createdAtMs: message.createdAt,
+      platformLabel: resolvedIdentity?.platformName,
+      accountAlias: resolvedIdentity?.accountAlias,
+      sourceLabel: desktopCopy('本地 / 桌面会话', 'Local / Desktop conversation'),
+      route: !mine ? longRouteTuple : null
+    })
+  }, [message.id, message.botId, message.createdAt, mine, botMeta?.name, resolvedIdentity, longRouteTuple])
+
+  const messageCapabilities = useMemo<MessageActionCapabilities>(
+    () => ({
+      canCopy: Boolean(message.text),
+      canQuote: Boolean(message.text),
+      canEdit: false,
+      canDelete: true,
+      deleteLabel: desktopCopy('删除消息', 'Delete message'),
+      canOpenCanvas: !mine && Boolean(message.text),
+      canShare: !mine && Boolean(message.text),
+      canInspect: true
+    }),
+    [mine, message.text]
+  )
 
   const showSenderIdentityHeader =
     !mine &&
@@ -1049,16 +1095,10 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       )}
 
-      {/* 0. Quoted message snippet when user replied to a bubble */}
-      {message.replyQuote && (
-        <div
-          className={cn(
-            'mb-1 flex max-w-[72%] items-center gap-1.5 rounded-xl border border-line bg-sunken/45 px-2.5 py-1 text-[11.5px] text-ink-secondary',
-            mine && 'self-end'
-          )}
-        >
-          <CornerDownRight className="size-3 shrink-0 text-accent-600" aria-hidden />
-          <span className="truncate">{message.replyQuote}</span>
+      {/* 0. Quoted message snippet outside bubble only when rendering a long-form card or media-only message */}
+      {message.replyQuote && (isLongMarkdownReport || !message.text) && (
+        <div className={cn('max-w-[78%]', mine && 'self-end')}>
+          <UnifiedQuoteBlock preview={message.replyQuote} mine={mine} />
         </div>
       )}
 
@@ -1081,294 +1121,60 @@ export const MessageBubble = memo(function MessageBubble({
         </ul>
       )}
 
-      {/* 3. Message text or ChatGPT-style Default Inline Long-Form Reading (optional Canvas) */}
+      {/* 3. Canonical Unified Long-Message Card or Standard Bubble (shared with Hub LunaChatPane) */}
       {message.text &&
         (isLongMarkdownReport ? (
-          <div
-            ref={articleContainerRef}
-            data-long-message-state={longDisplayState.expanded ? 'expanded' : 'collapsed'}
-            data-long-message-reason={longDisplayState.reason}
-            data-long-message-alignment={longDisplayState.effectiveAlignment}
-            className={cn(
-              'w-full min-w-0 max-w-full overflow-hidden rounded-2xl border border-line/80 bg-surface shadow-soft [overflow-anchor:auto]',
-              readingWidthClass(longDisplayState.effectiveReadingWidth),
-              longDisplayState.effectiveAlignment === 'center' &&
-                longDisplayState.effectiveReadingWidth !== 'full' &&
-                'mx-auto'
-            )}
-          >
-            {/* Quiet Inline Reading Header (Canvas explicitly demoted to optional secondary action) */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 bg-sunken/30 px-3 py-2 sm:px-4">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-accent-50 text-accent-600">
-                  {ARTICLE_ICON}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate text-[13.5px] font-semibold text-ink">{reportTitle}</span>
-                    {isStreaming && (
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent-50 px-2 py-0.5 text-[10.5px] font-medium text-accent-600">
-                        <Loader2 className="size-2.5 animate-spin" aria-hidden />
-                        {desktopCopy('流式输出中', 'Streaming')}
-                      </span>
-                    )}
-                  </div>
-                  <span className="block truncate text-[11px] text-ink-muted tabular-nums">
-                    {desktopCopy(
-                      '{0} 字 · 约 {1} 分钟阅读 · 默认内联展开',
-                      '{0} chars · ~{1} min read · Inline reading',
-                      [readingMetrics.charCount, readingMetrics.readingMinutes]
-                    )}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex max-w-full flex-wrap items-center gap-1.5">
-                {longDisplayState.expanded && globalReadingPrefs.showInlineToc && headings.length >= 2 && (
-                  <button
-                    type="button"
-                    aria-expanded={tocOpen}
-                    onClick={() => setTocOpen((open) => !open)}
-                    className={cn(
-                      'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors',
-                      tocOpen
-                        ? 'border-accent-600/35 bg-accent-50 text-accent-600'
-                        : 'border-line bg-surface text-ink-secondary hover:bg-hover hover:text-ink'
-                    )}
-                  >
-                    <ListTree className="size-3" aria-hidden />
-                    {desktopCopy('目录 ({0})', 'Contents ({0})', [headings.length])}
-                  </button>
-                )}
-
-                {longDisplayState.canCollapse && (
-                  <button
-                    type="button"
-                    data-action="toggle-long-message"
-                    onClick={() =>
-                      setMessageOverride(
-                        message.botId,
-                        message.id,
-                        longDisplayState.expanded ? 'collapsed' : 'expanded'
-                      )
-                    }
-                    className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
-                  >
-                    {longDisplayState.expanded ? (
-                      <>
-                        <ChevronUp className="size-3" aria-hidden />
-                        {desktopCopy('收起', 'Collapse')}
-                      </>
-                    ) : (
-                      <>
-                        <ChevronDown className="size-3" aria-hidden />
-                        {desktopCopy('展开全文', 'Expand full text')}
-                      </>
-                    )}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  data-action="open-optional-canvas"
-                  onClick={() =>
-                    openDocument({
-                      accountId: message.accountId,
-                      title: reportTitle,
-                      markdown: message.text,
-                      mimeType: 'text/markdown'
-                    })
-                  }
-                  title={desktopCopy('可选：在右侧文档画布中分栏查看', 'Optional: view in side document canvas')}
-                  className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
-                >
-                  {OPEN_PANEL_ICON}
-                  <span>{desktopCopy('画布查看', 'Canvas')}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Collapsible Inline Table of Contents */}
-            {longDisplayState.expanded && tocOpen && headings.length >= 2 && (
-              <nav
-                aria-label={desktopCopy('文章目录', 'Article table of contents')}
-                className="border-b border-line/60 bg-sunken/20 px-4 py-2"
-              >
-                <ul className="flex flex-wrap gap-1.5">
-                  {headings.map((item) => (
-                    <li key={item.id}>
-                      <button
-                        type="button"
-                        onClick={() => scrollToHeading(item.slug, item.occurrence)}
-                        className={cn(
-                          'rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11px] text-ink-secondary transition-colors hover:border-line-strong hover:bg-hover hover:text-ink',
-                          item.level >= 3 && 'opacity-85'
-                        )}
-                      >
-                        {item.text}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </nav>
-            )}
-
-            {/* Security Gate: Sensitive Credential Guard (never auto-expands without explicit confirmation) */}
-            {longDisplayState.reason === 'sensitive_guard' && !longDisplayState.expanded ? (
-              <div
-                data-sensitive-guard="true"
-                className="flex flex-col gap-3 bg-status-attention/8 px-5 py-4 text-[13px] text-ink"
-              >
-                <div className="flex items-start gap-2.5">
-                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-status-attention-ink" aria-hidden />
-                  <div className="min-w-0 flex-1">
-                    <p className="font-medium text-ink">
-                      {desktopCopy(
-                        '检测到疑似敏感凭据或隐私密钥，已默认保护折叠',
-                        'Possible credentials or private secrets detected — collapsed for safety'
-                      )}
-                    </p>
-                    <p className="mt-0.5 text-[12px] text-ink-secondary">
-                      {desktopCopy(
-                        '为避免私密内容在聊天流中无控制展开，需由你手动确认后显示全文（共 {0} 字）。',
-                        'To prevent uncontrolled exposure in the transcript, confirm before expanding ({0} chars).',
-                        [readingMetrics.charCount]
-                      )}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    data-action="confirm-sensitive-expand"
-                    onClick={() => setMessageOverride(message.botId, message.id, 'expanded')}
-                    className="rounded-full border border-line-strong bg-surface px-3 py-1 text-[12px] font-medium text-ink hover:bg-hover"
-                  >
-                    {desktopCopy('确认展开查看', 'Confirm & expand')}
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <>
-                {longDisplayState.sensitiveReasons.length > 0 && longDisplayState.expanded && (
-                  <div
-                    data-sensitive-warning="expanded"
-                    className="flex flex-wrap items-center justify-between gap-2 border-b border-status-attention/25 bg-status-attention/8 px-4 py-1.5 text-[11.5px] text-status-attention-ink"
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <ShieldAlert className="size-3.5 shrink-0" aria-hidden />
-                      {desktopCopy('此长文包含疑似敏感凭据片段，请注意屏幕隐私', 'Contains sensitive credential patterns — review privately')}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setMessageOverride(message.botId, message.id, 'collapsed')}
-                      className="font-medium underline underline-offset-2 hover:opacity-80"
-                    >
-                      {desktopCopy('重新折叠保护', 'Re-collapse')}
-                    </button>
-                  </div>
-                )}
-
-                {/* Inline Full-Text Body (Default expanded; collapses only on user action or opt-in auto-collapse) */}
-                <div
-                  className={cn(
-                    'relative px-3.5 py-3.5 text-ink sm:px-5 sm:py-4',
-                    readingFontSizeClass(longDisplayState.effectiveFontSize),
-                    !longDisplayState.expanded && 'max-h-[260px] overflow-hidden'
-                  )}
-                >
-                  <MarkdownText
-                    text={message.text}
-                    suppressWorkspaceImages={media.length > 0}
-                    onLinkClick={handleMarkdownLinkClick}
-                    onFileLinkClick={handleFileLinkClick}
-                  />
-                  {!longDisplayState.expanded && (
-                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-surface via-surface/90 to-transparent" />
-                  )}
-                </div>
-
-                {/* Footer bar: collapsed expand prompt OR long expanded convenience actions */}
-                {!longDisplayState.expanded ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 bg-sunken/25 px-4 py-2 text-[11.5px] text-ink-secondary">
-                    <button
-                      type="button"
-                      data-action="expand-long-message"
-                      onClick={() => setMessageOverride(message.botId, message.id, 'expanded')}
-                      className="inline-flex items-center gap-1 font-medium text-ink hover:text-accent-600"
-                    >
-                      <ChevronDown className="size-3.5" aria-hidden />
-                      {desktopCopy('展开完整长文（共 {0} 字）', 'Expand full text ({0} chars)', [readingMetrics.charCount])}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openDocument({
-                          accountId: message.accountId,
-                          title: reportTitle,
-                          markdown: message.text,
-                          mimeType: 'text/markdown'
-                        })
-                      }
-                      className="font-medium text-ink-secondary hover:text-ink hover:underline"
-                    >
-                      {desktopCopy('可选：在画布中打开 →', 'Optional: open in Canvas →')}
-                    </button>
-                  </div>
-                ) : (
-                  readingMetrics.charCount > 1000 && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 bg-sunken/20 px-4 py-1.5 text-[11px] text-ink-muted">
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={scrollToArticleTop}
-                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-ink-secondary hover:bg-hover hover:text-ink"
-                        >
-                          <ArrowUp className="size-3" aria-hidden />
-                          {desktopCopy('回到篇首', 'Back to top')}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setMessageOverride(message.botId, message.id, 'collapsed')}
-                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-ink-secondary hover:bg-hover hover:text-ink"
-                        >
-                          <ChevronUp className="size-3" aria-hidden />
-                          {desktopCopy('收起长文', 'Collapse')}
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openDocument({
-                            accountId: message.accountId,
-                            title: reportTitle,
-                            markdown: message.text,
-                            mimeType: 'text/markdown'
-                          })
-                        }
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-ink-secondary hover:bg-hover hover:text-ink"
-                      >
-                        {OPEN_PANEL_SMALL_ICON}
-                        <span>{desktopCopy('画布分栏（可选）', 'Side Canvas (optional)')}</span>
-                      </button>
-                    </div>
-                  )
-                )}
-              </>
-            )}
-          </div>
+          <LongMessageInlineView
+            route={longRouteTuple}
+            conversationId={message.botId}
+            messageId={message.id}
+            markdown={message.text}
+            botIdentity={longBotIdentity}
+            conversationKind="dm"
+            isStreaming={isStreaming}
+            readingDisplayState={longDisplayState}
+            showInlineToc={globalReadingPrefs.showInlineToc}
+            suppressWorkspaceImages={media.length > 0}
+            onLinkClick={handleMarkdownLinkClick}
+            onFileLinkClick={handleFileLinkClick}
+            onToggleExpand={(nextExpanded) =>
+              setMessageOverride(message.botId, message.id, nextExpanded ? 'expanded' : 'collapsed')
+            }
+            onInspectRoute={toggleInfoPanel}
+            onCopy={copyMessageText}
+            onQuote={quoteReplyMessage}
+            onShare={() => triggerShareConversation({ botId: message.botId, messageId: message.id })}
+            onOpenCanvas={({ title, markdown }) =>
+              openDocument({
+                accountId: message.accountId,
+                title,
+                markdown,
+                mimeType: 'text/markdown'
+              })
+            }
+            hideFooterActions
+            onContextMenu={handleBubbleContextMenu}
+            onPointerDown={(e) => handlePointerDown(e, null)}
+            onPointerMove={handlePointerMove}
+            onPointerUp={clearLongPress}
+            onPointerCancel={clearLongPress}
+          />
         ) : (
-          <div
-            className={cn(
-              'max-w-[85%] rounded-[18px] px-3.5 py-2 text-[14px] leading-6',
-              mine ? 'bg-bubble-user text-canvas whitespace-pre-wrap break-words' : 'bg-bubble text-ink',
-              !mine && readingFontSizeClass(longDisplayState.effectiveFontSize),
-              message.delivery === 'sending' && 'opacity-70',
-              message.delivery === 'failed' && 'bg-status-error/10 text-ink ring-1 ring-status-error/30'
-            )}
+          <UnifiedMessageBubbleFrame
+            mine={mine}
+            fontSize={longDisplayState.effectiveFontSize}
+            delivery={message.delivery}
+            onContextMenu={handleBubbleContextMenu}
+            onPointerDown={(e) => handlePointerDown(e, null)}
+            onPointerMove={handlePointerMove}
+            onPointerUp={clearLongPress}
+            onPointerCancel={clearLongPress}
           >
+            {message.replyQuote && (
+              <UnifiedQuoteBlock preview={message.replyQuote} mine={mine} />
+            )}
             {mine ? (
-              message.text
+              <p className="whitespace-pre-wrap break-words">{message.text}</p>
             ) : (
               <MarkdownText
                 text={message.text}
@@ -1377,7 +1183,7 @@ export const MessageBubble = memo(function MessageBubble({
                 onFileLinkClick={handleFileLinkClick}
               />
             )}
-          </div>
+          </UnifiedMessageBubbleFrame>
         ))}
 
       {/* 3b. Inline shortcut pill when assistant mentions in-page Secure Vault / Cloud Browser (#34) */}
@@ -1450,119 +1256,62 @@ export const MessageBubble = memo(function MessageBubble({
       ))}
 
       {(isLastInRun || message.delivery === 'failed' || message.delivery === 'no-reply' || Boolean(message.scheduleId) || !mine) && (
-        <div
-          className={cn(
-            'mt-1 flex min-h-5 max-w-full flex-wrap items-center gap-x-2 gap-y-1 px-1.5 text-[11px] leading-4 text-ink-muted transition-opacity duration-150',
-            mine && 'max-w-[85%] justify-end',
-            message.delivery === 'failed' || message.delivery === 'sending' || message.delivery === 'accepted' || message.delivery === 'no-reply'
-              ? 'opacity-100'
-              : 'opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
-          )}
-        >
-          {message.scheduleId && (
-            <span
-              className="shrink-0 whitespace-nowrap rounded-full bg-sunken px-1.5 py-0.5 text-[10.5px] text-ink-secondary"
-              title={message.scheduleId}
-            >
-              {t('Scheduled')}
-            </span>
-          )}
-          {effectiveAccountBadge && (
-            <span
-              className="shrink-0 whitespace-nowrap text-ink-secondary"
-              title={resolvedIdentity?.accessibleLabel}
-            >
-              {effectiveAccountBadge}
-            </span>
-          )}
-          {effectiveAccountBadge && <span className="shrink-0" aria-hidden>·</span>}
-          <time dateTime={new Date(message.createdAt).toISOString()} className="shrink-0 whitespace-nowrap tabular-nums">
-            {formatClock(message.createdAt)}
-          </time>
-          {mine ? (
-            <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1.5 gap-y-1">
-              {message.text && (
-                <button
-                  type="button"
-                  onClick={quoteReplyMessage}
-                  title={desktopCopy("引用回复", "Reply with quote")}
-                  className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
-                >
-                  {QUOTE_ICON}
-                  <span>{desktopCopy("引用", "Quote")}</span>
-                </button>
-              )}
-              <DeliveryState message={message} onRetry={onRetry} />
-            </div>
-          ) : (
-            message.text && (
-              <div className="flex flex-wrap items-center gap-1">
-                <button
-                  type="button"
-                  onClick={quoteReplyMessage}
-                  title={desktopCopy("引用此消息回复", "Quote this message in a reply")}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
-                >
-                  {QUOTE_ICON}
-                  <span>{desktopCopy("引用", "Quote")}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={copyMessageText}
-                  title={t('Copy')}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
-                >
-                  {copiedMsg ? <Check className="size-3 shrink-0 text-status-online" /> : COPY_ICON}
-                  <span>{copiedMsg ? desktopCopy("已复制", "Copied") : t('Copy')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => triggerShareConversation({ botId: message.botId, messageId: message.id })}
-                  title={desktopCopy("生成共享页面", "Create a shareable page")}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
-                >
-                  {SHARE_ICON}
-                  <span>{desktopCopy("分享", "Share")}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    openDocument({
-                      accountId: message.accountId,
-                      title: reportTitle,
-                      markdown: message.text,
-                      mimeType: 'text/markdown'
-                    })
-                  }
-                  title={desktopCopy("在右侧画布展开阅读", "Read in the side panel")}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
-                >
-                  {OPEN_PANEL_SMALL_ICON}
-                  <span>{desktopCopy("右侧阅读", "Read in side panel")}</span>
-                </button>
-                {botMeta?.platformId === 'grok' && botMeta.selectedAgentId && (
-                  <div className="ml-0.5 inline-flex items-center gap-0.5">
-                    {(['👍', '❤️', '🔥'] as const).map((emo) => (
-                      <button
-                        key={emo}
-                        type="button"
-                        onClick={() => reactGrokMessage(emo)}
-                        title={desktopCopy("回应 {0}", "Respond to {0}", [(emo)])}
-                        className={cn(
-                          'rounded px-1 py-0.5 text-[11px] hover:bg-hover',
-                          reactedEmoji === emo && 'bg-accent-50 ring-1 ring-accent-500/40'
-                        )}
-                      >
-                        {emo}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )
-          )}
-        </div>
+        <MessageActionBar
+          messageId={message.id}
+          mine={mine}
+          timestampLabel={formatClock(message.createdAt)}
+          timestampIso={new Date(message.createdAt).toISOString()}
+          scheduledLabel={message.scheduleId ? t('Scheduled') : undefined}
+          scheduledTitle={message.scheduleId}
+          accountBadge={effectiveAccountBadge}
+          accountBadgeTitle={resolvedIdentity?.accessibleLabel}
+          alwaysVisible={
+            message.delivery === 'failed' ||
+            message.delivery === 'sending' ||
+            message.delivery === 'accepted' ||
+            message.delivery === 'no-reply' ||
+            Boolean(contextMenu)
+          }
+          copied={copiedMsg}
+          capabilities={messageCapabilities}
+          deliverySlot={mine ? <DeliveryState message={message} onRetry={onRetry} /> : undefined}
+          reactions={
+            !mine && botMeta?.platformId === 'grok' && botMeta.selectedAgentId
+              ? (['👍', '❤️', '🔥'] as const).map((emo) => ({
+                  emoji: emo,
+                  active: reactedEmoji === emo,
+                  onClick: () => reactGrokMessage(emo)
+                }))
+              : undefined
+          }
+          onQuote={quoteReplyMessage}
+          onCopy={copyMessageText}
+          onOpenMoreMenu={(x, y) => setContextMenu({ x, y })}
+        />
       )}
+
+      <MessageContextMenu
+        open={Boolean(contextMenu)}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+        capabilities={messageCapabilities}
+        onClose={() => setContextMenu(null)}
+        onCopy={copyMessageText}
+        onQuote={quoteReplyMessage}
+        onDelete={() => deleteMessages(message.botId, [message.id])}
+        onOpenCanvas={() =>
+          openDocument({
+            accountId: message.accountId,
+            title: reportTitle,
+            markdown: message.text,
+            mimeType: 'text/markdown'
+          })
+        }
+        onShare={() => triggerShareConversation({ botId: message.botId, messageId: message.id })}
+        onInspect={openMessageDetails}
+      />
+
+      <MessageDetailModal detail={detailPayload} onClose={() => setDetailPayload(null)} />
     </div>
   )
 })

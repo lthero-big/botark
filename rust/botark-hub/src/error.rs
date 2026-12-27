@@ -75,6 +75,8 @@ impl HubError {
             && self.code != "SIGNATURE_INVALID"
             && self.code != "UPSTREAM_HTTP_401"
             && self.code != "REFRESH_COOKIE_MISSING"
+            && self.code != "OAUTH_PKCE_MISMATCH"
+            && self.code != "OAUTH_STATE_INVALID"
         {
             return (
                 StatusCode::UNAUTHORIZED,

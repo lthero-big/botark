@@ -49,6 +49,32 @@ pub fn validate_attachment_id(attachment_id: &str) -> HubResult<()> {
     Ok(())
 }
 
+/// Strict opaque artifact ID validator (`^art_[a-f0-9]{16,32}$`, or legacy read-only `^att_[a-f0-9]{16,32}$`).
+pub fn is_valid_artifact_id(artifact_id: &str) -> bool {
+    if is_valid_attachment_id(artifact_id) {
+        return true;
+    }
+    let Some(hex_part) = artifact_id.strip_prefix("art_") else {
+        return false;
+    };
+    let len = hex_part.len();
+    (16..=32).contains(&len)
+        && hex_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+pub fn validate_artifact_id(artifact_id: &str) -> HubResult<()> {
+    if !is_valid_artifact_id(artifact_id) {
+        return Err(HubError::new(
+            "INVALID_ARTIFACT_ID",
+            "Invalid artifactId format",
+            http::StatusCode::BAD_REQUEST,
+        ));
+    }
+    Ok(())
+}
+
 pub trait StorageBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
 
@@ -62,6 +88,9 @@ pub trait StorageBackend: Send + Sync {
     fn save_security_state(&self, snapshot: &SecurityStateSnapshot) -> HubResult<()>;
 
     fn load_users_state(&self) -> HubResult<Option<UserAuthStateSnapshot>>;
+    fn backup_users_v1(&self) -> HubResult<()> {
+        Ok(())
+    }
     fn save_users_state(&self, snapshot: &UserAuthStateSnapshot) -> HubResult<()>;
 
     fn load_connectors_vault(&self) -> HubResult<Option<VaultSnapshotFile>>;
@@ -141,6 +170,7 @@ impl StorageBackend for InMemoryStorageBackend {
     }
 
     fn save_users_state(&self, snapshot: &UserAuthStateSnapshot) -> HubResult<()> {
+        snapshot.validate_ownership()?;
         self.inner.write().unwrap().users_state = Some(snapshot.clone());
         Ok(())
     }

@@ -228,7 +228,9 @@ export default function App() {
     if (!activeHubProfile?.hubId || !activeHubSession) return
     if (
       activeHubProfile.connectionState === 'offline' ||
-      activeHubProfile.connectionState === 'revoked'
+      activeHubProfile.connectionState === 'revoked' ||
+      activeHubSession.mustChangePassword ||
+      activeHubSession.user?.mustChangePassword
     ) {
       return
     }
@@ -519,7 +521,9 @@ export default function App() {
             <span className="inline-flex min-w-0 items-center gap-2 font-medium text-status-error-ink">
               <ShieldAlert className="size-4 shrink-0" aria-hidden />
               <span className="truncate">
-                当前设备同步授权已被撤销（{wsLastRevokeReason ?? 'device_revoked'}），已自动擦除短期令牌与受限缓存。
+                {wsLastRevokeReason === 'user_disabled' || wsLastRevokeReason === 'account_pending'
+                  ? `账号已停用或待激活（${wsLastRevokeReason}），已自动擦除本机凭据、聊天缓存与草稿，请联系管理员。`
+                  : `当前设备同步授权已被撤销（${wsLastRevokeReason ?? 'device_revoked'}），已自动擦除短期令牌与受限缓存。`}
               </span>
             </span>
             <button
