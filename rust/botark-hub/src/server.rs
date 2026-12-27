@@ -18,15 +18,18 @@ use crate::delegation::{
     AutonomousFriendDmInput, ControlledDelegationInput, DelegateParallelInput, DelegationEngine,
 };
 use crate::error::{HubError, HubResult};
-use crate::hub_state::{HubEngine, WsOutgoingSignal};
+use crate::hub_state::{CookieTransportSpec, HubEngine, WsOutgoingSignal};
 use crate::models::{
     AuthorizedNodeWorkspace, BotRouteTuple, DeviceGrantView, InternalBotAuthor, MessageVisibility,
-    OfflineQueueReplayItem, RequestContext, WorkspaceOriginMetadata,
+    OfflineQueueReplayItem, RefreshTransport, RequestContext, WorkspaceOriginMetadata,
 };
 use crate::security::{
     assert_no_auth_payload_secrets, assert_no_local_credential_upload, assert_no_url_query_token,
-    parse_client_capabilities_header, resolve_allowed_cors_origin, CORS_ALLOWED_HEADERS,
-    CORS_ALLOWED_METHODS, CORS_EXPOSED_HEADERS,
+    build_clear_refresh_cookie_header, canonicalize_origin_header, expected_refresh_cookie_name,
+    parse_client_capabilities_header, resolve_allowed_cors_origin, resolve_effective_scheme,
+    scan_cookie_headers, validate_sec_fetch_site_same_origin, validate_single_host_header,
+    EffectiveScheme, ProxyHeaderError, CORS_ALLOWED_HEADERS, CORS_ALLOWED_METHODS,
+    CORS_EXPOSED_HEADERS,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -50,6 +53,15 @@ use tokio::sync::mpsc;
 pub struct AppState {
     pub hub: Arc<HubEngine>,
     pub delegation: Arc<DelegationEngine>,
+}
+
+/// Authoritative TCP listener port injected per `TcpListener` instance (`RHEA-708` §1.2).
+/// Never derived from client-supplied `Host` headers.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalListenPort(pub u16);
+
+pub fn build_router_for_port(state: AppState, listen_port: u16) -> Router {
+    build_router(state).layer(axum::Extension(LocalListenPort(listen_port)))
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -420,10 +432,33 @@ async fn security_and_cors_middleware(
         header_str(req.headers(), "origin"),
         &config.allowed_origins,
     );
-    if req.headers().contains_key(header::ORIGIN)
-        && (allowed_origin.is_none() || req.headers().get_all(header::ORIGIN).iter().count() != 1)
-    {
-        return HubError::forbidden("Origin not allowed by Hub CORS policy").into_response();
+    if req.headers().contains_key(header::ORIGIN) {
+        let origin_count = req.headers().get_all(header::ORIGIN).iter().count();
+        let raw_origin = header_str(req.headers(), "origin").map(str::trim);
+        if origin_count != 1 {
+            return HubError::forbidden("Origin not allowed by Hub CORS policy").into_response();
+        }
+        if matches!(raw_origin, None | Some("") | Some("null") | Some("*")) {
+            state.hub.record_security_audit(
+                "auth.failed",
+                "deny",
+                None,
+                None,
+                None,
+                Some("http"),
+                Some(req.uri().path()),
+                Some("ORIGIN_REQUIRED"),
+            );
+            return HubError::new(
+                "ORIGIN_REQUIRED",
+                "Valid Origin header is required",
+                StatusCode::FORBIDDEN,
+            )
+            .into_response();
+        }
+        if allowed_origin.is_none() {
+            return HubError::forbidden("Origin not allowed by Hub CORS policy").into_response();
+        }
     }
 
     // 1. Pre-auth rate limiting BEFORE any auth/parsing
@@ -439,6 +474,7 @@ async fn security_and_cors_middleware(
     }
 
     // 3. Reject untrusted Origin on WebSocket upgrades and CORS preflight
+    //    NEVER emit Access-Control-Allow-Credentials anywhere on the server.
     if req.method() == Method::OPTIONS {
         let Some(ref origin) = allowed_origin else {
             return HubError::forbidden("Origin not allowed by Hub CORS policy").into_response();
@@ -463,6 +499,42 @@ async fn security_and_cors_middleware(
         );
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return resp;
+    }
+
+    // 4. RHEA-708 §3.2: Strictly reject BotArk refresh cookies on ALL business API & WS routes
+    //    (only `/api/hub/v1/auth/refresh` may receive `botark_rt_*`; `/api/hub/v1/sessions/refresh`
+    //    checks both downgrade and forbidden-cookie inside its handler).
+    let req_path = req.uri().path().to_string();
+    let forbid_refresh_cookie_on_route = (req_path.starts_with("/api/hub/v1/")
+        && req_path != "/api/hub/v1/auth/refresh"
+        && req_path != "/api/hub/v1/sessions/refresh")
+        || req_path == "/ws/hub/v1";
+    if forbid_refresh_cookie_on_route && req.headers().contains_key(header::COOKIE) {
+        match scan_cookie_headers(req.headers(), None) {
+            Err(err) => return attach_cors_headers(err.into_response(), allowed_origin.as_deref()),
+            Ok(scan) if scan.has_any_botark_rt => {
+                state.hub.record_security_audit(
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    None,
+                    Some("http"),
+                    Some(&req_path),
+                    Some("COOKIE_NOT_ALLOWED_ON_ROUTE"),
+                );
+                return attach_cors_headers(
+                    HubError::new(
+                        "COOKIE_NOT_ALLOWED_ON_ROUTE",
+                        "Refresh cookie is forbidden on this route",
+                        StatusCode::FORBIDDEN,
+                    )
+                    .into_response(),
+                    allowed_origin.as_deref(),
+                );
+            }
+            Ok(_) => {}
+        }
     }
 
     let resp = next.run(req).await;
@@ -545,6 +617,203 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+/// Returns `Ok(None)` if absent, `Ok(Some(trimmed))` if a single non-empty UTF-8 header exists,
+/// or `Err(())` if multiple headers with the same name or invalid UTF-8 exist.
+fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(());
+    }
+    let s = first.to_str().map_err(|_| ())?.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(s))
+}
+
+struct ValidatedCookieContext {
+    scheme: EffectiveScheme,
+    canonical_origin: String,
+    listen_port: u16,
+    expected_cookie_name: String,
+}
+
+fn resolve_auth_scheme(
+    hub: &HubEngine,
+    headers: &HeaderMap,
+    peer_ip: IpAddr,
+    route_label: &str,
+) -> HubResult<EffectiveScheme> {
+    match resolve_effective_scheme(
+        headers,
+        peer_ip,
+        hub.config.trust_proxy,
+        hub.config.direct_tls,
+    ) {
+        Ok(resolved) => {
+            if resolved.untrusted_proxy_peer {
+                hub.record_security_audit(
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    None,
+                    Some("http"),
+                    Some(route_label),
+                    Some("PROXY_HEADER_UNTRUSTED_PEER"),
+                );
+            }
+            Ok(resolved.scheme)
+        }
+        Err(ProxyHeaderError::InvalidForwardedProto) => {
+            hub.record_security_audit(
+                "auth.failed",
+                "deny",
+                None,
+                None,
+                None,
+                Some("http"),
+                Some(route_label),
+                Some("INVALID_PROXY_HEADER"),
+            );
+            Err(HubError::new(
+                "INVALID_PROXY_HEADER",
+                "Invalid X-Forwarded-Proto header",
+                StatusCode::BAD_REQUEST,
+            ))
+        }
+    }
+}
+
+fn validate_cookie_route_context(
+    hub: &HubEngine,
+    headers: &HeaderMap,
+    scheme: EffectiveScheme,
+    listen_port_ext: Option<LocalListenPort>,
+    route_label: &str,
+) -> HubResult<ValidatedCookieContext> {
+    // Exact Origin validation
+    let mut origin_vals = headers.get_all(header::ORIGIN).iter();
+    let Some(first_origin) = origin_vals.next() else {
+        hub.record_security_audit(
+            "auth.failed",
+            "deny",
+            None,
+            None,
+            None,
+            Some("http"),
+            Some(route_label),
+            Some("ORIGIN_REQUIRED"),
+        );
+        return Err(HubError::new(
+            "ORIGIN_REQUIRED",
+            "Origin header is required for cookie authentication",
+            StatusCode::FORBIDDEN,
+        ));
+    };
+    if origin_vals.next().is_some() {
+        return Err(HubError::forbidden("Duplicate Origin headers are forbidden"));
+    }
+    let raw_origin = first_origin.to_str().unwrap_or("").trim();
+    let Some((origin_scheme, canonical_origin, origin_port)) =
+        canonicalize_origin_header(raw_origin)
+    else {
+        hub.record_security_audit(
+            "auth.failed",
+            "deny",
+            None,
+            None,
+            None,
+            Some("http"),
+            Some(route_label),
+            Some("ORIGIN_REQUIRED"),
+        );
+        return Err(HubError::new(
+            "ORIGIN_REQUIRED",
+            "Valid Origin header is required for cookie authentication",
+            StatusCode::FORBIDDEN,
+        ));
+    };
+
+    // Scheme consistency gate (prevents silently issuing non-Secure cookie on HTTPS behind misconfigured proxy)
+    if origin_scheme != scheme {
+        hub.record_security_audit(
+            "auth.failed",
+            "deny",
+            None,
+            None,
+            None,
+            Some("http"),
+            Some(route_label),
+            Some("ORIGIN_SCHEME_MISMATCH"),
+        );
+        return Err(HubError::new(
+            "ORIGIN_SCHEME_MISMATCH",
+            "Request Origin scheme does not match effective transport scheme",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+
+    // Exact allowlist check
+    if resolve_allowed_cors_origin(Some(&canonical_origin), &hub.config.allowed_origins).is_none() {
+        return Err(HubError::forbidden("Origin not allowed by Hub policy"));
+    }
+
+    // Single RFC 9110 Host header must match canonical Origin
+    let (host_canonical_origin, _host_port) = validate_single_host_header(headers, scheme)?;
+    if host_canonical_origin != canonical_origin {
+        return Err(HubError::forbidden(
+            "Origin authority does not match Host header",
+        ));
+    }
+
+    // HTTP loopback mode MUST bind to authoritative LocalListenPort (never trust spoofed Host)
+    let listen_port = match scheme {
+        EffectiveScheme::Http => {
+            let Some(LocalListenPort(port)) = listen_port_ext else {
+                return Err(HubError::forbidden(
+                    "Authoritative local listen port is required for HTTP cookie refresh",
+                ));
+            };
+            if origin_port != port {
+                return Err(HubError::forbidden(
+                    "Origin port does not match Hub listener port",
+                ));
+            }
+            port
+        }
+        EffectiveScheme::Https => listen_port_ext.map(|p| p.0).unwrap_or(0),
+    };
+
+    // Strict Fetch Metadata gate (`Sec-Fetch-Site: same-origin` only)
+    if let Err(err) = validate_sec_fetch_site_same_origin(headers) {
+        hub.record_security_audit(
+            "auth.failed",
+            "deny",
+            None,
+            None,
+            None,
+            Some("http"),
+            Some(route_label),
+            Some(&err.code),
+        );
+        return Err(err);
+    }
+
+    let expected_cookie_name =
+        expected_refresh_cookie_name(&hub.config.hub_id, &canonical_origin, scheme, listen_port);
+
+    Ok(ValidatedCookieContext {
+        scheme,
+        canonical_origin,
+        listen_port,
+        expected_cookie_name,
+    })
+}
+
 fn explicit_idempotency_key_from(headers: &HeaderMap, body: &Value) -> Option<String> {
     header_str(headers, "idempotency-key")
         .map(str::trim)
@@ -593,16 +862,47 @@ async fn handle_health(
         .or_else(|| header_str(&headers, "x-client-version"));
     let client_caps = parse_client_capabilities_header(header_str(&headers, "x-hub-capabilities"));
     let mut payload = state.hub.health_payload_with_capabilities(client_ver, &client_caps);
-    if headers.contains_key("x-forwarded-proto") && state.hub.config.trust_proxy {
-        if !peer.ip().is_loopback() {
-            return HubError::forbidden("Untrusted proxy peer").into_response();
+    match resolve_effective_scheme(
+        &headers,
+        peer.ip(),
+        state.hub.config.trust_proxy,
+        state.hub.config.direct_tls,
+    ) {
+        Ok(resolved) => {
+            if resolved.untrusted_proxy_peer && state.hub.config.trust_proxy {
+                state.hub.record_security_audit(
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    None,
+                    Some("http"),
+                    Some("/api/hub/v1/health"),
+                    Some("PROXY_HEADER_UNTRUSTED_PEER"),
+                );
+                return HubError::forbidden("Untrusted proxy peer").into_response();
+            }
+            if resolved.scheme == EffectiveScheme::Https {
+                payload["tlsEnabled"] = json!(true);
+            }
         }
-        if has_single_https_forwarded_proto(&headers) {
-            payload["tlsEnabled"] = json!(true);
-        } else if headers.get_all("x-forwarded-proto").iter().count() != 1
-            || !header_str(&headers, "x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("http"))
-        {
-            return HubError::invalid_input("Expected one forwarded protocol").into_response();
+        Err(ProxyHeaderError::InvalidForwardedProto) => {
+            state.hub.record_security_audit(
+                "auth.failed",
+                "deny",
+                None,
+                None,
+                None,
+                Some("http"),
+                Some("/api/hub/v1/health"),
+                Some("INVALID_PROXY_HEADER"),
+            );
+            return HubError::new(
+                "INVALID_PROXY_HEADER",
+                "Expected one valid X-Forwarded-Proto header (http or https)",
+                StatusCode::BAD_REQUEST,
+            )
+            .into_response();
         }
     }
     let mut resp = json_ok(StatusCode::OK, payload);
@@ -686,17 +986,16 @@ async fn handle_auth_register(
 
 async fn handle_auth_login(
     axum::Extension(ClientIp(client_ip)): axum::Extension<ClientIp>,
+    listen_port_ext: Option<axum::Extension<LocalListenPort>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
-    state.hub.verify_auth_replay(
-        "auth:login",
-        header_str(&headers, "x-hub-timestamp"),
-        header_str(&headers, "x-hub-nonce"),
-    )?;
+    let scheme = resolve_auth_scheme(&state.hub, &headers, peer.ip(), "/api/hub/v1/auth/login")?;
     let obj = parse_json_object(body)?;
     assert_no_auth_payload_secrets(&obj, false)?;
+    let requested_transport = obj.get("refreshTransport").and_then(|v| v.as_str());
     let scopes = obj
         .get("requestedScopes")
         .and_then(|v| v.as_array())
@@ -705,34 +1004,101 @@ async fn handle_auth_login(
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect()
         });
-    let (user, issued) = state.hub.authenticate_password_and_login(
-        &client_ip,
-        obj.get("username").and_then(|v| v.as_str()).unwrap_or(""),
-        obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
-        obj.get("tenantId").and_then(|v| v.as_str()),
-        obj.get("deviceName").and_then(|v| v.as_str()),
-        obj.get("platform").and_then(|v| v.as_str()),
-        obj.get("peerId").and_then(|v| v.as_str()),
-        scopes,
-    )?;
-    let hs = state.hub.handshake_info();
-    let mut resp = json!({
-        "ok": true,
-        "user": user,
-        "device": issued.device,
-        "accessToken": issued.access_token,
-        "refreshToken": issued.refresh_token,
-        "signingKeyBase64Url": issued.signing_key_base64_url,
-        "credential": issued.credential,
-        "hubId": hs.hub_id,
-        "protocolVersion": hs.protocol_version,
-        "minClientVersion": hs.min_client_version,
-        "serverTimeMs": hs.server_time_ms,
-        "wsPath": hs.ws_path,
-        "handshake": hs
-    });
-    filter_signing_key(&headers, &issued.device.scopes, &mut resp);
-    Ok(json_ok(StatusCode::OK, resp))
+
+    match requested_transport {
+        Some("cookie") => {
+            let cookie_ctx = validate_cookie_route_context(
+                &state.hub,
+                &headers,
+                scheme,
+                listen_port_ext.map(|e| e.0),
+                "/api/hub/v1/auth/login",
+            )?;
+            state.hub.verify_auth_replay(
+                "auth:login",
+                header_str(&headers, "x-hub-timestamp"),
+                header_str(&headers, "x-hub-nonce"),
+            )?;
+            let spec = CookieTransportSpec {
+                canonical_origin: &cookie_ctx.canonical_origin,
+                scheme: cookie_ctx.scheme,
+                listen_port: cookie_ctx.listen_port,
+                expected_cookie_name: &cookie_ctx.expected_cookie_name,
+            };
+            let session = state.hub.authenticate_password_and_login_cookie(
+                &client_ip,
+                obj.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("tenantId").and_then(|v| v.as_str()),
+                obj.get("deviceName").and_then(|v| v.as_str()),
+                obj.get("platform").and_then(|v| v.as_str()),
+                obj.get("peerId").and_then(|v| v.as_str()),
+                scopes,
+                spec,
+            )?;
+            let hs = state.hub.handshake_info();
+            let mut resp = json!({
+                "ok": true,
+                "cookieRefreshActive": true,
+                "csrfToken": session.csrf_token,
+                "user": session.user,
+                "device": session.issued.device,
+                "accessToken": session.issued.access_token,
+                "signingKeyBase64Url": session.issued.signing_key_base64_url,
+                "credential": session.issued.credential,
+                "hubId": hs.hub_id,
+                "protocolVersion": hs.protocol_version,
+                "minClientVersion": hs.min_client_version,
+                "serverTimeMs": hs.server_time_ms,
+                "wsPath": hs.ws_path,
+                "handshake": hs
+            });
+            filter_signing_key(&headers, &session.issued.device.scopes, &mut resp);
+            let mut http_resp = json_ok(StatusCode::OK, resp);
+            if let Ok(hv) = HeaderValue::from_str(&session.set_cookie_header) {
+                http_resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+            Ok(http_resp)
+        }
+        None | Some("json") => {
+            state.hub.verify_auth_replay(
+                "auth:login",
+                header_str(&headers, "x-hub-timestamp"),
+                header_str(&headers, "x-hub-nonce"),
+            )?;
+            let (user, issued) = state.hub.authenticate_password_and_login(
+                &client_ip,
+                obj.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("password").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("tenantId").and_then(|v| v.as_str()),
+                obj.get("deviceName").and_then(|v| v.as_str()),
+                obj.get("platform").and_then(|v| v.as_str()),
+                obj.get("peerId").and_then(|v| v.as_str()),
+                scopes,
+            )?;
+            let hs = state.hub.handshake_info();
+            let mut resp = json!({
+                "ok": true,
+                "user": user,
+                "device": issued.device,
+                "accessToken": issued.access_token,
+                "refreshToken": issued.refresh_token,
+                "signingKeyBase64Url": issued.signing_key_base64_url,
+                "credential": issued.credential,
+                "hubId": hs.hub_id,
+                "protocolVersion": hs.protocol_version,
+                "minClientVersion": hs.min_client_version,
+                "serverTimeMs": hs.server_time_ms,
+                "wsPath": hs.ws_path,
+                "handshake": hs
+            });
+            filter_signing_key(&headers, &issued.device.scopes, &mut resp);
+            Ok(json_ok(StatusCode::OK, resp))
+        }
+        Some(_) => Err(HubError::invalid_input(
+            "Unsupported refreshTransport (expected json | cookie)",
+        )),
+    }
 }
 
 // Opt-in declares that this client does not consume signed envelopes.
@@ -754,42 +1120,191 @@ fn filter_signing_key(headers: &HeaderMap, scopes: &[String], response: &mut Val
 }
 
 async fn handle_auth_refresh(
+    listen_port_ext: Option<axum::Extension<LocalListenPort>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
-    state.hub.verify_auth_replay(
-        "auth:refresh",
-        header_str(&headers, "x-hub-timestamp"),
-        header_str(&headers, "x-hub-nonce"),
-    )?;
+    // Step 1: Proxy protocol state (fail-closed on duplicate/comma/invalid X-Forwarded-Proto)
+    let scheme = resolve_auth_scheme(&state.hub, &headers, peer.ip(), "/api/hub/v1/auth/refresh")?;
+
+    // Pre-scan Cookie header framing ceiling (8192B) and detect any botark_rt_* presence
+    let pre_scan = scan_cookie_headers(&headers, None)?;
     let obj = parse_json_object(body)?;
     assert_no_auth_payload_secrets(&obj, true)?;
-    let (user, refreshed) = state.hub.refresh_device_session(
-        obj.get("refreshToken").and_then(|v| v.as_str()).unwrap_or(""),
-        obj.get("deviceId").and_then(|v| v.as_str()),
-        obj.get("publicKeyFingerprint").and_then(|v| v.as_str()),
-    )?;
-    let hs = state.hub.handshake_info();
-    let mut resp = json!({
-        "ok": true,
-        "device": refreshed.device,
-        "accessToken": refreshed.access_token,
-        "refreshToken": refreshed.refresh_token,
-        "signingKeyBase64Url": refreshed.signing_key_base64_url,
-        "credential": refreshed.credential,
-        "hubId": hs.hub_id,
-        "protocolVersion": hs.protocol_version,
-        "minClientVersion": hs.min_client_version,
-        "serverTimeMs": hs.server_time_ms,
-        "wsPath": hs.ws_path,
-        "handshake": hs
-    });
-    filter_signing_key(&headers, &refreshed.device.scopes, &mut resp);
-    if let Some(u) = user {
-        resp["user"] = json!(u);
+    let requested_transport = obj.get("refreshTransport").and_then(|v| v.as_str());
+
+    // Step 2: Transport routing split & anti-downgrade gate
+    match requested_transport {
+        None | Some("json") => {
+            if pre_scan.has_any_botark_rt {
+                state.hub.record_security_audit(
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    obj.get("deviceId").and_then(|v| v.as_str()),
+                    Some("device"),
+                    obj.get("deviceId").and_then(|v| v.as_str()),
+                    Some("DOWNGRADE_FORBIDDEN"),
+                );
+                return Err(HubError::new(
+                    "DOWNGRADE_FORBIDDEN",
+                    "Cookie-bound sessions cannot downgrade to JSON refresh",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            state.hub.verify_auth_replay(
+                "auth:refresh",
+                header_str(&headers, "x-hub-timestamp"),
+                header_str(&headers, "x-hub-nonce"),
+            )?;
+            let (user, refreshed) = state.hub.refresh_device_session(
+                obj.get("refreshToken").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("deviceId").and_then(|v| v.as_str()),
+                obj.get("publicKeyFingerprint").and_then(|v| v.as_str()),
+            )?;
+            let hs = state.hub.handshake_info();
+            let mut resp = json!({
+                "ok": true,
+                "device": refreshed.device,
+                "accessToken": refreshed.access_token,
+                "refreshToken": refreshed.refresh_token,
+                "signingKeyBase64Url": refreshed.signing_key_base64_url,
+                "credential": refreshed.credential,
+                "hubId": hs.hub_id,
+                "protocolVersion": hs.protocol_version,
+                "minClientVersion": hs.min_client_version,
+                "serverTimeMs": hs.server_time_ms,
+                "wsPath": hs.ws_path,
+                "handshake": hs
+            });
+            filter_signing_key(&headers, &refreshed.device.scopes, &mut resp);
+            if let Some(u) = user {
+                resp["user"] = json!(u);
+            }
+            Ok(json_ok(StatusCode::OK, resp))
+        }
+        Some("cookie") => {
+            // Step 3: Same-origin (Origin + RFC 9110 Host + Scheme + LocalListenPort) + Fetch Metadata + Replay
+            let cookie_ctx = validate_cookie_route_context(
+                &state.hub,
+                &headers,
+                scheme,
+                listen_port_ext.map(|e| e.0),
+                "/api/hub/v1/auth/refresh",
+            )?;
+            state.hub.verify_auth_replay(
+                "auth:refresh",
+                header_str(&headers, "x-hub-timestamp"),
+                header_str(&headers, "x-hub-nonce"),
+            )?;
+
+            // Step 4: Cookie header framing & Cookie-Tossing duplicate-name gate
+            let cookie_scan =
+                scan_cookie_headers(&headers, Some(&cookie_ctx.expected_cookie_name))?;
+            if cookie_scan.matching_values.len() >= 2 {
+                state.hub.record_security_audit(
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    header_str(&headers, "x-hub-device-id")
+                        .or_else(|| obj.get("deviceId").and_then(|v| v.as_str())),
+                    Some("device"),
+                    header_str(&headers, "x-hub-device-id")
+                        .or_else(|| obj.get("deviceId").and_then(|v| v.as_str())),
+                    Some("COOKIE_TOSSING_DETECTED"),
+                );
+                // NEVER emit Set-Cookie: Max-Age=0 and NEVER trigger Reuse Detection on cookie tossing!
+                return Err(HubError::new(
+                    "COOKIE_TOSSING_DETECTED",
+                    "Duplicate refresh cookies detected and rejected",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+
+            let spec = CookieTransportSpec {
+                canonical_origin: &cookie_ctx.canonical_origin,
+                scheme: cookie_ctx.scheme,
+                listen_port: cookie_ctx.listen_port,
+                expected_cookie_name: &cookie_ctx.expected_cookie_name,
+            };
+            let body_rt = obj
+                .get("refreshToken")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let hdr_account_id = header_str(&headers, "x-hub-account-id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let hdr_device_id = header_str(&headers, "x-hub-device-id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let body_device_id = obj
+                .get("deviceId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let expected_fp = obj
+                .get("publicKeyFingerprint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let csrf_hdr = single_header_str(&headers, "x-hub-csrf-token");
+            let idem_key = header_str(&headers, "idempotency-key")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // Steps 5–11 inside HubEngine
+            match state.hub.refresh_cookie_session(
+                spec,
+                &cookie_scan,
+                body_rt,
+                hdr_account_id,
+                hdr_device_id,
+                body_device_id,
+                expected_fp,
+                csrf_hdr,
+                idem_key,
+            ) {
+                Ok(session) => {
+                    let hs = state.hub.handshake_info();
+                    let mut resp = json!({
+                        "ok": true,
+                        "cookieRefreshActive": true,
+                        "csrfToken": session.csrf_token,
+                        "device": session.issued.device,
+                        "accessToken": session.issued.access_token,
+                        "signingKeyBase64Url": session.issued.signing_key_base64_url,
+                        "credential": session.issued.credential,
+                        "hubId": hs.hub_id,
+                        "protocolVersion": hs.protocol_version,
+                        "minClientVersion": hs.min_client_version,
+                        "serverTimeMs": hs.server_time_ms,
+                        "wsPath": hs.ws_path,
+                        "handshake": hs
+                    });
+                    filter_signing_key(&headers, &session.issued.device.scopes, &mut resp);
+                    if let Some(u) = session.user {
+                        resp["user"] = json!(u);
+                    }
+                    let mut http_resp = json_ok(StatusCode::OK, resp);
+                    if let Ok(hv) = HeaderValue::from_str(&session.set_cookie_header) {
+                        http_resp.headers_mut().append(header::SET_COOKIE, hv);
+                    }
+                    Ok(http_resp)
+                }
+                Err(cookie_err) => Ok(cookie_err
+                    .error
+                    .into_response_with_set_cookie(cookie_err.clear_cookie_header.as_deref())),
+            }
+        }
+        Some(_) => Err(HubError::invalid_input(
+            "Unsupported refreshTransport (expected json | cookie)",
+        )),
     }
-    Ok(json_ok(StatusCode::OK, resp))
 }
 
 async fn handle_auth_me(
@@ -957,15 +1472,63 @@ async fn handle_auth_delete_device(
 }
 
 async fn handle_auth_logout(
+    listen_port_ext: Option<axum::Extension<LocalListenPort>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> HubResult<Response> {
+    let scheme = resolve_auth_scheme(&state.hub, &headers, peer.ip(), "/api/hub/v1/auth/logout")?;
     let (current, _) = auth_device(&state.hub, &headers, "sync:read")?;
     state.hub.verify_auth_replay(
         &format!("auth-dev:{}", current.device_id),
         header_str(&headers, "x-hub-timestamp"),
         header_str(&headers, "x-hub-nonce"),
     )?;
+
+    let transport = state
+        .hub
+        .get_device_refresh_transport(&current.tenant_id, &current.device_id);
+    if transport == RefreshTransport::Cookie {
+        let cookie_ctx = validate_cookie_route_context(
+            &state.hub,
+            &headers,
+            scheme,
+            listen_port_ext.map(|e| e.0),
+            "/api/hub/v1/auth/logout",
+        )?;
+        state.hub.verify_cookie_logout_csrf(
+            &current.tenant_id,
+            &current.device_id,
+            header_str(&headers, "x-hub-account-id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            header_str(&headers, "x-hub-device-id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            single_header_str(&headers, "x-hub-csrf-token"),
+            &cookie_ctx.canonical_origin,
+        )?;
+        let revoked = state.hub.revoke_device(
+            &current.owner_id,
+            &current.device_id,
+            &current.device_id,
+            &current.tenant_id,
+            false,
+        )?;
+        let clear_hdr = build_clear_refresh_cookie_header(
+            &cookie_ctx.expected_cookie_name,
+            cookie_ctx.scheme,
+        );
+        let mut resp = json_ok(
+            StatusCode::OK,
+            json!({ "ok": true, "loggedOut": true, "device": revoked }),
+        );
+        if let Ok(hv) = HeaderValue::from_str(&clear_hdr) {
+            resp.headers_mut().append(header::SET_COOKIE, hv);
+        }
+        return Ok(resp);
+    }
+
     let revoked = state.hub.revoke_device(
         &current.owner_id,
         &current.device_id,
@@ -1038,33 +1601,91 @@ async fn handle_pairing_issue(
 }
 
 async fn handle_pairing_complete(
+    listen_port_ext: Option<axum::Extension<LocalListenPort>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
-    state.hub.verify_auth_replay(
-        "pairing:complete",
-        header_str(&headers, "x-hub-timestamp"),
-        header_str(&headers, "x-hub-nonce"),
-    )?;
+    let scheme =
+        resolve_auth_scheme(&state.hub, &headers, peer.ip(), "/api/hub/v1/pairing/complete")?;
     let obj = parse_json_object(body)?;
+    let requested_transport = obj.get("refreshTransport").and_then(|v| v.as_str());
     let scopes = obj
         .get("requestedScopes")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
-    let issued = state.hub.complete_pairing(
-        obj.get("pairingToken")
-            .and_then(|v| v.as_str())
-            .unwrap_or(""),
-        obj.get("deviceName").and_then(|v| v.as_str()).unwrap_or(""),
-        obj.get("platform").and_then(|v| v.as_str()),
-        obj.get("peerId").and_then(|v| v.as_str()),
-        scopes,
-    )?;
-    let mut val = serde_json::to_value(&issued).unwrap();
-    filter_signing_key(&headers, &issued.device.scopes, &mut val);
-    val["ok"] = json!(true);
-    Ok(json_ok(StatusCode::CREATED, val))
+
+    match requested_transport {
+        Some("cookie") => {
+            let cookie_ctx = validate_cookie_route_context(
+                &state.hub,
+                &headers,
+                scheme,
+                listen_port_ext.map(|e| e.0),
+                "/api/hub/v1/pairing/complete",
+            )?;
+            state.hub.verify_auth_replay(
+                "pairing:complete",
+                header_str(&headers, "x-hub-timestamp"),
+                header_str(&headers, "x-hub-nonce"),
+            )?;
+            let spec = CookieTransportSpec {
+                canonical_origin: &cookie_ctx.canonical_origin,
+                scheme: cookie_ctx.scheme,
+                listen_port: cookie_ctx.listen_port,
+                expected_cookie_name: &cookie_ctx.expected_cookie_name,
+            };
+            let session = state.hub.complete_pairing_cookie(
+                obj.get("pairingToken")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                obj.get("deviceName").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("platform").and_then(|v| v.as_str()),
+                obj.get("peerId").and_then(|v| v.as_str()),
+                scopes,
+                spec,
+            )?;
+            let mut val = json!({
+                "ok": true,
+                "cookieRefreshActive": true,
+                "csrfToken": session.csrf_token,
+                "device": session.issued.device,
+                "accessToken": session.issued.access_token,
+                "signingKeyBase64Url": session.issued.signing_key_base64_url,
+                "credential": session.issued.credential
+            });
+            filter_signing_key(&headers, &session.issued.device.scopes, &mut val);
+            let mut resp = json_ok(StatusCode::CREATED, val);
+            if let Ok(hv) = HeaderValue::from_str(&session.set_cookie_header) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+            Ok(resp)
+        }
+        None | Some("json") => {
+            state.hub.verify_auth_replay(
+                "pairing:complete",
+                header_str(&headers, "x-hub-timestamp"),
+                header_str(&headers, "x-hub-nonce"),
+            )?;
+            let issued = state.hub.complete_pairing(
+                obj.get("pairingToken")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+                obj.get("deviceName").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("platform").and_then(|v| v.as_str()),
+                obj.get("peerId").and_then(|v| v.as_str()),
+                scopes,
+            )?;
+            let mut val = serde_json::to_value(&issued).unwrap();
+            filter_signing_key(&headers, &issued.device.scopes, &mut val);
+            val["ok"] = json!(true);
+            Ok(json_ok(StatusCode::CREATED, val))
+        }
+        Some(_) => Err(HubError::invalid_input(
+            "Unsupported refreshTransport (expected json | cookie)",
+        )),
+    }
 }
 
 async fn handle_session_refresh(
@@ -1072,12 +1693,47 @@ async fn handle_session_refresh(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
+    let cookie_scan = scan_cookie_headers(&headers, None)?;
+    let obj = parse_json_object(body)?;
+    if cookie_scan.has_any_botark_rt {
+        if obj.get("refreshTransport").and_then(|v| v.as_str()) == Some("json") {
+            state.hub.record_security_audit(
+                "auth.failed",
+                "deny",
+                None,
+                None,
+                obj.get("deviceId").and_then(|v| v.as_str()),
+                Some("device"),
+                obj.get("deviceId").and_then(|v| v.as_str()),
+                Some("DOWNGRADE_FORBIDDEN"),
+            );
+            return Err(HubError::new(
+                "DOWNGRADE_FORBIDDEN",
+                "Cookie-bound sessions cannot downgrade to JSON refresh",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        state.hub.record_security_audit(
+            "auth.failed",
+            "deny",
+            None,
+            None,
+            None,
+            Some("http"),
+            Some("/api/hub/v1/sessions/refresh"),
+            Some("COOKIE_NOT_ALLOWED_ON_ROUTE"),
+        );
+        return Err(HubError::new(
+            "COOKIE_NOT_ALLOWED_ON_ROUTE",
+            "Refresh cookie is forbidden on /api/hub/v1/sessions/refresh",
+            StatusCode::FORBIDDEN,
+        ));
+    }
     state.hub.verify_auth_replay(
         "session:refresh",
         header_str(&headers, "x-hub-timestamp"),
         header_str(&headers, "x-hub-nonce"),
     )?;
-    let obj = parse_json_object(body)?;
     let (_, refreshed) = state.hub.refresh_device_session(
         obj.get("refreshToken").and_then(|v| v.as_str()).unwrap_or(""),
         obj.get("deviceId").and_then(|v| v.as_str()),
@@ -1122,6 +1778,27 @@ async fn handle_ws_upgrade(
     Query(q): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> HubResult<Response> {
+    // Belt-and-suspenders: reject any BotArk refresh cookie on WS upgrade (unrelated cookies ignored)
+    if headers.contains_key(header::COOKIE) {
+        let cookie_scan = scan_cookie_headers(&headers, None)?;
+        if cookie_scan.has_any_botark_rt {
+            state.hub.record_security_audit(
+                "auth.failed",
+                "deny",
+                None,
+                None,
+                None,
+                Some("stream"),
+                Some("/api/hub/v1/ws"),
+                Some("COOKIE_NOT_ALLOWED_ON_ROUTE"),
+            );
+            return Err(HubError::new(
+                "COOKIE_NOT_ALLOWED_ON_ROUTE",
+                "Refresh cookie is forbidden on WebSocket upgrade",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+    }
     let (device, ctx, selected_protocol) = authenticate_ws_headers(&state.hub, &headers)?;
     let initial_conv = q
         .get("conversationId")

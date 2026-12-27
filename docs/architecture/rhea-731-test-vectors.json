@@ -1,0 +1,1012 @@
+{
+  "schemaVersion": "rhea-731-test-vectors/v1",
+  "contractId": "rhea-731-multimodal-collab-contract/v1",
+  "architectureMode": "rust_first",
+  "contractDoc": "docs/architecture/rhea-731-multimodal-friend-collab-contract.md",
+  "fixturesManifest": "docs/architecture/fixtures/rhea-731/manifest.json",
+  "baselineCommit": "36464e8",
+  "liveDeployBaseline": "9d90991",
+  "generatedFor": [
+    "RHEA-731",
+    "RHEA-733",
+    "RHEA-735",
+    "RHEA-734"
+  ],
+  "fixtures": {
+    "bicolorPng": {
+      "path": "docs/architecture/fixtures/rhea-731/bicolor-red-blue-64x32.png",
+      "mimeType": "image/png",
+      "sizeBytes": 112,
+      "width": 64,
+      "height": 32,
+      "sha256": "83f20a60df6384d38b71f39824dcb661c3239eb861ac3bd328e6bc80ecb81365"
+    },
+    "geometricPng": {
+      "path": "docs/architecture/fixtures/rhea-731/geometric-shapes-96x64.png",
+      "mimeType": "image/png",
+      "sizeBytes": 250,
+      "width": 96,
+      "height": 64,
+      "sha256": "0ce6d61ce0c9ac2a9c4753bf8702710ed3ac5ca8db1c39fce59533c1ad1997f2"
+    },
+    "syntheticPdf": {
+      "path": "docs/architecture/fixtures/rhea-731/synthetic-doc-rhea-731.pdf",
+      "mimeType": "application/pdf",
+      "sizeBytes": 726,
+      "sha256": "db157531e121412750ae87e1bebcfacc527d3e65d8f580192ace1508c7904262"
+    },
+    "syntheticTxt": {
+      "path": "docs/architecture/fixtures/rhea-731/synthetic-note-rhea-731.txt",
+      "mimeType": "text/plain",
+      "sizeBytes": 134,
+      "sha256": "b1ca2a41093591a9a02f1671fb99a448b6b5b15ad9f878a55eb906dcbca23f13"
+    }
+  },
+  "canonicalAlgorithms": {
+    "mediaSelectionFingerprint": {
+      "domainTag": "botark.collab_media_sel.v1",
+      "serialization": "RFC 8259 compact JSON array: [domainTag, sortedUniqueAttachmentIds, sortedUniqueArtifactIds]",
+      "hash": "SHA-256 lowercase 64-char hex"
+    },
+    "payloadHash": {
+      "v1TextOnlyCompat": {
+        "condition": "authorizedAttachmentIds is empty after trim+dedup",
+        "domainTag": "botark.collab_payload.v1",
+        "serialization": "RFC 8259 compact JSON array: [domainTag, trimmedCoreQuestion, sortedUniqueExcerptIds, sortedUniqueArtifactIds]"
+      },
+      "v2Multimodal": {
+        "condition": "authorizedAttachmentIds is non-empty after trim+dedup",
+        "domainTag": "botark.collab_payload.v2",
+        "serialization": "RFC 8259 compact JSON array: [domainTag, trimmedCoreQuestion, sortedUniqueExcerptIds, sortedUniqueArtifactIds, sortedUniqueAttachmentIds]"
+      },
+      "hash": "SHA-256 lowercase 64-char hex"
+    },
+    "dedupKey": {
+      "domainTag": "botark.collab_dedup.v1",
+      "serialization": "RFC 8259 compact JSON array of length 8: [domainTag, tenantId, sourceConversationId, sourceMessageId, callerRouteKey, targetRouteKey, topicKey, effectiveIdempotencyKey]",
+      "effectiveIdempotencyKeyRules": [
+        "When caller supplies explicit Idempotency-Key: keep explicit key so payload mutations hit 409 IDEMPOTENCY_CONFLICT.",
+        "When auto-derived from sourceMessageId and both authorizedAttachmentIds and authorizedArtifactIds are empty: event_msg:<sourceMessageId>.",
+        "When auto-derived from sourceMessageId and media refs are non-empty: event_msg:<sourceMessageId>:m:<first16(mediaSelectionFingerprint)>."
+      ],
+      "hash": "SHA-256 lowercase 64-char hex"
+    },
+    "attachmentAad": {
+      "format": "<tenantId>|<conversationId>|<attachmentId>"
+    },
+    "relayAttachmentGrantBinding": {
+      "domainTag": "botark.relay_att_grant.v1",
+      "serialization": "RFC 8259 compact JSON array of length 7: [domainTag, tenantId, deviceId, nodeId, leaseId, runId, attachmentId]",
+      "hash": "SHA-256 lowercase 64-char hex"
+    }
+  },
+  "mediaSelectionFingerprintVectors": [
+    {
+      "id": "media_sel_empty",
+      "input": {
+        "authorizedAttachmentIds": [],
+        "authorizedArtifactIds": []
+      },
+      "canonicalPreimage": "[\"botark.collab_media_sel.v1\",[],[]]",
+      "expectedSha256": "cf27c6b6cd47f8ec472a34b631591328e2ac9e4cda717c026e6f16f2429f7775"
+    },
+    {
+      "id": "media_sel_single_img",
+      "input": {
+        "authorizedAttachmentIds": ["att_1111111111111111"],
+        "authorizedArtifactIds": []
+      },
+      "canonicalPreimage": "[\"botark.collab_media_sel.v1\",[\"att_1111111111111111\"],[]]",
+      "expectedSha256": "dad5504fb510de0487cb8b58f101b71364b3a5f42b4b9d31e77680fa4b9e5c00"
+    },
+    {
+      "id": "media_sel_multi_reordered_dedup",
+      "description": "Unsorted and duplicated attachment IDs canonicalize to the exact same fingerprint",
+      "input": {
+        "authorizedAttachmentIds": [
+          " att_2222222222222222 ",
+          "att_1111111111111111",
+          "att_2222222222222222"
+        ],
+        "authorizedArtifactIds": []
+      },
+      "canonicalPreimage": "[\"botark.collab_media_sel.v1\",[\"att_1111111111111111\",\"att_2222222222222222\"],[]]",
+      "expectedSha256": "a00f7cc1b9e50f8ca8c4c70e7219b45b3791cfe57f5665004319fdf1b199ea6b"
+    },
+    {
+      "id": "media_sel_mixed_att_art",
+      "input": {
+        "authorizedAttachmentIds": ["att_3333333333333333", "att_1111111111111111"],
+        "authorizedArtifactIds": ["art_aaaaaaaaaaaaaaaa"]
+      },
+      "canonicalPreimage": "[\"botark.collab_media_sel.v1\",[\"att_1111111111111111\",\"att_3333333333333333\"],[\"art_aaaaaaaaaaaaaaaa\"]]",
+      "expectedSha256": "2658bf6cd186a0a1db191f95a8c1dad3179eac5ce57d5117a659d4715149d28d"
+    }
+  ],
+  "payloadHashVectors": [
+    {
+      "id": "payload_v1_text_only",
+      "description": "Text-only request preserves RHEA-680 v1 payload hash",
+      "input": {
+        "coreQuestion": "Analyze this image",
+        "authorizedExcerptIds": [],
+        "authorizedArtifactIds": [],
+        "authorizedAttachmentIds": []
+      },
+      "expectedVersion": "v1",
+      "canonicalPreimage": "[\"botark.collab_payload.v1\",\"Analyze this image\",[],[]]",
+      "expectedSha256": "938cb265c209a9aa5189d306849b51c1ea6b461a4f0e335173802806c3d4e1ef"
+    },
+    {
+      "id": "payload_v2_single_img",
+      "description": "Same coreQuestion with one attachment switches to v2 so text-only cache can never collide",
+      "input": {
+        "coreQuestion": "Analyze this image",
+        "authorizedExcerptIds": [],
+        "authorizedArtifactIds": [],
+        "authorizedAttachmentIds": ["att_1111111111111111"]
+      },
+      "expectedVersion": "v2",
+      "canonicalPreimage": "[\"botark.collab_payload.v2\",\"Analyze this image\",[],[],[\"att_1111111111111111\"]]",
+      "expectedSha256": "4c935fcd4dfea946a8672e887b06d1219f12049d2309c42b0fd89d579763b5b7"
+    },
+    {
+      "id": "payload_v2_multi_img_reordered",
+      "description": "Reordered attachment IDs with excerpt and artifact produce deterministic v2 digest",
+      "input": {
+        "coreQuestion": " Compare both images ",
+        "authorizedExcerptIds": ["msg_001"],
+        "authorizedArtifactIds": ["art_aaaaaaaaaaaaaaaa"],
+        "authorizedAttachmentIds": ["att_2222222222222222", "att_1111111111111111"]
+      },
+      "expectedVersion": "v2",
+      "canonicalPreimage": "[\"botark.collab_payload.v2\",\"Compare both images\",[\"msg_001\"],[\"art_aaaaaaaaaaaaaaaa\"],[\"att_1111111111111111\",\"att_2222222222222222\"]]",
+      "expectedSha256": "dd8f9f6fd11f09e8e2180a6ee9e8b41e6d11f015f4c036390036005e077afa4a"
+    }
+  ],
+  "dedupKeyVectors": [
+    {
+      "id": "dedup_explicit_key",
+      "description": "Explicit Idempotency-Key maps to stable dedupKey; differing payloadHash triggers 409 IDEMPOTENCY_CONFLICT",
+      "input": {
+        "tenantId": "tenant_qa",
+        "sourceConversationId": "conv_dm_01",
+        "sourceMessageId": "msg_100",
+        "callerRouteKey": "hub_qa::gemini::acct_a::bot_a",
+        "targetRouteKey": "hub_qa::gemini::acct_a::bot_b",
+        "topicKey": "default",
+        "idempotencyKey": "idem_req_001",
+        "isAutoDerived": false,
+        "authorizedAttachmentIds": ["att_1111111111111111"],
+        "authorizedArtifactIds": []
+      },
+      "effectiveIdempotencyKey": "idem_req_001",
+      "canonicalPreimage": "[\"botark.collab_dedup.v1\",\"tenant_qa\",\"conv_dm_01\",\"msg_100\",\"hub_qa::gemini::acct_a::bot_a\",\"hub_qa::gemini::acct_a::bot_b\",\"default\",\"idem_req_001\"]",
+      "expectedSha256": "4f8a5f8280796b2aa2257673a60c5c009c94bb9f322962f23128da8d244304d8"
+    },
+    {
+      "id": "dedup_auto_text_only",
+      "description": "Auto-derived event key for text-only message",
+      "input": {
+        "tenantId": "tenant_qa",
+        "sourceConversationId": "conv_dm_01",
+        "sourceMessageId": "msg_100",
+        "callerRouteKey": "hub_qa::gemini::acct_a::bot_a",
+        "targetRouteKey": "hub_qa::gemini::acct_a::bot_b",
+        "topicKey": "default",
+        "idempotencyKey": null,
+        "isAutoDerived": true,
+        "authorizedAttachmentIds": [],
+        "authorizedArtifactIds": []
+      },
+      "effectiveIdempotencyKey": "event_msg:msg_100",
+      "canonicalPreimage": "[\"botark.collab_dedup.v1\",\"tenant_qa\",\"conv_dm_01\",\"msg_100\",\"hub_qa::gemini::acct_a::bot_a\",\"hub_qa::gemini::acct_a::bot_b\",\"default\",\"event_msg:msg_100\"]",
+      "expectedSha256": "dbf4d3baf1a5456a71110e700b3cbcef627a1d25829422e8d440a1d11ceea60b"
+    },
+    {
+      "id": "dedup_auto_single_img",
+      "description": "Auto-derived event key for same message with one image appends mediaSelectionFingerprint[:16]",
+      "input": {
+        "tenantId": "tenant_qa",
+        "sourceConversationId": "conv_dm_01",
+        "sourceMessageId": "msg_100",
+        "callerRouteKey": "hub_qa::gemini::acct_a::bot_a",
+        "targetRouteKey": "hub_qa::gemini::acct_a::bot_b",
+        "topicKey": "default",
+        "idempotencyKey": null,
+        "isAutoDerived": true,
+        "authorizedAttachmentIds": ["att_1111111111111111"],
+        "authorizedArtifactIds": []
+      },
+      "effectiveIdempotencyKey": "event_msg:msg_100:m:dad5504fb510de04",
+      "canonicalPreimage": "[\"botark.collab_dedup.v1\",\"tenant_qa\",\"conv_dm_01\",\"msg_100\",\"hub_qa::gemini::acct_a::bot_a\",\"hub_qa::gemini::acct_a::bot_b\",\"default\",\"event_msg:msg_100:m:dad5504fb510de04\"]",
+      "expectedSha256": "2f3d5812745d45749d5fccb638c26882d7173630a9c3ae8bd44418838eae01f1"
+    }
+  ],
+  "storageAndRelayGrantVectors": [
+    {
+      "id": "aad_and_relay_grant_binding_v1",
+      "input": {
+        "tenantId": "tenant_qa",
+        "conversationId": "conv_dm_01",
+        "deviceId": "dev_desktop_01",
+        "nodeId": "node_mac_01",
+        "leaseId": "njl_01960000-0000-7000-8000-000000000001",
+        "runId": "fcr_01960000-0000-7000-8000-000000000010",
+        "attachmentId": "att_1111111111111111"
+      },
+      "expectedAttachmentAad": "tenant_qa|conv_dm_01|att_1111111111111111",
+      "relayGrantCanonicalPreimage": "[\"botark.relay_att_grant.v1\",\"tenant_qa\",\"dev_desktop_01\",\"node_mac_01\",\"njl_01960000-0000-7000-8000-000000000001\",\"fcr_01960000-0000-7000-8000-000000000010\",\"att_1111111111111111\"]",
+      "expectedRelayGrantBindingSha256": "ccfff88822e95c143c72c40f7a6820d9362d578e12e19dccfd710851ecae69a6"
+    }
+  ],
+  "positiveFlowVectors": [
+    {
+      "id": "pos_01_dm_text_single_image_pretrigger",
+      "category": "text_plus_single_image",
+      "conversationKind": "dm",
+      "triggerMode": "natural_language_pretrigger",
+      "targetProvider": "gemini",
+      "fixtureRefs": ["bicolorPng"],
+      "request": {
+        "endpoint": "POST /api/hub/v1/connector-runs",
+        "prompt": "请去问一下 Gemini B 这张图的左右两侧分别是什么颜色，不要提前告诉它颜色",
+        "messageId": "msg_dm_img_1",
+        "explicitAttachmentIds": null
+      },
+      "expected": {
+        "httpStatus": 200,
+        "runState": "completed",
+        "mediaDeliveryStatus": "forwarded",
+        "forwardedAttachmentCount": 1,
+        "upstreamEncoding": "gemini_inlineData_raw_bytes",
+        "botAParaphraseSubstituted": false,
+        "zeroCopyBlobReused": true,
+        "blobCountDelta": 0,
+        "wsPayloadHasBinaryBytes": false,
+        "uiPreviewBadge": "含 1 个附件"
+      }
+    },
+    {
+      "id": "pos_02_dm_loopback_directive_and_synthesis_keeps_media",
+      "category": "autonomous_loopback_synthesis",
+      "conversationKind": "dm",
+      "triggerMode": "botark_friend_dm_loopback",
+      "targetProvider": "gemini",
+      "fixtureRefs": ["bicolorPng"],
+      "request": {
+        "endpoint": "POST /api/hub/v1/connector-runs",
+        "prompt": "帮我分析一下这张图，必要时请教朋友",
+        "messageId": "msg_dm_loopback_1",
+        "botADirective": "[[BOTARK_FRIEND_DM]] targets=[Gemini B] question=\"请识别此图左右颜色\""
+      },
+      "expected": {
+        "httpStatus": 200,
+        "runState": "completed",
+        "mediaDeliveryStatus": "forwarded",
+        "forwardedAttachmentCount": 1,
+        "botASynthesisUsesMultimodal": true,
+        "loopbackSingleHopEnforced": true,
+        "zeroCopyBlobReused": true,
+        "blobCountDelta": 0
+      }
+    },
+    {
+      "id": "pos_03_single_message_multi_image_order_preserved",
+      "category": "multi_image_single_message",
+      "conversationKind": "dm",
+      "triggerMode": "explicit_target_routes",
+      "targetProvider": "gemini",
+      "fixtureRefs": ["bicolorPng", "geometricPng"],
+      "request": {
+        "endpoint": "POST /api/hub/v1/delegations/autonomous-friend-dm",
+        "userPrompt": "请分别说明两张图中的颜色和几何图形",
+        "sourceMessageId": "msg_dm_multi_1",
+        "authorizedAttachmentIds": ["att_1111111111111111", "att_2222222222222222"]
+      },
+      "expected": {
+        "httpStatus": 201,
+        "runState": "completed",
+        "mediaDeliveryStatus": "forwarded",
+        "forwardedAttachmentCount": 2,
+        "orderPreservedInUpstreamParts": true,
+        "zeroCopyBlobReused": true,
+        "blobCountDelta": 0,
+        "uiPreviewBadge": "含 2 个附件"
+      }
+    },
+    {
+      "id": "pos_04_pdf_to_gemini_inline_data",
+      "category": "pdf_multimodal",
+      "conversationKind": "dm",
+      "triggerMode": "natural_language_pretrigger",
+      "targetProvider": "gemini",
+      "fixtureRefs": ["syntheticPdf"],
+      "request": {
+        "endpoint": "POST /api/hub/v1/connector-runs",
+        "prompt": "让 Gemini B 读取这份 PDF 里的验证标记文本",
+        "messageId": "msg_dm_pdf_1"
+      },
+      "expected": {
+        "httpStatus": 200,
+        "runState": "completed",
+        "mediaDeliveryStatus": "forwarded",
+        "forwardedAttachmentCount": 1,
+        "upstreamMimeType": "application/pdf",
+        "expectedExtractedTokens": ["BOTARK-RHEA-731-PDF-SYNTHETIC", "RHEA-731-ALPHA-42"],
+        "blobCountDelta": 0
+      }
+    },
+    {
+      "id": "pos_05_utf8_text_and_image_to_openai_compat_hermes_qwen_doubao",
+      "category": "openai_compat_image_and_text",
+      "conversationKind": "dm",
+      "triggerMode": "explicit_target_routes",
+      "targetProviders": ["qwen", "doubao", "hermes"],
+      "fixtureRefs": ["bicolorPng", "syntheticTxt"],
+      "request": {
+        "endpoint": "POST /api/hub/v1/delegations/autonomous-friend-dm",
+        "userPrompt": "结合图片和文本里的 verificationToken 回答",
+        "sourceMessageId": "msg_dm_oai_1",
+        "authorizedAttachmentIds": ["att_1111111111111111", "att_4444444444444444"]
+      },
+      "expected": {
+        "httpStatus": 201,
+        "runState": "completed",
+        "mediaDeliveryStatus": "forwarded",
+        "forwardedAttachmentCount": 2,
+        "upstreamEncoding": "openai_content_array_image_url_and_utf8_text",
+        "hermesPreservesCollabProviderSessionId": true,
+        "blobCountDelta": 0
+      }
+    },
+    {
+      "id": "pos_06_group_chat_explicit_at_and_speaker_boundary",
+      "category": "group_chat_explicit_at",
+      "conversationKind": "group",
+      "triggerMode": "explicit_at_mention",
+      "targetProvider": "gemini",
+      "fixtureRefs": ["geometricPng"],
+      "request": {
+        "endpoint": "POST /api/hub/v1/connector-runs",
+        "prompt": "@GeminiB 请分析这张几何图里有什么形状",
+        "messageId": "msg_grp_10"
+      },
+      "expected": {
+        "httpStatus": 200,
+        "runState": "completed",
+        "mediaDeliveryStatus": "forwarded",
+        "forwardedAttachmentCount": 1,
+        "historicalGroupAttachmentsExcluded": true,
+        "speakerRoleBoundaryPreserved": true,
+        "blobCountDelta": 0
+      }
+    },
+    {
+      "id": "pos_07_generated_output_artifact_safe_return",
+      "category": "generated_artifact_return",
+      "conversationKind": "dm",
+      "triggerMode": "natural_language_pretrigger",
+      "targetProvider": "gemini",
+      "fixtureRefs": ["bicolorPng"],
+      "upstreamSimulatedOutput": {
+        "text": "已根据要求生成合成示例图。",
+        "inlineDataParts": [
+          {
+            "mimeType": "image/png",
+            "fixtureRef": "geometricPng"
+          }
+        ]
+      },
+      "expected": {
+        "httpStatus": 200,
+        "runState": "completed",
+        "mediaDeliveryStatus": "forwarded",
+        "forwardedAttachmentCount": 1,
+        "outputArtifactCount": 1,
+        "outputArtifactEncryptedWithAad": true,
+        "outputArtifactMagicAndSha256Verified": true,
+        "outputArtifactBoundToSourceConversationAcl": true,
+        "wsEventContainsCountsOnly": true,
+        "wsEventContainsBase64": false,
+        "botASynthesisReceivesOutputArtifactRef": true,
+        "uiPreviewBadge": "含 1 个附件 · 回传 1 个产物"
+      }
+    },
+    {
+      "id": "pos_08_consecutive_reuse_zero_blob_duplication",
+      "category": "zero_copy_blob_reuse",
+      "conversationKind": "dm",
+      "triggerMode": "explicit_target_routes",
+      "targetProvider": "gemini",
+      "fixtureRefs": ["bicolorPng"],
+      "steps": [
+        "Upload bicolor-red-blue-64x32.png once -> list_attachment_blob_ids count = N0 + 1",
+        "Execute collab run #1 with idem_reuse_1 referencing att_1111111111111111",
+        "Execute collab run #2 with idem_reuse_2 referencing att_1111111111111111",
+        "Execute collab run #3 with idem_reuse_3 referencing att_1111111111111111"
+      ],
+      "expected": {
+        "allRunsCompleted": true,
+        "finalBlobCountEquals": "N0 + 1",
+        "blobCountDeltaAcross3CollabRuns": 0,
+        "allAuditsHaveZeroCopyBlobReusedTrue": true
+      }
+    },
+    {
+      "id": "pos_09_local_relay_authorized_media_grant_and_outbound_artifact",
+      "category": "local_relay_authorized_media",
+      "conversationKind": "dm",
+      "triggerMode": "explicit_target_routes",
+      "targetProvider": "meta-muse",
+      "fixtureRefs": ["bicolorPng"],
+      "nodeDeclaration": {
+        "nodeId": "node_mac_01",
+        "status": "online",
+        "relayMediaCapabilities": {
+          "version": 1,
+          "supportsInboundAttachments": true,
+          "allowedInboundMimes": ["image/png", "image/jpeg"],
+          "maxInboundBytesPerFile": 10485760,
+          "maxInboundFilesPerRun": 4,
+          "supportsOutboundArtifacts": true,
+          "allowedOutboundMimes": ["image/png"],
+          "maxOutboundBytesPerFile": 10485760,
+          "maxOutboundArtifactsPerRun": 2
+        }
+      },
+      "expected": {
+        "claimPayloadContainsAttachmentGrants": true,
+        "claimPayloadContainsRawBase64": false,
+        "grantMaxFetches": 1,
+        "grantRequiresAuthAndGrantHeaders": true,
+        "fetchReturnsExactSha256AndNoStoreHeader": true,
+        "completeWithAllowedPngArtifactSucceeds": true,
+        "runState": "completed",
+        "mediaDeliveryStatus": "forwarded_scoped_read",
+        "deliveryMode": "scoped_relay_grant",
+        "forwardedAttachmentCount": 1,
+        "outputArtifactCount": 1
+      }
+    },
+    {
+      "id": "pos_10_cancel_inflight_aborts_and_shreds_uncommitted_artifacts",
+      "category": "cancel_inflight",
+      "conversationKind": "dm",
+      "targetProvider": "gemini",
+      "fixtureRefs": ["bicolorPng"],
+      "request": {
+        "endpoint": "POST /api/hub/v1/collab/runs/{runId}/cancel",
+        "reason": "user_stopped"
+      },
+      "expected": {
+        "httpStatus": 200,
+        "runState": "cancelled",
+        "retryable": false,
+        "abortedUpstream": true,
+        "relayGrantsImmediatelyInvalidated": true,
+        "lateOutputArtifactsDiscardedAndShredded": true,
+        "sourceConversationWritebackCount": 0
+      }
+    },
+    {
+      "id": "pos_11_retry_preserves_authorized_attachments_with_live_acl_recheck",
+      "category": "retry_multimodal_run",
+      "conversationKind": "dm",
+      "targetProvider": "gemini",
+      "fixtureRefs": ["bicolorPng"],
+      "priorRun": {
+        "state": "timeout",
+        "errorCode": "UPSTREAM_TIMEOUT",
+        "retryable": true,
+        "authorizedAttachmentIds": ["att_1111111111111111"]
+      },
+      "request": {
+        "endpoint": "POST /api/hub/v1/collab/runs/{runId}/retry",
+        "retryIdempotencyKey": "retry_idem_001"
+      },
+      "expected": {
+        "httpStatus": 200,
+        "newRunCreatedWithRetryOfRunId": true,
+        "liveAclAndNonShreddedRechecked": true,
+        "forwardedAttachmentIds": ["att_1111111111111111"],
+        "forwardedAttachmentCount": 1,
+        "blobCountDelta": 0
+      }
+    },
+    {
+      "id": "pos_12_idempotent_replay_reordered_attachments",
+      "category": "idempotency_reordered_attachments",
+      "conversationKind": "dm",
+      "targetProvider": "gemini",
+      "fixtureRefs": ["bicolorPng", "geometricPng"],
+      "firstRequestAttachmentIds": ["att_1111111111111111", "att_2222222222222222"],
+      "secondRequestAttachmentIds": ["att_2222222222222222", "att_1111111111111111"],
+      "sharedIdempotencyKey": "idem_multi_001",
+      "expected": {
+        "secondHttpStatus": 200,
+        "deduplicated": true,
+        "sameRunIdReturned": true,
+        "upstreamInvokedCount": 1
+      }
+    },
+    {
+      "id": "pos_13_ws_allowlist_and_ui_preview_activity_card_honesty",
+      "category": "preview_activity_card_and_ws_projection",
+      "wsEventType": "collab_run.updated",
+      "allowedNewWsKeys": [
+        "forwardedAttachmentCount",
+        "outputArtifactCount",
+        "mediaDeliveryStatus",
+        "unsupportedMediaReason"
+      ],
+      "frozenMediaDeliveryStatuses": [
+        "none",
+        "forwarded",
+        "forwarded_scoped_read",
+        "unsupported_target",
+        "relay_unsupported",
+        "source_deleted",
+        "denied"
+      ],
+      "frozenMediaDeliveryModes": [
+        "inline_ephemeral",
+        "scoped_relay_grant"
+      ],
+      "uiFourStateMapping": {
+        "directForwarded": ["forwarded"],
+        "scopedOnDemandRead": ["forwarded_scoped_read"],
+        "honestUnsupportedRejection": ["unsupported_target", "relay_unsupported"],
+        "sourceDeletedOrRevoked": ["source_deleted", "denied"]
+      },
+      "forbiddenWsKeys": [
+        "dataBase64",
+        "rawBytes",
+        "attachmentBlob",
+        "authorizationHeader",
+        "localFilePath"
+      ],
+      "expected": {
+        "activeStripShowsExactAttachmentCount": true,
+        "liveRunsCardShowsExactAttachmentAndArtifactCounts": true,
+        "uiDistinguishesFourMediaStates": true,
+        "legacyClientsIgnoreOptionalFieldsSafely": true
+      }
+    },
+    {
+      "id": "pos_14_audio_wav_to_gemini_inline_data",
+      "category": "audio_multimodal",
+      "conversationKind": "dm",
+      "triggerMode": "explicit_target_routes",
+      "targetProvider": "gemini",
+      "input": {
+        "mimeType": "audio/wav",
+        "inHubAllowedAttachmentMimes": true,
+        "inGeminiMimes": true,
+        "authorizedAttachmentIds": ["att_5555555555555555"]
+      },
+      "expected": {
+        "httpStatus": 201,
+        "runState": "completed",
+        "mediaDeliveryStatus": "forwarded",
+        "deliveryMode": "inline_ephemeral",
+        "forwardedAttachmentCount": 1,
+        "upstreamEncoding": "gemini_inlineData_raw_bytes",
+        "upstreamMimeType": "audio/wav",
+        "zeroCopyBlobReused": true,
+        "blobCountDelta": 0
+      }
+    }
+  ],
+  "negativeSecurityAndDegradationVectors": [
+    {
+      "id": "neg_01_revoked_friend_or_connector_denied",
+      "category": "revocation",
+      "input": {
+        "friendshipOrConnectorRevoked": true,
+        "authorizedAttachmentIds": ["att_1111111111111111"]
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "COLLAB_PERMISSION_REVOKED",
+        "mediaDeliveryStatus": "denied",
+        "retryable": false,
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_02_cross_tenant_attachment_isolated",
+      "category": "cross_tenant_isolation",
+      "input": {
+        "callerTenantId": "tenant_qa",
+        "attachmentTenantId": "tenant_other",
+        "authorizedAttachmentIds": ["att_9999999999999999"]
+      },
+      "expected": {
+        "httpStatus": 404,
+        "errorCode": "NOT_FOUND",
+        "auditAction": "attachment.denied",
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_03_cross_account_isolated_attachment_denied",
+      "category": "cross_account_isolation",
+      "input": {
+        "callerAccountId": "acct_a",
+        "attachmentAccountId": "acct_isolated_b",
+        "accountsCanCollaborate": false,
+        "authorizedAttachmentIds": ["att_8888888888888888"]
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "ATTACHMENT_UNAUTHORIZED",
+        "auditReason": "ACCOUNT_ISOLATED",
+        "mediaDeliveryStatus": "denied",
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_04_cross_conversation_attachment_denied",
+      "category": "cross_conversation_isolation",
+      "input": {
+        "sourceConversationId": "conv_dm_01",
+        "attachmentConversationId": "conv_dm_02",
+        "authorizedAttachmentIds": ["att_7777777777777777"]
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "ATTACHMENT_UNAUTHORIZED",
+        "auditAction": "attachment.denied",
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_05_historical_dm_attachment_never_auto_shared",
+      "category": "minimal_sharing_enforcement",
+      "input": {
+        "earlierMessageHasAttachmentId": "att_old_111111111111",
+        "triggerMessageId": "msg_dm_text_only_2",
+        "triggerMessageAttachments": [],
+        "explicitAttachmentIds": null
+      },
+      "expected": {
+        "forwardedAttachmentCount": 0,
+        "forwardedAttachmentIds": [],
+        "earlierAttachmentLeaked": false
+      }
+    },
+    {
+      "id": "neg_06_full_history_forbidden",
+      "category": "full_history_block",
+      "input": {
+        "includesFullHistory": true,
+        "authorizedAttachmentIds": ["att_1111111111111111"]
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "FULL_HISTORY_FORBIDDEN",
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_07_forged_and_path_traversal_attachment_ids",
+      "category": "path_traversal_and_forged_id",
+      "maliciousIds": [
+        "../connectors-vault.json",
+        "att_../../etc/passwd",
+        "att_1111%2e%2e1111",
+        "att_1111\u00001111",
+        "not_a_valid_id"
+      ],
+      "expected": {
+        "httpStatus": 400,
+        "errorCode": "INVALID_ATTACHMENT_ID",
+        "storageAccessed": false,
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_08_shredded_or_deleted_source_attachment_fails_honestly_including_retry",
+      "category": "source_attachment_deleted",
+      "input": {
+        "sourceMessageDeletedOrAttachmentShredded": true,
+        "authorizedAttachmentIds": ["att_1111111111111111"],
+        "isRetry": true
+      },
+      "expected": {
+        "httpStatus": 404,
+        "errorCode": "ATTACHMENT_SHREDDED",
+        "mediaDeliveryStatus": "source_deleted",
+        "retryable": false,
+        "staleCacheReturned": false
+      }
+    },
+    {
+      "id": "neg_09_too_many_attachments_exceeds_10",
+      "category": "capacity_count_limit",
+      "input": {
+        "attachmentCount": 11,
+        "maxAllowed": 10
+      },
+      "expected": {
+        "httpStatus": 400,
+        "errorCode": "TOO_MANY_ATTACHMENTS",
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_10_single_file_exceeds_20mib",
+      "category": "capacity_single_file_size",
+      "input": {
+        "sizeBytes": 20971521,
+        "maxBytesPerFile": 20971520
+      },
+      "expected": {
+        "httpStatus": 413,
+        "errorCode": "ATTACHMENT_TOO_LARGE",
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_11_aggregate_budget_exceeds_32mib_256m_guardrail",
+      "category": "capacity_aggregate_budget",
+      "input": {
+        "fileSizesBytes": [18874368, 18874368],
+        "maxAggregateBytes": 33554432
+      },
+      "expected": {
+        "httpStatus": 413,
+        "errorCode": "COLLAB_ATTACHMENT_BUDGET_EXCEEDED",
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_12_mime_magic_mismatch_and_svg_blocked",
+      "category": "mime_sniffing_and_svg",
+      "cases": [
+        {
+          "declaredMime": "application/pdf",
+          "actualBytesFixture": "bicolorPng",
+          "expectedHttpStatus": 415,
+          "expectedErrorCode": "MIME_MISMATCH"
+        },
+        {
+          "declaredMime": "image/png",
+          "actualBytesText": "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+          "expectedHttpStatus": 415,
+          "expectedErrorCode": "UNSUPPORTED_MEDIA_TYPE"
+        }
+      ]
+    },
+    {
+      "id": "neg_13_isolated_run_attachment_forbidden",
+      "category": "isolated_run_boundary",
+      "input": {
+        "isolatedRun": true,
+        "authorizedAttachmentIds": ["att_1111111111111111"]
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "ISOLATED_RUN_ATTACHMENT_FORBIDDEN",
+        "mediaDeliveryStatus": "denied",
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_14_provider_unsupported_ds_bot_fail_closed",
+      "category": "target_unsupported_provider",
+      "input": {
+        "targetProvider": "ds-bot",
+        "fixtureRefs": ["bicolorPng"]
+      },
+      "expected": {
+        "httpStatus": 403,
+        "allowedErrorCodes": ["TARGET_NO_ISOLATED_SESSION", "PROVIDER_UNSUPPORTED_ATTACHMENT"],
+        "runState": "failed",
+        "retryable": false,
+        "mediaDeliveryStatus": "unsupported_target",
+        "attachmentSilentlyDropped": false,
+        "uiShowsHonestUnsupportedReason": true
+      }
+    },
+    {
+      "id": "neg_15_provider_unsupported_mime_pdf_to_openai_compat",
+      "category": "target_unsupported_mime",
+      "input": {
+        "targetProviders": ["qwen", "doubao", "hermes"],
+        "fixtureRefs": ["syntheticPdf"]
+      },
+      "expected": {
+        "httpStatus": 415,
+        "errorCode": "PROVIDER_UNSUPPORTED_ATTACHMENT",
+        "runState": "failed",
+        "retryable": false,
+        "mediaDeliveryStatus": "unsupported_target",
+        "attachmentSilentlyDropped": false,
+        "botAFallbackTextParaphraseAllowed": false,
+        "uiShowsHonestUnsupportedReason": true
+      }
+    },
+    {
+      "id": "neg_16_local_relay_without_media_capability_denied",
+      "category": "local_relay_media_gate",
+      "input": {
+        "targetProvider": "antigravity",
+        "nodeRelayMediaCapabilities": null,
+        "fixtureRefs": ["bicolorPng"]
+      },
+      "expected": {
+        "httpStatus": 415,
+        "errorCode": "RELAY_MEDIA_CAPABILITY_UNSUPPORTED",
+        "runState": "failed",
+        "retryable": false,
+        "mediaDeliveryStatus": "relay_unsupported",
+        "leaseClaimedWithStrippedAttachments": false,
+        "uiShowsHonestUnsupportedReason": true
+      }
+    },
+    {
+      "id": "neg_17_local_relay_undeclared_outbound_artifact_rejected",
+      "category": "local_relay_outbound_gate",
+      "input": {
+        "targetProvider": "meta-muse",
+        "supportsOutboundArtifacts": false,
+        "completePayloadHasOutputArtifacts": true
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "RELAY_OUTBOUND_ARTIFACT_FORBIDDEN",
+        "artifactPersisted": false,
+        "runMarkedCompleted": false
+      }
+    },
+    {
+      "id": "neg_18_local_relay_grant_replay_expiry_cancel_revocation",
+      "category": "local_relay_grant_lifecycle",
+      "cases": [
+        {
+          "trigger": "second_fetch_exceeds_maxFetches_1",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "RELAY_GRANT_INVALID"
+        },
+        {
+          "trigger": "lease_or_grant_expired",
+          "expectedHttpStatus": 410,
+          "expectedErrorCode": "RELAY_GRANT_EXPIRED"
+        },
+        {
+          "trigger": "run_cancelled_before_fetch",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "RELAY_GRANT_INVALID"
+        },
+        {
+          "trigger": "permission_revoked_before_fetch",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "RELAY_GRANT_INVALID"
+        },
+        {
+          "trigger": "source_attachment_shredded_before_fetch",
+          "expectedHttpStatus": 404,
+          "expectedErrorCode": "ATTACHMENT_SHREDDED"
+        },
+        {
+          "trigger": "token_passed_in_query_string",
+          "expectedHttpStatus": 401,
+          "expectedErrorCode": "URL_TOKEN_FORBIDDEN"
+        }
+      ]
+    },
+    {
+      "id": "neg_19_idempotency_conflict_text_vs_image",
+      "category": "idempotency_conflict_anti_cache_collision",
+      "input": {
+        "sharedIdempotencyKey": "idem_req_001",
+        "firstRunAttachmentIds": [],
+        "secondRunAttachmentIds": ["att_1111111111111111"],
+        "firstPayloadHash": "938cb265c209a9aa5189d306849b51c1ea6b461a4f0e335173802806c3d4e1ef",
+        "secondPayloadHash": "4c935fcd4dfea946a8672e887b06d1219f12049d2309c42b0fd89d579763b5b7"
+      },
+      "expected": {
+        "secondHttpStatus": 409,
+        "errorCode": "IDEMPOTENCY_CONFLICT",
+        "textOnlyRunMisHitReturned": false
+      }
+    },
+    {
+      "id": "neg_20_loopback_directive_attachment_escalation_blocked",
+      "category": "loopback_privilege_escalation",
+      "input": {
+        "turnAuthorizedAttachmentIds": ["att_1111111111111111"],
+        "directiveRequestedAttachmentIds": ["att_1111111111111111", "att_9999999999999999"]
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "ATTACHMENT_UNAUTHORIZED",
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_21_secret_in_text_attachment_blocked",
+      "category": "secret_leak_prevention",
+      "input": {
+        "mimeType": "text/plain",
+        "syntheticSecretPattern": "AIzaSyFakeSyntheticSecretPatternForTest000"
+      },
+      "expected": {
+        "httpStatus": 422,
+        "errorCode": "SECRET_REJECTED",
+        "auditAction": "secret.blocked",
+        "upstreamCalled": false
+      }
+    },
+    {
+      "id": "neg_22_retry_on_unsupported_media_run_rejected",
+      "category": "non_retryable_media_failure",
+      "input": {
+        "priorRunState": "failed",
+        "priorErrorCode": "PROVIDER_UNSUPPORTED_ATTACHMENT",
+        "priorRetryable": false
+      },
+      "expected": {
+        "httpStatus": 409,
+        "errorCode": "RUN_NOT_RETRYABLE"
+      }
+    },
+    {
+      "id": "neg_23_audio_wav_to_openai_compat_unsupported",
+      "category": "target_unsupported_audio_mime",
+      "input": {
+        "targetProviders": ["qwen", "doubao", "hermes"],
+        "mimeType": "audio/wav",
+        "authorizedAttachmentIds": ["att_5555555555555555"]
+      },
+      "expected": {
+        "httpStatus": 415,
+        "errorCode": "PROVIDER_UNSUPPORTED_ATTACHMENT",
+        "runState": "failed",
+        "retryable": false,
+        "mediaDeliveryStatus": "unsupported_target",
+        "attachmentSilentlyDropped": false,
+        "botAFallbackTextParaphraseAllowed": false,
+        "uiShowsHonestUnsupportedReason": true
+      }
+    },
+    {
+      "id": "neg_24_protocol_reserved_office_video_archive_rejected",
+      "category": "protocol_reserved_unallowed_formats",
+      "cases": [
+        {
+          "formatClass": "office_docx",
+          "filename": "synthetic-spec.docx",
+          "declaredMime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "expectedHttpStatus": 415,
+          "expectedErrorCode": "UNSUPPORTED_MEDIA_TYPE",
+          "attachmentSilentlyDropped": false,
+          "fakeSuccessAllowed": false,
+          "uiShowsHonestUnsupportedReason": true
+        },
+        {
+          "formatClass": "video_mp4",
+          "filename": "synthetic-clip.mp4",
+          "declaredMime": "video/mp4",
+          "expectedHttpStatus": 415,
+          "expectedErrorCode": "UNSUPPORTED_MEDIA_TYPE",
+          "attachmentSilentlyDropped": false,
+          "fakeSuccessAllowed": false,
+          "uiShowsHonestUnsupportedReason": true
+        },
+        {
+          "formatClass": "archive_zip",
+          "filename": "synthetic-bundle.zip",
+          "declaredMime": "application/zip",
+          "expectedHttpStatus": 415,
+          "expectedErrorCode": "UNSUPPORTED_MEDIA_TYPE",
+          "attachmentSilentlyDropped": false,
+          "fakeSuccessAllowed": false,
+          "uiShowsHonestUnsupportedReason": true
+        }
+      ]
+    }
+  ]
+}

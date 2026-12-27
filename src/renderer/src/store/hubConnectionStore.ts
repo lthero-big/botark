@@ -1,4 +1,10 @@
-import { createWebAuthTabCoordinator, type WebAuthScope } from '@/lib/webAuthTabCoordinator'
+import {
+  clearPendingRefreshAttempt,
+  createWebAuthTabCoordinator,
+  getOrCreatePendingRefreshAttempt,
+  WebAuthScopeReauthRequiredError,
+  type WebAuthScope
+} from '@/lib/webAuthTabCoordinator'
 import { purgeWebBuildMemory } from '@/lib/webBuildUpdate'
 import { purgeHubComposerMemory } from '@/components/hub-client/hubAttachmentDraft'
 import { create } from 'zustand'
@@ -68,7 +74,12 @@ import {
   fetchHubDelegations,
   fetchHubPromptTemplates,
   fetchWorkspaceContacts,
+  AUTH_COOKIE_REFRESH_CAPABILITY,
   HubClientError,
+  isCrossOriginWebEndpoint,
+  isOrdinaryWebBrowser,
+  isSameOriginEndpoint,
+  isSameOriginWebCookieEligible,
   issueHubWsTicket,
   listHubCloudConnectors,
   loginWithHubUser,
@@ -108,6 +119,7 @@ import {
   type HubRoomRelayState,
   type HubMessageView,
   type HubProjectedEvent,
+  type HubRefreshTransport,
   type WorkspaceOriginMetadata,
   type HubUserProfile,
   type LiveHubWsHandle
@@ -159,6 +171,7 @@ export type ServerConnectionState =
   | 'probing'
   | 'connected'
   | 'offline'
+  | 'reauth_required'
   | 'revoked'
   | 'error'
 
@@ -177,6 +190,10 @@ export interface PairedAccountSession {
   readonly scopes: readonly string[]
   readonly pairedAtMs: number
   readonly authMode?: 'user_password' | 'pairing_token'
+  readonly refreshTransport?: HubRefreshTransport
+  readonly csrfToken?: string
+  readonly authState?: 'active' | 'reauth_required'
+  readonly reauthReason?: string | null
   readonly user?: HubUserProfile | null
 }
 
@@ -481,10 +498,82 @@ function loadPersistedState(): Partial<PersistedHubStateV1> {
   }
 }
 
+function sanitizeProfilesForLocalStorage(
+  profiles: readonly HubServerProfile[]
+): readonly HubServerProfile[] {
+  const desktopSanitized = stripTokensForDesktopLocalStorage(profiles)
+  if (!isOrdinaryWebBrowser()) return desktopSanitized
+  return desktopSanitized.map((profile) => {
+    const crossOrigin = isCrossOriginWebEndpoint(profile.endpointUrl)
+    return {
+      ...profile,
+      accounts: profile.accounts.map((acc) => {
+        if (crossOrigin) {
+          // NV-ISO-03: Cross-origin Web Hub sessions remain strictly pure in-memory.
+          return {
+            ...acc,
+            accessToken: '',
+            refreshToken: '',
+            csrfToken: undefined
+          }
+        }
+        if (acc.refreshTransport === 'cookie') {
+          // RHEA-708 / RHEA-710: Cookie track NEVER writes accessToken or refreshToken to localStorage.
+          return {
+            ...acc,
+            accessToken: '',
+            refreshToken: ''
+          }
+        }
+        return acc
+      })
+    }
+  })
+}
+
+const NON_DESTRUCTIVE_SECURITY_BLOCK_CODES = new Set<string>([
+  'COOKIE_TOSSING_DETECTED',
+  'CSRF_INVALID',
+  'ORIGIN_REQUIRED',
+  'ORIGIN_SCHEME_MISMATCH',
+  'FETCH_METADATA_REQUIRED',
+  'CROSS_SITE_FORBIDDEN',
+  'INVALID_PROXY_HEADER',
+  'COOKIE_NOT_ALLOWED_ON_ROUTE',
+  'DOWNGRADE_FORBIDDEN',
+  'REQUEST_HEADER_FIELDS_TOO_LARGE'
+])
+
+function isNonDestructiveSecurityRejection(err: HubClientError): boolean {
+  if (NON_DESTRUCTIVE_SECURITY_BLOCK_CODES.has(err.code)) return true
+  if (err.status === 400 || err.status === 403 || err.status === 431) return true
+  return false
+}
+
+function isReauthRequiredError(err: HubClientError): boolean {
+  if (err.status === 409 && err.code === 'COOKIE_REFRESH_DISABLED') return true
+  if (err.status === 401 && err.code === 'REFRESH_COOKIE_MISSING') return true
+  if (err.code === 'REFRESH_TOKEN_EXPIRED') return true
+  return false
+}
+
+function isRevokedAuthError(err: HubClientError): boolean {
+  if (isReauthRequiredError(err)) return false
+  if (
+    err.code === 'VAULT_SESSION_UNAVAILABLE' ||
+    err.code === 'SAFE_STORAGE_UNAVAILABLE'
+  ) {
+    return false
+  }
+  if (err.code === 'REPLAY_DETECTED' || err.code === 'DEVICE_REVOKED') return true
+  if (err.status === 401) return true
+  return false
+}
+
 function persistState(state: Pick<HubConnectionStoreState, 'profiles' | 'activeProfileId' | 'activeAccountId' | 'scopedData'>): void {
   if (typeof window === 'undefined' || !window.localStorage) return
   try {
-    const sanitizedProfiles = stripTokensForDesktopLocalStorage(state.profiles)
+    const sanitizedProfiles = sanitizeProfilesForLocalStorage(state.profiles)
     const payload: PersistedHubStateV1 = {
       version: 1,
       profiles: sanitizedProfiles,
@@ -519,6 +608,12 @@ let desktopVaultHydrationPromise: Promise<{
   readonly hydratedCount: number
   readonly error?: string
 }> | null = null
+
+let activeWebAuthCoordinatorResetter: (() => void) | null = null
+
+export function resetWebAuthCoordinatorStateForTest(): void {
+  activeWebAuthCoordinatorResetter?.()
+}
 
 export function resetDesktopVaultHydrationGateForTest(): void {
   desktopVaultHydrated = false
@@ -771,6 +866,8 @@ export interface HubConnectionStoreState {
   readonly reconnectActive: () => Promise<boolean>
   readonly refreshActiveToken: () => Promise<boolean>
   readonly revokeCurrentDevice: () => Promise<boolean>
+  readonly handleReauthRequired: (hubId: string, accountId: string, reason: string) => void
+  readonly clearReauthScopeAndSwitch: (profileId: string, accountId: string) => void
   readonly handleSessionRevoked: (hubId: string, accountId: string, reason: string) => void
   readonly hydrateDesktopVault: () => Promise<{
     readonly ok: boolean
@@ -1037,23 +1134,102 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     })
   }
 
+  const applyPeerReauthRequired = ({ hubId, accountId }: WebAuthScope, reason: string) => {
+    const key = makeHubScopeKey(hubId, accountId)
+    clearPendingRefreshAttempt({ hubId, accountId })
+    if (activeWsScope === key || get().getActiveScopeKey() === key) {
+      teardownActiveWs(true)
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
+    }
+    // Branch 1 (reauth_required): clear in-memory access token & CSRF token ONLY;
+    // strictly preserve scopedData, offlineOutbox, composerDrafts, and readingPositions.
+    set((st) => ({
+      ...(st.getActiveScopeKey() === key
+        ? { wsStatus: 'disconnected' as const, activeBotRunsByConversationId: {} }
+        : {}),
+      profiles: st.profiles.map((p) => {
+        if (p.hubId !== hubId) return p
+        const hasTarget = p.accounts.some((a) => a.accountId === accountId)
+        if (!hasTarget) return p
+        return {
+          ...p,
+          connectionState: 'reauth_required' as const,
+          lastError: `需要重新验证身份（${reason}），本地草稿与离线待发队列已安全保留。`,
+          accounts: p.accounts.map((a) =>
+            a.accountId !== accountId
+              ? a
+              : {
+                  ...a,
+                  accessToken: '',
+                  refreshToken: a.refreshTransport === 'cookie' ? '' : a.refreshToken,
+                  csrfToken: undefined,
+                  authState: 'reauth_required' as const,
+                  reauthReason: reason
+                }
+          )
+        }
+      })
+    }))
+  }
+
   const webAuth = createWebAuthTabCoordinator({
     ...(typeof window === 'undefined' || getDesktopServerProfilesBridge()
-      ? { createChannel: () => null } : {}),
+      ? { createChannel: () => null, enableStorageFallback: false } : {}),
     onScopePurged: purgeMemory,
     onLogout: (event) => forgetPeerScope(event, event.reason),
     onRevoked: (event) => forgetPeerScope(event, event.reason),
+    onReauthRequired: (event) => applyPeerReauthRequired(event, event.reason),
     onRefreshed: (event) => {
       const saved = loadPersistedState().profiles?.find((p) => p.hubId === event.hubId)
-      const rotated = saved?.accounts.find((a) => a.accountId === event.accountId)
-      if (!rotated || rotated.accessToken !== event.accessToken) return
+      const persistedAcct = saved?.accounts.find((a) => a.accountId === event.accountId)
       set((st) => ({
-        profiles: st.profiles.map((p) => p.id !== saved?.id || p.endpointUrl !== saved.endpointUrl
-          ? p : { ...p, accounts: p.accounts.map((a) =>
-            a.accountId === event.accountId && a.deviceId === rotated.deviceId ? rotated : a) })
+        profiles: st.profiles.map((p) => {
+          if (p.hubId !== event.hubId) return p
+          if (saved && (p.id !== saved.id || p.endpointUrl !== saved.endpointUrl)) return p
+          return {
+            ...p,
+            connectionState:
+              p.connectionState === 'offline' || p.connectionState === 'reauth_required'
+                ? 'connected'
+                : p.connectionState,
+            lastError: null,
+            accounts: p.accounts.map((a) => {
+              if (a.accountId !== event.accountId) return a
+              const isCookieTrack =
+                persistedAcct?.refreshTransport === 'cookie' || a.refreshTransport === 'cookie'
+              if (isCookieTrack) {
+                return {
+                  ...a,
+                  ...(persistedAcct
+                    ? {
+                        deviceId: persistedAcct.deviceId,
+                        sessionId: persistedAcct.sessionId,
+                        deviceKeyFingerprint: persistedAcct.deviceKeyFingerprint,
+                        csrfToken: persistedAcct.csrfToken ?? a.csrfToken,
+                        refreshExpiresAtMs: persistedAcct.refreshExpiresAtMs,
+                        scopes: persistedAcct.scopes,
+                        ...(persistedAcct.user ? { user: persistedAcct.user } : {})
+                      }
+                    : {}),
+                  refreshTransport: 'cookie' as const,
+                  accessToken: event.accessToken,
+                  refreshToken: '',
+                  accessExpiresAtMs: event.accessExpiresAtMs,
+                  authState: 'active' as const,
+                  reauthReason: null
+                }
+              }
+              if (!persistedAcct || persistedAcct.accessToken !== event.accessToken) return a
+              if (a.deviceId !== persistedAcct.deviceId) return a
+              return persistedAcct
+            })
+          }
+        })
       }))
     }
   })
+  activeWebAuthCoordinatorResetter = () => webAuth.clearAllScopeStateForTests()
 
   const updateScopeData = (
     hubId: string,
@@ -1189,9 +1365,37 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         '桌面加密会话暂不可用（请解锁系统钥匙串后重试，或重新登录该服务器）。'
       )
     }
+    // Branch 1 read-only guard: while awaiting explicit user re-auth, never fire outbound requests
+    if (session.authState === 'reauth_required') {
+      const reason = session.reauthReason || 'COOKIE_REFRESH_DISABLED'
+      throw new HubClientError(
+        409,
+        reason,
+        '当前会话需要重新验证身份（草稿与离线待发队列已安全保留）。'
+      )
+    }
     const serverNow = Date.now() + profile.clockOffsetMs
+    // Natural refresh token expiry on Cookie track transitions honestly to Branch 1 (`reauth_required`)
+    if (
+      session.refreshTransport === 'cookie' &&
+      Number.isFinite(session.refreshExpiresAtMs) &&
+      session.refreshExpiresAtMs > 0 &&
+      serverNow >= session.refreshExpiresAtMs
+    ) {
+      if (profile.hubId) {
+        get().handleReauthRequired(profile.hubId, accountId, 'REFRESH_TOKEN_EXPIRED')
+      }
+      throw new HubClientError(
+        401,
+        'REFRESH_TOKEN_EXPIRED',
+        '会话刷新凭证已自然过期，请重新验证身份（草稿与离线待发队列已安全保留）。'
+      )
+    }
+
     const needsRefresh =
-      forceRefresh || session.accessExpiresAtMs - serverNow <= ACCESS_REFRESH_LEAD_MS
+      forceRefresh ||
+      !session.accessToken.trim() ||
+      session.accessExpiresAtMs - serverNow <= ACCESS_REFRESH_LEAD_MS
 
     let currentSession = session
     if (needsRefresh) {
@@ -1256,26 +1460,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               ?.accounts.some((a) => a.accountId === accountId && a.deviceId === session.deviceId)
             if (!paired) throw new Error('会话已退出或设备已更换。')
           }
-          const rotate = async (session: PairedAccountSession) => {
-            assertStillPaired()
-            const refreshed = await refreshHubSession(
-              profile.endpointUrl,
-              profile.clockOffsetMs,
-              {
-                refreshToken: session.refreshToken,
-                deviceId: session.deviceId,
-                publicKeyFingerprint: session.deviceKeyFingerprint
-              },
-              session.authMode === 'user_password' || Boolean(profile.userAuthEnabled)
-            )
-            assertStillPaired()
+
+          const commitJsonSession = (
+            baseSession: PairedAccountSession,
+            refreshed: Awaited<ReturnType<typeof refreshHubSession>>
+          ): PairedAccountSession => {
             const nextSession: PairedAccountSession = {
-              ...session,
+              ...baseSession,
               deviceId: refreshed.device.deviceId,
               sessionId: refreshed.device.sessionId,
               deviceKeyFingerprint: refreshed.device.deviceKeyFingerprint,
               accessToken: refreshed.accessToken,
               refreshToken: refreshed.refreshToken,
+              refreshTransport: 'json',
+              csrfToken: undefined,
+              authState: 'active',
+              reauthReason: null,
               accessExpiresAtMs:
                 typeof refreshed.accessExpiresAtMs === 'number'
                   ? refreshed.accessExpiresAtMs
@@ -1293,7 +1493,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   ? p
                   : {
                       ...p,
-                      connectionState: p.connectionState === 'offline' ? 'connected' : p.connectionState,
+                      connectionState:
+                        p.connectionState === 'offline' || p.connectionState === 'reauth_required'
+                          ? 'connected'
+                          : p.connectionState,
+                      lastError: null,
                       accounts: p.accounts.map((a) =>
                         a.accountId === accountId ? nextSession : a
                       )
@@ -1302,24 +1506,271 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             }))
             return nextSession
           }
+
+          const commitCookieSession = (
+            baseSession: PairedAccountSession,
+            refreshed: Awaited<ReturnType<typeof refreshHubSession>>
+          ): PairedAccountSession => {
+            const nextCsrf = refreshed.csrfToken?.trim()
+            if (refreshed.cookieRefreshActive !== true || !nextCsrf) {
+              throw new HubClientError(
+                502,
+                'INVALID_AUTH_RESPONSE',
+                '服务器 Cookie 刷新响应缺少有效 cookieRefreshActive 或 csrfToken。'
+              )
+            }
+            const nextSession: PairedAccountSession = {
+              ...baseSession,
+              deviceId: refreshed.device.deviceId,
+              sessionId: refreshed.device.sessionId,
+              deviceKeyFingerprint: refreshed.device.deviceKeyFingerprint,
+              accessToken: refreshed.accessToken,
+              refreshToken: '',
+              refreshTransport: 'cookie',
+              csrfToken: nextCsrf,
+              authState: 'active',
+              reauthReason: null,
+              accessExpiresAtMs:
+                typeof refreshed.accessExpiresAtMs === 'number'
+                  ? refreshed.accessExpiresAtMs
+                  : refreshed.device.accessExpiresAtMs,
+              refreshExpiresAtMs:
+                typeof refreshed.refreshExpiresAtMs === 'number'
+                  ? refreshed.refreshExpiresAtMs
+                  : refreshed.device.refreshExpiresAtMs,
+              scopes: refreshed.device.scopes,
+              ...(refreshed.user ? { user: refreshed.user } : {})
+            }
+            // Atomically persists sanitized profile (erasing any legacy localStorage accessToken/refreshToken)
+            updateAndPersist((st) => ({
+              profiles: st.profiles.map((p) =>
+                p.id !== profile.id
+                  ? p
+                  : {
+                      ...p,
+                      connectionState:
+                        p.connectionState === 'offline' || p.connectionState === 'reauth_required'
+                          ? 'connected'
+                          : p.connectionState,
+                      lastError: null,
+                      accounts: p.accounts.map((a) =>
+                        a.accountId === accountId ? nextSession : a
+                      )
+                    }
+              )
+            }))
+            return nextSession
+          }
+
+          const rotate = async (baseSession: PairedAccountSession) => {
+            assertStillPaired()
+            const latestProfile = get().profiles.find((p) => p.id === profile.id) ?? profile
+            const isAlreadyCookieTrack =
+              baseSession.refreshTransport === 'cookie' &&
+              isOrdinaryWebBrowser() &&
+              isSameOriginEndpoint(latestProfile.endpointUrl)
+            const shouldAttemptOneWayUpgrade =
+              !isAlreadyCookieTrack &&
+              Boolean(baseSession.refreshToken.trim()) &&
+              isSameOriginWebCookieEligible(latestProfile.endpointUrl, latestProfile.capabilities)
+
+            // Track 1: Regular HttpOnly Cookie refresh (NEVER send refreshToken in body)
+            if (isAlreadyCookieTrack && latestProfile.hubId) {
+              const scope = { hubId: latestProfile.hubId, accountId }
+              const attempt = getOrCreatePendingRefreshAttempt(scope, {
+                mode: 'cookie',
+                deviceId: baseSession.deviceId
+              })
+              try {
+                const refreshed = await refreshHubSession(
+                  latestProfile.endpointUrl,
+                  latestProfile.clockOffsetMs,
+                  {
+                    refreshTransport: 'cookie',
+                    deviceId: baseSession.deviceId,
+                    publicKeyFingerprint: baseSession.deviceKeyFingerprint,
+                    accountId,
+                    csrfToken: baseSession.csrfToken,
+                    idempotencyKey: attempt.attemptId
+                  },
+                  true
+                )
+                clearPendingRefreshAttempt(scope)
+                assertStillPaired()
+                return commitCookieSession(baseSession, refreshed)
+              } catch (err) {
+                if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
+                  // Preserve tab-local sessionStorage Idempotency-Key for <=15s single retry (NV-REC-01);
+                  // if this was already the retry attempt, clear slot immediately.
+                  if (attempt.isRetry) {
+                    clearPendingRefreshAttempt(scope)
+                  }
+                } else {
+                  // Terminal HTTP error (401/403/409/400/431): clear sessionStorage slot immediately
+                  clearPendingRefreshAttempt(scope)
+                }
+                throw err
+              }
+            }
+
+            // Track 2: One-way hot migration Json -> Cookie (atomic localStorage erasure ONLY on 200 + cookieRefreshActive + csrfToken)
+            if (shouldAttemptOneWayUpgrade && latestProfile.hubId) {
+              const scope = { hubId: latestProfile.hubId, accountId }
+              const attempt = getOrCreatePendingRefreshAttempt(scope, {
+                mode: 'upgrade',
+                deviceId: baseSession.deviceId
+              })
+              try {
+                const refreshed = await refreshHubSession(
+                  latestProfile.endpointUrl,
+                  latestProfile.clockOffsetMs,
+                  {
+                    refreshTransport: 'cookie',
+                    refreshToken: baseSession.refreshToken,
+                    deviceId: baseSession.deviceId,
+                    publicKeyFingerprint: baseSession.deviceKeyFingerprint,
+                    accountId,
+                    idempotencyKey: attempt.attemptId
+                  },
+                  true
+                )
+                clearPendingRefreshAttempt(scope)
+                assertStillPaired()
+                if (refreshed.cookieRefreshActive === true && refreshed.csrfToken?.trim()) {
+                  return commitCookieSession(baseSession, refreshed)
+                }
+                // Server did not confirm Cookie activation: keep legacy JSON token intact without erasing RT_0
+                if (refreshed.refreshToken) {
+                  return commitJsonSession(baseSession, refreshed)
+                }
+                throw new HubClientError(
+                  502,
+                  'INVALID_AUTH_RESPONSE',
+                  '服务器未确认 Cookie 热迁移激活，已保留原有 JSON 会话。'
+                )
+              } catch (err) {
+                if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
+                  // Lost response during Json -> Cookie upgrade (NV-REC-08): keep RT_0 AND sessionStorage Idempotency-Key
+                  if (attempt.isRetry) {
+                    clearPendingRefreshAttempt(scope)
+                  }
+                  throw err
+                }
+                clearPendingRefreshAttempt(scope)
+                // If server switched to `drain`/`disabled` before upgrade, server returns 409 COOKIE_REFRESH_DISABLED
+                // WITHOUT rotating RT_0: keep RT_0 untouched, strip advertised capability, and stay on JSON track.
+                if (
+                  err instanceof HubClientError &&
+                  err.status === 409 &&
+                  err.code === 'COOKIE_REFRESH_DISABLED'
+                ) {
+                  updateAndPersist((st) => ({
+                    profiles: st.profiles.map((p) =>
+                      p.id !== latestProfile.id
+                        ? p
+                        : {
+                            ...p,
+                            capabilities: (p.capabilities ?? []).filter(
+                              (c) => c !== AUTH_COOKIE_REFRESH_CAPABILITY
+                            )
+                          }
+                    )
+                  }))
+                  const jsonRefreshed = await refreshHubSession(
+                    latestProfile.endpointUrl,
+                    latestProfile.clockOffsetMs,
+                    {
+                      refreshToken: baseSession.refreshToken,
+                      deviceId: baseSession.deviceId,
+                      publicKeyFingerprint: baseSession.deviceKeyFingerprint
+                    },
+                    baseSession.authMode === 'user_password' || Boolean(latestProfile.userAuthEnabled)
+                  )
+                  assertStillPaired()
+                  return commitJsonSession(baseSession, jsonRefreshed)
+                }
+                throw err
+              }
+            }
+
+            // Track 3: Standard legacy JSON refresh (Electron / cross-origin Web / disabled mode)
+            const refreshed = await refreshHubSession(
+              latestProfile.endpointUrl,
+              latestProfile.clockOffsetMs,
+              {
+                refreshToken: baseSession.refreshToken,
+                deviceId: baseSession.deviceId,
+                publicKeyFingerprint: baseSession.deviceKeyFingerprint
+              },
+              baseSession.authMode === 'user_password' || Boolean(latestProfile.userAuthEnabled)
+            )
+            assertStillPaired()
+            return commitJsonSession(baseSession, refreshed)
+          }
+
           if (desktopBridge || !profile.hubId || typeof window === 'undefined') return rotate(session)
 
+          const crossOriginWeb = isCrossOriginWebEndpoint(profile.endpointUrl)
           // Web Locks and BroadcastChannel use independent queues. Re-read the
-          // existing Web session under lock, including the rotated refresh token.
-          const readSession = () => loadPersistedState().profiles?.find((p) =>
-            p.id === profile.id && p.hubId === profile.hubId && p.endpointUrl === profile.endpointUrl
-          )?.accounts.find((a) => a.accountId === accountId && a.deviceId === session.deviceId)
+          // existing Web session under lock (preserving in-memory tokens when Cookie or cross-origin).
+          const readPersistedSession = () =>
+            loadPersistedState()
+              .profiles?.find(
+                (p) =>
+                  p.id === profile.id &&
+                  p.hubId === profile.hubId &&
+                  p.endpointUrl === profile.endpointUrl
+              )
+              ?.accounts.find((a) => a.accountId === accountId && a.deviceId === session.deviceId)
+          const readInMemorySession = () =>
+            get()
+              .profiles.find((p) => p.id === profile.id)
+              ?.accounts.find((a) => a.accountId === accountId && a.deviceId === session.deviceId)
+
           const result = await webAuth.runSerializedRefresh({
-            hubId: profile.hubId, accountId, forceRefresh,
+            hubId: profile.hubId,
+            accountId,
+            forceRefresh,
             staleAccessToken: session.accessToken,
             minRemainingTtlMs: 0,
-            getCurrentAccessState: readSession,
+            getCurrentAccessState: () => {
+              const inMem = readInMemorySession()
+              if (
+                inMem &&
+                (inMem.refreshTransport === 'cookie' || crossOriginWeb) &&
+                inMem.accessToken.trim()
+              ) {
+                return inMem
+              }
+              return readPersistedSession() ?? inMem
+            },
             performRefresh: async () => {
-              const persistedSession = readSession()
+              const persistedSession = readPersistedSession()
               if (!persistedSession && loadPersistedState().profiles) {
                 throw new Error('其他标签已退出或更换设备。')
               }
-              const rotated = await rotate(persistedSession ?? session)
+              const inMem = readInMemorySession() ?? session
+              let effectiveSession: PairedAccountSession
+              if (!persistedSession) {
+                effectiveSession = inMem
+              } else if (crossOriginWeb) {
+                // Cross-origin Web strips tokens from localStorage; keep live in-memory tokens
+                effectiveSession = {
+                  ...persistedSession,
+                  accessToken: inMem.accessToken,
+                  refreshToken: inMem.refreshToken
+                }
+              } else if (persistedSession.refreshTransport === 'cookie') {
+                effectiveSession = {
+                  ...persistedSession,
+                  accessToken: inMem.accessToken,
+                  refreshToken: '',
+                  csrfToken: persistedSession.csrfToken ?? inMem.csrfToken
+                }
+              } else {
+                effectiveSession = persistedSession
+              }
+              const rotated = await rotate(effectiveSession)
               return {
                 accessToken: rotated.accessToken,
                 accessExpiresAtMs: rotated.accessExpiresAtMs,
@@ -1329,16 +1780,69 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           })
           assertStillPaired()
           if (result.localResult) return result.localResult
-          const rotated = readSession()
-          if (!rotated || rotated.accessToken !== result.accessToken) {
+
+          // Reused short-lived accessToken broadcast from a peer tab (NV-ISO-01)
+          const persistedAfter = readPersistedSession()
+          const inMemAfter = readInMemorySession() ?? session
+          const isCookieOrMemory =
+            persistedAfter?.refreshTransport === 'cookie' ||
+            inMemAfter.refreshTransport === 'cookie' ||
+            crossOriginWeb
+
+          if (isCookieOrMemory) {
+            const base = persistedAfter ?? inMemAfter
+            const mergedSession: PairedAccountSession = {
+              ...base,
+              ...(base.refreshTransport === 'cookie'
+                ? {
+                    refreshTransport: 'cookie' as const,
+                    refreshToken: '',
+                    csrfToken: persistedAfter?.csrfToken ?? inMemAfter.csrfToken
+                  }
+                : {
+                    refreshToken: inMemAfter.refreshToken
+                  }),
+              accessToken: result.accessToken,
+              accessExpiresAtMs: result.accessExpiresAtMs,
+              authState: 'active',
+              reauthReason: null
+            }
+            set((st) => ({
+              profiles: st.profiles.map((p) =>
+                p.id !== profile.id
+                  ? p
+                  : {
+                      ...p,
+                      connectionState:
+                        p.connectionState === 'offline' || p.connectionState === 'reauth_required'
+                          ? 'connected'
+                          : p.connectionState,
+                      lastError: null,
+                      accounts: p.accounts.map((a) =>
+                        a.deviceId === session.deviceId ? mergedSession : a
+                      )
+                    }
+              )
+            }))
+            return mergedSession
+          }
+
+          if (!persistedAfter || persistedAfter.accessToken !== result.accessToken) {
             throw new Error('跨标签会话已变更，请重新连接。')
           }
           set((st) => ({
-            profiles: st.profiles.map((p) => p.id !== profile.id ? p : {
-              ...p, accounts: p.accounts.map((a) => a.deviceId === session.deviceId ? rotated : a)
-            })
+            profiles: st.profiles.map((p) =>
+              p.id !== profile.id
+                ? p
+                : {
+                    ...p,
+                    accounts: p.accounts.map((a) =>
+                      a.deviceId === session.deviceId ? persistedAfter : a
+                    )
+                  }
+            )
           }))
-          return rotated
+          return persistedAfter
         })()
         refreshLocks.set(lockKey, pending)
         void pending
@@ -1352,10 +1856,25 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         // Token refresh succeeded — automatically restore WS real-time push if disconnected
         maybeAutoReconnectWsAfterAuth(profile.id, accountId)
       } catch (err) {
-        if (err instanceof HubClientError && (err.status === 401 || err.code === 'DEVICE_REVOKED')) {
-          if (profile.hubId) {
-            get().handleSessionRevoked(profile.hubId, accountId, err.code.toLowerCase())
+        if (err instanceof WebAuthScopeReauthRequiredError) {
+          throw new HubClientError(
+            409,
+            err.reason,
+            '其他标签页检测到需要重新验证身份（草稿与离线待发队列已保留）。'
+          )
+        }
+        if (err instanceof HubClientError) {
+          if (isReauthRequiredError(err)) {
+            if (profile.hubId) {
+              get().handleReauthRequired(profile.hubId, accountId, err.code)
+            }
+          } else if (isRevokedAuthError(err)) {
+            if (profile.hubId) {
+              get().handleSessionRevoked(profile.hubId, accountId, err.code.toLowerCase())
+            }
           }
+          // Non-destructive 403/400/431 security blocks & 0 NETWORK_ERROR:
+          // preserve session, drafts, readingPositions, and offlineOutbox untouched.
         }
         throw err
       }
@@ -1394,7 +1913,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         err instanceof HubClientError &&
         err.status === 401 &&
         err.code !== 'VAULT_SESSION_UNAVAILABLE' &&
-        err.code !== 'SAFE_STORAGE_UNAVAILABLE'
+        err.code !== 'SAFE_STORAGE_UNAVAILABLE' &&
+        err.code !== 'REFRESH_COOKIE_MISSING'
       ) {
         // Retry once after refreshing short-lived token
         const refreshed = await ensureValidAuth(
@@ -1405,10 +1925,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         try {
           return await fn(refreshed.auth, refreshed.profile, refreshed.session)
         } catch (retryErr) {
-          if (
-            retryErr instanceof HubClientError &&
-            (retryErr.status === 401 || retryErr.code === 'DEVICE_REVOKED')
-          ) {
+          if (retryErr instanceof HubClientError && isRevokedAuthError(retryErr)) {
             if (refreshed.profile.hubId) {
               get().handleSessionRevoked(
                 refreshed.profile.hubId,
@@ -2235,6 +2752,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const target = get().profiles.find((p) => p.id === profileId)
       if (!target) return
       if (target.hubId) {
+        for (const acc of target.accounts) {
+          clearPendingRefreshAttempt({ hubId: target.hubId, accountId: acc.accountId })
+        }
         purgeMemory(target.hubId)
         webAuth.notifyProfileRemoved(target.hubId, target.accounts.map((a) => a.accountId))
         abortDesktopHubScope({ hubId: target.hubId })
@@ -2303,8 +2823,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   clockOffsetMs: result.clockOffsetMs,
                   tlsEnabled: result.tlsEnabled,
                   userAuthEnabled: result.userAuthEnabled,
-                  connectionState: p.accounts.length > 0 ? ('connected' as const) : ('idle' as const),
-                  lastError: null,
+                  connectionState: p.accounts.some((a) => a.authState === 'reauth_required')
+                    ? ('reauth_required' as const)
+                    : p.accounts.length > 0
+                      ? ('connected' as const)
+                      : ('idle' as const),
+                  lastError: p.accounts.some((a) => a.authState === 'reauth_required')
+                    ? p.lastError
+                    : null,
                   lastProbedAtMs: Date.now()
                 }
               : p
@@ -2363,16 +2889,30 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             return { ok: false, error: msg }
           }
         }
+        const useCookieTrack = isSameOriginWebCookieEligible(
+          profile.endpointUrl,
+          profile.capabilities
+        )
         const issued = await completeHubPairing(
           profile.endpointUrl,
           profile.clockOffsetMs,
           {
             pairingToken,
             deviceName,
-            platform: getDesktopServerProfilesBridge() ? 'linux' : 'web'
+            platform: getDesktopServerProfilesBridge() ? 'linux' : 'web',
+            ...(useCookieTrack ? { refreshTransport: 'cookie' as const } : {})
           },
           profile.hubId
         )
+        const isCookieSession =
+          useCookieTrack && issued.cookieRefreshActive === true && Boolean(issued.csrfToken?.trim())
+        if (useCookieTrack && !isCookieSession) {
+          throw new HubClientError(
+            502,
+            'INVALID_AUTH_RESPONSE',
+            '服务器配对响应未确认 Cookie 刷新激活（缺少 cookieRefreshActive 或 csrfToken）。'
+          )
+        }
         const session: PairedAccountSession = {
           accountId: issued.device.accountId,
           tenantId: issued.device.tenantId,
@@ -2382,7 +2922,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           deviceKeyFingerprint: issued.device.deviceKeyFingerprint,
           sessionId: issued.device.sessionId,
           accessToken: issued.accessToken,
-          refreshToken: issued.refreshToken,
+          refreshToken: isCookieSession ? '' : issued.refreshToken,
+          refreshTransport: isCookieSession ? 'cookie' : 'json',
+          ...(isCookieSession ? { csrfToken: issued.csrfToken!.trim() } : {}),
+          authState: 'active',
+          reauthReason: null,
           accessExpiresAtMs:
             typeof issued.accessExpiresAtMs === 'number'
               ? issued.accessExpiresAtMs
@@ -2417,32 +2961,81 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
         teardownActiveWs(true)
         setDesktopActiveSelection({ hubId: profile.hubId, accountId: storedSession.accountId })
+        clearPendingRefreshAttempt({ hubId: profile.hubId, accountId: storedSession.accountId })
+        webAuth.clearScopeState({ hubId: profile.hubId, accountId: storedSession.accountId })
 
+        // NV-ROLL-03 & single-slot isolation: if switching to a DIFFERENT account while another
+        // account on this Hub was in `reauth_required` (or held the single Cookie slot), purge
+        // the superseded account's drafts, readingPositions, scopedData, and offlineOutbox FIRST.
+        const latestBeforeCommit = get().profiles.find((p) => p.id === profileId)
+        const accountsToPurge = (latestBeforeCommit?.accounts ?? []).filter(
+          (a) =>
+            a.accountId !== storedSession.accountId &&
+            (a.authState === 'reauth_required' ||
+              (isCookieSession && a.refreshTransport === 'cookie'))
+        )
+        const purgedAccountIds = new Set(accountsToPurge.map((a) => a.accountId))
+        for (const stale of accountsToPurge) {
+          const staleKey = makeHubScopeKey(profile.hubId, stale.accountId)
+          clearPendingRefreshAttempt({ hubId: profile.hubId, accountId: stale.accountId })
+          webAuth.notifyRevoked({ hubId: profile.hubId, accountId: stale.accountId }, 'account_switched')
+          purgeMemory(staleKey)
+          clearHubConversationPrefsForScope(staleKey)
+          clearHubBotAppearanceForScope(staleKey)
+        }
+
+        const wasSameAccountReauth = Boolean(
+          latestBeforeCommit?.accounts.some(
+            (a) => a.accountId === storedSession.accountId && a.authState === 'reauth_required'
+          )
+        )
         const scopeKey = makeHubScopeKey(profile.hubId, storedSession.accountId)
-        updateAndPersist((st) => ({
-          profiles: st.profiles.map((p) =>
-            p.id !== profileId
-              ? p
-              : {
-                  ...p,
-                  connectionState: 'connected',
-                  lastError: null,
-                  accounts: [
-                    ...p.accounts.filter((a) => a.accountId !== storedSession.accountId),
-                    storedSession
-                  ]
-                }
-          ),
-          activeProfileId: profileId,
-          activeAccountId: storedSession.accountId,
-          wsLastRevokeReason: null,
-          scopedData: {
-            ...st.scopedData,
-            [scopeKey]: st.scopedData[scopeKey] ?? createEmptyScopedHubData(profile.hubId!, storedSession.accountId)
+        updateAndPersist((st) => {
+          const nextScoped = { ...st.scopedData }
+          for (const purgedAcctId of purgedAccountIds) {
+            delete nextScoped[makeHubScopeKey(profile.hubId!, purgedAcctId)]
           }
-        }))
+          nextScoped[scopeKey] =
+            nextScoped[scopeKey] ??
+            createEmptyScopedHubData(profile.hubId!, storedSession.accountId)
+          return {
+            profiles: st.profiles.map((p) =>
+              p.id !== profileId
+                ? p
+                : {
+                    ...p,
+                    connectionState: 'connected',
+                    lastError: null,
+                    accounts: [
+                      ...p.accounts.filter(
+                        (a) =>
+                          a.accountId !== storedSession.accountId &&
+                          !purgedAccountIds.has(a.accountId)
+                      ),
+                      storedSession
+                    ]
+                  }
+            ),
+            activeProfileId: profileId,
+            activeAccountId: storedSession.accountId,
+            wsLastRevokeReason: null,
+            scopedData: nextScoped
+          }
+        })
+
+        if (isCookieSession && isOrdinaryWebBrowser()) {
+          webAuth.broadcastRefreshed({
+            hubId: profile.hubId,
+            accountId: storedSession.accountId,
+            accessToken: storedSession.accessToken,
+            accessExpiresAtMs: storedSession.accessExpiresAtMs
+          })
+        }
 
         await get().syncActiveHub()
+        if (wasSameAccountReauth && (get().scopedData[scopeKey]?.offlineOutbox.length ?? 0) > 0) {
+          await get().flushOfflineOutbox()
+        }
         const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
         await get().connectActiveWs(activeConvId)
         pushNotice('success', `已连接服务器「${profile.displayName}」（账号 ${session.accountId} · 设备 ${session.deviceId.slice(0, 12)}…）`)
@@ -2478,6 +3071,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             return { ok: false, error: msg }
           }
         }
+        const useCookieTrack = isSameOriginWebCookieEligible(
+          profile.endpointUrl,
+          profile.capabilities
+        )
         const issued = await loginWithHubUser(
           profile.endpointUrl,
           profile.clockOffsetMs,
@@ -2485,10 +3082,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             username,
             password,
             deviceName,
-            platform: getDesktopServerProfilesBridge() ? 'linux' : 'web'
+            platform: getDesktopServerProfilesBridge() ? 'linux' : 'web',
+            ...(useCookieTrack ? { refreshTransport: 'cookie' as const } : {})
           },
           profile.hubId
         )
+        const isCookieSession =
+          useCookieTrack && issued.cookieRefreshActive === true && Boolean(issued.csrfToken?.trim())
+        if (useCookieTrack && !isCookieSession) {
+          throw new HubClientError(
+            502,
+            'INVALID_AUTH_RESPONSE',
+            '服务器登录响应未确认 Cookie 刷新激活（缺少 cookieRefreshActive 或 csrfToken）。'
+          )
+        }
         const session: PairedAccountSession = {
           accountId: issued.device.accountId,
           tenantId: issued.device.tenantId,
@@ -2498,7 +3105,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           deviceKeyFingerprint: issued.device.deviceKeyFingerprint,
           sessionId: issued.device.sessionId,
           accessToken: issued.accessToken,
-          refreshToken: issued.refreshToken,
+          refreshToken: isCookieSession ? '' : issued.refreshToken,
+          refreshTransport: isCookieSession ? 'cookie' : 'json',
+          ...(isCookieSession ? { csrfToken: issued.csrfToken!.trim() } : {}),
+          authState: 'active',
+          reauthReason: null,
           accessExpiresAtMs:
             typeof issued.accessExpiresAtMs === 'number'
               ? issued.accessExpiresAtMs
@@ -2534,34 +3145,80 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
         teardownActiveWs(true)
         setDesktopActiveSelection({ hubId: profile.hubId, accountId: storedSession.accountId })
+        clearPendingRefreshAttempt({ hubId: profile.hubId, accountId: storedSession.accountId })
+        webAuth.clearScopeState({ hubId: profile.hubId, accountId: storedSession.accountId })
 
+        // NV-ROLL-03 & single-slot isolation: purge any superseded `reauth_required` or Cookie-slot account first
+        const latestBeforeCommit = get().profiles.find((p) => p.id === profileId)
+        const accountsToPurge = (latestBeforeCommit?.accounts ?? []).filter(
+          (a) =>
+            a.accountId !== storedSession.accountId &&
+            (a.authState === 'reauth_required' ||
+              (isCookieSession && a.refreshTransport === 'cookie'))
+        )
+        const purgedAccountIds = new Set(accountsToPurge.map((a) => a.accountId))
+        for (const stale of accountsToPurge) {
+          const staleKey = makeHubScopeKey(profile.hubId, stale.accountId)
+          clearPendingRefreshAttempt({ hubId: profile.hubId, accountId: stale.accountId })
+          webAuth.notifyRevoked({ hubId: profile.hubId, accountId: stale.accountId }, 'account_switched')
+          purgeMemory(staleKey)
+          clearHubConversationPrefsForScope(staleKey)
+          clearHubBotAppearanceForScope(staleKey)
+        }
+
+        const wasSameAccountReauth = Boolean(
+          latestBeforeCommit?.accounts.some(
+            (a) => a.accountId === storedSession.accountId && a.authState === 'reauth_required'
+          )
+        )
         const scopeKey = makeHubScopeKey(profile.hubId, storedSession.accountId)
-        updateAndPersist((st) => ({
-          profiles: st.profiles.map((p) =>
-            p.id !== profileId
-              ? p
-              : {
-                  ...p,
-                  userAuthEnabled: true,
-                  connectionState: 'connected',
-                  lastError: null,
-                  accounts: [
-                    ...p.accounts.filter((a) => a.accountId !== storedSession.accountId),
-                    storedSession
-                  ]
-                }
-          ),
-          activeProfileId: profileId,
-          activeAccountId: storedSession.accountId,
-          wsLastRevokeReason: null,
-          scopedData: {
-            ...st.scopedData,
-            [scopeKey]:
-              st.scopedData[scopeKey] ?? createEmptyScopedHubData(profile.hubId!, storedSession.accountId)
+        updateAndPersist((st) => {
+          const nextScoped = { ...st.scopedData }
+          for (const purgedAcctId of purgedAccountIds) {
+            delete nextScoped[makeHubScopeKey(profile.hubId!, purgedAcctId)]
           }
-        }))
+          nextScoped[scopeKey] =
+            nextScoped[scopeKey] ??
+            createEmptyScopedHubData(profile.hubId!, storedSession.accountId)
+          return {
+            profiles: st.profiles.map((p) =>
+              p.id !== profileId
+                ? p
+                : {
+                    ...p,
+                    userAuthEnabled: true,
+                    connectionState: 'connected',
+                    lastError: null,
+                    accounts: [
+                      ...p.accounts.filter(
+                        (a) =>
+                          a.accountId !== storedSession.accountId &&
+                          !purgedAccountIds.has(a.accountId)
+                      ),
+                      storedSession
+                    ]
+                  }
+            ),
+            activeProfileId: profileId,
+            activeAccountId: storedSession.accountId,
+            wsLastRevokeReason: null,
+            scopedData: nextScoped
+          }
+        })
+
+        if (isCookieSession && isOrdinaryWebBrowser()) {
+          webAuth.broadcastRefreshed({
+            hubId: profile.hubId,
+            accountId: storedSession.accountId,
+            accessToken: storedSession.accessToken,
+            accessExpiresAtMs: storedSession.accessExpiresAtMs
+          })
+        }
 
         await get().syncActiveHub()
+        if (wasSameAccountReauth && (get().scopedData[scopeKey]?.offlineOutbox.length ?? 0) > 0) {
+          await get().flushOfflineOutbox()
+        }
         const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
         await get().connectActiveWs(activeConvId)
         const displayUser = issued.user?.displayName || issued.user?.username || session.accountId
@@ -2696,17 +3353,31 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const hubId = profile.hubId
       const accountId = session.accountId
       const key = makeHubScopeKey(hubId, accountId)
+      const isCookieTrack =
+        session.refreshTransport === 'cookie' &&
+        isOrdinaryWebBrowser() &&
+        isSameOriginEndpoint(profile.endpointUrl)
 
       let confirmed = true
       try {
-        await runAuthed<unknown>((auth) =>
-          profile.userAuthEnabled || session.authMode === 'user_password'
+        await runAuthed<unknown>((auth, _p, liveSession) => {
+          if (isCookieTrack) {
+            // RHEA-708 v2 §3.2 / NV-ISO-05: Cookie track ALWAYS uses POST /api/hub/v1/auth/logout
+            // with `credentials: 'same-origin'` + CSRF + account/device headers to emit Max-Age=0.
+            return logoutHubUser(auth, {
+              csrfToken: liveSession.csrfToken ?? session.csrfToken,
+              accountId: liveSession.accountId,
+              deviceId: liveSession.deviceId
+            })
+          }
+          return profile.userAuthEnabled || session.authMode === 'user_password'
             ? logoutHubUser(auth)
             : revokeHubDevice(auth, session.deviceId)
-        )
+        })
       } catch {
         confirmed = false
       }
+      clearPendingRefreshAttempt({ hubId, accountId })
       webAuth.notifyLogout({ hubId, accountId })
 
       teardownActiveWs(true)
@@ -2912,9 +3583,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const accountId = get().activeAccountId
       if (!profileId || !accountId) return false
       try {
-        await ensureValidAuth(profileId, accountId, true)
+        const res = await ensureValidAuth(profileId, accountId, true)
         maybeAutoReconnectWsAfterAuth(profileId, accountId)
-        pushNotice('success', '短期会话令牌已通过 /api/hub/v1/sessions/refresh 完成轮换。')
+        pushNotice(
+          'success',
+          res.session.refreshTransport === 'cookie'
+            ? '短期会话令牌已通过 HttpOnly Cookie 轨道完成轮换。'
+            : '短期会话令牌已通过 /api/hub/v1/sessions/refresh 完成轮换。'
+        )
         return true
       } catch (err) {
         const msg = err instanceof HubClientError ? err.friendlyMessage : '刷新短期令牌失败'
@@ -2927,8 +3603,24 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return false
+      const isCookieTrack =
+        session.refreshTransport === 'cookie' &&
+        isOrdinaryWebBrowser() &&
+        isSameOriginEndpoint(profile.endpointUrl)
       try {
-        await runAuthed((auth) => revokeHubDevice(auth, session.deviceId))
+        if (isCookieTrack) {
+          // RHEA-708 v2 §3.2 / NV-ISO-05: Web Cookie track MUST use POST /api/hub/v1/auth/logout
+          // (`credentials: 'same-origin'`) rather than `credentials: 'omit'` `/devices/{id}/revoke`.
+          await runAuthed((auth, _p, liveSession) =>
+            logoutHubUser(auth, {
+              csrfToken: liveSession.csrfToken ?? session.csrfToken,
+              accountId: liveSession.accountId,
+              deviceId: liveSession.deviceId
+            })
+          )
+        } else {
+          await runAuthed((auth) => revokeHubDevice(auth, session.deviceId))
+        }
         // Note: Server also pushes `session.revoked` (4401) over active WS; ensure local cleanup immediately
         get().handleSessionRevoked(profile.hubId, session.accountId, 'device_revoked')
         return true
@@ -2939,8 +3631,84 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
+    handleReauthRequired: (hubId, accountId, reason) => {
+      const key = makeHubScopeKey(hubId, accountId)
+      clearPendingRefreshAttempt({ hubId, accountId })
+      webAuth.notifyReauthRequired({ hubId, accountId }, reason)
+      if (activeWsScope === key || get().getActiveScopeKey() === key) {
+        teardownActiveWs(true)
+      }
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
+      const reasonBanner =
+        reason === 'COOKIE_REFRESH_DISABLED'
+          ? '服务器已关闭 Cookie 刷新模式，请重新验证身份（草稿与离线待发队列已安全保留）。'
+          : reason === 'REFRESH_COOKIE_MISSING'
+            ? '浏览器刷新凭证缺失或已被清理，请重新验证身份（草稿与离线待发队列已安全保留）。'
+            : `会话刷新凭证已失效（${reason}），请重新验证身份（草稿与离线待发队列已安全保留）。`
+
+      // Branch 1 (reauth_required): clear memory accessToken & csrfToken ONLY.
+      // STRICTLY preserve `scopedData[key]` (including `offlineOutbox`, `activeConversationId`),
+      // `botark.hub.composerDrafts.v1`, `botark.hub.readingPositions.v1`, `convPrefs`, `botAppearance`.
+      updateAndPersist((st) => ({
+        ...(st.getActiveScopeKey() === key
+          ? {
+              wsStatus: 'disconnected' as const,
+              wsManualDisconnected: false,
+              activeBotRunsByConversationId: {}
+            }
+          : {}),
+        profiles: st.profiles.map((p) =>
+          p.hubId !== hubId
+            ? p
+            : {
+                ...p,
+                connectionState: 'reauth_required',
+                lastError: reasonBanner,
+                accounts: p.accounts.map((a) =>
+                  a.accountId !== accountId
+                    ? a
+                    : {
+                        ...a,
+                        accessToken: '',
+                        refreshToken: a.refreshTransport === 'cookie' ? '' : a.refreshToken,
+                        csrfToken: undefined,
+                        authState: 'reauth_required',
+                        reauthReason: reason
+                      }
+                )
+              }
+        )
+      }))
+      pushNotice('warning', reasonBanner)
+    },
+
+    clearReauthScopeAndSwitch: (profileId, accountId) => {
+      const profile = get().profiles.find((p) => p.id === profileId)
+      if (!profile?.hubId) return
+      // NV-ROLL-03: switching away from a `reauth_required` account MUST execute a full
+      // Branch 2 purge first (scopedData, offlineOutbox, composerDrafts, readingPositions, prefs, appearance).
+      get().handleSessionRevoked(profile.hubId, accountId, 'account_switched')
+      updateAndPersist((st) => ({
+        wsStatus: 'disconnected',
+        wsLastRevokeReason: null,
+        profiles: st.profiles.map((p) => {
+          if (p.id !== profileId) return p
+          const remaining = p.accounts.filter((a) => a.accountId !== accountId)
+          return {
+            ...p,
+            connectionState: remaining.length > 0 ? 'connected' : 'idle',
+            lastError: null,
+            accounts: remaining
+          }
+        })
+      }))
+      pushNotice('info', '已清零原账号本机草稿、阅读位置与离线待发队列，可安全切换其他账号登录。')
+    },
+
     handleSessionRevoked: (hubId, accountId, reason) => {
-      webAuth.notifyRevoked({ hubId, accountId }, 'revoked')
+      clearPendingRefreshAttempt({ hubId, accountId })
+      webAuth.notifyRevoked({ hubId, accountId }, reason || 'revoked')
       const key = makeHubScopeKey(hubId, accountId)
       abortDesktopHubScope({ hubId, accountId })
       clearDesktopSessionFromMain({ hubId, accountId })
@@ -3225,6 +3993,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return
+      if (profile.connectionState === 'reauth_required' || session.authState === 'reauth_required') {
+        return
+      }
       const hubId = profile.hubId
       const accountId = session.accountId
       const scopeKey = makeHubScopeKey(hubId, accountId)
@@ -3353,9 +4124,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         if (wsManualClosed || get().wsStatus === 'revoked') {
           return
         }
+        if (err instanceof HubClientError && isReauthRequiredError(err)) {
+          set({ wsStatus: 'disconnected' })
+          return
+        }
+        if (err instanceof HubClientError && isNonDestructiveSecurityRejection(err)) {
+          set({ wsStatus: 'disconnected' })
+          return
+        }
         const isRevoked =
           err instanceof HubClientError &&
-          (err.code === 'DEVICE_REVOKED' || err.status === 403)
+          (err.code === 'DEVICE_REVOKED' || err.code === 'REPLAY_DETECTED')
         if (isRevoked) {
           get().handleSessionRevoked(hubId, accountId, err.code.toLowerCase())
           return
@@ -3598,6 +4377,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
       const hubId = profile.hubId
       const accountId = session.accountId
+
+      // Branch 1 (`reauth_required`): read-only lock to protect drafts & offline outbox
+      if (profile.connectionState === 'reauth_required' || session.authState === 'reauth_required') {
+        return {
+          ok: false,
+          error: '当前会话需要重新验证身份，已锁定只读以保护草稿与离线待发队列；请先重新验证后再发送。'
+        }
+      }
 
       // If server is marked offline, enqueue into this (hubId, accountId)'s isolated offline outbox
       if (profile.connectionState === 'offline') {
