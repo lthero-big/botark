@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { ArrowLeft, CheckCircle2, Eye, EyeOff, ShieldCheck, Ticket } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
+import { getDesktopServerProfilesBridge } from '@/services/desktopHubVaultBridge'
 import {
   buildOAuthStartUrl,
   defaultHubAdminClient,
@@ -31,6 +32,18 @@ export interface InviteActivationViewProps {
 
 const MIN_PASSWORD_LENGTH = 10
 const MAX_PASSWORD_LENGTH = 128
+
+function isElectronDesktopBridge(): boolean {
+  if (typeof window === 'undefined') return false
+  if (getDesktopServerProfilesBridge()) return true
+  const w = window as unknown as {
+    electron?: unknown
+    api?: { serverProfiles?: unknown }
+    desktopHubOAuth?: unknown
+    botark?: unknown
+  }
+  return Boolean(w.electron || w.api?.serverProfiles || w.desktopHubOAuth || w.botark)
+}
 
 function formatExpirySummary(expiresAtMs: number): string {
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) return '有限期有效'
@@ -157,6 +170,8 @@ export function InviteActivationView({
     }
   }
 
+  const desktopOAuthUnsupported = isElectronDesktopBridge() && !onOAuthActivate
+
   const handleOAuthClick = (provider: HubOAuthProvider) => {
     const startUrl = buildOAuthStartUrl(endpointUrl, provider, {
       mode: 'invite',
@@ -164,6 +179,9 @@ export function InviteActivationView({
     })
     if (onOAuthActivate) {
       onOAuthActivate(provider, startUrl)
+      return
+    }
+    if (isElectronDesktopBridge()) {
       return
     }
     if (typeof window !== 'undefined' && window.location) {
@@ -395,8 +413,20 @@ export function InviteActivationView({
                   </form>
                 )}
 
-                {/* OAuth Activation: STRICTLY rendered only when backend enables OAuth */}
-                {preview.oauthProviders.length > 0 && (
+                {/* OAuth Activation: STRICTLY rendered only when backend enables OAuth.
+                    In Electron desktop mode without a main-process onOAuthActivate handler,
+                    fail closed (hide buttons, block window.location.assign, guide to email+password). */}
+                {preview.oauthProviders.length > 0 && desktopOAuthUnsupported && (
+                  <div
+                    data-testid="invite-desktop-oauth-unsupported"
+                    role="note"
+                    className="rounded-xl border border-line bg-canvas px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-secondary"
+                  >
+                    当前桌面端暂不支持通过外部网页跳转绑定外部账号，请使用上方邮箱与密码完成邀请激活。
+                  </div>
+                )}
+
+                {preview.oauthProviders.length > 0 && !desktopOAuthUnsupported && (
                   <div
                     data-testid="invite-oauth-section"
                     role="group"

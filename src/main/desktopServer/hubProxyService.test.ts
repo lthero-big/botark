@@ -448,3 +448,291 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
     await nodeManager.stop()
   })
 })
+
+describe('DesktopHubProxyService bounded clockOffsetMs replay alignment', () => {
+  it('applies per-hubId bounded clockOffsetMs to submitDesktopAuth, refreshSession, and issueWsTicket while rejecting untrusted/out-of-bounds/expired offsets', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botark-clock-test-'))
+    const serverTimeRef = { nowMs: 1_770_000_000_000 }
+    let localClockSkewMs = -180_000 // Local clock 3 minutes behind server (exceeds Rust 60s replay window, within +/-5m bound)
+    let healthMode: 'normal' | 'huge' | 'mismatch' = 'normal'
+    let exchangeAttempts = 0
+    let registerAttempts = 0
+    let wsTicketAttempts = 0
+    let refreshAttempts = 0
+    const seenNonces = new Set<string>()
+    const recordedTimestamps: Array<{ path: string; timestampMs: number; nonce: string }> = []
+
+    const verifyReplay = (req: http.IncomingMessage, res: http.ServerResponse, path: string): boolean => {
+      const tsRaw = req.headers['x-hub-timestamp']
+      const nonceRaw = req.headers['x-hub-nonce']
+      const ts = typeof tsRaw === 'string' ? Number(tsRaw) : Number.NaN
+      const nonce = typeof nonceRaw === 'string' ? nonceRaw : ''
+      recordedTimestamps.push({ path, timestampMs: ts, nonce })
+      if (!Number.isFinite(ts) || !nonce || seenNonces.has(nonce) || Math.abs(serverTimeRef.nowMs - ts) > 60_000) {
+        res.statusCode = 401
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ ok: false, code: 'REPLAY_DETECTED', message: 'Clock skew or replay' }))
+        return false
+      }
+      seenNonces.add(nonce)
+      return true
+    }
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        if (req.method === 'GET' && url.pathname === '/api/hub/v1/health') {
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'application/json')
+          if (healthMode === 'huge') {
+            res.end(JSON.stringify({ ok: true, hubId: 'hub-clock-a', serverTimeMs: serverTimeRef.nowMs + 3_600_000 }))
+            return
+          }
+          if (healthMode === 'mismatch') {
+            res.end(JSON.stringify({ ok: true, hubId: 'hub-evil-other', serverTimeMs: serverTimeRef.nowMs + 120_000 }))
+            return
+          }
+          res.end(JSON.stringify({ ok: true, hubId: 'hub-clock-a', serverTimeMs: serverTimeRef.nowMs }))
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/hub/v1/auth/login') {
+          if (!verifyReplay(req, res, url.pathname)) return
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'application/json')
+          res.end(
+            JSON.stringify({
+              ok: true,
+              hubId: 'hub-clock-a',
+              serverTimeMs: serverTimeRef.nowMs,
+              accessToken: 'clk-access-1',
+              refreshToken: 'clk-refresh-1',
+              signingKeyBase64Url: 'clk-sign-1',
+              device: {
+                deviceId: 'dev-clk-1',
+                accountId: 'acc-clk-1',
+                tenantId: 't1',
+                ownerId: 'u1',
+                sessionId: 'sess-clk-1',
+                deviceKeyFingerprint: 'fp-clk-1',
+                accessExpiresAtMs: serverTimeRef.nowMs + 900_000,
+                refreshExpiresAtMs: serverTimeRef.nowMs + 86_400_000,
+                scopes: ['sync:read', 'sync:write']
+              }
+            })
+          )
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/hub/v1/auth/oauth/exchange') {
+          exchangeAttempts += 1
+          if (!verifyReplay(req, res, url.pathname)) return
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'application/json')
+          res.end(
+            JSON.stringify({
+              ok: true,
+              hubId: 'hub-clock-a',
+              serverTimeMs: serverTimeRef.nowMs,
+              accessToken: 'clk-oauth-access',
+              refreshToken: 'clk-oauth-refresh',
+              signingKeyBase64Url: 'clk-oauth-sign',
+              device: {
+                deviceId: 'dev-clk-1',
+                accountId: 'acc-clk-1',
+                tenantId: 't1',
+                ownerId: 'u1',
+                sessionId: 'sess-clk-oauth',
+                deviceKeyFingerprint: 'fp-clk-1',
+                accessExpiresAtMs: serverTimeRef.nowMs + 900_000,
+                refreshExpiresAtMs: serverTimeRef.nowMs + 86_400_000,
+                scopes: ['sync:read', 'sync:write']
+              }
+            })
+          )
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/hub/v1/auth/register') {
+          registerAttempts += 1
+          if (!verifyReplay(req, res, url.pathname)) return
+          res.statusCode = 201
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/hub/v1/sessions/refresh') {
+          refreshAttempts += 1
+          if (!verifyReplay(req, res, url.pathname)) return
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'application/json')
+          res.end(
+            JSON.stringify({
+              ok: true,
+              hubId: 'hub-clock-a',
+              serverTimeMs: serverTimeRef.nowMs,
+              accessToken: 'clk-access-2',
+              refreshToken: 'clk-refresh-2',
+              device: {
+                deviceId: 'dev-clk-1',
+                accountId: 'acc-clk-1',
+                sessionId: 'sess-clk-2',
+                deviceKeyFingerprint: 'fp-clk-1',
+                accessExpiresAtMs: serverTimeRef.nowMs + 900_000,
+                refreshExpiresAtMs: serverTimeRef.nowMs + 86_400_000,
+                scopes: ['sync:read', 'sync:write']
+              }
+            })
+          )
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/hub/v1/ws/tickets') {
+          wsTicketAttempts += 1
+          if (!verifyReplay(req, res, url.pathname)) return
+          res.statusCode = 201
+          res.setHeader('Content-Type', 'application/json')
+          res.end(
+            JSON.stringify({
+              ok: true,
+              ticketId: 'wst_clk_1',
+              ticket: 'ticket_clk_ok',
+              expiresAtMs: serverTimeRef.nowMs + 30_000,
+              wsPath: '/api/hub/v1/ws'
+            })
+          )
+          return
+        }
+
+        res.statusCode = 404
+        res.end(JSON.stringify({ ok: false, code: 'NOT_FOUND' }))
+      })
+    })
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const port = (server.address() as { port: number }).port
+    const endpointA = `http://127.0.0.1:${port}`
+    const endpointB = `http://localhost:${port}`
+
+    const safeStorage: DesktopSafeStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      isAsyncEncryptionAvailable: async () => true,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+      encryptStringAsync: async (plain: string) => Buffer.from(`enc:${plain}`, 'utf8'),
+      decryptStringAsync: async (buf: Buffer) => ({
+        result: buf.toString('utf8').slice(4),
+        shouldReEncrypt: false
+      })
+    }
+
+    const store = new DesktopServerProfileStore({ userDataDir: dir, safeStorage })
+    const proxy = new DesktopHubProxyService({
+      store,
+      now: () => serverTimeRef.nowMs + localClockSkewMs
+    })
+
+    try {
+      await store.upsertProfile({
+        hubId: 'hub-clock-a',
+        displayName: 'Clock Hub A',
+        endpointUrl: endpointA,
+        allowIsolatedLoopback: true
+      })
+      await store.upsertProfile({
+        hubId: 'hub-clock-b',
+        displayName: 'Clock Hub B',
+        endpointUrl: endpointB,
+        allowIsolatedLoopback: true
+      })
+
+      // 1. Cold oauth/exchange & invite register MUST NOT auto-retry on REPLAY_DETECTED
+      const coldExchange = await proxy.submitDesktopAuth('hub-clock-a', {
+        kind: 'oauth/exchange',
+        exchange_code: 'one-time-code',
+        app_code_verifier: 'verifier-1'
+      })
+      expect(coldExchange.ok).toBe(false)
+      expect(exchangeAttempts).toBe(1)
+
+      const coldRegister = await proxy.submitDesktopAuth('hub-clock-a', {
+        kind: 'register',
+        email: 'invite@example.invalid',
+        password: 'StrongPassword!2026',
+        inviteToken: 'hubinv_once'
+      })
+      expect(coldRegister.ok).toBe(false)
+      expect(registerAttempts).toBe(1)
+
+      // 2. Cold login calibrates once on REPLAY_DETECTED, retries with a fresh nonce, and succeeds
+      const loginRes = await proxy.submitDesktopAuth('hub-clock-a', {
+        kind: 'login',
+        username: 'user@example.invalid',
+        password: 'Password!2026',
+        deviceName: 'Desktop'
+      })
+      expect(loginRes.ok).toBe(true)
+      expect(proxy.getClockOffsetMs('hub-clock-a')).toBe(180_000)
+      expect(proxy.getClockOffsetMs('hub-clock-b')).toBe(0) // Strictly per-hubId isolated
+
+      // 3. Subsequent oauth/exchange, refreshSession, and issueWsTicket succeed on first attempt with aligned timestamps
+      const warmExchange = await proxy.submitDesktopAuth('hub-clock-a', {
+        kind: 'oauth/exchange',
+        exchange_code: 'one-time-code-2',
+        app_code_verifier: 'verifier-2'
+      })
+      expect(warmExchange.ok).toBe(true)
+      expect(exchangeAttempts).toBe(2)
+
+      const refreshRes = await proxy.refreshSession({ hubId: 'hub-clock-a', accountId: 'acc-clk-1' })
+      expect(refreshRes.ok).toBe(true)
+      expect(refreshAttempts).toBe(1)
+
+      const wsRes = await proxy.issueWsTicket({ hubId: 'hub-clock-a', accountId: 'acc-clk-1' })
+      expect(wsRes.ok).toBe(true)
+      expect(wsTicketAttempts).toBe(1)
+
+      // 4. Out-of-bounds (>5min) and mismatched-hubId serverTimeMs are rejected without poisoning valid cache
+      healthMode = 'huge'
+      expect(await proxy.syncClockOffset('hub-clock-a')).toBeNull()
+      expect(proxy.getClockOffsetMs('hub-clock-a')).toBe(180_000)
+
+      healthMode = 'mismatch'
+      expect(await proxy.syncClockOffset('hub-clock-a')).toBeNull()
+      expect(proxy.getClockOffsetMs('hub-clock-a')).toBe(180_000)
+
+      // 5. TTL expiry (>5min) evicts stale offset; refreshSession & issueWsTicket self-heal once on REPLAY_DETECTED
+      //    with fresh nonces and preserve session credentials instead of wiping safeStorage.
+      healthMode = 'normal'
+      serverTimeRef.nowMs += 6 * 60_000
+      expect(proxy.getClockOffsetMs('hub-clock-a')).toBe(0)
+
+      const refreshAfterTtl = await proxy.refreshSession({ hubId: 'hub-clock-a', accountId: 'acc-clk-1' })
+      expect(refreshAfterTtl.ok).toBe(true)
+      expect(refreshAttempts).toBe(3) // 1 rejected REPLAY_DETECTED + 1 calibrated retry with fresh nonce
+      expect(await store.readSessionSecretForMain({ hubId: 'hub-clock-a', accountId: 'acc-clk-1' })).toBeTruthy()
+
+      // Expire again and verify issueWsTicket also self-heals once on REPLAY_DETECTED
+      serverTimeRef.nowMs += 6 * 60_000
+      const ticketAfterTtl = await proxy.issueWsTicket({ hubId: 'hub-clock-a', accountId: 'acc-clk-1' })
+      expect(ticketAfterTtl.ok).toBe(true)
+      expect(wsTicketAttempts).toBe(3)
+
+      // 6. Changing profile endpointUrl immediately invalidates cached offset
+      await store.upsertProfile({
+        hubId: 'hub-clock-a',
+        displayName: 'Clock Hub A',
+        endpointUrl: endpointB,
+        allowIsolatedLoopback: true
+      })
+      expect(proxy.getClockOffsetMs('hub-clock-a')).toBe(0)
+      expect(recordedTimestamps.length).toBeGreaterThan(0)
+    } finally {
+      proxy.abortScope()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

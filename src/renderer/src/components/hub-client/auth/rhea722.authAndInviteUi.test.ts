@@ -474,4 +474,145 @@ describe('RHEA-722 DynamicHubLoginForm, ForceChangePasswordGate, InviteActivatio
     })
     expect(unlinkMyIdentity).toHaveBeenCalledWith(SYNTH_AUTH, 'github')
   })
+
+  it('blocks window.location.assign in Electron desktop bridge mode without onOAuthActivate while preserving Stage 2 callback and pure Web flows', async () => {
+    const win = window as unknown as Record<string, unknown> & {
+      location?: { assign?: (url: string) => void }
+    }
+    const origElectron = win.electron
+    const origApi = win.api
+    const origDesktopOAuth = win.desktopHubOAuth
+    const origBotark = win.botark
+    const origLocation = win.location
+    const assignSpy = vi.fn()
+    win.location = { ...(origLocation ?? {}), assign: assignSpy }
+
+    const makeOAuthInvitePreview = (): HubInvitePreview => ({
+      token: 'inv_oauth_bridge',
+      valid: true,
+      status: 'valid',
+      role: 'user',
+      inviterName: 'Admin Alice',
+      maxUses: 3,
+      usedCount: 0,
+      remainingUses: 3,
+      expiresAtMs: Date.now() + 86_400_000,
+      passwordEnabled: true,
+      oauthProviders: ['google', 'github']
+    })
+
+    try {
+      // 1. Electron desktop bridge detected (window.electron / window.api.serverProfiles / window.desktopHubOAuth / window.botark)
+      //    WITHOUT onOAuthActivate -> fail-closed: hide OAuth buttons, show email/password notice, NEVER navigate main window.
+      for (const bridgeSetup of [
+        () => {
+          win.electron = { serverProfiles: {} }
+        },
+        () => {
+          win.api = { serverProfiles: {} }
+        },
+        () => {
+          win.desktopHubOAuth = { start: vi.fn(), cancel: vi.fn() }
+        },
+        () => {
+          win.botark = {}
+        }
+      ]) {
+        delete win.electron
+        delete win.api
+        delete win.desktopHubOAuth
+        delete win.botark
+        assignSpy.mockClear()
+        bridgeSetup()
+
+        const desktopContainer = mount(
+          createElement(InviteActivationView, {
+            endpointUrl: 'https://hub.example.test',
+            token: 'inv_oauth_bridge',
+            client: {
+              previewInvite: vi.fn().mockResolvedValue(makeOAuthInvitePreview()),
+              activateInvite: vi.fn()
+            }
+          })
+        )
+        await flushMicrotasks()
+
+        expect(findByTestId(desktopContainer, 'invite-oauth-section')).toBeUndefined()
+        expect(findByTestId(desktopContainer, 'invite-oauth-btn-google')).toBeUndefined()
+        expect(findByTestId(desktopContainer, 'invite-oauth-btn-github')).toBeUndefined()
+        expect(findByTestId(desktopContainer, 'invite-desktop-oauth-unsupported')?.textContent).toContain(
+          '邮箱与密码'
+        )
+        expect(findByTestId(desktopContainer, 'invite-password-form')).toBeTruthy()
+        expect(assignSpy).not.toHaveBeenCalled()
+      }
+
+      // 2. Electron desktop bridge WITH explicit onOAuthActivate (Stage 2) -> renders buttons and calls onOAuthActivate
+      delete win.electron
+      delete win.api
+      delete win.desktopHubOAuth
+      delete win.botark
+      win.electron = { serverProfiles: {} }
+      assignSpy.mockClear()
+      const onOAuthActivate = vi.fn()
+      const wiredContainer = mount(
+        createElement(InviteActivationView, {
+          endpointUrl: 'https://hub.example.test',
+          token: 'inv_oauth_bridge',
+          client: {
+            previewInvite: vi.fn().mockResolvedValue(makeOAuthInvitePreview()),
+            activateInvite: vi.fn()
+          },
+          onOAuthActivate
+        })
+      )
+      await flushMicrotasks()
+
+      expect(findByTestId(wiredContainer, 'invite-desktop-oauth-unsupported')).toBeUndefined()
+      const desktopGithubBtn = findByTestId(wiredContainer, 'invite-oauth-btn-github')
+      expect(desktopGithubBtn).toBeTruthy()
+      act(() => clickNode(desktopGithubBtn))
+      expect(onOAuthActivate).toHaveBeenCalledWith(
+        'github',
+        'https://hub.example.test/api/hub/v1/auth/oauth/github/start?mode=invite&invite=inv_oauth_bridge'
+      )
+      expect(assignSpy).not.toHaveBeenCalled()
+
+      // 3. Pure Web environment (no desktop bridge) WITHOUT onOAuthActivate -> preserves Web redirect
+      delete win.electron
+      delete win.api
+      delete win.desktopHubOAuth
+      delete win.botark
+      assignSpy.mockClear()
+      const webContainer = mount(
+        createElement(InviteActivationView, {
+          endpointUrl: 'https://hub.example.test',
+          token: 'inv_oauth_bridge',
+          client: {
+            previewInvite: vi.fn().mockResolvedValue(makeOAuthInvitePreview()),
+            activateInvite: vi.fn()
+          }
+        })
+      )
+      await flushMicrotasks()
+
+      expect(findByTestId(webContainer, 'invite-desktop-oauth-unsupported')).toBeUndefined()
+      const webGoogleBtn = findByTestId(webContainer, 'invite-oauth-btn-google')
+      expect(webGoogleBtn).toBeTruthy()
+      act(() => clickNode(webGoogleBtn))
+      expect(assignSpy).toHaveBeenCalledWith(
+        'https://hub.example.test/api/hub/v1/auth/oauth/google/start?mode=invite&invite=inv_oauth_bridge'
+      )
+    } finally {
+      if (origElectron === undefined) delete win.electron
+      else win.electron = origElectron
+      if (origApi === undefined) delete win.api
+      else win.api = origApi
+      if (origDesktopOAuth === undefined) delete win.desktopHubOAuth
+      else win.desktopHubOAuth = origDesktopOAuth
+      if (origBotark === undefined) delete win.botark
+      else win.botark = origBotark
+      win.location = origLocation
+    }
+  })
 })

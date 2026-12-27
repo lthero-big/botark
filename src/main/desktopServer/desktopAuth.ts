@@ -20,6 +20,9 @@ const allowedErrors = new Set([
   'OAUTH_DISABLED',
   'OAUTH_USER_NOT_AUTHORIZED',
   'OAUTH_PKCE_MISMATCH',
+  'OAUTH_STATE_INVALID',
+  'VERIFIED_EMAIL_REQUIRED',
+  'RATE_LIMITED',
   'INVITE_INVALID',
   'INVITE_REVOKED',
   'INVITE_EXPIRED',
@@ -37,6 +40,10 @@ export function authFailure(code?: string): AuthResult {
   return { ok: false, errorCode: code && allowedErrors.has(code) ? code : 'AUTH_FAILED' }
 }
 
+export interface DesktopOAuthOptions {
+  readonly allowIsolatedLoopback?: boolean
+}
+
 const callbackPath = '/botark-oauth/callback'
 
 // Main only. The caller binds exchange to the authorized profile that initiated login.
@@ -44,11 +51,21 @@ export async function desktopOAuth(
   origin: string,
   provider: 'google' | 'github',
   signal: AbortSignal,
-  exchange: (code: string, verifier: string) => Promise<AuthResult>
+  exchange: (code: string, verifier: string) => Promise<AuthResult>,
+  options?: DesktopOAuthOptions
 ): Promise<AuthResult> {
-  const endpoint = new URL(origin)
+  let endpoint: URL
+  try {
+    endpoint = new URL(origin)
+  } catch {
+    return authFailure()
+  }
+  const allowLoopbackHttp =
+    options?.allowIsolatedLoopback === true &&
+    endpoint.protocol === 'http:' &&
+    (endpoint.hostname === '127.0.0.1' || endpoint.hostname === 'localhost')
   if (
-    endpoint.protocol !== 'https:' ||
+    (endpoint.protocol !== 'https:' && !allowLoopbackHttp) ||
     endpoint.username ||
     endpoint.password ||
     (provider !== 'google' && provider !== 'github')
