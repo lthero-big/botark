@@ -127,27 +127,28 @@ async fn get_json(client: &reqwest::Client, url: &str, token: &str) -> (u16, Val
     (status, json_body)
 }
 
-async fn login_device(
+async fn login_device_with_tenant(
     client: &reqwest::Client,
     base: &str,
     username: &str,
     password: &str,
     device_name: &str,
+    tenant_id: Option<&str>,
 ) -> (String, String) {
     let mut req = client.post(format!("{}/api/hub/v1/auth/login", base));
     for (k, v) in replay_headers() {
         req = req.header(k, v);
     }
-    let resp = req
-        .json(&json!({
-            "username": username,
-            "password": password,
-            "deviceName": device_name,
-            "platform": "mac"
-        }))
-        .send()
-        .await
-        .unwrap();
+    let mut payload = json!({
+        "username": username,
+        "password": password,
+        "deviceName": device_name,
+        "platform": "mac"
+    });
+    if let Some(tid) = tenant_id {
+        payload["tenantId"] = json!(tid);
+    }
+    let resp = req.json(&payload).send().await.unwrap();
     let status = resp.status().as_u16();
     let body: Value = resp.json().await.unwrap();
     assert_eq!(status, 200, "login failed for {}: {}", username, body);
@@ -155,6 +156,16 @@ async fn login_device(
         body["accessToken"].as_str().unwrap().to_string(),
         body["device"]["deviceId"].as_str().unwrap().to_string(),
     )
+}
+
+async fn login_device(
+    client: &reqwest::Client,
+    base: &str,
+    username: &str,
+    password: &str,
+    device_name: &str,
+) -> (String, String) {
+    login_device_with_tenant(client, base, username, password, device_name, None).await
 }
 
 async fn connect_ws(
@@ -311,8 +322,15 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
     let (tok_owner, _) = login_device(&client, &base, "synth_owner", "OwnerPass!1234", "OwnerMac").await;
     let (tok_peer, _) = login_device(&client, &base, "synth_peer", "PeerPass!1234", "PeerMac").await;
     let (tok_iso, _) = login_device(&client, &base, "synth_iso", "IsoPass!12345", "IsoMac").await;
-    let (tok_tenant2, _) =
-        login_device(&client, &base, "synth_other_tenant", "TenantPass!12", "Tenant2Mac").await;
+    let (tok_tenant2, _) = login_device_with_tenant(
+        &client,
+        &base,
+        "synth_other_tenant",
+        "TenantPass!12",
+        "Tenant2Mac",
+        Some("tenant-other-synth"),
+    )
+    .await;
     let api = format!("{}/api/hub/v1", base);
 
     // Put owner and peer into the same shared workspace; keep iso in isolated_account
