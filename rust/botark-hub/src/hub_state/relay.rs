@@ -5,6 +5,29 @@ use std::time::Duration;
 use FriendCollabRunState as S;
 
 const LEASE_MS: i64 = 35_000;
+
+#[derive(Debug, Clone)]
+pub(crate) struct RelayAttachmentGrant {
+    pub grant_id: String,
+    pub binding_sha256: String,
+    pub tenant_id: String,
+    pub device_id: String,
+    pub node_id: String,
+    pub lease_id: String,
+    pub run_id: String,
+    pub source_conversation_id: String,
+    pub target_route_key: String,
+    pub attachment_id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: usize,
+    pub sha256: String,
+    pub expires_at_ms: i64,
+    pub max_fetches: u32,
+    pub fetch_count: u32,
+    pub invalidated: bool,
+}
+
 pub(super) struct Job {
     source: RequestContext,
     payload: Value,
@@ -15,6 +38,7 @@ pub(super) struct Job {
     outbound: Option<(String, u64)>,
     resume: Option<S>,
     reply: Option<String>,
+    attachments: Vec<CollabMediaRefSummary>,
 }
 
 fn denied(code: &str) -> HubError {
@@ -55,12 +79,108 @@ impl HubEngine {
         })
     }
 
+    pub(crate) fn invalidate_relay_grants_for_run(&self, tenant_id: &str, run_id: &str) {
+        let mut grants = self.relay_attachment_grants.lock().unwrap();
+        for g in grants.values_mut() {
+            if g.tenant_id == tenant_id && g.run_id == run_id {
+                g.invalidated = true;
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_relay_grants_for_attachments(
+        &self,
+        tenant_id: &str,
+        attachment_ids: &[String],
+    ) {
+        if attachment_ids.is_empty() {
+            return;
+        }
+        let mut grants = self.relay_attachment_grants.lock().unwrap();
+        for g in grants.values_mut() {
+            if g.tenant_id == tenant_id
+                && attachment_ids.iter().any(|id| id == &g.attachment_id)
+            {
+                g.invalidated = true;
+            }
+        }
+    }
+
+    /// Test & runtime helper: expires all active relay attachment grants for a run immediately.
+    pub fn expire_relay_grants_for_run(&self, tenant_id: &str, run_id: &str) {
+        let mut grants = self.relay_attachment_grants.lock().unwrap();
+        for g in grants.values_mut() {
+            if g.tenant_id == tenant_id && g.run_id == run_id {
+                g.expires_at_ms = now_ms() - 1;
+            }
+        }
+    }
+
+    /// Checks whether at least one online execution node for `route` exists AND (when `attachments`
+    /// is non-empty) explicitly authorizes every attachment's MIME, count, and size.
+    /// Returns:
+    /// - `Ok(false)` when NO online node is available (caller should converge to `NodeOffline`);
+    /// - `Ok(true)` when at least one online node satisfies the media gate;
+    /// - `Err(RELAY_MEDIA_CAPABILITY_UNSUPPORTED)` when online node(s) exist but NONE authorize the requested media.
+    pub(crate) fn check_relay_online_and_media_capable(
+        &self,
+        ctx: &RequestContext,
+        route: &BotRouteTuple,
+        attachments: &[CollabMediaRefSummary],
+    ) -> HubResult<bool> {
+        let inner = self.inner.read().unwrap();
+        let key = route.route_key();
+        let pinned = inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == key)
+            .and_then(|b| b.execution_node_id.as_deref());
+        let now = now_ms();
+        let online_nodes: Vec<&HubExecutionNodeStatus> = inner
+            .event_log
+            .execution_nodes
+            .iter()
+            .filter(|n| {
+                n.tenant_id == ctx.tenant_id
+                    && n.account_id == route.account_id
+                    && n.status == "online"
+                    && pinned.is_none_or(|id| id == n.node_id)
+                    && n.exposed_bot_keys.contains(&key)
+                    && now - n.last_heartbeat_at_ms <= DEFAULT_DESKTOP_NODE_TTL_MS
+                    && Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &n.device_id, true)
+                        .is_ok()
+            })
+            .collect();
+        if online_nodes.is_empty() {
+            return Ok(false);
+        }
+        if attachments.is_empty() {
+            return Ok(true);
+        }
+        let mut last_err: Option<HubError> = None;
+        for n in online_nodes {
+            match crate::availability::evaluate_local_relay_media_capability(n, &key, attachments) {
+                Ok(()) => return Ok(true),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            HubError::new(
+                "RELAY_MEDIA_CAPABILITY_UNSUPPORTED",
+                "No online Local Relay node authorizes the requested media attachments",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            )
+        }))
+    }
+
     pub(crate) async fn wait_relay(
         &self,
         ctx: &RequestContext,
         r: &FriendCollabRun,
         compiled: crate::context_governance::CompiledCollabTurnContext,
         excerpts: Vec<String>,
+        attachments: Vec<CollabMediaRefSummary>,
         timeout: u64,
     ) -> HubResult<(FriendCollabRun, Option<String>)> {
         let id = &r.run_id;
@@ -73,7 +193,9 @@ impl HubEngine {
             "turnIndex": r.turn_index, "isolatedSessionMode": "fresh_session",
             "includesFullHistory": false, "collabProviderSessionId": compiled.provider_session_id_to_send,
             "systemPrefix": compiled.system_prefix.unwrap_or_default(),
-            "coreQuestion": r.core_question, "authorizedExcerpts": excerpts, "timeoutMs": timeout
+            "coreQuestion": r.core_question, "authorizedExcerpts": excerpts,
+            "forwardedAttachmentCount": attachments.len(),
+            "timeoutMs": timeout
         });
         if let Err(e) = check_payload(&payload) {
             self.transition_collab_run_state(
@@ -103,6 +225,7 @@ impl HubEngine {
                 outbound: None,
                 resume: None,
                 reply: None,
+                attachments,
             },
         );
         loop {
@@ -124,6 +247,8 @@ impl HubEngine {
             };
             if run.state.is_terminal() {
                 let reply = jobs.remove(id).unwrap().reply;
+                drop(jobs);
+                self.invalidate_relay_grants_for_run(&ctx.tenant_id, id);
                 return Ok((run, reply));
             }
             let now = now_ms();
@@ -254,6 +379,16 @@ impl HubEngine {
             {
                 continue;
             }
+            if !j.attachments.is_empty()
+                && crate::availability::evaluate_local_relay_media_capability(
+                    &node,
+                    &route.route_key(),
+                    &j.attachments,
+                )
+                .is_err()
+            {
+                continue;
+            }
             let Some((_, msg, seq)) = self.commit_collab_run_dispatch(&j.source, id, &j.prompt)?
             else {
                 continue;
@@ -261,8 +396,10 @@ impl HubEngine {
             j.owner = Some((nid.into(), ctx.device_id.clone()));
             j.outbound = Some((msg, seq));
             let now = now_ms();
-            j.payload["leaseId"] = json!(format!("njl_{}", generate_uuid_v7(now)));
-            j.payload["leaseExpiresAtMs"] = json!(now + LEASE_MS);
+            let lease_id = format!("njl_{}", generate_uuid_v7(now));
+            let lease_expires_at_ms = now + LEASE_MS;
+            j.payload["leaseId"] = json!(lease_id);
+            j.payload["leaseExpiresAtMs"] = json!(lease_expires_at_ms);
             {
                 let mut inner = self.inner.write().unwrap();
                 let lease = j.payload["leaseId"].as_str().unwrap();
@@ -281,12 +418,381 @@ impl HubEngine {
                 meta.lease_binding = Some(sha256_hex(&format!("{}:{nid}:{lease}", ctx.device_id)));
                 self.persist_event_log(&inner)?;
             }
+            // Mint short-lived one-time scoped attachment grants (ZERO raw base64 in claim JSON!)
+            if !j.attachments.is_empty() {
+                let src_conv_id = {
+                    let inner = self.inner.read().unwrap();
+                    inner
+                        .event_log
+                        .collab_runs
+                        .iter()
+                        .find(|r| &r.run_id == id)
+                        .map(|r| r.source_conversation_id.clone())
+                        .unwrap_or_default()
+                };
+                let mut grant_views: Vec<Value> = Vec::with_capacity(j.attachments.len());
+                let mut grants_guard = self.relay_attachment_grants.lock().unwrap();
+                for att in &j.attachments {
+                    let Some(ref att_id) = att.attachment_id else {
+                        continue;
+                    };
+                    let (_, binding) = compute_relay_attachment_grant_binding(
+                        &ctx.tenant_id,
+                        &ctx.device_id,
+                        nid,
+                        &lease_id,
+                        id,
+                        att_id,
+                    )?;
+                    let grant_id = format!("rlg_{}", random_hex(12));
+                    let grant = RelayAttachmentGrant {
+                        grant_id: grant_id.clone(),
+                        binding_sha256: binding,
+                        tenant_id: ctx.tenant_id.clone(),
+                        device_id: ctx.device_id.clone(),
+                        node_id: nid.to_string(),
+                        lease_id: lease_id.clone(),
+                        run_id: id.clone(),
+                        source_conversation_id: src_conv_id.clone(),
+                        target_route_key: route.route_key(),
+                        attachment_id: att_id.clone(),
+                        name: att.name.clone(),
+                        mime_type: att.mime_type.clone(),
+                        size_bytes: att.size_bytes,
+                        sha256: att.sha256.clone(),
+                        expires_at_ms: lease_expires_at_ms,
+                        max_fetches: 1,
+                        fetch_count: 0,
+                        invalidated: false,
+                    };
+                    grant_views.push(json!({
+                        "grantId": grant.grant_id,
+                        "attachmentId": grant.attachment_id,
+                        "name": grant.name,
+                        "mimeType": grant.mime_type,
+                        "sizeBytes": grant.size_bytes,
+                        "sha256": grant.sha256,
+                        "expiresAtMs": grant.expires_at_ms,
+                        "maxFetches": grant.max_fetches
+                    }));
+                    grants_guard.insert(grant_id, grant);
+                }
+                j.payload["attachmentGrants"] = Value::Array(grant_views);
+            }
             leases.push(j.payload.clone());
             if leases.len() == limit {
                 break;
             }
         }
         Ok(leases)
+    }
+
+    /// Controlled one-time attachment fetch for Local Relay (`GET /api/hub/v1/nodes/{node}/collab-jobs/{lease}/attachments/{attachment_id}`).
+    /// Enforces header-only `X-BotArk-Relay-Grant`, binding hash, expiry, single-use (`maxFetches = 1`),
+    /// live run/cancel/revocation status, node online status, and non-shredded source attachment.
+    /// Zero blob copies: decrypts the existing encrypted blob in-place using its AAD.
+    pub(crate) fn fetch_relay_attachment_with_grant(
+        &self,
+        ctx: &RequestContext,
+        nid: &str,
+        lease: &str,
+        attachment_id: &str,
+        grant_id: &str,
+    ) -> HubResult<(Vec<u8>, String, String)> {
+        validate_attachment_id(attachment_id)?;
+        let node = self.relay_node(ctx, nid)?;
+        let now = now_ms();
+
+        let deny_grant = |code: &str, msg: &str, status: StatusCode| -> HubError {
+            let mut inner = self.inner.write().unwrap();
+            Self::push_audit(
+                &mut inner,
+                "relay.grant_denied",
+                "deny",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                None,
+                Some("attachment"),
+                Some(attachment_id),
+                Some(code),
+            );
+            let _ = self.persist_security_state(&mut inner);
+            HubError::new(code, msg, status)
+        };
+
+        let grant = {
+            let grants = self.relay_attachment_grants.lock().unwrap();
+            let Some(g) = grants.get(grant_id.trim()) else {
+                drop(grants);
+                return Err(deny_grant(
+                    "RELAY_GRANT_INVALID",
+                    "Relay attachment grant is unknown or invalid",
+                    StatusCode::FORBIDDEN,
+                ));
+            };
+            g.clone()
+        };
+
+        if grant.invalidated
+            || grant.tenant_id != ctx.tenant_id
+            || grant.device_id != ctx.device_id
+            || grant.node_id != nid
+            || grant.lease_id != lease
+            || grant.attachment_id != attachment_id
+        {
+            return Err(deny_grant(
+                "RELAY_GRANT_INVALID",
+                "Relay attachment grant does not match active lease or was invalidated",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        let (_, expected_binding) = compute_relay_attachment_grant_binding(
+            &ctx.tenant_id,
+            &ctx.device_id,
+            nid,
+            lease,
+            &grant.run_id,
+            attachment_id,
+        )?;
+        if !safe_equal_str(&grant.binding_sha256, &expected_binding) {
+            return Err(deny_grant(
+                "RELAY_GRANT_INVALID",
+                "Relay attachment grant binding verification failed",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        if now > grant.expires_at_ms {
+            return Err(deny_grant(
+                "RELAY_GRANT_EXPIRED",
+                "Relay attachment grant has expired",
+                StatusCode::GONE,
+            ));
+        }
+        if grant.fetch_count >= grant.max_fetches {
+            return Err(deny_grant(
+                "RELAY_GRANT_INVALID",
+                "Relay attachment grant has already been consumed",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+
+        // Check live job lease expiry
+        {
+            let jobs = self.relay.lock().unwrap();
+            match jobs.get(&grant.run_id) {
+                Some(j) if j.payload["leaseId"].as_str() == Some(lease) => {
+                    if j.payload["leaseExpiresAtMs"]
+                        .as_i64()
+                        .is_some_and(|exp| exp <= now)
+                        || j.deadline <= now
+                    {
+                        drop(jobs);
+                        return Err(deny_grant(
+                            "RELAY_GRANT_EXPIRED",
+                            "Relay job lease has expired",
+                            StatusCode::GONE,
+                        ));
+                    }
+                }
+                _ => {
+                    drop(jobs);
+                    return Err(deny_grant(
+                        "RELAY_GRANT_INVALID",
+                        "Relay job is no longer active for this lease",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+            }
+        }
+
+        // Live state verification: node online, run active & not cancelled, permission intact, source attachment not shredded
+        let (att_rec, legacy_slot) = {
+            let inner = self.inner.read().unwrap();
+            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)
+                .map_err(|_| {
+                    HubError::new(
+                        "RELAY_GRANT_INVALID",
+                        "Node device is no longer active",
+                        StatusCode::FORBIDDEN,
+                    )
+                })?;
+            if node.status != "online"
+                || now - node.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS
+                || !node.exposed_bot_keys.contains(&grant.target_route_key)
+            {
+                return Err(HubError::new(
+                    "RELAY_GRANT_INVALID",
+                    "Relay node is offline or no longer exposes target bot",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            let Some(run) = inner
+                .event_log
+                .collab_runs
+                .iter()
+                .find(|r| r.tenant_id == ctx.tenant_id && r.run_id == grant.run_id)
+            else {
+                return Err(HubError::new(
+                    "RELAY_GRANT_INVALID",
+                    "Collab run not found",
+                    StatusCode::FORBIDDEN,
+                ));
+            };
+            let cancel_requested = inner
+                .event_log
+                .collab_run_internals
+                .get(&grant.run_id)
+                .is_some_and(|m| m.cancel_requested);
+            if run.state.is_terminal() || cancel_requested {
+                return Err(HubError::new(
+                    "RELAY_GRANT_INVALID",
+                    "Collab run was cancelled, revoked, or already terminated",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            let Some(thread) = inner.event_log.collab_threads.iter().find(|t| {
+                t.tenant_id == ctx.tenant_id && t.collab_thread_id == run.collab_thread_id
+            }) else {
+                return Err(HubError::new(
+                    "RELAY_GRANT_INVALID",
+                    "Collab thread not found",
+                    StatusCode::FORBIDDEN,
+                ));
+            };
+            if thread.status != FriendCollabThreadStatus::Active {
+                return Err(HubError::new(
+                    "RELAY_GRANT_INVALID",
+                    "Collab thread was revoked or archived",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            let source_ctx = {
+                let jobs = self.relay.lock().unwrap();
+                jobs.get(&grant.run_id).map(|j| j.source.clone())
+            };
+            if let Some(ref sctx) = source_ctx {
+                let perm_ok = self
+                    .evaluate_collab_permission_locked(
+                        &inner,
+                        sctx,
+                        &run.caller_route,
+                        &run.target_route,
+                        Some(&run.caller_display_name),
+                    )
+                    .is_ok_and(|p| p.permission_boundary_hash == thread.permission_boundary_hash);
+                if !perm_ok {
+                    return Err(HubError::new(
+                        "RELAY_GRANT_INVALID",
+                        "Collaboration permission was revoked",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+            }
+
+            let Some(att) = inner.event_log.attachments.iter().find(|a| {
+                a.tenant_id == ctx.tenant_id
+                    && a.conversation_id == grant.source_conversation_id
+                    && a.attachment_id == attachment_id
+            }) else {
+                return Err(HubError::new(
+                    "ATTACHMENT_SHREDDED",
+                    "Source attachment no longer exists",
+                    StatusCode::NOT_FOUND,
+                ));
+            };
+            if att.status.as_deref() == Some("shredded") {
+                return Err(HubError::new(
+                    "ATTACHMENT_SHREDDED",
+                    "Source attachment was shredded",
+                    StatusCode::NOT_FOUND,
+                ));
+            }
+            if !att.parent_message_id.is_empty() {
+                let key = conv_composite_key(&ctx.tenant_id, &grant.source_conversation_id);
+                if inner
+                    .event_log
+                    .messages_by_conversation
+                    .get(&key)
+                    .and_then(|list| list.iter().find(|m| m.message_id == att.parent_message_id))
+                    .is_some_and(|m| m.status == "deleted")
+                {
+                    return Err(HubError::new(
+                        "ATTACHMENT_SHREDDED",
+                        "Source message was deleted and attachment shredded",
+                        StatusCode::NOT_FOUND,
+                    ));
+                }
+            }
+            let legacy = if att.content_slot_id.starts_with("blob:") {
+                None
+            } else {
+                inner.content_slots.slots.get(&att.content_slot_id).cloned()
+            };
+            (att.clone(), legacy)
+        };
+
+        let bytes = if att_rec.content_slot_id.starts_with("blob:") {
+            let aad = build_attachment_aad(
+                &att_rec.tenant_id,
+                &att_rec.conversation_id,
+                &att_rec.attachment_id,
+            );
+            self.storage
+                .get_attachment_blob(&att_rec.attachment_id, &aad)?
+                .ok_or_else(|| {
+                    HubError::new(
+                        "ATTACHMENT_SHREDDED",
+                        "Source attachment blob was shredded",
+                        StatusCode::NOT_FOUND,
+                    )
+                })?
+        } else if let Some(s) = legacy_slot {
+            BASE64_STD
+                .decode(s.trim())
+                .unwrap_or_else(|_| s.as_bytes().to_vec())
+        } else {
+            return Err(HubError::new(
+                "ATTACHMENT_SHREDDED",
+                "Source attachment blob was shredded",
+                StatusCode::NOT_FOUND,
+            ));
+        };
+
+        let actual_sha = sha256_bytes_hex(&bytes);
+        if !grant.sha256.is_empty() && !safe_equal_str(&actual_sha, &grant.sha256) {
+            return Err(HubError::new(
+                "ATTACHMENT_INTEGRITY_MISMATCH",
+                "Attachment SHA-256 digest mismatch",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ));
+        }
+
+        // Consume one-time fetch atomically
+        {
+            let mut grants = self.relay_attachment_grants.lock().unwrap();
+            let Some(g) = grants.get_mut(grant_id.trim()) else {
+                return Err(HubError::new(
+                    "RELAY_GRANT_INVALID",
+                    "Relay attachment grant vanished",
+                    StatusCode::FORBIDDEN,
+                ));
+            };
+            if g.invalidated || g.fetch_count >= g.max_fetches {
+                return Err(HubError::new(
+                    "RELAY_GRANT_INVALID",
+                    "Relay attachment grant already consumed or invalidated",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            g.fetch_count += 1;
+        }
+
+        let sniffed_mime = att_rec
+            .sniffed_mime_type
+            .clone()
+            .unwrap_or_else(|| att_rec.mime_type.clone());
+        Ok((bytes, sniffed_mime, actual_sha))
     }
 
     pub(crate) fn update_job(
@@ -381,6 +887,8 @@ impl HubEngine {
         let mut cancellation = None;
         let mut approval = None;
         let mut success = None;
+        let mut pending_relay_artifacts: Vec<(crate::connectors::ConnectorGeneratedArtifact, Option<String>)> =
+            Vec::new();
         if complete {
             match body["outcome"].as_str() {
                 Some("completed") => {
@@ -389,6 +897,73 @@ impl HubEngine {
                             "APPROVAL_REQUIRED",
                             "Resume approval first",
                         ));
+                    }
+                    // Validate optional `outputArtifacts` against node's explicit outbound artifact capability gate (`RHEA-731` §3.2 / §4)
+                    if let Some(arr) = body.get("outputArtifacts").and_then(|v| v.as_array()) {
+                        if !arr.is_empty() {
+                            let mut cap_checks: Vec<(String, usize)> = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                let mime = item
+                                    .get("mimeType")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        HubError::invalid_input(
+                                            "outputArtifacts[].mimeType is required",
+                                        )
+                                    })?;
+                                let b64 = item
+                                    .get("dataBase64")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        HubError::invalid_input(
+                                            "outputArtifacts[].dataBase64 is required",
+                                        )
+                                    })?;
+                                let approx_bytes = (b64.len() / 4) * 3;
+                                cap_checks.push((mime.to_string(), approx_bytes));
+                                pending_relay_artifacts.push((
+                                    crate::connectors::ConnectorGeneratedArtifact {
+                                        name: item
+                                            .get("name")
+                                            .and_then(|v| v.as_str())
+                                            .map(String::from),
+                                        mime_type: mime.to_string(),
+                                        data_base64: b64.to_string(),
+                                        size_bytes: approx_bytes,
+                                    },
+                                    item.get("sha256")
+                                        .and_then(|v| v.as_str())
+                                        .map(String::from),
+                                ));
+                            }
+                            let node_snap = node.clone();
+                            if let Err(err) =
+                                crate::availability::evaluate_local_relay_outbound_artifact_capability(
+                                    &node_snap,
+                                    &r.target_route_key,
+                                    &cap_checks,
+                                )
+                            {
+                                Self::push_audit(
+                                    &mut inner,
+                                    "relay.artifact_denied",
+                                    "deny",
+                                    Some(&ctx.tenant_id),
+                                    Some(&ctx.actor_id),
+                                    Some(&ctx.device_id),
+                                    Some(&r.source_conversation_id),
+                                    Some("collab_run"),
+                                    Some(&r.run_id),
+                                    Some(&err.code),
+                                );
+                                let _ = self.persist_security_state(&mut inner);
+                                return Err(err);
+                            }
+                        }
                     }
                     let reply = body["replyText"]
                         .as_str()
@@ -526,21 +1101,52 @@ impl HubEngine {
         }
         if let Some((reply, sid)) = success {
             let (msg, seq) = j.outbound.as_ref().unwrap();
-            self.transition_collab_run_state(
-                &ctx.tenant_id,
-                id,
-                &ctx.device_id,
-                S::Synthesizing,
-                "汇总回复",
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?
-            .ok_or_else(terminal)?;
-            let committed = self.commit_collab_run_completion(
+            let staged_artifacts = if !pending_relay_artifacts.is_empty() {
+                let raw_arts: Vec<crate::connectors::ConnectorGeneratedArtifact> =
+                    pending_relay_artifacts.iter().map(|(a, _)| a.clone()).collect();
+                let exp_shas: Vec<Option<String>> =
+                    pending_relay_artifacts.iter().map(|(_, s)| s.clone()).collect();
+                self.stage_collab_output_artifacts(
+                    &j.source,
+                    &r,
+                    &raw_arts,
+                    Some(&exp_shas),
+                    "local_authorized_node",
+                    "local_node_output",
+                    Some(nid),
+                )?
+            } else {
+                Vec::new()
+            };
+            let output_artifact_count = staged_artifacts.len();
+            if self
+                .transition_collab_run_state(
+                    &ctx.tenant_id,
+                    id,
+                    &ctx.device_id,
+                    S::Synthesizing,
+                    "汇总回复",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?
+                .is_none()
+            {
+                self.shred_staged_output_artifacts(&staged_artifacts);
+                return Err(terminal());
+            }
+            let (mds, dmode) = if !j.attachments.is_empty() {
+                (
+                    Some(CollabMediaDeliveryStatus::ForwardedScopedRead),
+                    Some(CollabMediaDeliveryMode::ScopedRelayGrant),
+                )
+            } else {
+                (Some(CollabMediaDeliveryStatus::None), None)
+            };
+            let committed = self.commit_collab_run_completion_with_artifacts(
                 &j.source,
                 id,
                 reply,
@@ -548,6 +1154,9 @@ impl HubEngine {
                 *seq,
                 Some(sid.into()),
                 &j.mode,
+                staged_artifacts,
+                mds,
+                dmode,
             );
             match committed {
                 Ok(Some(_)) => {}
@@ -571,7 +1180,7 @@ impl HubEngine {
             }
             j.reply = Some(reply.into());
             return Ok(
-                json!({"ok":true,"runId":id,"state":"completed","cursorAdvanced":true,"collabProviderSessionIdBound":sid}),
+                json!({"ok":true,"runId":id,"state":"completed","cursorAdvanced":true,"collabProviderSessionIdBound":sid,"outputArtifactCount":output_artifact_count}),
             );
         }
         Ok(

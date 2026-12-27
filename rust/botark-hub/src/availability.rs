@@ -576,3 +576,241 @@ pub fn require_isolation(id: &str) -> crate::error::HubResult<()> {
     }
     Ok(())
 }
+
+/// Node-aware capability projection (`RHEA-731` §3.2): keeps `capability()` default-deny
+/// compatible with `rhea-689-closed-platform-test-vectors.json`, and dynamically reflects
+/// explicit `relayMediaCapabilities` when an online Local Relay node authorizes media.
+pub fn capability_with_node_media<'a>(
+    id: &'a str,
+    tier: &'a str,
+    locality: &str,
+    ready: bool,
+    isolated: bool,
+    node: Option<&crate::models::HubExecutionNodeStatus>,
+    target_route_key: Option<&str>,
+) -> crate::models::ClosedPlatformCollabCapability<'a> {
+    let mut cap = capability(id, tier, locality, ready, isolated);
+    if locality == "desktop_local_node" && ready && !isolated && !no_isolated_session(id) {
+        if let Some(n) = node {
+            if let Some(ref media) = n.relay_media_capabilities {
+                let (in_ok, in_mimes, out_ok, out_mimes) = match target_route_key
+                    .and_then(|rk| media.per_bot_overrides.get(rk))
+                {
+                    Some(ov) => (
+                        ov.supports_inbound_attachments,
+                        ov.allowed_inbound_mimes.clone(),
+                        ov.supports_outbound_artifacts,
+                        ov.allowed_outbound_mimes.clone(),
+                    ),
+                    None => (
+                        media.supports_inbound_attachments,
+                        media.allowed_inbound_mimes.clone(),
+                        media.supports_outbound_artifacts,
+                        media.allowed_outbound_mimes.clone(),
+                    ),
+                };
+                cap.target_support["relayMediaAuthorized"] = serde_json::json!(in_ok);
+                cap.target_support["allowedInboundMimes"] = serde_json::json!(in_mimes);
+                cap.target_support["supportsOutboundArtifacts"] = serde_json::json!(out_ok);
+                cap.target_support["allowedOutboundMimes"] = serde_json::json!(out_mimes);
+                if id == "antigravity" && (in_ok || out_ok) {
+                    cap.target_support["honestLimitation"] = serde_json::json!(
+                        "Authorized node relayMediaCapabilities active (scoped one-time grant); needs_approval pauses run and deep-links to Antigravity Web"
+                    );
+                }
+            }
+        }
+    }
+    cap
+}
+
+/// Fail-closed Local Relay inbound media capability gate (`RHEA-731` §3.2).
+/// Default-deny unless the execution node (or per-bot override) explicitly declares
+/// `supportsInboundAttachments == true` and allows every attachment's MIME, size, and count.
+pub fn evaluate_local_relay_media_capability(
+    node: &crate::models::HubExecutionNodeStatus,
+    target_route_key: &str,
+    attachments: &[crate::models::CollabMediaRefSummary],
+) -> crate::error::HubResult<()> {
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let Some(ref caps) = node.relay_media_capabilities else {
+        return Err(crate::error::HubError::new(
+            "RELAY_MEDIA_CAPABILITY_UNSUPPORTED",
+            format!(
+                "Local Relay node {} has not declared authorized relayMediaCapabilities for {}",
+                node.node_id, target_route_key
+            ),
+            http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ));
+    };
+    let (supported, allowed_mimes, max_bytes, max_files): (bool, &[String], usize, usize) =
+        if let Some(ov) = caps.per_bot_overrides.get(target_route_key) {
+            (
+                ov.supports_inbound_attachments,
+                ov.allowed_inbound_mimes.as_slice(),
+                ov.max_inbound_bytes_per_file
+                    .unwrap_or(caps.max_inbound_bytes_per_file),
+                ov.max_inbound_files_per_run
+                    .unwrap_or(caps.max_inbound_files_per_run),
+            )
+        } else {
+            (
+                caps.supports_inbound_attachments,
+                caps.allowed_inbound_mimes.as_slice(),
+                caps.max_inbound_bytes_per_file,
+                caps.max_inbound_files_per_run,
+            )
+        };
+    if !supported {
+        return Err(crate::error::HubError::new(
+            "RELAY_MEDIA_CAPABILITY_UNSUPPORTED",
+            format!(
+                "Local Relay node {} does not authorize inbound attachments for {}",
+                node.node_id, target_route_key
+            ),
+            http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ));
+    }
+    if max_files == 0 || attachments.len() > max_files {
+        return Err(crate::error::HubError::new(
+            "RELAY_MEDIA_CAPABILITY_UNSUPPORTED",
+            format!(
+                "Local Relay node {} allows at most {} inbound attachments per run (requested {})",
+                node.node_id,
+                max_files,
+                attachments.len()
+            ),
+            http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ));
+    }
+    for att in attachments {
+        let norm_mime = att
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if max_bytes == 0 || att.size_bytes > max_bytes {
+            return Err(crate::error::HubError::new(
+                "RELAY_MEDIA_CAPABILITY_UNSUPPORTED",
+                format!(
+                    "Attachment \"{}\" ({} bytes) exceeds Local Relay node {} per-file limit ({} bytes)",
+                    att.name, att.size_bytes, node.node_id, max_bytes
+                ),
+                http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ));
+        }
+        let mime_ok = allowed_mimes
+            .iter()
+            .any(|m| m.trim().eq_ignore_ascii_case(&norm_mime));
+        if !mime_ok {
+            return Err(crate::error::HubError::new(
+                "RELAY_MEDIA_CAPABILITY_UNSUPPORTED",
+                format!(
+                    "Local Relay node {} does not authorize inbound MIME type \"{}\" for {}",
+                    node.node_id, norm_mime, target_route_key
+                ),
+                http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed Local Relay outbound generated artifact gate (`RHEA-731` §3.2 / §4).
+/// Rejects any returned artifact unless the node explicitly declares `supportsOutboundArtifacts == true`
+/// and allows the MIME, count, and size.
+pub fn evaluate_local_relay_outbound_artifact_capability(
+    node: &crate::models::HubExecutionNodeStatus,
+    target_route_key: &str,
+    artifacts: &[(String, usize)],
+) -> crate::error::HubResult<()> {
+    if artifacts.is_empty() {
+        return Ok(());
+    }
+    let Some(ref caps) = node.relay_media_capabilities else {
+        return Err(crate::error::HubError::new(
+            "RELAY_OUTBOUND_ARTIFACT_FORBIDDEN",
+            format!(
+                "Local Relay node {} is not authorized to return outbound artifacts for {}",
+                node.node_id, target_route_key
+            ),
+            http::StatusCode::FORBIDDEN,
+        ));
+    };
+    let (supported, allowed_mimes, max_bytes, max_count): (bool, &[String], usize, usize) =
+        if let Some(ov) = caps.per_bot_overrides.get(target_route_key) {
+            (
+                ov.supports_outbound_artifacts,
+                ov.allowed_outbound_mimes.as_slice(),
+                ov.max_outbound_bytes_per_file
+                    .unwrap_or(caps.max_outbound_bytes_per_file),
+                ov.max_outbound_artifacts_per_run
+                    .unwrap_or(caps.max_outbound_artifacts_per_run),
+            )
+        } else {
+            (
+                caps.supports_outbound_artifacts,
+                caps.allowed_outbound_mimes.as_slice(),
+                caps.max_outbound_bytes_per_file,
+                caps.max_outbound_artifacts_per_run,
+            )
+        };
+    if !supported {
+        return Err(crate::error::HubError::new(
+            "RELAY_OUTBOUND_ARTIFACT_FORBIDDEN",
+            format!(
+                "Local Relay node {} has not authorized outbound artifacts for {}",
+                node.node_id, target_route_key
+            ),
+            http::StatusCode::FORBIDDEN,
+        ));
+    }
+    if max_count == 0 || artifacts.len() > max_count {
+        return Err(crate::error::HubError::new(
+            "RELAY_OUTBOUND_ARTIFACT_FORBIDDEN",
+            format!(
+                "Local Relay node {} exceeds authorized outbound artifact count (max {}, got {})",
+                node.node_id,
+                max_count,
+                artifacts.len()
+            ),
+            http::StatusCode::FORBIDDEN,
+        ));
+    }
+    for (mime, size_bytes) in artifacts {
+        let norm_mime = mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if max_bytes == 0 || *size_bytes > max_bytes {
+            return Err(crate::error::HubError::new(
+                "RELAY_OUTBOUND_ARTIFACT_FORBIDDEN",
+                format!(
+                    "Outbound artifact exceeds Local Relay node {} per-file limit ({} bytes)",
+                    node.node_id, max_bytes
+                ),
+                http::StatusCode::FORBIDDEN,
+            ));
+        }
+        let mime_ok = allowed_mimes
+            .iter()
+            .any(|m| m.trim().eq_ignore_ascii_case(&norm_mime));
+        if !mime_ok {
+            return Err(crate::error::HubError::new(
+                "RELAY_OUTBOUND_ARTIFACT_FORBIDDEN",
+                format!(
+                    "Local Relay node {} is not authorized to return outbound MIME type \"{}\"",
+                    node.node_id, norm_mime
+                ),
+                http::StatusCode::FORBIDDEN,
+            ));
+        }
+    }
+    Ok(())
+}
