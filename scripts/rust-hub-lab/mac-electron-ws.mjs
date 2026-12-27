@@ -20,6 +20,8 @@ let phase = 'isolation'
 let failure
 let hub, app, cdp, relay, root
 const links = []
+const httpStatuses = {}
+let rendererErrors = 0
 let attempts = 0
 let tickets = 0
 let paused = false
@@ -63,7 +65,10 @@ function tunnel(port) {
     if (paused) return res.writeHead(503, { 'content-type': 'application/json' }).end('{"ok":false}')
     const out = forward(req)
     out.on('error', () => res.destroy())
-    out.on('response', r => r.pipe(res.writeHead(r.statusCode, r.headers)))
+    out.on('response', r => {
+      httpStatuses[r.statusCode] = (httpStatuses[r.statusCode] ?? 0) + 1
+      r.pipe(res.writeHead(r.statusCode, r.headers))
+    })
     req.pipe(out)
   })
   server.on('upgrade', (req, downstream, initial) => {
@@ -128,7 +133,7 @@ function tunnel(port) {
 }
 
 let serial = 0
-async function evaluate(expression) {
+async function command(method, params = {}) {
   const id = ++serial
   const result = new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('CDP timeout')), 25000)
@@ -138,12 +143,17 @@ async function evaluate(expression) {
       clearTimeout(timer)
       cdp.off('message', receive)
       if (msg.error || msg.result.exceptionDetails) reject(new Error('renderer evaluation'))
-      else resolve(msg.result.result.value)
+      else resolve(msg.result)
     }
     cdp.on('message', receive)
   })
-  cdp.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }))
+  cdp.send(JSON.stringify({ id, method, params }))
   return result
+}
+
+async function evaluate(expression) {
+  const response = await command('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
+  return response.result.value
 }
 
 // Run only in the new renderer. Use the same main-process login and safeStorage
@@ -163,15 +173,24 @@ async function seed({ endpointUrl, username, password, hubId, storage, room }) {
   })
   if (!result.ok || !result.sessionUpdated?.hasSession) return { error: 'login', status: result.statusCode }
   const { accountId, deviceId } = result.sessionUpdated
-  const account = { ...result.sessionUpdated, deviceName: 'Electron QA', authMode: 'user_password',
+  if (accountId !== 'acct_lab_main' || !deviceId) return { error: 'unexpected identity' }
+  const selection = await bridge.setActive({ hubId, accountId })
+  if (!selection.ok || selection.active.hubId !== hubId || selection.active.accountId !== accountId) {
+    return { error: 'active selection' }
+  }
+  const { tenantId, ownerId } = result.data.device
+  const account = { ...result.sessionUpdated, tenantId, ownerId, refreshTransport: 'json', deviceName: 'Electron QA', authMode: 'user_password',
     authState: 'active', accessToken: '', refreshToken: '', pairedAtMs: Date.now() }
   const scope = { hubId, accountId, activeConversationId: room, previews: [], conversationsById: {},
     messagesByConversationId: {}, cursorsByConversationId: {}, bots: [], nodes: [], connectors: [],
     workspaceContacts: [], delegations: [], collabRuns: [], collabThreads: [], activeTopicByConversationId: {},
+    lastCollaborationImpact: null, offlineNodeAlert: null, lastSyncedAtMs: null,
     offlineOutbox: [], authDevices: [], policy: null, authMe: null }
   localStorage.setItem(storage, JSON.stringify({
     version: 1, activeProfileId: 'qa', activeAccountId: accountId,
     profiles: [{ ...profile, id: 'qa', accounts: [account], clockOffsetMs: 0, userAuthEnabled: true,
+      hubVersion: null, protocolVersion: null, minClientVersion: null, compatibility: null, latencyMs: null,
+      serverTimeMs: null, tlsEnabled: false, lastError: null, lastProbedAtMs: null,
       connectionState: 'connected', hubRuntime: 'rust', wsUrl: endpointUrl.replace('http:', 'ws:') + '/api/hub/v1/ws' }],
     scopedData: { [hubId + '::' + accountId]: scope }
   }))
@@ -235,10 +254,30 @@ async function run() {
   if (result.error) failure = result.error + ' ' + (result.status ?? '')
   deviceId = result.deviceId
   check(deviceId)
-  mark('cold reload: single-use ticket, ws.ready and boardroom subscription')
-  await evaluate('setTimeout(() => location.reload(), 50); true')
+  mark('cold reload: new renderer document')
+  await command('Page.enable')
+  await command('Runtime.enable')
+  const previous = await evaluate('performance.timeOrigin')
+  let loaded = false
+  cdp.on('message', raw => {
+    const { method, params } = JSON.parse(raw.toString())
+    if (method === 'Page.loadEventFired') loaded = true
+    if (method === 'Runtime.exceptionThrown' ||
+        (method === 'Runtime.consoleAPICalled' && params.type === 'error')) rendererErrors++
+  })
+  await command('Page.reload')
+  await until(() => loaded)
+  check(await evaluate('performance.timeOrigin !== ' + previous + ' && !!window.api?.serverProfiles'))
+  mark('cold reload: persisted profile, selected account and safeStorage device')
+  const state = "JSON.parse(localStorage.getItem('botark.hub.client.v1'))"
+  const scope = state + ".scopedData['hub-qa747::acct_lab_main']"
+  check(await evaluate(state + ".activeProfileId === 'qa' && " + state + ".activeAccountId === 'acct_lab_main' && !!" + scope))
+  check(await evaluate("window.api.serverProfiles.getActive().then(a => a.hubId === 'hub-qa747' && a.accountId === 'acct_lab_main')"))
+  check(await evaluate("window.api.serverProfiles.getSessionStatus({hubId:'hub-qa747',accountId:'acct_lab_main'}).then(s => s.hasSession && s.deviceId === " + JSON.stringify(deviceId) + ')'))
+  mark('single-use ticket')
+  await until(() => tickets > 0, 60000)
+  mark('ws.ready and boardroom subscription')
   const first = await until(() => links.find(l => l.ready && l.subscribed), 60000)
-  check(tickets >= 1)
   mark('two consecutive application ping/pong pairs')
   await until(() => first.pongs >= 2, 40000)
   check(first.pings[1] - first.pings[0] >= 14000)
@@ -247,8 +286,6 @@ async function run() {
     check(id)
     return id
   }
-  const state = "JSON.parse(localStorage.getItem('botark.hub.client.v1'))"
-  const scope = state + ".scopedData['hub-qa747::acct_lab_main']"
   const count = id => evaluate(scope + ".messagesByConversationId.conv_lab_boardroom?.filter(m => m.messageId === " + JSON.stringify(id) + ').length')
   mark('live message and persisted cursor')
   const before = await send()
@@ -288,7 +325,7 @@ try {
   await run()
 } catch {
   // Do not dump CDP input, HTTP headers, raw WS frames or Electron logs.
-  console.error('[mac-ws] FAILED', phase, failure ?? '', { attempts, tickets, ready: links.filter(l => l.ready).length })
+  console.error('[mac-ws] FAILED', phase, failure ?? '', { httpStatuses, rendererErrors, attempts, tickets, ready: links.filter(l => l.ready).length })
   process.exitCode = 1
 } finally {
   cdp?.terminate()
