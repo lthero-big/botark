@@ -1,5 +1,5 @@
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { RefreshCw, Settings2 } from 'lucide-react'
 import {
   GEMINI_BASE_URL,
@@ -83,8 +83,35 @@ export function HubGeminiConfigSection({
   }, [profile?.hubId, profile?.endpointUrl, profile?.clockOffsetMs, session?.accessToken])
 
   const allProviderConnectors = useMemo(() => {
-    const source = connectors.length > 0 ? connectors : (scoped?.connectors ?? [])
-    return source.filter((c) => c.providerId === providerId && !c.revoked)
+    const merged = new Map<string, HubCloudConnectorView>()
+    for (const c of connectors) {
+      merged.set(c.connectorId, c)
+    }
+    for (const sc of scoped?.connectors ?? []) {
+      const existing = merged.get(sc.connectorId)
+      if (!existing) {
+        merged.set(sc.connectorId, sc)
+        continue
+      }
+      const scVer = sc.configVersion ?? 0
+      const exVer = existing.configVersion ?? 0
+      const scUpd = sc.updatedAtMs ?? 0
+      const exUpd = existing.updatedAtMs ?? 0
+      // Prefer whichever connector snapshot is strictly newer; on equal version+timestamp merge with store precedence
+      if (scVer > exVer || (scVer === exVer && scUpd > exUpd)) {
+        merged.set(sc.connectorId, sc)
+      } else if (scVer === exVer && scUpd === exUpd) {
+        merged.set(sc.connectorId, {
+          ...existing,
+          ...sc,
+          config: {
+            ...(existing.config ?? {}),
+            ...(sc.config ?? {})
+          }
+        })
+      }
+    }
+    return [...merged.values()].filter((c) => c.providerId === providerId && !c.revoked)
   }, [connectors, scoped?.connectors, providerId])
 
   const connector = useMemo(() => {
@@ -114,8 +141,19 @@ export function HubGeminiConfigSection({
     void loadConnectors()
   }, [loadConnectors])
 
+  const lastSyncedSigRef = useRef<string>('')
   useEffect(() => {
     if (!connector) return
+    const sig = [
+      connector.connectorId,
+      connector.configVersion ?? 0,
+      connector.updatedAtMs ?? 0,
+      connector.config?.model ?? '',
+      connector.config?.temperature ?? '',
+      connector.config?.systemInstruction ?? ''
+    ].join('|')
+    if (sig === lastSyncedSigRef.current) return
+    lastSyncedSigRef.current = sig
     setInstruction(connector.config?.systemInstruction ?? '')
     setManualModel(connector.config?.model ?? '')
     setTemperatureInput(
@@ -126,7 +164,15 @@ export function HubGeminiConfigSection({
     if (Array.isArray(connector.config?.models) && connector.config.models.length > 0) {
       setModels([...connector.config.models])
     }
-  }, [connector?.connectorId, connector?.updatedAtMs, connector?.config?.systemInstruction, connector?.config?.model, connector?.config?.temperature])
+  }, [
+    connector?.connectorId,
+    connector?.configVersion,
+    connector?.updatedAtMs,
+    connector?.config?.systemInstruction,
+    connector?.config?.model,
+    connector?.config?.temperature,
+    connector?.config?.models
+  ])
 
   const savePatch = async (patch: {
     model?: string

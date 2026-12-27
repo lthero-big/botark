@@ -1,0 +1,441 @@
+import { testDoc, findByTestId } from '@/components/chat/_stage4aTestDom'
+import { act, createElement } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { BotRouteTuple, HubBotDirectoryItem } from '@shared/hub/types'
+import { HubGeminiConfigSection } from '@/components/gemini/GeminiInfoSections'
+import * as hubClient from '@/services/hubClient'
+import type { HubCloudConnectorView } from '@/services/hubClient'
+import {
+  createEmptyScopedHubData,
+  makeHubScopeKey,
+  useHubConnectionStore
+} from '@/store/hubConnectionStore'
+
+let roots: Array<{ root: Root; container: ReturnType<typeof testDoc.createElement> }> = []
+
+function mount(el: ReturnType<typeof createElement>) {
+  const container = testDoc.createElement('div')
+  testDoc.body.appendChild(container)
+  const root = createRoot(container as unknown as Element)
+  act(() => {
+    root.render(el)
+  })
+  roots.push({ root, container })
+  return { root, container }
+}
+
+function makeFixture() {
+  const hubId = 'hub-rhea679-unit'
+  const accountId = 'acct_unit_a'
+  const botId = 'bot_alpha'
+  const connectorId = 'conn_gemini_unit_1'
+  const route: BotRouteTuple = {
+    hubId,
+    providerId: 'gemini',
+    accountId,
+    botId
+  }
+  const routeKey = `${hubId}::gemini::${accountId}::${botId}`
+  const scopeKey = makeHubScopeKey(hubId, accountId)
+
+  const connectorV1: HubCloudConnectorView = {
+    id: connectorId,
+    connectorId,
+    providerId: 'gemini',
+    accountId,
+    botId,
+    alias: 'AlphaBot',
+    tier: 'T1',
+    locality: 'hub_cloud_connector',
+    state: 'ready',
+    hasCredential: true,
+    keyVersion: 1,
+    keyFingerprint: 'fp_v1',
+    configVersion: 2,
+    revoked: false,
+    lastTestStatus: 'ok',
+    updatedAtMs: 1_700_000_001_000,
+    config: {
+      baseUrl: 'http://127.0.0.1:19999',
+      model: 'gemini-2.5-flash',
+      temperature: 0.2,
+      systemInstruction: 'SYS_UNIT_V1',
+      thinkingLevel: 'low',
+      showThinking: false,
+      enableSearchGrounding: false
+    }
+  }
+
+  const botV1: HubBotDirectoryItem = {
+    route,
+    routeKey,
+    tenantId: 'default',
+    displayName: 'AlphaBot',
+    accountAlias: 'Unit A',
+    providerId: 'gemini',
+    collaborationMode: 'isolated_account',
+    locality: 'cloud_bot',
+    onlineStatus: 'online',
+    capabilities: ['search'],
+    acceptsDelegation: true,
+    enabled: true,
+    disambiguationLabel: 'AlphaBot · Unit A',
+    configVersion: 2
+  }
+
+  const baseScoped = createEmptyScopedHubData(hubId, accountId)
+  useHubConnectionStore.setState({
+    profiles: [
+      {
+        id: 'prof_679',
+        displayName: 'Unit Rust Hub',
+        endpointUrl: 'http://127.0.0.1:18852',
+        wsUrl: 'ws://127.0.0.1:18852/api/hub/v1/ws',
+        hubId,
+        hubVersion: '0.27.0',
+        hubRuntime: 'rust',
+        protocolVersion: 'hub-protocol/1.0',
+        minClientVersion: '0.27.0',
+        compatibility: null,
+        latencyMs: 5,
+        serverTimeMs: 1_700_000_001_000,
+        clockOffsetMs: 0,
+        tlsEnabled: false,
+        userAuthEnabled: true,
+        connectionState: 'connected',
+        lastError: null,
+        lastProbedAtMs: 1_700_000_001_000,
+        accounts: [
+          {
+            accountId,
+            tenantId: 'default',
+            ownerId: 'usr_unit_a',
+            deviceId: 'dev_unit_b',
+            deviceName: 'Client B',
+            deviceKeyFingerprint: 'devfp_b',
+            sessionId: 'sess_b',
+            accessToken: 'tok_unit_b',
+            refreshToken: 'ref_unit_b',
+            accessExpiresAtMs: Date.now() + 600_000,
+            refreshExpiresAtMs: Date.now() + 86_400_000,
+            scopes: ['sync:read', 'sync:write'],
+            pairedAtMs: 1_700_000_000_000
+          }
+        ]
+      }
+    ],
+    activeProfileId: 'prof_679',
+    activeAccountId: accountId,
+    wsStatus: 'connected',
+    wsLastRevokeReason: null,
+    scopedData: {
+      [scopeKey]: {
+        ...baseScoped,
+        bots: [botV1],
+        connectors: [connectorV1],
+        configSeq: 2,
+        entityVersions: { [`bot:${routeKey}`]: 2 }
+      }
+    }
+  })
+
+  return { hubId, accountId, botId, connectorId, route, routeKey, scopeKey, connectorV1 }
+}
+
+function getTextContent(node: unknown): string {
+  if (!node) return ''
+  if (typeof node === 'string') return node
+  const rec = node as { textContent?: string; value?: string; children?: unknown[] }
+  if (typeof rec.textContent === 'string' && rec.textContent.length > 0) return rec.textContent
+  if (Array.isArray(rec.children)) return rec.children.map(getTextContent).join(' ')
+  return ''
+}
+
+function getControlValue(node: unknown): string {
+  const rec = node as Record<string, unknown>
+  const propsKey = Object.keys(rec).find((k) => k.startsWith('__reactProps$'))
+  const reactVal = propsKey ? (rec[propsKey] as Record<string, unknown>)['value'] : undefined
+  if (typeof reactVal === 'string' || typeof reactVal === 'number') return String(reactVal)
+  return typeof rec['value'] === 'string' ? rec['value'] : ''
+}
+
+describe('RHEA-679 Finding 2: bot.updated WS projection & already-open HubGeminiConfigSection live sync', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    for (const { root, container } of roots) {
+      act(() => root.unmount())
+      testDoc.body.removeChild(container)
+    }
+    roots = []
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('projects non-secret bot.updated fields into scopedData.connectors & bots, respects hubId/version guards, and schedules debounced syncActiveHub', () => {
+    const { hubId, accountId, connectorId, route, routeKey, scopeKey } = makeFixture()
+    const syncSpy = vi.fn().mockResolvedValue(undefined)
+    useHubConnectionStore.setState({ syncActiveHub: syncSpy })
+
+    // 1. Out-of-order / stale version (configVersion = 2 <= 2) must be dropped
+    useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
+      opaqueCursor: '',
+      conversationId: '__hub__',
+      event: {
+        eventId: 'evt_stale',
+        conversationId: '__hub__',
+        visibleSeq: 2,
+        type: 'bot.updated',
+        actorId: 'usr_unit_a',
+        occurredAtMs: 1_700_000_002_000,
+        payload: {
+          hubId,
+          configSeq: 2,
+          configVersion: 2,
+          entityVersion: 2,
+          route,
+          routeKey,
+          connectorId,
+          displayName: 'StaleName',
+          model: 'stale-model'
+        }
+      }
+    })
+    expect(useHubConnectionStore.getState().scopedData[scopeKey]?.connectors?.[0]?.config?.model).toBe(
+      'gemini-2.5-flash'
+    )
+    expect(syncSpy).not.toHaveBeenCalled()
+
+    // 2. Cross-hub event (different hubId) must be dropped
+    useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
+      opaqueCursor: '',
+      conversationId: '__hub__',
+      event: {
+        eventId: 'evt_wrong_hub',
+        conversationId: '__hub__',
+        visibleSeq: 99,
+        type: 'bot.updated',
+        actorId: 'usr_unit_a',
+        occurredAtMs: 1_700_000_009_000,
+        payload: {
+          hubId: 'hub-other',
+          configSeq: 99,
+          configVersion: 99,
+          entityVersion: 99,
+          route: { ...route, hubId: 'hub-other' },
+          routeKey,
+          connectorId,
+          displayName: 'ForeignBot',
+          model: 'foreign-model'
+        }
+      }
+    })
+    expect(useHubConnectionStore.getState().scopedData[scopeKey]?.connectors?.[0]?.config?.model).toBe(
+      'gemini-2.5-flash'
+    )
+
+    // 3. Valid newer bot.updated (configVersion = 5) projects connector & bot metadata immediately + debounces syncActiveHub
+    useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
+      opaqueCursor: '',
+      conversationId: '__hub__',
+      event: {
+        eventId: 'evt_v5',
+        conversationId: '__hub__',
+        visibleSeq: 5,
+        type: 'bot.updated',
+        actorId: 'usr_unit_a',
+        occurredAtMs: 1_700_000_005_000,
+        payload: {
+          hubId,
+          configSeq: 5,
+          configVersion: 5,
+          entityVersion: 5,
+          route,
+          routeKey,
+          connectorId,
+          displayName: '星辰架构师',
+          previousDisplayName: 'AlphaBot',
+          avatar: { kind: 'emoji', value: '✨' },
+          role: 'architect',
+          groupId: 'bgrp_core',
+          enabled: true,
+          onlineStatus: 'online',
+          acceptsDelegation: false,
+          state: 'ready',
+          revoked: false,
+          hasCredential: true,
+          keyVersion: 2,
+          keyFingerprint: 'fp_v2',
+          lastTestStatus: 'failed',
+          lastTestErrorCode: 'UPSTREAM_429',
+          model: 'gemini-2.5-pro',
+          temperature: 0.85,
+          thinkingLevel: 'high',
+          showThinking: true,
+          enableSearchGrounding: true
+        }
+      }
+    })
+
+    const nextScope = useHubConnectionStore.getState().scopedData[scopeKey]!
+    const nextConn = nextScope.connectors![0]!
+    expect(nextConn.alias).toBe('星辰架构师')
+    expect(nextConn.configVersion).toBe(5)
+    expect(nextConn.keyVersion).toBe(2)
+    expect(nextConn.keyFingerprint).toBe('fp_v2')
+    expect(nextConn.lastTestStatus).toBe('failed')
+    expect(nextConn.lastTestErrorCode).toBe('UPSTREAM_429')
+    expect(nextConn.config?.model).toBe('gemini-2.5-pro')
+    expect(nextConn.config?.temperature).toBe(0.85)
+    expect(nextConn.config?.thinkingLevel).toBe('high')
+    expect(nextConn.config?.showThinking).toBe(true)
+    expect(nextConn.config?.enableSearchGrounding).toBe(true)
+
+    const nextBot = nextScope.bots[0]!
+    expect(nextBot.displayName).toBe('星辰架构师')
+    expect(nextBot.avatar).toEqual({ kind: 'emoji', value: '✨' })
+    expect(nextBot.role).toBe('architect')
+    expect(nextBot.groupId).toBe('bgrp_core')
+    expect(nextBot.acceptsDelegation).toBe(false)
+    expect(nextBot.configVersion).toBe(5)
+
+    // 150ms debounced syncActiveHub fires for authoritative systemInstruction sync
+    expect(syncSpy).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(160)
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('refreshes an already-open HubGeminiConfigSection live without remounting even after local loadConnectors() cached v1', async () => {
+    const { hubId, accountId, botId, connectorId, route, routeKey, scopeKey, connectorV1 } =
+      makeFixture()
+
+    // Simulate mount-time `listHubCloudConnectors` returning v1 (previously permanently shadowed store updates!)
+    vi.spyOn(hubClient, 'listHubCloudConnectors').mockResolvedValue([connectorV1])
+    const syncSpy = vi.fn().mockImplementation(async () => {
+      // Simulate authoritative `/connectors` refresh returning v2 with updated systemInstruction
+      const prev = useHubConnectionStore.getState().scopedData[scopeKey]!
+      const updatedConn: HubCloudConnectorView = {
+        ...prev.connectors![0]!,
+        alias: '星辰架构师',
+        configVersion: 6,
+        updatedAtMs: 1_700_000_006_000,
+        config: {
+          ...(prev.connectors![0]!.config ?? {}),
+          model: 'gemini-2.5-pro',
+          temperature: 0.85,
+          thinkingLevel: 'high',
+          showThinking: true,
+          enableSearchGrounding: true,
+          systemInstruction: 'SYS_UNIT_V2_LIVE'
+        }
+      }
+      useHubConnectionStore.setState((st) => ({
+        scopedData: {
+          ...st.scopedData,
+          [scopeKey]: {
+            ...st.scopedData[scopeKey]!,
+            connectors: [updatedConn]
+          }
+        }
+      }))
+    })
+    useHubConnectionStore.setState({ syncActiveHub: syncSpy })
+
+    const { container } = mount(
+      createElement(HubGeminiConfigSection, {
+        providerId: 'gemini',
+        botId,
+        accountId
+      })
+    )
+
+    // Flush mount-time `loadConnectors()` promise so local `connectors` state is populated with v1
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const inspector = findByTestId(container, `hub-gemini-inspector-${connectorId}`)
+    expect(inspector).toBeTruthy()
+    const tempSliderBefore = findByTestId(
+      container,
+      `inspector-provider-temperature-${connectorId}`
+    ) as unknown as { value: string }
+    const promptBefore = findByTestId(
+      container,
+      `inspector-gemini-system-prompt-${connectorId}`
+    ) as unknown as { value: string }
+    const thinkingBefore = findByTestId(
+      container,
+      `inspector-gemini-thinking-${connectorId}`
+    ) as unknown as { checked: boolean }
+    const searchBefore = findByTestId(
+      container,
+      `inspector-gemini-search-${connectorId}`
+    ) as unknown as { checked: boolean }
+    const levelBefore = findByTestId(
+      container,
+      `inspector-gemini-thinking-level-${connectorId}`
+    ) as unknown as { value: string }
+
+    expect(getTextContent(inspector)).toContain('gemini-2.5-flash')
+    expect(tempSliderBefore.value).toBe('0.2')
+    expect(promptBefore.value).toBe('SYS_UNIT_V1')
+    expect(thinkingBefore.checked).toBe(false)
+    expect(searchBefore.checked).toBe(false)
+    expect(getControlValue(levelBefore)).toBe('low')
+
+    // Now Client A updates config -> Rust Hub pushes `bot.updated` WS event to already-open Client B
+    act(() => {
+      useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
+        opaqueCursor: '',
+        conversationId: '__hub__',
+        event: {
+          eventId: 'evt_v6',
+          conversationId: '__hub__',
+          visibleSeq: 6,
+          type: 'bot.updated',
+          actorId: 'usr_unit_a',
+          occurredAtMs: 1_700_000_006_000,
+          payload: {
+            hubId,
+            configSeq: 6,
+            configVersion: 6,
+            entityVersion: 6,
+            route,
+            routeKey,
+            connectorId,
+            displayName: '星辰架构师',
+            model: 'gemini-2.5-pro',
+            temperature: 0.85,
+            thinkingLevel: 'high',
+            showThinking: true,
+            enableSearchGrounding: true,
+            hasSystemInstruction: true
+          }
+        }
+      })
+    })
+
+    // Even BEFORE 150ms sync completes, Model/Temperature/Checkboxes/ThinkingLevel already updated live!
+    expect(getTextContent(inspector)).toContain('gemini-2.5-pro')
+    expect(tempSliderBefore.value).toBe('0.85')
+    expect(thinkingBefore.checked).toBe(true)
+    expect(searchBefore.checked).toBe(true)
+    expect(getControlValue(levelBefore)).toBe('high')
+
+    // After 150ms debounced syncActiveHub completes, authoritative systemInstruction updates live too!
+    await act(async () => {
+      vi.advanceTimersByTime(160)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    expect(promptBefore.value).toBe('SYS_UNIT_V2_LIVE')
+    expect(getTextContent(inspector)).toContain('星辰架构师')
+  })
+})

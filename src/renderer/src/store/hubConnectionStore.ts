@@ -990,13 +990,127 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       botRenameMutationEpochByKey.set(epochKey, (botRenameMutationEpochByKey.get(epochKey) ?? 0) + 1)
 
       const localRenamedTitles = getLocalHubConversationRenamedTitlesForScope(scopeKey)
+      const payloadConnectorId =
+        typeof ev.payload['connectorId'] === 'string' ? ev.payload['connectorId'] : undefined
+      const payloadAvatar =
+        ev.payload['avatar'] && typeof ev.payload['avatar'] === 'object'
+          ? (ev.payload['avatar'] as { kind: string; value: string; color?: string })
+          : undefined
+      const payloadRole = typeof ev.payload['role'] === 'string' ? ev.payload['role'] : undefined
+      const payloadGroupId =
+        typeof ev.payload['groupId'] === 'string' ? ev.payload['groupId'] : undefined
+      const payloadEnabled =
+        typeof ev.payload['enabled'] === 'boolean' ? ev.payload['enabled'] : undefined
+      const payloadOnlineStatus =
+        typeof ev.payload['onlineStatus'] === 'string'
+          ? (ev.payload['onlineStatus'] as HubBotDirectoryItem['onlineStatus'])
+          : undefined
+      const payloadAcceptsDelegation =
+        typeof ev.payload['acceptsDelegation'] === 'boolean'
+          ? ev.payload['acceptsDelegation']
+          : undefined
+      const payloadLastTestStatus: HubCloudConnectorView['lastTestStatus'] =
+        ev.payload['lastTestStatus'] === 'ok' ||
+        ev.payload['lastTestStatus'] === 'failed' ||
+        ev.payload['lastTestStatus'] === 'untested'
+          ? (ev.payload['lastTestStatus'] as 'ok' | 'failed' | 'untested')
+          : undefined
+      const payloadThinkingLevel: 'low' | 'medium' | 'high' | undefined =
+        ev.payload['thinkingLevel'] === 'low' ||
+        ev.payload['thinkingLevel'] === 'medium' ||
+        ev.payload['thinkingLevel'] === 'high'
+          ? (ev.payload['thinkingLevel'] as 'low' | 'medium' | 'high')
+          : undefined
+      const eventTimestampMs =
+        typeof ev.occurredAtMs === 'number' && Number.isFinite(ev.occurredAtMs)
+          ? ev.occurredAtMs
+          : Date.now()
+
       updateScopeData(hubId, accountId, (prev) => {
         const projected = projectBotRenameIntoScopedData(prev, route, displayName, {
           previousDisplayName,
           localRenamedTitles
         })
+
+        // Project non-secret Bot directory metadata (avatar, role, groupId, availability flags, version)
+        const nextBots = projected.bots.map((b) => {
+          const matchesRoute =
+            b.routeKey === routeKey ||
+            (b.route.hubId === route.hubId &&
+              b.route.providerId === route.providerId &&
+              b.route.accountId === route.accountId &&
+              b.route.botId === route.botId)
+          if (!matchesRoute) return b
+          return {
+            ...b,
+            ...(payloadAvatar !== undefined ? { avatar: payloadAvatar } : {}),
+            ...(payloadRole !== undefined ? { role: payloadRole } : {}),
+            ...(payloadGroupId !== undefined ? { groupId: payloadGroupId } : {}),
+            ...(payloadEnabled !== undefined ? { enabled: payloadEnabled } : {}),
+            ...(payloadOnlineStatus !== undefined ? { onlineStatus: payloadOnlineStatus } : {}),
+            ...(payloadAcceptsDelegation !== undefined
+              ? { acceptsDelegation: payloadAcceptsDelegation }
+              : {}),
+            ...(incomingVersion !== undefined ? { configVersion: incomingVersion } : {})
+          }
+        })
+
+        // Project non-secret connector config & health fields directly into `scopedData.connectors`
+        const nextConnectors = (projected.connectors ?? []).map((c) => {
+          const matchesConnector =
+            (payloadConnectorId !== undefined && c.connectorId === payloadConnectorId) ||
+            (c.providerId === route.providerId &&
+              (c.accountId ?? accountId) === route.accountId &&
+              c.botId === route.botId)
+          if (!matchesConnector) return c
+          const nextConfig: NonNullable<HubCloudConnectorView['config']> = {
+            ...(c.config ?? {}),
+            ...(typeof ev.payload['model'] === 'string' ? { model: ev.payload['model'] } : {}),
+            ...(typeof ev.payload['temperature'] === 'number'
+              ? { temperature: ev.payload['temperature'] }
+              : {}),
+            ...(payloadThinkingLevel !== undefined
+              ? { thinkingLevel: payloadThinkingLevel }
+              : {}),
+            ...(typeof ev.payload['showThinking'] === 'boolean'
+              ? { showThinking: ev.payload['showThinking'] }
+              : {}),
+            ...(typeof ev.payload['enableSearchGrounding'] === 'boolean'
+              ? { enableSearchGrounding: ev.payload['enableSearchGrounding'] }
+              : {})
+          }
+          return {
+            ...c,
+            alias: displayName,
+            ...(typeof ev.payload['state'] === 'string' ? { state: ev.payload['state'] } : {}),
+            ...(typeof ev.payload['revoked'] === 'boolean'
+              ? { revoked: ev.payload['revoked'] }
+              : {}),
+            ...(typeof ev.payload['hasCredential'] === 'boolean'
+              ? { hasCredential: ev.payload['hasCredential'] }
+              : {}),
+            ...(typeof ev.payload['keyVersion'] === 'number'
+              ? { keyVersion: ev.payload['keyVersion'] }
+              : {}),
+            ...(typeof ev.payload['keyFingerprint'] === 'string'
+              ? { keyFingerprint: ev.payload['keyFingerprint'] }
+              : {}),
+            ...(payloadLastTestStatus !== undefined
+              ? { lastTestStatus: payloadLastTestStatus }
+              : {}),
+            ...(typeof ev.payload['lastTestErrorCode'] === 'string'
+              ? { lastTestErrorCode: ev.payload['lastTestErrorCode'] }
+              : {}),
+            ...(incomingVersion !== undefined ? { configVersion: incomingVersion } : {}),
+            updatedAtMs: Math.max(c.updatedAtMs ?? 0, eventTimestampMs),
+            config: nextConfig
+          }
+        })
+
         return {
           ...projected,
+          bots: nextBots,
+          connectors: nextConnectors,
           ...(incomingVersion !== undefined
             ? {
                 configSeq: Math.max(prev.configSeq ?? 0, incomingVersion),
@@ -1015,6 +1129,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           displayName
         )
       }))
+
+      // Reuse 150ms debounced full sync so authoritative `systemInstruction` & directory state converge
+      const existingTimer = configSyncDebounceTimers.get(scopeKey)
+      if (existingTimer) clearTimeout(existingTimer)
+      const timer = setTimeout(() => {
+        configSyncDebounceTimers.delete(scopeKey)
+        if (get().wsStatus === 'revoked') return
+        if (get().getActiveScopeKey() !== scopeKey) return
+        void get().syncActiveHub()
+      }, 150)
+      configSyncDebounceTimers.set(scopeKey, timer)
       return
     }
 
@@ -2219,7 +2344,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ticket: ticketRes.ticket,
           conversationId: targetConvId,
           afterCursor,
-          onReady: () => {
+          onReady: (frame) => {
             wsReconnectAttempt = 0
             set({ wsStatus: 'connected', wsManualDisconnected: false })
             updateAndPersist((st) => ({
@@ -2229,6 +2354,37 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   : p
               )
             }))
+            // Catch up any missed global config events across WS reconnects via monotonic afterConfigSeq
+            const latestSeq =
+              typeof frame['latestConfigSeq'] === 'number' && Number.isFinite(frame['latestConfigSeq'])
+                ? frame['latestConfigSeq']
+                : 0
+            const localSeq = get().scopedData[scopeKey]?.configSeq ?? 0
+            if (latestSeq > 0) {
+              if (localSeq === 0) {
+                updateScopeData(hubId, accountId, (prev) => ({
+                  ...prev,
+                  configSeq: Math.max(prev.configSeq ?? 0, latestSeq)
+                }))
+              } else if (latestSeq > localSeq) {
+                activeWs?.syncConfig(localSeq)
+              }
+            }
+          },
+          onConfigSynced: (frame) => {
+            const latestSeq =
+              typeof frame['latestConfigSeq'] === 'number' && Number.isFinite(frame['latestConfigSeq'])
+                ? frame['latestConfigSeq']
+                : undefined
+            if (latestSeq !== undefined) {
+              updateScopeData(hubId, accountId, (prev) => ({
+                ...prev,
+                configSeq: Math.max(prev.configSeq ?? 0, latestSeq)
+              }))
+            }
+            if (frame['requiresFullRefresh'] === true && get().getActiveScopeKey() === scopeKey) {
+              void get().syncActiveHub()
+            }
           },
           onSubscribed: (frame) => {
             const convId = String(frame['conversationId'] ?? '')
