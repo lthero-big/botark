@@ -29,6 +29,8 @@ export const PENDING_REFRESH_ATTEMPT_TTL_MS = 15_000
 export const REFRESH_IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_-]{22,128}$/
 export const WEB_AUTH_PROTOCOL_VERSION = 1 as const
 export const DEFAULT_ACCESS_REFRESH_LEAD_MS = 60_000
+const WEB_LOCKS_PEER_BROADCAST_WAIT_THRESHOLD_MS = 5
+const WEB_LOCKS_PEER_BROADCAST_SETTLE_MAX_MS = 50
 
 export const WEB_AUTH_SCOPED_STORAGE_KEYS = {
   composerDrafts: 'botark.hub.composerDrafts.v1',
@@ -1189,6 +1191,7 @@ export function createWebAuthTabCoordinator(
   const inTabRefreshPromises = new Map<string, Promise<RunSerializedRefreshResult<unknown>>>()
   const fallbackLockTails = new Map<string, Promise<void>>()
   const scopeListeners = new Map<string, Set<WebAuthScopeHandlers>>()
+  const activeSettleCleanups = new Set<() => void>()
   let disposed = false
 
   function purgeOptions(): ScopedLocalPurgeOptions {
@@ -1447,6 +1450,37 @@ export function createWebAuthTabCoordinator(
     return null
   }
 
+  function waitForPeerBroadcastForScope(scope: WebAuthScope, timeoutMs: number): Promise<void> {
+    if (disposed || !channel || timeoutMs <= 0) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      let unsubscribe: (() => void) | null = null
+      const finish = () => {
+        if (settled) return
+        settled = true
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (unsubscribe) {
+          unsubscribe()
+          unsubscribe = null
+        }
+        activeSettleCleanups.delete(finish)
+        resolve()
+      }
+      activeSettleCleanups.add(finish)
+      unsubscribe = subscribeScope(scope, {
+        onRefreshed: finish,
+        onRevoked: finish,
+        onLogout: finish,
+        onReauthRequired: finish
+      })
+      timer = setTimeout(finish, timeoutMs)
+    })
+  }
+
   async function runSerializedRefresh<TLocal = undefined>(
     runOptions: RunSerializedRefreshOptions<TLocal>
   ): Promise<RunSerializedRefreshResult<TLocal>> {
@@ -1461,40 +1495,76 @@ export function createWebAuthTabCoordinator(
     }
 
     const waitStartedAtMs = now()
+    const waitStartedWallMs = Date.now()
     const forceRefresh = Boolean(runOptions.forceRefresh)
     const minRemainingTtlMs = runOptions.minRemainingTtlMs ?? DEFAULT_ACCESS_REFRESH_LEAD_MS
 
     const execution = withExclusiveScopeLock({ hubId, accountId }, async () => {
+      const lockAcquiredAtMs = now()
+      const lockAcquiredWallMs = Date.now()
+      const lockWaitElapsedMs = Math.max(
+        lockAcquiredAtMs - waitStartedAtMs,
+        lockAcquiredWallMs - waitStartedWallMs
+      )
+
       // Allow any already-queued microtask BroadcastChannel events from the
       // previous lock holder to land before inspecting cached state.
       await Promise.resolve()
 
-      const rev = revocationByScope.get(scopeKey)
-      if (rev && rev.revokedAtMs >= waitStartedAtMs) {
-        throw new WebAuthScopeRevokedError(scopeKey, rev.reason)
-      }
+      const inspectPeerState = (): RunSerializedRefreshResult<TLocal> | null => {
+        const rev = revocationByScope.get(scopeKey)
+        if (rev && rev.revokedAtMs >= waitStartedAtMs) {
+          throw new WebAuthScopeRevokedError(scopeKey, rev.reason)
+        }
 
-      const reauth = reauthRequiredByScope.get(scopeKey)
-      if (reauth && reauth.occurredAtMs >= waitStartedAtMs) {
-        throw new WebAuthScopeReauthRequiredError(scopeKey, reauth.reason)
-      }
+        const reauth = reauthRequiredByScope.get(scopeKey)
+        if (reauth && reauth.occurredAtMs >= waitStartedAtMs) {
+          throw new WebAuthScopeReauthRequiredError(scopeKey, reauth.reason)
+        }
 
-      const reusable = findReusablePeerToken(
-        scopeKey,
-        runOptions.staleAccessToken,
-        forceRefresh,
-        minRemainingTtlMs,
-        waitStartedAtMs,
-        runOptions.getCurrentAccessState
-      )
-      if (reusable) {
-        return {
+        const reusable = findReusablePeerToken(
           scopeKey,
-          accessToken: reusable.accessToken,
-          accessExpiresAtMs: reusable.accessExpiresAtMs,
-          reusedFromPeer: true,
-          lockMode
-        } satisfies RunSerializedRefreshResult<TLocal>
+          runOptions.staleAccessToken,
+          forceRefresh,
+          minRemainingTtlMs,
+          waitStartedAtMs,
+          runOptions.getCurrentAccessState
+        )
+        if (reusable) {
+          return {
+            scopeKey,
+            accessToken: reusable.accessToken,
+            accessExpiresAtMs: reusable.accessExpiresAtMs,
+            reusedFromPeer: true,
+            lockMode
+          } satisfies RunSerializedRefreshResult<TLocal>
+        }
+        return null
+      }
+
+      const immediatePeer = inspectPeerState()
+      if (immediatePeer) {
+        return immediatePeer
+      }
+
+      // Chromium dispatches `navigator.locks` handoffs and `BroadcastChannel` IPC on
+      // independent queues. When this tab actually queued behind another lock holder
+      // in `web-locks` mode, wait briefly (event-driven, bounded at 50ms) for the
+      // holder's `BroadcastChannel` frame before issuing a redundant upstream refresh.
+      // Uncontended single-tab refreshes pay 0ms overhead.
+      if (
+        lockMode === 'web-locks' &&
+        Boolean(channel) &&
+        lockWaitElapsedMs >= WEB_LOCKS_PEER_BROADCAST_WAIT_THRESHOLD_MS
+      ) {
+        await waitForPeerBroadcastForScope(
+          { hubId, accountId },
+          WEB_LOCKS_PEER_BROADCAST_SETTLE_MAX_MS
+        )
+        const settledPeer = inspectPeerState()
+        if (settledPeer) {
+          return settledPeer
+        }
       }
 
       const refreshed = await runOptions.performRefresh()
@@ -1518,9 +1588,14 @@ export function createWebAuthTabCoordinator(
         accessExpiresAtMs: refreshed.accessExpiresAtMs
       })
 
-      // Flush one microtask so peer tabs listening on async BroadcastChannel
-      // observe the refreshed token before we release the exclusive Web Lock.
+      // Flush one microtask (and one macrotask turn under real `web-locks`) so the browser
+      // dispatches the BroadcastChannel IPC frame before releasing the exclusive Web Lock.
       await Promise.resolve()
+      if (lockMode === 'web-locks' && Boolean(channel)) {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0)
+        })
+      }
 
       return {
         scopeKey,
@@ -1712,6 +1787,10 @@ export function createWebAuthTabCoordinator(
   function dispose(): void {
     if (disposed) return
     disposed = true
+    for (const cleanup of [...activeSettleCleanups]) {
+      cleanup()
+    }
+    activeSettleCleanups.clear()
     if (channel) {
       channel.removeEventListener('message', handleChannelMessage)
       channel.close()
