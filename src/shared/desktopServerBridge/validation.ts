@@ -209,3 +209,177 @@ export function buildDesktopCspHeader(
     "frame-src 'self' blob:"
   ].join('; ')
 }
+
+export const ALLOWED_HUB_PROXY_METHODS: ReadonlySet<string> = new Set(['GET', 'POST', 'PATCH', 'DELETE'])
+
+export const ALLOWED_HUB_PROXY_HEADERS: ReadonlySet<string> = new Set([
+  'accept',
+  'content-type',
+  'idempotency-key',
+  'x-botark-locale',
+  'x-client-version',
+  'x-hub-capabilities',
+  'x-hub-nonce',
+  'x-hub-timestamp'
+])
+
+export const PRE_AUTH_HUB_PROXY_PATHS: ReadonlySet<string> = new Set([
+  '/api/hub/v1/health',
+  '/api/hub/v1/handshake',
+  '/api/hub/v1/pairing/complete',
+  '/api/hub/v1/auth/login'
+])
+
+const FORBIDDEN_PROXY_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'token',
+  'access_token',
+  'refresh_token',
+  'device_token',
+  'api_key',
+  'apikey',
+  'auth',
+  'authorization',
+  'secret'
+])
+
+const PROXY_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/
+const SENSITIVE_RESPONSE_KEYS: ReadonlySet<string> = new Set([
+  'accessToken',
+  'refreshToken',
+  'signingKeyBase64Url',
+  'privateKey',
+  'password',
+  'cookie'
+])
+
+export type HubProxyValidationResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly code: string; readonly message: string }
+
+/**
+ * Validates that a proxied Hub endpoint path is strictly under `/api/hub/v1/`,
+ * contains no scheme/authority/backslash/path-traversal/control characters,
+ * and carries no sensitive token in URL query parameters (anti-SSRF & RFC 6750).
+ */
+export function validateHubProxyPath(rawPath: unknown): HubProxyValidationResult<{
+  readonly normalizedPathWithQuery: string
+  readonly pathname: string
+}> {
+  if (typeof rawPath !== 'string') {
+    return { ok: false, code: 'invalid_proxy_path', message: 'Proxy path must be a string.' }
+  }
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.length > 2048 || PROXY_CONTROL_CHAR_RE.test(trimmed)) {
+    return { ok: false, code: 'invalid_proxy_path', message: 'Proxy path is empty, too long, or contains control characters.' }
+  }
+  if (
+    !trimmed.startsWith('/api/hub/v1/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('://') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('@')
+  ) {
+    return { ok: false, code: 'forbidden_proxy_path', message: 'Proxy path must be a relative /api/hub/v1/... endpoint.' }
+  }
+  const lower = trimmed.toLowerCase()
+  if (lower.includes('/..') || lower.includes('../') || lower.includes('%2e%2e') || lower.includes('%2f..')) {
+    return { ok: false, code: 'forbidden_proxy_path', message: 'Path traversal sequences are forbidden in proxy paths.' }
+  }
+
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed, 'https://hub-proxy.invalid')
+  } catch {
+    return { ok: false, code: 'invalid_proxy_path', message: 'Proxy path is malformed.' }
+  }
+  if (parsed.origin !== 'https://hub-proxy.invalid' || !parsed.pathname.startsWith('/api/hub/v1/')) {
+    return { ok: false, code: 'forbidden_proxy_path', message: 'Resolved proxy path escaped /api/hub/v1/.' }
+  }
+  if (parsed.hash) {
+    return { ok: false, code: 'forbidden_proxy_path', message: 'URL fragments are not permitted in proxy paths.' }
+  }
+  for (const key of parsed.searchParams.keys()) {
+    if (FORBIDDEN_PROXY_QUERY_KEYS.has(key.toLowerCase())) {
+      return {
+        ok: false,
+        code: 'token_in_query_forbidden',
+        message: `Sensitive query parameter "${key}" is forbidden in proxy requests.`
+      }
+    }
+  }
+  return {
+    ok: true,
+    value: {
+      normalizedPathWithQuery: `${parsed.pathname}${parsed.search}`,
+      pathname: parsed.pathname
+    }
+  }
+}
+
+export function validateHubProxyMethod(rawMethod: unknown): HubProxyValidationResult<'GET' | 'POST' | 'PATCH' | 'DELETE'> {
+  if (typeof rawMethod !== 'string') {
+    return { ok: false, code: 'invalid_proxy_method', message: 'Proxy HTTP method must be a string.' }
+  }
+  const upper = rawMethod.trim().toUpperCase()
+  if (!ALLOWED_HUB_PROXY_METHODS.has(upper)) {
+    return {
+      ok: false,
+      code: 'forbidden_proxy_method',
+      message: `Proxy HTTP method "${rawMethod}" is not in the allowlist.`
+    }
+  }
+  return { ok: true, value: upper as 'GET' | 'POST' | 'PATCH' | 'DELETE' }
+}
+
+/**
+ * Enforces a strict header allowlist for renderer-initiated proxy calls.
+ * Forbids renderer-supplied `Authorization`, `Cookie`, `Host`, `Proxy-Authorization`,
+ * `X-Forwarded-*`, or any non-allowlisted header (prevents credential injection & spoofing).
+ */
+export function validateHubProxyHeaders(
+  rawHeaders: unknown
+): HubProxyValidationResult<Record<string, string>> {
+  if (rawHeaders === undefined) return { ok: true, value: {} }
+  if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) {
+    return { ok: false, code: 'invalid_proxy_headers', message: 'Proxy headers must be a plain string record.' }
+  }
+  const out: Record<string, string> = {}
+  for (const [key, val] of Object.entries(rawHeaders as Record<string, unknown>)) {
+    const lower = key.trim().toLowerCase()
+    if (!lower || !ALLOWED_HUB_PROXY_HEADERS.has(lower)) {
+      return {
+        ok: false,
+        code: 'forbidden_proxy_header',
+        message: `Header "${key}" is forbidden on the controlled Hub proxy.`
+      }
+    }
+    if (typeof val !== 'string' || val.length > 4096 || PROXY_CONTROL_CHAR_RE.test(val)) {
+      return {
+        ok: false,
+        code: 'invalid_proxy_headers',
+        message: `Header "${key}" has an invalid value.`
+      }
+    }
+    out[lower] = val.trim()
+  }
+  return { ok: true, value: out }
+}
+
+/**
+ * Recursively strips raw token / secret keys from any proxied JSON payload before
+ * returning it across Electron IPC to the renderer process.
+ */
+export function redactSensitiveHubResponse(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSensitiveHubResponse(item))
+  }
+  if (!value || typeof value !== 'object') {
+    return value
+  }
+  const clean: Record<string, unknown> = {}
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_RESPONSE_KEYS.has(key)) continue
+    clean[key] = redactSensitiveHubResponse(val)
+  }
+  return clean
+}

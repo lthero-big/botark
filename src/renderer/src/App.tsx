@@ -218,7 +218,8 @@ export default function App() {
     infoPanelOpen &&
     (localBotSelected || Boolean(activeRoom) || peerRoomSelected || hubConversationSelected)
 
-  // Auto-sync + live WS when reopening browser or desktop with a paired Hub session
+  // Auto-sync + live WS when reopening browser or desktop with a paired Hub session.
+  // In Electron desktop mode, await safeStorage vault hydration BEFORE issuing any Hub API/WS call.
   useEffect(() => {
     if (!activeHubProfile?.hubId || !activeHubSession) return
     if (
@@ -227,10 +228,22 @@ export default function App() {
     ) {
       return
     }
-    void syncActiveHub().then(() => {
-      const convId = useHubConnectionStore.getState().getActiveScopedData()?.activeConversationId ?? undefined
-      return connectActiveWs(convId)
-    })
+    let canceled = false
+    void useHubConnectionStore
+      .getState()
+      .hydrateDesktopVault()
+      .then(() => {
+        if (canceled) return
+        return syncActiveHub().then(() => {
+          if (canceled) return
+          const convId =
+            useHubConnectionStore.getState().getActiveScopedData()?.activeConversationId ?? undefined
+          return connectActiveWs(convId)
+        })
+      })
+    return () => {
+      canceled = true
+    }
   }, [activeHubProfile?.id, activeHubSession?.accountId, syncActiveHub, connectActiveWs])
 
   // If the Hub session is disconnected/revoked while viewing a Hub conversation, cleanly return to bot/workspace surface
@@ -247,6 +260,7 @@ export default function App() {
   }, [hubNotice, clearHubNotice])
 
   useEffect(() => {
+    void useHubConnectionStore.getState().hydrateDesktopVault()
     const stop = startAdapterBridge()
     const stopNotifications = startDesktopNotifications()
     const stopMobileSync = startMobileSyncBridge()
