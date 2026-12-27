@@ -3282,7 +3282,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             normalizedUser?.email ||
             normalizedUser?.displayName ||
             normalizedUser?.username ||
-            username.trim() ||
+            ('username' in input ? input.username.trim() : '') ||
             session.accountId
           pushNotice('info', '检测到临时密码或首次强制改密要求，请完成密码修改后再进入工作区。')
           return {

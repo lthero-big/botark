@@ -194,8 +194,8 @@ export function ServerConnectionPanel({
         hubId: profile.hubId, endpointUrl: profile.endpointUrl, provider, signal: controller.signal
       })
       if (controller.signal.aborted) return
-      if (!result.ok) {
-        setOAuthError(result.error)
+      if (!result.ok || result.mustChangePassword) {
+        setOAuthError(result.ok ? '请先使用密码登录并完成改密。' : result.error)
         return
       }
       setPairingProfileId(null)
