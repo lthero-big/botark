@@ -1,15 +1,23 @@
-import { memo } from 'react'
+import { memo, useMemo } from 'react'
 import { Activity } from 'lucide-react'
+import { isFriendCollabRunActive } from '@shared/hub/friendCollab'
 import { cn } from '@/lib/cn'
 import { useT } from '@/lib/i18n'
 import { useDesktopLiveRunsStore } from '@/services/desktopLiveRunsSync'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 
 export const LiveRunsNavButton = memo(function LiveRunsNavButton({ compact = false }: { compact?: boolean }) {
   const t = useT()
   const liveRunsOpen = useBotStore((s) => s.liveRunsOpen)
   const openLiveRuns = useBotStore((s) => s.openLiveRuns)
-  const count = useDesktopLiveRunsStore((s) => s.runs.length)
+  const desktopCount = useDesktopLiveRunsStore((s) => s.runs.length)
+  const activeScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const collabCount = useMemo(
+    () => (activeScope?.collabRuns ?? []).filter((r) => isFriendCollabRunActive(r.state)).length,
+    [activeScope?.collabRuns]
+  )
+  const count = desktopCount + collabCount
   const label = t('liveRunsOverview.nav')
   const ariaLabel = count > 0 ? t('liveRunsOverview.navWithCount', { count }) : label
   const badge = count > 99 ? '99+' : String(count)

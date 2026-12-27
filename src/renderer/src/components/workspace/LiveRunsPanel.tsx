@@ -21,6 +21,8 @@ import { useLocale, useT } from '@/lib/i18n'
 import { RoomAvatarCluster } from '@/rooms/RoomAvatarCluster'
 import { retryRoomBrief, stopRoom, useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import type { Bot } from '@/types'
 import { memoizeWorkspaceSelector } from '@/workspace/canvasModel'
 import {
@@ -38,6 +40,10 @@ import { useNormalizedQuotas } from './quotaSnapshotStore'
 const selectLiveRuns = memoizeWorkspaceSelector((input: CollectLiveRunsInput) => collectLiveRuns(input))
 
 export async function stopLiveRun(run: LiveRunItem): Promise<void> {
+  if (run.kind === 'friend_collab') {
+    await useHubConnectionStore.getState().cancelFriendCollabRun(run.runId, 'user_stopped_from_live_runs')
+    return
+  }
   if (run.kind === 'room') {
     stopRoom(run.roomId)
     return
@@ -46,6 +52,9 @@ export async function stopLiveRun(run: LiveRunItem): Promise<void> {
 }
 
 export async function retryLiveRun(run: LiveRunItem): Promise<void> {
+  if (run.kind === 'friend_collab') {
+    return
+  }
   if (run.kind === 'room') {
     await retryRoomBrief(run.roomId)
     return
@@ -88,6 +97,18 @@ async function switchBotToRunSession(bot: Bot, sessionId: string): Promise<void>
 }
 
 export function jumpToLiveRun(run: LiveRunItem): void {
+  if (run.kind === 'friend_collab') {
+    useBotStore.setState({
+      settingsOpen: false,
+      canvasOpen: false,
+      liveRunsOpen: false,
+      webSessionOpen: false,
+      webSessionTargetUrl: null
+    })
+    useUnifiedSurfaceStore.getState().setActiveSurface('hub-conversation')
+    void useHubConnectionStore.getState().selectConversation(run.sourceConversationId)
+    return
+  }
   const store = useBotStore.getState()
   const targetId = run.kind === 'room' ? run.roomId : run.botId
   // Ensure Jump opens the native conversation before selectBot reads webSessionByBot,
@@ -150,7 +171,7 @@ function WaitingIcon({ waitingOn }: { waitingOn: LiveRunWaitingOn }) {
     case 'retrying':
       return <WifiOff className={cls} aria-hidden />
     case 'running':
-      return <Loader2 className={cn(cls, 'animate-spin')} aria-hidden />
+      return <Loader2 className={cn(cls, 'animate-spin motion-reduce:animate-none')} aria-hidden />
   }
 }
 
@@ -338,6 +359,8 @@ export function LiveRunsPanel({ approvals, quotas: quotasProp, onStop, onRetry, 
   const turnProgress = useRooms((s) => s.turnProgress)
   const liveReplies = useRooms((s) => s.liveReplies)
   const roomErrors = useRooms((s) => s.errors)
+  const activeHubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const friendCollabRuns = activeHubScope?.collabRuns
   const [busyAction, setBusyAction] = useState<string>()
   const busyRef = useRef<string | undefined>(undefined)
 
@@ -359,7 +382,8 @@ export function LiveRunsPanel({ approvals, quotas: quotasProp, onStop, onRetry, 
         roomErrors,
         chatActionErrors,
         approvals,
-        quotas: byAccount
+        quotas: byAccount,
+        friendCollabRuns
       }),
     [
       bots,
@@ -374,7 +398,8 @@ export function LiveRunsPanel({ approvals, quotas: quotasProp, onStop, onRetry, 
       roomErrors,
       chatActionErrors,
       approvals,
-      byAccount
+      byAccount,
+      friendCollabRuns
     ]
   )
 
