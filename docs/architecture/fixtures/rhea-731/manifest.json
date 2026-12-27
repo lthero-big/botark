@@ -1,0 +1,75 @@
+{
+  "schemaVersion": "rhea-731-fixtures-manifest/v1",
+  "contractId": "rhea-731-multimodal-collab-contract/v1",
+  "privacyGuarantee": "100% procedurally generated synthetic fixtures; zero real user images, chats, or credentials",
+  "generator": "docs/architecture/fixtures/rhea-731/generate_fixtures.py",
+  "verifier": "docs/architecture/fixtures/rhea-731/verify_fixtures.py",
+  "fixtures": [
+    {
+      "id": "fixture_bicolor_png",
+      "filename": "bicolor-red-blue-64x32.png",
+      "relativePath": "docs/architecture/fixtures/rhea-731/bicolor-red-blue-64x32.png",
+      "mimeType": "image/png",
+      "sizeBytes": 112,
+      "sha256": "83f20a60df6384d38b71f39824dcb661c3239eb861ac3bd328e6bc80ecb81365",
+      "magicHex": "89504e470d0a1a0a",
+      "purpose": "Single-image vision verification (left solid red #FF0000, right solid blue #0000FF)",
+      "expectedFacts": [
+        "Two equal vertical halves: left half is red (#FF0000), right half is blue (#0000FF)",
+        "Dimensions 64x32 RGB PNG"
+      ],
+      "syntheticOnly": true,
+      "width": 64,
+      "height": 32
+    },
+    {
+      "id": "fixture_geometric_png",
+      "filename": "geometric-shapes-96x64.png",
+      "relativePath": "docs/architecture/fixtures/rhea-731/geometric-shapes-96x64.png",
+      "mimeType": "image/png",
+      "sizeBytes": 250,
+      "sha256": "0ce6d61ce0c9ac2a9c4753bf8702710ed3ac5ca8db1c39fce59533c1ad1997f2",
+      "magicHex": "89504e470d0a1a0a",
+      "purpose": "Multi-image & geometric vision verification (red top bar, green bottom-left square, blue bottom-right circle on white)",
+      "expectedFacts": [
+        "Top horizontal red rectangle (#E53935)",
+        "Bottom-left green square (#2E7D32)",
+        "Bottom-right blue circle (#1565C0)",
+        "White background (#FFFFFF), dimensions 96x64 RGB PNG"
+      ],
+      "syntheticOnly": true,
+      "width": 96,
+      "height": 64
+    },
+    {
+      "id": "fixture_synthetic_pdf",
+      "filename": "synthetic-doc-rhea-731.pdf",
+      "relativePath": "docs/architecture/fixtures/rhea-731/synthetic-doc-rhea-731.pdf",
+      "mimeType": "application/pdf",
+      "sizeBytes": 726,
+      "sha256": "db157531e121412750ae87e1bebcfacc527d3e65d8f580192ace1508c7904262",
+      "magicHex": "255044462d312e34",
+      "purpose": "Minimal valid PDF 1.4 for Gemini PDF inlineData verification & image-only provider fail-closed rejection",
+      "expectedFacts": [
+        "Contains marker text BOTARK-RHEA-731-PDF-SYNTHETIC",
+        "Contains verification token RHEA-731-ALPHA-42"
+      ],
+      "syntheticOnly": true
+    },
+    {
+      "id": "fixture_synthetic_txt",
+      "filename": "synthetic-note-rhea-731.txt",
+      "relativePath": "docs/architecture/fixtures/rhea-731/synthetic-note-rhea-731.txt",
+      "mimeType": "text/plain",
+      "sizeBytes": 134,
+      "sha256": "b1ca2a41093591a9a02f1671fb99a448b6b5b15ad9f878a55eb906dcbca23f13",
+      "magicHex": "424f5441524b2d52",
+      "purpose": "Minimal UTF-8 text fixture for OpenAI-compatible (Qwen/Doubao/Hermes) & Gemini text attachment verification",
+      "expectedFacts": [
+        "Contains marker text BOTARK-RHEA-731-TEXT-SYNTHETIC",
+        "Contains verification token RHEA-731-TXT-BRAVO-77"
+      ],
+      "syntheticOnly": true
+    }
+  ]
+}
