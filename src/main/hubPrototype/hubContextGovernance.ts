@@ -24,6 +24,7 @@ import {
   stripAccumulatedQuotedText
 } from '../../shared/hub/contextCompiler.ts'
 import {
+  formatBotRouteKey,
   getDefaultPlatformCapabilities,
   supportsStatefulCursorForCapability,
   type AdapterCapabilitySnapshot,
@@ -54,7 +55,7 @@ const DECISION_PREFIX_RE =
 const CONSTRAINT_PREFIX_RE =
   /^(?:\[(?:CONSTRAINT|REQUIREMENT|RULE|INVARIANT|约束|限制|要求)\][\s:：-]*|(?:Constraint|Requirement|Rule|Invariant|约束|限制|要求)\s*[:：]\s*)/iu
 const HUMAN_CONSTRAINT_RE =
-  /^(?:Must\b|Do not\b|Don't\b|Never\b|Always\b|Keep\b|Preserve\b|Required\b|Remember\b|Please\s+remember\b|必须|不要|禁止|务必|保持|请记住|记住|请保存|保存(?:你的|我的|以下)?(?:代号|暗号|编号|设定))|(?:请记住|记住(?:你的|我的)?(?:随机)?(?:代号|暗号|编号))/iu
+  /^(?:Must\b|Do not\b|Don't\b|Never\b|Always\b|Keep\b|Preserve\b|Required\b|Remember\b|Please\s+remember\b|必须|不要|禁止|务必|保持|请记住|记住|请保存|保存)|(?:请记住|记住|保存(?:你的|我的|这个|以下)?(?:随机)?(?:代号|暗语|暗号|口令|编号|设定)|我的代号|你的代号|随机代号|代号|暗语|暗号|口令|\bremember\b|\bcodename\b|\bpassphrase\b|\bsecret\s+code\b)/iu
 const URL_RE = /\bhttps?:\/\/[^\s<>"'`()\[\]，。！？；、：]+/giu
 const FILE_REF_RE =
   /(?:^|[\s`('"])((?:src|docs|tests|scripts|ios|android|rust)\/[\w./@-]+(?::\d+(?:-\d+)?)?)/g
@@ -98,6 +99,7 @@ export interface CompileTurnForBotInput {
   readonly providerId: HubPlatformId
   readonly currentPrompt?: string
   readonly triggerMessageId?: string
+  readonly replyToMessageId?: string
   readonly providerSessionId?: string
   readonly sessionRotated?: boolean
   readonly adapterCapabilities?: AdapterCapabilitySnapshot
@@ -500,13 +502,49 @@ export class HubContextGovernanceEngine {
         : {})
     }
 
+    const ownBotIdSegment = input.botRouteKey.split('::').pop()?.toLowerCase() ?? ''
     const messages: Message[] = snap.messages.map((m) => {
+      const meta = m.metadata
+      const metaBotId =
+        typeof meta?.['botId'] === 'string' && meta['botId'].trim()
+          ? meta['botId'].trim()
+          : typeof meta?.['targetBotId'] === 'string' && meta['targetBotId'].trim()
+            ? meta['targetBotId'].trim()
+            : undefined
+      const hasPersistedBotMeta =
+        Boolean(
+          typeof meta?.['sourceConnectorId'] === 'string' && meta['sourceConnectorId'].trim()
+        ) ||
+        Boolean(metaBotId) ||
+        meta?.['kind'] === 'delegation_result' ||
+        meta?.['kind'] === 'friend_dm_reply' ||
+        meta?.['kind'] === 'parallel_delegation_batch'
       const isBotAuthor =
-        m.authorKind === 'bot' || Boolean(input.extraBotReplyMessageIds?.has(m.messageId))
+        m.authorKind === 'bot' ||
+        Boolean(m.authorRoute) ||
+        hasPersistedBotMeta ||
+        Boolean(input.extraBotReplyMessageIds?.has(m.messageId))
       const authorKind = isBotAuthor ? 'bot' : 'human'
-      const authorDisplayName =
-        snap.conversation.participants.find((p) => p.participantId === m.authorId)?.displayName ??
-        (isBotAuthor ? input.botDisplayName : m.authorId)
+      const resolvedBotAuthorId =
+        m.authorKind === 'bot'
+          ? m.authorId
+          : m.authorRoute
+            ? formatBotRouteKey(m.authorRoute)
+            : metaBotId && ownBotIdSegment && metaBotId.toLowerCase() === ownBotIdSegment
+              ? input.botRouteKey
+              : metaBotId
+                ? `legacy-bot::${metaBotId}`
+                : input.botRouteKey
+      const authorDisplayName = isBotAuthor
+        ? m.authorDisplayName ??
+          snap.conversation.participants.find(
+            (p) =>
+              p.kind === 'bot' &&
+              (p.participantId === resolvedBotAuthorId || (metaBotId && p.route?.botId === metaBotId))
+          )?.displayName ??
+          input.botDisplayName
+        : snap.conversation.participants.find((p) => p.participantId === m.authorId)?.displayName ??
+          m.authorId
       const { tags, constraintPriority } =
         m.status === 'deleted' ? { tags: [] as MessageTag[], constraintPriority: undefined } : detectMessageTagsAndPriority(m)
       const references: MessageReference[] = []
@@ -528,9 +566,7 @@ export class HubContextGovernanceEngine {
             : {}),
         kind: 'text',
         authorKind,
-        authorId: isBotAuthor
-          ? (m.authorKind === 'bot' ? m.authorId : input.botRouteKey)
-          : m.authorId,
+        authorId: isBotAuthor ? resolvedBotAuthorId : m.authorId,
         authorDisplayName,
         ...(isBotAuthor ? { platformId: input.providerId } : {}),
         version: m.version,
@@ -580,22 +616,59 @@ export class HubContextGovernanceEngine {
     const currentPromptClean = input.currentPrompt?.trim()
     const messagesById = new Map(messages.map((m) => [m.id, m]))
     const isDm = snap.conversation.kind === 'dm'
+    const triggerMsgObj = input.triggerMessageId ? messagesById.get(input.triggerMessageId) : undefined
+    const effectiveReplyFocusId =
+      !isDm
+        ? (input.replyToMessageId ?? triggerMsgObj?.parentMessageId)
+        : undefined
+    const replyFocusTarget = effectiveReplyFocusId ? messagesById.get(effectiveReplyFocusId) : undefined
 
     const renderedTurns: Array<{ role: 'user' | 'assistant'; content: string }> = []
+    const includedTurnMsgIds = new Set<string>()
     for (const turn of report.turns) {
-      let text = turn.content
-      if (isDm && turn.sourceMessageIds.length === 1) {
-        const src = messagesById.get(turn.sourceMessageIds[0]!)
-        if (src) {
-          text = stripAccumulatedQuotedText(
-            src.text,
-            Boolean(src.parentMessageId || src.references?.length)
-          )
+      const singleSrc = turn.sourceMessageIds.length === 1 ? messagesById.get(turn.sourceMessageIds[0]!) : undefined
+
+      // G4 group reply-scope guard: when the trigger explicitly replies to an earlier message
+      // (e.g. G4 replying to G2), do NOT feed intervening unanswered/unrelated group messages
+      // (such as G3) as pending user instruction turns to this Bot!
+      if (replyFocusTarget && singleSrc && singleSrc.id !== replyFocusTarget.id && singleSrc.id !== triggerMsgObj?.id) {
+        const isBetweenReplyTargetAndTrigger =
+          singleSrc.seq > replyFocusTarget.seq &&
+          (triggerMsgObj ? singleSrc.seq < triggerMsgObj.seq : true)
+        const isBinding = Boolean(
+          singleSrc.constraintPriority === 'human_binding' ||
+            (singleSrc.authorKind === 'human' &&
+              singleSrc.tags?.some((t) => t === 'constraint' || t === 'decision'))
+        )
+        const isOwnReply = singleSrc.authorKind === 'bot' && singleSrc.authorId === input.botRouteKey
+        if (isBetweenReplyTargetAndTrigger && !isBinding && !isOwnReply) {
+          continue
         }
       }
+
+      let text = turn.content
+      if (isDm && singleSrc) {
+        text = stripAccumulatedQuotedText(
+          singleSrc.text,
+          Boolean(singleSrc.parentMessageId || singleSrc.references?.length)
+        )
+      }
+      if (singleSrc) includedTurnMsgIds.add(singleSrc.id)
       renderedTurns.push({
         role: turn.role === 'assistant' ? 'assistant' : 'user',
         content: text
+      })
+    }
+
+    // Ensure the explicitly referenced group reply target (e.g. G2) is ALWAYS present in history
+    if (replyFocusTarget && !replyFocusTarget.redaction && !includedTurnMsgIds.has(replyFocusTarget.id)) {
+      const refRole: 'user' | 'assistant' =
+        replyFocusTarget.authorKind === 'bot' && replyFocusTarget.authorId === input.botRouteKey
+          ? 'assistant'
+          : 'user'
+      renderedTurns.push({
+        role: refRole,
+        content: `[#${replyFocusTarget.seq} ${replyFocusTarget.authorDisplayName} | id:${replyFocusTarget.id}] ${replyFocusTarget.text}`
       })
     }
 

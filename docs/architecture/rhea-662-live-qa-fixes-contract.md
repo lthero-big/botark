@@ -117,11 +117,21 @@
     - 将归属结果通过 `frameUntrustedBotReply` 包装后回传主 Bot 完成**单跳**最终汇总（禁止二次回环）；
     - 若目标未授权或歧义，主 Bot 如实说明且不暴露隔离账号。
 
-### 2.4 长多轮上下文不丢失（A6 回归修复）与群聊引用聚焦（G4）
+### 2.4 长多轮上下文不丢失（补充 1 / A5·A6 回归修复）与群聊引用聚焦（补充 2 / G4）
 
-- 在无状态模型上下文编译（`cloudConnectorRuntime.ts`）中：当 `compiledTurn.report.excludedReasons` 含 `budget_evicted_to_summary`（例如轮次超过 `maxRecentMessages = 8`）时，**必须**将 `compiledTurn.systemPrefix`（含可追溯 `RoomMemory` 摘要与人类绑定记忆事实）合并进 `effectiveSystemInstruction`，严禁静默丢弃早期轮次关键事实（如 A1 代号）。
-- `hubContextGovernance.ts` 识别人类记忆绑定句式（`请记住/记住/保存…代号/remember`）并保持群聊中其他 Bot 消息的真实 `authorId`（不误标为当前 Bot 自己的 `assistant` 回合）。
-- `POST /api/hub/v1/connector-runs` 新增可选 `replyToMessageId` 字段：群聊中用户显式回复某条历史消息时，向目标 Bot 注入精准 `[Reply Scope]`，仅响应当前消息及被引用消息，避免重复回答更早未处理的无关消息。
+- **无状态上下文 `systemPrefix` 必注不变量**：在 `cloudConnectorRuntime.ts` 中，当 `compiledTurn.systemPrefix.trim().length > 0` 且存在任一高优先级条件（`RoomMemory` 含 `constraint`/`decision`、`humanNotes`、`preservedConstraintIds.length > 0` 或 `excludedReasons` 含 `budget_evicted_to_summary`）时，**必须**将 `compiledTurn.systemPrefix` 安全合并进 `effectiveSystemInstruction`（保留原有 `opened.config.systemInstruction`，严格会话隔离，严禁跨会话混入 `kind: 'delegation'` 好友私聊或群聊上下文）。
+- **人类关键记忆事实与历史 Bot 元数据兼容（`hubContextGovernance.ts`）**：
+  - `HUMAN_CONSTRAINT_RE` 识别人类声明的关键记忆/代号/暗语/口令/持久化约定（`记住 / 请记住 / 保存 / 我的代号 / 你的代号 / 随机代号 / 代号 / 暗语 / 暗号 / 口令 / remember / codename / passphrase / secret code`），归类为带 `sourceMessageIds` 的高优先级可追溯条目，不随普通摘要被预算挤掉；
+  - `isBotAuthor` 兼容持久化 `authorKind === 'bot'`、`authorRoute` 及历史 `metadata.sourceConnectorId` / `metadata.botId` / `metadata.kind ∈ {'delegation_result', 'friend_dm_reply', 'parallel_delegation_batch'}`，即使服务重启后清空内存态 `extraBotReplyMessageIds` 仍准确还原 `assistant` / `user` 角色，不污染历史合并。
+- **群聊引用回复范围限定（G4）**：
+  - 全链路透传 `messageId`（`triggerMessageId`）与 `replyToMessageId`：`hubConnectionStore.ts` → `executeHubConnectorRun` → `POST /api/hub/v1/connector-runs` → `compileTurnForBot`。
+  - 当群聊触发消息显式携带 `replyToMessageId`（如 G4 引用 G2）时：
+    1. `hubContextGovernance.ts` 确保被引用目标消息（G2）必在编译历史中，同时将位于被引用目标与触发消息之间、未针对该 Bot 且非绑定约束的未处理群消息（如 G3）从 `geminiHistory` / `openAiHistory` 待答轮次中过滤，游标仍正常推进至 `triggerMessage.seq` 防止后续重复响应；
+    2. `cloudConnectorRuntime.ts` 注入 `[Reply Scope]` 聚焦指令，保证目标 Bot 仅核验引用中的目标消息而不串答更早未处理消息。
+
+### 2.5 Web 标准消息 Markdown 渲染统一（补充 3）
+
+- `LunaChatPane.tsx` 中 Bot 回复统一复用原生 `<MarkdownText text={msg.text} />`（与 `RoomView.tsx` / `MessageBubble.tsx` 一致），支持粗体、无序/有序列表、行内代码、围栏代码块等渲染，同时严格安全转义（禁止原始 `<script>` 等危险标签执行）。
 
 ---
 
@@ -181,8 +191,8 @@
 1. **消息结构体与存储**：在 Rust `HubMessage` / 事件日志投影中支持 `authorDisplayName`、`authorRoute`、`metadata`；外部 HTTP `POST/PATCH /messages` 严格禁止客户端覆盖 `authorKind`/`authorId`；服务端内部云端连接器与委派写回填充真实 Bot 四元组（`authorKind = "bot"`）。
 2. **会话元数据**：`POST /api/hub/v1/conversations` 校验并持久化群聊 `groupMode`（`"auto" | "manual"`，默认 `"auto"`）与 `maxTurns`（`1..24`，默认 `8`），并在快照与 `conversation.created` 事件中透出。
 3. **云端连接器执行（`POST /api/hub/v1/connector-runs`）**：
-   - 接收可选 `replyToMessageId` 并注入群聊引用范围约束；
+   - 接收并透传 `messageId`（`triggerMessageId`）与可选 `replyToMessageId`，群聊引用回复时聚焦被引用目标并过滤中间未处理无关群消息作为待答指令，同时正常推进游标（§2.4）；
    - 自然语言好友检测与 `distillFriendConsultationPrompt` 对齐本契约 §2.1–§2.2；
    - 支持受控好友目录摘要与单跳 `[[BOTARK_FRIEND_DM]]` 结构化回环（§2.3）；
-   - 无状态上下文编译在发生 `budget_evicted_to_summary` 时必将 `systemPrefix` 合并入系统提示词（§2.4）。
+   - 无状态上下文编译在存在约束/决策/关键记忆事实（代号/暗语/口令）或发生 `budget_evicted_to_summary` 时必将 `systemPrefix` 合并入系统提示词，且重启后兼容历史 `metadata.sourceConnectorId`/`botId` Bot 角色判定（§2.4）。
 4. **WS Ticket 与关闭码**：保持 `POST /api/hub/v1/ws/tickets` 在访问令牌有效（刷新后）即可立即签发新 ticket；设备撤权返回 `4401`、成员撤权返回 `4403`，临时故障返回 `5xx`/`429` 供客户端退避重连。

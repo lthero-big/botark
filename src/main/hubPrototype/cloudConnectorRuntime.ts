@@ -1320,6 +1320,7 @@ export class CloudConnectorRuntime {
         providerId: opened.record.providerId,
         currentPrompt: prompt,
         ...(input.messageId ? { triggerMessageId: input.messageId } : {}),
+        ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
         extraBotReplyMessageIds: this.botReplyMessageIds
       })
       geminiHistory = compiledTurn.geminiHistory
@@ -1327,11 +1328,13 @@ export class CloudConnectorRuntime {
       const hasEvictedSummary = compiledTurn.report.excludedReasons.some(
         (r) => r.reason === 'budget_evicted_to_summary'
       )
-      // Merge RoomMemory prefix whenever constraints/decisions, humanNotes, or budget-evicted earlier summaries exist
+      // Merge RoomMemory prefix whenever constraints/decisions, humanNotes, preserved binding facts, or evicted summaries exist
       if (
-        compiledTurn.roomMemory.entries.some((e) => e.kind === 'constraint' || e.kind === 'decision') ||
-        compiledTurn.roomMemory.humanNotes ||
-        (hasEvictedSummary && compiledTurn.systemPrefix.trim().length > 0)
+        compiledTurn.systemPrefix.trim().length > 0 &&
+        (compiledTurn.roomMemory.entries.some((e) => e.kind === 'constraint' || e.kind === 'decision') ||
+          Boolean(compiledTurn.roomMemory.humanNotes) ||
+          compiledTurn.report.preservedConstraintIds.length > 0 ||
+          hasEvictedSummary)
       ) {
         effectiveSystemInstruction = [
           opened.config.systemInstruction?.trim(),

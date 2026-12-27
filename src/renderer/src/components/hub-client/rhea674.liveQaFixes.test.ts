@@ -179,7 +179,7 @@ function seedTwoGeminiHubState() {
           authorDisplayName: 'Gemini Alpha',
           authorRoute: alphaRoute,
           authorDeviceId: 'hub-bot:gemini:gemini-alpha',
-          text: '**四元组归属正常**：包含真实头像与身份标签',
+          text: '**四元组归属正常**：支持行内代码 `888`：\n\n- 条目一\n- 条目二\n\n```ts\nconst answer = 37 * 24\n```\n\n<script>alert("xss")</script>',
           version: 1,
           status: 'active' as const,
           createdAtMs: now - 5_000,
@@ -449,13 +449,17 @@ describe('RHEA-674 Live QA Batch — Full Verification (Defects 2, 3, 4)', () =>
     expect(findByTestId(legacyRow, 'msg-author-name')?.textContent).toContain('Gemini Alpha')
     expect(findAll(legacyBotBubble!, (n) => n.tagName === 'STRONG').length).toBeGreaterThan(0)
 
-    // New Bot 4-tuple message renders as left Bot bubble with identity tag & Markdown
+    // New Bot 4-tuple message renders as left Bot bubble with identity tag & full Markdown (bold, list, inline code, code block) + XSS safety
     const tupleRow = findByTestId(container, 'msg-m-tuple-bot-3')!
     const tupleBotBubble = findByTestId(tupleRow, 'msg-bubble-bot')
     expect(tupleBotBubble).toBeDefined()
     expect(findByTestId(tupleRow, 'msg-bubble-user')).toBeUndefined()
     expect(findByTestId(tupleRow, 'msg-bot-identity-tag')?.textContent).toContain('Gemini')
     expect(findAll(tupleBotBubble!, (n) => n.tagName === 'STRONG').length).toBeGreaterThan(0)
+    expect(findAll(tupleBotBubble!, (n) => n.tagName === 'LI').length).toBe(2)
+    expect(findAll(tupleBotBubble!, (n) => n.tagName === 'CODE').length).toBeGreaterThanOrEqual(2)
+    expect(findAll(tupleBotBubble!, (n) => n.tagName === 'PRE').length).toBeGreaterThan(0)
+    expect(findAll(tupleBotBubble!, (n) => n.tagName === 'SCRIPT').length).toBe(0)
   })
 
   it('Defect 3: 3 coordinated surfaces (BotList, centered header capsule, timeline bottom) reflect real lifecycle phases and zero out deterministically with motion-reduce', () => {

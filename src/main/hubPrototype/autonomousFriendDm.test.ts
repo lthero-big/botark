@@ -117,6 +117,7 @@ async function startStubBot(options: {
 
 describe('RHEA-668 Batch C — Relationship-Driven Autonomous Friend-DM Parallel Collaboration', () => {
   let tmpDir: string
+  let masterKey: string
   let store: HubStore
   let vault: CloudConnectorVault
   let engine: AutonomousDelegationToolsEngine
@@ -199,12 +200,12 @@ describe('RHEA-668 Batch C — Relationship-Driven Autonomous Friend-DM Parallel
 
   beforeEach(async () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'botark-rhea668-fdm-'))
-    const key = generateMasterKeyBase64Url()
-    store = new HubStore({ hubId, dirPath: tmpDir, encryptionKeyBase64Url: key })
+    masterKey = generateMasterKeyBase64Url()
+    store = new HubStore({ hubId, dirPath: tmpDir, encryptionKeyBase64Url: masterKey })
     vault = new CloudConnectorVault({
       hubId,
       dirPath: tmpDir,
-      encryptionKeyBase64Url: key,
+      encryptionKeyBase64Url: masterKey,
       allowLoopbackEndpoints: true
     })
 
@@ -912,5 +913,296 @@ describe('RHEA-668 Batch C — Relationship-Driven Autonomous Friend-DM Parallel
     })
     expect(primaryGeminiStub.requests).toHaveLength(1)
     expect(primaryGeminiStub.requests[0]!.body).toContain('蓝鲸-742')
+  })
+
+  it('RHEA-674 Supplement 1 & 2: A1→A2→A3(DM)→A4(DM)→A5→A6 vs B1→B2→Group→B3→B4 isolation, legacy metadata restart role preservation, and G4 reply-to scoping without answering G3', async () => {
+    // --- Part A: Exact A1..A6 vs B1..B4 + Group isolation (Supplement 1) ---
+    const dmA = store.createConversation(ownerCtx, {
+      kind: 'dm',
+      title: 'DM Alpha',
+      participants: [
+        { participantId: 'usr-owner', kind: 'human', role: 'owner', displayName: 'Owner' },
+        {
+          participantId: formatBotRouteKey(botARoute),
+          kind: 'bot',
+          role: 'bot',
+          displayName: 'AlphaBot',
+          platformId: 'gemini',
+          accountId: 'acct-owner',
+          route: botARoute
+        }
+      ]
+    }).data.conversationId
+
+    const dmB = store.createConversation(partnerCtx, {
+      kind: 'dm',
+      title: 'DM ArchitectFriend',
+      participants: [
+        { participantId: 'usr-partner', kind: 'human', role: 'owner', displayName: 'Partner' },
+        {
+          participantId: formatBotRouteKey(botCRoute),
+          kind: 'bot',
+          role: 'bot',
+          displayName: 'ArchitectFriend',
+          platformId: 'gemini',
+          accountId: 'acct-partner',
+          route: botCRoute
+        }
+      ]
+    }).data.conversationId
+
+    const sharedGroup = store.createConversation(ownerCtx, {
+      kind: 'group',
+      title: 'Shared QA Group',
+      groupMode: 'auto',
+      maxTurns: 6,
+      participants: [
+        { participantId: 'usr-owner', kind: 'human', role: 'owner', displayName: 'Owner' },
+        {
+          participantId: formatBotRouteKey(botARoute),
+          kind: 'bot',
+          role: 'bot',
+          displayName: 'AlphaBot',
+          platformId: 'gemini',
+          accountId: 'acct-owner',
+          route: botARoute
+        },
+        {
+          participantId: formatBotRouteKey(botCRoute),
+          kind: 'bot',
+          role: 'bot',
+          displayName: 'ArchitectFriend',
+          platformId: 'gemini',
+          accountId: 'acct-partner',
+          route: botCRoute
+        }
+      ]
+    }).data.conversationId
+
+    // A1: save random animal + 3-digit codename
+    const a1Msg = store.postMessage(ownerCtx, {
+      conversationId: dmA,
+      text: '请保存你的随机代号：雪豹-419，并回复收到'
+    }).data
+    await runtime.executeConnectorRun(ownerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-owner',
+      botId: botARoute.botId,
+      conversationId: dmA,
+      messageId: a1Msg.messageId,
+      prompt: a1Msg.text
+    })
+
+    // A2 (no @ natural language), A3 (explicit @ friend DM), A4 (explicit @ friend DM)
+    for (const text of [
+      '请帮我私聊 QwenFriend 确认一下 15 * 14 等于多少',
+      '帮我问一下 @QwenFriend 37 * 24 等于多少',
+      '请再问一下 @ArchitectFriend 43 * 12 等于多少'
+    ]) {
+      const m = store.postMessage(ownerCtx, { conversationId: dmA, text }).data
+      await runtime.executeConnectorRun(ownerCtx, {
+        providerId: 'gemini',
+        accountId: 'acct-owner',
+        botId: botARoute.botId,
+        conversationId: dmA,
+        messageId: m.messageId,
+        prompt: text
+      })
+    }
+
+    // Also add legacy persisted Bot message (authorKind='human' + metadata.sourceConnectorId) to verify post-restart compatibility
+    store.postMessage(ownerCtx, {
+      conversationId: dmA,
+      text: '历史未迁移 Bot 回复内容',
+      metadata: {
+        sourceConnectorId: 'legacy-conn-a',
+        providerId: 'gemini',
+        botId: botARoute.botId
+      }
+    })
+
+    // B1..B2 + Group message with unique group marker + B3 + B4
+    const b1Msg = store.postMessage(partnerCtx, {
+      conversationId: dmB,
+      text: '你的独立代号是海豚-332，请记住'
+    }).data
+    await runtime.executeConnectorRun(partnerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-partner',
+      botId: botCRoute.botId,
+      conversationId: dmB,
+      messageId: b1Msg.messageId,
+      prompt: b1Msg.text
+    })
+    const b2Msg = store.postMessage(partnerCtx, {
+      conversationId: dmB,
+      text: '简述增量游标的优点'
+    }).data
+    await runtime.executeConnectorRun(partnerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-partner',
+      botId: botCRoute.botId,
+      conversationId: dmB,
+      messageId: b2Msg.messageId,
+      prompt: b2Msg.text
+    })
+
+    // Post unique group-only marker
+    const g2Human = store.postMessage(ownerCtx, {
+      conversationId: sharedGroup,
+      text: '@AlphaBot @ArchitectFriend 请核验 23 * 29 = 667（GROUP_ONLY_MARKER_991）'
+    }).data
+    const g2AlphaRun = await runtime.executeConnectorRun(ownerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-owner',
+      botId: botARoute.botId,
+      conversationId: sharedGroup,
+      messageId: g2Human.messageId,
+      prompt: g2Human.text
+    })
+    await runtime.executeConnectorRun(ownerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-partner',
+      botId: botCRoute.botId,
+      conversationId: sharedGroup,
+      messageId: g2Human.messageId,
+      prompt: g2Human.text
+    })
+
+    // Simulate real server restart from 0600 encrypted disk files (empty in-memory extraBotReplyMessageIds!)
+    const restartedStore = new HubStore({
+      hubId,
+      dirPath: tmpDir,
+      encryptionKeyBase64Url: masterKey
+    })
+    const restartedVault = new CloudConnectorVault({
+      hubId,
+      dirPath: tmpDir,
+      encryptionKeyBase64Url: masterKey,
+      allowLoopbackEndpoints: true
+    })
+    const restartedEngine = new AutonomousDelegationToolsEngine({
+      store: restartedStore,
+      vault: restartedVault,
+      maxConcurrency: HARD_MAX_PARALLEL_CONCURRENCY,
+      maxRetriesPerTask: 2,
+      defaultTimeoutMs: 4_000
+    })
+    const freshRuntime = new CloudConnectorRuntime({
+      store: restartedStore,
+      vault: restartedVault,
+      autonomousDelegation: restartedEngine
+    })
+
+    // A5 & A6 on restartedStore + freshRuntime (zero in-memory extraBotReplyMessageIds):
+    primaryGeminiStub.requests.length = 0
+    const a5Msg = restartedStore.postMessage(ownerCtx, {
+      conversationId: dmA,
+      text: '请回忆你的随机代号并给出 3 项评估维度'
+    }).data
+    await freshRuntime.executeConnectorRun(ownerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-owner',
+      botId: botARoute.botId,
+      conversationId: dmA,
+      messageId: a5Msg.messageId,
+      prompt: a5Msg.text
+    })
+
+    const a6Msg = restartedStore.postMessage(ownerCtx, {
+      conversationId: dmA,
+      text: '我问的是你最初在 A1 保存的随机代号，不是角色名，禁止猜'
+    }).data
+    await freshRuntime.executeConnectorRun(ownerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-owner',
+      botId: botARoute.botId,
+      conversationId: dmA,
+      messageId: a6Msg.messageId,
+      prompt: a6Msg.text
+    })
+
+    expect(primaryGeminiStub.requests).toHaveLength(2)
+    const a6ReqBody = JSON.parse(primaryGeminiStub.requests[1]!.body) as {
+      systemInstruction?: { parts?: Array<{ text?: string }> }
+      contents?: Array<{ role: string; parts: Array<{ text?: string }> }>
+    }
+    const a6SystemText = a6ReqBody.systemInstruction?.parts?.map((p) => p.text ?? '').join('\n') ?? ''
+    const a6FullJson = primaryGeminiStub.requests[1]!.body
+    // Must preserve A1 codename + source messageId provenance in systemInstruction!
+    expect(a6SystemText).toContain('雪豹-419')
+    expect(a6SystemText).toContain(a1Msg.messageId)
+    // Must NOT leak DM B codename or Group-only marker into DM A
+    expect(a6FullJson).not.toContain('海豚-332')
+    expect(a6FullJson).not.toContain('GROUP_ONLY_MARKER_991')
+    // Bounded history (does not copy full raw history) & legacy metadata Bot reply mapped to role='model'
+    expect((a6ReqBody.contents ?? []).length).toBeLessThanOrEqual(10)
+    expect(
+      (a6ReqBody.contents ?? []).some(
+        (c) => c.role === 'model' && c.parts.some((p) => (p.text ?? '').includes('历史未迁移 Bot 回复内容'))
+      )
+    ).toBe(true)
+
+    // B4 recall check: retains 海豚-332, zero leak of 雪豹-419 or GROUP_ONLY_MARKER_991
+    friendGeminiStub.requests.length = 0
+    const b4Msg = restartedStore.postMessage(partnerCtx, {
+      conversationId: dmB,
+      text: '请回忆你的独立代号'
+    }).data
+    await freshRuntime.executeConnectorRun(partnerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-partner',
+      botId: botCRoute.botId,
+      conversationId: dmB,
+      messageId: b4Msg.messageId,
+      prompt: b4Msg.text
+    })
+    expect(friendGeminiStub.requests).toHaveLength(1)
+    expect(friendGeminiStub.requests[0]!.body).toContain('海豚-332')
+    expect(friendGeminiStub.requests[0]!.body).not.toContain('雪豹-419')
+    expect(friendGeminiStub.requests[0]!.body).not.toContain('GROUP_ONLY_MARKER_991')
+
+    // --- Part B: Exact G2 → G3(unanswered 434) → G4(replyTo G2, @ArchitectFriend) scoping (Supplement 2) ---
+    const g3Unanswered = restartedStore.postMessage(ownerCtx, {
+      conversationId: sharedGroup,
+      text: '顺便问一下 31 * 14 等于 434 对吗？UNADDRESSED_G3_434'
+    }).data
+    expect(g3Unanswered.seq).toBeGreaterThan(g2Human.seq)
+
+    const g4ReplyToG2 = restartedStore.postMessage(ownerCtx, {
+      conversationId: sharedGroup,
+      text: '@ArchitectFriend 请只核验引用中的 G2（667），不要回答其他问题',
+      replyToMessageId: g2AlphaRun.messageId
+    }).data
+
+    friendGeminiStub.requests.length = 0
+    const g4Run = await freshRuntime.executeConnectorRun(ownerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-partner',
+      botId: botCRoute.botId,
+      conversationId: sharedGroup,
+      messageId: g4ReplyToG2.messageId,
+      replyToMessageId: g2AlphaRun.messageId,
+      prompt: g4ReplyToG2.text
+    })
+    expect(g4Run.state).toBe('completed')
+    expect(friendGeminiStub.requests).toHaveLength(1)
+    const g4ReqBody = JSON.parse(friendGeminiStub.requests[0]!.body) as {
+      contents?: Array<{ role: string; parts: Array<{ text?: string }> }>
+    }
+    const g4ContentsText = (g4ReqBody.contents ?? [])
+      .map((c) => c.parts.map((p) => p.text ?? '').join('\n'))
+      .join('\n---\n')
+    // Must focus on G2 (667) and G4 trigger, and MUST NOT feed unanswered G3 (434) as a pending user turn!
+    expect(g4ContentsText).toContain('667')
+    expect(g4ContentsText).toContain('只核验引用中的 G2')
+    expect(g4ContentsText).not.toContain('UNADDRESSED_G3_434')
+    // Cursor advances past G4 so G3 is never re-answered later
+    const botCCursor = restartedStore.getBotConversationCursor(
+      ownerCtx,
+      sharedGroup,
+      formatBotRouteKey(botCRoute)
+    )
+    expect(botCCursor?.lastProcessedSeq).toBeGreaterThanOrEqual(g4ReplyToG2.seq)
   })
 })
