@@ -15,6 +15,9 @@ internal class HubStream(
     private val notify: (StreamSignal) -> Unit
 ) : WebSocketListener(), AutoCloseable {
     private val ended = AtomicBoolean()
+    // A connection-local replay window. After reconnect the durable run ledger
+    // remains authoritative and a fresh snapshot precedes the subscription.
+    private val collaborationEvents = linkedSetOf<Pair<String,String>>()
     private var socket: WebSocket? = null
 
     fun start(http: OkHttpClient, ticket: String, cursor: String?): HubStream {
@@ -67,6 +70,13 @@ internal class HubStream(
                     when (type.content) {
                         // Only invalidate the authenticated list. Never consume a projected payload.
                         "bot.updated", "conversation.updated", "config.changed" -> StreamSignal.CONFIG_CHANGED
+                        "collab_run.updated", "collab_thread.updated" -> {
+                            event.string("eventId")?.takeIf { it.isNotBlank() }?.let {
+                                if (!collaborationEvents.add(id.content to it)) return
+                                if (collaborationEvents.size > 512) collaborationEvents.remove(collaborationEvents.first())
+                            }
+                            StreamSignal.EVENT
+                        }
                         "message.created", "message.edited", "message.deleted", "attachment.attached",
                         "conversation.created", "participant.added", "participant.updated", "participant.removed",
                         "cursor.acked", "delegation.created", "delegation.revoked", "node.status_updated",
