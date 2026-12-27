@@ -11,9 +11,29 @@ public enum HubProtocolConstants {
     public static let maxAccessTokenTtlMs: Int64 = 900_000
     public static let refreshLeewayMs: Int64 = 5_000
     public static let maxPayloadBytes = 4 * 1024 * 1024
+    /// Attachment download responses return base64-encoded image bytes inside JSON (up to 20 MB binary -> ~27 MB JSON).
+    public static let maxAttachmentResponseBytes = 28 * 1024 * 1024
     public static let maxMessageLength = 16_000
     public static let maxPreviewsCount = 2_000
     public static let maxSnapshotCacheAgeMs: Int64 = 86_400_000
+
+    /// Pagination guardrails to prevent unbounded catch-up loops.
+    public static let maxConfigEventPages = 50
+    public static let configEventsPageLimit = 100
+    public static let maxConversationEventPages = 50
+
+    /// Attachment & outbox byte/count budgets (fail-closed, never silently drop data).
+    public static let allowedImageMimeTypes: Set<String> = [
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif"
+    ]
+    public static let maxAttachmentSizeBytes = 20 * 1024 * 1024
+    public static let maxAttachmentsPerMessage = 10
+    public static let maxMessageAttachmentsTotalBytes = 20 * 1024 * 1024
+    public static let maxDomainPendingQueueBytes = 40 * 1024 * 1024
+    public static let maxDomainPendingQueueCount = 100
 
     /// Least-privilege scopes requested during standard device pairing.
     public static let minimalPairingScopes: [String] = ["sync:read", "sync:write"]
@@ -21,6 +41,160 @@ public enum HubProtocolConstants {
     public static let attachmentReadScope = "attachment:read"
 
     public static let nodeOfflineNotice = "桌面本地执行节点离线，云端 Bot 可继续使用。"
+}
+
+// MARK: - Image MIME Magic-Byte Sniffing & Size Validation
+
+public enum HubImageValidator {
+    /// Sniffs canonical image MIME type strictly from binary magic bytes.
+    /// Rejects non-image payloads (HTML/SVG/scripts/binaries) even if declared as an image MIME.
+    public static func sniffMimeType(from data: Data) -> String? {
+        guard data.count >= 4 else { return nil }
+        let bytes = [UInt8](data.prefix(12))
+
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if bytes.count >= 8,
+           bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47,
+           bytes[4] == 0x0D, bytes[5] == 0x0A, bytes[6] == 0x1A, bytes[7] == 0x0A
+        {
+            return "image/png"
+        }
+
+        // JPEG: FF D8 FF
+        if bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF {
+            return "image/jpeg"
+        }
+
+        // GIF: GIF87a or GIF89a
+        if bytes.count >= 6,
+           bytes[0] == 0x47, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x38,
+           (bytes[4] == 0x37 || bytes[4] == 0x39), bytes[5] == 0x61
+        {
+            return "image/gif"
+        }
+
+        // WebP: RIFF....WEBP
+        if bytes.count >= 12,
+           bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+           bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50
+        {
+            return "image/webp"
+        }
+
+        return nil
+    }
+
+    /// Validates allowlisted MIME type, non-empty size within 20 MB, and matching magic bytes.
+    public static func validateImage(data: Data, declaredMimeType: String) throws {
+        let normalizedMime = declaredMimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard HubProtocolConstants.allowedImageMimeTypes.contains(normalizedMime) else {
+            throw HubClientError.invalidAttachment("Unsupported attachment MIME type: \(declaredMimeType)")
+        }
+        guard !data.isEmpty, data.count <= HubProtocolConstants.maxAttachmentSizeBytes else {
+            throw HubClientError.invalidAttachment(
+                "Attachment size \(data.count) bytes is outside allowed 1...\(HubProtocolConstants.maxAttachmentSizeBytes) bytes"
+            )
+        }
+        guard let sniffed = sniffMimeType(from: data), sniffed == normalizedMime else {
+            throw HubClientError.invalidAttachment(
+                "Attachment content magic bytes do not match declared MIME type \(normalizedMime)"
+            )
+        }
+    }
+
+    public static func fileExtension(for mimeType: String) -> String {
+        switch mimeType.lowercased() {
+        case "image/jpeg": return "jpg"
+        case "image/png": return "png"
+        case "image/webp": return "webp"
+        case "image/gif": return "gif"
+        default: return "bin"
+        }
+    }
+}
+
+// MARK: - Viewport Intersection Visibility Policy (Anti-Prefetch Read ACK Guard)
+
+/// Platform-independent rectangle used to compute true viewport intersection
+/// so SwiftUI `LazyVStack` offscreen prefetched rows NEVER trigger false read ACKs.
+public struct HubViewportRect: Equatable, Hashable, Sendable {
+    public let minX: Double
+    public let minY: Double
+    public let width: Double
+    public let height: Double
+
+    public var maxX: Double { minX + max(0, width) }
+    public var maxY: Double { minY + max(0, height) }
+
+    public init(minX: Double, minY: Double, width: Double, height: Double) {
+        self.minX = minX
+        self.minY = minY
+        self.width = width
+        self.height = height
+    }
+
+    public func intersection(with other: HubViewportRect) -> HubViewportRect? {
+        guard width > 0, height > 0, other.width > 0, other.height > 0 else { return nil }
+        let x1 = max(minX, other.minX)
+        let y1 = max(minY, other.minY)
+        let x2 = min(maxX, other.maxX)
+        let y2 = min(maxY, other.maxY)
+        guard x2 > x1, y2 > y1 else { return nil }
+        return HubViewportRect(minX: x1, minY: y1, width: x2 - x1, height: y2 - y1)
+    }
+}
+
+public enum HubMessageVisibilityPolicy {
+    /// Minimum vertical overlap threshold matching Android `minOf(itemHeight * 0.5, 48)`.
+    public static let minRequiredOverlapPoints: Double = 48.0
+
+    /// Returns ordered message IDs that are genuinely visible inside the active foreground viewport.
+    /// Offscreen prefetched rows (`LazyVStack.onAppear`), backgrounded scenes, non-selected rooms,
+    /// active scrolling, or modal overlays always yield an empty array.
+    public static func visibleMessageIds(
+        orderedMessageIds: [String],
+        viewport: HubViewportRect,
+        itemFrames: [String: HubViewportRect],
+        isForegroundActive: Bool,
+        isSelectedRoom: Bool,
+        isScrolling: Bool = false,
+        isModalOverlayPresented: Bool = false
+    ) -> [String] {
+        guard isForegroundActive,
+              isSelectedRoom,
+              !isScrolling,
+              !isModalOverlayPresented,
+              viewport.width > 0,
+              viewport.height > 0
+        else {
+            return []
+        }
+
+        var result: [String] = []
+        result.reserveCapacity(orderedMessageIds.count)
+        for messageId in orderedMessageIds {
+            guard let frame = itemFrames[messageId],
+                  frame.width > 0,
+                  frame.height > 0,
+                  let overlap = frame.intersection(with: viewport)
+            else {
+                continue
+            }
+            let requiredHeight = min(frame.height * 0.5, minRequiredOverlapPoints)
+            if overlap.width > 0, overlap.height >= requiredHeight {
+                result.append(messageId)
+            }
+        }
+        return result
+    }
+
+    /// Distance threshold beyond which quote jump skips long scroll animations.
+    public static let maxAnimatedJumpDistance = 15
+
+    public static func shouldAnimateJump(from currentIndex: Int?, to targetIndex: Int) -> Bool {
+        guard let currentIndex else { return false }
+        return abs(targetIndex - currentIndex) <= maxAnimatedJumpDistance
+    }
 }
 
 // MARK: - Strict SemVer Parsing
@@ -169,6 +343,10 @@ public struct HubProfile: Codable, Equatable, Identifiable, Sendable {
                 || scalar == "_" || scalar == ":" || scalar == "-"
         }
     }
+
+    public static func isValidResourceId(_ value: String) -> Bool {
+        isValidConversationId(value)
+    }
 }
 
 public struct HubServerInfo: Codable, Equatable, Sendable {
@@ -250,6 +428,127 @@ public struct HubGrant: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Attachment Models
+
+public struct HubAttachmentSummary: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { attachmentId }
+    public let attachmentId: String
+    public let conversationId: String?
+    public let accountId: String?
+    public let name: String
+    public let mimeType: String
+    public let sizeBytes: Int?
+    public let width: Int?
+    public let height: Int?
+
+    public var isSupportedImage: Bool {
+        HubProtocolConstants.allowedImageMimeTypes.contains(mimeType.lowercased())
+    }
+
+    public init(
+        attachmentId: String,
+        conversationId: String? = nil,
+        accountId: String? = nil,
+        name: String = "attachment",
+        mimeType: String = "application/octet-stream",
+        sizeBytes: Int? = nil,
+        width: Int? = nil,
+        height: Int? = nil
+    ) {
+        self.attachmentId = attachmentId
+        self.conversationId = conversationId
+        self.accountId = accountId
+        self.name = name
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.width = width
+        self.height = height
+    }
+}
+
+/// Input payload provided by callers when enqueuing an outbound image attachment.
+/// Raw bytes are validated and persisted in protected per-domain blob storage, NEVER inside Keychain.
+public struct HubAttachmentUploadInput: Equatable, Sendable {
+    public let uploadKey: String
+    public let name: String
+    public let mimeType: String
+    public let data: Data
+
+    public init(
+        uploadKey: String = UUID().uuidString,
+        name: String? = nil,
+        mimeType: String,
+        data: Data
+    ) {
+        let normalizedMime = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedName = (name?.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? "\(uploadKey).\(HubImageValidator.fileExtension(for: normalizedMime))"
+        self.uploadKey = uploadKey
+        self.name = resolvedName
+        self.mimeType = normalizedMime
+        self.data = data
+    }
+}
+
+/// Lightweight attachment metadata persisted inside Keychain `HubPendingMessage`.
+/// Binary image payloads live exclusively in protected per-domain `HubAttachmentBlobStoring`
+/// and are purged immediately once `uploadedAttachmentId` is confirmed.
+public struct HubPendingAttachment: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { uploadKey }
+    public let uploadKey: String
+    public let name: String
+    public let mimeType: String
+    public let sizeBytes: Int
+    public var uploadedAttachmentId: String?
+
+    public var isUploaded: Bool {
+        if let uploadedAttachmentId, !uploadedAttachmentId.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    public init(
+        uploadKey: String = UUID().uuidString,
+        name: String,
+        mimeType: String,
+        sizeBytes: Int,
+        uploadedAttachmentId: String? = nil
+    ) {
+        self.uploadKey = uploadKey
+        self.name = name
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.uploadedAttachmentId = uploadedAttachmentId
+    }
+}
+
+public struct HubDownloadedAttachment: Equatable, Sendable {
+    public let attachmentId: String
+    public let conversationId: String
+    public let name: String
+    public let mimeType: String
+    public let sizeBytes: Int
+    public let data: Data
+
+    public init(
+        attachmentId: String,
+        conversationId: String,
+        name: String,
+        mimeType: String,
+        sizeBytes: Int,
+        data: Data
+    ) {
+        self.attachmentId = attachmentId
+        self.conversationId = conversationId
+        self.name = name
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.data = data
+    }
+}
+
 public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
     public var id: String { clientMessageId }
     public let clientMessageId: String
@@ -257,7 +556,15 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
     public let text: String
     public let mentions: [HubBotRoute]
     public let replyToMessageId: String?
+    public var attachments: [HubPendingAttachment]
     public let createdAtMs: Int64
+
+    /// Remaining un-uploaded byte footprint held in local protected blob storage.
+    public var pendingAttachmentBytes: Int {
+        attachments.reduce(0) { sum, item in
+            sum + (item.isUploaded ? 0 : max(0, item.sizeBytes))
+        }
+    }
 
     public init(
         clientMessageId: String = UUID().uuidString,
@@ -265,6 +572,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
         text: String,
         mentions: [HubBotRoute] = [],
         replyToMessageId: String? = nil,
+        attachments: [HubPendingAttachment] = [],
         createdAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
         self.clientMessageId = clientMessageId
@@ -272,7 +580,29 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
         self.text = text
         self.mentions = mentions
         self.replyToMessageId = replyToMessageId
+        self.attachments = attachments
         self.createdAtMs = createdAtMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case clientMessageId
+        case conversationId
+        case text
+        case mentions
+        case replyToMessageId
+        case attachments
+        case createdAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        clientMessageId = try c.decode(String.self, forKey: .clientMessageId)
+        conversationId = try c.decode(String.self, forKey: .conversationId)
+        text = try c.decode(String.self, forKey: .text)
+        mentions = try c.decodeIfPresent([HubBotRoute].self, forKey: .mentions) ?? []
+        replyToMessageId = try c.decodeIfPresent(String.self, forKey: .replyToMessageId)
+        attachments = try c.decodeIfPresent([HubPendingAttachment].self, forKey: .attachments) ?? []
+        createdAtMs = try c.decode(Int64.self, forKey: .createdAtMs)
     }
 }
 
@@ -309,10 +639,16 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
     public let authorId: String
     public let authorName: String?
     public let role: String?
-    public let text: String
+    public var text: String
     public let createdAtMs: Int64?
     public let replyToMessageId: String?
     public let mentions: [HubBotRoute]
+    /// Canonical server message sequence (populated by `/snapshot`; `nil` for delta-projected rows until snapshot resolves).
+    public let seq: UInt64?
+    public var version: Int?
+    public var isDeleted: Bool
+    public var deletedBy: String?
+    public var attachments: [HubAttachmentSummary]
 
     public init(
         messageId: String,
@@ -323,7 +659,12 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         text: String,
         createdAtMs: Int64? = nil,
         replyToMessageId: String? = nil,
-        mentions: [HubBotRoute] = []
+        mentions: [HubBotRoute] = [],
+        seq: UInt64? = nil,
+        version: Int? = nil,
+        isDeleted: Bool = false,
+        deletedBy: String? = nil,
+        attachments: [HubAttachmentSummary] = []
     ) {
         self.messageId = messageId
         self.conversationId = conversationId
@@ -334,28 +675,100 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         self.createdAtMs = createdAtMs
         self.replyToMessageId = replyToMessageId
         self.mentions = mentions
+        self.seq = seq
+        self.version = version
+        self.isDeleted = isDeleted
+        self.deletedBy = deletedBy
+        self.attachments = attachments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case messageId
+        case conversationId
+        case authorId
+        case authorName
+        case role
+        case text
+        case createdAtMs
+        case replyToMessageId
+        case mentions
+        case seq
+        case version
+        case isDeleted
+        case deletedBy
+        case attachments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        messageId = try c.decode(String.self, forKey: .messageId)
+        conversationId = try c.decode(String.self, forKey: .conversationId)
+        authorId = try c.decode(String.self, forKey: .authorId)
+        authorName = try c.decodeIfPresent(String.self, forKey: .authorName)
+        role = try c.decodeIfPresent(String.self, forKey: .role)
+        text = try c.decode(String.self, forKey: .text)
+        createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs)
+        replyToMessageId = try c.decodeIfPresent(String.self, forKey: .replyToMessageId)
+        mentions = try c.decodeIfPresent([HubBotRoute].self, forKey: .mentions) ?? []
+        seq = try c.decodeIfPresent(UInt64.self, forKey: .seq)
+        version = try c.decodeIfPresent(Int.self, forKey: .version)
+        isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
+        deletedBy = try c.decodeIfPresent(String.self, forKey: .deletedBy)
+        attachments = try c.decodeIfPresent([HubAttachmentSummary].self, forKey: .attachments) ?? []
     }
 }
 
 public struct HubConversationSnapshot: Codable, Equatable, Sendable {
     public let conversationId: String
     public let title: String?
+    public let conversationKind: String?
+    public let conversationAccountId: String?
     public let resumeCursor: String?
+    public let visiblePosition: Int64?
     public let messages: [HubMessageRecord]
     public let cachedAtMs: Int64
 
     public init(
         conversationId: String,
         title: String? = nil,
+        conversationKind: String? = nil,
+        conversationAccountId: String? = nil,
         resumeCursor: String? = nil,
+        visiblePosition: Int64? = nil,
         messages: [HubMessageRecord],
         cachedAtMs: Int64
     ) {
         self.conversationId = conversationId
         self.title = title
+        self.conversationKind = conversationKind
+        self.conversationAccountId = conversationAccountId
         self.resumeCursor = resumeCursor
+        self.visiblePosition = visiblePosition
         self.messages = messages
         self.cachedAtMs = cachedAtMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationId
+        case title
+        case conversationKind
+        case conversationAccountId
+        case resumeCursor
+        case visiblePosition
+        case messages
+        case cachedAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        conversationId = try c.decode(String.self, forKey: .conversationId)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        conversationKind = try c.decodeIfPresent(String.self, forKey: .conversationKind)
+        conversationAccountId = try c.decodeIfPresent(String.self, forKey: .conversationAccountId)
+        resumeCursor = try c.decodeIfPresent(String.self, forKey: .resumeCursor)
+        visiblePosition = try c.decodeIfPresent(Int64.self, forKey: .visiblePosition)
+        messages = try c.decode([HubMessageRecord].self, forKey: .messages)
+        cachedAtMs = try c.decode(Int64.self, forKey: .cachedAtMs)
     }
 }
 
@@ -377,23 +790,27 @@ public struct HubSendOutcome: Equatable, Sendable {
     public let deduplicated: Bool
     public let nodeOfflineQueueable: Bool
     public let routingReceipts: [HubRoutingReceipt]
+    public let attachmentIds: [String]
 
     public init(
         clientMessageId: String,
         serverMessageId: String?,
         deduplicated: Bool,
         nodeOfflineQueueable: Bool,
-        routingReceipts: [HubRoutingReceipt]
+        routingReceipts: [HubRoutingReceipt],
+        attachmentIds: [String] = []
     ) {
         self.clientMessageId = clientMessageId
         self.serverMessageId = serverMessageId
         self.deduplicated = deduplicated
         self.nodeOfflineQueueable = nodeOfflineQueueable
         self.routingReceipts = routingReceipts
+        self.attachmentIds = attachmentIds
     }
 }
 
 /// Complete state persisted strictly inside one `(hubId, accountId)` Keychain domain.
+/// Large binary attachment blobs are NEVER serialized into this struct.
 public struct HubDomainState: Codable, Equatable, Sendable {
     public var profile: HubProfile
     public var grant: HubGrant?
@@ -407,6 +824,12 @@ public struct HubDomainState: Codable, Equatable, Sendable {
     /// Confirmed server-generated `rev_<uuid>` policy revision. `nil` means fail-closed (no cross-account auth).
     public var appliedRevision: String?
     public var lastConfigSeq: UInt64
+    /// Last message ID acknowledged as visible-read per conversation.
+    public var lastReadMessageId: [String: String]
+    /// Monotonic read sequence watermark per conversation to prevent regression across window slides.
+    public var lastReadSeqByConversation: [String: UInt64]
+    /// Last top-visible reading anchor message ID per conversation.
+    public var readAnchors: [String: String]
 
     public var isCrossAccountAuthorized: Bool {
         guard !blocked,
@@ -422,6 +845,10 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         return true
     }
 
+    public var totalPendingAttachmentBytes: Int {
+        queue.reduce(0) { $0 + $1.pendingAttachmentBytes }
+    }
+
     public init(
         profile: HubProfile,
         grant: HubGrant? = nil,
@@ -433,7 +860,10 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         blocked: Bool = false,
         blockReason: String? = nil,
         appliedRevision: String? = nil,
-        lastConfigSeq: UInt64 = 0
+        lastConfigSeq: UInt64 = 0,
+        lastReadMessageId: [String: String] = [:],
+        lastReadSeqByConversation: [String: UInt64] = [:],
+        readAnchors: [String: String] = [:]
     ) {
         self.profile = profile
         self.grant = grant
@@ -446,6 +876,44 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         self.blockReason = blockReason
         self.appliedRevision = appliedRevision
         self.lastConfigSeq = lastConfigSeq
+        self.lastReadMessageId = lastReadMessageId
+        self.lastReadSeqByConversation = lastReadSeqByConversation
+        self.readAnchors = readAnchors
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case profile
+        case grant
+        case serverInfo
+        case queue
+        case previews
+        case snapshots
+        case cachedAtMs
+        case blocked
+        case blockReason
+        case appliedRevision
+        case lastConfigSeq
+        case lastReadMessageId
+        case lastReadSeqByConversation
+        case readAnchors
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        profile = try c.decode(HubProfile.self, forKey: .profile)
+        grant = try c.decodeIfPresent(HubGrant.self, forKey: .grant)
+        serverInfo = try c.decodeIfPresent(HubServerInfo.self, forKey: .serverInfo)
+        queue = try c.decodeIfPresent([HubPendingMessage].self, forKey: .queue) ?? []
+        previews = try c.decodeIfPresent([HubConversationPreview].self, forKey: .previews) ?? []
+        snapshots = try c.decodeIfPresent([String: HubConversationSnapshot].self, forKey: .snapshots) ?? [:]
+        cachedAtMs = try c.decodeIfPresent(Int64.self, forKey: .cachedAtMs) ?? 0
+        blocked = try c.decodeIfPresent(Bool.self, forKey: .blocked) ?? false
+        blockReason = try c.decodeIfPresent(String.self, forKey: .blockReason)
+        appliedRevision = try c.decodeIfPresent(String.self, forKey: .appliedRevision)
+        lastConfigSeq = try c.decodeIfPresent(UInt64.self, forKey: .lastConfigSeq) ?? 0
+        lastReadMessageId = try c.decodeIfPresent([String: String].self, forKey: .lastReadMessageId) ?? [:]
+        lastReadSeqByConversation = try c.decodeIfPresent([String: UInt64].self, forKey: .lastReadSeqByConversation) ?? [:]
+        readAnchors = try c.decodeIfPresent([String: String].self, forKey: .readAnchors) ?? [:]
     }
 }
 
@@ -467,6 +935,10 @@ public enum HubClientError: Error, LocalizedError, Equatable, Sendable {
     case nodeOffline(queueable: Bool)
     case roomNotFound(String)
     case attachmentScopeRequired
+    case attachmentAccessDenied(code: String?, message: String?)
+    case invalidAttachment(String)
+    case attachmentBudgetExceeded(String)
+    case attachmentBlobMissing(uploadKey: String)
     case payloadTooLarge
     case httpRejected(status: Int, code: String?, message: String?)
     case malformedResponse(String)
@@ -506,7 +978,18 @@ public enum HubClientError: Error, LocalizedError, Equatable, Sendable {
         case .roomNotFound(let room):
             return "Conversation \(room) is unavailable"
         case .attachmentScopeRequired:
-            return "Attachment read scope (attachment:read) has not been granted"
+            return "预览或读取附件需按需授权 attachment:read（当前会话凭据已保留）"
+        case .attachmentAccessDenied(let code, let message):
+            let extra = [code, message].compactMap { $0 }.joined(separator: ": ")
+            return extra.isEmpty
+                ? "服务端拒绝附件访问（HTTP 403，当前会话凭据已保留）"
+                : "服务端拒绝附件访问（HTTP 403，当前会话凭据已保留）：\(extra)"
+        case .invalidAttachment(let reason):
+            return "Invalid attachment: \(reason)"
+        case .attachmentBudgetExceeded(let reason):
+            return "Attachment queue budget exceeded: \(reason)"
+        case .attachmentBlobMissing(let uploadKey):
+            return "Local attachment payload missing for upload key \(uploadKey)"
         case .payloadTooLarge:
             return "Response payload exceeded security limit"
         case .httpRejected(let status, let code, let message):
