@@ -501,18 +501,18 @@ export function FriendCollabRunCard({
           </span>
         }
         title={
-          <span className="inline-flex flex-wrap items-center gap-1.5">
-            <span className="truncate font-medium text-ink">
+          <span className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 whitespace-normal">
+            <span className="min-w-0 max-w-full break-words font-medium text-ink">
               {run.callerDisplayName} → {run.targetDisplayName}
               {run.targetAccountAlias ? `（${run.targetAccountAlias}）` : ''}
             </span>
             <span
               data-testid={`${testIdPrefix}-topic-${run.runId}`}
-              className="rounded-full bg-sunken px-1.5 py-0.2 text-[10px] font-medium text-ink-secondary"
+              className="shrink-0 rounded-full bg-sunken px-1.5 py-0.2 text-[10px] font-medium text-ink-secondary"
             >
               {topicDisplay} · 第 {run.turnIndex} 轮
             </span>
-            <span className="text-[11px] text-ink-muted">· {statusText}</span>
+            <span className="shrink-0 text-[11px] text-ink-muted">· {statusText}</span>
           </span>
         }
         exceptionSummary={
