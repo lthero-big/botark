@@ -48,6 +48,9 @@ internal fun mergePage(profile: HubProfile, room: String, base: JsonObject, page
                 val row = buildJsonObject {
                     put("conversationId",room)
                     put("messageId",id)
+                    // The authenticated event confirms persistence without exposing message seq.
+                    put("fromHubEvent",true)
+                    payload["references"]?.let { put("references",it.jsonArray) }
                     put("authorId",payload.id("authorId"))
                     put("text",requireNotNull(payload.string("text")))
                     payload.string("replyToMessageId")?.let { put("replyToMessageId",it) }

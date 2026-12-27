@@ -92,6 +92,8 @@ internal object HubDirectory {
 @Composable
 internal fun HubPanel(
     initiallyExpanded: Boolean,
+    messageEvent: Pair<Long, String>? = null,
+    consumeMessage: () -> Unit = {},
     pendingOAuthCallbackUri: String? = null,
     onConsumeOAuthCallback: () -> Unit = {}
 ) {
@@ -129,6 +131,45 @@ internal fun HubPanel(
         vault.prefs.edit().putString(ACTIVE_HUB, next?.state?.profile?.key).apply()
         selected = next
         notice = ""
+    }
+    var pending by remember { mutableStateOf<MessageLink?>(null) }
+    var reader by remember { mutableStateOf<Pair<HubClient,MessageLink>?>(null) }
+    var linkError by remember { mutableStateOf(false) }
+    LaunchedEffect(loaded,messageEvent) {
+        if (loaded && messageEvent != null) {
+            expanded = true
+            reader = null
+            pending = MessageLink.parse(messageEvent.second)
+            linkError = pending == null
+            consumeMessage()
+        }
+    }
+    fun openLink(client: HubClient, link: MessageLink, chosen: Boolean = false) {
+        val ambiguous = link.origin != null && clients.count { link.matches(it.state) } > 1
+        if (!link.matches(client.state) || (ambiguous && !chosen)) {
+            pending = link
+            return
+        }
+        pending = null
+        linkError = false
+        reader = client to link
+    }
+    val candidates = clients.filter { pending?.matches(it.state) == true }
+    LaunchedEffect(pending,candidates,revision,busy) {
+        val link = pending ?: return@LaunchedEffect
+        val match = candidates.singleOrNull() ?: return@LaunchedEffect
+        if (!busy && match.state.grant != null && !match.state.mustChangePassword) openLink(match,link)
+    }
+    reader?.let { (client,link) ->
+        key(client,link) {
+            if (client.state.grant != null && !client.state.mustChangePassword && !client.state.blocked)
+                MessageReader(client,link,{ reader = null },{ revision++ })
+            else LaunchedEffect(Unit) {
+                reader = null
+                if (client.state.grant == null || client.state.mustChangePassword) pending = link
+                else linkError = true
+            }
+        }
     }
     fun runGlobal(work: suspend () -> String) {
         if (busy) return
@@ -205,6 +246,18 @@ internal fun HubPanel(
             if (!expanded) online = false
         }) { Text(if (expanded) "收起连接设置" else com.qybaihe.botark.tr("连接服务器")) }
         if (!expanded) return@Column
+        if (linkError) TextButton(onClick = { linkError = false }) { Text("$UNAVAILABLE_MESSAGE · 关闭") }
+        pending?.let { link ->
+            Text(if (candidates.isEmpty()) "请先添加并登录链接对应的 Hub" else "请选择已授权账号或先登录")
+            candidates.forEach { candidate ->
+                val profile = candidate.state.profile
+                TextButton(enabled = !busy,onClick = {
+                    if (candidate.state.grant == null || candidate.state.mustChangePassword) select(candidate)
+                    else openLink(candidate,link,chosen = true)
+                }) { Text("${profile.displayName} · ${profile.hubId} · ${profile.accountId}") }
+            }
+            TextButton(onClick = { pending = null }) { Text("取消打开消息") }
+        }
         Text("本页在前台时自动同步。后台不保证提醒，请在桌面核对审批。")
         Text(if (BuildConfig.LEGACY_LAN) "高风险：此构建允许局域网明文桥接" else "旧版明文 LAN 桥已关闭 · 仅受信 TLS 1.3")
         clients.forEach { target ->
@@ -716,12 +769,12 @@ internal fun HubPanel(
                     key(target) {
                         HubMessages(current,state,target,busy,limit,autoFold,
                             feed?.runs.orEmpty().filter { it.topic.room == target },writable,change,
-                            { showSheet(true,it) },{ reply = it },{ revision++ }) {
+                            { showSheet(true,it) },{ reply = it },{ revision++ },{ openLink(current,it) }) {
                             notice = describeHubFailure(it, current)
                             revision++
                         }
                     }
-                    state.queue.filter { it.room == target }.forEach { Text("待发 · " + it.text) }
+                    state.queue.filter { it.room == target }.forEach { Text("待发 · " + it.text + "（同步至 Hub 后可复制链接）") }
                     val participants = (state.history[target]?.get("conversation") as? JsonObject)
                         ?.get("participants") as? JsonArray
                     val choices = remember(participants) {
