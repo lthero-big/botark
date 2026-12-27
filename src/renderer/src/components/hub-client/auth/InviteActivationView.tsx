@@ -254,8 +254,17 @@ export function InviteActivationView({
                 <div>
                   <p className="font-semibold">账号已成功激活</p>
                   <p className="mt-0.5 text-[12px] text-ink-secondary">
-                    正在进入工作区并同步当前设备会话…
+                    请使用刚激活的账号登录并连接此服务器。
                   </p>
+                  {onBackToLogin && (
+                    <Button
+                      className="mt-3"
+                      data-testid="invite-login-btn"
+                      onClick={onBackToLogin}
+                    >
+                      前往登录并连接
+                    </Button>
+                  )}
                 </div>
               </div>
             ) : (

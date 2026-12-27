@@ -3,7 +3,6 @@ import { KeyRound, Link2, RefreshCw, ShieldCheck, Unlink } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
 import {
-  buildOAuthStartUrl,
   canUnlinkAuthMethod,
   defaultHubAdminClient,
   extractAuthErrorFromUnknown,
@@ -20,7 +19,7 @@ import { AuthStatusPill, OAuthProviderIcon } from './ProviderBrandIcons'
 
 export interface AccountAuthMethodsPanelProps {
   readonly auth: HubAuthParams
-  readonly client?: Pick<HubAdminApiClient, 'fetchMyIdentities' | 'unlinkMyIdentity'>
+  readonly client?: Pick<HubAdminApiClient, 'fetchMyIdentities' | 'startOAuthLink' | 'unlinkMyIdentity'>
   readonly callbackSearch?: string
   readonly onBindNavigate?: (provider: HubOAuthProvider, startUrl: string) => void
   readonly className?: string
@@ -79,14 +78,19 @@ export function AccountAuthMethodsPanel({
     void load()
   }, [load])
 
-  const handleBind = (provider: HubOAuthProvider) => {
-    const startUrl = buildOAuthStartUrl(auth.endpointUrl, provider, { mode: 'link' })
-    if (onBindNavigate) {
-      onBindNavigate(provider, startUrl)
-      return
-    }
-    if (typeof window !== 'undefined' && window.location) {
-      window.location.assign(startUrl)
+  const handleBind = async (provider: HubOAuthProvider) => {
+    if (busyProvider) return
+    setBusyProvider(provider)
+    setError(null)
+    setNotice(null)
+    try {
+      const url = await client.startOAuthLink(auth, provider)
+      if (onBindNavigate) onBindNavigate(provider, url)
+      else window.location.assign(url)
+    } catch (caught) {
+      setError(extractAuthErrorFromUnknown(caught))
+    } finally {
+      setBusyProvider(null)
     }
   }
 
@@ -246,7 +250,7 @@ export function AccountAuthMethodsPanel({
                           <Button
                             size="sm"
                             variant="danger-confirm"
-                            disabled={isBusy}
+                            disabled={busyProvider !== null}
                             data-testid={`confirm-unlink-${provider}-btn`}
                             onClick={() => void handleUnlink(provider)}
                           >
@@ -255,7 +259,7 @@ export function AccountAuthMethodsPanel({
                           <Button
                             size="sm"
                             variant="secondary"
-                            disabled={isBusy}
+                            disabled={busyProvider !== null}
                             onClick={() => setConfirmUnlink(null)}
                           >
                             取消
@@ -265,7 +269,7 @@ export function AccountAuthMethodsPanel({
                         <Button
                           size="sm"
                           variant="secondary"
-                          disabled={isBusy}
+                          disabled={busyProvider !== null}
                           data-testid={`unlink-${provider}-btn`}
                           onClick={() => setConfirmUnlink(provider)}
                         >
@@ -278,7 +282,8 @@ export function AccountAuthMethodsPanel({
                         size="sm"
                         variant="secondary"
                         data-testid={`bind-${provider}-btn`}
-                        onClick={() => handleBind(provider)}
+                        disabled={busyProvider !== null}
+                        onClick={() => void handleBind(provider)}
                       >
                         <Link2 className="size-3.5" aria-hidden />
                         绑定 {oauthProviderLabel(provider)}

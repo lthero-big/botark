@@ -79,7 +79,7 @@ export function AdminUsersSection({
   const [createOpen, setCreateOpen] = useState(false)
   const [newEmail, setNewEmail] = useState('')
   const [newDisplayName, setNewDisplayName] = useState('')
-  const [newRole, setNewRole] = useState<'user' | 'admin'>('user')
+  const [newRole, setNewRole] = useState<'member' | 'admin'>('member')
   const [generateTempPassword, setGenerateTempPassword] = useState(true)
 
   const [busyKey, setBusyKey] = useState<string | null>(null)
@@ -118,7 +118,7 @@ export function AdminUsersSection({
       }
       setNewEmail('')
       setNewDisplayName('')
-      setNewRole('user')
+      setNewRole('member')
       setCreateOpen(false)
       setNotice(`已预创建账号 ${created.user.email || created.user.username}。`)
       await onRefresh()
@@ -498,11 +498,11 @@ export function AdminUsersSection({
               <span className="text-[12px] font-medium text-ink-secondary">初始角色</span>
               <select
                 value={newRole}
-                onChange={(e) => setNewRole(e.target.value === 'admin' ? 'admin' : 'user')}
+                onChange={(e) => setNewRole(e.target.value === 'admin' ? 'admin' : 'member')}
                 data-testid="admin-create-user-role"
                 className={AUTH_SELECT_CLASS}
               >
-                <option value="user">成员</option>
+                <option value="member">成员</option>
                 <option value="admin">管理员</option>
               </select>
             </label>

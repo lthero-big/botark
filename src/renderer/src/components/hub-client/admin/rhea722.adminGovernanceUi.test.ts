@@ -130,6 +130,7 @@ function makeSyntheticAdminClient(overrides: Partial<HubAdminApiClient> = {}): H
       identities: [{ provider: 'github', email: 'admin@example.test', linkedAtMs: now }],
       availableProviders: ['github']
     }),
+    startOAuthLink: vi.fn(),
     unlinkMyIdentity: vi.fn().mockResolvedValue({ ok: true }),
     fetchAdminUsers: vi.fn().mockImplementation(async () => [...users]),
     createAdminUser: vi.fn().mockImplementation(async (_auth, input) => {
@@ -326,6 +327,24 @@ afterEach(() => {
 })
 
 describe('RHEA-722 AdminGovernancePanel role gate, governance flows, responsive & theme safety', () => {
+  it('renders a Rust deny entry as blocked, never successful', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+      entries: [{
+        auditId: 'audit_1', atMs: 1730000000000, outcome: 'deny', action: 'oauth.login',
+        actorId: 'actor', targetUserId: 'target', reasonCode: 'INVITATION_REQUIRED'
+      }]
+    }))
+    const container = mount(createElement(AdminGovernancePanel, {
+      currentUser: ADMIN_USER,
+      auth: SYNTH_AUTH,
+      initialTab: 'audit'
+    }))
+    await flushMicrotasks()
+    const row = findByTestId(container, 'admin-audit-row-audit_1')
+    expect(row?.textContent).toContain('已拦截')
+    expect(row?.textContent).not.toContain('成功')
+  })
+
   it('renders NOTHING for non-admin users and never calls admin APIs; HubOpsDrawer hides admin tab for non-admin', async () => {
     const client = makeSyntheticAdminClient()
     const panelContainer = mount(
@@ -412,6 +431,10 @@ describe('RHEA-722 AdminGovernancePanel role gate, governance flows, responsive 
     })
     await flushMicrotasks()
 
+    expect(client.createAdminUser).toHaveBeenCalledWith(
+      SYNTH_AUTH,
+      expect.objectContaining({ role: 'member' })
+    )
     expect(findByTestId(container, 'admin-one-time-password-value')?.textContent).toBe(
       'SynthTmp#9988'
     )

@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildOAuthStartUrl,
+  startOAuthLink,
+  unlinkMyAuthIdentity,
+  fetchAdminAuditEvents,
+  fetchAdminRegistrationPolicy,
+  updateAdminRegistrationPolicy,
+  previewHubInvite,
+  extractAuthErrorFromUnknown,
   canUnlinkAuthMethod,
   canonicalizeAuthErrorCode,
   describeHubAuthError,
@@ -226,5 +233,77 @@ describe('RHEA-722 hubAdminClient contract & security helpers', () => {
     expect(isAdminRole('admin')).toBe(true)
     expect(isAdminRole('user')).toBe(false)
     expect(isAdminRole(undefined)).toBe(false)
+  })
+})
+
+describe('RHEA-722 authenticated contracts', () => {
+  const auth = { endpointUrl: 'https://hub.example.test', accessToken: crypto.randomUUID(), clockOffsetMs: 0 }
+
+  it('authenticates link start and unlink and resolves a Hub-relative URL', async () => {
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ authorizeUrl: '/authorize' }))
+      .mockResolvedValueOnce(Response.json({}))
+    expect(await startOAuthLink(auth, 'github')).toBe(auth.endpointUrl + '/authorize')
+    await unlinkMyAuthIdentity(auth, 'github')
+    const base = auth.endpointUrl + '/api/hub/v1/auth/oauth/github'
+    expect(request.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [base + '/link/start', 'POST'], [base, 'DELETE']
+    ])
+    for (const [, init] of request.mock.calls) {
+      expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer ' + auth.accessToken)
+    }
+  })
+
+  it.each(['javascript:alert(1)', '//evil.test', 'https://github.com.evil.test',
+    'https://github.com@evil.test', 'https://accounts.google.com', 'http://github.com', ''])
+  ('blocks untrusted GitHub authorization URL %s', async (authorizeUrl) => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ authorizeUrl }))
+    await expect(startOAuthLink(auth, 'github')).rejects.toThrow()
+  })
+
+  it('accepts the matching HTTPS provider', async () => {
+    const authorizeUrl = 'https://accounts.google.com/o/oauth2/v2/auth'
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ authorizeUrl }))
+    expect(await startOAuthLink(auth, 'google')).toBe(authorizeUrl)
+  })
+
+  it('uses auth-policy and normalizes legacy invitation roles', async () => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      Response.json({ registrationPolicy: 'invite_only', role: 'user' }))
+    await fetchAdminRegistrationPolicy(auth)
+    await updateAdminRegistrationPolicy(auth, 'invite_only')
+    const url = auth.endpointUrl + '/api/hub/v1/admin/auth-policy'
+    expect(request.mock.calls.map(([path, init]) => [path, init?.method])).toEqual([
+      [url, 'GET'], [url, 'PATCH']
+    ])
+    expect((await previewHubInvite(auth.endpointUrl, 'sample')).role).toBe('member')
+  })
+
+  it('maps both audit formats and never assumes success for unknown results', async () => {
+    const request = vi.spyOn(globalThis, 'fetch')
+    request.mockResolvedValueOnce(Response.json({ entries: [
+      { auditId: 'a', atMs: 123, targetUserId: 'u', outcome: 'deny' },
+      { resourceId: 'r', outcome: 'allow' }, { outcome: 'failed' }, {}
+    ] }))
+    const { events } = await fetchAdminAuditEvents(auth)
+    expect(events[0]).toMatchObject({ eventId: 'a', occurredAtMs: 123, targetId: 'u' })
+    expect(events[1]?.targetId).toBe('r')
+    expect(events.map(e => e.outcome)).toEqual(['denied', 'success', 'error', 'error'])
+    request.mockResolvedValueOnce(Response.json({ events: [
+      { eventId: 'b', occurredAtMs: 456, targetId: 't', outcome: 'denied' }
+    ] }))
+    expect((await fetchAdminAuditEvents(auth)).events[0]).toMatchObject({
+      eventId: 'b', occurredAtMs: 456, targetId: 't', outcome: 'denied'
+    })
+  })
+
+  it('distinguishes OAuth denial from password registration and reads wrapped codes', () => {
+    const error = parseOAuthCallbackParams('?auth_error=INVITATION_REQUIRED').authError
+    expect(error?.code).toBe('oauth_user_not_authorized')
+    expect(error?.guidance).toContain('联系服务器管理员')
+    expect(extractAuthErrorFromUnknown({ error: '403 [USER_DISABLED]' }).code).toBe('account_disabled')
+    expect(extractAuthErrorFromUnknown('登录失败：MUST_CHANGE_PASSWORD').code).toBe('must_change_password')
+    expect(describeHubAuthError(undefined, '登录失败：ACCOUNT_PENDING', 403).code).toBe('account_pending')
+    expect(describeHubAuthError('INVITATION_REQUIRED', 'USER_DISABLED').code).toBe('invite_required')
   })
 })

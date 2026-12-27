@@ -247,6 +247,7 @@ export interface HubAdminApiClient {
     input: HubInviteActivationInput
   ): Promise<HubLoginCredentialsResult>
   fetchMyIdentities(auth: HubAuthParams): Promise<HubMyAuthIdentitiesResponse>
+  startOAuthLink(auth: HubAuthParams, provider: HubOAuthProvider): Promise<string>
   unlinkMyIdentity(auth: HubAuthParams, provider: HubOAuthProvider): Promise<{ readonly ok: true }>
   fetchAdminUsers(auth: HubAuthParams): Promise<readonly HubAdminUserRecord[]>
   createAdminUser(
@@ -404,6 +405,11 @@ export function describeHubAuthError(
   rawMessage?: string | null,
   status?: number
 ): HubAuthErrorDescriptor {
+  // Legacy connection stores can return only the formatted error string.
+  if (!rawCode?.trim() || rawCode === 'unknown') {
+    const keywords = rawMessage?.match(/[a-z0-9_-]+/gi)
+    rawCode = keywords?.find((key) => canonicalizeAuthErrorCode(key) !== 'unknown') ?? rawCode
+  }
   const code = canonicalizeAuthErrorCode(rawCode, status)
   const fallbackRaw = rawMessage?.trim() || ''
 
@@ -596,7 +602,7 @@ export function extractAuthErrorFromUnknown(error: unknown): HubAuthErrorDescrip
     return describeHubAuthError(code, msg, status)
   }
   if (typeof error === 'string') {
-    return describeHubAuthError(error, error)
+    return describeHubAuthError(undefined, error)
   }
   return describeHubAuthError('unknown', '未知错误')
 }
@@ -614,7 +620,14 @@ export function parseOAuthCallbackParams(search: string): {
     rawLinked === 'google' || rawLinked === 'github' ? rawLinked : null
 
   return {
-    authError: rawAuthError ? describeHubAuthError(rawAuthError, params.get('error_description')) : null,
+    authError: rawAuthError
+      ? describeHubAuthError(
+          rawAuthError.trim().toUpperCase() === 'INVITATION_REQUIRED'
+            ? 'oauth_user_not_authorized'
+            : rawAuthError,
+          params.get('error_description')
+        )
+      : null,
     linkedProvider,
     linkError: rawLinkError ? describeHubAuthError(rawLinkError, params.get('link_error_description')) : null
   }
@@ -635,7 +648,7 @@ export function buildOAuthStartUrl(
   endpointUrl: string,
   provider: HubOAuthProvider,
   options: {
-    readonly mode?: 'login' | 'invite' | 'link'
+    readonly mode?: 'login' | 'invite'
     readonly inviteToken?: string
     readonly returnTo?: string
   } = {}
@@ -896,8 +909,7 @@ function normalizeRegistrationPolicy(raw: Record<string, unknown>): {
 
 function normalizeUserRole(raw: unknown): HubUserRole {
   if (raw === 'admin') return 'admin'
-  if (raw === 'member') return 'member'
-  return 'user'
+  return 'member'
 }
 
 function normalizeAdminUser(raw: Record<string, unknown>): HubAdminUserRecord {
@@ -1090,7 +1102,7 @@ export async function previewHubInvite(
     token,
     valid: status === 'valid' && raw['valid'] !== false,
     status,
-    role: raw['role'] === 'admin' ? 'admin' : 'user',
+    role: normalizeUserRole(raw['role']),
     inviterName: typeof raw['inviterName'] === 'string' ? raw['inviterName'] : undefined,
     inviterEmail: typeof raw['inviterEmail'] === 'string' ? raw['inviterEmail'] : undefined,
     note: typeof raw['note'] === 'string' ? raw['note'] : undefined,
@@ -1171,13 +1183,35 @@ export async function fetchMyAuthIdentities(
   }
 }
 
+export async function startOAuthLink(
+  auth: HubAuthParams,
+  provider: HubOAuthProvider
+): Promise<string> {
+  const normalized = normalizeServerUrl(auth.endpointUrl)
+  if (!normalized.ok) throw new Error(normalized.error)
+  const { authorizeUrl } = await requestAuthedAdminJson<{ authorizeUrl?: unknown }>(
+    auth,
+    `/api/hub/v1/auth/oauth/${encodeURIComponent(provider)}/link/start`,
+    { method: 'POST', redirect: 'error' }
+  )
+  const hub = new URL(normalized.endpointUrl)
+  const expectedOrigin = provider === 'google' ? 'https://accounts.google.com' : 'https://github.com'
+  if (typeof authorizeUrl === 'string' && authorizeUrl.trim()) {
+    const url = new URL(authorizeUrl, hub.origin)
+    const sameHub = url.origin === hub.origin && ['http:', 'https:'].includes(url.protocol)
+    const providerUrl = url.protocol === 'https:' && url.origin === expectedOrigin
+    if (!url.username && !url.password && (sameHub || providerUrl)) return url.href
+  }
+  throw new Error('服务器返回了无效的绑定地址，已阻止跳转。')
+}
+
 export async function unlinkMyAuthIdentity(
   auth: HubAuthParams,
   provider: HubOAuthProvider
 ): Promise<{ readonly ok: true }> {
   await requestAuthedAdminJson<Record<string, unknown>>(
     auth,
-    `/api/hub/v1/auth/identities/${encodeURIComponent(provider)}`,
+    `/api/hub/v1/auth/oauth/${encodeURIComponent(provider)}`,
     { method: 'DELETE' }
   )
   return { ok: true }
@@ -1282,7 +1316,7 @@ export async function fetchAdminRegistrationPolicy(
 ): Promise<HubAdminRegistrationPolicyView> {
   const body = await requestAuthedAdminJson<Record<string, unknown>>(
     auth,
-    '/api/hub/v1/admin/registration-policy',
+    '/api/hub/v1/admin/auth-policy',
     { method: 'GET' }
   )
   const reg = normalizeRegistrationPolicy(body)
@@ -1299,7 +1333,7 @@ export async function updateAdminRegistrationPolicy(
 ): Promise<HubAdminRegistrationPolicyView> {
   const body = await requestAuthedAdminJson<Record<string, unknown>>(
     auth,
-    '/api/hub/v1/admin/registration-policy',
+    '/api/hub/v1/admin/auth-policy',
     {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -1395,25 +1429,31 @@ export async function fetchAdminAuditEvents(
     `/api/hub/v1/admin/audit?${params.toString()}`,
     { method: 'GET' }
   )
-  const rawEvents = Array.isArray(body['events']) ? body['events'] : []
+  const entries = Array.isArray(body['entries']) ? body['entries'] : body['events']
+  const rawEvents = Array.isArray(entries) ? entries : []
   const events: HubAuditEventRecord[] = rawEvents
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
     .map((rec) => {
-      const outcomeRaw = String(rec['outcome'] ?? 'success').toLowerCase()
+      const outcomeRaw = String(rec['outcome'] ?? '').toLowerCase()
       const outcome: HubAuditEventRecord['outcome'] =
-        outcomeRaw === 'denied' ? 'denied' : outcomeRaw === 'error' ? 'error' : 'success'
+        outcomeRaw === 'deny' || outcomeRaw === 'denied'
+          ? 'denied'
+          : outcomeRaw === 'allow' || outcomeRaw === 'success'
+            ? 'success'
+            : 'error'
+      const target = rec['targetUserId'] ?? rec['targetId'] ?? rec['resourceId']
       return {
-        eventId: String(rec['eventId'] ?? rec['event_id'] ?? rec['id'] ?? ''),
+        eventId: String(rec['auditId'] ?? rec['eventId'] ?? rec['event_id'] ?? rec['id'] ?? ''),
         action: String(rec['action'] ?? 'unknown'),
         category: String(rec['category'] ?? 'auth'),
         outcome,
         actorId: typeof rec['actorId'] === 'string' ? rec['actorId'] : null,
         actorLabel: typeof rec['actorLabel'] === 'string' ? rec['actorLabel'] : null,
-        targetId: typeof rec['targetId'] === 'string' ? rec['targetId'] : null,
+        targetId: typeof target === 'string' ? target : null,
         targetLabel: typeof rec['targetLabel'] === 'string' ? rec['targetLabel'] : null,
         reasonCode: typeof rec['reasonCode'] === 'string' ? rec['reasonCode'] : null,
         summary: String(rec['summary'] ?? rec['action'] ?? ''),
-        occurredAtMs: Number(rec['occurredAtMs'] ?? rec['occurred_at_ms'] ?? Date.now())
+        occurredAtMs: Number(rec['atMs'] ?? rec['occurredAtMs'] ?? rec['occurred_at_ms'] ?? Date.now())
       }
     })
   const total = typeof body['total'] === 'number' ? body['total'] : offset + events.length
@@ -1435,6 +1475,7 @@ export const defaultHubAdminClient: HubAdminApiClient = {
   previewInvite: previewHubInvite,
   activateInvite: activateHubInvite,
   fetchMyIdentities: fetchMyAuthIdentities,
+  startOAuthLink,
   unlinkMyIdentity: unlinkMyAuthIdentity,
   fetchAdminUsers,
   createAdminUser,

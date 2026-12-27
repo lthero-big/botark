@@ -179,7 +179,7 @@ describe('RHEA-722 DynamicHubLoginForm, ForceChangePasswordGate, InviteActivatio
           selfRegistrationEnabled: false,
           source: 'auth_methods'
         },
-        callbackSearch: '?auth_error=oauth_user_not_authorized'
+        callbackSearch: '?auth_error=INVITATION_REQUIRED'
       })
     )
     const oauthErr = findByTestId(oauthRejectedContainer, 'auth-form-error')
@@ -344,6 +344,7 @@ describe('RHEA-722 DynamicHubLoginForm, ForceChangePasswordGate, InviteActivatio
   it('activates a valid invite with email+password and hides OAuth buttons when disabled on server', async () => {
     const activateInvite = vi.fn().mockResolvedValue(makeSyntheticLoginResult())
     const onActivated = vi.fn()
+    const onBackToLogin = vi.fn()
 
     const container = mount(
       createElement(InviteActivationView, {
@@ -365,7 +366,8 @@ describe('RHEA-722 DynamicHubLoginForm, ForceChangePasswordGate, InviteActivatio
           }),
           activateInvite
         },
-        onActivated
+        onActivated,
+        onBackToLogin
       })
     )
     await flushMicrotasks()
@@ -394,20 +396,26 @@ describe('RHEA-722 DynamicHubLoginForm, ForceChangePasswordGate, InviteActivatio
       })
     )
     expect(onActivated).toHaveBeenCalledTimes(1)
+    expect(findByTestId(container, 'invite-activated-success')?.textContent).toContain('账号已成功激活')
+    expect(onBackToLogin).not.toHaveBeenCalled()
+    act(() => clickNode(findByTestId(container, 'invite-login-btn')))
+    expect(onBackToLogin).toHaveBeenCalledOnce()
   })
 
   it('protects against unlinking the last available auth method and allows 2-step unlink when password exists', async () => {
     // Case A: no password + only Google bound => unlink strictly disabled
-    const lockedClient: Pick<HubAdminApiClient, 'fetchMyIdentities' | 'unlinkMyIdentity'> = {
+    const lockedClient: Pick<HubAdminApiClient, 'fetchMyIdentities' | 'startOAuthLink' | 'unlinkMyIdentity'> = {
       fetchMyIdentities: vi.fn().mockResolvedValue({
         hasPassword: false,
         identities: [{ provider: 'google', email: 'only@example.test', linkedAtMs: Date.now() }],
         availableProviders: ['google', 'github']
       } satisfies HubMyAuthIdentitiesResponse),
+      startOAuthLink: vi.fn().mockResolvedValue('https://github.com/login/oauth/authorize'),
       unlinkMyIdentity: vi.fn()
     }
+    const onBindNavigate = vi.fn()
     const lockedContainer = mount(
-      createElement(AccountAuthMethodsPanel, { auth: SYNTH_AUTH, client: lockedClient })
+      createElement(AccountAuthMethodsPanel, { auth: SYNTH_AUTH, client: lockedClient, onBindNavigate })
     )
     await flushMicrotasks()
 
@@ -415,14 +423,19 @@ describe('RHEA-722 DynamicHubLoginForm, ForceChangePasswordGate, InviteActivatio
     expect(findByTestId(lockedContainer, 'unlink-google-btn')).toBeUndefined()
     expect(findByTestId(lockedContainer, 'bind-github-btn')).toBeTruthy()
 
+    await act(async () => { clickNode(findByTestId(lockedContainer, 'bind-github-btn')) })
+    expect(lockedClient.startOAuthLink).toHaveBeenCalledWith(SYNTH_AUTH, 'github')
+    expect(onBindNavigate).toHaveBeenCalledWith('github', 'https://github.com/login/oauth/authorize')
+
     // Case B: password exists + GitHub bound => 2-step unlink works
     const unlinkMyIdentity = vi.fn().mockResolvedValue({ ok: true as const })
-    const unlockedClient: Pick<HubAdminApiClient, 'fetchMyIdentities' | 'unlinkMyIdentity'> = {
+    const unlockedClient: Pick<HubAdminApiClient, 'fetchMyIdentities' | 'startOAuthLink' | 'unlinkMyIdentity'> = {
       fetchMyIdentities: vi.fn().mockResolvedValue({
         hasPassword: true,
         identities: [{ provider: 'github', email: 'dev@example.test', linkedAtMs: Date.now() }],
         availableProviders: ['google', 'github']
       } satisfies HubMyAuthIdentitiesResponse),
+      startOAuthLink: vi.fn(),
       unlinkMyIdentity
     }
     const unlockedContainer = mount(

@@ -23,6 +23,7 @@ import { Button } from '@/components/ui/Button'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
 import { formatBuildTimestamp, getClientWebBuildInfo } from '@/lib/webBuildUpdate'
+import { extractAuthErrorFromUnknown } from '@/services/hubAdminClient'
 import { detectSameOriginServerUrl, normalizeServerUrl } from '@/services/hubClient'
 import {
   makeHubScopeKey,
@@ -679,7 +680,8 @@ export function ServerConnectionPanel({
                               deviceName: nextDevice
                             })
                             if (!res.ok) {
-                              return { ok: false, error: res.error }
+                              const { rawCode } = extractAuthErrorFromUnknown(res)
+                              return { ok: false, error: res.error, code: rawCode }
                             }
                             return { ok: true }
                           }}

@@ -501,7 +501,6 @@ export default function App() {
         <InviteActivationView
           endpointUrl={inviteEndpoint}
           token={inviteRouteToken}
-          onActivated={() => closeInviteRoute(false)}
           onBackToLogin={() => closeInviteRoute(true)}
         />
       </div>
