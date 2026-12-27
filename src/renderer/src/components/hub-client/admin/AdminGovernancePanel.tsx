@@ -10,9 +10,10 @@ import {
   type HubAdminInviteRecord,
   type HubAdminRegistrationPolicyView,
   type HubAdminUserRecord,
-  type HubAuthErrorDescriptor
+  type HubAuthErrorDescriptor,
+  type HubUserRole
 } from '@/services/hubAdminClient'
-import type { HubAuthParams, HubUserProfile } from '@/services/hubClient'
+import type { HubAuthParams } from '@/services/hubClient'
 import { AccountAuthMethodsPanel, AuthErrorNotice, AuthStatusPill } from '../auth'
 import { AdminAuditSection } from './AdminAuditSection'
 import { AdminInvitesSection } from './AdminInvitesSection'
@@ -21,7 +22,15 @@ import { AdminUsersSection } from './AdminUsersSection'
 export type AdminGovernanceTab = 'users' | 'invites' | 'audit' | 'bindings'
 
 export interface AdminGovernancePanelProps {
-  readonly currentUser: Pick<HubUserProfile, 'userId' | 'username' | 'displayName' | 'role'> | null | undefined
+  readonly currentUser:
+    | {
+        readonly userId: string
+        readonly username: string
+        readonly displayName: string
+        readonly role: HubUserRole
+      }
+    | null
+    | undefined
   readonly auth: HubAuthParams
   readonly initialTab?: AdminGovernanceTab
   readonly showMyBindingsTab?: boolean

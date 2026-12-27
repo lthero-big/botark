@@ -14,6 +14,8 @@ import {
 
 export type HubOAuthProvider = 'google' | 'github'
 
+export type HubUserRole = 'admin' | 'member' | 'user'
+
 export type HubRegistrationPolicy = 'closed' | 'invite_only' | 'open'
 
 export type HubAuthErrorCode =
@@ -21,6 +23,7 @@ export type HubAuthErrorCode =
   | 'registration_closed'
   | 'invite_required'
   | 'account_disabled'
+  | 'account_pending'
   | 'must_change_password'
   | 'oauth_disabled'
   | 'account_takeover_blocked'
@@ -70,7 +73,8 @@ export interface HubLoginUserProfile {
   readonly displayName: string
   readonly tenantId: string
   readonly accountId: string
-  readonly role: 'user' | 'admin'
+  readonly role: HubUserRole
+  readonly status?: 'active' | 'pending' | 'disabled'
   readonly createdAtMs?: number
   readonly lastLoginAtMs?: number
 }
@@ -84,7 +88,7 @@ export interface HubInvitePreview {
   readonly token: string
   readonly valid: boolean
   readonly status: 'valid' | 'expired' | 'revoked' | 'exhausted' | 'invalid'
-  readonly role: 'user' | 'admin'
+  readonly role: HubUserRole
   readonly inviterName?: string
   readonly inviterEmail?: string
   readonly note?: string
@@ -125,7 +129,7 @@ export interface HubAdminUserRecord {
   readonly email?: string | null
   readonly emailVerified?: boolean
   readonly displayName: string
-  readonly role: 'user' | 'admin'
+  readonly role: HubUserRole
   readonly status: 'active' | 'pending' | 'disabled'
   readonly disabled: boolean
   readonly mustChangePassword?: boolean
@@ -139,7 +143,7 @@ export interface HubAdminUserRecord {
 export interface HubAdminCreateUserInput {
   readonly email: string
   readonly displayName?: string
-  readonly role: 'user' | 'admin'
+  readonly role: HubUserRole
   readonly generateTemporaryPassword?: boolean
 }
 
@@ -149,7 +153,7 @@ export interface HubAdminCreateUserResult {
 }
 
 export interface HubAdminUpdateUserPatch {
-  readonly role?: 'user' | 'admin'
+  readonly role?: HubUserRole
   readonly disabled?: boolean
   readonly displayName?: string
 }
@@ -169,7 +173,7 @@ export interface HubAdminForceLogoutResult {
 
 export interface HubAdminInviteRecord {
   readonly inviteId: string
-  readonly role: 'user' | 'admin'
+  readonly role: HubUserRole
   readonly maxUses: number
   readonly usedCount: number
   readonly expiresAtMs: number
@@ -181,7 +185,7 @@ export interface HubAdminInviteRecord {
 }
 
 export interface HubAdminCreateInviteInput {
-  readonly role: 'user' | 'admin'
+  readonly role: HubUserRole
   readonly maxUses: number
   readonly expiresInHours: number
   readonly note?: string
@@ -340,6 +344,9 @@ export function canonicalizeAuthErrorCode(rawCode?: string | null, status?: numb
   ) {
     return 'account_disabled'
   }
+  if (normalized === 'account_pending' || normalized === 'user_pending') {
+    return 'account_pending'
+  }
   if (normalized === 'must_change_password' || normalized === 'password_change_required') {
     return 'must_change_password'
   }
@@ -352,6 +359,7 @@ export function canonicalizeAuthErrorCode(rawCode?: string | null, status?: numb
   }
   if (
     normalized === 'account_takeover_blocked' ||
+    normalized === 'account_exists_explicit_link_required' ||
     normalized === 'email_already_registered' ||
     normalized === 'email_not_verified' ||
     normalized === 'oauth_email_conflict' ||
@@ -366,6 +374,7 @@ export function canonicalizeAuthErrorCode(rawCode?: string | null, status?: numb
   }
   if (normalized === 'invite_invalid' || normalized === 'invite_not_found') return 'invite_invalid'
   if (
+    normalized === 'last_admin' ||
     normalized === 'last_admin_protected' ||
     normalized === 'cannot_disable_last_admin' ||
     normalized === 'cannot_demote_last_admin'
@@ -383,7 +392,9 @@ export function canonicalizeAuthErrorCode(rawCode?: string | null, status?: numb
     return 'invalid_credentials'
   }
   if (normalized === 'rate_limited' || status === 429) return 'rate_limited'
-  if (normalized === 'forbidden' || status === 403) return 'forbidden'
+  if (normalized === 'admin_required' || normalized === 'forbidden' || status === 403) {
+    return 'forbidden'
+  }
   if (normalized === 'unauthorized' || status === 401) return 'unauthorized'
   return 'unknown'
 }
@@ -434,6 +445,15 @@ export function describeHubAuthError(
         message: '管理员已停用此账号的访问权限，原有设备令牌与实时会话均已失效。',
         guidance: '如有疑问，请联系服务器管理员核实并恢复账号状态。',
         tone: 'error'
+      }
+    case 'account_pending':
+      return {
+        code,
+        rawCode: rawCode || code,
+        title: '该账号尚未完成激活',
+        message: '管理员已预创建此账号，但尚未完成首次密码激活。系统不会通过外部 OAuth 同名邮箱自动认领待激活账号。',
+        guidance: '请使用管理员提供的临时密码登录改密，或联系管理员获取有效邀请链接。',
+        tone: 'warning'
       }
     case 'must_change_password':
       return {
@@ -874,9 +894,15 @@ function normalizeRegistrationPolicy(raw: Record<string, unknown>): {
   }
 }
 
+function normalizeUserRole(raw: unknown): HubUserRole {
+  if (raw === 'admin') return 'admin'
+  if (raw === 'member') return 'member'
+  return 'user'
+}
+
 function normalizeAdminUser(raw: Record<string, unknown>): HubAdminUserRecord {
-  const disabled = Boolean(raw['disabled'])
   const rawStatus = String(raw['status'] ?? '').trim().toLowerCase()
+  const disabled = rawStatus === 'disabled' || Boolean(raw['disabled'])
   const pending = rawStatus === 'pending' || Boolean(raw['pending'])
   const status: HubAdminUserRecord['status'] = disabled
     ? 'disabled'
@@ -898,7 +924,7 @@ function normalizeAdminUser(raw: Record<string, unknown>): HubAdminUserRecord {
     email: typeof raw['email'] === 'string' ? raw['email'] : null,
     emailVerified: Boolean(raw['emailVerified'] ?? raw['email_verified']),
     displayName: String(raw['displayName'] ?? raw['display_name'] ?? raw['name'] ?? raw['username'] ?? ''),
-    role: raw['role'] === 'admin' ? 'admin' : 'user',
+    role: normalizeUserRole(raw['role']),
     status,
     disabled,
     mustChangePassword: Boolean(raw['mustChangePassword'] ?? raw['must_change_password']),
@@ -919,7 +945,7 @@ function normalizeAdminUser(raw: Record<string, unknown>): HubAdminUserRecord {
 function normalizeAdminInvite(raw: Record<string, unknown>): HubAdminInviteRecord {
   return {
     inviteId: String(raw['inviteId'] ?? raw['invite_id'] ?? raw['id'] ?? ''),
-    role: raw['role'] === 'admin' ? 'admin' : 'user',
+    role: normalizeUserRole(raw['role']),
     maxUses: Number(raw['maxUses'] ?? raw['max_uses'] ?? 1),
     usedCount: Number(raw['usedCount'] ?? raw['used_count'] ?? raw['uses'] ?? 0),
     expiresAtMs: Number(raw['expiresAtMs'] ?? raw['expires_at_ms'] ?? raw['expiresAt'] ?? 0),
@@ -967,10 +993,17 @@ export async function fetchHubAuthMethods(endpointUrl: string): Promise<HubAuthM
     `/api/hub/v1/health?clientVersion=${encodeURIComponent(WEB_HUB_CLIENT_VERSION)}`,
     { method: 'GET' }
   )
-  const oauthProviders = normalizeOAuthProviders(health['oauthProviders'])
-  const reg = normalizeRegistrationPolicy(health)
+  const nestedAuth =
+    health['auth'] && typeof health['auth'] === 'object'
+      ? (health['auth'] as Record<string, unknown>)
+      : {}
+  const merged = { ...nestedAuth, ...health }
+  const oauthProviders = normalizeOAuthProviders(
+    health['oauthProviders'] ?? nestedAuth['oauthProviders']
+  )
+  const reg = normalizeRegistrationPolicy(merged)
   return {
-    passwordEnabled: health['passwordEnabled'] !== false,
+    passwordEnabled: merged['passwordEnabled'] !== false,
     oauthProviders,
     oauthEnabled: oauthProviders.length > 0,
     registrationPolicy: reg.policy,

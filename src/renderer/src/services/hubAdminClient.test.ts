@@ -107,20 +107,62 @@ describe('RHEA-722 hubAdminClient contract & security helpers', () => {
     )
   })
 
-  it('maps every controlled RHEA-720/722 auth error code and callback query parameter accurately', () => {
+  it('maps every finalized RHEA-721/722 auth error code and callback query parameter accurately', () => {
     expect(canonicalizeAuthErrorCode('oauth_user_not_authorized')).toBe('oauth_user_not_authorized')
+    expect(canonicalizeAuthErrorCode('INVITATION_REQUIRED')).toBe('invite_required')
+    expect(canonicalizeAuthErrorCode('ACCOUNT_EXISTS_EXPLICIT_LINK_REQUIRED')).toBe(
+      'account_takeover_blocked'
+    )
+    expect(canonicalizeAuthErrorCode('USER_DISABLED')).toBe('account_disabled')
+    expect(canonicalizeAuthErrorCode('ACCOUNT_PENDING')).toBe('account_pending')
+    expect(canonicalizeAuthErrorCode('MUST_CHANGE_PASSWORD')).toBe('must_change_password')
+    expect(canonicalizeAuthErrorCode('INVITE_INVALID')).toBe('invite_invalid')
+    expect(canonicalizeAuthErrorCode('INVITE_EXPIRED')).toBe('invite_expired')
+    expect(canonicalizeAuthErrorCode('INVITE_EXHAUSTED')).toBe('invite_exhausted')
+    expect(canonicalizeAuthErrorCode('INVITE_REVOKED')).toBe('invite_revoked')
+    expect(canonicalizeAuthErrorCode('ADMIN_REQUIRED', 403)).toBe('forbidden')
+    expect(canonicalizeAuthErrorCode('LAST_ADMIN', 409)).toBe('last_admin_protected')
+    expect(canonicalizeAuthErrorCode('LAST_LOGIN_METHOD', 409)).toBe('cannot_unlink_last_auth_method')
+    expect(canonicalizeAuthErrorCode('OAUTH_DISABLED', 404)).toBe('oauth_disabled')
     expect(canonicalizeAuthErrorCode('registration_closed')).toBe('registration_closed')
-    expect(canonicalizeAuthErrorCode('invite_required')).toBe('invite_required')
-    expect(canonicalizeAuthErrorCode('account_disabled')).toBe('account_disabled')
-    expect(canonicalizeAuthErrorCode('must_change_password')).toBe('must_change_password')
 
     const oauthDenied = describeHubAuthError('oauth_user_not_authorized')
     expect(oauthDenied.title).toContain('尚未获得')
     expect(oauthDenied.guidance).toContain('管理员')
 
+    const pendingErr = describeHubAuthError('ACCOUNT_PENDING')
+    expect(pendingErr.code).toBe('account_pending')
+    expect(pendingErr.message).toContain('不会通过外部 OAuth 同名邮箱自动认领')
+
     const callback = parseOAuthCallbackParams('?auth_error=oauth_user_not_authorized&linked=google')
     expect(callback.authError?.code).toBe('oauth_user_not_authorized')
     expect(callback.linkedProvider).toBe('google')
+  })
+
+  it('supports nested health.auth.* fallback fields from Rust Hub /api/hub/v1/health', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('not found', { status: 404 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            hubId: 'hub_18852',
+            auth: {
+              selfRegistrationEnabled: false,
+              registrationPolicy: 'invite_only',
+              oauthProviders: []
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      )
+
+    const info = await fetchHubAuthMethods('https://bots.example.test')
+    expect(info.source).toBe('health_fallback')
+    expect(info.registrationPolicy).toBe('invite_only')
+    expect(info.selfRegistrationEnabled).toBe(false)
+    expect(info.oauthEnabled).toBe(false)
+    expect(info.oauthProviders).toEqual([])
   })
 
   it('extracts /invite/:token path cleanly and rejects unrelated paths', () => {

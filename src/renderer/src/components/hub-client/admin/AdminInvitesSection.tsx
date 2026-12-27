@@ -9,7 +9,8 @@ import {
   type HubAdminApiClient,
   type HubAdminInviteRecord,
   type HubAdminRegistrationPolicyView,
-  type HubAuthErrorDescriptor
+  type HubAuthErrorDescriptor,
+  type HubUserRole
 } from '@/services/hubAdminClient'
 import type { HubAuthParams } from '@/services/hubClient'
 import {
@@ -67,7 +68,7 @@ export function AdminInvitesSection({
   client = defaultHubAdminClient,
   onRefresh
 }: AdminInvitesSectionProps) {
-  const [role, setRole] = useState<'user' | 'admin'>('user')
+  const [role, setRole] = useState<HubUserRole>('member')
   const [maxUses, setMaxUses] = useState<number>(1)
   const [expiresInHours, setExpiresInHours] = useState<number>(168)
   const [note, setNote] = useState('')
@@ -75,7 +76,7 @@ export function AdminInvitesSection({
   const [freshInvite, setFreshInvite] = useState<{
     readonly inviteId: string
     readonly url: string
-    readonly role: 'user' | 'admin'
+    readonly role: HubUserRole
   } | null>(null)
   const [copied, setCopied] = useState(false)
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null)
@@ -268,12 +269,12 @@ export function AdminInvitesSection({
           <label className="block space-y-1">
             <span className="text-[12px] font-medium text-ink-secondary">授予角色</span>
             <select
-              value={role}
-              onChange={(e) => setRole(e.target.value === 'admin' ? 'admin' : 'user')}
+              value={role === 'admin' ? 'admin' : 'member'}
+              onChange={(e) => setRole(e.target.value === 'admin' ? 'admin' : 'member')}
               data-testid="admin-invite-role-select"
               className={AUTH_SELECT_CLASS}
             >
-              <option value="user">成员（默认）</option>
+              <option value="member">成员（默认）</option>
               <option value="admin">管理员</option>
             </select>
           </label>

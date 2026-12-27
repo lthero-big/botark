@@ -149,9 +149,10 @@ export function AdminUsersSection({
     }
   }
 
-  const handleRoleChange = async (user: HubAdminUserRecord, nextRole: 'user' | 'admin') => {
-    if (nextRole === user.role) return
-    if (nextRole === 'user' && isLastActiveAdmin(users, user)) return
+  const handleRoleChange = async (user: HubAdminUserRecord, nextRole: 'member' | 'admin') => {
+    const normalizedCurrent = user.role === 'admin' ? 'admin' : 'member'
+    if (nextRole === normalizedCurrent) return
+    if (nextRole !== 'admin' && isLastActiveAdmin(users, user)) return
     setBusyKey(`role:${user.userId}`)
     setError(null)
     setNotice(null)
@@ -256,7 +257,7 @@ export function AdminUsersSection({
         <select
           aria-label={`调整 ${user.displayName} 角色`}
           data-testid={`admin-user-role-select-${user.userId}`}
-          value={user.role}
+          value={user.role === 'admin' ? 'admin' : 'member'}
           disabled={rowBusy || protectedLastAdmin}
           title={
             protectedLastAdmin
@@ -264,11 +265,11 @@ export function AdminUsersSection({
               : '调整用户角色'
           }
           onChange={(e) =>
-            void handleRoleChange(user, e.target.value === 'admin' ? 'admin' : 'user')
+            void handleRoleChange(user, e.target.value === 'admin' ? 'admin' : 'member')
           }
           className="h-7 rounded-full border border-line bg-surface px-2.5 text-[11.5px] font-medium text-ink disabled:opacity-45"
         >
-          <option value="user">成员</option>
+          <option value="member">成员</option>
           <option value="admin">管理员</option>
         </select>
 
@@ -517,7 +518,7 @@ export function AdminUsersSection({
             />
             <span className="text-ink-secondary">
               <strong className="font-medium text-ink">生成一次性临时密码</strong>
-              （仅创建时显示一次，对方首次登录将被强制改密；取消勾选则等待管理员邀请/外部 OAuth 激活）
+              （仅创建时显示一次，对方首次登录将被强制改密；系统禁止外部 OAuth 按邮箱自动认领待激活账号）
             </span>
           </label>
 
