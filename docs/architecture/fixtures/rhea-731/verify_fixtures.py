@@ -252,7 +252,9 @@ def verify_test_vectors(manifest_by_filename: dict[str, dict]) -> None:
         dig = sha256_str(pre)
         assert dig == v["expectedRelayGrantBindingSha256"], f"Relay grant SHA-256 mismatch in {v['id']}"
 
-    # 6. Coverage completeness assertions
+    # 6. Coverage completeness & frozen 4-state contract assertions
+    pos_by_id = {v["id"]: v for v in vectors["positiveFlowVectors"]}
+    neg_by_id = {v["id"]: v for v in vectors["negativeSecurityAndDegradationVectors"]}
     pos_cats = {v["category"] for v in vectors["positiveFlowVectors"]}
     neg_cats = {v["category"] for v in vectors["negativeSecurityAndDegradationVectors"]}
     required_pos = {
@@ -260,6 +262,7 @@ def verify_test_vectors(manifest_by_filename: dict[str, dict]) -> None:
         "autonomous_loopback_synthesis",
         "multi_image_single_message",
         "pdf_multimodal",
+        "audio_multimodal",
         "openai_compat_image_and_text",
         "group_chat_explicit_at",
         "generated_artifact_return",
@@ -286,6 +289,8 @@ def verify_test_vectors(manifest_by_filename: dict[str, dict]) -> None:
         "isolated_run_boundary",
         "target_unsupported_provider",
         "target_unsupported_mime",
+        "target_unsupported_audio_mime",
+        "protocol_reserved_unallowed_formats",
         "local_relay_media_gate",
         "local_relay_outbound_gate",
         "local_relay_grant_lifecycle",
@@ -296,6 +301,47 @@ def verify_test_vectors(manifest_by_filename: dict[str, dict]) -> None:
     }
     assert required_pos.issubset(pos_cats), f"Missing positive categories: {required_pos - pos_cats}"
     assert required_neg.issubset(neg_cats), f"Missing negative categories: {required_neg - neg_cats}"
+
+    # Verify frozen Stage 2 / Stage 3 4-state media delivery contract alignment
+    expected_statuses = [
+        "none",
+        "forwarded",
+        "forwarded_scoped_read",
+        "unsupported_target",
+        "relay_unsupported",
+        "source_deleted",
+        "denied",
+    ]
+    assert pos_by_id["pos_13_ws_allowlist_and_ui_preview_activity_card_honesty"][
+        "frozenMediaDeliveryStatuses"
+    ] == expected_statuses, "pos_13 frozenMediaDeliveryStatuses mismatch"
+    assert pos_by_id["pos_09_local_relay_authorized_media_grant_and_outbound_artifact"]["expected"][
+        "mediaDeliveryStatus"
+    ] == "forwarded_scoped_read", "pos_09 must map to forwarded_scoped_read"
+    assert neg_by_id["neg_08_shredded_or_deleted_source_attachment_fails_honestly_including_retry"][
+        "expected"
+    ]["mediaDeliveryStatus"] == "source_deleted", "neg_08 must map to source_deleted"
+
+    # Verify neg_18 includes source_attachment_shredded_before_fetch -> 404 ATTACHMENT_SHREDDED
+    neg18_cases = {
+        c["trigger"]: (c["expectedHttpStatus"], c["expectedErrorCode"])
+        for c in neg_by_id["neg_18_local_relay_grant_replay_expiry_cancel_revocation"]["cases"]
+    }
+    assert neg18_cases.get("source_attachment_shredded_before_fetch") == (
+        404,
+        "ATTACHMENT_SHREDDED",
+    ), "neg_18 missing source_attachment_shredded_before_fetch -> (404, ATTACHMENT_SHREDDED)"
+
+    # Verify neg_24 explicitly covers office_docx, video_mp4, archive_zip -> 415 UNSUPPORTED_MEDIA_TYPE
+    neg24_cases = {
+        c["formatClass"]: (c["expectedHttpStatus"], c["expectedErrorCode"])
+        for c in neg_by_id["neg_24_protocol_reserved_office_video_archive_rejected"]["cases"]
+    }
+    for cls in ("office_docx", "video_mp4", "archive_zip"):
+        assert neg24_cases.get(cls) == (
+            415,
+            "UNSUPPORTED_MEDIA_TYPE",
+        ), f"neg_24 missing or invalid case for {cls}"
 
 
 def main() -> int:

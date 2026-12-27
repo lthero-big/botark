@@ -146,7 +146,7 @@
 | 好友/账号/连接器/设备被撤权 | `COLLAB_PERMISSION_REVOKED` / `ISOLATED_ACCOUNT_DENIED` / `FRIEND_RELATIONSHIP_ISOLATED` | `403` | `revoked_cancelled` / 不创建 | `false` | `denied` | `collab.revoked` / `attachment.denied` |
 | 跨租户/跨账号/跨会话/不可见消息/指令越权引用 | `ATTACHMENT_UNAUTHORIZED` | `403` | `failed` / 不创建 | `false` | `denied` | `attachment.denied` |
 | 伪造/路径穿越附件 ID | `INVALID_ATTACHMENT_ID` / `INVALID_ARTIFACT_ID` | `400` | 不创建 | `false` | `denied` | `attachment.denied` |
-| 源附件已删除或物理粉碎 | `ATTACHMENT_SHREDDED` | `404` | `failed` | `false` | `denied` | `attachment.denied` |
+| 源附件已删除或物理粉碎 | `ATTACHMENT_SHREDDED` | `404` | `failed` | `false` | `source_deleted` | `attachment.denied` |
 | 附件/产物数量超限 (`>10` / `>5`) | `TOO_MANY_ATTACHMENTS` / `TOO_MANY_ARTIFACTS` | `400` | 不创建 / `failed` | `false` | `denied` | `attachment.denied` |
 | 单文件超 20 MiB / 总预算超 32 MiB | `ATTACHMENT_TOO_LARGE` / `COLLAB_ATTACHMENT_BUDGET_EXCEEDED` | `413` | `failed` | `false` | `denied` | `attachment.denied` |
 | 魔数不符 / 禁止 SVG / 未放行 MIME | `MIME_MISMATCH` / `UNSUPPORTED_MEDIA_TYPE` | `415` | `failed` | `false` | `denied` | `attachment.denied` |
@@ -335,15 +335,19 @@
 
 以下所有新增字段在 Rust 侧统一使用 `#[serde(default, skip_serializing_if = "Option::is_none")]`（或 `Vec::is_empty`），在 TypeScript 侧均为可选字段，**确保不破坏既有 Web / Desktop / Android / iOS 客户端反序列化**。
 
-### 6.1 公共脱敏媒体引用类型
+### 6.1 公共脱敏媒体引用类型与四态传递冻结
 
 ```ts
 export type CollabMediaDeliveryStatus =
   | 'none'
   | 'forwarded'
+  | 'forwarded_scoped_read'
   | 'unsupported_target'
   | 'relay_unsupported'
+  | 'source_deleted'
   | 'denied'
+
+export type CollabMediaDeliveryMode = 'inline_ephemeral' | 'scoped_relay_grant'
 
 export interface CollabMediaRefSummary {
   /** 转发入站附件时存在 (`att_<hex>`) */
@@ -357,10 +361,20 @@ export interface CollabMediaRefSummary {
   sha256: string
   width?: number
   height?: number
+  /** 入站附件传递方式：云端上游内存临时字节直传 vs Local Relay 短期一次性受控拉取 */
+  deliveryMode?: CollabMediaDeliveryMode
   /** 仅产出物存在：生成方路由键 */
   producedByRouteKey?: string
 }
 ```
+
+**服务端状态映射硬规则（Stage 2 → Stage 3 零漂移）**：
+- 云端模型直传成功（`gemini` / `qwen` / `doubao` / `hermes` 内存临时 bytes/base64）→ `mediaDeliveryStatus: "forwarded"`、`deliveryMode: "inline_ephemeral"`；
+- Local Relay 通过短期一次性 Scoped Grant 受控拉取成功 → `mediaDeliveryStatus: "forwarded_scoped_read"`、`deliveryMode: "scoped_relay_grant"`；
+- 目标提供方不支持媒体或该 MIME（`PROVIDER_UNSUPPORTED_ATTACHMENT` / `TARGET_NO_ISOLATED_SESSION`）→ `mediaDeliveryStatus: "unsupported_target"`；
+- Local Relay 未声明/未授权对应输入或输出媒体能力（`RELAY_MEDIA_CAPABILITY_UNSUPPORTED` / `RELAY_OUTBOUND_ARTIFACT_FORBIDDEN`）→ `mediaDeliveryStatus: "relay_unsupported"`；
+- 源附件已删除或物理粉碎（`ATTACHMENT_SHREDDED`）→ `mediaDeliveryStatus: "source_deleted"`；
+- 撤权 / 跨账号跨会话越权 / 孤立运行 / 魔数或密钥拦截（`COLLAB_PERMISSION_REVOKED` / `ATTACHMENT_UNAUTHORIZED` / `ISOLATED_RUN_ATTACHMENT_FORBIDDEN` / `SECRET_REJECTED` 等）→ `mediaDeliveryStatus: "denied"`。
 
 ### 6.2 各契约对象的增补字段冻结表
 
@@ -371,11 +385,15 @@ export interface CollabMediaRefSummary {
 | **`CollabContextAudit`** (`models.rs:1914` / `friendCollab.ts`) | `forwardedAttachmentIds?: string[]`<br>`forwardedAttachmentCount?: number`<br>`forwardedAttachmentBytes?: number`<br>`outputArtifactIds?: string[]`<br>`outputArtifactCount?: number`<br>`zeroCopyBlobReused?: boolean` | 完整审计每次协作转发的附件 ID、总字节数与零副本复用事实；维持硬不变量 `includesFullUserDm: false`。 |
 | **`FriendDmExchangeRecord`** (`delegation.rs:235`) | `forwardedAttachmentCount?: number`<br>`forwardedAttachments?: CollabMediaRefSummary[]`<br>`outputArtifactCount?: number`<br>`outputArtifacts?: CollabMediaRefSummary[]`<br>`mediaDeliveryStatus?: CollabMediaDeliveryStatus`<br>`unsupportedMediaReason?: string` | 供 `connector-runs` 响应与前端单轮摘要条如实展示附件数量与降级原因。 |
 
-### 6.3 共享前端诚实展示规范（`FriendCollabUI.tsx` / `LiveRunsOverviewPanel.tsx`）
+### 6.3 共享前端四态诚实展示规范（`FriendCollabUI.tsx` / `LiveRunsOverviewPanel.tsx`）
 
-1. **附件携带标注**：当 `forwardedAttachmentCount > 0` 时，会话内活跃协作预览条（`ActiveCollabRunsStrip`）与实时任务活动卡（`LiveRunsOverviewPanel`）必须如实显示如 `含 {N} 个附件` 徽章；`0` 或未定义时不显示假占位。
-2. **回传产物标注**：当 `outputArtifactCount > 0` 时，明确显示 `回传 {M} 个产物` 徽章并提供进入协作详情/原消息查看产物的入口。
-3. **不支持/拒签诚实提示**：当 `mediaDeliveryStatus` 为 `unsupported_target`、`relay_unsupported` 或 `denied` 时，必须展示清晰警告态与 `unsupportedMediaReason`（如「目标不支持 PDF 附件，未静默丢弃」或「本地执行节点未授权媒体传输」），**绝不展示绿色「已完成」或假装对方已看到附件**。
+预览条（`ActiveCollabRunsStrip`）与实时任务活动卡（`LiveRunsOverviewPanel`）必须依据 `mediaDeliveryStatus`（及 `forwardedAttachments[].deliveryMode`）如实区分以下 4 类用户可见状态，严禁混为一谈或伪造成功：
+
+1. **已直传（`forwarded` / `inline_ephemeral`）**：当 `forwardedAttachmentCount > 0` 且 `mediaDeliveryStatus === 'forwarded'` 时，显示如 `含 {N} 个附件 · 已直传` 徽章；`0` 或 `none`/未定义时不显示假占位。
+2. **受控按需读取（`forwarded_scoped_read` / `scoped_relay_grant`）**：当 `mediaDeliveryStatus === 'forwarded_scoped_read'` 时，显示如 `含 {N} 个附件 · 受控按需读取` 徽章，明确区分 Local Relay 短期一次性受控读取与云端直传。
+3. **目标不支持已诚实拒绝（`unsupported_target` / `relay_unsupported`）**：必须展示清晰警告态与脱敏后的 `unsupportedMediaReason`（如「目标不支持 PDF/音频附件，未静默丢弃」或「本地执行节点未授权媒体传输」），**绝不展示绿色「已完成」或假装对方已看到附件**。
+4. **源附件已删除或撤权失效（`source_deleted` / `denied`）**：`source_deleted` 明确提示「源附件已删除或已粉碎，无法继续读取/重试」；`denied` 明确提示「权限已撤销或越权已拦截」，均不允许假装成功。
+5. **回传产物标注**：当 `outputArtifactCount > 0` 时，明确显示 `回传 {M} 个产物` 徽章并提供进入协作详情/原消息鉴权查看产物的入口。
 
 ---
 

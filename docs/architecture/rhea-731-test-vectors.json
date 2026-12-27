@@ -463,6 +463,8 @@
         "fetchReturnsExactSha256AndNoStoreHeader": true,
         "completeWithAllowedPngArtifactSucceeds": true,
         "runState": "completed",
+        "mediaDeliveryStatus": "forwarded_scoped_read",
+        "deliveryMode": "scoped_relay_grant",
         "forwardedAttachmentCount": 1,
         "outputArtifactCount": 1
       }
@@ -538,6 +540,25 @@
         "mediaDeliveryStatus",
         "unsupportedMediaReason"
       ],
+      "frozenMediaDeliveryStatuses": [
+        "none",
+        "forwarded",
+        "forwarded_scoped_read",
+        "unsupported_target",
+        "relay_unsupported",
+        "source_deleted",
+        "denied"
+      ],
+      "frozenMediaDeliveryModes": [
+        "inline_ephemeral",
+        "scoped_relay_grant"
+      ],
+      "uiFourStateMapping": {
+        "directForwarded": ["forwarded"],
+        "scopedOnDemandRead": ["forwarded_scoped_read"],
+        "honestUnsupportedRejection": ["unsupported_target", "relay_unsupported"],
+        "sourceDeletedOrRevoked": ["source_deleted", "denied"]
+      },
       "forbiddenWsKeys": [
         "dataBase64",
         "rawBytes",
@@ -548,7 +569,32 @@
       "expected": {
         "activeStripShowsExactAttachmentCount": true,
         "liveRunsCardShowsExactAttachmentAndArtifactCounts": true,
+        "uiDistinguishesFourMediaStates": true,
         "legacyClientsIgnoreOptionalFieldsSafely": true
+      }
+    },
+    {
+      "id": "pos_14_audio_wav_to_gemini_inline_data",
+      "category": "audio_multimodal",
+      "conversationKind": "dm",
+      "triggerMode": "explicit_target_routes",
+      "targetProvider": "gemini",
+      "input": {
+        "mimeType": "audio/wav",
+        "inHubAllowedAttachmentMimes": true,
+        "inGeminiMimes": true,
+        "authorizedAttachmentIds": ["att_5555555555555555"]
+      },
+      "expected": {
+        "httpStatus": 201,
+        "runState": "completed",
+        "mediaDeliveryStatus": "forwarded",
+        "deliveryMode": "inline_ephemeral",
+        "forwardedAttachmentCount": 1,
+        "upstreamEncoding": "gemini_inlineData_raw_bytes",
+        "upstreamMimeType": "audio/wav",
+        "zeroCopyBlobReused": true,
+        "blobCountDelta": 0
       }
     }
   ],
@@ -671,7 +717,7 @@
       "expected": {
         "httpStatus": 404,
         "errorCode": "ATTACHMENT_SHREDDED",
-        "mediaDeliveryStatus": "denied",
+        "mediaDeliveryStatus": "source_deleted",
         "retryable": false,
         "staleCacheReturned": false
       }
@@ -840,6 +886,11 @@
           "expectedErrorCode": "RELAY_GRANT_INVALID"
         },
         {
+          "trigger": "source_attachment_shredded_before_fetch",
+          "expectedHttpStatus": 404,
+          "expectedErrorCode": "ATTACHMENT_SHREDDED"
+        },
+        {
           "trigger": "token_passed_in_query_string",
           "expectedHttpStatus": 401,
           "expectedErrorCode": "URL_TOKEN_FORBIDDEN"
@@ -901,6 +952,61 @@
         "httpStatus": 409,
         "errorCode": "RUN_NOT_RETRYABLE"
       }
+    },
+    {
+      "id": "neg_23_audio_wav_to_openai_compat_unsupported",
+      "category": "target_unsupported_audio_mime",
+      "input": {
+        "targetProviders": ["qwen", "doubao", "hermes"],
+        "mimeType": "audio/wav",
+        "authorizedAttachmentIds": ["att_5555555555555555"]
+      },
+      "expected": {
+        "httpStatus": 415,
+        "errorCode": "PROVIDER_UNSUPPORTED_ATTACHMENT",
+        "runState": "failed",
+        "retryable": false,
+        "mediaDeliveryStatus": "unsupported_target",
+        "attachmentSilentlyDropped": false,
+        "botAFallbackTextParaphraseAllowed": false,
+        "uiShowsHonestUnsupportedReason": true
+      }
+    },
+    {
+      "id": "neg_24_protocol_reserved_office_video_archive_rejected",
+      "category": "protocol_reserved_unallowed_formats",
+      "cases": [
+        {
+          "formatClass": "office_docx",
+          "filename": "synthetic-spec.docx",
+          "declaredMime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "expectedHttpStatus": 415,
+          "expectedErrorCode": "UNSUPPORTED_MEDIA_TYPE",
+          "attachmentSilentlyDropped": false,
+          "fakeSuccessAllowed": false,
+          "uiShowsHonestUnsupportedReason": true
+        },
+        {
+          "formatClass": "video_mp4",
+          "filename": "synthetic-clip.mp4",
+          "declaredMime": "video/mp4",
+          "expectedHttpStatus": 415,
+          "expectedErrorCode": "UNSUPPORTED_MEDIA_TYPE",
+          "attachmentSilentlyDropped": false,
+          "fakeSuccessAllowed": false,
+          "uiShowsHonestUnsupportedReason": true
+        },
+        {
+          "formatClass": "archive_zip",
+          "filename": "synthetic-bundle.zip",
+          "declaredMime": "application/zip",
+          "expectedHttpStatus": 415,
+          "expectedErrorCode": "UNSUPPORTED_MEDIA_TYPE",
+          "attachmentSilentlyDropped": false,
+          "fakeSuccessAllowed": false,
+          "uiShowsHonestUnsupportedReason": true
+        }
+      ]
     }
   ]
 }
