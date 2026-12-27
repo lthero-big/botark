@@ -134,8 +134,11 @@ async fn login_device(
     password: &str,
     device_name: &str,
 ) -> (String, String) {
-    let resp = client
-        .post(format!("{}/api/hub/v1/auth/login", base))
+    let mut req = client.post(format!("{}/api/hub/v1/auth/login", base));
+    for (k, v) in replay_headers() {
+        req = req.header(k, v);
+    }
+    let resp = req
         .json(&json!({
             "username": username,
             "password": password,
@@ -145,10 +148,11 @@ async fn login_device(
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status().as_u16(), 200, "login failed for {}", username);
+    let status = resp.status().as_u16();
     let body: Value = resp.json().await.unwrap();
+    assert_eq!(status, 200, "login failed for {}: {}", username, body);
     (
-        body["tokens"]["accessToken"].as_str().unwrap().to_string(),
+        body["accessToken"].as_str().unwrap().to_string(),
         body["device"]["deviceId"].as_str().unwrap().to_string(),
     )
 }
