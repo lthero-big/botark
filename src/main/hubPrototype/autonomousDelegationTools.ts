@@ -1517,17 +1517,28 @@ export class AutonomousDelegationToolsEngine {
       if (taskState.recordRealFriendDm && updatedDelegation.delegationConversationId) {
         const dmSnap = this.store.getConversationSnapshot(ctx, updatedDelegation.delegationConversationId)
         const outboundMsg = dmSnap.messages[dmSnap.messages.length - 1]
-        const replyPosted = this.store.postMessage(ctx, {
-          conversationId: updatedDelegation.delegationConversationId,
-          text: `[${taskState.snapshot.targetDisplayName} · ${taskState.snapshot.targetAccountAlias}] ${outputText}`,
-          metadata: {
-            kind: 'friend_dm_reply',
-            batchId: batch.batchId,
-            taskId: taskState.snapshot.taskId,
-            delegationId: updatedDelegation.delegationId,
-            targetRouteKey
+        const replyPosted = this.store.postMessage(
+          ctx,
+          {
+            conversationId: updatedDelegation.delegationConversationId,
+            text: `[${taskState.snapshot.targetDisplayName} · ${taskState.snapshot.targetAccountAlias}] ${outputText}`,
+            metadata: {
+              kind: 'friend_dm_reply',
+              batchId: batch.batchId,
+              taskId: taskState.snapshot.taskId,
+              delegationId: updatedDelegation.delegationId,
+              targetRouteKey
+            }
+          },
+          {
+            botAuthor: {
+              authorId: targetRouteKey,
+              authorKind: 'bot',
+              authorDisplayName: taskState.snapshot.targetDisplayName,
+              authorRoute: targetRoute
+            }
           }
-        })
+        )
         this.friendDmRecordsByTask.set(`${batch.batchId}::${taskState.snapshot.taskId}`, {
           friendDmConversationId: updatedDelegation.delegationConversationId,
           ...(outboundMsg ? { outboundMessageId: outboundMsg.messageId } : {}),
@@ -1813,29 +1824,40 @@ export class AutonomousDelegationToolsEngine {
       return `- [${t.targetDisplayName} · ${t.targetAccountAlias}] ${t.status}: ${t.errorCode ?? 'ERROR'}`
     })
 
-    const posted = this.store.postMessage(ctx, {
-      conversationId: batch.sourceConversationId,
-      text: `[Parallel Collaboration · ${batch.batchId}]\n${lines.join('\n')}`,
-      metadata: {
-        kind: 'parallel_delegation_batch',
-        batchId: batch.batchId,
-        correlationId: batch.correlationId,
-        status: snapshot.status,
-        tasks: snapshot.tasks.map((t) => ({
-          taskId: t.taskId,
-          targetRouteKey: t.targetRouteKey,
-          targetDisplayName: t.targetDisplayName,
-          targetAccountAlias: t.targetAccountAlias,
-          targetProviderId: t.targetProviderId,
-          status: t.status,
-          attempts: t.attempts,
-          latencyMs: t.latencyMs,
-          delegationId: t.delegationId,
-          approvalId: t.approvalId,
-          errorCode: t.errorCode
-        }))
+    const posted = this.store.postMessage(
+      ctx,
+      {
+        conversationId: batch.sourceConversationId,
+        text: `[Parallel Collaboration · ${batch.batchId}]\n${lines.join('\n')}`,
+        metadata: {
+          kind: 'parallel_delegation_batch',
+          batchId: batch.batchId,
+          correlationId: batch.correlationId,
+          status: snapshot.status,
+          tasks: snapshot.tasks.map((t) => ({
+            taskId: t.taskId,
+            targetRouteKey: t.targetRouteKey,
+            targetDisplayName: t.targetDisplayName,
+            targetAccountAlias: t.targetAccountAlias,
+            targetProviderId: t.targetProviderId,
+            status: t.status,
+            attempts: t.attempts,
+            latencyMs: t.latencyMs,
+            delegationId: t.delegationId,
+            approvalId: t.approvalId,
+            errorCode: t.errorCode
+          }))
+        }
+      },
+      {
+        botAuthor: {
+          authorId: formatBotRouteKey(batch.callerRoute),
+          authorKind: 'bot',
+          authorDisplayName: batch.callerDisplayName || batch.callerRoute.botId,
+          authorRoute: batch.callerRoute
+        }
       }
-    })
+    )
     batch.originWriteBackMessageId = posted.data.messageId
   }
 

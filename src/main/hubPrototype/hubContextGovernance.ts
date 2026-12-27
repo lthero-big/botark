@@ -54,7 +54,7 @@ const DECISION_PREFIX_RE =
 const CONSTRAINT_PREFIX_RE =
   /^(?:\[(?:CONSTRAINT|REQUIREMENT|RULE|INVARIANT|约束|限制|要求)\][\s:：-]*|(?:Constraint|Requirement|Rule|Invariant|约束|限制|要求)\s*[:：]\s*)/iu
 const HUMAN_CONSTRAINT_RE =
-  /^(?:Must\b|Do not\b|Don't\b|Never\b|Always\b|Keep\b|Preserve\b|Required\b|必须|不要|禁止|务必|保持)/iu
+  /^(?:Must\b|Do not\b|Don't\b|Never\b|Always\b|Keep\b|Preserve\b|Required\b|Remember\b|Please\s+remember\b|必须|不要|禁止|务必|保持|请记住|记住|请保存|保存(?:你的|我的|以下)?(?:代号|暗号|编号|设定))|(?:请记住|记住(?:你的|我的)?(?:随机)?(?:代号|暗号|编号))/iu
 const URL_RE = /\bhttps?:\/\/[^\s<>"'`()\[\]，。！？；、：]+/giu
 const FILE_REF_RE =
   /(?:^|[\s`('"])((?:src|docs|tests|scripts|ios|android|rust)\/[\w./@-]+(?::\d+(?:-\d+)?)?)/g
@@ -528,7 +528,9 @@ export class HubContextGovernanceEngine {
             : {}),
         kind: 'text',
         authorKind,
-        authorId: isBotAuthor ? input.botRouteKey : m.authorId,
+        authorId: isBotAuthor
+          ? (m.authorKind === 'bot' ? m.authorId : input.botRouteKey)
+          : m.authorId,
         authorDisplayName,
         ...(isBotAuthor ? { platformId: input.providerId } : {}),
         version: m.version,

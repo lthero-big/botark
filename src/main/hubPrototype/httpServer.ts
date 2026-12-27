@@ -1280,6 +1280,11 @@ export class StandaloneHubServer {
             typeof body['parentConversationId'] === 'string' ? body['parentConversationId'] : undefined,
           parentMessageId:
             typeof body['parentMessageId'] === 'string' ? body['parentMessageId'] : undefined,
+          groupMode:
+            body['groupMode'] === 'auto' || body['groupMode'] === 'manual'
+              ? body['groupMode']
+              : undefined,
+          maxTurns: typeof body['maxTurns'] === 'number' ? body['maxTurns'] : undefined,
           idempotencyKey
         })
         sendJson(res, result.deduplicated ? 200 : 201, { ok: true, ...result })

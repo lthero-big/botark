@@ -163,6 +163,8 @@ export function HubNewConversationDialog() {
   const [kind, setKind] = useState<ConversationKind>('group')
   const [title, setTitle] = useState('')
   const [selectedRoutes, setSelectedRoutes] = useState<BotRouteTuple[]>([])
+  const [groupMode, setGroupMode] = useState<'auto' | 'manual'>('auto')
+  const [maxTurns, setMaxTurns] = useState(8)
   const [busy, setBusy] = useState(false)
 
   if (!open || !activeScope) return null
@@ -174,7 +176,8 @@ export function HubNewConversationDialog() {
     const res = await createConversation({
       kind,
       title: title.trim(),
-      botRoutes: selectedRoutes
+      botRoutes: selectedRoutes,
+      ...(kind === 'group' ? { groupMode, maxTurns } : {})
     })
     setBusy(false)
     if (res.ok) {
@@ -278,6 +281,39 @@ export function HubNewConversationDialog() {
             })}
           </div>
         </div>
+
+        {kind === 'group' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-canvas px-3 py-2 text-[12px]">
+            <div className="flex items-center gap-1.5">
+              {(['auto', 'manual'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setGroupMode(m)}
+                  className={cn(
+                    'rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors',
+                    groupMode === m
+                      ? 'bg-ink text-main'
+                      : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                  )}
+                >
+                  {m === 'auto' ? '自主接力' : '手动 @'}
+                </button>
+              ))}
+            </div>
+            <label className="flex items-center gap-1.5 text-ink-secondary">
+              <span>轮次上限</span>
+              <input
+                type="number"
+                min={1}
+                max={24}
+                value={maxTurns}
+                onChange={(e) => setMaxTurns(Math.max(1, Math.min(24, Number(e.target.value) || 8)))}
+                className="h-7 w-14 rounded-lg border border-line bg-main px-2 text-center text-[12px] text-ink"
+              />
+            </label>
+          </div>
+        )}
 
         <div className="flex justify-end gap-2">
           <Button type="button" variant="secondary" onClick={() => setOpen(false)}>

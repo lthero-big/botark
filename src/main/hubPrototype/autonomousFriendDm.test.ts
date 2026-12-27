@@ -18,8 +18,11 @@ import {
   HARD_MAX_PARALLEL_CONCURRENCY
 } from './autonomousDelegationTools.ts'
 import {
+  buildControlledFriendDirectoryPrompt,
   detectAutonomousFriendTargets,
-  executeAutonomousFriendDmTurn
+  distillFriendConsultationPrompt,
+  executeAutonomousFriendDmTurn,
+  parseStructuredFriendDmDirective
 } from './autonomousFriendDm.ts'
 
 interface StubBotServer {
@@ -664,5 +667,250 @@ describe('RHEA-668 Batch C — Relationship-Driven Autonomous Friend-DM Parallel
     } finally {
       await gateway.stop()
     }
+  })
+
+  it('RHEA-674 Defect 1 (A2 & A3): triggers on natural-language 私聊/私信/转问 without @ and distills core question without self-referential wrapper', async () => {
+    // A2: natural language without literal @ using "私聊/私信/发消息给"
+    const friends = engine.discoverFriends(ownerCtx, botARoute).friends
+    const a2Match = detectAutonomousFriendTargets(
+      '请帮我私聊 QwenFriend 确认一下 37 * 24 等于多少',
+      friends
+    )
+    expect(a2Match.shouldTrigger).toBe(true)
+    expect(a2Match.triggerMode).toBe('natural_language')
+    expect(a2Match.matchedFriends.map((f) => f.route.botId)).toContain('qwen-friend-b')
+
+    // A3: when asking @QwenFriend, QwenFriend MUST receive distilled core question with clear role context,
+    // NEVER the raw self-referential "帮我问一下 @QwenFriend ..." wrapper
+    friendQwenStub.requests.length = 0
+    const a3Prompt = '请帮我问一下 @QwenFriend 37 * 24 等于多少，然后汇总给我'
+    store.postMessage(ownerCtx, { conversationId: dmWithBotA, text: a3Prompt })
+    const a3Run = await runtime.executeConnectorRun(ownerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-owner',
+      botId: botARoute.botId,
+      conversationId: dmWithBotA,
+      prompt: a3Prompt
+    })
+    expect(a3Run.state).toBe('completed')
+    expect(friendQwenStub.requests).toHaveLength(1)
+    const sentToFriend = friendQwenStub.requests[0]!.body
+    expect(sentToFriend).toContain('37 * 24')
+    expect(sentToFriend).not.toContain('请帮我问一下 @QwenFriend')
+  })
+
+  it('RHEA-674 Defect 1: short distinguishing suffix matching, distillFriendConsultationPrompt CN/EN, structured [[BOTARK_FRIEND_DM]] loopback & A6 long-turn context preservation', async () => {
+    // 1. Two same-platform Gemini bots with distinct suffixes ("Gemini Alpha" & "Gemini Beta")
+    const betaRoute: BotRouteTuple = {
+      hubId,
+      providerId: 'gemini',
+      accountId: 'acct-owner',
+      botId: 'gemini-beta'
+    }
+    store.registerBot(ownerCtx, {
+      providerId: 'gemini',
+      botId: betaRoute.botId,
+      displayName: 'Gemini Beta',
+      locality: 'cloud_bot',
+      onlineStatus: 'online',
+      capabilities: ['analysis', 'coding'],
+      acceptsDelegation: true
+    })
+
+    const friends = engine.discoverFriends(ownerCtx, botARoute).friends
+    const suffixMatch = detectAutonomousFriendTargets('请帮我转问 Beta 43 * 12 等于多少', friends, {
+      callerDisplayName: 'Gemini Alpha',
+      callerBotId: botARoute.botId
+    })
+    expect(suffixMatch.shouldTrigger).toBe(true)
+    expect(suffixMatch.triggerMode).toBe('natural_language')
+    expect(suffixMatch.matchedFriends.map((f) => f.route.botId)).toEqual(['gemini-beta'])
+
+    // 2. Direct unit verification of distillFriendConsultationPrompt (CN & EN)
+    const distilledCn = distillFriendConsultationPrompt({
+      rawPrompt: '请帮我私聊 @Gemini Beta 问一下 43 * 12 等于多少，然后汇总给我',
+      callerDisplayName: 'Gemini Alpha',
+      targetDisplayName: 'Gemini Beta',
+      targetRoute: betaRoute
+    })
+    expect(distilledCn.coreQuestion).toBe('43 * 12 等于多少')
+    expect(distilledCn.promptForFriend).toContain('发起好友：Gemini Alpha')
+    expect(distilledCn.promptForFriend).toContain('接收方：Gemini Beta')
+    expect(distilledCn.promptForFriend).toContain('不要再转发')
+    expect(distilledCn.promptForFriend).not.toContain('请帮我私聊 @Gemini Beta')
+
+    const distilledEn = distillFriendConsultationPrompt({
+      rawPrompt: 'Please ask @QwenFriend what sync cursor strategy is safest, then summarize for me',
+      callerDisplayName: 'AlphaBot',
+      targetDisplayName: 'QwenFriend',
+      targetRoute: botBRoute
+    })
+    expect(distilledEn.coreQuestion).toContain('sync cursor strategy')
+    expect(distilledEn.promptForFriend).not.toContain('@QwenFriend')
+
+    // 3. Controlled friend directory summary NEVER leaks isolated accounts or secrets
+    const dirPrompt = buildControlledFriendDirectoryPrompt(friends)
+    expect(dirPrompt).toContain('QwenFriend')
+    expect(dirPrompt).toContain('[[BOTARK_FRIEND_DM]]')
+    expect(dirPrompt).not.toContain('SecretIsolatedBot')
+    expect(dirPrompt).not.toContain(secretKeyA)
+    expect(dirPrompt).not.toContain(secretKeyB)
+
+    const parsedDir = parseStructuredFriendDmDirective(
+      '[[BOTARK_FRIEND_DM]]\n{"targets":["qwen-friend-b"],"question":"19 * 21 等于多少？"}\n[[/BOTARK_FRIEND_DM]]'
+    )
+    expect(parsedDir).toEqual({ targets: ['qwen-friend-b'], question: '19 * 21 等于多少？' })
+
+    // 4. Structured friend-DM tool loopback when heuristic does NOT pre-trigger
+    let loopbackCallCount = 0
+    const loopbackPrimaryStub = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = []
+      for await (const c of req) chunks.push(Buffer.from(c))
+      const body = Buffer.concat(chunks).toString('utf8')
+      loopbackCallCount += 1
+      const reply =
+        loopbackCallCount === 1
+          ? '[[BOTARK_FRIEND_DM]]\n{"targets":["QwenFriend"],"question":"19 * 21 等于多少？"}\n[[/BOTARK_FRIEND_DM]]'
+          : `已向好友核实完毕：${body.includes('[QwenFriend 建议]') ? '收到真实回传 399' : '缺失回传'}`
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(
+        `data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: reply }] }, finishReason: 'STOP' }]
+        })}\n\n`
+      )
+      res.end()
+    })
+    await new Promise<void>((resolve) => loopbackPrimaryStub.listen(0, '127.0.0.1', () => resolve()))
+    const loopbackAddr = loopbackPrimaryStub.address()
+    if (!loopbackAddr || typeof loopbackAddr === 'string') throw new Error('bind failed')
+    try {
+      const loopBotRoute: BotRouteTuple = {
+        hubId,
+        providerId: 'gemini',
+        accountId: 'acct-owner',
+        botId: 'gemini-loopback-a'
+      }
+      store.registerBot(ownerCtx, {
+        providerId: 'gemini',
+        botId: loopBotRoute.botId,
+        displayName: 'LoopbackAlpha',
+        locality: 'cloud_bot',
+        onlineStatus: 'online',
+        capabilities: ['reasoning'],
+        acceptsDelegation: true
+      })
+      vault.enrollConnector(
+        { tenantId, accountId: 'acct-owner', ownerId: 'usr-owner', deviceId: 'dev-owner-1' },
+        {
+          providerId: 'gemini',
+          accountId: 'acct-owner',
+          botId: loopBotRoute.botId,
+          alias: 'LoopbackAlpha',
+          config: { baseUrl: `http://127.0.0.1:${loopbackAddr.port}`, model: 'gemini-2.5-flash' },
+          secret: { apiKey: 'AIzaSy_LoopbackPrimaryKey_999000' }
+        }
+      )
+      const loopDm = store.createConversation(ownerCtx, {
+        kind: 'dm',
+        title: 'Loopback DM',
+        participants: [
+          { participantId: 'usr-owner', kind: 'human', role: 'owner', displayName: 'Owner' },
+          {
+            participantId: formatBotRouteKey(loopBotRoute),
+            kind: 'bot',
+            role: 'bot',
+            displayName: 'LoopbackAlpha',
+            platformId: 'gemini',
+            accountId: 'acct-owner',
+            route: loopBotRoute
+          }
+        ]
+      }).data.conversationId
+
+      friendQwenStub.requests.length = 0
+      const implicitPrompt = '这道题我需要第二意见，帮我确认 19 * 21'
+      store.postMessage(ownerCtx, { conversationId: loopDm, text: implicitPrompt })
+      const loopRun = await runtime.executeConnectorRun(ownerCtx, {
+        providerId: 'gemini',
+        accountId: 'acct-owner',
+        botId: loopBotRoute.botId,
+        conversationId: loopDm,
+        prompt: implicitPrompt
+      })
+      expect(loopRun.state).toBe('completed')
+      expect(loopbackCallCount).toBe(2)
+      expect(friendQwenStub.requests).toHaveLength(1)
+      expect(loopRun.finalText).toContain('收到真实回传 399')
+      expect(loopRun.finalText).not.toContain('[[BOTARK_FRIEND_DM]]')
+      expect(loopRun.autonomousFriendCollaboration?.friendDmExchanges).toHaveLength(1)
+    } finally {
+      await new Promise<void>((resolve) => {
+        loopbackPrimaryStub.closeAllConnections?.()
+        loopbackPrimaryStub.close(() => resolve())
+      })
+    }
+
+    // 5. A6 long-turn context preservation: after > 8 messages + autonomous friend DM, A1 codename is still passed in systemInstruction!
+    primaryGeminiStub.requests.length = 0
+    const longDm = store.createConversation(ownerCtx, {
+      kind: 'dm',
+      title: 'Long Multi-Turn DM',
+      participants: [
+        { participantId: 'usr-owner', kind: 'human', role: 'owner', displayName: 'Owner' },
+        {
+          participantId: formatBotRouteKey(botARoute),
+          kind: 'bot',
+          role: 'bot',
+          displayName: 'AlphaBot',
+          platformId: 'gemini',
+          accountId: 'acct-owner',
+          route: botARoute
+        }
+      ]
+    }).data.conversationId
+
+    // Turn 1: establish random codename
+    store.postMessage(ownerCtx, {
+      conversationId: longDm,
+      text: '请记住你的专属随机代号是：蓝鲸-742'
+    })
+    await runtime.executeConnectorRun(ownerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-owner',
+      botId: botARoute.botId,
+      conversationId: longDm,
+      prompt: '请记住你的专属随机代号是：蓝鲸-742'
+    })
+
+    // Turns 2-5: mix normal turns and autonomous friend DM (total messages exceed maxRecentMessages = 8)
+    for (const msg of [
+      '先聊一下缓存失效策略',
+      '请帮我私聊 QwenFriend 问一下 12 * 13 等于多少',
+      '帮我问一下 @QwenFriend 37 * 24 等于多少',
+      '再聊聊前端状态管理'
+    ]) {
+      store.postMessage(ownerCtx, { conversationId: longDm, text: msg })
+      await runtime.executeConnectorRun(ownerCtx, {
+        providerId: 'gemini',
+        accountId: 'acct-owner',
+        botId: botARoute.botId,
+        conversationId: longDm,
+        prompt: msg
+      })
+    }
+
+    // Turn 6 (A6): ask to recall codename — upstream payload MUST still carry 蓝鲸-742!
+    primaryGeminiStub.requests.length = 0
+    const recallPrompt = '请回忆你在第一轮记住的专属随机代号是什么？'
+    store.postMessage(ownerCtx, { conversationId: longDm, text: recallPrompt })
+    await runtime.executeConnectorRun(ownerCtx, {
+      providerId: 'gemini',
+      accountId: 'acct-owner',
+      botId: botARoute.botId,
+      conversationId: longDm,
+      prompt: recallPrompt
+    })
+    expect(primaryGeminiStub.requests).toHaveLength(1)
+    expect(primaryGeminiStub.requests[0]!.body).toContain('蓝鲸-742')
   })
 })

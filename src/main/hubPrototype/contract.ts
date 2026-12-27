@@ -65,6 +65,15 @@ export type {
 
 export type ParticipantKind = 'human' | 'bot'
 
+export type HubGroupMode = 'auto' | 'manual'
+
+export interface InternalBotAuthor {
+  authorId: string
+  authorKind: 'bot'
+  authorDisplayName: string
+  authorRoute: BotRouteTuple
+}
+
 export interface HubParticipant {
   participantId: string
   kind: ParticipantKind
@@ -91,6 +100,10 @@ export interface HubConversation {
   updatedAtMs: number
   latestSeq: number
   pinned?: boolean
+  /** Group conversation routing mode (`auto` autonomous handoff vs `manual` targeted only). */
+  groupMode?: HubGroupMode
+  /** Upper bound on autonomous relay turns for group chats (1..24, default 8). */
+  maxTurns?: number
   parentConversationId?: string
   parentMessageId?: string
   participants: HubParticipant[]
@@ -178,11 +191,14 @@ export interface HubMessageRecord {
   replyToMessageId?: string
   authorId: string
   authorKind: ParticipantKind
+  authorDisplayName?: string
+  authorRoute?: BotRouteTuple
   authorDeviceId: string
   currentContentSlotId: string
   version: number
   status: MessageStatus
   visibility: MessageVisibility
+  metadata?: Record<string, unknown>
   createdAtMs: number
   updatedAtMs: number
   deletedAtMs?: number
@@ -202,11 +218,14 @@ export interface HubMessage {
   replyToMessageId?: string
   authorId: string
   authorKind: ParticipantKind
+  authorDisplayName?: string
+  authorRoute?: BotRouteTuple
   authorDeviceId: string
   text: string
   version: number
   status: MessageStatus
   visibility: MessageVisibility
+  metadata?: Record<string, unknown>
   createdAtMs: number
   updatedAtMs: number
   deletedAtMs?: number
@@ -644,6 +663,8 @@ export interface CreateConversationInput {
   }>
   parentConversationId?: string
   parentMessageId?: string
+  groupMode?: HubGroupMode
+  maxTurns?: number
   idempotencyKey?: string
 }
 

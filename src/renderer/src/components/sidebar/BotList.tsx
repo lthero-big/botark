@@ -18,7 +18,11 @@ import { getBotStatus, lastMessage } from '@/lib/selectors'
 import { isGroupChatBot } from '@/lib/sidebarSections'
 import { buildReplayHeaders, createIdempotencyKey, type HubConversationPreview } from '@/services/hubClient'
 import { useBotStore } from '@/store/botStore'
-import { makeHubScopeKey, useHubConnectionStore } from '@/store/hubConnectionStore'
+import {
+  makeHubScopeKey,
+  useHubConnectionStore,
+  type ActiveHubBotRun
+} from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { applyDropOutOfRoom, BOT_DRAG_MIME, isRoomMemberDrag, showRoomDndNotice } from '@/rooms/roomDnd'
 import { PeerRoomSidebarItem } from '@/rooms/PeerRoomSidebarItem'
@@ -469,6 +473,17 @@ const BotRow = memo(function BotRow({ bot, layout }: { bot: Bot; layout: 'collap
   )
 })
 
+const EMPTY_HUB_RUNS: readonly ActiveHubBotRun[] = []
+
+function formatHubRunLabel(run: ActiveHubBotRun): string {
+  if (run.phase === 'consulting_friends') {
+    const names = run.consultingTargetNames?.filter(Boolean) ?? []
+    return names.length > 0 ? `正在咨询 ${names.join('、')}…` : '正在咨询好友…'
+  }
+  if (run.phase === 'replying') return '回复中…'
+  return '思考中…'
+}
+
 const HubConversationRow = memo(function HubConversationRow({
   conv,
   scopeKey,
@@ -480,6 +495,7 @@ const HubConversationRow = memo(function HubConversationRow({
   dirEntry,
   accountAlias,
   availability,
+  activeRuns,
   onOpen
 }: {
   conv: HubConversationPreview
@@ -492,6 +508,7 @@ const HubConversationRow = memo(function HubConversationRow({
   dirEntry?: NonNullable<ReturnType<ReturnType<typeof useHubConnectionStore.getState>['getActiveScopedData']>>['bots'][number]
   accountAlias?: string
   availability: ReturnType<typeof resolveBotAvailability> | null
+  activeRuns: readonly ActiveHubBotRun[]
   onOpen: (conversationId: string) => void
 }) {
   const [menuOpen, setMenuOpen] = useState(false)
@@ -508,7 +525,24 @@ const HubConversationRow = memo(function HubConversationRow({
   }
 
   const kindLabel = conv.kind === 'dm' ? '私聊' : conv.kind === 'delegation' ? '协作' : '群聊'
-  const preview = formatConversationPreviewText(conv.lastMessagePreview)
+  const primaryRun = activeRuns[0] ?? null
+  const isActivelyRunning = activeRuns.length > 0
+  const preview = primaryRun ? (
+    <span
+      data-testid={`hub-conv-run-status-${conv.conversationId}`}
+      data-run-phase={primaryRun.phase}
+      className="inline-flex items-center gap-1 text-accent-600"
+    >
+      <span className="truncate">{formatHubRunLabel(primaryRun)}</span>
+      <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+        <span className="size-1 rounded-full bg-current animate-bounce motion-reduce:animate-none [animation-delay:0ms]" />
+        <span className="size-1 rounded-full bg-current animate-bounce motion-reduce:animate-none [animation-delay:140ms]" />
+        <span className="size-1 rounded-full bg-current animate-bounce motion-reduce:animate-none [animation-delay:280ms]" />
+      </span>
+    </span>
+  ) : (
+    formatConversationPreviewText(conv.lastMessagePreview)
+  )
   const fallback = accountAlias ? `${accountAlias} · ${platformId}` : '已连接中央服务器'
   const timeLabel = layout === 'expanded' && conv.lastActivityAtMs ? formatShortTime(conv.lastActivityAtMs) : undefined
 
@@ -601,6 +635,7 @@ const HubConversationRow = memo(function HubConversationRow({
       titleEditor={titleEditor}
       timeLabel={timeLabel}
       preview={layout === 'expanded' ? preview : undefined}
+      previewWorking={isActivelyRunning}
       fallback={fallback}
       unread={conv.unreadCount}
       avatar={
@@ -612,11 +647,11 @@ const HubConversationRow = memo(function HubConversationRow({
             status={
               availability && !availability.isAvailable
                 ? 'offline'
-                : dirEntry?.onlineStatus === 'busy'
+                : isActivelyRunning || dirEntry?.onlineStatus === 'busy'
                   ? 'busy'
                   : 'online'
             }
-            isWorking={Boolean(availability?.isAvailable) && dirEntry?.onlineStatus === 'busy'}
+            isWorking={isActivelyRunning || (Boolean(availability?.isAvailable) && dirEntry?.onlineStatus === 'busy')}
             followPointer
             size="md"
             ringClassName="ring-canvas"
@@ -625,7 +660,8 @@ const HubConversationRow = memo(function HubConversationRow({
           <span
             className={cn(
               'grid size-9 shrink-0 place-items-center rounded-full text-white',
-              conv.kind === 'delegation' ? 'bg-status-attention' : 'bg-accent-600'
+              conv.kind === 'delegation' ? 'bg-status-attention' : 'bg-accent-600',
+              isActivelyRunning && 'ring-2 ring-accent-500/40 animate-pulse motion-reduce:animate-none'
             )}
             aria-hidden
           >
@@ -694,6 +730,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
   const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
   const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
+  const activeBotRunsByConversationId = useHubConnectionStore((s) => s.activeBotRunsByConversationId)
   const selectHubConversation = useHubConnectionStore((s) => s.selectConversation)
   const hubConvPrefsVersion = useHubConversationPrefsVersion()
 
@@ -1186,6 +1223,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                         dirEntry={dirEntry}
                         accountAlias={primaryBotParticipant?.accountAlias}
                         availability={availability}
+                        activeRuns={activeBotRunsByConversationId[conv.conversationId] ?? EMPTY_HUB_RUNS}
                         onOpen={openHubConversation}
                       />
                     </li>

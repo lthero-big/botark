@@ -39,7 +39,10 @@ import type {
   RetryParallelTaskInput
 } from './autonomousDelegationTools.ts'
 import {
+  buildControlledFriendDirectoryPrompt,
   executeAutonomousFriendDmTurn,
+  parseStructuredFriendDmDirective,
+  resolveAuthorizedDirectiveTargets,
   type AutonomousFriendDmTurnResult
 } from './autonomousFriendDm.ts'
 import {
@@ -71,15 +74,16 @@ import {
   scopedIdempotencyKey,
   type DelegationGuardState
 } from '../../shared/hub/delegationGuard.ts'
-import type {
-  BotDirectoryEntry,
-  DelegationBudget,
-  DelegationContextExcerpt,
-  DelegationRequest,
-  DelegationResponse,
-  DelegationSensitivityLevel,
-  DelegationTraceHop,
-  HubPlatformId
+import {
+  formatBotRouteKey,
+  type BotDirectoryEntry,
+  type DelegationBudget,
+  type DelegationContextExcerpt,
+  type DelegationRequest,
+  type DelegationResponse,
+  type DelegationSensitivityLevel,
+  type DelegationTraceHop,
+  type HubPlatformId
 } from '../../shared/hub/types.ts'
 import { GEMINI_BASE_URL, GEMINI_MODEL, type GeminiModel, type GeminiUsage } from '../../shared/gemini.ts'
 import { QWEN_MODEL, QWEN_MODELS, type QwenRegion } from '../../shared/qwen.ts'
@@ -102,6 +106,7 @@ import {
   type HubBotRouteReceipt,
   type HubDelegationRecord,
   type HubExecutionNodeStatus,
+  type InternalBotAuthor,
   type OfflineQueueReplayItem,
   type RequestContext
 } from './contract.ts'
@@ -191,6 +196,7 @@ export interface ExecuteConnectorRunInput {
   conversationId: string
   requestId?: string
   messageId?: string
+  replyToMessageId?: string
   prompt: string
   isolatedRun?: boolean
   /** Optional caller collaboration info for cross-account shared workspace execution. */
@@ -1225,6 +1231,20 @@ export class CloudConnectorRuntime {
       this.onRunEvent?.(event)
     }
 
+    const botRoute: BotRouteTuple = {
+      hubId: opened.registration.hubId,
+      providerId: opened.registration.providerId,
+      accountId: opened.registration.accountId,
+      botId: opened.registration.botId
+    }
+    const botRouteKey = formatBotRouteKey(botRoute)
+    const botAuthor: InternalBotAuthor = {
+      authorId: botRouteKey,
+      authorKind: 'bot',
+      authorDisplayName: opened.record.alias,
+      authorRoute: botRoute
+    }
+
     const pushDeltaToConversation = (delta: string, fullText: string): void => {
       if (!delta && !fullText) return
       assertTextContainsNoSecrets(fullText, opened.sensitiveValues)
@@ -1244,41 +1264,48 @@ export class CloudConnectorRuntime {
       // Stream live progress into HubStore -> triggers immediate `/api/hub/v1/ws` push
       if (input.conversationId) {
         if (!postedMessageId) {
-          const created = this.store.postMessage(ctx, {
-            conversationId: input.conversationId,
-            text: fullText,
-            metadata: {
-              sourceConnectorId: connectorId,
-              providerId: opened.record.providerId,
-              botId: opened.record.botId,
-              requestId,
-              streaming: true
-            }
-          })
+          const created = this.store.postMessage(
+            ctx,
+            {
+              conversationId: input.conversationId,
+              text: fullText,
+              metadata: {
+                sourceConnectorId: connectorId,
+                providerId: opened.record.providerId,
+                botId: opened.record.botId,
+                requestId,
+                streaming: true
+              }
+            },
+            { botAuthor }
+          )
           postedMessageId = created.data.messageId
           messageVersion = created.data.version
           this.botReplyMessageIds.add(postedMessageId)
         } else {
-          const edited = this.store.editMessage(ctx, {
-            conversationId: input.conversationId,
-            messageId: postedMessageId,
-            text: fullText,
-            expectedVersion: messageVersion,
-            metadata: {
-              sourceConnectorId: connectorId,
-              providerId: opened.record.providerId,
-              botId: opened.record.botId,
-              requestId,
-              streaming: true
-            }
-          })
+          const edited = this.store.editMessage(
+            ctx,
+            {
+              conversationId: input.conversationId,
+              messageId: postedMessageId,
+              text: fullText,
+              expectedVersion: messageVersion,
+              metadata: {
+                sourceConnectorId: connectorId,
+                providerId: opened.record.providerId,
+                botId: opened.record.botId,
+                requestId,
+                streaming: true
+              }
+            },
+            { botAuthor }
+          )
           messageVersion = edited.data.version
         }
       }
     }
 
     // Compile incremental per-Bot context + traceable RoomMemory (eliminating raw slice(-24) & quote accumulation)
-    const botRouteKey = `${opened.registration.hubId}::${opened.registration.providerId}::${opened.registration.accountId}::${opened.registration.botId}`
     let compiledTurn: CompiledHubTurnPackage | undefined
     let geminiHistory: GeminiContent[] = []
     let openAiHistory: Array<{ role: 'user' | 'assistant'; content: string }> = []
@@ -1292,14 +1319,19 @@ export class CloudConnectorRuntime {
         botDisplayName: opened.record.alias,
         providerId: opened.record.providerId,
         currentPrompt: prompt,
+        ...(input.messageId ? { triggerMessageId: input.messageId } : {}),
         extraBotReplyMessageIds: this.botReplyMessageIds
       })
       geminiHistory = compiledTurn.geminiHistory
       openAiHistory = compiledTurn.openAiHistory
-      // Merge RoomMemory constraints/decisions prefix into systemInstruction only when present
+      const hasEvictedSummary = compiledTurn.report.excludedReasons.some(
+        (r) => r.reason === 'budget_evicted_to_summary'
+      )
+      // Merge RoomMemory prefix whenever constraints/decisions, humanNotes, or budget-evicted earlier summaries exist
       if (
         compiledTurn.roomMemory.entries.some((e) => e.kind === 'constraint' || e.kind === 'decision') ||
-        compiledTurn.roomMemory.humanNotes
+        compiledTurn.roomMemory.humanNotes ||
+        (hasEvictedSummary && compiledTurn.systemPrefix.trim().length > 0)
       ) {
         effectiveSystemInstruction = [
           opened.config.systemInstruction?.trim(),
@@ -1308,25 +1340,44 @@ export class CloudConnectorRuntime {
           .filter(Boolean)
           .join('\n\n')
       }
+
+      // Group reply scoping (G4): when explicitly replying to an earlier message in a group chat,
+      // instruct the Bot to address ONLY the current request and its referenced message.
+      const triggerMsgRecord = input.messageId
+        ? conversationSnapshot.messages.find((m) => m.messageId === input.messageId)
+        : undefined
+      const effectiveReplyToId = input.replyToMessageId ?? triggerMsgRecord?.replyToMessageId
+      if (conversationSnapshot.conversation.kind === 'group' && effectiveReplyToId) {
+        const quoted = conversationSnapshot.messages.find((m) => m.messageId === effectiveReplyToId)
+        if (quoted && quoted.status === 'active') {
+          effectivePrompt = [
+            `[Reply Scope: The user explicitly replied to message #${quoted.seq} (${quoted.authorDisplayName ?? quoted.authorId}): "${quoted.text.slice(0, 400)}"]`,
+            'Answer ONLY the user\'s current message below and the referenced message above. Do NOT respond to earlier unrelated or unanswered group messages.',
+            '',
+            prompt
+          ].join('\n')
+        }
+      }
     }
 
     // Relationship-driven autonomous parallel friend DM collaboration in normal 1:1 DM turns
     let friendDmResult: AutonomousFriendDmTurnResult | undefined
+    const baseSystemInstructionWithoutFriendDir = effectiveSystemInstruction
+    let visibleFriendsForLoopback: ReturnType<AutonomousDelegationToolsEngine['discoverFriends']>['friends'] = []
+    let loopbackDirectiveEnabled = false
+
     if (
       !input.isolatedRun &&
       conversationSnapshot.conversation.kind === 'dm' &&
       this.autonomousDelegation
     ) {
-      const callerRoute: BotRouteTuple = {
-        hubId: opened.registration.hubId,
-        providerId: opened.registration.providerId,
-        accountId: opened.registration.accountId,
-        botId: opened.registration.botId
-      }
+      visibleFriendsForLoopback = this.autonomousDelegation.discoverFriends(ctx, botRoute, {
+        onlyDelegatable: true
+      }).friends
       const candidate = await executeAutonomousFriendDmTurn(this.autonomousDelegation, ctx, {
         sourceConversationId: conversationId,
         sourceMessageId: input.messageId,
-        callerRoute,
+        callerRoute: botRoute,
         callerDisplayName: opened.record.alias,
         userPrompt: prompt,
         postRawBatchSummaryMessage: false,
@@ -1335,11 +1386,32 @@ export class CloudConnectorRuntime {
       if (candidate.triggered && candidate.synthesisPromptBlock) {
         friendDmResult = candidate
         effectivePrompt = `${prompt}\n\n${candidate.synthesisPromptBlock}`
+      } else if (visibleFriendsForLoopback.length > 0) {
+        const friendDirBlock = buildControlledFriendDirectoryPrompt(visibleFriendsForLoopback)
+        if (friendDirBlock) {
+          effectiveSystemInstruction = [effectiveSystemInstruction?.trim(), friendDirBlock]
+            .filter(Boolean)
+            .join('\n\n')
+          loopbackDirectiveEnabled = true
+        }
       }
     }
 
+    const looksLikeFriendDirectivePrefix = (text: string): boolean => {
+      const lead = text.trimStart()
+      if (!lead) return true
+      const markers = ['[[BOTARK_FRIEND_DM]]', '```botark_friend_dm']
+      for (const marker of markers) {
+        if (lead.toLowerCase().startsWith(marker.toLowerCase())) return true
+        if (lead.length < marker.length && marker.toLowerCase().startsWith(lead.toLowerCase())) {
+          return true
+        }
+      }
+      return false
+    }
+
     try {
-      const outcome = await this.invokeUpstreamStreaming({
+      let outcome = await this.invokeUpstreamStreaming({
         providerId: opened.record.providerId,
         config: {
           ...opened.config,
@@ -1352,8 +1424,74 @@ export class CloudConnectorRuntime {
         openAiHistory,
         isolatedRun: input.isolatedRun === true,
         signal: combinedSignal,
-        onDelta: (delta, fullText) => pushDeltaToConversation(delta, fullText)
+        onDelta: (delta, fullText) => {
+          if (loopbackDirectiveEnabled && looksLikeFriendDirectivePrefix(fullText)) {
+            return
+          }
+          pushDeltaToConversation(delta, fullText)
+        }
       })
+
+      // Single-hop structured friend-DM loopback when heuristic did not pre-trigger
+      // and Bot A explicitly emitted a `[[BOTARK_FRIEND_DM]]` directive for authorized friends
+      if (loopbackDirectiveEnabled && this.autonomousDelegation) {
+        const directive = parseStructuredFriendDmDirective(outcome.text)
+        if (directive) {
+          const resolved = resolveAuthorizedDirectiveTargets(
+            directive.targets,
+            visibleFriendsForLoopback
+          )
+          let loopbackPrompt: string
+          if (resolved.matchedFriends.length > 0) {
+            const loopbackRes = await executeAutonomousFriendDmTurn(
+              this.autonomousDelegation,
+              ctx,
+              {
+                sourceConversationId: conversationId,
+                sourceMessageId: input.messageId,
+                callerRoute: botRoute,
+                callerDisplayName: opened.record.alias,
+                userPrompt: directive.question,
+                explicitTargetRoutes: resolved.matchedFriends.map((f) => f.route),
+                postRawBatchSummaryMessage: false,
+                verifiedHumanTurnTrigger: true,
+                triggerModeOverride: 'natural_language'
+              }
+            )
+            if (loopbackRes.triggered && loopbackRes.synthesisPromptBlock) {
+              friendDmResult = loopbackRes
+              loopbackPrompt = `${prompt}\n\n${loopbackRes.synthesisPromptBlock}`
+            } else {
+              loopbackPrompt = `${prompt}\n\n[好友协作提示] 未能找到可调用的已授权好友，请如实回复用户，不要编造好友回复。`
+            }
+          } else {
+            const ambiguityNote =
+              resolved.ambiguousNames.length > 0
+                ? `检测到同名好友歧义（${resolved.ambiguousNames.join('、')}），请提示用户明确账号/标识。`
+                : '所请求的目标不在当前已授权可见好友目录中（严禁泄露或猜测隔离账号是否存在）。'
+            loopbackPrompt = `${prompt}\n\n[好友协作提示] ${ambiguityNote} 请直接如实回复用户，不要输出指令块，也不要编造任何好友回复。`
+          }
+
+          outcome = await this.invokeUpstreamStreaming({
+            providerId: opened.record.providerId,
+            config: {
+              ...opened.config,
+              ...(baseSystemInstructionWithoutFriendDir
+                ? { systemInstruction: baseSystemInstructionWithoutFriendDir }
+                : {})
+            },
+            secret: opened.secret,
+            requestId,
+            prompt: loopbackPrompt,
+            history: geminiHistory,
+            openAiHistory,
+            isolatedRun: input.isolatedRun === true,
+            signal: combinedSignal,
+            onDelta: (delta, fullText) => pushDeltaToConversation(delta, fullText)
+          })
+        }
+      }
+
       const finalText = outcome.text
       const safeThought =
         outcome.thought && !opened.sensitiveValues.some((s) => s && outcome.thought!.includes(s))
@@ -1389,22 +1527,30 @@ export class CloudConnectorRuntime {
           completed: true
         }
         if (!postedMessageId) {
-          const created = this.store.postMessage(ctx, {
-            conversationId: input.conversationId,
-            text: finalText,
-            metadata: completionMeta
-          })
+          const created = this.store.postMessage(
+            ctx,
+            {
+              conversationId: input.conversationId,
+              text: finalText,
+              metadata: completionMeta
+            },
+            { botAuthor }
+          )
           postedMessageId = created.data.messageId
           messageVersion = created.data.version
           this.botReplyMessageIds.add(postedMessageId)
         } else {
-          const edited = this.store.editMessage(ctx, {
-            conversationId: input.conversationId,
-            messageId: postedMessageId,
-            text: finalText,
-            expectedVersion: messageVersion,
-            metadata: completionMeta
-          })
+          const edited = this.store.editMessage(
+            ctx,
+            {
+              conversationId: input.conversationId,
+              messageId: postedMessageId,
+              text: finalText,
+              expectedVersion: messageVersion,
+              metadata: completionMeta
+            },
+            { botAuthor }
+          )
           messageVersion = edited.data.version
         }
       }
@@ -1928,25 +2074,36 @@ export class CloudConnectorRuntime {
       }
 
     // Write traceable delegation result back into the origin conversation
-    const reply = this.store.postMessage(ctx, {
-      conversationId: input.sourceConversationId,
-      text: `[Delegation · ${attributionName}] ${outputText}`,
-      metadata: {
-        kind: 'delegation_result',
-        delegationId: updatedDelegation.delegationId,
-        requestId,
-        correlationId,
-        targetProviderId: input.targetRoute.providerId,
-        targetAccountId: input.targetRoute.accountId,
-        targetBotId: input.targetRoute.botId,
-        ...(resolvedConnectorId ? { connectorId: resolvedConnectorId } : {}),
-        transmittedBytes: verdict.trimmedContext.transmittedBytes,
-        droppedExcerptCount: verdict.trimmedContext.droppedExcerptCount,
-        redactedSecretCount: verdict.trimmedContext.redactedSecretCount,
-        auditId: verdict.audit.auditId,
-        status: 'completed'
+    const reply = this.store.postMessage(
+      ctx,
+      {
+        conversationId: input.sourceConversationId,
+        text: `[Delegation · ${attributionName}] ${outputText}`,
+        metadata: {
+          kind: 'delegation_result',
+          delegationId: updatedDelegation.delegationId,
+          requestId,
+          correlationId,
+          targetProviderId: input.targetRoute.providerId,
+          targetAccountId: input.targetRoute.accountId,
+          targetBotId: input.targetRoute.botId,
+          ...(resolvedConnectorId ? { connectorId: resolvedConnectorId } : {}),
+          transmittedBytes: verdict.trimmedContext.transmittedBytes,
+          droppedExcerptCount: verdict.trimmedContext.droppedExcerptCount,
+          redactedSecretCount: verdict.trimmedContext.redactedSecretCount,
+          auditId: verdict.audit.auditId,
+          status: 'completed'
+        }
+      },
+      {
+        botAuthor: {
+          authorId: targetBotKey,
+          authorKind: 'bot',
+          authorDisplayName: attributionName,
+          authorRoute: input.targetRoute
+        }
       }
-    })
+    )
 
     const result: ControlledDelegationResult = {
       delegation: updatedDelegation,
@@ -2646,6 +2803,8 @@ export function createCloudConnectorRouteHandler(
         conversationId: String(body['conversationId'] ?? ''),
         requestId: typeof body['requestId'] === 'string' ? body['requestId'] : undefined,
         messageId: typeof body['messageId'] === 'string' ? body['messageId'] : undefined,
+        replyToMessageId:
+          typeof body['replyToMessageId'] === 'string' ? body['replyToMessageId'] : undefined,
         prompt: String(body['prompt'] ?? body['text'] ?? ''),
         isolatedRun: body['isolatedRun'] === true,
         callerRoute: body['callerRoute'] as BotRouteTuple | undefined
