@@ -31,6 +31,7 @@ struct HubConnectionSheet: View {
 
     @State private var showAddHubSheet = false
     @State private var showPairSheet = false
+    @State private var showCollabHistorySheet = false
     @State private var draftMessage = ""
     @State private var replyTarget: HubMessageRecord?
     @State private var stagedAttachments: [HubAttachmentUploadInput] = []
@@ -55,6 +56,17 @@ struct HubConnectionSheet: View {
                     versionIdentityCard
                     domainsCard
                     if let active = hubStore.activeDomain, active.grant != nil {
+                        if hubStore.collabCapability != .unsupported {
+                            HubActiveCollabRunsStrip(
+                                hubStore: hubStore,
+                                conversationFilterId: hubStore.selectedConversationId
+                            ) { threadId in
+                                if let threadId {
+                                    Task { await hubStore.selectCollabThread(threadId) }
+                                }
+                                showCollabHistorySheet = true
+                            }
+                        }
                         conversationsCard(domain: active)
                         if let convId = hubStore.selectedConversationId {
                             activeRoomCard(conversationId: convId, domain: active)
@@ -62,6 +74,9 @@ struct HubConnectionSheet: View {
                     }
                     if let notice = hubStore.nodeNotice {
                         bannerLabel(notice, color: ArkTheme.amber, icon: "exclamationmark.triangle.fill")
+                    }
+                    if let collabNotice = hubStore.collabNotice {
+                        bannerLabel(collabNotice, color: ArkTheme.accent, icon: "bolt.horizontal.circle")
                     }
                     if let attNotice = hubStore.attachmentNotice ?? localAttachmentError {
                         bannerLabel(attNotice, color: ArkTheme.amber, icon: "photo.badge.exclamationmark")
@@ -97,6 +112,17 @@ struct HubConnectionSheet: View {
             }
             .sheet(item: previewSheetBinding) { wrapper in
                 HubAttachmentPreviewSheet(attachment: wrapper.attachment)
+            }
+            .sheet(isPresented: $showCollabHistorySheet) {
+                if let convId = hubStore.selectedConversationId {
+                    HubCollabHistorySheet(hubStore: hubStore, conversationId: convId)
+                }
+            }
+            .task {
+                await hubStore.refreshNotificationAuthorizationStatus()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                Task { await hubStore.handleScenePhase(isForegroundActive: newPhase == .active) }
             }
             .onChange(of: hubStore.selectedConversationId) { _, _ in
                 resetRoomTransientState()
@@ -138,6 +164,7 @@ struct HubConnectionSheet: View {
         isJumpingToQuote = false
         messageFrames = [:]
         previewAttachment = nil
+        showCollabHistorySheet = false
         stagedAttachments = []
         localAttachmentError = nil
     }
@@ -329,9 +356,10 @@ struct HubConnectionSheet: View {
     }
 
     private func conversationsCard(domain: HubDomainState) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let ordinary = domain.ordinaryPreviews
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Hub 会话列表（\(domain.previews.count)）")
+                Text("Hub 会话列表（\(ordinary.count)）")
                     .font(ArkFont.semibold(11.5))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -343,14 +371,14 @@ struct HubConnectionSheet: View {
             }
 
             VStack(spacing: 0) {
-                if domain.previews.isEmpty {
+                if ordinary.isEmpty {
                     Text("暂无会话预览，点击「同步并连接」拉取")
                         .font(ArkFont.regular(13))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
                 } else {
-                    ForEach(domain.previews) { preview in
+                    ForEach(ordinary) { preview in
                         Button {
                             Task { await hubStore.openConversation(preview.conversationId) }
                         } label: {
@@ -391,10 +419,17 @@ struct HubConnectionSheet: View {
 
     private func activeRoomCard(conversationId: String, domain: HubDomainState) -> some View {
         let snapshot = domain.snapshots[conversationId]
-        let messages = snapshot?.messages ?? []
+        let allMessages = snapshot?.messages ?? []
+        // Hide ONLY server-structured internal collaboration protocol rows (never plain user text).
+        let messages = allMessages.filter { !$0.isInternalCollabProtocolMessage }
         let roomPending = domain.queue.filter { $0.conversationId == conversationId }
         let savedAnchor = domain.readAnchors[conversationId]
         let canReadAttachments = domain.grant?.hasAttachmentRead == true
+        let roomCollabRuns = (hubStore.collabFeed?.runs ?? []).filter { $0.sourceConversationId == conversationId }
+        let runsBySourceMessageId = Dictionary(grouping: roomCollabRuns, by: \.sourceMessageId)
+        let visibleMessageIdSet = Set(messages.map(\.messageId))
+        let unanchoredRuns = roomCollabRuns.filter { $0.sourceMessageId.isEmpty || !visibleMessageIdSet.contains($0.sourceMessageId) }
+        let roomThreadsCount = (hubStore.collabFeed?.threads ?? []).filter { $0.sourceConversationId == conversationId }.count
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -402,6 +437,16 @@ struct HubConnectionSheet: View {
                     .font(ArkFont.semibold(11.5))
                     .foregroundStyle(.secondary)
                 Spacer()
+                if hubStore.collabCapability != .unsupported {
+                    Button {
+                        showCollabHistorySheet = true
+                    } label: {
+                        Label("协作历史 (\(roomThreadsCount))", systemImage: "clock.arrow.circlepath")
+                            .font(ArkFont.medium(10.5))
+                            .foregroundStyle(ArkTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
                 if let lastRead = domain.lastReadMessageId[conversationId] {
                     Text("已读: \(String(lastRead.prefix(10)))")
                         .font(ArkFont.mono(9.5))
@@ -442,14 +487,31 @@ struct HubConnectionSheet: View {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 8) {
                                 ForEach(messages) { msg in
-                                    messageRow(
-                                        msg: msg,
-                                        allMessages: messages,
-                                        conversationId: conversationId,
-                                        canReadAttachments: canReadAttachments,
-                                        savedAnchorId: savedAnchor,
-                                        scrollProxy: scrollProxy
-                                    )
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        messageRow(
+                                            msg: msg,
+                                            allMessages: allMessages,
+                                            conversationId: conversationId,
+                                            canReadAttachments: canReadAttachments,
+                                            savedAnchorId: savedAnchor,
+                                            scrollProxy: scrollProxy
+                                        )
+                                        if let attachedRuns = runsBySourceMessageId[msg.messageId], !attachedRuns.isEmpty {
+                                            ForEach(attachedRuns) { run in
+                                                HubCollabInlineCard(
+                                                    run: run,
+                                                    canMutate: hubStore.canMutateCollab,
+                                                    defaultExpanded: false,
+                                                    onCancel: run.isActive ? { _ = Task { _ = await hubStore.cancelCollabRun(run) } } : nil,
+                                                    onRetry: run.canRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
+                                                    onOpenHistory: {
+                                                        Task { await hubStore.selectCollabThread(run.collabThreadId) }
+                                                        showCollabHistorySheet = true
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
                                     .id(msg.messageId)
                                     .background(
                                         GeometryReader { geo in
@@ -459,6 +521,21 @@ struct HubConnectionSheet: View {
                                             )
                                         }
                                     )
+                                }
+                                if !unanchoredRuns.isEmpty {
+                                    ForEach(unanchoredRuns) { run in
+                                        HubCollabInlineCard(
+                                            run: run,
+                                            canMutate: hubStore.canMutateCollab,
+                                            defaultExpanded: false,
+                                            onCancel: run.isActive ? { _ = Task { _ = await hubStore.cancelCollabRun(run) } } : nil,
+                                            onRetry: run.canRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
+                                            onOpenHistory: {
+                                                Task { await hubStore.selectCollabThread(run.collabThreadId) }
+                                                showCollabHistorySheet = true
+                                            }
+                                        )
+                                    }
                                 }
                             }
                             .padding(.vertical, 2)
@@ -574,17 +651,19 @@ struct HubConnectionSheet: View {
                         let text = draftMessage
                         let quoteId = replyTarget?.messageId
                         let files = stagedAttachments
-                        draftMessage = ""
-                        replyTarget = nil
-                        stagedAttachments = []
                         localAttachmentError = nil
                         Task {
-                            await hubStore.sendMessage(
+                            let enqueued = await hubStore.sendMessage(
                                 conversationId: conversationId,
                                 text: text,
                                 replyToMessageId: quoteId,
                                 attachments: files
                             )
+                            if enqueued {
+                                draftMessage = ""
+                                replyTarget = nil
+                                stagedAttachments = []
+                            }
                         }
                     }
                     .font(ArkFont.semibold(13))
@@ -624,7 +703,7 @@ struct HubConnectionSheet: View {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.turn.down.right")
                                 .font(.system(size: 10))
-                            Text(original.isDeleted ? "引用消息已删除" : String(original.text.prefix(64)))
+                            Text(HubCollabProtocolFilter.redactedQuoteSummary(for: original))
                                 .font(ArkFont.regular(11))
                                 .lineLimit(2)
                         }
@@ -790,6 +869,7 @@ struct HubConnectionSheet: View {
         let frames = messageFrames.mapValues {
             HubViewportRect(minX: $0.minX, minY: $0.minY, width: $0.width, height: $0.height)
         }
+        let isModalPresented = previewAttachment != nil || showCollabHistorySheet
         return HubMessageVisibilityPolicy.visibleMessageIds(
             orderedMessageIds: messages.map(\.messageId),
             viewport: viewport,
@@ -797,7 +877,7 @@ struct HubConnectionSheet: View {
             isForegroundActive: scenePhase == .active,
             isSelectedRoom: true,
             isScrolling: false,
-            isModalOverlayPresented: previewAttachment != nil
+            isModalOverlayPresented: isModalPresented
         ).first
     }
 
@@ -807,7 +887,8 @@ struct HubConnectionSheet: View {
               scenePhase == .active,
               hubStore.selectedConversationId == conversationId,
               !isJumpingToQuote,
-              previewAttachment == nil
+              previewAttachment == nil,
+              !showCollabHistorySheet
         else {
             return
         }
@@ -828,7 +909,7 @@ struct HubConnectionSheet: View {
                 itemFrames: frames,
                 isForegroundActive: scenePhase == .active,
                 isScrolling: isJumpingToQuote,
-                isModalOverlayPresented: previewAttachment != nil
+                isModalOverlayPresented: previewAttachment != nil || showCollabHistorySheet
             )
         }
     }
@@ -886,6 +967,7 @@ struct HubConnectionSheet: View {
         switch hubStore.connectionStatus {
         case .connected: return ArkTheme.emerald
         case .connecting: return ArkTheme.amber
+        case .backgroundSuspended: return ArkTheme.amber
         case .blocked, .revoked: return ArkTheme.rose
         case .disconnected: return Color.white.opacity(0.55)
         }

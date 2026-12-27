@@ -6,6 +6,17 @@ public enum HubWsSignal: Equatable, Sendable {
     case pong
     case pingReceived
     case roomEvent(conversationId: String, eventType: String, eventId: String?, cursor: String?)
+    /// Background friend collaboration delta frame (`collab_run.updated` / `collab_thread.updated`).
+    /// Carries allowlisted routing/state identifiers ONLY (never prompts, replies, or credentials)
+    /// and triggers authenticated `/api/hub/v1/collab/*` reconciliation without rebuilding WebSocket.
+    case collabEvent(
+        conversationId: String,
+        eventType: String,
+        eventId: String?,
+        runId: String?,
+        collabThreadId: String?,
+        state: String?
+    )
     /// Global (`__hub__`) or cross-room configuration change event (`bot.updated` / `conversation.updated` / `config.changed`).
     /// Never disconnects the WebSocket; triggers an authenticated incremental config/preview refresh.
     case configRefreshRequired(conversationId: String, eventType: String, configSeq: UInt64?)
@@ -18,7 +29,7 @@ public enum HubWsSignal: Equatable, Sendable {
         switch self {
         case .deviceRevoked, .membershipRevoked, .disconnected:
             return true
-        case .ready, .pong, .pingReceived, .roomEvent, .configRefreshRequired, .ignored:
+        case .ready, .pong, .pingReceived, .roomEvent, .collabEvent, .configRefreshRequired, .ignored:
             return false
         }
     }
@@ -30,6 +41,11 @@ public enum HubWsFrameParser {
         "bot.updated",
         "conversation.updated",
         "config.changed"
+    ]
+
+    public static let collabEventTypes: Set<String> = [
+        "collab_run.updated",
+        "collab_thread.updated"
     ]
 
     public static let roomEventTypes: Set<String> = [
@@ -127,6 +143,32 @@ public enum HubWsFrameParser {
                 )
             }
 
+            if collabEventTypes.contains(eventType) {
+                guard convId != HubProtocolConstants.globalConfigConversationId,
+                      HubProfile.isValidConversationId(convId)
+                else {
+                    return .ignored
+                }
+                let payload = eventObj["payload"] as? [String: Any]
+                if let payloadSourceConv = payload?["sourceConversationId"] as? String,
+                   payloadSourceConv != convId
+                {
+                    return .ignored
+                }
+                // Extract ONLY allowlisted metadata identifiers; never forward prompt/reply/secret fields.
+                let rawRunId = payload?["runId"] as? String
+                let rawThreadId = payload?["collabThreadId"] as? String
+                let rawState = (payload?["state"] as? String) ?? (payload?["status"] as? String)
+                return .collabEvent(
+                    conversationId: convId,
+                    eventType: eventType,
+                    eventId: eventObj["eventId"] as? String,
+                    runId: rawRunId.flatMap { HubProfile.isValidResourceId($0) ? $0 : nil },
+                    collabThreadId: rawThreadId.flatMap { HubProfile.isValidResourceId($0) ? $0 : nil },
+                    state: rawState
+                )
+            }
+
             if roomEventTypes.contains(eventType) {
                 guard let subscribed = subscribedConversationId,
                       subscribed != HubProtocolConstants.globalConfigConversationId,
@@ -203,6 +245,8 @@ public actor HubWebSocketClient {
     private var activeTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
     private var hasTerminated = false
+    private var seenCollabEventOrder: [String] = []
+    private var seenCollabEventSet: Set<String> = []
 
     public init(session: URLSession? = nil) {
         self.session = session ?? HubTransportSecurity.makeSecureSession()
@@ -288,6 +332,26 @@ public actor HubWebSocketClient {
         receiveLoopTask = nil
         activeTask?.cancel(with: .normalClosure, reason: nil)
         activeTask = nil
+        seenCollabEventOrder.removeAll(keepingCapacity: false)
+        seenCollabEventSet.removeAll(keepingCapacity: false)
+    }
+
+    private func shouldForwardCollabEvent(conversationId: String, eventId: String?) -> Bool {
+        guard let eventId = eventId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !eventId.isEmpty
+        else {
+            return true
+        }
+        let key = "\(conversationId)::\(eventId)"
+        guard seenCollabEventSet.insert(key).inserted else {
+            return false
+        }
+        seenCollabEventOrder.append(key)
+        if seenCollabEventOrder.count > HubProtocolConstants.maxWsCollabEventDedupEntries {
+            let evicted = seenCollabEventOrder.removeFirst()
+            seenCollabEventSet.remove(evicted)
+        }
+        return true
     }
 
     private func runReceiveLoop(
@@ -331,6 +395,10 @@ public actor HubWebSocketClient {
                     try? await task.send(.string(#"{"type":"pong"}"#))
                 case .pong, .roomEvent, .configRefreshRequired:
                     onSignal(signal)
+                case .collabEvent(let convId, _, let eventId, _, _, _):
+                    if shouldForwardCollabEvent(conversationId: convId, eventId: eventId) {
+                        onSignal(signal)
+                    }
                 case .ignored:
                     break
                 case .deviceRevoked, .membershipRevoked, .disconnected:
