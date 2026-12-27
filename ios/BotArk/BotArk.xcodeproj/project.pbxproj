@@ -40,6 +40,14 @@
 		B1A700000000000000000107 /* PromptTemplateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000108 /* PromptTemplateViews.swift */; };
 		B1A700000000000000000109 /* TranscriptExportSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000010A /* TranscriptExportSupport.swift */; };
 		B1A70000000000000000010B /* MobileP1Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000010C /* MobileP1Tests.swift */; };
+		B1A700000000000000000201 /* HubProtocolModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000202 /* HubProtocolModels.swift */; };
+		B1A700000000000000000203 /* HubTransportSecurity.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000204 /* HubTransportSecurity.swift */; };
+		B1A700000000000000000205 /* HubKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000206 /* HubKeychainStore.swift */; };
+		B1A700000000000000000207 /* HubApiClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000208 /* HubApiClient.swift */; };
+		B1A700000000000000000209 /* HubWebSocketClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000020A /* HubWebSocketClient.swift */; };
+		B1A70000000000000000020B /* HubStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000020C /* HubStore.swift */; };
+		B1A70000000000000000020D /* HubConnectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A70000000000000000020E /* HubConnectionView.swift */; };
+		B1A70000000000000000020F /* HubClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1A700000000000000000210 /* HubClientTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -95,6 +103,14 @@
 		B1A700000000000000000108 /* PromptTemplateViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptTemplateViews.swift; sourceTree = "<group>"; };
 		B1A70000000000000000010A /* TranscriptExportSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptExportSupport.swift; sourceTree = "<group>"; };
 		B1A70000000000000000010C /* MobileP1Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileP1Tests.swift; sourceTree = "<group>"; };
+		B1A700000000000000000202 /* HubProtocolModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubProtocolModels.swift; sourceTree = "<group>"; };
+		B1A700000000000000000204 /* HubTransportSecurity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubTransportSecurity.swift; sourceTree = "<group>"; };
+		B1A700000000000000000206 /* HubKeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubKeychainStore.swift; sourceTree = "<group>"; };
+		B1A700000000000000000208 /* HubApiClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubApiClient.swift; sourceTree = "<group>"; };
+		B1A70000000000000000020A /* HubWebSocketClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubWebSocketClient.swift; sourceTree = "<group>"; };
+		B1A70000000000000000020C /* HubStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubStore.swift; sourceTree = "<group>"; };
+		B1A70000000000000000020E /* HubConnectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubConnectionView.swift; sourceTree = "<group>"; };
+		B1A700000000000000000210 /* HubClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubClientTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -104,6 +120,11 @@
 				6C4071142A7324A7DE5D74F1 /* BotArkStore.swift */,
 				3500FCC5FEFFD1300EDAA07E /* DesktopBridgeClient.swift */,
 				5789E36DE6128E8D47A28888 /* DirectHermesClient.swift */,
+				B1A700000000000000000208 /* HubApiClient.swift */,
+				B1A700000000000000000206 /* HubKeychainStore.swift */,
+				B1A70000000000000000020C /* HubStore.swift */,
+				B1A700000000000000000204 /* HubTransportSecurity.swift */,
+				B1A70000000000000000020A /* HubWebSocketClient.swift */,
 				6DAD3586F316948194631689 /* KeychainStore.swift */,
 				F3FA2D59707EA72BF86B1743 /* SyncCrypto.swift */,
 			);
@@ -139,6 +160,7 @@
 				6C926A7C489C17FB34A432FA /* BotListView.swift */,
 				0D421E4D33505238D2C84C35 /* ChatView.swift */,
 				B1A700000000000000000104 /* ComposerTextView.swift */,
+				B1A70000000000000000020E /* HubConnectionView.swift */,
 				B1A700000000000000000106 /* LiveRunsSection.swift */,
 				A1C9998F25E8CAF5F0B3DE9C /* PlatformBadgeView.swift */,
 				B1A700000000000000000108 /* PromptTemplateViews.swift */,
@@ -190,6 +212,7 @@
 			children = (
 				063FAFCB0FC48429332792E7 /* SyncProtocolTests.swift */,
 				7A292002B66B7B8C74931102 /* DesktopBridgeReconnectTests.swift */,
+				B1A700000000000000000210 /* HubClientTests.swift */,
 				B1A70000000000000000010C /* MobileP1Tests.swift */,
 			);
 			path = BotArkTests;
@@ -198,6 +221,7 @@
 		FEF165AB4494412C3257214C /* Models */ = {
 			isa = PBXGroup;
 			children = (
+				B1A700000000000000000202 /* HubProtocolModels.swift */,
 				B1A700000000000000000102 /* PromptTemplateEngine.swift */,
 				9BED8010708C71AD4DDBD184 /* SyncProtocol.swift */,
 			);
@@ -309,6 +333,13 @@
 				B1A700000000000000000103 /* ComposerTextView.swift in Sources */,
 				EEACECD7D25DF2FEDFD26B71 /* DesktopBridgeClient.swift in Sources */,
 				4C7ACF35171F48BB1F1DF925 /* DirectHermesClient.swift in Sources */,
+				B1A700000000000000000207 /* HubApiClient.swift in Sources */,
+				B1A70000000000000000020D /* HubConnectionView.swift in Sources */,
+				B1A700000000000000000205 /* HubKeychainStore.swift in Sources */,
+				B1A700000000000000000201 /* HubProtocolModels.swift in Sources */,
+				B1A70000000000000000020B /* HubStore.swift in Sources */,
+				B1A700000000000000000203 /* HubTransportSecurity.swift in Sources */,
+				B1A700000000000000000209 /* HubWebSocketClient.swift in Sources */,
 				F1EB6DA6B413A0414D6E7B39 /* KeychainStore.swift in Sources */,
 				B1A700000000000000000105 /* LiveRunsSection.swift in Sources */,
 				D04F5894C92A08315C0D6FD7 /* PlatformBadgeView.swift in Sources */,
@@ -331,6 +362,7 @@
 			files = (
 				0DB9B3C5B66B7B8C7493110C /* SyncProtocolTests.swift in Sources */,
 				7A292001B66B7B8C74931101 /* DesktopBridgeReconnectTests.swift in Sources */,
+				B1A70000000000000000020F /* HubClientTests.swift in Sources */,
 				B1A70000000000000000010B /* MobileP1Tests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
