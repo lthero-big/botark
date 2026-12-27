@@ -212,9 +212,96 @@ fn constraint_prefix_re() -> &'static Regex {
 fn human_constraint_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:Must\b|Do not\b|Don't\b|Never\b|Always\b|Keep\b|Preserve\b|Required\b|必须|不要|禁止|务必|保持)")
-            .unwrap()
+        Regex::new(
+            r"(?i)^(?:Must\b|Do not\b|Don't\b|Never\b|Always\b|Keep\b|Preserve\b|Required\b|Remember\b|Please\s+remember\b|必须|不要|禁止|务必|保持|请记住|记住|请保存|保存)|(?:请记住|记住|保存(?:你的|我的|这个|以下)?(?:随机)?(?:代号|暗语|暗号|口令|编号|设定)|我的代号|你的代号|随机代号|代号|暗语|暗号|口令|\bremember\b|\bcodename\b|\bpassphrase\b|\bsecret\s+code\b)",
+        )
+        .unwrap()
     })
+}
+
+fn msg_meta_bot_id(msg: &HubMessage) -> Option<String> {
+    let meta = msg.metadata.as_ref()?.as_object()?;
+    for key in ["botId", "targetBotId"] {
+        if let Some(s) = meta
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn has_persisted_bot_metadata(msg: &HubMessage) -> bool {
+    let Some(meta) = msg.metadata.as_ref().and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if meta
+        .get("sourceConnectorId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    if msg_meta_bot_id(msg).is_some() {
+        return true;
+    }
+    matches!(
+        meta.get("kind").and_then(|v| v.as_str()),
+        Some(
+            "delegation_result"
+                | "friend_dm_reply"
+                | "parallel_delegation_batch"
+                | "parallel_delegation_summary"
+        )
+    )
+}
+
+pub fn is_bot_authored_message(msg: &HubMessage, extra_bot_ids: &HashSet<String>) -> bool {
+    msg.author_kind == "bot"
+        || msg.author_route.is_some()
+        || has_persisted_bot_metadata(msg)
+        || extra_bot_ids.contains(&msg.message_id)
+}
+
+fn resolve_bot_author_id(
+    msg: &HubMessage,
+    bot_route_key: &str,
+    own_bot_id_segment: &str,
+) -> String {
+    if msg.author_kind == "bot" {
+        return msg.author_id.clone();
+    }
+    if let Some(ref r) = msg.author_route {
+        return r.route_key();
+    }
+    if let Some(meta_bot_id) = msg_meta_bot_id(msg) {
+        if !own_bot_id_segment.is_empty() && meta_bot_id.to_lowercase() == own_bot_id_segment {
+            return bot_route_key.to_string();
+        }
+        return format!("legacy-bot::{}", meta_bot_id);
+    }
+    bot_route_key.to_string()
+}
+
+fn is_human_binding_text(text: &str) -> bool {
+    for raw_line in text.lines() {
+        let stripped = bullet_prefix_re().replace(raw_line, "");
+        let line = stripped.trim();
+        if line.is_empty() || line.starts_with("```") {
+            continue;
+        }
+        if constraint_prefix_re().is_match(line)
+            || decision_prefix_re().is_match(line)
+            || human_constraint_re().is_match(line)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn bullet_prefix_re() -> &'static Regex {
@@ -261,11 +348,10 @@ fn extract_room_memory_for_message(
     }
 
     let acl = VisibilityAcl::from_message_visibility(&msg.visibility);
-    let source = if msg.author_kind == "human" {
-        "human"
-    } else {
-        "bot"
-    };
+    let is_bot = msg.author_kind == "bot"
+        || msg.author_route.is_some()
+        || has_persisted_bot_metadata(msg);
+    let source = if is_bot { "bot" } else { "human" };
     let has_ref = msg.reply_to_message_id.is_some() || msg.parent_message_id.is_some();
     let clean_text = strip_accumulated_quoted_text(&msg.text, has_ref);
 
@@ -503,7 +589,29 @@ impl ContextGovernanceEngine {
         }
 
         if entries.len() > 160 {
-            entries = entries.split_off(entries.len() - 160);
+            // Preserve high-priority binding constraints/decisions even in long conversations
+            let mut high_priority: Vec<TraceableSummaryEntry> = entries
+                .iter()
+                .filter(|e| e.kind == "constraint" || e.kind == "decision")
+                .cloned()
+                .collect();
+            let mut summaries: Vec<TraceableSummaryEntry> = entries
+                .iter()
+                .filter(|e| e.kind != "constraint" && e.kind != "decision")
+                .cloned()
+                .collect();
+            if high_priority.len() > 96 {
+                high_priority = high_priority.split_off(high_priority.len() - 96);
+            }
+            let summary_budget = 160usize.saturating_sub(high_priority.len());
+            if summaries.len() > summary_budget {
+                summaries = summaries.split_off(summaries.len() - summary_budget);
+            }
+            let mut combined = Vec::with_capacity(high_priority.len() + summaries.len());
+            combined.extend(high_priority);
+            combined.extend(summaries);
+            combined.sort_by_key(|e| (e.covered_seq_range[0], e.id.clone()));
+            entries = combined;
         }
         if artifact_refs.len() > 192 {
             artifact_refs = artifact_refs.split_off(artifact_refs.len() - 192);
@@ -585,6 +693,39 @@ impl ContextGovernanceEngine {
         current_prompt: Option<&str>,
         provider_session_id: Option<&str>,
     ) -> HubResult<CompiledHubTurnPackage> {
+        self.compile_turn_for_bot_with_scope(
+            hub,
+            ctx,
+            conversation_id,
+            bot_route_key,
+            bot_display_name,
+            provider_id,
+            current_prompt,
+            provider_session_id,
+            None,
+            None,
+        )
+    }
+
+    /// Compiles incremental context for `bot_route_key` without advancing its persisted cursor.
+    /// Enforces Layer-2 ACL on both messages and RoomMemory entries, strips accumulated quotes,
+    /// avoids duplicate re-embedding of already-delivered quoted refs, detects retractions,
+    /// preserves evicted summaries & high-priority human facts in `systemPrefix` (A5/A6),
+    /// restores persisted Bot metadata roles across restarts, and scopes group reply turns (G4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_turn_for_bot_with_scope(
+        &self,
+        hub: &Arc<HubEngine>,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        bot_route_key: &str,
+        bot_display_name: &str,
+        provider_id: &str,
+        current_prompt: Option<&str>,
+        provider_session_id: Option<&str>,
+        trigger_message_id: Option<&str>,
+        reply_to_message_id: Option<&str>,
+    ) -> HubResult<CompiledHubTurnPackage> {
         let snap = hub.get_conversation_snapshot(ctx, conversation_id)?;
         let room_memory = self.sync_room_memory(hub, ctx, conversation_id)?;
         let persisted_cursor = hub.get_bot_cursor(ctx, conversation_id, bot_route_key)?;
@@ -661,6 +802,7 @@ impl ContextGovernanceEngine {
         };
 
         // Build stable system prefix from ACL-filtered constraints, decisions & human notes
+        // (evicted summaries are appended below once stateless recent window is computed)
         let mut prefix_lines = Vec::new();
         let mut preserved_constraint_ids = Vec::new();
         if let Some(ref notes) = filtered_room_memory.human_notes {
@@ -684,8 +826,6 @@ impl ContextGovernanceEngine {
                 ));
             }
         }
-        let system_prefix = prefix_lines.join("\n");
-        let prefix_hash = fnv1a_hex(&system_prefix);
 
         let mut visible_msgs = Vec::new();
         let mut excluded_reasons = Vec::new();
@@ -722,6 +862,11 @@ impl ContextGovernanceEngine {
         };
 
         let is_dm = snap.conversation.kind == "dm";
+        let own_bot_id_segment = bot_route_key
+            .rsplit("::")
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
         let mut turns = Vec::new();
         let mut included_ids = Vec::new();
         let mut included_details = Vec::new();
@@ -731,7 +876,10 @@ impl ContextGovernanceEngine {
         let mut duplicate_bytes = 0usize;
         let mut dynamic_lines = Vec::new();
 
-        // In stateful_delta mode include only new seqs or edited messages; in stateless_rebuilt keep bounded window (last 24)
+        // In stateful_delta mode include only new seqs or edited messages;
+        // in stateless_rebuilt keep bounded recent window (8, matching TS contextCompiler.ts)
+        // and fold evicted earlier messages into traceable `system_prefix` summaries!
+        const STATELESS_RECENT_WINDOW: usize = 8;
         let candidate_msgs: Vec<&HubMessage> = if effective_mode == "stateful_delta" {
             visible_msgs
                 .iter()
@@ -744,9 +892,43 @@ impl ContextGovernanceEngine {
                 })
                 .collect()
         } else {
-            let start = visible_msgs.len().saturating_sub(24);
+            let start = visible_msgs.len().saturating_sub(STATELESS_RECENT_WINDOW);
+            if start > 0 {
+                let mut evicted_ids = HashSet::new();
+                for ev in &visible_msgs[..start] {
+                    evicted_ids.insert(ev.message_id.as_str());
+                    excluded_reasons.push(ContextExclusionEntry {
+                        message_id: ev.message_id.clone(),
+                        seq: ev.seq,
+                        reason: "budget_evicted_to_summary".to_string(),
+                    });
+                }
+                for e in &visible_memory_entries {
+                    if e.kind == "summary"
+                        && e.source_message_ids
+                            .iter()
+                            .any(|sid| evicted_ids.contains(sid.as_str()))
+                    {
+                        let note_suffix = e
+                            .human_correction_note
+                            .as_deref()
+                            .map(|n| format!(" (human correction: {})", n))
+                            .unwrap_or_default();
+                        prefix_lines.push(format!(
+                            "[SUMMARY v{} | src:{}] {}{}",
+                            e.version,
+                            e.source_message_ids.join(","),
+                            e.text,
+                            note_suffix
+                        ));
+                    }
+                }
+            }
             visible_msgs[start..].to_vec()
         };
+
+        let system_prefix = prefix_lines.join("\n");
+        let prefix_hash = fnv1a_hex(&system_prefix);
 
         let visible_by_id: HashMap<&str, &HubMessage> = visible_msgs
             .iter()
@@ -788,8 +970,45 @@ impl ContextGovernanceEngine {
             dynamic_lines.push(format!("[Referenced #{} | id:{}] {}", r.seq, r.message_id, clean));
         }
 
+        let resolve_author_display = |m: &HubMessage, is_bot: bool, resolved_bot_id: &str| -> String {
+            if is_bot {
+                if let Some(ref d) = m.author_display_name {
+                    if !d.trim().is_empty() {
+                        return d.clone();
+                    }
+                }
+                let meta_bot_id = msg_meta_bot_id(m);
+                if let Some(p) = snap.conversation.participants.iter().find(|p| {
+                    p.kind == "bot"
+                        && (p.participant_id == resolved_bot_id
+                            || meta_bot_id.as_deref().is_some_and(|mb| {
+                                p.route.as_ref().is_some_and(|r| r.bot_id == mb)
+                            }))
+                }) {
+                    if !p.display_name.trim().is_empty() {
+                        return p.display_name.clone();
+                    }
+                }
+                bot_display_name.to_string()
+            } else {
+                snap.conversation
+                    .participants
+                    .iter()
+                    .find(|p| p.participant_id == m.author_id)
+                    .map(|p| p.display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| m.author_id.clone())
+            }
+        };
+
         for m in &candidate_msgs {
-            let is_bot = m.author_kind == "bot" || bot_replies.contains(&m.message_id);
+            let is_bot = is_bot_authored_message(m, &bot_replies);
+            let resolved_bot_id = if is_bot {
+                resolve_bot_author_id(m, bot_route_key, &own_bot_id_segment)
+            } else {
+                m.author_id.clone()
+            };
+            let is_own_bot_reply = is_bot && (is_dm || resolved_bot_id == bot_route_key);
             let has_ref = m.reply_to_message_id.is_some() || m.parent_message_id.is_some();
             let clean = strip_accumulated_quoted_text(&m.text, has_ref);
             let ref_tag = match (m.reply_to_message_id.as_deref(), m.parent_message_id.as_deref()) {
@@ -802,11 +1021,7 @@ impl ContextGovernanceEngine {
             } else {
                 String::new()
             };
-            let author_name = if is_bot {
-                bot_display_name
-            } else {
-                m.author_id.as_str()
-            };
+            let author_name = resolve_author_display(m, is_bot, &resolved_bot_id);
             let line = if is_dm {
                 clean.clone()
             } else {
@@ -825,7 +1040,7 @@ impl ContextGovernanceEngine {
             }
 
             turns.push(CompiledPromptTurn {
-                role: if is_bot {
+                role: if is_own_bot_reply {
                     "assistant".to_string()
                 } else {
                     "user".to_string()
@@ -915,14 +1130,90 @@ impl ContextGovernanceEngine {
             },
         };
 
-        // Build clean history_turns excluding trailing duplicate current_prompt
-        let mut history_turns: Vec<CompiledTurnHistoryEntry> = turns
-            .iter()
-            .map(|t| CompiledTurnHistoryEntry {
+        // Build clean history_turns with G4 group reply-scope guard and trailing duplicate trim
+        let trigger_msg_obj = trigger_message_id.and_then(|id| visible_by_id.get(id).copied());
+        let effective_reply_focus_id = if !is_dm {
+            reply_to_message_id.or_else(|| {
+                trigger_msg_obj.and_then(|m| {
+                    m.reply_to_message_id
+                        .as_deref()
+                        .or(m.parent_message_id.as_deref())
+                })
+            })
+        } else {
+            None
+        };
+        let reply_focus_target =
+            effective_reply_focus_id.and_then(|id| visible_by_id.get(id).copied());
+
+        let mut history_turns: Vec<CompiledTurnHistoryEntry> = Vec::new();
+        let mut included_turn_msg_ids: HashSet<String> = HashSet::new();
+        for t in &turns {
+            let single_src = if t.source_message_ids.len() == 1 {
+                visible_by_id.get(t.source_message_ids[0].as_str()).copied()
+            } else {
+                None
+            };
+
+            // G4 group reply-scope guard: when the trigger explicitly replies to an earlier message
+            // (e.g. G4 replying to G2), do NOT feed intervening unanswered/unrelated group messages
+            // (such as G3) as pending user instruction turns to this Bot!
+            if let (Some(focus), Some(src)) = (reply_focus_target, single_src) {
+                if src.message_id != focus.message_id
+                    && trigger_msg_obj.map(|tm| tm.message_id.as_str())
+                        != Some(src.message_id.as_str())
+                {
+                    let is_between = src.seq > focus.seq
+                        && trigger_msg_obj.map_or(true, |tm| src.seq < tm.seq);
+                    let src_is_bot = is_bot_authored_message(src, &bot_replies);
+                    let src_is_binding = !src_is_bot && is_human_binding_text(&src.text);
+                    let src_is_own_reply = src_is_bot
+                        && resolve_bot_author_id(src, bot_route_key, &own_bot_id_segment)
+                            == bot_route_key;
+                    if is_between && !src_is_binding && !src_is_own_reply {
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(src) = single_src {
+                included_turn_msg_ids.insert(src.message_id.clone());
+            }
+            history_turns.push(CompiledTurnHistoryEntry {
                 role: t.role.clone(),
                 content: t.content.clone(),
-            })
-            .collect();
+            });
+        }
+
+        // Ensure the explicitly referenced group reply target (e.g. G2) is ALWAYS present in history
+        if let Some(focus) = reply_focus_target {
+            if !included_turn_msg_ids.contains(&focus.message_id) {
+                let focus_is_bot = is_bot_authored_message(focus, &bot_replies);
+                let focus_resolved_id = if focus_is_bot {
+                    resolve_bot_author_id(focus, bot_route_key, &own_bot_id_segment)
+                } else {
+                    focus.author_id.clone()
+                };
+                let focus_role = if focus_is_bot && focus_resolved_id == bot_route_key {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                let focus_author = resolve_author_display(focus, focus_is_bot, &focus_resolved_id);
+                let focus_clean = strip_accumulated_quoted_text(
+                    &focus.text,
+                    focus.reply_to_message_id.is_some() || focus.parent_message_id.is_some(),
+                );
+                history_turns.push(CompiledTurnHistoryEntry {
+                    role: focus_role.to_string(),
+                    content: format!(
+                        "[#{} {} | id:{}] {}",
+                        focus.seq, focus_author, focus.message_id, focus_clean
+                    ),
+                });
+            }
+        }
+
         if let Some(cp) = current_prompt.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(last) = history_turns.last() {
                 if last.role == "user" && (last.content == cp || last.content.contains(cp)) {

@@ -6,8 +6,15 @@ import type {
   HubAccountCollaborationPolicy,
   HubBotDirectoryItem,
   HubExecutionNodeStatus,
+  HubPlatformId,
   WorkspaceContactGrant
 } from '@shared/hub/types'
+import {
+  clampGroupMaxTurns,
+  resolveAutonomousGroupRelay,
+  resolveGroupTurnTargets,
+  type GroupRoutingBotParticipant
+} from '@shared/hub/groupRouting'
 import {
   buildBotRouteKey,
   type InteractiveActionRequest,
@@ -182,6 +189,19 @@ export interface HubNotice {
   readonly id: number
   readonly kind: 'info' | 'success' | 'warning' | 'error'
   readonly text: string
+}
+
+export type ActiveHubBotRunPhase = 'thinking' | 'replying' | 'consulting_friends'
+
+export interface ActiveHubBotRun {
+  readonly requestId: string
+  readonly conversationId: string
+  readonly botRouteKey: string
+  readonly botDisplayName: string
+  readonly providerId: HubPlatformId
+  readonly phase: ActiveHubBotRunPhase
+  readonly consultingTargetNames?: readonly string[]
+  readonly startedAtMs: number
 }
 
 export function makeHubScopeKey(hubId: string, accountId: string): string {
@@ -383,6 +403,8 @@ let activeWsScope: string | null = null
 let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null
 let wsReconnectAttempt = 0
 let wsManualClosed = false
+let wsHealthListenersBound = false
+const activeRunAbortControllers = new Map<string, AbortController>()
 const refreshLocks = new Map<string, Promise<PairedAccountSession>>()
 let noticeSeq = 1
 
@@ -409,10 +431,17 @@ export interface HubConnectionStoreState {
   readonly activeAccountId: string | null
   readonly scopedData: Record<string, ScopedHubData>
   readonly wsStatus: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'revoked'
+  readonly wsManualDisconnected: boolean
   readonly wsLastRevokeReason: string | null
   readonly syncing: boolean
+  readonly activeBotRunsByConversationId: Record<string, readonly ActiveHubBotRun[]>
   readonly pendingSwitch: PendingSwitchRequest | null
   readonly notice: HubNotice | null
+
+  // Active bot run lifecycle helpers
+  readonly updateConversationActiveRun: (run: ActiveHubBotRun) => void
+  readonly clearConversationActiveRun: (conversationId: string, requestId: string) => void
+  readonly cancelConversationRuns: (conversationId: string) => void
 
   // Helpers
   readonly getActiveScopeKey: () => string | null
@@ -461,6 +490,8 @@ export interface HubConnectionStoreState {
     readonly kind: ConversationKind
     readonly title: string
     readonly botRoutes: readonly BotRouteTuple[]
+    readonly groupMode?: 'auto' | 'manual'
+    readonly maxTurns?: number
   }) => Promise<{ ok: true; conversationId: string } | { ok: false; error: string }>
   readonly sendMessage: (input: {
     readonly conversationId: string
@@ -551,6 +582,67 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     })
   }
 
+  const scheduleDebouncedWsReconnect = (scopeKey: string, delayMs: number) => {
+    if (wsManualClosed) return
+    if (wsReconnectTimer !== null) {
+      clearTimeout(wsReconnectTimer)
+      wsReconnectTimer = null
+    }
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null
+      const st = get()
+      if (
+        wsManualClosed ||
+        st.wsManualDisconnected ||
+        st.wsStatus === 'revoked' ||
+        st.wsStatus === 'connected' ||
+        st.wsStatus === 'connecting' ||
+        st.getActiveScopeKey() !== scopeKey
+      ) {
+        return
+      }
+      void st.connectActiveWs(st.getActiveScopedData()?.activeConversationId ?? undefined)
+    }, delayMs)
+  }
+
+  const maybeAutoReconnectWsAfterAuth = (profileId: string, accountId: string) => {
+    const st = get()
+    if (st.activeProfileId !== profileId || st.activeAccountId !== accountId) return
+    if (wsManualClosed || st.wsManualDisconnected || st.wsStatus === 'revoked') return
+    if (st.wsStatus === 'connected' || st.wsStatus === 'connecting') return
+    const scopeKey = st.getActiveScopeKey()
+    if (!scopeKey) return
+    wsReconnectAttempt = 0
+    set({ wsStatus: 'reconnecting' })
+    scheduleDebouncedWsReconnect(scopeKey, 120)
+  }
+
+  const bindWsHealthListeners = () => {
+    if (wsHealthListenersBound) return
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    wsHealthListenersBound = true
+    const tryHealthReconnect = () => {
+      const st = get()
+      if (wsManualClosed || st.wsManualDisconnected) return
+      if (st.wsStatus === 'connected' || st.wsStatus === 'connecting' || st.wsStatus === 'revoked') {
+        return
+      }
+      const scopeKey = st.getActiveScopeKey()
+      if (!scopeKey) return
+      wsReconnectAttempt = 0
+      set({ wsStatus: 'reconnecting' })
+      scheduleDebouncedWsReconnect(scopeKey, 150)
+    }
+    window.addEventListener('online', tryHealthReconnect)
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          tryHealthReconnect()
+        }
+      })
+    }
+  }
+
   const ensureValidAuth = async (
     profileId: string,
     accountId: string,
@@ -608,6 +700,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 ? p
                 : {
                     ...p,
+                    connectionState: p.connectionState === 'offline' ? 'connected' : p.connectionState,
                     accounts: p.accounts.map((a) =>
                       a.accountId === accountId ? nextSession : a
                     )
@@ -623,6 +716,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
       try {
         currentSession = await pending
+        // Token refresh succeeded — automatically restore WS real-time push if disconnected
+        maybeAutoReconnectWsAfterAuth(profile.id, accountId)
       } catch (err) {
         if (err instanceof HubClientError && (err.status === 401 || err.code === 'DEVICE_REVOKED')) {
           if (profile.hubId) {
@@ -696,6 +791,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const messageId = String(ev.payload['messageId'] ?? ev.eventId)
         const text = String(ev.payload['text'] ?? '')
         const authorKind = ev.payload['authorKind'] === 'bot' ? 'bot' : 'human'
+        const authorDisplayName =
+          typeof ev.payload['authorDisplayName'] === 'string'
+            ? ev.payload['authorDisplayName']
+            : undefined
+        const authorRoute =
+          ev.payload['authorRoute'] && typeof ev.payload['authorRoute'] === 'object'
+            ? (ev.payload['authorRoute'] as BotRouteTuple)
+            : undefined
+        const metadata =
+          ev.payload['metadata'] && typeof ev.payload['metadata'] === 'object'
+            ? (ev.payload['metadata'] as Record<string, unknown>)
+            : undefined
         if (!existingMsgs.some((m) => m.messageId === messageId)) {
           nextMsgs = [
             ...existingMsgs,
@@ -710,10 +817,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   : undefined,
               authorId: ev.actorId,
               authorKind,
+              ...(authorDisplayName ? { authorDisplayName } : {}),
+              ...(authorRoute ? { authorRoute } : {}),
               authorDeviceId: String(ev.payload['authorDeviceId'] ?? ''),
               text,
               version: Number(ev.payload['version'] ?? 1),
               status: 'active',
+              ...(metadata ? { metadata } : {}),
               createdAtMs: ev.occurredAtMs,
               updatedAtMs: ev.occurredAtMs
             }
@@ -723,9 +833,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const messageId = String(ev.payload['messageId'] ?? '')
         const text = String(ev.payload['text'] ?? '')
         const version = Number(ev.payload['version'] ?? 2)
+        const metadata =
+          ev.payload['metadata'] && typeof ev.payload['metadata'] === 'object'
+            ? (ev.payload['metadata'] as Record<string, unknown>)
+            : undefined
         nextMsgs = existingMsgs.map((m) =>
           m.messageId === messageId
-            ? { ...m, text, version, updatedAtMs: ev.occurredAtMs }
+            ? {
+                ...m,
+                text,
+                version,
+                ...(metadata ? { metadata } : {}),
+                updatedAtMs: ev.occurredAtMs
+              }
             : m
         )
       } else if (ev.type === 'message.deleted') {
@@ -761,6 +881,52 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         }
       }
     })
+
+    // Drive real-lifecycle run phase transitions from authentic WS events
+    const activeRuns = get().activeBotRunsByConversationId[frame.conversationId] ?? []
+    if (activeRuns.length > 0) {
+      if (ev.type === 'message.created' || ev.type === 'message.edited') {
+        const meta =
+          ev.payload['metadata'] && typeof ev.payload['metadata'] === 'object'
+            ? (ev.payload['metadata'] as Record<string, unknown>)
+            : undefined
+        const isBotEv =
+          ev.payload['authorKind'] === 'bot' ||
+          Boolean(meta?.['sourceConnectorId']) ||
+          Boolean(meta?.['botId'])
+        if (isBotEv) {
+          const reqId = typeof meta?.['requestId'] === 'string' ? meta['requestId'] : undefined
+          const targetRun = activeRuns.find(
+            (r) => (reqId && r.requestId === reqId) || r.botRouteKey === ev.actorId
+          )
+          if (targetRun) {
+            if (meta?.['completed'] === true) {
+              get().clearConversationActiveRun(frame.conversationId, targetRun.requestId)
+            } else {
+              get().updateConversationActiveRun({ ...targetRun, phase: 'replying' })
+            }
+          }
+        }
+      } else if (ev.type === 'delegation.created') {
+        const targetDisplayName =
+          typeof ev.payload['targetDisplayName'] === 'string'
+            ? ev.payload['targetDisplayName']
+            : undefined
+        const firstRun = activeRuns[0]
+        if (firstRun) {
+          const prevTargets = firstRun.consultingTargetNames ?? []
+          const nextTargets =
+            targetDisplayName && !prevTargets.includes(targetDisplayName)
+              ? [...prevTargets, targetDisplayName]
+              : prevTargets
+          get().updateConversationActiveRun({
+            ...firstRun,
+            phase: 'consulting_friends',
+            ...(nextTargets.length > 0 ? { consultingTargetNames: nextTargets } : {})
+          })
+        }
+      }
+    }
   }
 
   return {
@@ -769,10 +935,62 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     activeAccountId: persisted.activeAccountId ?? null,
     scopedData: persisted.scopedData ?? {},
     wsStatus: 'disconnected',
+    wsManualDisconnected: false,
     wsLastRevokeReason: null,
     syncing: false,
+    activeBotRunsByConversationId: {},
     pendingSwitch: null,
     notice: null,
+
+    updateConversationActiveRun: (run) => {
+      set((state) => {
+        const existing = state.activeBotRunsByConversationId[run.conversationId] ?? []
+        const idx = existing.findIndex((r) => r.requestId === run.requestId)
+        const nextList =
+          idx >= 0
+            ? existing.map((r, i) => (i === idx ? run : r))
+            : [...existing, run]
+        return {
+          activeBotRunsByConversationId: {
+            ...state.activeBotRunsByConversationId,
+            [run.conversationId]: nextList
+          }
+        }
+      })
+    },
+
+    clearConversationActiveRun: (conversationId, requestId) => {
+      activeRunAbortControllers.delete(requestId)
+      set((state) => {
+        const existing = state.activeBotRunsByConversationId[conversationId]
+        if (!existing || existing.length === 0) return state
+        const remaining = existing.filter((r) => r.requestId !== requestId)
+        const nextMap = { ...state.activeBotRunsByConversationId }
+        if (remaining.length === 0) {
+          delete nextMap[conversationId]
+        } else {
+          nextMap[conversationId] = remaining
+        }
+        return { activeBotRunsByConversationId: nextMap }
+      })
+    },
+
+    cancelConversationRuns: (conversationId) => {
+      const existing = get().activeBotRunsByConversationId[conversationId] ?? []
+      for (const run of existing) {
+        const ctrl = activeRunAbortControllers.get(run.requestId)
+        if (ctrl) {
+          ctrl.abort()
+          activeRunAbortControllers.delete(run.requestId)
+        }
+      }
+      set((state) => {
+        if (!state.activeBotRunsByConversationId[conversationId]) return state
+        const nextMap = { ...state.activeBotRunsByConversationId }
+        delete nextMap[conversationId]
+        return { activeBotRunsByConversationId: nextMap }
+      })
+    },
 
     getActiveProfile: () => {
       const { profiles, activeProfileId } = get()
@@ -1367,8 +1585,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     disconnectActive: () => {
       const profileId = get().activeProfileId
       teardownActiveWs(true)
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
       updateAndPersist((st) => ({
         wsStatus: 'disconnected',
+        wsManualDisconnected: true,
+        activeBotRunsByConversationId: {},
         profiles: st.profiles.map((p) =>
           p.id === profileId ? { ...p, connectionState: 'offline', lastError: '用户主动断开连接' } : p
         )
@@ -1380,6 +1602,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const profileId = get().activeProfileId
       const accountId = get().activeAccountId
       if (!profileId || !accountId) return false
+      wsManualClosed = false
+      set({ wsManualDisconnected: false })
       const probe = await get().probeProfile(profileId)
       if (!probe.ok) {
         pushNotice('error', probe.error)
@@ -1409,6 +1633,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (!profileId || !accountId) return false
       try {
         await ensureValidAuth(profileId, accountId, true)
+        maybeAutoReconnectWsAfterAuth(profileId, accountId)
         pushNotice('success', '短期会话令牌已通过 /api/hub/v1/sessions/refresh 完成轮换。')
         return true
       } catch (err) {
@@ -1439,12 +1664,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (activeWsScope === key || get().getActiveScopeKey() === key) {
         teardownActiveWs(true)
       }
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
       updateAndPersist((st) => {
         const nextScoped = { ...st.scopedData }
         delete nextScoped[key]
         return {
           wsStatus: 'revoked',
+          wsManualDisconnected: false,
           wsLastRevokeReason: reason,
+          activeBotRunsByConversationId: {},
           scopedData: nextScoped,
           profiles: st.profiles.map((p) =>
             p.hubId !== hubId
@@ -1591,8 +1820,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const accountId = session.accountId
       const scopeKey = makeHubScopeKey(hubId, accountId)
 
+      bindWsHealthListeners()
       teardownActiveWs(false)
-      set({ wsStatus: 'connecting' })
+      set({ wsStatus: 'connecting', wsManualDisconnected: false })
 
       try {
         const ticketRes = await runAuthed((auth) => issueHubWsTicket(auth))
@@ -1608,7 +1838,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           afterCursor,
           onReady: () => {
             wsReconnectAttempt = 0
-            set({ wsStatus: 'connected' })
+            set({ wsStatus: 'connected', wsManualDisconnected: false })
             updateAndPersist((st) => ({
               profiles: st.profiles.map((p) =>
                 p.id === profile.id && p.connectionState === 'offline'
@@ -1640,35 +1870,45 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             set({ wsStatus: 'reconnecting' })
             const delayMs = Math.min(15_000, 1000 * Math.pow(2, wsReconnectAttempt))
             wsReconnectAttempt += 1
-            wsReconnectTimer = setTimeout(() => {
-              if (!wsManualClosed && get().getActiveScopeKey() === scopeKey) {
-                void get().connectActiveWs(get().getActiveScopedData()?.activeConversationId ?? undefined)
-              }
-            }, delayMs)
+            scheduleDebouncedWsReconnect(scopeKey, delayMs)
           }
         })
       } catch (err) {
-        if (err instanceof HubClientError && err.code === 'NETWORK_ERROR' && !wsManualClosed) {
+        if (wsManualClosed || get().wsStatus === 'revoked') {
+          return
+        }
+        const isRevoked =
+          err instanceof HubClientError &&
+          (err.code === 'DEVICE_REVOKED' || err.status === 403)
+        if (isRevoked) {
+          get().handleSessionRevoked(hubId, accountId, err.code.toLowerCase())
+          return
+        }
+        const isRecoverable =
+          !(err instanceof HubClientError) ||
+          err.code === 'NETWORK_ERROR' ||
+          err.status === 0 ||
+          err.status === 401 ||
+          err.status === 429 ||
+          err.status >= 500
+
+        if (isRecoverable) {
           set({ wsStatus: 'reconnecting' })
           const delayMs = Math.min(15_000, 1000 * Math.pow(2, wsReconnectAttempt))
           wsReconnectAttempt += 1
-          wsReconnectTimer = setTimeout(() => {
-            if (!wsManualClosed && get().getActiveScopeKey() === scopeKey) {
-              void get().connectActiveWs(
-                get().getActiveScopedData()?.activeConversationId ?? undefined
+          scheduleDebouncedWsReconnect(scopeKey, delayMs)
+          if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
+            updateAndPersist((st) => ({
+              profiles: st.profiles.map((p) =>
+                p.id === profile.id
+                  ? { ...p, connectionState: 'offline', lastError: err.friendlyMessage }
+                  : p
               )
-            }
-          }, delayMs)
+            }))
+          }
           return
         }
         set({ wsStatus: 'disconnected' })
-        if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
-          updateAndPersist((st) => ({
-            profiles: st.profiles.map((p) =>
-              p.id === profile.id ? { ...p, connectionState: 'offline', lastError: err.friendlyMessage } : p
-            )
-          }))
-        }
       }
     },
 
@@ -1723,7 +1963,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
-    createConversation: async ({ kind, title, botRoutes }) => {
+    createConversation: async ({ kind, title, botRoutes, groupMode, maxTurns }) => {
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       const scoped = get().getActiveScopedData()
@@ -1753,6 +1993,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           createHubConversation(auth, {
             kind,
             title: cleanTitle,
+            ...(kind === 'group'
+              ? {
+                  groupMode: groupMode ?? 'auto',
+                  maxTurns: clampGroupMaxTurns(maxTurns)
+                }
+              : {}),
             participants: [
               {
                 participantId: session.ownerId,
@@ -1799,16 +2045,37 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         return { ok: true, queued: true }
       }
 
-      // Check if conversation or explicit mentions target an offline desktop local execution node
+      // Resolve target bot routes: DM routes to its bot; Group routes via chips + inline @ + natural language
       const conv = scoped.conversationsById[conversationId]
-      const targetRoutes: BotRouteTuple[] =
-        mentions && mentions.length > 0
-          ? [...mentions]
-          : conv?.kind === 'dm'
-            ? conv.participants
-                .filter((p) => p.kind === 'bot' && p.route)
-                .map((p) => p.route!)
-            : []
+      const groupBotParticipants: GroupRoutingBotParticipant[] = (conv?.participants ?? [])
+        .filter((p) => p.kind === 'bot' && p.route)
+        .map((p) => ({
+          route: p.route!,
+          displayName: p.displayName,
+          accountAlias: p.accountAlias,
+          participantId: p.participantId
+        }))
+
+      let targetRoutes: BotRouteTuple[] = []
+      if (conv?.kind === 'group') {
+        const groupResolution = resolveGroupTurnTargets({
+          text: cleanText,
+          participants: groupBotParticipants,
+          explicitMentions: mentions,
+          mode: conv.groupMode ?? 'auto'
+        })
+        targetRoutes = [...groupResolution.targetRoutes]
+        if (groupResolution.ambiguousNames.length > 0 && targetRoutes.length === 0) {
+          pushNotice(
+            'warning',
+            `检测到同名 Bot（${groupResolution.ambiguousNames.join('、')}），请点击 @ 标签或附带账号名以消歧。`
+          )
+        }
+      } else if (mentions && mentions.length > 0) {
+        targetRoutes = [...mentions]
+      } else if (conv?.kind === 'dm') {
+        targetRoutes = groupBotParticipants.map((p) => p.route)
+      }
 
       const offlineLocalRoutes = targetRoutes.filter((route) => {
         const dirBot = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))
@@ -1897,52 +2164,141 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         })
 
         // Trigger enrolled Hub cloud connector runs (e.g. Gemini / Qwen / Doubao / Hermes / DS-Bot)
-        // for DM bots or explicitly @mentioned group bots without breaking synthetic fixtures.
+        // for DM bots and matched group bots (chips, @mentions, and natural-language targets),
+        // with real lifecycle state tracking and bounded `auto` group relay guardrails.
         const enrolledConnectors = (scoped.connectors ?? []).filter(
           (c) => !c.revoked && c.hasCredential !== false
         )
-        const matchingCloudTargets = targetRoutes
-          .map((route) => ({
-            route,
-            connector: enrolledConnectors.find(
-              (c) =>
-                c.providerId === route.providerId &&
-                c.accountId === route.accountId &&
-                c.botId === route.botId
+        const findConnectorForRoute = (route: BotRouteTuple): HubCloudConnectorView | undefined =>
+          enrolledConnectors.find(
+            (c) =>
+              c.providerId === route.providerId &&
+              c.accountId === route.accountId &&
+              c.botId === route.botId
+          )
+        const resolveBotDisplayName = (route: BotRouteTuple, connector: HubCloudConnectorView): string =>
+          conv?.participants.find((p) => p.route && buildBotRouteKey(p.route) === buildBotRouteKey(route))
+            ?.displayName ??
+          scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))?.displayName ??
+          connector.alias ??
+          route.botId
+
+        const executeTargetWave = async (
+          waveRoutes: readonly BotRouteTuple[],
+          wavePrompt: string,
+          waveMessageId?: string,
+          waveReplyToId?: string
+        ): Promise<Array<{ route: BotRouteTuple; finalText: string }>> => {
+          const targets = waveRoutes
+            .map((route) => ({ route, connector: findConnectorForRoute(route) }))
+            .filter((item): item is { route: BotRouteTuple; connector: HubCloudConnectorView } =>
+              Boolean(item.connector)
             )
-          }))
-          .filter((item): item is { route: BotRouteTuple; connector: HubCloudConnectorView } =>
-            Boolean(item.connector)
+          if (targets.length === 0) return []
+
+          const settled = await Promise.allSettled(
+            targets.map(async ({ route, connector }) => {
+              const reqId = createIdempotencyKey('run')
+              const routeKey = buildBotRouteKey(route)
+              const botDisplayName = resolveBotDisplayName(route, connector)
+              const ctrl = new AbortController()
+              activeRunAbortControllers.set(reqId, ctrl)
+              get().updateConversationActiveRun({
+                requestId: reqId,
+                conversationId,
+                botRouteKey: routeKey,
+                botDisplayName,
+                providerId: route.providerId,
+                phase: 'thinking',
+                startedAtMs: Date.now()
+              })
+              try {
+                const runRes = await runAuthed((auth) =>
+                  executeHubConnectorRun(auth, {
+                    connectorId: connector.connectorId,
+                    providerId: route.providerId,
+                    accountId: route.accountId,
+                    botId: route.botId,
+                    conversationId,
+                    prompt: wavePrompt,
+                    requestId: reqId,
+                    ...(waveMessageId ? { messageId: waveMessageId } : {}),
+                    ...(waveReplyToId ? { replyToMessageId: waveReplyToId } : {})
+                  })
+                )
+                await get().selectConversation(conversationId)
+                return { route, finalText: runRes.finalText ?? '' }
+              } finally {
+                get().clearConversationActiveRun(conversationId, reqId)
+              }
+            })
           )
 
-        if (matchingCloudTargets.length > 0) {
-          void Promise.allSettled(
-            matchingCloudTargets.map(({ route, connector }) =>
-              runAuthed((auth) =>
-                executeHubConnectorRun(auth, {
-                  connectorId: connector.connectorId,
-                  providerId: route.providerId,
-                  accountId: route.accountId,
-                  botId: route.botId,
-                  conversationId,
-                  prompt: cleanText
-                })
-              ).then(async () => {
-                await get().selectConversation(conversationId)
-              })
+          const completed: Array<{ route: BotRouteTuple; finalText: string }> = []
+          for (const res of settled) {
+            if (res.status === 'fulfilled') {
+              completed.push(res.value)
+            } else {
+              const err = res.reason
+              const msg =
+                err instanceof HubClientError
+                  ? err.friendlyMessage
+                  : '云端连接器执行失败，请检查配置或重试'
+              pushNotice('error', msg)
+            }
+          }
+          return completed
+        }
+
+        const initialMatchingTargets = targetRoutes.filter((r) => Boolean(findConnectorForRoute(r)))
+        if (initialMatchingTargets.length > 0) {
+          void (async () => {
+            const firstWave = await executeTargetWave(
+              initialMatchingTargets,
+              cleanText,
+              posted.data.messageId,
+              replyToMessageId
             )
-          ).then((results) => {
-            for (const res of results) {
-              if (res.status === 'rejected') {
-                const err = res.reason
-                const msg =
-                  err instanceof HubClientError
-                    ? err.friendlyMessage
-                    : '云端连接器执行失败，请检查配置或重试'
-                pushNotice('error', msg)
+
+            // Bounded autonomous group relay (`auto` mode only, capped by `maxTurns` + `[FINAL]` + anti-self-loop)
+            if (conv?.kind === 'group' && (conv.groupMode ?? 'auto') === 'auto' && firstWave.length > 0) {
+              const maxTurns = clampGroupMaxTurns(conv.maxTurns)
+              let turnsUsed = firstWave.length
+              let pendingReplies = firstWave
+
+              while (pendingReplies.length > 0 && turnsUsed < maxTurns) {
+                const nextWaveRoutes: BotRouteTuple[] = []
+                const nextPrompts: string[] = []
+                const roundDedup = new Set<string>()
+
+                for (const item of pendingReplies) {
+                  const relay = resolveAutonomousGroupRelay({
+                    replyText: item.finalText,
+                    senderRoute: item.route,
+                    participants: groupBotParticipants,
+                    mode: conv.groupMode ?? 'auto',
+                    maxTurns,
+                    turnsUsed,
+                    alreadyTriggeredRouteKeys: roundDedup
+                  })
+                  if (!relay.shouldRelay) continue
+                  for (const nextRoute of relay.targetRoutes) {
+                    const rk = buildBotRouteKey(nextRoute)
+                    if (roundDedup.has(rk)) continue
+                    if (turnsUsed + nextWaveRoutes.length >= maxTurns) break
+                    roundDedup.add(rk)
+                    nextWaveRoutes.push(nextRoute)
+                  }
+                  nextPrompts.push(item.finalText)
+                }
+
+                if (nextWaveRoutes.length === 0) break
+                const relayPrompt = nextPrompts.join('\n\n')
+                turnsUsed += nextWaveRoutes.length
+                pendingReplies = await executeTargetWave(nextWaveRoutes, relayPrompt)
               }
             }
-          })
+          })()
         }
         return { ok: true }
       } catch (err) {

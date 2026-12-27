@@ -199,6 +199,8 @@ export interface HubConversationView {
   readonly updatedAtMs: number
   readonly latestSeq: number
   readonly pinned?: boolean
+  readonly groupMode?: 'auto' | 'manual'
+  readonly maxTurns?: number
   readonly participants: readonly HubParticipantView[]
 }
 
@@ -212,10 +214,13 @@ export interface HubMessageView {
   readonly replyToMessageId?: string
   readonly authorId: string
   readonly authorKind: 'human' | 'bot'
+  readonly authorDisplayName?: string
+  readonly authorRoute?: BotRouteTuple
   readonly authorDeviceId: string
   readonly text: string
   readonly version: number
   readonly status: 'active' | 'deleted'
+  readonly metadata?: Record<string, unknown>
   readonly createdAtMs: number
   readonly updatedAtMs: number
   readonly deletedAtMs?: number
@@ -962,6 +967,8 @@ export async function createHubConversation(
       readonly accountAlias?: string
       readonly route?: BotRouteTuple
     }>
+    readonly groupMode?: 'auto' | 'manual'
+    readonly maxTurns?: number
     readonly idempotencyKey?: string
   }
 ): Promise<{ data: HubConversationView; deduplicated: boolean }> {
@@ -1882,6 +1889,8 @@ export async function executeHubConnectorRun(
     readonly conversationId: string
     readonly prompt: string
     readonly requestId?: string
+    readonly messageId?: string
+    readonly replyToMessageId?: string
     readonly isolatedRun?: boolean
   }
 ): Promise<HubConnectorRunResult> {

@@ -35,6 +35,7 @@ import {
 } from '@shared/richMessage'
 import { ContextInspectorDrawer } from '@/components/hub/ContextInspectorDrawer'
 import type { BotContextInspection } from '@/components/hub/types'
+import { MarkdownText } from '@/components/chat/MarkdownText'
 import { LongMessageInlineView } from '@/components/rich/LongMessageInlineView'
 import { RichMessageCard } from '@/components/rich/RichMessageCard'
 import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
@@ -49,8 +50,11 @@ import {
 } from '@/lib/hubMessageParser'
 import { getOfficialHttpsUrl, isKnownPlatformId } from '@/lib/platformCapabilities'
 import { shortcutLabel } from '@/lib/shortcuts'
-import type { HubDelegationView } from '@/services/hubClient'
-import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import type { HubDelegationView, HubMessageView } from '@/services/hubClient'
+import {
+  useHubConnectionStore,
+  type ActiveHubBotRun
+} from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import {
   getEffectiveHubConversationTitle,
@@ -85,6 +89,45 @@ export function getLunaChatDraft(scopeDraftKey: string): string {
 const COMPACT_MAX_TEXTAREA_PX = 168
 const EXPANDED_MAX_TEXTAREA_PX = 340
 const DEFAULT_MIN_TEXTAREA_PX = 38
+const EMPTY_ACTIVE_RUNS: readonly ActiveHubBotRun[] = []
+
+function formatActiveRunPhaseText(run: ActiveHubBotRun): string {
+  if (run.phase === 'consulting_friends') {
+    const names = run.consultingTargetNames?.filter(Boolean) ?? []
+    return names.length > 0 ? `正在咨询 ${names.join('、')}…` : '正在咨询好友…'
+  }
+  if (run.phase === 'replying') return '回复中…'
+  return '思考中…'
+}
+
+function isLegacyOrAuthorBotMessage(msg: HubMessageView): boolean {
+  if (msg.authorKind === 'bot') return true
+  if (msg.authorRoute) return true
+  const meta = msg.metadata
+  if (!meta) return false
+  if (typeof meta['sourceConnectorId'] === 'string' && meta['sourceConnectorId'].trim().length > 0) {
+    return true
+  }
+  if (typeof meta['botId'] === 'string' && meta['botId'].trim().length > 0) {
+    return true
+  }
+  const kind = meta['kind']
+  return (
+    kind === 'delegation_result' ||
+    kind === 'friend_dm_reply' ||
+    kind === 'parallel_delegation_batch'
+  )
+}
+
+function RunningDotsIndicator({ className }: { className?: string }) {
+  return (
+    <span className={cn('inline-flex items-center gap-0.5', className)} aria-hidden="true">
+      <span className="size-1 rounded-full bg-current animate-bounce motion-reduce:animate-none [animation-delay:0ms]" />
+      <span className="size-1 rounded-full bg-current animate-bounce motion-reduce:animate-none [animation-delay:140ms]" />
+      <span className="size-1 rounded-full bg-current animate-bounce motion-reduce:animate-none [animation-delay:280ms]" />
+    </span>
+  )
+}
 
 function formatTime(ms: number): string {
   const d = new Date(ms)
@@ -135,7 +178,9 @@ export function LunaChatPane({
   const session = useHubConnectionStore((s) => s.getActiveSession())
   const scoped = useHubConnectionStore((s) => s.getActiveScopedData())
   const wsStatus = useHubConnectionStore((s) => s.wsStatus)
+  const wsManualDisconnected = useHubConnectionStore((s) => s.wsManualDisconnected)
   const syncing = useHubConnectionStore((s) => s.syncing)
+  const activeBotRunsByConversationId = useHubConnectionStore((s) => s.activeBotRunsByConversationId)
 
   const sendMessage = useHubConnectionStore((s) => s.sendMessage)
   const editMessage = useHubConnectionStore((s) => s.editMessage)
@@ -303,10 +348,29 @@ export function LunaChatPane({
     if (conversationDelegations.length === 0 || visibleTimeline.length === 0) return null
     for (let i = visibleTimeline.length - 1; i >= 0; i--) {
       const m = visibleTimeline[i]!.msg
-      if (m.authorKind === 'bot' && m.status !== 'deleted') return m.messageId
+      if (isLegacyOrAuthorBotMessage(m) && m.status !== 'deleted') return m.messageId
     }
     return visibleTimeline[visibleTimeline.length - 1]!.msg.messageId
   }, [conversationDelegations.length, visibleTimeline])
+
+  const activeRuns = activeConvId
+    ? (activeBotRunsByConversationId[activeConvId] ?? EMPTY_ACTIVE_RUNS)
+    : EMPTY_ACTIVE_RUNS
+  const primaryActiveRun = activeRuns[0] ?? null
+
+  const syncStatusMeta = useMemo((): { text: string; tone: 'attention' | 'error' | 'muted' } | null => {
+    if (wsStatus === 'connected') return null
+    if (wsStatus === 'revoked' || profile?.connectionState === 'revoked') {
+      return { text: '授权已撤销', tone: 'error' }
+    }
+    if (wsManualDisconnected) {
+      return { text: '同步已暂停', tone: 'muted' }
+    }
+    if (profile?.connectionState === 'offline') {
+      return { text: '离线模式', tone: 'attention' }
+    }
+    return { text: '重连实时推送中 · HTTP 可用', tone: 'attention' }
+  }, [wsStatus, wsManualDisconnected, profile?.connectionState])
 
   if (!profile || !session || !scoped || !activeConvId) {
     return (
@@ -574,12 +638,19 @@ export function LunaChatPane({
                 emoji=""
                 seed={primaryBotParticipant?.route ? buildBotRouteKey(primaryBotParticipant.route) : activeConvId}
                 platformId={primaryPlatformId}
+                isWorking={activeRuns.length > 0}
                 followPointer
                 size="xs"
                 ringClassName="ring-main"
               />
             ) : (
-              <span className="grid size-6 shrink-0 place-items-center rounded-full bg-accent-600 text-white" aria-hidden>
+              <span
+                className={cn(
+                  'grid size-6 shrink-0 place-items-center rounded-full bg-accent-600 text-white',
+                  activeRuns.length > 0 && 'ring-2 ring-accent-500/40 animate-pulse motion-reduce:animate-none'
+                )}
+                aria-hidden
+              >
                 <Users className="size-3.5" />
               </span>
             )}
@@ -593,7 +664,21 @@ export function LunaChatPane({
                 </h2>
               </span>
               <span className="-mt-0.5 flex max-w-full min-w-0 items-center gap-1.5 truncate text-[10.5px] leading-[13px] text-ink-muted">
-                {convKind === 'group' ? (
+                {primaryActiveRun ? (
+                  <span
+                    data-testid="luna-header-run-status"
+                    className="inline-flex items-center gap-1 truncate font-medium text-accent-600"
+                  >
+                    <span className="truncate">
+                      {convKind === 'group' && activeRuns.length > 1
+                        ? `${activeRuns.length} 位 Bot ${formatActiveRunPhaseText(primaryActiveRun)}`
+                        : convKind === 'group'
+                          ? `${primaryActiveRun.botDisplayName} ${formatActiveRunPhaseText(primaryActiveRun)}`
+                          : formatActiveRunPhaseText(primaryActiveRun)}
+                    </span>
+                    <RunningDotsIndicator />
+                  </span>
+                ) : convKind === 'group' ? (
                   <span className="truncate">{participantCount || 2} 位成员</span>
                 ) : (
                   primaryAvailability && (
@@ -605,11 +690,21 @@ export function LunaChatPane({
                     />
                   )
                 )}
-                {wsStatus !== 'connected' && (
+                {syncStatusMeta && (
                   <>
                     <span aria-hidden>·</span>
-                    <span className="shrink-0 font-medium text-status-attention-ink">
-                      {wsStatus === 'reconnecting' ? '重连中…' : '同步已暂停'}
+                    <span
+                      data-testid="luna-header-sync-status"
+                      className={cn(
+                        'shrink-0 font-medium',
+                        syncStatusMeta.tone === 'error'
+                          ? 'text-status-error-ink'
+                          : syncStatusMeta.tone === 'muted'
+                            ? 'text-ink-muted'
+                            : 'text-status-attention-ink'
+                      )}
+                    >
+                      {syncStatusMeta.text}
                     </span>
                   </>
                 )}
@@ -846,9 +941,76 @@ export function LunaChatPane({
           </div>
         ) : (
           visibleTimeline.map(({ msg, parsed }) => {
-            const isOwn = msg.authorId === session.ownerId && msg.authorKind === 'human'
-            const participant = activeConv?.participants.find((p) => p.participantId === msg.authorId)
-            const authorLabel = participant?.displayName ?? msg.authorId
+            const isBotMessage = isLegacyOrAuthorBotMessage(msg)
+            const isOwn = !isBotMessage && msg.authorId === session.ownerId && msg.authorKind === 'human'
+            const metaBotId =
+              typeof msg.metadata?.['botId'] === 'string'
+                ? msg.metadata['botId']
+                : typeof msg.metadata?.['targetBotId'] === 'string'
+                  ? msg.metadata['targetBotId']
+                  : undefined
+            const metaProviderId =
+              typeof msg.metadata?.['providerId'] === 'string'
+                ? msg.metadata['providerId']
+                : typeof msg.metadata?.['targetProviderId'] === 'string'
+                  ? msg.metadata['targetProviderId']
+                  : undefined
+            const msgRoute = msg.authorRoute
+            const participant = isBotMessage
+              ? activeConv?.participants.find(
+                  (p) =>
+                    p.kind === 'bot' &&
+                    (p.participantId === msg.authorId ||
+                      (msgRoute && p.route && buildBotRouteKey(p.route) === buildBotRouteKey(msgRoute)) ||
+                      (metaBotId && p.route?.botId === metaBotId))
+                )
+              : activeConv?.participants.find((p) => p.participantId === msg.authorId)
+            const dirBot = isBotMessage
+              ? scoped.bots.find(
+                  (b) =>
+                    (msgRoute && buildBotRouteKey(b.route) === buildBotRouteKey(msgRoute)) ||
+                    buildBotRouteKey(b.route) === msg.authorId ||
+                    (metaBotId && b.route.botId === metaBotId)
+                )
+              : undefined
+            const connectorMatch =
+              isBotMessage && typeof msg.metadata?.['sourceConnectorId'] === 'string'
+                ? scoped.connectors?.find((c) => c.connectorId === msg.metadata?.['sourceConnectorId'])
+                : undefined
+            const resolvedBotPlatform: PlatformId = isKnownPlatformId(msgRoute?.providerId)
+              ? msgRoute.providerId
+              : isKnownPlatformId(metaProviderId)
+                ? metaProviderId
+                : isKnownPlatformId(participant?.route?.providerId)
+                  ? participant.route.providerId
+                  : isKnownPlatformId(participant?.platformId)
+                    ? participant.platformId
+                    : isKnownPlatformId(dirBot?.providerId)
+                      ? dirBot.providerId
+                      : primaryPlatformId
+            const authorLabel = isBotMessage
+              ? msg.authorDisplayName ??
+                participant?.displayName ??
+                dirBot?.displayName ??
+                connectorMatch?.alias ??
+                primaryBotParticipant?.displayName ??
+                msg.authorId
+              : participant?.displayName ?? msg.authorId
+            const botAccountBadge = isBotMessage
+              ? [
+                  platformDisplayName(resolvedBotPlatform),
+                  participant?.accountAlias ?? dirBot?.accountAlias ?? msgRoute?.accountId
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              : null
+            const botSeed = msgRoute
+              ? buildBotRouteKey(msgRoute)
+              : dirBot
+                ? buildBotRouteKey(dirBot.route)
+                : participant?.route
+                  ? buildBotRouteKey(participant.route)
+                  : metaBotId ?? msg.authorId
             const showInlineCollabAfterThis = msg.messageId === collabAnchorMessageId
 
             if (msg.status === 'deleted') {
@@ -971,100 +1133,170 @@ export function LunaChatPane({
               <div
                 key={msg.messageId}
                 data-testid={`msg-${msg.messageId}`}
+                data-author-kind={isBotMessage ? 'bot' : 'human'}
                 className={cn(
-                  'group flex flex-col gap-1',
-                  isOwn ? 'items-end' : 'items-start'
+                  'group flex gap-2.5',
+                  isOwn ? 'flex-col items-end gap-1' : 'items-start'
                 )}
               >
-                <div className="flex items-center gap-1.5 px-1 text-[11px] text-ink-muted">
-                  <span className="font-medium text-ink-secondary">{authorLabel}</span>
-                  {participant?.accountAlias && convKind === 'group' && (
-                    <span>· {participant.accountAlias}</span>
-                  )}
-                  <span className="tabular-nums">{formatTime(msg.createdAtMs)}</span>
-                  {msg.version > 1 && <span>· 已编辑</span>}
-                </div>
-
-                <div
-                  data-testid={isOwn ? 'msg-bubble-user' : 'msg-bubble-bot'}
-                  className={cn(
-                    'max-w-[85%] rounded-2xl px-3.5 py-2.5 text-[13.5px] leading-relaxed shadow-soft sm:max-w-[74%]',
-                    isOwn
-                      ? 'rounded-tr-sm border border-line/60 bg-[#f2f3f5] text-ink dark:border-white/10 dark:bg-[#2a2d35]'
-                      : 'rounded-tl-sm border border-line bg-surface text-ink'
-                  )}
-                >
-                  {quotedMsg && (
-                    <div
-                      className={cn(
-                        'mb-2 rounded-lg px-2.5 py-1 text-[11.5px]',
-                        isOwn
-                          ? 'bg-black/[0.05] text-ink-secondary dark:bg-white/[0.08]'
-                          : 'bg-sunken text-ink-secondary'
-                      )}
-                    >
-                      引用：{quotedMsg.text.slice(0, 72)}
-                    </div>
-                  )}
-                  <p className="whitespace-pre-wrap break-words">{msg.text}</p>
-                </div>
-
-                <div className="flex items-center gap-1 px-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setReplyTarget({ messageId: msg.messageId, preview: msg.text.slice(0, 72) })
-                    }
-                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
-                  >
-                    <CornerUpLeft className="size-3" aria-hidden />
-                    回复
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(msg.messageId, msg.text)}
-                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
-                  >
-                    {copiedId === msg.messageId ? (
-                      <Check className="size-3 text-ink" aria-hidden />
-                    ) : (
-                      <Copy className="size-3" aria-hidden />
+                {!isOwn && isBotMessage && (
+                  <div className="shrink-0 pt-0.5" data-testid="msg-bot-avatar">
+                    <BotAvatar
+                      emoji=""
+                      seed={botSeed}
+                      platformId={resolvedBotPlatform}
+                      size="xs"
+                      ringClassName="ring-main"
+                    />
+                  </div>
+                )}
+                <div className={cn('flex min-w-0 flex-1 flex-col gap-1', isOwn ? 'items-end' : 'items-start')}>
+                  <div className="flex flex-wrap items-center gap-1.5 px-1 text-[11px] text-ink-muted">
+                    <span className="font-medium text-ink-secondary" data-testid="msg-author-name">
+                      {authorLabel}
+                    </span>
+                    {isBotMessage && botAccountBadge && (
+                      <span
+                        data-testid="msg-bot-identity-tag"
+                        className="rounded-full bg-sunken px-1.5 py-0.2 text-[10px] text-ink-muted"
+                      >
+                        {botAccountBadge}
+                      </span>
                     )}
-                    {copiedId === msg.messageId ? '已复制' : '复制'}
-                  </button>
-                  {isOwn && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingMsg({ messageId: msg.messageId, version: msg.version })
-                          setDraftState(msg.text)
-                        }}
-                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
-                      >
-                        <Edit3 className="size-3" aria-hidden />
-                        编辑
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void deleteMessage(activeConvId, msg.messageId)}
-                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-status-error/10 hover:text-status-error-ink"
-                      >
-                        <Trash2 className="size-3" aria-hidden />
-                        撤回
-                      </button>
-                    </>
-                  )}
-                </div>
+                    {!isBotMessage && participant?.accountAlias && convKind === 'group' && (
+                      <span>· {participant.accountAlias}</span>
+                    )}
+                    <span className="tabular-nums">{formatTime(msg.createdAtMs)}</span>
+                    {msg.version > 1 && <span>· 已编辑</span>}
+                  </div>
 
-                <ParallelDelegationInlineSlot
-                  conversationId={activeConvId}
-                  messageId={msg.messageId}
-                />
-                {showInlineCollabAfterThis && renderInlineCollabLine()}
+                  <div
+                    data-testid={isOwn ? 'msg-bubble-user' : 'msg-bubble-bot'}
+                    className={cn(
+                      'max-w-[85%] rounded-2xl px-3.5 py-2.5 text-[13.5px] leading-relaxed shadow-soft sm:max-w-[74%]',
+                      isOwn
+                        ? 'rounded-tr-sm border border-line/60 bg-[#f2f3f5] text-ink dark:border-white/10 dark:bg-[#2a2d35]'
+                        : 'rounded-tl-sm border border-line bg-surface text-ink'
+                    )}
+                  >
+                    {quotedMsg && (
+                      <div
+                        className={cn(
+                          'mb-2 rounded-lg px-2.5 py-1 text-[11.5px]',
+                          isOwn
+                            ? 'bg-black/[0.05] text-ink-secondary dark:bg-white/[0.08]'
+                            : 'bg-sunken text-ink-secondary'
+                        )}
+                      >
+                        引用：{quotedMsg.text.slice(0, 72)}
+                      </div>
+                    )}
+                    {isBotMessage ? (
+                      <MarkdownText text={msg.text} />
+                    ) : (
+                      <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1 px-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReplyTarget({ messageId: msg.messageId, preview: msg.text.slice(0, 72) })
+                      }
+                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
+                    >
+                      <CornerUpLeft className="size-3" aria-hidden />
+                      回复
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(msg.messageId, msg.text)}
+                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
+                    >
+                      {copiedId === msg.messageId ? (
+                        <Check className="size-3 text-ink" aria-hidden />
+                      ) : (
+                        <Copy className="size-3" aria-hidden />
+                      )}
+                      {copiedId === msg.messageId ? '已复制' : '复制'}
+                    </button>
+                    {isOwn && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingMsg({ messageId: msg.messageId, version: msg.version })
+                            setDraftState(msg.text)
+                          }}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
+                        >
+                          <Edit3 className="size-3" aria-hidden />
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void deleteMessage(activeConvId, msg.messageId)}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-status-error/10 hover:text-status-error-ink"
+                        >
+                          <Trash2 className="size-3" aria-hidden />
+                          撤回
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  <ParallelDelegationInlineSlot
+                    conversationId={activeConvId}
+                    messageId={msg.messageId}
+                  />
+                  {showInlineCollabAfterThis && renderInlineCollabLine()}
+                </div>
               </div>
             )
           })
+        )}
+        {activeRuns.length > 0 && (
+          <div
+            data-testid="timeline-active-runs"
+            role="status"
+            aria-live="polite"
+            className="space-y-2 pt-1"
+          >
+            {activeRuns.map((run) => {
+              const runPlatformId: PlatformId = isKnownPlatformId(run.providerId)
+                ? run.providerId
+                : primaryPlatformId
+              return (
+                <div
+                  key={run.requestId}
+                  data-testid={`timeline-run-${run.requestId}`}
+                  data-run-phase={run.phase}
+                  className="flex items-start gap-2.5"
+                >
+                  <div className="shrink-0 pt-0.5">
+                    <BotAvatar
+                      emoji=""
+                      seed={run.botRouteKey}
+                      platformId={runPlatformId}
+                      isWorking
+                      size="xs"
+                      ringClassName="ring-main"
+                    />
+                  </div>
+                  <div className="flex flex-col items-start gap-1">
+                    <span className="px-1 text-[11px] font-medium text-ink-secondary">
+                      {run.botDisplayName}
+                    </span>
+                    <div className="inline-flex items-center gap-2 rounded-2xl rounded-tl-sm border border-line bg-surface px-3.5 py-2 text-[12.5px] text-ink-secondary shadow-soft">
+                      <span>{formatActiveRunPhaseText(run)}</span>
+                      <RunningDotsIndicator className="text-accent-600" />
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
         )}
         {visibleTimeline.length > 0 && (
           <ParallelDelegationInlineSlot

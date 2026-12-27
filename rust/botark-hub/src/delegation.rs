@@ -7,7 +7,7 @@ use crate::connectors::{
 use crate::crypto::{now_ms, random_hex, sha256_hex};
 use crate::error::{HubError, HubResult};
 use crate::hub_state::{HubEngine, DEFAULT_DESKTOP_NODE_TTL_MS};
-use crate::models::{BotRouteTuple, DelegationTraceHop, RequestContext};
+use crate::models::{BotRouteTuple, DelegationTraceHop, InternalBotAuthor, RequestContext};
 use crate::security::redact_secrets_in_text;
 use http::StatusCode;
 use regex::Regex;
@@ -251,6 +251,22 @@ pub struct AutonomousFriendDmInput {
     pub default_timeout_ms: Option<u64>,
     pub max_retries: Option<usize>,
     pub post_raw_batch_summary_message: Option<bool>,
+    #[serde(default)]
+    pub trigger_mode_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DistilledFriendConsultationPrompt {
+    pub core_question: String,
+    pub prompt_for_friend: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuredFriendDmDirective {
+    pub targets: Vec<String>,
+    pub question: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -902,24 +918,29 @@ impl DelegationEngine {
             "completed",
         )?;
 
-        // Write traceable result back to origin conversation
-        let (reply_msg, _, _) = hub.post_message(
+        // Write traceable result back to origin conversation with server-internal Bot quadruple
+        let target_bot_author = InternalBotAuthor {
+            author_id: target_key.clone(),
+            author_display_name: attribution_name.clone(),
+            author_route: input.target_route.clone(),
+        };
+        let (reply_msg, _, _) = hub.post_bot_message(
             ctx,
             &input.source_conversation_id,
             &format!("[Delegation · {}] {}", attribution_name, output_text),
-            None,
-            None,
-            None,
-            None,
-            None,
             Some(&json!({
                 "kind": "delegation_result",
                 "delegationId": delegation.delegation_id,
                 "requestId": request_id,
                 "correlationId": correlation_id,
-                "auditId": audit_id
+                "targetProviderId": input.target_route.provider_id,
+                "targetAccountId": input.target_route.account_id,
+                "targetBotId": input.target_route.bot_id,
+                "auditId": audit_id,
+                "status": "completed"
             })),
             None,
+            &target_bot_author,
         )?;
 
         let result_json = json!({
@@ -1715,19 +1736,19 @@ impl DelegationEngine {
                             )
                             .ok()
                             .map(|(m, _, _)| m.message_id);
+                        let reply_bot_author = InternalBotAuthor {
+                            author_id: task.target_route_key.clone(),
+                            author_display_name: task.target_display_name.clone(),
+                            author_route: task.target_route.clone(),
+                        };
                         let inbound_id = hub
-                            .post_message(
+                            .post_bot_message(
                                 ctx,
                                 &delg.delegation_conversation_id,
                                 &format!(
                                     "[{} · {}] {}",
                                     task.target_display_name, task.target_account_alias, reply
                                 ),
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
                                 Some(&json!({
                                     "kind": "friend_dm_reply",
                                     "batchId": task.batch_id,
@@ -1736,6 +1757,7 @@ impl DelegationEngine {
                                     "targetRouteKey": task.target_route_key
                                 })),
                                 None,
+                                &reply_bot_author,
                             )
                             .ok()
                             .map(|(m, _, _)| m.message_id);
@@ -1803,21 +1825,27 @@ impl DelegationEngine {
                 ));
             }
         }
-        hub.post_message(
+        let caller_bot_author = InternalBotAuthor {
+            author_id: snap.caller_route.route_key(),
+            author_display_name: snap
+                .caller_display_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| snap.caller_route.bot_id.clone()),
+            author_route: snap.caller_route.clone(),
+        };
+        hub.post_bot_message(
             ctx,
             &snap.source_conversation_id,
             &lines.join("\n"),
-            None,
-            None,
-            None,
-            None,
-            None,
             Some(&json!({
-                "kind": "parallel_delegation_summary",
+                "kind": "parallel_delegation_batch",
                 "batchId": snap.batch_id,
+                "correlationId": snap.correlation_id,
                 "status": snap.status
             })),
             None,
+            &caller_bot_author,
         )
         .ok()
         .map(|(m, _, _)| m.message_id)
@@ -2061,39 +2089,67 @@ impl DelegationEngine {
             .unwrap_or_default();
 
         let (matched_routes, ambiguous_names, trigger_mode) =
-            detect_autonomous_friend_targets(trimmed, &discovered_friends);
+            detect_autonomous_friend_targets_with_opts(
+                trimmed,
+                &discovered_friends,
+                input.caller_display_name.as_deref(),
+                Some(&input.caller_route.bot_id),
+            );
+
+        let caller_label = input
+            .caller_display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&input.caller_route.bot_id);
+        let display_by_key: HashMap<String, String> = discovered_friends
+            .iter()
+            .filter_map(|f| {
+                let rk = f["routeKey"].as_str()?;
+                let dn = f["displayName"].as_str().unwrap_or("").trim();
+                if dn.is_empty() {
+                    None
+                } else {
+                    Some((rk.to_string(), dn.to_string()))
+                }
+            })
+            .collect();
 
         let mut target_inputs = Vec::new();
         let mut seen_keys = HashSet::new();
 
-        for r in &matched_routes {
+        let mut push_target = |r: &BotRouteTuple| {
             let key = r.route_key();
-            if seen_keys.insert(key) {
-                target_inputs.push(ParallelTargetInput {
-                    task_id: Some(format!("fdm_{}_{}", r.provider_id, r.bot_id)),
-                    target_route: r.clone(),
-                    instruction: None,
-                    timeout_ms: None,
-                    approval_id: None,
-                    idempotency_key: None,
-                    allow_primary_thread_pollution: Some(false),
-                });
+            if !seen_keys.insert(key.clone()) {
+                return;
             }
+            let target_display = display_by_key
+                .get(&key)
+                .map(String::as_str)
+                .unwrap_or(&r.bot_id);
+            let distilled = distill_friend_consultation_prompt(
+                trimmed,
+                caller_label,
+                target_display,
+                Some(r),
+            );
+            target_inputs.push(ParallelTargetInput {
+                task_id: Some(format!("fdm_{}_{}", r.provider_id, r.bot_id)),
+                target_route: r.clone(),
+                instruction: Some(distilled.prompt_for_friend),
+                timeout_ms: None,
+                approval_id: None,
+                idempotency_key: None,
+                allow_primary_thread_pollution: Some(false),
+            });
+        };
+
+        for r in &matched_routes {
+            push_target(r);
         }
         if let Some(ref explicit) = input.explicit_target_routes {
             for r in explicit {
-                let key = r.route_key();
-                if seen_keys.insert(key) {
-                    target_inputs.push(ParallelTargetInput {
-                        task_id: Some(format!("fdm_{}_{}", r.provider_id, r.bot_id)),
-                        target_route: r.clone(),
-                        instruction: None,
-                        timeout_ms: None,
-                        approval_id: None,
-                        idempotency_key: None,
-                        allow_primary_thread_pollution: Some(false),
-                    });
-                }
+                push_target(r);
             }
         }
 
@@ -2119,6 +2175,11 @@ impl DelegationEngine {
             ));
         }
 
+        let fallback_instruction = target_inputs
+            .first()
+            .and_then(|t| t.instruction.clone())
+            .unwrap_or_else(|| trimmed.to_string());
+
         let batch = self
             .delegate_parallel_with_opts(
                 hub,
@@ -2130,7 +2191,7 @@ impl DelegationEngine {
                     caller_display_name: input.caller_display_name.clone(),
                     batch_id: None,
                     correlation_id: None,
-                    instruction: trimmed.to_string(),
+                    instruction: fallback_instruction,
                     user_intent: Some(trimmed.to_string()),
                     targets: target_inputs,
                     excerpts: None,
@@ -2232,11 +2293,13 @@ impl DelegationEngine {
             framed_lines.join("\n")
         );
 
-        let effective_mode = if matched_routes.is_empty() {
-            "explicit_mention".to_string()
-        } else {
-            trigger_mode
-        };
+        let effective_mode = input.trigger_mode_override.unwrap_or_else(|| {
+            if matched_routes.is_empty() {
+                "explicit_mention".to_string()
+            } else {
+                trigger_mode
+            }
+        });
 
         Ok(AutonomousFriendDmResult {
             triggered: true,
@@ -2250,11 +2313,52 @@ impl DelegationEngine {
     }
 }
 
+const GENERIC_NON_DISTINGUISHING_TOKENS: &[&str] = &[
+    "bot",
+    "ai",
+    "chat",
+    "assistant",
+    "agent",
+    "model",
+    "pro",
+    "flash",
+    "lite",
+    "low",
+    "high",
+    "medium",
+    "plus",
+    "max",
+    "mini",
+    "web",
+    "api",
+    "cloud",
+    "hub",
+    "main",
+    "default",
+    "test",
+    "demo",
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "this",
+    "that",
+];
+
+fn is_generic_non_distinguishing_token(token: &str) -> bool {
+    GENERIC_NON_DISTINGUISHING_TOKENS.contains(&token)
+}
+
+fn is_common_english_single_letter(token: &str) -> bool {
+    matches!(token, "a" | "i")
+}
+
 fn natural_consult_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:问一下|问问|问下|咨询|请教|找.{0,24}(?:问|聊|看|评估|对比|分析|确认)|让.{0,24}(?:比较|对比|看看|评估|分析|回答|给意见|给建议)|联系.{0,20}(?:问|确认)|帮我(?:问|找|联系|拉)|ask\b|consult\b|check\s+with\b|ping\b|compare\s+with\b|message\b|get\s+.{0,24}opinion)",
+            r"(?i)(?:问一下|问问|问下|咨询|请教|私聊|私信|转问|转告|发消息给|发个消息给|给.{0,24}发(?:消息|私信)|向.{0,24}(?:问|确认|核验|核实|求证|请教)|找.{0,24}(?:问|聊|看|评估|对比|分析|确认|核验|核实|算|查|帮忙)|让.{0,24}(?:比较|对比|看看|评估|分析|回答|给意见|给建议|确认|核验|核实|帮|算|查)|联系.{0,20}(?:问|确认|核验|聊)|帮我(?:问|找|联系|拉|私聊|私信|转问)|ask\b|consult\b|check\s+with\b|ping\b|compare\s+with\b|\bdm\b|message\b|reach\s+out\s+to\b|forward\s+to\b|get\s+.{0,24}opinion)",
         )
         .expect("valid natural consult regex")
     })
@@ -2263,13 +2367,35 @@ fn natural_consult_re() -> &'static Regex {
 fn at_mention_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"@([\p{L}\p{N}_.-]+(?:\s+[\p{L}\p{N}_.-]+)?)")
+        Regex::new(r"@([\p{L}\p{N}_.-]+(?:\s+[\p{L}\p{N}_.-]+){0,2})")
             .expect("valid at mention regex")
     })
 }
 
+fn normalize_friend_name(value: &str) -> String {
+    let mut cleaned = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】' | '{' | '}' | '<' | '>' | '《'
+            | '》' | '「' | '」' | '『' | '』' | '-' | '_' | '.' | '/' | '·' | '•' | ':' | '：' => {
+                cleaned.push(' ')
+            }
+            _ => cleaned.push(ch),
+        }
+    }
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn compact_no_space(value: &str) -> String {
+    normalize_friend_name(value).replace(' ', "")
+}
+
 fn prompt_contains_token(prompt_lower: &str, token: &str) -> bool {
-    let clean = token.trim().to_ascii_lowercase();
+    let clean = token.trim().to_lowercase();
     if clean.chars().count() < 2 {
         return false;
     }
@@ -2287,6 +2413,523 @@ fn prompt_contains_token(prompt_lower: &str, token: &str) -> bool {
     }
 }
 
+fn prompt_contains_normalized_name(prompt_lower: &str, prompt_norm: &str, name: &str) -> bool {
+    let norm = normalize_friend_name(name);
+    if norm.chars().count() < 2 {
+        return false;
+    }
+    if prompt_contains_token(prompt_lower, name) {
+        return true;
+    }
+    if prompt_contains_token(prompt_norm, &norm) {
+        return true;
+    }
+    let collapsed = norm.replace(' ', "");
+    if collapsed.chars().count() >= 4 {
+        let prompt_collapsed = prompt_norm.replace(' ', "");
+        if prompt_contains_token(&prompt_collapsed, &collapsed) {
+            return true;
+        }
+    }
+    false
+}
+
+fn prompt_contains_single_char_distinguisher(
+    prompt_raw: &str,
+    ch: &str,
+    is_at_mention: bool,
+) -> bool {
+    let lower = ch.to_lowercase();
+    if lower.len() != 1 || !lower.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let escaped = regex::escape(&lower);
+    if is_at_mention {
+        let pat = format!(r"(?i)(?:^|[^a-z0-9_]){}(?:$|[^a-z0-9_])", escaped);
+        return Regex::new(&pat)
+            .map(|re| re.is_match(prompt_raw))
+            .unwrap_or(false);
+    }
+    if is_common_english_single_letter(&lower) {
+        let pat = format!(
+            r"(?i)(?:[\p{{Han}}@]|\b(?:bot|gemini|qwen|grok|doubao|muse|dot)\s*){}(?:$|[^a-z0-9_])",
+            escaped
+        );
+        return Regex::new(&pat)
+            .map(|re| re.is_match(prompt_raw))
+            .unwrap_or(false);
+    }
+    let pat = format!(r"(?i)(?:^|[^a-z0-9_]){}(?:$|[^a-z0-9_])", escaped);
+    Regex::new(&pat)
+        .map(|re| re.is_match(prompt_raw))
+        .unwrap_or(false)
+}
+
+fn extract_distinguishing_tokens(
+    display_name: &str,
+    bot_id: &str,
+    provider_id: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut multi = Vec::new();
+    let mut multi_seen = HashSet::new();
+    let mut single = Vec::new();
+    let mut single_seen = HashSet::new();
+    let provider_lower = provider_id.to_lowercase();
+
+    for src in [display_name, bot_id] {
+        let norm = normalize_friend_name(src);
+        let parts: Vec<&str> = norm.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if let Some(&last) = parts.last() {
+            if last.len() == 1 && last.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                if single_seen.insert(last.to_string()) {
+                    single.push(last.to_string());
+                }
+            } else if last.chars().count() >= 2
+                && last != provider_lower
+                && !is_generic_non_distinguishing_token(last)
+                && multi_seen.insert(last.to_string())
+            {
+                multi.push(last.to_string());
+            }
+        }
+        for &part in &parts {
+            if part.chars().count() >= 3
+                && part != provider_lower
+                && !is_generic_non_distinguishing_token(part)
+                && multi_seen.insert(part.to_string())
+            {
+                multi.push(part.to_string());
+            }
+        }
+    }
+    (multi, single)
+}
+
+/// Strips self-referential outer consultation wrappers ("请帮我问一下 @B / 去私聊 B / 让 B 看看 ... 然后汇总给我")
+/// and builds an independent, role-clear consultation prompt for target Bot B so B never gets confused
+/// by seeing instructions addressed to itself as a third party (`RHEA-674` / `RHEA-675` Contract §2.2).
+pub fn distill_friend_consultation_prompt(
+    raw_prompt: &str,
+    caller_display_name: &str,
+    target_display_name: &str,
+    target_route: Option<&BotRouteTuple>,
+) -> DistilledFriendConsultationPrompt {
+    static LEADING_AT_RE: OnceLock<Regex> = OnceLock::new();
+    static POLITE_RE: OnceLock<Regex> = OnceLock::new();
+    static TRAILING_ZH_RE: OnceLock<Regex> = OnceLock::new();
+    static TRAILING_EN_RE: OnceLock<Regex> = OnceLock::new();
+    static FALLBACK_AT_RE: OnceLock<Regex> = OnceLock::new();
+
+    let leading_at_re = LEADING_AT_RE.get_or_init(|| {
+        Regex::new(r"^(?:\s*@[\p{L}\p{N}_.-]+(?:\s+[\p{L}\p{N}_.-]+)?\s*[、,，和及与]?\s*)+")
+            .unwrap()
+    });
+    let polite_re = POLITE_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:(?:请|麻烦|拜托)(?:你)?(?:帮我|帮忙)?|帮我|帮忙|please\s+|can\s+you\s+(?:please\s+)?|could\s+you\s+(?:please\s+)?)")
+            .unwrap()
+    });
+    let trailing_zh_re = TRAILING_ZH_RE.get_or_init(|| {
+        Regex::new(r"(?i)[，,。；;\s]*(?:然后|再|并|最后)?(?:给我|帮我)?(?:汇总|总结|整理|回复|反馈|转告|告诉)(?:给我|一下|我)?[。！!.?\s]*$")
+            .unwrap()
+    });
+    let trailing_en_re = TRAILING_EN_RE.get_or_init(|| {
+        Regex::new(r"(?i)[,.;\s]*(?:and\s+)?(?:then\s+)?(?:summarize|report\s+back|reply\s+back|tell\s+me|get\s+back\s+to\s+me)(?:\s+for\s+me)?[.!\s]*$")
+            .unwrap()
+    });
+    let fallback_at_re =
+        FALLBACK_AT_RE.get_or_init(|| Regex::new(r"@[\p{L}\p{N}_.-]+").unwrap());
+
+    let raw = raw_prompt.trim();
+    let caller_name = {
+        let t = caller_display_name.trim();
+        if t.is_empty() {
+            "你的好友"
+        } else {
+            t
+        }
+    };
+    let target_bot_id = target_route.map(|r| r.bot_id.trim()).unwrap_or("");
+    let target_name = {
+        let t = target_display_name.trim();
+        if !t.is_empty() {
+            t
+        } else if !target_bot_id.is_empty() {
+            target_bot_id
+        } else {
+            "好友"
+        }
+    };
+
+    let target_norm = normalize_friend_name(target_name);
+    let mut target_variant_set = HashSet::new();
+    let mut target_variants = Vec::new();
+    let mut push_tv = |v: String| {
+        if v.chars().count() >= 2 && target_variant_set.insert(v.clone()) {
+            target_variants.push(v);
+        }
+    };
+    push_tv(target_name.to_string());
+    push_tv(target_norm.clone());
+    if !target_bot_id.is_empty() {
+        push_tv(target_bot_id.to_string());
+    }
+    for p in target_norm.split_whitespace() {
+        if p.chars().count() >= 2 && !is_generic_non_distinguishing_token(p) {
+            push_tv(p.to_string());
+        }
+    }
+    target_variants.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    if let Some(last) = target_norm.split_whitespace().last() {
+        if last.len() == 1
+            && last.bytes().all(|b| b.is_ascii_alphanumeric())
+            && target_variant_set.insert(last.to_string())
+        {
+            target_variants.push(last.to_string());
+        }
+    }
+    let target_alt_pattern = target_variants
+        .iter()
+        .map(|v| regex::escape(v))
+        .collect::<Vec<_>>()
+        .join("|");
+
+    let caller_norm = normalize_friend_name(caller_name);
+    let mut caller_variant_set = HashSet::new();
+    let mut caller_variants = Vec::new();
+    let mut push_cv = |v: String| {
+        if !v.is_empty() && caller_variant_set.insert(v.clone()) {
+            caller_variants.push(v);
+        }
+    };
+    push_cv(caller_name.to_string());
+    push_cv(caller_norm.clone());
+    for p in caller_norm.split_whitespace() {
+        if p.chars().count() >= 2 && !is_generic_non_distinguishing_token(p) {
+            push_cv(p.to_string());
+        }
+    }
+    caller_variants.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    let caller_alt_pattern = caller_variants
+        .iter()
+        .map(|v| regex::escape(v))
+        .collect::<Vec<_>>()
+        .join("|");
+
+    let mut core = raw.to_string();
+
+    // 1. Remove explicit `@target` tokens wherever they appear in wrapper positions
+    if !target_alt_pattern.is_empty() {
+        let pat = format!(r"(?i)@(?:{})($|[^\p{{L}}\p{{N}}_-])", target_alt_pattern);
+        if let Ok(re) = Regex::new(&pat) {
+            core = re.replace_all(&core, " $1").into_owned();
+        }
+    }
+    core = leading_at_re.replace(&core, " ").into_owned();
+
+    let caller_prefix_re = if !caller_alt_pattern.is_empty() {
+        Regex::new(&format!(
+            r"(?i)^(?:让|请)?(?:{})(?:\s*去|\s*帮我)?([\s\p{{Han}}:：,，])",
+            caller_alt_pattern
+        ))
+        .ok()
+    } else {
+        None
+    };
+
+    let verb_prefix_re = if !target_alt_pattern.is_empty() {
+        Regex::new(&format!(
+            r"(?i)^(?:去|先|顺便)?(?:私聊|私信|转问|转告|发消息给|发个消息给|问一下|问问|问下|咨询|请教|联系|找|让|向|给)(?:一下|下)?\s*(?:(?:我的)?好友\s*)?(?:@?(?:{})(?:\s*[、,，和与及]\s*@?[\p{{L}}\p{{N}}_.-]+)*)?\s*(?:问一下|问问|问下|咨询|请教|确认一下|确认下|确认|核验一下|核验下|核验|核实一下|核实下|核实|看看|看一下|帮我看看|帮忙看看|评估一下|对比一下|分析一下|算一下|查一下|回答一下|回答|给意见|给建议|说一下|发消息|发私信)?\s*[:：,，]?\s*",
+            target_alt_pattern
+        ))
+        .ok()
+    } else {
+        Regex::new(r"(?i)^(?:去|先|顺便)?(?:私聊|私信|转问|转告|发消息给|发个消息给|问一下|问问|问下|咨询|请教|联系|找|让|向|给)(?:一下|下)?\s*[:：,，]?\s*").ok()
+    };
+
+    let en_verb_prefix_re = if !target_alt_pattern.is_empty() {
+        Regex::new(&format!(
+            r"(?i)^(?:ask|consult|check\s+with|ping|dm|message|reach\s+out\s+to|forward\s+to)\s+(?:@?(?:{})(?:\s*(?:,|and|&)\s*@?[\w.-]+)*)\s*(?:about|to|whether|if|what|how|why|for)?\s*[:,-]?\s*",
+            target_alt_pattern
+        ))
+        .ok()
+    } else {
+        Regex::new(r"(?i)^(?:ask|consult|check\s+with|ping|dm|message|reach\s+out\s+to|forward\s+to)\s+[:,-]?\s*").ok()
+    };
+
+    // 2. Strip Chinese/English outer meta-instruction prefixes iteratively (max 4 passes)
+    for _ in 0..4 {
+        let before = core.trim().to_string();
+        let mut next = polite_re.replace(&before, "").trim().to_string();
+
+        if let Some(ref re) = caller_prefix_re {
+            next = re.replace(&next, "$1").trim().to_string();
+        }
+        if let Some(ref re) = verb_prefix_re {
+            next = re.replace(&next, "").trim().to_string();
+        }
+        if let Some(ref re) = en_verb_prefix_re {
+            next = re.replace(&next, "").trim().to_string();
+        }
+        next = next
+            .trim_start_matches(|c: char| matches!(c, '，' | ',' | '：' | ':' | '、') || c.is_whitespace())
+            .trim()
+            .to_string();
+        if next == before || next.chars().count() < 2 {
+            break;
+        }
+        core = next;
+    }
+
+    // 3. Strip trailing summary-back instructions meant for Bot A
+    core = trailing_zh_re.replace(&core, "").into_owned();
+    core = trailing_en_re.replace(&core, "").into_owned();
+    core = core
+        .trim_start_matches(|c: char| matches!(c, '，' | ',' | '：' | ':' | '、') || c.is_whitespace())
+        .trim_end_matches(|c: char| matches!(c, '，' | ',' | '、') || c.is_whitespace())
+        .trim()
+        .to_string();
+
+    if core.chars().count() < 2 {
+        let stripped = fallback_at_re
+            .replace_all(raw, "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        core = if stripped.is_empty() {
+            raw.to_string()
+        } else {
+            stripped
+        };
+    }
+
+    let route_hint = match target_route {
+        Some(r) => format!(" ({}/{})", r.provider_id, r.bot_id),
+        None => String::new(),
+    };
+    let prompt_for_friend = [
+        "[好友协作咨询]".to_string(),
+        format!("发起好友：{}", caller_name),
+        format!("接收方：{}{}", target_name, route_hint),
+        format!(
+            "协作说明：这是由好友「{}」代用户向你（{}）发起的独立私信咨询。请你直接针对以下核心问题给出清晰、准确的回答，不要再转发，也不要尝试联系你自己或其他 Bot。",
+            caller_name, target_name
+        ),
+        String::new(),
+        "核心问题：".to_string(),
+        core.clone(),
+    ]
+    .join("\n");
+
+    DistilledFriendConsultationPrompt {
+        core_question: core,
+        prompt_for_friend,
+    }
+}
+
+/// Builds a controlled, authorized-only friend capability summary for Bot A's system prompt
+/// alongside the structured `[[BOTARK_FRIEND_DM]]` loopback protocol (Contract §2.3).
+/// Security invariants: includes ONLY caller-authorized visible non-isolated friends;
+/// NEVER contains isolated accounts, API keys, tokens, cookies, or private DM history.
+pub fn build_controlled_friend_directory_prompt(discovered_friends: &[Value]) -> String {
+    if discovered_friends.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(discovered_friends.len() + 10);
+    lines.push("[已授权好友协作目录与私信能力]".to_string());
+    lines.push(
+        "你可以直接通过 Hub 向以下已授权好友发起真实、隔离的私信咨询（不会泄露当前私聊完整历史或密钥）："
+            .to_string(),
+    );
+    for f in discovered_friends {
+        let display_name = f["displayName"].as_str().unwrap_or("Bot");
+        let bot_id = f["route"]["botId"].as_str().unwrap_or("");
+        let account = f["accountAlias"].as_str().unwrap_or("");
+        let provider = f["providerId"].as_str().unwrap_or("");
+        let status = f["onlineStatus"].as_str().unwrap_or("unknown");
+        let caps: Vec<&str> = f["capabilities"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        let caps_str = if caps.is_empty() {
+            "general".to_string()
+        } else {
+            caps.join(", ")
+        };
+        lines.push(format!(
+            "- {} (botId={}, account={}, provider={}, capabilities={}, status={})",
+            display_name, bot_id, account, provider, caps_str, status
+        ));
+    }
+    lines.push(String::new());
+    lines.push("重要规则：".to_string());
+    lines.push("1. 当用户明确或隐含希望你向上述某位/多位好友求证、咨询、对比或协作，且当前消息尚未附带他们的回传结果时，严禁回答“我没有私信工具权限”或假装他们已回复。".to_string());
+    lines.push("2. 请直接输出且仅输出以下结构化好友私信指令块，Hub 会拦截该块、真实执行独立好友私信并将归属结果回传给你做最终汇总：".to_string());
+    lines.push("[[BOTARK_FRIEND_DM]]".to_string());
+    lines.push(r#"{"targets":["<好友botId或名称>"],"question":"<提炼后的独立核心问题，不含自指外壳>"}"#.to_string());
+    lines.push("[[/BOTARK_FRIEND_DM]]".to_string());
+    lines.push("3. 如果用户的普通对话不需要联系好友，正常直接回答即可，不要输出该指令块。".to_string());
+    lines.join("\n")
+}
+
+/// Parses a structured `[[BOTARK_FRIEND_DM]] ... [[/BOTARK_FRIEND_DM]]` (or fenced
+/// `botark_friend_dm` JSON) loopback directive emitted by Bot A (Contract §2.3).
+pub fn parse_structured_friend_dm_directive(
+    model_output: &str,
+) -> Option<StructuredFriendDmDirective> {
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static FENCE_RE: OnceLock<Regex> = OnceLock::new();
+    static EXPLICIT_FENCE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let tag_re = TAG_RE.get_or_init(|| {
+        Regex::new(r"(?is)\[\[BOTARK_FRIEND_DM\]\]\s*([\s\S]*?)\s*\[\[/BOTARK_FRIEND_DM\]\]")
+            .unwrap()
+    });
+    let fence_re = FENCE_RE
+        .get_or_init(|| Regex::new(r"(?is)```(?:botark_friend_dm|json)\s*([\s\S]*?)\s*```").unwrap());
+    let explicit_fence_re =
+        EXPLICIT_FENCE_RE.get_or_init(|| Regex::new(r"(?i)```botark_friend_dm").unwrap());
+
+    let trimmed = model_output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (raw_json, is_tag_match) = if let Some(cap) = tag_re.captures(trimmed) {
+        (cap.get(1)?.as_str().trim(), true)
+    } else if let Some(cap) = fence_re.captures(trimmed) {
+        (cap.get(1)?.as_str().trim(), false)
+    } else {
+        return None;
+    };
+    if raw_json.is_empty() {
+        return None;
+    }
+
+    let parsed: Value = serde_json::from_str(raw_json).ok()?;
+    let obj = parsed.as_object()?;
+    if !is_tag_match && !explicit_fence_re.is_match(trimmed) {
+        let action_ok = obj.get("action").and_then(|v| v.as_str()) == Some("friend_dm");
+        let tool_ok = obj.get("tool").and_then(|v| v.as_str()) == Some("botark_friend_dm");
+        if !action_ok && !tool_ok {
+            return None;
+        }
+    }
+
+    let targets: Vec<String> = if let Some(arr) = obj.get("targets").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(String::from)
+            .collect()
+    } else if let Some(single) = obj.get("target").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        vec![single.to_string()]
+    } else {
+        Vec::new()
+    };
+
+    let question = obj
+        .get("question")
+        .or_else(|| obj.get("instruction"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    if targets.is_empty() {
+        return None;
+    }
+    Some(StructuredFriendDmDirective { targets, question })
+}
+
+/// Resolves structured directive target strings strictly against authorized visible friends.
+/// Never exposes or resolves isolated accounts; duplicate names require disambiguation.
+pub fn resolve_authorized_directive_targets(
+    target_refs: &[String],
+    discovered_friends: &[Value],
+) -> (Vec<BotRouteTuple>, Vec<String>, Vec<String>) {
+    let mut matched = Vec::new();
+    let mut matched_keys = HashSet::new();
+    let mut ambiguous = Vec::new();
+    let mut ambiguous_set = HashSet::new();
+    let mut unmatched = Vec::new();
+
+    let mut by_display_norm: HashMap<String, Vec<&Value>> = HashMap::new();
+    for f in discovered_friends {
+        let dnorm = normalize_friend_name(f["displayName"].as_str().unwrap_or(""));
+        by_display_norm.entry(dnorm).or_default().push(f);
+    }
+
+    for raw_ref in target_refs {
+        let clean = raw_ref.trim().trim_start_matches('@').trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let clean_lower = clean.to_lowercase();
+        let clean_norm = normalize_friend_name(clean);
+
+        // 1. Exact routeKey, botId, or disambiguationLabel
+        if let Some(exact) = discovered_friends.iter().find(|f| {
+            f["routeKey"].as_str().unwrap_or("").to_lowercase() == clean_lower
+                || f["route"]["botId"].as_str().unwrap_or("").to_lowercase() == clean_lower
+                || normalize_friend_name(f["disambiguationLabel"].as_str().unwrap_or(""))
+                    == clean_norm
+        }) {
+            if let Ok(route) = serde_json::from_value::<BotRouteTuple>(exact["route"].clone()) {
+                if matched_keys.insert(route.route_key()) {
+                    matched.push(route);
+                }
+            }
+            continue;
+        }
+
+        // 2. Display name match with duplicate-name guard
+        if let Some(same_name) = by_display_norm.get(&clean_norm) {
+            if same_name.len() == 1 {
+                if let Ok(route) =
+                    serde_json::from_value::<BotRouteTuple>(same_name[0]["route"].clone())
+                {
+                    if matched_keys.insert(route.route_key()) {
+                        matched.push(route);
+                    }
+                }
+                continue;
+            } else if same_name.len() > 1 {
+                let dname = same_name[0]["displayName"]
+                    .as_str()
+                    .unwrap_or(clean)
+                    .to_string();
+                if ambiguous_set.insert(dname.clone()) {
+                    ambiguous.push(dname);
+                }
+                continue;
+            }
+        }
+
+        // 3. Fallback to natural-language alias / distinguishing suffix match
+        let probe = format!("问一下 {}", clean);
+        let (det_routes, det_ambig, _) =
+            detect_autonomous_friend_targets_with_opts(&probe, discovered_friends, None, None);
+        if det_routes.len() == 1 {
+            let route = det_routes.into_iter().next().unwrap();
+            if matched_keys.insert(route.route_key()) {
+                matched.push(route);
+            }
+        } else if !det_ambig.is_empty() {
+            for a in det_ambig {
+                if ambiguous_set.insert(a.clone()) {
+                    ambiguous.push(a);
+                }
+            }
+        } else {
+            unmatched.push(raw_ref.clone());
+        }
+    }
+
+    (matched, ambiguous, unmatched)
+}
+
 /// Matches `@Friend` mentions and natural-language consultation phrases strictly against
 /// caller-authorized visible friends. Reports duplicate cross-account display names in
 /// `ambiguous_names` unless disambiguated by `accountAlias`, `botId`, or `disambiguationLabel`.
@@ -2294,29 +2937,71 @@ pub fn detect_autonomous_friend_targets(
     prompt: &str,
     discovered_friends: &[Value],
 ) -> (Vec<BotRouteTuple>, Vec<String>, String) {
+    detect_autonomous_friend_targets_with_opts(prompt, discovered_friends, None, None)
+}
+
+pub fn detect_autonomous_friend_targets_with_opts(
+    prompt: &str,
+    discovered_friends: &[Value],
+    caller_display_name: Option<&str>,
+    caller_bot_id: Option<&str>,
+) -> (Vec<BotRouteTuple>, Vec<String>, String) {
     let trimmed = prompt.trim();
     if trimmed.is_empty() || discovered_friends.is_empty() {
         return (Vec::new(), Vec::new(), "none".to_string());
     }
     let prompt_lower = trimmed.to_lowercase();
+    let prompt_norm = normalize_friend_name(trimmed);
     let has_natural_verb = natural_consult_re().is_match(trimmed);
     let at_spans: Vec<String> = at_mention_re()
         .captures_iter(trimmed)
-        .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_lowercase()))
+        .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut display_counts: HashMap<String, usize> = HashMap::new();
+    let mut caller_own_tokens = HashSet::new();
+    if let Some(cd) = caller_display_name {
+        for part in normalize_friend_name(cd).split_whitespace() {
+            caller_own_tokens.insert(part.to_string());
+        }
+    }
+    if let Some(cb) = caller_bot_id {
+        for part in normalize_friend_name(cb).split_whitespace() {
+            caller_own_tokens.insert(part.to_string());
+        }
+    }
+
+    let mut display_norm_counts: HashMap<String, usize> = HashMap::new();
+    let mut alias_norm_counts: HashMap<String, usize> = HashMap::new();
     let mut provider_counts: HashMap<String, usize> = HashMap::new();
+    let mut token_owners_multi: HashMap<String, usize> = HashMap::new();
+    let mut token_owners_single: HashMap<String, usize> = HashMap::new();
+    let mut tokens_by_route: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+
     for f in discovered_friends {
-        let d = f["displayName"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
+        let rk = f["routeKey"].as_str().unwrap_or("");
+        let d_raw = f["displayName"].as_str().unwrap_or("").trim();
+        let d_norm = normalize_friend_name(d_raw);
+        let a_norm = normalize_friend_name(f["accountAlias"].as_str().unwrap_or(""));
         let p = f["providerId"].as_str().unwrap_or("").to_lowercase();
-        *display_counts.entry(d).or_insert(0) += 1;
-        *provider_counts.entry(p).or_insert(0) += 1;
+        let b_id = f["route"]["botId"].as_str().unwrap_or("");
+
+        *display_norm_counts.entry(d_norm).or_insert(0) += 1;
+        if a_norm.chars().count() >= 2 {
+            *alias_norm_counts.entry(a_norm).or_insert(0) += 1;
+        }
+        *provider_counts.entry(p.clone()).or_insert(0) += 1;
+
+        let (multi, single) = extract_distinguishing_tokens(d_raw, b_id, &p);
+        for t in &multi {
+            *token_owners_multi.entry(t.clone()).or_insert(0) += 1;
+        }
+        for c in &single {
+            *token_owners_single.entry(c.clone()).or_insert(0) += 1;
+        }
+        if !rk.is_empty() {
+            tokens_by_route.insert(rk.to_string(), (multi, single));
+        }
     }
 
     let mut matched: Vec<BotRouteTuple> = Vec::new();
@@ -2325,7 +3010,15 @@ pub fn detect_autonomous_friend_targets(
     let mut ambiguous_set: HashSet<String> = HashSet::new();
     let mut saw_explicit = false;
 
-    let mut try_match = |search_lower: &str, is_at: bool| {
+    let try_match = |search_raw: &str,
+                     search_lower: &str,
+                     search_norm: &str,
+                     is_at: bool,
+                     matched: &mut Vec<BotRouteTuple>,
+                     matched_keys: &mut HashSet<String>,
+                     ambiguous: &mut Vec<String>,
+                     ambiguous_set: &mut HashSet<String>,
+                     saw_explicit: &mut bool| {
         for f in discovered_friends {
             let route_key = f["routeKey"].as_str().unwrap_or("");
             if route_key.is_empty() || matched_keys.contains(route_key) {
@@ -2336,44 +3029,53 @@ pub fn detect_autonomous_friend_targets(
             };
             let display_raw = f["displayName"].as_str().unwrap_or("").trim();
             let display_lower = display_raw.to_lowercase();
+            let display_norm = normalize_friend_name(display_raw);
             let bot_id_lower = route.bot_id.trim().to_lowercase();
-            let alias_lower = f["accountAlias"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            let disambig_lower = f["disambiguationLabel"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
+            let bot_id_norm = normalize_friend_name(&route.bot_id);
+            let alias_raw = f["accountAlias"].as_str().unwrap_or("").trim();
+            let alias_lower = alias_raw.to_lowercase();
+            let alias_norm = normalize_friend_name(alias_raw);
+            let disambig_raw = f["disambiguationLabel"].as_str().unwrap_or("").trim();
+            let disambig_lower = disambig_raw.to_lowercase();
+            let disambig_norm = normalize_friend_name(disambig_raw);
             let provider_lower = f["providerId"].as_str().unwrap_or("").to_lowercase();
 
-            // 1. Exact botId or disambiguationLabel (always unambiguous)
+            // 1. Exact botId or full disambiguationLabel (always unambiguous)
             if prompt_contains_token(search_lower, &bot_id_lower)
-                || (disambig_lower.chars().count() >= 4 && search_lower.contains(&disambig_lower))
+                || prompt_contains_token(search_norm, &bot_id_norm)
+                || (disambig_lower.chars().count() >= 4
+                    && (search_lower.contains(&disambig_lower)
+                        || search_norm.contains(&disambig_norm)))
             {
                 matched_keys.insert(route_key.to_string());
                 matched.push(route);
                 if is_at {
-                    saw_explicit = true;
+                    *saw_explicit = true;
                 }
                 continue;
             }
 
-            // 2. Display name match with duplicate-name disambiguation
-            let matches_display = prompt_contains_token(search_lower, &display_lower)
-                || (is_at && !display_lower.is_empty() && search_lower.starts_with(&display_lower));
+            // 2. Display name match (normalized + compact space-free; duplicate-name disambiguation!)
+            let matches_display =
+                prompt_contains_normalized_name(search_lower, search_norm, display_raw)
+                    || (is_at
+                        && !display_lower.is_empty()
+                        && (search_lower.starts_with(&display_lower)
+                            || search_norm.starts_with(&display_norm)
+                            || compact_no_space(search_raw)
+                                .starts_with(&compact_no_space(display_raw))));
             if matches_display {
-                let count = display_counts.get(&display_lower).copied().unwrap_or(1);
+                let count = display_norm_counts.get(&display_norm).copied().unwrap_or(1);
                 if count == 1
                     || (!alias_lower.is_empty()
-                        && prompt_contains_token(&prompt_lower, &alias_lower))
+                        && (prompt_contains_token(&prompt_lower, &alias_lower)
+                            || prompt_contains_token(&prompt_norm, &alias_norm)))
+                    || prompt_contains_token(&prompt_lower, &bot_id_lower)
                 {
                     matched_keys.insert(route_key.to_string());
                     matched.push(route);
                     if is_at {
-                        saw_explicit = true;
+                        *saw_explicit = true;
                     }
                 } else if ambiguous_set.insert(display_raw.to_string()) {
                     ambiguous.push(display_raw.to_string());
@@ -2381,27 +3083,95 @@ pub fn detect_autonomous_friend_targets(
                 continue;
             }
 
-            // 3. Unique providerId match
+            // 3. Unique accountAlias match (unambiguous & non-generic & not caller's own token)
+            let alias_count = alias_norm_counts.get(&alias_norm).copied().unwrap_or(0);
+            if alias_norm.chars().count() >= 2
+                && alias_count == 1
+                && !is_generic_non_distinguishing_token(&alias_norm)
+                && !caller_own_tokens.contains(&alias_norm)
+                && (prompt_contains_token(search_lower, &alias_lower)
+                    || prompt_contains_token(search_norm, &alias_norm))
+            {
+                matched_keys.insert(route_key.to_string());
+                matched.push(route);
+                if is_at {
+                    *saw_explicit = true;
+                }
+                continue;
+            }
+
+            // 4. Unique distinguishing suffix/token match (e.g. "Beta" for "Gemini Beta", "B" for "Gemini B")
+            let display_count = display_norm_counts.get(&display_norm).copied().unwrap_or(1);
+            if display_count == 1 {
+                if let Some((multi, single)) = tokens_by_route.get(route_key) {
+                    let mut matched_dist = false;
+                    for tok in multi {
+                        if caller_own_tokens.contains(tok) {
+                            continue;
+                        }
+                        if token_owners_multi.get(tok).copied().unwrap_or(0) != 1 {
+                            continue;
+                        }
+                        if prompt_contains_token(search_norm, tok)
+                            || prompt_contains_token(search_lower, tok)
+                        {
+                            matched_dist = true;
+                            break;
+                        }
+                    }
+                    if !matched_dist {
+                        for ch in single {
+                            if caller_own_tokens.contains(ch) {
+                                continue;
+                            }
+                            if token_owners_single.get(ch).copied().unwrap_or(0) != 1 {
+                                continue;
+                            }
+                            if prompt_contains_single_char_distinguisher(search_raw, ch, is_at) {
+                                matched_dist = true;
+                                break;
+                            }
+                        }
+                    }
+                    if matched_dist {
+                        matched_keys.insert(route_key.to_string());
+                        matched.push(route);
+                        if is_at {
+                            *saw_explicit = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // 5. Unique providerId match (only when 1 visible friend has this provider)
             if provider_counts.get(&provider_lower).copied().unwrap_or(0) == 1
                 && prompt_contains_token(search_lower, &provider_lower)
             {
                 matched_keys.insert(route_key.to_string());
                 matched.push(route);
                 if is_at {
-                    saw_explicit = true;
+                    *saw_explicit = true;
                 }
             }
         }
     };
 
     for span in &at_spans {
-        try_match(span, true);
+        let span_lower = span.to_lowercase();
+        let span_norm = normalize_friend_name(span);
+        try_match(
+            span,
+            &span_lower,
+            &span_norm,
+            true,
+            &mut matched,
+            &mut matched_keys,
+            &mut ambiguous,
+            &mut ambiguous_set,
+            &mut saw_explicit,
+        );
     }
-
-    if has_natural_verb {
-        try_match(&prompt_lower, false);
-    }
-    drop(try_match);
 
     // Also match multi-word `@Display Name` directly in full prompt
     for f in discovered_friends {
@@ -2411,16 +3181,17 @@ pub fn detect_autonomous_friend_targets(
         }
         let display_raw = f["displayName"].as_str().unwrap_or("").trim();
         let display_lower = display_raw.to_lowercase();
+        let display_norm = normalize_friend_name(display_raw);
         let at_display = format!("@{}", display_lower);
         if !display_lower.is_empty() && prompt_lower.contains(&at_display) {
-            let alias_lower = f["accountAlias"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            let count = display_counts.get(&display_lower).copied().unwrap_or(1);
+            let alias_raw = f["accountAlias"].as_str().unwrap_or("").trim();
+            let alias_lower = alias_raw.to_lowercase();
+            let alias_norm = normalize_friend_name(alias_raw);
+            let count = display_norm_counts.get(&display_norm).copied().unwrap_or(1);
             if count == 1
-                || (!alias_lower.is_empty() && prompt_contains_token(&prompt_lower, &alias_lower))
+                || (!alias_lower.is_empty()
+                    && (prompt_contains_token(&prompt_lower, &alias_lower)
+                        || prompt_contains_token(&prompt_norm, &alias_norm)))
             {
                 if let Ok(route) = serde_json::from_value::<BotRouteTuple>(f["route"].clone()) {
                     matched_keys.insert(route_key.to_string());
@@ -2431,6 +3202,20 @@ pub fn detect_autonomous_friend_targets(
                 ambiguous.push(display_raw.to_string());
             }
         }
+    }
+
+    if has_natural_verb {
+        try_match(
+            trimmed,
+            &prompt_lower,
+            &prompt_norm,
+            false,
+            &mut matched,
+            &mut matched_keys,
+            &mut ambiguous,
+            &mut ambiguous_set,
+            &mut saw_explicit,
+        );
     }
 
     let mode = if matched.is_empty() {

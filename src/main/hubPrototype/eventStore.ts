@@ -50,11 +50,13 @@ import {
   type HubEvent,
   type HubEventStoreContract,
   type HubExecutionNodeStatus,
+  type HubGroupMode,
   type HubMessage,
   type HubMessageRecord,
   type HubParticipant,
   type HubPlatformId,
   type HubPushStream,
+  type InternalBotAuthor,
   type LightweightConversationPreview,
   type MessageVisibility,
   type MutationResult,
@@ -624,11 +626,14 @@ export class HubStore {
       ...(rec.replyToMessageId ? { replyToMessageId: rec.replyToMessageId } : {}),
       authorId: rec.authorId,
       authorKind: rec.authorKind,
+      ...(rec.authorDisplayName ? { authorDisplayName: rec.authorDisplayName } : {}),
+      ...(rec.authorRoute ? { authorRoute: clone(rec.authorRoute) } : {}),
       authorDeviceId: rec.authorDeviceId,
       text,
       version: rec.version,
       status: rec.status,
       visibility: clone(rec.visibility),
+      ...(rec.metadata ? { metadata: clone(rec.metadata) } : {}),
       createdAtMs: rec.createdAtMs,
       updatedAtMs: rec.updatedAtMs,
       ...(rec.deletedAtMs !== undefined ? { deletedAtMs: rec.deletedAtMs } : {}),
@@ -648,7 +653,7 @@ export class HubStore {
   private projectEventForPrincipal(event: HubEvent, visibleSeq: number): ProjectedHubEvent {
     const safePayload: Record<string, unknown> = {}
     const allowKeysByType: Record<HubEvent['type'], readonly string[]> = {
-      'conversation.created': ['kind', 'title', 'participantIds'],
+      'conversation.created': ['kind', 'title', 'participantIds', 'groupMode', 'maxTurns'],
       'participant.added': ['participant'],
       'participant.updated': ['participantId', 'patch'],
       'participant.removed': ['participantId'],
@@ -659,13 +664,16 @@ export class HubStore {
         'replyToMessageId',
         'authorId',
         'authorKind',
+        'authorDisplayName',
+        'authorRoute',
         'version',
         'contentSha256',
+        'metadata',
         'externalRef',
         'mentions',
         'routingReceipts'
       ],
-      'message.edited': ['messageId', 'previousVersion', 'version', 'contentSha256'],
+      'message.edited': ['messageId', 'previousVersion', 'version', 'contentSha256', 'metadata'],
       'message.deleted': ['messageId', 'deletedBy', 'reason'],
       'attachment.attached': ['attachmentId', 'parentMessageId', 'name', 'mimeType', 'sizeBytes'],
       'cursor.acked': ['deviceId', 'lastAckedSeq', 'lastReadSeq'],
@@ -2533,6 +2541,27 @@ export class HubStore {
       throw new HubError('CONFLICT', `Conversation already exists: ${conversationId}`, 409)
     }
 
+    let normalizedGroupMode: HubGroupMode | undefined
+    let normalizedMaxTurns: number | undefined
+    if (input.kind === 'group') {
+      if (input.groupMode !== undefined) {
+        if (input.groupMode !== 'auto' && input.groupMode !== 'manual') {
+          throw new HubError('INVALID_INPUT', 'groupMode must be "auto" or "manual"', 400)
+        }
+        normalizedGroupMode = input.groupMode
+      } else {
+        normalizedGroupMode = 'auto'
+      }
+      if (input.maxTurns !== undefined) {
+        if (!Number.isInteger(input.maxTurns) || input.maxTurns < 1 || input.maxTurns > 24) {
+          throw new HubError('INVALID_INPUT', 'maxTurns must be an integer between 1 and 24', 400)
+        }
+        normalizedMaxTurns = input.maxTurns
+      } else {
+        normalizedMaxTurns = 8
+      }
+    }
+
     const conv: HubConversation = {
       tenantId,
       accountId,
@@ -2543,6 +2572,8 @@ export class HubStore {
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
       latestSeq: 1,
+      ...(normalizedGroupMode ? { groupMode: normalizedGroupMode } : {}),
+      ...(normalizedMaxTurns !== undefined ? { maxTurns: normalizedMaxTurns } : {}),
       ...(input.parentConversationId ? { parentConversationId: input.parentConversationId } : {}),
       ...(input.parentMessageId ? { parentMessageId: input.parentMessageId } : {}),
       participants
@@ -2567,7 +2598,9 @@ export class HubStore {
         payload: {
           kind: conv.kind,
           title: conv.title,
-          participantIds: conv.participants.map((p) => p.participantId)
+          participantIds: conv.participants.map((p) => p.participantId),
+          ...(conv.groupMode ? { groupMode: conv.groupMode } : {}),
+          ...(conv.maxTurns !== undefined ? { maxTurns: conv.maxTurns } : {})
         }
       },
       conv
@@ -2782,7 +2815,8 @@ export class HubStore {
 
   postMessage(
     ctx: RequestContext,
-    input: PostMessageInput
+    input: PostMessageInput,
+    internalOptions?: { botAuthor?: InternalBotAuthor }
   ): MutationResult<HubMessage> & { routingReceipts?: HubBotRouteReceipt[] } {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
@@ -2793,6 +2827,24 @@ export class HubStore {
     }
     if (caller.muted) {
       throw new HubError('FORBIDDEN', 'Muted participants cannot post messages', 403)
+    }
+
+    let effectiveAuthorId = ctx.actorId
+    let effectiveAuthorKind: ParticipantKind = caller.kind
+    let effectiveAuthorDisplayName: string | undefined = caller.displayName
+    let effectiveAuthorRoute: BotRouteTuple | undefined = caller.route
+    let effectiveAuthorDeviceId = ctx.deviceId
+
+    if (internalOptions?.botAuthor) {
+      const ba = internalOptions.botAuthor
+      const normalizedBotRoute = normalizeRouteTuple(ba.authorRoute, this.hubId)
+      const cleanAuthorId = (ba.authorId ?? '').trim() || buildBotRouteKey(normalizedBotRoute)
+      const cleanDisplayName = (ba.authorDisplayName ?? '').trim() || normalizedBotRoute.botId
+      effectiveAuthorId = cleanAuthorId
+      effectiveAuthorKind = 'bot'
+      effectiveAuthorDisplayName = cleanDisplayName
+      effectiveAuthorRoute = normalizedBotRoute
+      effectiveAuthorDeviceId = `hub-bot:${normalizedBotRoute.providerId}:${normalizedBotRoute.botId}`
     }
 
     const text = input.text
@@ -2819,6 +2871,8 @@ export class HubStore {
         tenantId,
         conversationId: input.conversationId,
         text,
+        authorId: effectiveAuthorId,
+        authorKind: effectiveAuthorKind,
         threadId: input.threadId ?? null,
         parentMessageId: input.parentMessageId ?? null,
         replyToMessageId: input.replyToMessageId ?? null,
@@ -2844,7 +2898,7 @@ export class HubStore {
       explicitMessageId = trimmedId
       const existingById = convMessages.find((m) => m.messageId === trimmedId)
       if (existingById) {
-        const sameAuthor = existingById.authorId === ctx.actorId
+        const sameAuthor = existingById.authorId === effectiveAuthorId
         const initialRevSlot = existingById.revisions[0]?.contentSlotId
         const initialRevText = initialRevSlot ? this.stores.content.get(initialRevSlot) : null
         const matchesCurrentOrInitialContent =
@@ -2902,14 +2956,19 @@ export class HubStore {
     // Store raw body strictly in `ErasableContentStore`; `EventLogStore` holds slot ID only!
     this.stores.content.put(contentSlotId, text)
 
+    const safeMeta =
+      input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
+        ? clone(input.metadata)
+        : undefined
+
     const event = this.appendEvent(
       {
         tenantId,
         conversationId: conv.conversationId,
         conversationSeq: conv.latestSeq,
         type: 'message.created',
-        actorId: ctx.actorId,
-        deviceId: ctx.deviceId,
+        actorId: effectiveAuthorId,
+        deviceId: effectiveAuthorDeviceId,
         occurredAtMs: nowMs,
         idempotencyKey: input.idempotencyKey,
         visibility,
@@ -2919,10 +2978,13 @@ export class HubStore {
           threadId: input.threadId,
           parentMessageId: input.parentMessageId,
           replyToMessageId: input.replyToMessageId,
-          authorId: ctx.actorId,
-          authorKind: caller.kind,
+          authorId: effectiveAuthorId,
+          authorKind: effectiveAuthorKind,
+          ...(effectiveAuthorDisplayName ? { authorDisplayName: effectiveAuthorDisplayName } : {}),
+          ...(effectiveAuthorRoute ? { authorRoute: clone(effectiveAuthorRoute) } : {}),
           version: 1,
           contentSha256,
+          ...(safeMeta ? { metadata: safeMeta } : {}),
           ...(normalizedMentions ? { mentions: normalizedMentions } : {}),
           ...(routingReceipts ? { routingReceipts } : {}),
           ...(input.externalRef ? { externalRef: input.externalRef } : {})
@@ -2939,22 +3001,25 @@ export class HubStore {
       ...(input.threadId ? { threadId: input.threadId } : {}),
       ...(input.parentMessageId ? { parentMessageId: input.parentMessageId } : {}),
       ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
-      authorId: ctx.actorId,
-      authorKind: caller.kind,
-      authorDeviceId: ctx.deviceId,
+      authorId: effectiveAuthorId,
+      authorKind: effectiveAuthorKind,
+      ...(effectiveAuthorDisplayName ? { authorDisplayName: effectiveAuthorDisplayName } : {}),
+      ...(effectiveAuthorRoute ? { authorRoute: clone(effectiveAuthorRoute) } : {}),
+      authorDeviceId: effectiveAuthorDeviceId,
       currentContentSlotId: contentSlotId,
       version: 1,
       status: 'active',
       visibility,
+      ...(safeMeta ? { metadata: safeMeta } : {}),
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
       revisions: [
         {
           version: 1,
           contentSlotId,
-          editedBy: ctx.actorId,
+          editedBy: effectiveAuthorId,
           editedAtMs: nowMs,
-          deviceId: ctx.deviceId
+          deviceId: effectiveAuthorDeviceId
         }
       ],
       audit: {
@@ -2980,7 +3045,11 @@ export class HubStore {
     }
   }
 
-  editMessage(ctx: RequestContext, input: EditMessageInput): MutationResult<HubMessage> {
+  editMessage(
+    ctx: RequestContext,
+    input: EditMessageInput,
+    internalOptions?: { botAuthor?: InternalBotAuthor }
+  ): MutationResult<HubMessage> {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
     const conv = this.getConversationMutable(tenantId, input.conversationId)
@@ -3016,7 +3085,16 @@ export class HubStore {
     if (!record) {
       throw new HubError('NOT_FOUND', `Message not found: ${input.messageId}`, 404)
     }
-    if (record.authorId !== ctx.actorId && caller.role !== 'owner' && caller.role !== 'admin') {
+    const isInternalBotAuthor =
+      Boolean(internalOptions?.botAuthor) &&
+      record.authorKind === 'bot' &&
+      record.authorId === internalOptions!.botAuthor!.authorId
+    if (
+      !isInternalBotAuthor &&
+      record.authorId !== ctx.actorId &&
+      caller.role !== 'owner' &&
+      caller.role !== 'admin'
+    ) {
       throw new HubError('FORBIDDEN', 'Only author or owner/admin may edit this message', 403)
     }
     if (record.status === 'deleted') {
@@ -3051,14 +3129,21 @@ export class HubStore {
     const contentSha256 = sha256Hex(text)
     this.stores.content.put(contentSlotId, text)
 
+    const safeMeta =
+      input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
+        ? clone(input.metadata)
+        : undefined
+    const effectiveActorId = isInternalBotAuthor ? record.authorId : ctx.actorId
+    const effectiveDeviceId = isInternalBotAuthor ? record.authorDeviceId : ctx.deviceId
+
     const event = this.appendEvent(
       {
         tenantId,
         conversationId: conv.conversationId,
         conversationSeq: conv.latestSeq,
         type: 'message.edited',
-        actorId: ctx.actorId,
-        deviceId: ctx.deviceId,
+        actorId: effectiveActorId,
+        deviceId: effectiveDeviceId,
         occurredAtMs: nowMs,
         idempotencyKey: input.idempotencyKey,
         visibility: record.visibility,
@@ -3067,7 +3152,8 @@ export class HubStore {
           messageId: record.messageId,
           previousVersion: record.version,
           version: nextVersion,
-          contentSha256
+          contentSha256,
+          ...(safeMeta ? { metadata: safeMeta } : {})
         }
       },
       conv
@@ -3076,12 +3162,15 @@ export class HubStore {
     record.currentContentSlotId = contentSlotId
     record.version = nextVersion
     record.updatedAtMs = nowMs
+    if (safeMeta) {
+      record.metadata = safeMeta
+    }
     record.revisions.push({
       version: nextVersion,
       contentSlotId,
-      editedBy: ctx.actorId,
+      editedBy: effectiveActorId,
       editedAtMs: nowMs,
-      deviceId: ctx.deviceId
+      deviceId: effectiveDeviceId
     })
     record.audit.lastEventId = event.eventId
     record.audit.contentSha256 = contentSha256

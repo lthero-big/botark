@@ -2388,11 +2388,14 @@ impl HubEngine {
             reply_to_message_id: rec.reply_to_message_id.clone(),
             author_id: rec.author_id.clone(),
             author_kind: rec.author_kind.clone(),
+            author_display_name: rec.author_display_name.clone(),
+            author_route: rec.author_route.clone(),
             author_device_id: rec.author_device_id.clone(),
             text,
             version: rec.version,
             status: rec.status.clone(),
             visibility: rec.visibility.clone(),
+            metadata: rec.metadata.clone(),
             created_at_ms: rec.created_at_ms,
             updated_at_ms: rec.updated_at_ms,
             deleted_at_ms: rec.deleted_at_ms,
@@ -2405,7 +2408,7 @@ impl HubEngine {
 
     fn project_event(inner: &HubInner, event: &HubEvent, visible_seq: usize) -> ProjectedHubEvent {
         let allow_keys: &[&str] = match event.event_type.as_str() {
-            "conversation.created" => &["kind", "title", "participantIds"],
+            "conversation.created" => &["kind", "title", "participantIds", "groupMode", "maxTurns"],
             "participant.added" => &["participant"],
             "participant.updated" => &["participantId", "patch"],
             "participant.removed" => &["participantId"],
@@ -2416,13 +2419,22 @@ impl HubEngine {
                 "replyToMessageId",
                 "authorId",
                 "authorKind",
+                "authorDisplayName",
+                "authorRoute",
                 "version",
                 "contentSha256",
+                "metadata",
                 "externalRef",
                 "mentions",
                 "routingReceipts",
             ],
-            "message.edited" => &["messageId", "previousVersion", "version", "contentSha256"],
+            "message.edited" => &[
+                "messageId",
+                "previousVersion",
+                "version",
+                "contentSha256",
+                "metadata",
+            ],
             "message.deleted" => &["messageId", "deletedBy", "reason"],
             "attachment.attached" => &["attachmentId", "parentMessageId", "name", "mimeType", "sizeBytes"],
             "cursor.acked" => &["deviceId", "lastAckedSeq", "lastReadSeq"],
@@ -2607,6 +2619,7 @@ impl HubEngine {
     // Conversations, Participants, Messages, Search, Pin, Attachments, Sync
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_conversation(
         &self,
         ctx: &RequestContext,
@@ -2616,6 +2629,34 @@ impl HubEngine {
         participants_raw: Vec<Value>,
         parent_conversation_id: Option<String>,
         parent_message_id: Option<String>,
+        idempotency_key: Option<&str>,
+    ) -> HubResult<(HubConversation, bool)> {
+        self.create_conversation_with_options(
+            ctx,
+            conversation_id_opt,
+            kind,
+            title,
+            participants_raw,
+            parent_conversation_id,
+            parent_message_id,
+            None,
+            None,
+            idempotency_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_conversation_with_options(
+        &self,
+        ctx: &RequestContext,
+        conversation_id_opt: Option<&str>,
+        kind: &str,
+        title: &str,
+        participants_raw: Vec<Value>,
+        parent_conversation_id: Option<String>,
+        parent_message_id: Option<String>,
+        group_mode_opt: Option<&str>,
+        max_turns_opt: Option<i64>,
         idempotency_key: Option<&str>,
     ) -> HubResult<(HubConversation, bool)> {
         if !matches!(kind, "dm" | "group" | "thread" | "delegation") {
@@ -2631,6 +2672,30 @@ impl HubEngine {
             ));
         }
         assert_no_secrets(clean_title, None)?;
+
+        let (normalized_group_mode, normalized_max_turns) = if kind == "group" {
+            let mode = match group_mode_opt {
+                Some("auto") | None => "auto".to_string(),
+                Some("manual") => "manual".to_string(),
+                Some(_) => {
+                    return Err(HubError::invalid_input(
+                        "groupMode must be \"auto\" or \"manual\"",
+                    ));
+                }
+            };
+            let turns = match max_turns_opt {
+                None => 8u32,
+                Some(n) if (1..=24).contains(&n) => n as u32,
+                Some(_) => {
+                    return Err(HubError::invalid_input(
+                        "maxTurns must be an integer between 1 and 24",
+                    ));
+                }
+            };
+            (Some(mode), Some(turns))
+        } else {
+            (None, None)
+        };
 
         let ledger_key = match idempotency_key {
             Some(k) => {
@@ -2648,7 +2713,9 @@ impl HubEngine {
             &json!({
                 "kind": kind,
                 "title": clean_title,
-                "participants": participants_raw
+                "participants": participants_raw,
+                "groupMode": normalized_group_mode,
+                "maxTurns": normalized_max_turns
             })
             .to_string(),
         );
@@ -2750,6 +2817,8 @@ impl HubEngine {
             updated_at_ms: now,
             latest_seq: 1,
             pinned: Some(false),
+            group_mode: normalized_group_mode,
+            max_turns: normalized_max_turns,
             parent_conversation_id,
             parent_message_id,
             participants,
@@ -2764,6 +2833,12 @@ impl HubEngine {
         ev_payload.insert("kind".into(), json!(conv.kind));
         ev_payload.insert("title".into(), json!(conv.title));
         ev_payload.insert("participantIds".into(), json!(p_ids));
+        if let Some(ref gm) = conv.group_mode {
+            ev_payload.insert("groupMode".into(), json!(gm));
+        }
+        if let Some(mt) = conv.max_turns {
+            ev_payload.insert("maxTurns".into(), json!(mt));
+        }
 
         let ev = Self::append_event_locked(
             &mut inner,
@@ -3009,7 +3084,7 @@ impl HubEngine {
         metadata: Option<&Value>,
         idempotency_key: Option<&str>,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
-        self.post_message_with_id(
+        self.post_message_with_id_internal(
             ctx,
             conversation_id,
             None,
@@ -3021,6 +3096,7 @@ impl HubEngine {
             mentions,
             metadata,
             idempotency_key,
+            None,
         )
     }
 
@@ -3038,6 +3114,66 @@ impl HubEngine {
         mentions: Option<Vec<BotRouteTuple>>,
         metadata: Option<&Value>,
         idempotency_key: Option<&str>,
+    ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
+        self.post_message_with_id_internal(
+            ctx,
+            conversation_id,
+            explicit_message_id_opt,
+            text,
+            thread_id,
+            parent_message_id,
+            reply_to_message_id,
+            visibility_opt,
+            mentions,
+            metadata,
+            idempotency_key,
+            None,
+        )
+    }
+
+    /// Server-internal trusted Bot message write-back channel (RHEA-675 / Contract §1.2).
+    /// External HTTP/WS handlers MUST NOT call this method.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_bot_message(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        text: &str,
+        metadata: Option<&Value>,
+        idempotency_key: Option<&str>,
+        bot_author: &InternalBotAuthor,
+    ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
+        self.post_message_with_id_internal(
+            ctx,
+            conversation_id,
+            None,
+            text,
+            None,
+            None,
+            None,
+            None,
+            None,
+            metadata,
+            idempotency_key,
+            Some(bot_author),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_message_with_id_internal(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        explicit_message_id_opt: Option<&str>,
+        text: &str,
+        thread_id: Option<String>,
+        parent_message_id: Option<String>,
+        reply_to_message_id: Option<String>,
+        visibility_opt: Option<MessageVisibility>,
+        mentions: Option<Vec<BotRouteTuple>>,
+        metadata: Option<&Value>,
+        idempotency_key: Option<&str>,
+        bot_author: Option<&InternalBotAuthor>,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
         if text.trim().is_empty() || text.len() > MAX_TEXT_CHARS {
             return Err(HubError::invalid_input(
@@ -3064,7 +3200,7 @@ impl HubEngine {
             return Err(e);
         }
 
-        let author_kind = {
+        let (caller_kind, caller_display_name, caller_route) = {
             let (_, caller) = Self::require_active_participant(
                 &inner,
                 &ctx.tenant_id,
@@ -3078,7 +3214,64 @@ impl HubEngine {
             if caller.muted == Some(true) {
                 return Err(HubError::forbidden("Muted participants cannot post messages"));
             }
-            caller.kind.clone()
+            (
+                caller.kind.clone(),
+                caller.display_name.clone(),
+                caller.route.clone(),
+            )
+        };
+
+        let (
+            effective_author_id,
+            effective_author_kind,
+            effective_author_display_name,
+            effective_author_route,
+            effective_author_device_id,
+        ) = if let Some(ba) = bot_author {
+            self.validate_route_tuple(&ba.author_route)?;
+            let clean_author_id = {
+                let t = ba.author_id.trim();
+                if t.is_empty() {
+                    ba.author_route.route_key()
+                } else {
+                    t.to_string()
+                }
+            };
+            let clean_display_name = {
+                let t = ba.author_display_name.trim();
+                if t.is_empty() {
+                    ba.author_route.bot_id.clone()
+                } else {
+                    t.to_string()
+                }
+            };
+            let bot_device_id = format!(
+                "hub-bot:{}:{}",
+                ba.author_route.provider_id, ba.author_route.bot_id
+            );
+            (
+                clean_author_id,
+                "bot".to_string(),
+                Some(clean_display_name),
+                Some(ba.author_route.clone()),
+                bot_device_id,
+            )
+        } else {
+            let clean_display_name = {
+                let t = caller_display_name.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            };
+            (
+                ctx.actor_id.clone(),
+                caller_kind,
+                clean_display_name,
+                caller_route,
+                ctx.device_id.clone(),
+            )
         };
 
         let ledger_key = match idempotency_key {
@@ -3098,6 +3291,8 @@ impl HubEngine {
                 "tenantId": ctx.tenant_id,
                 "conversationId": conversation_id,
                 "text": text,
+                "authorId": effective_author_id,
+                "authorKind": effective_author_kind,
                 "threadId": thread_id,
                 "parentMessageId": parent_message_id,
                 "replyToMessageId": reply_to_message_id,
@@ -3146,7 +3341,7 @@ impl HubEngine {
                     .get(&key)
                     .and_then(|list| list.iter().find(|m| m.message_id == trimmed_id))
                 {
-                    let same_author = existing.author_id == ctx.actor_id;
+                    let same_author = existing.author_id == effective_author_id;
                     let initial_rev_text = existing
                         .revisions
                         .first()
@@ -3234,6 +3429,8 @@ impl HubEngine {
             .slots
             .insert(content_slot_id.clone(), text.to_string());
 
+        let safe_meta = metadata.filter(|v| v.is_object()).cloned();
+
         let mut ev_payload = serde_json::Map::new();
         ev_payload.insert("messageId".into(), json!(message_id));
         if let Some(ref t) = thread_id {
@@ -3245,10 +3442,19 @@ impl HubEngine {
         if let Some(ref r) = reply_to_message_id {
             ev_payload.insert("replyToMessageId".into(), json!(r));
         }
-        ev_payload.insert("authorId".into(), json!(ctx.actor_id));
-        ev_payload.insert("authorKind".into(), json!(author_kind));
+        ev_payload.insert("authorId".into(), json!(effective_author_id));
+        ev_payload.insert("authorKind".into(), json!(effective_author_kind));
+        if let Some(ref dname) = effective_author_display_name {
+            ev_payload.insert("authorDisplayName".into(), json!(dname));
+        }
+        if let Some(ref route) = effective_author_route {
+            ev_payload.insert("authorRoute".into(), json!(route));
+        }
         ev_payload.insert("version".into(), json!(1));
         ev_payload.insert("contentSha256".into(), json!(content_sha256));
+        if let Some(ref sm) = safe_meta {
+            ev_payload.insert("metadata".into(), sm.clone());
+        }
         if let Some(ref m) = mentions {
             ev_payload.insert("mentions".into(), json!(m));
         }
@@ -3262,8 +3468,8 @@ impl HubEngine {
             conversation_id,
             seq,
             "message.created",
-            &ctx.actor_id,
-            &ctx.device_id,
+            &effective_author_id,
+            &effective_author_device_id,
             now,
             idempotency_key.map(String::from),
             visibility.clone(),
@@ -3279,13 +3485,16 @@ impl HubEngine {
             thread_id,
             parent_message_id,
             reply_to_message_id,
-            author_id: ctx.actor_id.clone(),
-            author_kind,
-            author_device_id: ctx.device_id.clone(),
+            author_id: effective_author_id.clone(),
+            author_kind: effective_author_kind,
+            author_display_name: effective_author_display_name,
+            author_route: effective_author_route,
+            author_device_id: effective_author_device_id.clone(),
             current_content_slot_id: content_slot_id.clone(),
             version: 1,
             status: "active".to_string(),
             visibility,
+            metadata: safe_meta,
             created_at_ms: now,
             updated_at_ms: now,
             deleted_at_ms: None,
@@ -3293,9 +3502,9 @@ impl HubEngine {
             revisions: vec![MessageRevisionMeta {
                 version: 1,
                 content_slot_id,
-                edited_by: ctx.actor_id.clone(),
+                edited_by: effective_author_id,
                 edited_at_ms: now,
-                device_id: ctx.device_id.clone(),
+                device_id: effective_author_device_id,
             }],
             audit: MessageAuditMeta {
                 created_event_id: event.event_id.clone(),
@@ -3342,6 +3551,57 @@ impl HubEngine {
         expected_version: u32,
         idempotency_key: Option<&str>,
     ) -> HubResult<(HubMessage, bool)> {
+        self.edit_message_internal(
+            ctx,
+            conversation_id,
+            message_id,
+            text,
+            expected_version,
+            None,
+            idempotency_key,
+            None,
+        )
+    }
+
+    /// Server-internal trusted Bot message edit channel (RHEA-675 / Contract §1.2).
+    /// Allows streaming/completion updates on Bot-authored messages without requiring
+    /// the triggering participant to be owner/admin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit_bot_message(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        message_id: &str,
+        text: &str,
+        expected_version: u32,
+        metadata: Option<&Value>,
+        idempotency_key: Option<&str>,
+        bot_author: &InternalBotAuthor,
+    ) -> HubResult<(HubMessage, bool)> {
+        self.edit_message_internal(
+            ctx,
+            conversation_id,
+            message_id,
+            text,
+            expected_version,
+            metadata,
+            idempotency_key,
+            Some(bot_author),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn edit_message_internal(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        message_id: &str,
+        text: &str,
+        expected_version: u32,
+        metadata: Option<&Value>,
+        idempotency_key: Option<&str>,
+        bot_author: Option<&InternalBotAuthor>,
+    ) -> HubResult<(HubMessage, bool)> {
         if text.trim().is_empty() || text.len() > MAX_TEXT_CHARS {
             return Err(HubError::invalid_input(
                 "Edited message text must be non-empty and within 64 KiB",
@@ -3355,7 +3615,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
-        assert_no_secrets(text, None)?;
+        assert_no_secrets(text, metadata)?;
         let caller_role = {
             let (_, caller) = Self::require_active_participant(
                 &inner,
@@ -3396,9 +3656,24 @@ impl HubEngine {
             .and_then(|list| list.iter().position(|m| m.message_id == message_id))
             .ok_or_else(|| HubError::not_found(format!("Message not found: {}", message_id)))?;
 
-        {
+        let is_internal_bot_author = {
             let rec = &inner.event_log.messages_by_conversation[&key][msg_idx];
-            if rec.author_id != ctx.actor_id && caller_role != "owner" && caller_role != "admin" {
+            let matched_bot = bot_author.is_some_and(|ba| {
+                let expected_id = {
+                    let t = ba.author_id.trim();
+                    if t.is_empty() {
+                        ba.author_route.route_key()
+                    } else {
+                        t.to_string()
+                    }
+                };
+                rec.author_kind == "bot" && rec.author_id == expected_id
+            });
+            if !matched_bot
+                && rec.author_id != ctx.actor_id
+                && caller_role != "owner"
+                && caller_role != "admin"
+            {
                 return Err(HubError::forbidden(
                     "Only author or owner/admin may edit this message",
                 ));
@@ -3441,7 +3716,8 @@ impl HubEngine {
                     details,
                 ));
             }
-        }
+            matched_bot
+        };
 
         let seq = {
             let conv = inner
@@ -3462,16 +3738,31 @@ impl HubEngine {
             .slots
             .insert(content_slot_id.clone(), text.to_string());
 
-        let (prev_ver, next_ver, vis) = {
+        let (prev_ver, next_ver, vis, effective_actor_id, effective_device_id) = {
             let rec = &inner.event_log.messages_by_conversation[&key][msg_idx];
-            (rec.version, rec.version + 1, rec.visibility.clone())
+            let actor = if is_internal_bot_author {
+                rec.author_id.clone()
+            } else {
+                ctx.actor_id.clone()
+            };
+            let dev = if is_internal_bot_author {
+                rec.author_device_id.clone()
+            } else {
+                ctx.device_id.clone()
+            };
+            (rec.version, rec.version + 1, rec.visibility.clone(), actor, dev)
         };
+
+        let safe_meta = metadata.filter(|v| v.is_object()).cloned();
 
         let mut ev_payload = serde_json::Map::new();
         ev_payload.insert("messageId".into(), json!(message_id));
         ev_payload.insert("previousVersion".into(), json!(prev_ver));
         ev_payload.insert("version".into(), json!(next_ver));
         ev_payload.insert("contentSha256".into(), json!(content_sha256));
+        if let Some(ref sm) = safe_meta {
+            ev_payload.insert("metadata".into(), sm.clone());
+        }
 
         let event = Self::append_event_locked(
             &mut inner,
@@ -3479,8 +3770,8 @@ impl HubEngine {
             conversation_id,
             seq,
             "message.edited",
-            &ctx.actor_id,
-            &ctx.device_id,
+            &effective_actor_id,
+            &effective_device_id,
             now,
             idempotency_key.map(String::from),
             vis,
@@ -3492,12 +3783,15 @@ impl HubEngine {
         rec.current_content_slot_id = content_slot_id.clone();
         rec.version = next_ver;
         rec.updated_at_ms = now;
+        if let Some(sm) = safe_meta {
+            rec.metadata = Some(sm);
+        }
         rec.revisions.push(MessageRevisionMeta {
             version: next_ver,
             content_slot_id,
-            edited_by: ctx.actor_id.clone(),
+            edited_by: effective_actor_id,
             edited_at_ms: now,
-            device_id: ctx.device_id.clone(),
+            device_id: effective_device_id,
         });
         rec.audit.last_event_id = event.event_id.clone();
         rec.audit.content_sha256 = content_sha256;
