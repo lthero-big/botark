@@ -3658,3 +3658,20 @@ pub fn sanitize_upstream_error(msg: &str) -> String {
         "UPSTREAM_UNAVAILABLE".into()
     }
 }
+
+pub fn catalog_capabilities(entries: &[PlatformConnectorCatalogEntry]) -> Vec<Value> {
+    entries
+        .iter()
+        .map(|e| {
+            let mut item = json!(e);
+            item["closedPlatformCollabCapability"] = json!(crate::availability::capability(
+                &e.provider_id,
+                &e.tier,
+                &e.default_locality,
+                false,
+                false
+            ));
+            item
+        })
+        .collect()
+}

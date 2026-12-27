@@ -1,3 +1,6 @@
+import { redactSecretsInText } from '@shared/hub/delegationGuard'
+import type { LocalNodeCollabJobLease } from '@shared/hub/botAvailability'
+import { formatBotRouteKey } from '@shared/hub/types'
 import { hostname } from 'node:os'
 import {
   makeHubAccountNamespace,
@@ -10,6 +13,7 @@ import type {
 } from '@shared/desktopServerBridge'
 import {
   postExecutionNodeStatus,
+  postCollabJob,
   type PostExecutionNodeStatusParams,
   type PostExecutionNodeStatusResult
 } from './hubTransport'
@@ -26,6 +30,7 @@ function mapNodePlatform(platform: NodeJS.Platform): 'mac' | 'windows' | 'linux'
 }
 
 export interface LocalExecutionNodeManagerOptions {
+  readonly relay?: LocalRelayWorker
   readonly store: DesktopServerProfileStore
   readonly nodeId?: string
   readonly displayName?: string
@@ -42,6 +47,7 @@ export interface LocalExecutionNodeManagerOptions {
  * when switching Hubs or quitting the app. Completely independent of legacy LAN QR sync.
  */
 export class LocalExecutionNodeManager {
+  private readonly relay?: LocalRelayWorker
   private readonly store: DesktopServerProfileStore
   private readonly postStatus: (params: PostExecutionNodeStatusParams) => Promise<PostExecutionNodeStatusResult>
   private readonly now: () => number
@@ -65,6 +71,7 @@ export class LocalExecutionNodeManager {
   private inFlight: Promise<DesktopExecutionNodeStatusView> | null = null
 
   constructor(options: LocalExecutionNodeManagerOptions) {
+    this.relay = options.relay
     this.store = options.store
     this.postStatus = options.postStatus ?? postExecutionNodeStatus
     this.now = options.now ?? Date.now
@@ -115,6 +122,7 @@ export class LocalExecutionNodeManager {
   }
 
   private clearTimer(): void {
+    this.relay?.stop()
     if (this.timer) {
       clearInterval(this.timer)
       this.timer = null
@@ -210,6 +218,7 @@ export class LocalExecutionNodeManager {
 
     const profile = this.store.getProfile(this.hubId)
     if (!profile) {
+      this.relay?.stop()
       this.status = 'offline'
       this.offlineReason = offlineReason ?? 'hub_not_found'
       this.lastErrorCode = 'hub_not_found'
@@ -218,11 +227,14 @@ export class LocalExecutionNodeManager {
       return this.getStatus()
     }
 
+    const target = this.timer
     const secret = await this.store.readSessionSecretForMain({
       hubId: this.hubId,
       accountId: this.accountId
     })
+    if (target !== this.timer) return this.getStatus()
     if (!secret) {
+      this.relay?.stop()
       this.status = 'offline'
       this.offlineReason = offlineReason ?? 'session_not_authenticated'
       this.lastErrorCode = 'session_not_authenticated'
@@ -231,7 +243,7 @@ export class LocalExecutionNodeManager {
       return this.getStatus()
     }
 
-    const result = await this.postStatus({
+    const params: PostExecutionNodeStatusParams = {
       endpointUrl: profile.endpointUrl,
       kind: profile.kind,
       allowIsolatedLoopback: profile.allowIsolatedLoopback,
@@ -246,7 +258,16 @@ export class LocalExecutionNodeManager {
       offlineReason: desiredStatus === 'offline' ? (offlineReason ?? 'desktop_offline') : undefined,
       timeoutMs,
       now: this.now
-    })
+    }
+    const result = await this.postStatus(params)
+    if (target !== this.timer) return this.getStatus()
+    if (this.enabled && this.timer && desiredStatus === 'online' && result.ok && result.node.status === 'online' &&
+        profile.endpointUrl === this.store.getProfile(this.hubId)?.endpointUrl && result.node.accountId === this.accountId &&
+        result.node.nodeId === this.nodeId) {
+      this.relay?.start(params, this.hubId, this.accountId)
+    } else {
+      this.relay?.stop()
+    }
 
     if (!result.ok) {
       this.status = 'offline'
@@ -268,5 +289,125 @@ export class LocalExecutionNodeManager {
     this.lastErrorMessage = undefined
     this.emit()
     return this.getStatus()
+  }
+}
+
+function containsLocalSecret(text: string): boolean {
+  return redactSecretsInText(text).redactedCount > 0 ||
+    /(?:\bwhsec_[A-Za-z0-9+/=_-]{12,}|\bpersist:[a-zA-Z0-9._:-]{2,}|\bAIza[0-9A-Za-z_-]{20,}|\b(?:SAPISID|__Secure-3PSID|SIDCC)=|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\binternal\.[a-zA-Z0-9._:-]{3,})/.test(text)
+}
+
+type Progress = {
+  phase: 'dispatching' | 'accepted_by_platform' | 'streaming' | 'waiting_platform_approval'
+  acceptedAtMs?: number
+  platformApprovalRef?: string
+}
+
+type RelayResult =
+  | { outcome: 'completed'; replyText: string; providerSessionId: string; acceptedAtMs?: number }
+  | { outcome: 'failed' | 'timeout' | 'auth_expired' }
+  | { outcome: 'cancelled'; cancellationOutcome: 'remote_interrupted' | 'local_wait_aborted' | 'queued_cancelled' }
+
+export type IsolatedExecutor = (
+  lease: LocalNodeCollabJobLease,
+  signal: AbortSignal,
+  report: (progress: Progress) => Promise<void>
+) => Promise<RelayResult>
+
+/** Only explicitly injected isolated adapters can consume a job. No primary chat fallback. */
+export class LocalRelayWorker {
+  private readonly seen = new Map<string, number>()
+  private controller?: AbortController
+  private timer?: ReturnType<typeof setInterval>
+  private params?: PostExecutionNodeStatusParams
+  private busy = false
+
+  constructor(
+    private readonly adapters: ReadonlyMap<string, IsolatedExecutor>,
+    private readonly post = postCollabJob
+  ) {}
+
+  start(params: PostExecutionNodeStatusParams, hubId: string, accountId: string): void {
+    this.params = params
+    if (this.timer || !this.adapters.size) return
+    const poll = (): void => {
+      if (!this.params || this.busy) return
+      this.busy = true
+      const controller = new AbortController()
+      this.controller = controller
+      void this.consume(this.params, hubId, accountId, controller)
+        .catch(() => controller.abort())
+        .finally(() => { this.busy = false })
+    }
+    this.timer = setInterval(poll, 2000)
+    this.timer.unref?.()
+    poll()
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = undefined
+    this.params = undefined
+    this.controller?.abort()
+  }
+
+  private async consume(params: PostExecutionNodeStatusParams, hub: string, account: string, controller: AbortController): Promise<void> {
+    const { leases } = await this.post(params, 'claim', {
+      maxJobs: 1, waitMs: 0, exposedBotKeys: params.exposedBotKeys, supportedProviders: [...this.adapters.keys()]
+    })
+    if (!Array.isArray(leases) || leases.length !== 1 || controller.signal.aborted) return
+    const job = leases[0] as LocalNodeCollabJobLease
+    const now = (params.now ?? Date.now)()
+    const route = job.targetRoute
+    const execute = this.adapters.get(route.providerId)
+    if (!execute || !['meta-muse', 'grok', 'gemini-web', 'antigravity', 'hermes', 'hark'].includes(route.providerId) ||
+        route.accountId !== account || route.hubId !== hub || !params.exposedBotKeys.includes(formatBotRouteKey(route)) ||
+        job.includesFullHistory !== false || job.isolatedSessionMode !== 'fresh_session' ||
+        !/^njl_[a-f0-9-]+$/.test(job.leaseId) || !/^[a-f0-9]{64}$/.test(job.dedupKey) ||
+        !Number.isFinite(job.leaseExpiresAtMs) || job.leaseExpiresAtMs <= now ||
+        (job.turnIndex === 1 && job.collabProviderSessionId != null)) return
+    for (const [key, until] of this.seen) if (until <= now) this.seen.delete(key)
+    if (this.seen.has(job.dedupKey)) return
+    this.seen.set(job.dedupKey, now + 300_000)
+    let progress: Progress = { phase: 'dispatching' }
+    let pending = Promise.resolve()
+    let cancelled = false
+    const beat = (next: Progress): Promise<void> => {
+      progress = next
+      pending = pending.then(async () => {
+        if (controller.signal.aborted) return
+        const { phase, acceptedAtMs, platformApprovalRef } = next
+        if (platformApprovalRef && containsLocalSecret(platformApprovalRef)) throw new Error('Rejected approval reference')
+        const res = await this.post(params, 'heartbeat', { phase, acceptedAtMs, platformApprovalRef }, job.leaseId)
+        if (res.revoked || res.cancelRequested) {
+          cancelled = !res.revoked
+          controller.abort()
+        }
+      }).catch(() => controller.abort())
+      return pending
+    }
+    const renewal = setInterval(() => { void beat(progress) }, 10_000)
+    const timeout = setTimeout(() => controller.abort(), Math.min(90_000, job.timeoutMs))
+    let result: RelayResult
+    try {
+      await beat(progress)
+      if (controller.signal.aborted) result = { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
+      else result = await execute(job, controller.signal, beat)
+    } catch {
+      result = { outcome: 'failed' }
+    } finally {
+      clearInterval(renewal)
+      clearTimeout(timeout)
+    }
+    await pending
+    if (controller.signal.aborted && !cancelled) return
+    if (cancelled && result.outcome !== 'cancelled') result = { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+    if (result.outcome === 'completed' && (containsLocalSecret(result.replyText) || containsLocalSecret(result.providerSessionId))) {
+      result = { outcome: 'failed' }
+    }
+    const body = result.outcome === 'completed'
+      ? { outcome: result.outcome, replyText: result.replyText, providerSessionId: result.providerSessionId, acceptedAtMs: result.acceptedAtMs }
+      : result.outcome === 'cancelled' ? { outcome: result.outcome, cancellationOutcome: result.cancellationOutcome } : { outcome: result.outcome }
+    await this.post(params, 'complete', body, job.leaseId)
   }
 }
