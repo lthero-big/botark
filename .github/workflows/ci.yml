@@ -337,6 +337,15 @@ jobs:
             fi
             node scripts/verify-mac-dmg.mjs --dmg "${x64_dmgs[0]}" --expect-isolated-trial --skip-launch
           fi
+      - name: Verify packaged Electron realtime against isolated Rust Hub (Apple Silicon)
+        if: ${{ matrix.os == 'macos-latest' }}
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cargo build --locked --manifest-path rust/botark-hub/Cargo.toml --bin botark-hub
+          node scripts/rust-hub-lab/mac-electron-ws.mjs
       - name: Stage per-architecture artifacts with verified SHA256
         shell: bash
         env:

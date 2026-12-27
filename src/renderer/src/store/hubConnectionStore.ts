@@ -159,6 +159,7 @@ import {
   removeDesktopProfileFromMain,
   saveDesktopSessionToVault,
   setDesktopActiveSelection,
+  waitForDesktopSelection,
   stripTokensForDesktopLocalStorage,
   syncDesktopProfileToMain
 } from '@/services/desktopHubVaultBridge'
@@ -795,7 +796,9 @@ export function mergeCollabThreadUpdate(
   return next.slice(0, 200)
 }
 
+let wsGeneration = 0
 function teardownActiveWs(manual = true): void {
+  wsGeneration++
   wsManualClosed = manual
   if (wsReconnectTimer !== null) {
     clearTimeout(wsReconnectTimer)
@@ -1920,7 +1923,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         err.status === 401 &&
         err.code !== 'VAULT_SESSION_UNAVAILABLE' &&
         err.code !== 'SAFE_STORAGE_UNAVAILABLE' &&
-        err.code !== 'REFRESH_COOKIE_MISSING'
+        err.code !== 'REFRESH_COOKIE_MISSING' &&
+        err.code !== 'session_not_authenticated'
       ) {
         // Retry once after refreshing short-lived token
         const refreshed = await ensureValidAuth(
@@ -2766,7 +2770,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         abortDesktopHubScope({ hubId: target.hubId })
         removeDesktopProfileFromMain(target.hubId)
       }
-      if (get().activeProfileId === profileId) {
+      const removingActive = get().activeProfileId === profileId
+      if (removingActive) {
         teardownActiveWs(true)
         for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
         activeRunAbortControllers.clear()
@@ -2790,6 +2795,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ...(wasActive ? { wsStatus: 'disconnected' as const } : {})
         }
       })
+      if (removingActive && getDesktopServerProfilesBridge()) {
+        const fallback = get().getActiveProfile()
+        void setDesktopActiveSelection({ hubId: fallback?.hubId ?? null, accountId: get().activeAccountId })
+        if (fallback?.hubId && get().activeAccountId) void get().connectActiveWs()
+      }
       pushNotice('info', `已删除服务器「${target.displayName}」及其本机隔离缓存与凭据。`)
     },
 
@@ -4021,10 +4031,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
       bindWsHealthListeners()
       teardownActiveWs(false)
+      const generation = wsGeneration
       set({ wsStatus: 'connecting', wsManualDisconnected: false })
 
       try {
+        if (getDesktopServerProfilesBridge()) {
+          const selected = await waitForDesktopSelection()
+          if (generation !== wsGeneration || get().getActiveScopeKey() !== scopeKey) return
+          if (!selected) {
+            set({ wsStatus: 'disconnected' })
+            return
+          }
+        }
         const ticketRes = await runAuthed((auth) => issueHubWsTicket(auth))
+        if (generation !== wsGeneration || get().getActiveScopeKey() !== scopeKey) return
         const scoped = get().scopedData[scopeKey]
         const targetConvId = conversationId ?? scoped?.activeConversationId ?? undefined
         const afterCursor = targetConvId ? scoped?.cursorsByConversationId[targetConvId] : undefined
@@ -4032,7 +4052,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         activeWsScope = scopeKey
         activeWs = connectHubWebSocket({
           wsUrl: profile.wsUrl,
-          ticket: ticketRes.ticket,
+          ...('desktopSocketId' in ticketRes
+            ? { desktopSocketId: ticketRes.desktopSocketId }
+            : { ticket: ticketRes.ticket }),
           conversationId: targetConvId,
           afterCursor,
           onReady: (frame) => {
@@ -4130,7 +4152,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             get().handleSessionRevoked(hubId, accountId, reason)
           },
           onClose: ({ code }) => {
-            if (wsManualClosed || code === 4401 || code === 4403 || activeWsScope !== scopeKey) {
+            if (generation !== wsGeneration || wsManualClosed || code === 4401 || code === 4403 || activeWsScope !== scopeKey) {
               return
             }
             set({ wsStatus: 'reconnecting' })
@@ -4140,10 +4162,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           }
         })
       } catch (err) {
-        if (wsManualClosed || get().wsStatus === 'revoked') {
+        if (generation !== wsGeneration || wsManualClosed || get().wsStatus === 'revoked') {
           return
         }
-        if (err instanceof HubClientError && isReauthRequiredError(err)) {
+        if (err instanceof HubClientError && (
+          err.code === 'session_not_authenticated' || err.code === 'SCOPE_NOT_ACTIVE' ||
+          err.code === 'VAULT_SESSION_UNAVAILABLE' || isReauthRequiredError(err)
+        )) {
+          teardownActiveWs(true)
           set({ wsStatus: 'disconnected' })
           return
         }
