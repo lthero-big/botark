@@ -12,12 +12,14 @@ import {
   UserMinus,
   UserRoundCheck
 } from 'lucide-react'
-import type { ConnectionStatus, PlatformId } from '@adapters/types'
+import type { PlatformId } from '@adapters/types'
+import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import { AccountAvatar } from '@/components/ui/Avatar'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { cn } from '@/lib/cn'
 import { useBotStore } from '@/store/botStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot, BotAccount } from '@/types'
 import { useT } from '@/lib/i18n'
 
@@ -43,16 +45,6 @@ const LOGIN_CTA_LABEL: Record<PlatformId, string> = {
   today: 'Sign in with Today'
 }
 
-// Raw English keys translated at render time (ui/Status.tsx's STATUS_LABEL freezes the startup locale).
-const STATUS_TOOLTIP_LABEL: Record<ConnectionStatus, string> = {
-  online: 'Idle',
-  busy: 'Running',
-  connecting: 'Connecting',
-  attention: 'Action required',
-  offline: 'Offline',
-  error: 'Error'
-}
-
 /**
  * One row per account: avatar with status dot and name. The row picks the
  * sending account; signed-out accounts on all 4 platforms offer 1-click login.
@@ -60,6 +52,7 @@ const STATUS_TOOLTIP_LABEL: Record<ConnectionStatus, string> = {
 export function AccountList({ bot, accounts }: AccountListProps) {
   useDesktopLocale()
   const t = useT()
+  const locale = usePrefsStore((s) => s.locale)
   const setActiveAccount = useBotStore((s) => s.setActiveAccount)
   const connectAccount = useBotStore((s) => s.connectAccount)
   const disconnectAccount = useBotStore((s) => s.disconnectAccount)
@@ -119,15 +112,23 @@ export function AccountList({ bot, accounts }: AccountListProps) {
     <ul className="divide-y divide-line">
       {accounts.map((account) => {
         const active = account.id === bot.activeAccountId
-        const connected =
-          account.status === 'online' ||
-          account.status === 'busy' ||
-          account.status === 'attention'
-        const connecting = account.status === 'connecting'
+        const resolvedStatus = resolveLocalAccountStatus({
+          platformId: account.platformId,
+          status: account.status,
+          statusDetail: account.statusDetail,
+          gatewayState: account.gatewayState,
+          runState: account.runState,
+          pending: account.pending,
+          locale
+        })
+        const connected = resolvedStatus.isReady
+        const connecting =
+          resolvedStatus.gatewayState === 'connecting' ||
+          resolvedStatus.gatewayState === 'reconnecting'
         const unread = account.unread ?? 0
         const name = account.label || account.displayName
-        const showError = account.status === 'error' && account.statusDetail
-        const showConnectingDetail = connecting && account.statusDetail
+        const showError = resolvedStatus.dotTone === 'error' && Boolean(resolvedStatus.detail)
+        const showConnectingDetail = connecting && Boolean(resolvedStatus.detail)
         const showSignInRow = !connected && !connecting && editingId !== account.id
         const loginLabel = t(LOGIN_CTA_LABEL[account.platformId])
 
@@ -141,7 +142,7 @@ export function AccountList({ bot, accounts }: AccountListProps) {
           >
             {editingId === account.id ? (
               <span className="flex min-w-0 flex-1 items-center gap-2.5">
-                <AccountAvatar name={account.displayName} status={account.status} />
+                <AccountAvatar name={account.displayName} status={resolvedStatus.avatarStatus} />
                 <InlineEdit
                   value={name}
                   label={t('Account name')}
@@ -155,11 +156,11 @@ export function AccountList({ bot, accounts }: AccountListProps) {
                 type="button"
                 disabled={!several}
                 onClick={() => setActiveAccount(bot.id, account.id)}
-                title={[account.handle, t(STATUS_TOOLTIP_LABEL[account.status] ?? account.status)].filter(Boolean).join(' · ')}
+                title={[account.handle, resolvedStatus.summaryLabel].filter(Boolean).join(' · ')}
                 className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md text-left disabled:cursor-default"
               >
                 <span className="relative shrink-0">
-                  <AccountAvatar name={account.displayName} status={account.status} />
+                  <AccountAvatar name={account.displayName} status={resolvedStatus.avatarStatus} />
                   {unread > 0 && (
                     <span className="absolute -top-1 -right-1 grid h-4 min-w-4 place-items-center rounded-full bg-accent-600 px-1 text-[10px] font-medium text-white tabular-nums">
                       {unread > 99 ? '99+' : unread}
@@ -170,12 +171,12 @@ export function AccountList({ bot, accounts }: AccountListProps) {
                   <span className="block truncate text-[13px] leading-[18px] text-ink">{name}</span>
                   {showError && (
                     <span className="block truncate text-[12px] leading-4 text-status-error">
-                      {desktopNotice(account.statusDetail)}
+                      {desktopNotice(resolvedStatus.detail)}
                     </span>
                   )}
                   {showConnectingDetail && (
                     <span className="block truncate text-[12px] leading-4 text-status-attention-ink">
-                      {desktopNotice(account.statusDetail)}
+                      {desktopNotice(resolvedStatus.detail)}
                     </span>
                   )}
                 </span>
@@ -239,7 +240,7 @@ export function AccountList({ bot, accounts }: AccountListProps) {
                       </MenuItem>
                       <MenuItem onSelect={() => void connectAccount(account.id)}>
                         <Plug aria-hidden />{' '}
-                        {account.status === 'error' ? t('Retry connection') : t('Reconnect')}
+                        {resolvedStatus.dotTone === 'error' ? t('Retry connection') : t('Reconnect')}
                       </MenuItem>
                     </>
                   )}

@@ -349,6 +349,8 @@ export interface LocalAccountStatusView {
   readonly gatewayState: ProviderGatewayState
   readonly runState: BotRunState
   readonly connectionStatus: AccountConnectionStatus
+  /** Visual status aligned 1:1 with `dotTone` + `runState` for `BotAvatar` / `AccountAvatar` / `StatusDot`. */
+  readonly avatarStatus: AccountConnectionStatus
   readonly dotTone: BotAvailabilityDotTone
   readonly isReady: boolean
   readonly isRunning: boolean
@@ -381,8 +383,41 @@ export function resolveLocalAccountStatus(input: LocalAccountStatusInput): Local
   let authExpired = false
   let failureKind: GatewayFailureKind = 'none'
 
-  if (input.gatewayState) {
+  const classified = classifyGatewayFailure({ detail: rawDetail, status: input.status })
+  const hasWaitingDetail = Boolean(
+    rawDetail && (isWaitingGatewayDetail(rawDetail) || isReconnectingDetail(rawDetail))
+  )
+  const statusDisagreesWithReady =
+    input.status === 'offline' ||
+    input.status === 'error' ||
+    input.status === 'connecting' ||
+    hasWaitingDetail ||
+    Boolean(rawDetail && NO_AGENT_RE.test(rawDetail))
+
+  // Defensive consistency guard: never trust a stale explicit `gatewayState` that
+  // contradicts the live `status` (e.g. `gatewayState: 'ready'` after logout/restart
+  // reset `status: 'offline'`, or stale `gatewayState: 'offline'` after login set `status: 'online'`).
+  const explicitGatewayValid =
+    input.gatewayState !== undefined &&
+    !(input.gatewayState === 'ready' && statusDisagreesWithReady) &&
+    !(
+      (input.gatewayState === 'offline' || input.gatewayState === 'awaiting_auth') &&
+      (input.status === 'online' || input.status === 'busy' || input.status === 'attention') &&
+      !hasWaitingDetail &&
+      !classified.authExpired
+    )
+
+  if (explicitGatewayValid && input.gatewayState) {
     gatewayState = input.gatewayState
+    // Refine coarse `'error'` / `'offline'` gateway states when diagnostic detail proves
+    // expired auth, missing login, CVM verification, or reconnecting.
+    if (gatewayState === 'error' || gatewayState === 'offline') {
+      if (classified.gatewayState === 'awaiting_auth') {
+        gatewayState = 'awaiting_auth'
+      } else if (gatewayState === 'offline' && input.pending && rawDetail && !AUTH_MISSING_RE.test(rawDetail) && !AUTH_EXPIRED_RE.test(rawDetail)) {
+        gatewayState = isReconnectingDetail(rawDetail) ? 'reconnecting' : 'connecting'
+      }
+    }
     runState =
       hasApprovals
         ? 'awaiting_approval'
@@ -390,14 +425,13 @@ export function resolveLocalAccountStatus(input: LocalAccountStatusInput): Local
           ? 'running'
           : input.runState ?? (input.status === 'busy' && gatewayState === 'ready' ? 'running' : 'idle')
     if (gatewayState !== 'ready') {
-      const classified = classifyGatewayFailure({ detail: rawDetail, status: input.status })
-      authExpired = classified.authExpired || (gatewayState === 'awaiting_auth' && input.status === 'error')
-      failureKind = classified.kind
+      authExpired =
+        classified.authExpired ||
+        (gatewayState === 'awaiting_auth' && input.status === 'error')
+      failureKind = classified.kind === 'none' && gatewayState === 'error' ? 'network' : classified.kind
     }
   } else {
-    // Infer honestly from legacy/persisted AccountStatus + statusDetail without ever fabricating green ready.
-    const classified = classifyGatewayFailure({ detail: rawDetail, status: input.status })
-
+    // Infer honestly from AccountStatus + statusDetail without ever fabricating green ready.
     if (input.status === 'connecting') {
       gatewayState =
         classified.kind === 'reconnecting' || classified.gatewayState === 'reconnecting'
@@ -423,8 +457,7 @@ export function resolveLocalAccountStatus(input: LocalAccountStatusInput): Local
       runState = 'idle'
     } else if (
       (input.status === 'online' || input.status === 'busy') &&
-      rawDetail &&
-      (isWaitingGatewayDetail(rawDetail) || isReconnectingDetail(rawDetail))
+      hasWaitingDetail
     ) {
       // Defensive guard against stale persisted 0.27.1 snapshots or legacy adapters that
       // left status='online'/'busy' alongside "Waiting for muse.ai gateway…".
@@ -480,6 +513,19 @@ export function resolveLocalAccountStatus(input: LocalAccountStatusInput): Local
               ? 'error'
               : 'offline'
             : 'offline'
+
+  const avatarStatus: AccountConnectionStatus =
+    dotTone === 'online'
+      ? runState === 'running'
+        ? 'busy'
+        : 'online'
+      : dotTone === 'attention'
+        ? isReady && runState === 'awaiting_approval'
+          ? 'attention'
+          : 'connecting'
+        : dotTone === 'error'
+          ? 'error'
+          : 'offline'
 
   const gatewayLabel = (() => {
     switch (gatewayState) {
@@ -560,6 +606,7 @@ export function resolveLocalAccountStatus(input: LocalAccountStatusInput): Local
     gatewayState,
     runState,
     connectionStatus,
+    avatarStatus,
     dotTone,
     isReady,
     isRunning,

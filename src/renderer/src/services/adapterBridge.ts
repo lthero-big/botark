@@ -1,6 +1,7 @@
 import { getEventBot } from './sessionEvents'
 import { adapterRegistry } from "@adapters/registry"
 import type { AdapterEvent, IncomingMessage, PlatformId } from "@adapters/types"
+import { resolveLocalAccountStatus } from "@shared/hub/localAccountStatus"
 import { useBotStore } from "@/store/botStore"
 import { useDsBotSecretsStore } from "@/store/dsBotSecretsStore"
 import { usePeerSelection } from "@/services/peerSelection"
@@ -123,7 +124,35 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       break
     }
     case "approvals":
-      if (event.pending.length > 0) store.setAccountStatus(event.accountId, "attention")
+      if (event.pending.length > 0) {
+        const current = store.accounts[event.accountId]
+        const resolved = current
+          ? resolveLocalAccountStatus({
+              platformId: current.platformId,
+              status: current.status,
+              statusDetail: current.statusDetail,
+              gatewayState: current.gatewayState,
+              runState: current.runState,
+              pending: current.pending
+            })
+          : undefined
+        if (resolved && !resolved.isReady) {
+          store.setAccountStatus(
+            event.accountId,
+            resolved.connectionStatus,
+            current?.statusDetail,
+            {
+              gatewayState: resolved.gatewayState,
+              runState: "awaiting_approval"
+            }
+          )
+        } else {
+          store.setAccountStatus(event.accountId, "attention", current?.statusDetail, {
+            gatewayState: "ready",
+            runState: "awaiting_approval"
+          })
+        }
+      }
       break
     case "login":
       if (!event.signedIn) {

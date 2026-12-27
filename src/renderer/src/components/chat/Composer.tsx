@@ -3,6 +3,7 @@ import { usePromptSlashMenu } from './PromptSlashMenu'
 import { WorkspaceTools } from '@/rooms/WorkspaceTools'
 import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
 import type { AttachmentMeta } from '@adapters/types'
+import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import { OUTBOX_MAX_ATTACHMENTS, OUTBOX_MAX_ATTACHMENT_APPROX_MB, checkOutboxAttachmentLimits } from '@shared/outbox'
 import { ArrowUp, CornerDownRight, FileText, Film, ListPlus, Loader2, LogIn, Music, Plus, PlugZap, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
@@ -67,8 +68,18 @@ function ConnectionNotice({
   onCueLogin?: () => void
 }) {
   useDesktopLocale()
-  const isError = account.status === 'error'
-  const isConnecting = account.status === 'connecting'
+  const resolvedStatus = resolveLocalAccountStatus({
+    platformId: account.platformId,
+    status: account.status,
+    statusDetail: account.statusDetail,
+    gatewayState: account.gatewayState,
+    runState: account.runState,
+    pending: account.pending
+  })
+  const isError = resolvedStatus.dotTone === 'error'
+  const isConnecting =
+    resolvedStatus.gatewayState === 'connecting' ||
+    resolvedStatus.gatewayState === 'reconnecting'
   const isMuse = account.platformId === 'meta-muse'
   const isGrok = account.platformId === 'grok'
   const isHark = account.platformId === 'hark'
@@ -86,7 +97,7 @@ function ConnectionNotice({
       >
         <Loader2 className="size-4 shrink-0 animate-spin text-status-attention-ink motion-reduce:animate-none" aria-hidden />
         <span className="min-w-0 flex-1 text-[13px] text-ink-secondary">
-          {account.statusDetail ?? desktopCopy("正在连接平台网关，连接确认前暂不可发送…", "Connecting to provider gateway…")}
+          {resolvedStatus.detail ?? desktopCopy("正在连接平台网关，连接确认前暂不可发送…", "Connecting to provider gateway…")}
         </span>
         <Button size="sm" variant="ghost" onClick={onConnect} disabled={account.pending}>
           {desktopCopy("重新连接", "Reconnect")}
@@ -269,8 +280,18 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
   const replyTarget = useBotStore((s) => s.replyingTo[bot.id])
   const setReplyTarget = useBotStore((s) => s.setReplyTarget)
 
-  const connected =
-    !account?.pending && (account?.status === 'online' || account?.status === 'busy' || account?.status === 'attention')
+  const resolvedAccountStatus = account
+    ? resolveLocalAccountStatus({
+        platformId: account.platformId,
+        status: account.status,
+        statusDetail: account.statusDetail,
+        gatewayState: account.gatewayState,
+        runState: account.runState,
+        pending: account.pending,
+        typing
+      })
+    : undefined
+  const connected = !account?.pending && Boolean(resolvedAccountStatus?.isReady)
   const isBusy = busy ?? typing
   const [multiline, setMultiline] = useState(false)
   const expanded = multiline || attachments.length > 0 || Boolean(replyTarget)

@@ -4,7 +4,11 @@ import { persist } from 'zustand/middleware'
 import { shallow } from 'zustand/shallow'
 import { adapterRegistry } from '@adapters/registry'
 import { AdapterError, type AttachmentMeta, type ConnectionStatus, type IncomingMessage, type PlatformId, type SendReceipt } from '@adapters/types'
-import type { BotRunState, ProviderGatewayState } from '@shared/hub/localAccountStatus'
+import {
+  resolveLocalAccountStatus,
+  type BotRunState,
+  type ProviderGatewayState
+} from '@shared/hub/localAccountStatus'
 import { createId } from '@shared/id'
 import { classifyOutboxSendError, outboxMessageId, outboxQueueKey, type OutboxPauseReason } from '@shared/outbox'
 import type { MobileSendCommand, MobileSendResult } from '@shared/mobileSync'
@@ -68,7 +72,7 @@ function partializeWorkspace(state: BotHubState) {
   if (sourceAccounts !== state.accounts) {
     sourceAccounts = state.accounts
     const accounts = Object.fromEntries(Object.entries(state.accounts).map(([id, account]) => {
-      const { pending: _pending, ...saved } = account
+      const { pending: _pending, gatewayState: _gatewayState, runState: _runState, ...saved } = account
       const previous = persistedAccounts[id]
       return [id, previous && shallow(previous, saved) ? previous : saved]
     }))
@@ -829,7 +833,25 @@ export const useBotStore = create<BotHubState>()(
     set((state) => {
       const account = state.accounts[accountId]
       if (!account) return state
-      const next = { ...account, ...patch }
+      const touchesStatus = 'status' in patch || 'statusDetail' in patch
+      let normalizedPatch: Partial<BotAccount> = patch
+      if (touchesStatus && (!('gatewayState' in patch) || !('runState' in patch))) {
+        const nextStatus = patch.status ?? account.status
+        const nextDetail = 'statusDetail' in patch ? patch.statusDetail : account.statusDetail
+        const nextPending = 'pending' in patch ? patch.pending : account.pending
+        const derived = resolveLocalAccountStatus({
+          platformId: account.platformId,
+          status: nextStatus,
+          statusDetail: nextDetail,
+          pending: nextPending
+        })
+        normalizedPatch = {
+          ...patch,
+          ...(!('gatewayState' in patch) ? { gatewayState: derived.gatewayState } : {}),
+          ...(!('runState' in patch) ? { runState: derived.runState } : {})
+        }
+      }
+      const next = { ...account, ...normalizedPatch }
       return shallow(account, next) ? state : { accounts: { ...state.accounts, [accountId]: next } }
     })
 
@@ -2882,28 +2904,13 @@ export const useBotStore = create<BotHubState>()(
     },
 
     setAccountStatus: (accountId, status, detail, meta) => {
-      const inferredGateway: ProviderGatewayState =
-        meta?.gatewayState ??
-        (status === 'online' || status === 'busy' || status === 'attention'
-          ? 'ready'
-          : status === 'connecting'
-            ? 'connecting'
-            : status === 'error'
-              ? 'error'
-              : 'offline')
-      const inferredRun: BotRunState =
-        meta?.runState ??
-        (status === 'attention'
-          ? 'awaiting_approval'
-          : status === 'busy'
-            ? 'running'
-            : 'idle')
-      patchAccount(accountId, {
+      const patch: Partial<BotAccount> = {
         status,
-        gatewayState: inferredGateway,
-        runState: inferredRun,
         statusDetail: detail
-      })
+      }
+      if (meta?.gatewayState !== undefined) patch.gatewayState = meta.gatewayState
+      if (meta?.runState !== undefined) patch.runState = meta.runState
+      patchAccount(accountId, patch)
     },
 
     connectAccount: async (accountId) => {

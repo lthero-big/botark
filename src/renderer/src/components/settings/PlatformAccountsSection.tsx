@@ -284,7 +284,7 @@ function MuseAccountsSection({
                           avatar={ownerBot?.avatar}
                           avatarShape={ownerBot?.avatarShape}
                           avatarColor={ownerBot?.avatarColor}
-                          status={resolvedStatus.connectionStatus}
+                          status={resolvedStatus.avatarStatus}
                           size="md"
                         />
                         <div className="min-w-0">
@@ -573,7 +573,19 @@ function DotAccountsSection({
         <div className="rounded-2xl border border-line bg-surface p-3.5 shadow-soft">
           <p className="text-[12px] text-ink-muted">{desktopCopy("在线就绪", "Ready")}</p>
           <p className="mt-1 text-[22px] font-semibold tabular-nums text-status-online-ink">
-            {dotAccounts.filter((account) => isOnlineStatus(account.status)).length}
+            {
+              dotAccounts.filter(
+                (account) =>
+                  resolveLocalAccountStatus({
+                    platformId: account.platformId,
+                    status: account.status,
+                    statusDetail: account.statusDetail,
+                    gatewayState: account.gatewayState,
+                    runState: account.runState,
+                    pending: account.pending
+                  }).isReady
+              ).length
+            }
           </p>
         </div>
         <div className="rounded-2xl border border-line bg-surface p-3.5 shadow-soft">
@@ -676,6 +688,14 @@ function DotAccountsSection({
             {dotAccounts.map((acc) => {
               const ownerBot = botsByAccountId.get(acc.id)?.[0]
               const meta = dotMetaMap[acc.id]
+              const resolvedStatus = resolveLocalAccountStatus({
+                platformId: acc.platformId,
+                status: acc.status,
+                statusDetail: acc.statusDetail,
+                gatewayState: acc.gatewayState,
+                runState: acc.runState,
+                pending: acc.pending
+              })
               return (
                 <li key={acc.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 hover:bg-hover/30">
                   <div className="flex min-w-0 items-center gap-3">
@@ -686,7 +706,7 @@ function DotAccountsSection({
                       avatarColor={ownerBot?.avatarColor}
                       emoji={ownerBot?.emoji ?? '🪐'}
                       platformId="dot"
-                      status={acc.status}
+                      status={resolvedStatus.avatarStatus}
                       size="md"
                     />
                     <div className="min-w-0">
@@ -935,6 +955,14 @@ function GrokAccountsSection({
             {grokAccounts.map((acc) => {
               const accountBots = (botsByAccountId.get(acc.id) ?? []).filter((b) => b.platformId === 'grok')
               const ownerBot = accountBots[0]
+              const resolvedStatus = resolveLocalAccountStatus({
+                platformId: acc.platformId,
+                status: acc.status,
+                statusDetail: acc.statusDetail,
+                gatewayState: acc.gatewayState,
+                runState: acc.runState,
+                pending: acc.pending
+              })
               return (
                 <li key={acc.id} className="flex flex-col gap-2.5 px-4 py-3.5 hover:bg-hover/30">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -945,7 +973,7 @@ function GrokAccountsSection({
                         avatarShape={ownerBot?.avatarShape}
                         avatarColor={ownerBot?.avatarColor}
                         platformId="grok"
-                        status={acc.status}
+                        status={resolvedStatus.avatarStatus}
                         size="md"
                       />
                       <div className="min-w-0">
@@ -1184,6 +1212,14 @@ function HarkAccountsSection({
           <ul className="divide-y divide-line">
             {harkAccounts.map((acc) => {
               const ownerBot = botsByAccountId.get(acc.id)?.[0]
+              const resolvedStatus = resolveLocalAccountStatus({
+                platformId: acc.platformId,
+                status: acc.status,
+                statusDetail: acc.statusDetail,
+                gatewayState: acc.gatewayState,
+                runState: acc.runState,
+                pending: acc.pending
+              })
               return (
                 <li key={acc.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 hover:bg-hover/30">
                   <div className="flex min-w-0 items-center gap-3">
@@ -1192,7 +1228,7 @@ function HarkAccountsSection({
                       avatar={ownerBot?.avatar}
                       avatarShape={ownerBot?.avatarShape}
                       avatarColor={ownerBot?.avatarColor}
-                      status={acc.status}
+                      status={resolvedStatus.avatarStatus}
                       size="md"
                     />
                     <div className="min-w-0">
@@ -1532,6 +1568,14 @@ function CueAccountsSection({
             {cueAccounts.map((acc) => {
               const accountBots = (botsByAccountId.get(acc.id) ?? []).filter((b) => b.platformId === 'cue')
               const ownerBot = accountBots[0]
+              const resolvedStatus = resolveLocalAccountStatus({
+                platformId: acc.platformId,
+                status: acc.status,
+                statusDetail: acc.statusDetail,
+                gatewayState: acc.gatewayState,
+                runState: acc.runState,
+                pending: acc.pending
+              })
               return (
                 <li key={acc.id} className="flex flex-col gap-2.5 px-4 py-3.5 hover:bg-hover/30">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1539,7 +1583,7 @@ function CueAccountsSection({
                       <BotAvatar
                         seed={ownerBot?.id ?? acc.id}
                         platformId="cue"
-                        status={acc.status}
+                        status={resolvedStatus.avatarStatus}
                         size="md"
                       />
                       <div className="min-w-0">

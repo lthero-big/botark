@@ -340,5 +340,92 @@ describe('Orthogonal Local Account & Provider Gateway Status (RHEA-743)', () => 
       expect(confirmedReady.isAvailable).toBe(true)
       expect(confirmedReady.isHealthyNormal).toBe(true)
     })
+
+    it('guards against stale contradictory gatewayState (logout/restart offline vs post-login online) and refines coarse error/offline states', () => {
+      // Case 1: Logged out / restarted account with stale gatewayState='ready', runState='running'
+      const signedOut = resolveLocalAccountStatus({
+        platformId: 'meta-muse',
+        status: 'offline',
+        gatewayState: 'ready',
+        runState: 'running',
+        statusDetail: 'Signed out',
+        locale: 'zh'
+      })
+      expect(signedOut.gatewayState).toBe('offline')
+      expect(signedOut.runState).toBe('idle')
+      expect(signedOut.dotTone).toBe('offline')
+      expect(signedOut.avatarStatus).toBe('offline')
+      expect(signedOut.connectionStatus).toBe('offline')
+      expect(signedOut.isReady).toBe(false)
+      expect(signedOut.gatewayLabel).toBe('离线')
+
+      // Case 2: Post-login account with stale gatewayState='offline'
+      const loggedInCue = resolveLocalAccountStatus({
+        platformId: 'cue',
+        status: 'online',
+        gatewayState: 'offline',
+        locale: 'zh'
+      })
+      expect(loggedInCue.gatewayState).toBe('ready')
+      expect(loggedInCue.dotTone).toBe('online')
+      expect(loggedInCue.avatarStatus).toBe('online')
+      expect(loggedInCue.isReady).toBe(true)
+      expect(loggedInCue.gatewayLabel).toBe('已就绪')
+
+      // Case 3: Coarse gatewayState='error' with 401 detail -> refined to awaiting_auth + expired
+      const dot401Err = resolveLocalAccountStatus({
+        platformId: 'dot',
+        status: 'error',
+        gatewayState: 'error',
+        statusDetail: 'HTTP 401 Unauthorized: token expired',
+        locale: 'zh'
+      })
+      expect(dot401Err.gatewayState).toBe('awaiting_auth')
+      expect(dot401Err.authExpired).toBe(true)
+      expect(dot401Err.dotTone).toBe('error')
+      expect(dot401Err.avatarStatus).toBe('error')
+      expect(dot401Err.gatewayLabel).toBe('授权已失效')
+      const dotAvail = mapLocalAccountToBotAvailability({
+        account: {
+          platformId: 'dot',
+          status: 'error',
+          gatewayState: 'error',
+          statusDetail: 'HTTP 401 Unauthorized: token expired'
+        },
+        isElectron: true,
+        nowMs: NOW
+      })
+      expect(dotAvail.providerAuthState).toBe('expired')
+      expect(dotAvail.state).toBe('degraded_error')
+      expect(dotAvail.dotTone).toBe('error')
+
+      // Case 4: Coarse gatewayState='offline' with 401 expired -> red avatar dot + 授权已失效
+      const dot401Offline = resolveLocalAccountStatus({
+        platformId: 'dot',
+        status: 'offline',
+        gatewayState: 'offline',
+        statusDetail: 'HTTP 401 session expired',
+        locale: 'zh'
+      })
+      expect(dot401Offline.gatewayState).toBe('awaiting_auth')
+      expect(dot401Offline.authExpired).toBe(true)
+      expect(dot401Offline.dotTone).toBe('error')
+      expect(dot401Offline.avatarStatus).toBe('error')
+      expect(dot401Offline.gatewayLabel).toBe('授权已失效')
+
+      // Case 5: Coarse gatewayState='offline' with missing login -> 待登录
+      const harkMissing = resolveLocalAccountStatus({
+        platformId: 'hark',
+        status: 'offline',
+        gatewayState: 'offline',
+        statusDetail: '未登录 Hark',
+        locale: 'zh'
+      })
+      expect(harkMissing.gatewayState).toBe('awaiting_auth')
+      expect(harkMissing.authExpired).toBe(false)
+      expect(harkMissing.dotTone).toBe('offline')
+      expect(harkMissing.avatarStatus).toBe('offline')
+      expect(harkMissing.gatewayLabel).toBe('待登录')
+    })
   })
 })
