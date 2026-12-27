@@ -949,4 +949,84 @@ describe('webAuthTabCoordinator (RHEA-706 Phase 0A)', () => {
 
     tabs.forEach((t) => t.dispose())
   })
+
+  it('never hangs under vi.useFakeTimers() in web-locks + BroadcastChannel mode (single-tab & contended error recovery)', async () => {
+    vi.useFakeTimers()
+    try {
+      const bus = new MockBroadcastBus({ asyncDelivery: true })
+      const locks = new MockWebLockManager()
+      const storage = new MemoryStorage()
+      let fakeNow = 1_700_000_000_000
+
+      const tab1 = createWebAuthTabCoordinator({
+        tabId: 'tab-fake-1',
+        createChannel: (n) => bus.createChannel(n),
+        lockManager: locks,
+        storage,
+        now: () => fakeNow
+      })
+      const tab2 = createWebAuthTabCoordinator({
+        tabId: 'tab-fake-2',
+        createChannel: (n) => bus.createChannel(n),
+        lockManager: locks,
+        storage,
+        now: () => fakeNow
+      })
+
+      expect(tab1.getCapabilities().lockMode).toBe('web-locks')
+      expect(tab1.getCapabilities().broadcastAvailable).toBe(true)
+
+      // 1. Uncontended single-tab refresh MUST resolve without calling vi.advanceTimers*
+      const single = await tab1.runSerializedRefresh({
+        hubId: 'hub-fake-timer',
+        accountId: 'acct-1',
+        staleAccessToken: 'at_old',
+        forceRefresh: true,
+        performRefresh: async () => ({
+          accessToken: 'at_fresh_under_fake_timers',
+          accessExpiresAtMs: fakeNow + 300_000
+        })
+      })
+      expect(single.accessToken).toBe('at_fresh_under_fake_timers')
+      expect(single.reusedFromPeer).toBe(false)
+      expect(single.lockMode).toBe('web-locks')
+
+      // 2. Contended 2-tab refresh where holder advances clock >= 5ms and fails without broadcasting
+      //    MUST settle boundedly (never deadlock on frozen setTimeout) so waiter runs upstream cleanly.
+      const failScope = { hubId: 'hub-fake-timer', accountId: 'acct-contended-fail' }
+      const waiterRefresh = vi.fn(async () => ({
+        accessToken: 'at_waiter_recovered',
+        accessExpiresAtMs: fakeNow + 300_000
+      }))
+      const p1 = tab1
+        .runSerializedRefresh({
+          ...failScope,
+          staleAccessToken: 'at_old',
+          forceRefresh: true,
+          performRefresh: async () => {
+            await Promise.resolve()
+            fakeNow += 25
+            throw new Error('transient_network_error')
+          }
+        })
+        .catch((e) => e)
+      const p2 = tab2.runSerializedRefresh({
+        ...failScope,
+        staleAccessToken: 'at_old',
+        forceRefresh: true,
+        performRefresh: waiterRefresh
+      })
+
+      const [r1, r2] = await Promise.all([p1, p2])
+      expect(r1).toBeInstanceOf(Error)
+      expect(r2.accessToken).toBe('at_waiter_recovered')
+      expect(r2.reusedFromPeer).toBe(false)
+      expect(waiterRefresh).toHaveBeenCalledTimes(1)
+
+      tab1.dispose()
+      tab2.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

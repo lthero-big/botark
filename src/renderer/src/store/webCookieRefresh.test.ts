@@ -1436,5 +1436,80 @@ describe('RHEA-710 Stage 2: Web HttpOnly Cookie dual-track client & negative vec
         readPendingRefreshAttempt({ hubId: 'hub_18852', accountId: 'acct_alice' }, { sessionStorage })
       ).toBeNull()
     })
+
+    it('Cookie track + vi.useFakeTimers(): refreshActiveToken auto-reconnects WS without hanging, and WS revocation halts pending reconnect & purges data', async () => {
+      const { localStorage } = installWebBrowserEnv('http://127.0.0.1:18852')
+      seedCookieProfile({
+        refreshTransport: 'cookie',
+        accessToken: 'hubacc_cookie_live',
+        refreshToken: '',
+        csrfToken: 'csrf1.fake.timer.sig',
+        accessExpiresAtMs: Date.now() + 10 * 60_000
+      })
+      const { scopeKey, convKey } = seedDraftsPositionAndOutbox('hub_18852', 'acct_alice')
+
+      vi.useFakeTimers()
+      try {
+        // 0. Simulate an active session whose WS ticket hit transient 503 (clears any prior manual-close flag)
+        vi.stubGlobal('fetch', async () =>
+          jsonResponse({ ok: false, code: 'UPSTREAM_503', message: 'busy' }, 503)
+        )
+        await useHubConnectionStore.getState().connectActiveWs('conv_1')
+        expect(useHubConnectionStore.getState().wsStatus).toBe('reconnecting')
+
+        useHubConnectionStore.setState({ wsStatus: 'disconnected', wsManualDisconnected: false })
+        const connectSpy = vi
+          .spyOn(useHubConnectionStore.getState(), 'connectActiveWs')
+          .mockResolvedValue()
+
+        const calls: CapturedFetchCall[] = []
+        vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+          calls.push({
+            url: String(input),
+            method: (init?.method ?? 'GET').toUpperCase(),
+            credentials: init?.credentials,
+            headers: normalizeHeaders(init?.headers),
+            body: typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null
+          })
+          return jsonResponse({
+            ok: true,
+            cookieRefreshActive: true,
+            csrfToken: 'csrf1.fake.timer.sig',
+            accessToken: 'hubacc_cookie_refreshed_fake_timer',
+            device: makeDeviceGrant()
+          })
+        })
+
+        // 1. Cookie refresh MUST complete immediately under vi.useFakeTimers() and schedule WS reconnect
+        const ok = await useHubConnectionStore.getState().refreshActiveToken()
+        expect(ok).toBe(true)
+        expect(calls).toHaveLength(1)
+        expect(calls[0]!.credentials).toBe('same-origin')
+        expect(calls[0]!.body).not.toHaveProperty('refreshToken')
+        expect(localStorage.allValuesJoined()).not.toContain('hubacc_cookie_refreshed_fake_timer')
+        expect(useHubConnectionStore.getState().wsStatus).toBe('reconnecting')
+
+        await vi.advanceTimersByTimeAsync(200)
+        expect(connectSpy).toHaveBeenCalledTimes(1)
+
+        // 2. Schedule another reconnect, then revoke via WS 4401 before timer fires -> timer cancelled & full purge
+        connectSpy.mockClear()
+        useHubConnectionStore.setState({ wsStatus: 'disconnected', wsManualDisconnected: false })
+        expect(await useHubConnectionStore.getState().refreshActiveToken()).toBe(true)
+        expect(useHubConnectionStore.getState().wsStatus).toBe('reconnecting')
+
+        useHubConnectionStore.getState().handleSessionRevoked('hub_18852', 'acct_alice', 'session.revoked')
+        await vi.advanceTimersByTimeAsync(500)
+        expect(connectSpy).not.toHaveBeenCalled()
+        expect(useHubConnectionStore.getState().wsStatus).toBe('revoked')
+        expect(useHubConnectionStore.getState().scopedData[scopeKey]).toBeUndefined()
+        flushComposerDraftsToStorage()
+        flushReadingPositionsToStorage()
+        expect(getPersistedComposerDraft(convKey)).toBe('')
+        expect(getConversationReadingPosition(convKey)).toBeNull()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
   })
 })

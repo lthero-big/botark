@@ -1098,6 +1098,59 @@ export function purgeHubProfileLocalWebState(
   }
 }
 
+const RAW_NATIVE_SET_TIMEOUT = globalThis.setTimeout
+const NATIVE_SET_TIMEOUT = RAW_NATIVE_SET_TIMEOUT.bind(globalThis)
+const NATIVE_CLEAR_TIMEOUT = globalThis.clearTimeout.bind(globalThis)
+
+/**
+ * Yields one genuine macrotask turn so Chromium's IPC thread can flush an
+ * outbound `BroadcastChannel.postMessage` frame before the exclusive
+ * `navigator.locks` lock is released.
+ *
+ * Uses `MessageChannel` (posted-message macrotask source, never frozen by
+ * Vitest/Sinon `vi.useFakeTimers()` and immune to 4ms nested-timer clamping),
+ * closing both ports immediately on settlement to avoid open-handle leaks.
+ * Falls back to the unpatched native `setTimeout(..., 0)` if `MessageChannel`
+ * is unavailable.
+ */
+function yieldMacrotaskBeforeLockRelease(): Promise<void> {
+  const MC = (
+    globalThis as {
+      MessageChannel?: new () => {
+        port1: { onmessage: (() => void) | null; close: () => void }
+        port2: { postMessage: (value: unknown) => void; close: () => void }
+      }
+    }
+  ).MessageChannel
+  if (typeof MC === 'function') {
+    return new Promise<void>((resolve) => {
+      const mc = new MC()
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        mc.port1.onmessage = null
+        try {
+          mc.port1.close()
+        } catch {
+          /* ignore */
+        }
+        try {
+          mc.port2.close()
+        } catch {
+          /* ignore */
+        }
+        resolve()
+      }
+      mc.port1.onmessage = finish
+      mc.port2.postMessage(undefined)
+    })
+  }
+  return new Promise<void>((resolve) => {
+    NATIVE_SET_TIMEOUT(resolve, 0)
+  })
+}
+
 function generateTabId(): string {
   const cryptoObj = globalThis.crypto as { randomUUID?: () => string } | undefined
   if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
@@ -1455,6 +1508,7 @@ export function createWebAuthTabCoordinator(
     return new Promise<void>((resolve) => {
       let settled = false
       let timer: ReturnType<typeof setTimeout> | null = null
+      let nativeGuardTimer: ReturnType<typeof setTimeout> | null = null
       let unsubscribe: (() => void) | null = null
       const finish = () => {
         if (settled) return
@@ -1462,6 +1516,10 @@ export function createWebAuthTabCoordinator(
         if (timer !== null) {
           clearTimeout(timer)
           timer = null
+        }
+        if (nativeGuardTimer !== null) {
+          NATIVE_CLEAR_TIMEOUT(nativeGuardTimer)
+          nativeGuardTimer = null
         }
         if (unsubscribe) {
           unsubscribe()
@@ -1478,6 +1536,11 @@ export function createWebAuthTabCoordinator(
         onReauthRequired: finish
       })
       timer = setTimeout(finish, timeoutMs)
+      // Under fake timers (`vi.useFakeTimers()`), `globalThis.setTimeout` is frozen;
+      // arm a bounded native wall-clock fallback so contended waiters never deadlock.
+      if (globalThis.setTimeout !== RAW_NATIVE_SET_TIMEOUT) {
+        nativeGuardTimer = NATIVE_SET_TIMEOUT(finish, timeoutMs)
+      }
     })
   }
 
@@ -1590,11 +1653,10 @@ export function createWebAuthTabCoordinator(
 
       // Flush one microtask (and one macrotask turn under real `web-locks`) so the browser
       // dispatches the BroadcastChannel IPC frame before releasing the exclusive Web Lock.
+      // Uses `MessageChannel` (never frozen by `vi.useFakeTimers()`).
       await Promise.resolve()
       if (lockMode === 'web-locks' && Boolean(channel)) {
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, 0)
-        })
+        await yieldMacrotaskBeforeLockRelease()
       }
 
       return {
