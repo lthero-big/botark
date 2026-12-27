@@ -19,9 +19,12 @@ test('desktop realtime subscribes before opening, ignores stale events and detac
   socket.onmessage = event => messages.push(event.data)
   const [receive] = listeners
   receive({ id: 'old', data: 'old' })
+  assert.equal(socket.readyState, WebSocket.CONNECTING)
   receive({ id: 'handle', data: 'ready' })
+  assert.equal(socket.readyState, WebSocket.OPEN)
   socket.close()
   receive({ id: 'handle', data: 'late' })
+  assert.equal(socket.readyState, WebSocket.CLOSED)
   assert.deepEqual(messages, ['ready'])
   assert.equal(listeners.size, 0)
   assert.deepEqual(commands[1], { action: 'close', id: 'handle' })

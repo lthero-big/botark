@@ -15,7 +15,7 @@ export function desktopLiveSocket(
   if (!bridge.socket || !bridge.onSocketEvent) throw new Error('Desktop socket bridge unavailable')
   const invoke = bridge.socket
   let closed = false
-  let state: number = WebSocket.CONNECTING
+  let state: WebSocket['readyState'] = WebSocket.CONNECTING
   const socket: LiveSocket = {
     get readyState() { return state },
     onmessage: null,
