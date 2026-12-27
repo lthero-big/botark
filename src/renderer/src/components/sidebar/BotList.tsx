@@ -60,6 +60,7 @@ import type { Bot, BotGroup } from '@/types'
 import { BotListItem, formatShortTime } from './BotListItem'
 import { ConfigureSectionsDialog } from './ConfigureSectionsDialog'
 import { SidebarRow, type SidebarRowLayout } from './SidebarRow'
+import { formatSessionGroupName } from '@/components/settings/settingsTabs'
 import { t } from '@/lib/i18n'
 
 /** Private drag type for reordering sidebar sections (ignored by room/bot DnD). */
@@ -169,7 +170,7 @@ function SectionHeader({
           className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 text-left text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
         >
           <span id={`${listId}-label`} className="truncate text-[12px] font-medium tracking-tight">
-            {group.name === 'Workspace' ? t('Workspace') : group.name || t('Unallocated')}
+            {formatSessionGroupName(group.name)}
           </span>
           <span className="ml-auto flex shrink-0 items-center gap-1 pr-0.5">
             {collapsed && exceptionCount > 0 && (
@@ -422,7 +423,7 @@ const HubConversationRow = memo(function HubConversationRow({
       {groups.length > 0 && (
         <>
           <MenuSeparator />
-          <MenuLabel>移动到分组（仅本设备）</MenuLabel>
+          <MenuLabel>移动到会话分组（仅本设备）</MenuLabel>
           {assignedLocalGroupId && (
             <MenuItem
               data-testid={`hub-conv-move-group-default-${conv.conversationId}`}
@@ -454,12 +455,12 @@ const HubConversationRow = memo(function HubConversationRow({
                     notice: {
                       id: Date.now(),
                       kind: 'info',
-                      text: `已将「${effectiveTitle}」移至本设备分组「${g.name || t('Unallocated')}」`
+                      text: `已将「${effectiveTitle}」移至本设备会话分组「${formatSessionGroupName(g.name)}」`
                     }
                   })
                 }}
               >
-                <FolderInput aria-hidden /> {g.name || t('Unallocated')}
+                <FolderInput aria-hidden /> {formatSessionGroupName(g.name)}
               </MenuItem>
             ))}
         </>
@@ -1202,7 +1203,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                 testId="sidebar-hub-conversations"
                 variant="subtle"
                 defaultOpen
-                title={`云端同步会话 · ${hubProfile?.displayName ?? hubScope.hubId}`}
+                title={`服务器会话 · ${hubProfile?.displayName ?? hubScope.hubId}`}
                 exceptionSummary={
                   hubProfile?.connectionState === 'offline' ||
                   hubProfile?.connectionState === 'reauth_required' ||
@@ -1263,10 +1264,10 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                       testId={`sidebar-hub-group-${g.id}`}
                       variant="subtle"
                       defaultOpen
-                      title={g.name || t('Unallocated')}
+                      title={formatSessionGroupName(g.name)}
                       badge={
                         <span className="rounded bg-sunken px-1 py-0.2 text-[9.5px] text-ink-faint">
-                          仅本设备 · {groupConvs.length}
+                          本设备分组 · {groupConvs.length}
                         </span>
                       }
                       className="pl-1"
