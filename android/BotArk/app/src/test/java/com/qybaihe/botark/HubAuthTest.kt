@@ -15,16 +15,22 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.net.URLEncoder
 import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class HubAuthTest {
     private var now = 1_700_000_000_000L
 
     private class SerializedPendingOAuthStore(var serializedJson: String? = null, private val now: () -> Long) :
         PendingOAuthStore {
+        @Synchronized
         override fun save(state: PendingOAuthState) {
             serializedJson = Json.encodeToString(state)
         }
 
+        @Synchronized
         override fun load(): PendingOAuthState? {
             val raw = serializedJson ?: return null
             val parsed = runCatching { Json.decodeFromString<PendingOAuthState>(raw) }.getOrNull()
@@ -35,6 +41,7 @@ class HubAuthTest {
             return parsed
         }
 
+        @Synchronized
         override fun consume(): PendingOAuthState? {
             val raw = serializedJson ?: return null
             serializedJson = null
@@ -42,8 +49,24 @@ class HubAuthTest {
             return parsed?.takeUnless { it.isExpired(now()) }
         }
 
+        @Synchronized
         override fun clear() {
             serializedJson = null
+        }
+
+        @Synchronized
+        override fun consumeIfMatches(expectedAppState: String, nowMs: Long): PendingOAuthConsumeResult {
+            val raw = serializedJson ?: return PendingOAuthConsumeResult.MissingOrExpired
+            val parsed = runCatching { Json.decodeFromString<PendingOAuthState>(raw) }.getOrNull()
+            if (parsed == null || parsed.isExpired(nowMs)) {
+                serializedJson = null
+                return PendingOAuthConsumeResult.MissingOrExpired
+            }
+            if (expectedAppState.isBlank() || !HubOAuthPkce.constantTimeEquals(parsed.appState, expectedAppState)) {
+                return PendingOAuthConsumeResult.StateMismatch
+            }
+            serializedJson = null
+            return PendingOAuthConsumeResult.Matched(parsed)
         }
     }
 
@@ -61,6 +84,11 @@ class HubAuthTest {
         var logoutCalled: Boolean = false
         var passwordChangeCalled: Boolean = false
         var lastLoginScopes: List<String> = emptyList()
+        var requestDelayMs: Long = 0L
+        var registerDirectSession: Boolean = false
+        var grantLifetimeOverrideMs: Long? = null
+        val exchangeCalls = AtomicInteger(0)
+        val recordedRequestTimestamps = mutableListOf<Pair<String, Long>>()
         val requestedPaths = mutableListOf<String>()
 
         private fun validBearer() = "access-v$tokenVersion"
@@ -101,9 +129,24 @@ class HubAuthTest {
                 put("deviceKeyFingerprint", "fp_v$tokenVersion")
                 put("createdAtMs", now)
                 put("lastSeenAtMs", now)
-                put("accessExpiresAtMs", now + 900_000L)
+                put("accessExpiresAtMs", now + (grantLifetimeOverrideMs ?: 900_000L))
                 putJsonArray("scopes") { scopes.forEach { add(it) } }
             }
+        }
+
+        override fun requestAt(
+            profile: HubProfile,
+            path: String,
+            bearer: String?,
+            body: JsonObject?,
+            id: String?,
+            timestamp: Long
+        ): JsonObject = synchronized(this) {
+            recordedRequestTimestamps.add(path to timestamp)
+            if (requestDelayMs > 0L && path in setOf("auth/login", "auth/register", "auth/oauth/exchange")) {
+                now += requestDelayMs
+            }
+            request(profile, path, bearer, body, id)
         }
 
         override fun request(
@@ -141,17 +184,25 @@ class HubAuthTest {
                 "auth/register" -> {
                     val token = body?.string("inviteToken")
                     when (token) {
-                        "hubinv_valid" -> buildJsonObject {
-                            put("ok", true)
-                            put(
-                                "user",
-                                userJson(
-                                    accountId = "acct_invited",
-                                    username = "u_invited",
-                                    email = body.string("email") ?: "new@example.com",
-                                    mustChange = false
-                                )
+                        "hubinv_valid" -> if (registerDirectSession) {
+                            sessionResponse(
+                                accountId = "acct_invited",
+                                username = "u_invited",
+                                email = body.string("email") ?: "new@example.com"
                             )
+                        } else {
+                            buildJsonObject {
+                                put("ok", true)
+                                put(
+                                    "user",
+                                    userJson(
+                                        accountId = "acct_invited",
+                                        username = "u_invited",
+                                        email = body.string("email") ?: "new@example.com",
+                                        mustChange = false
+                                    )
+                                )
+                            }
                         }
                         "hubinv_expired" -> throw HubAuthRejected(403, HubAuthErrorCode.INVITE_EXPIRED, "INVITE_EXPIRED")
                         "hubinv_revoked" -> throw HubAuthRejected(403, HubAuthErrorCode.INVITE_REVOKED, "INVITE_REVOKED")
@@ -220,6 +271,7 @@ class HubAuthTest {
                     buildJsonObject { put("ok", true) }
                 }
                 "auth/oauth/exchange" -> {
+                    exchangeCalls.incrementAndGet()
                     lastExchangeBody = body
                     if (oauthProviders.isEmpty()) {
                         throw HubAuthRejected(404, HubAuthErrorCode.OAUTH_DISABLED, "OAUTH_DISABLED")
@@ -485,9 +537,11 @@ class HubAuthTest {
         val hub = MockAuthHub("hub-sec").apply { oauthProviders = listOf("github") }
         val discovery = HubAuthCoordinator.discover("https://bots.example.com", "0.27.1", hub, { now })
 
-        // 1. Mismatched app_state never calls /auth/oauth/exchange and deletes pending state
+        // 1. Mismatched app_state never calls /auth/oauth/exchange and preserves pending state
+        // so a forged same-device callback Intent cannot DoS an in-flight OAuth login.
         val storeWrongState = SerializedPendingOAuthStore(now = { now })
         HubAuthCoordinator.beginOAuth(discovery, OAuthProvider.GITHUB, storeWrongState, now = { now })
+        val validPending = storeWrongState.load()!!
         val wrongStateErr = assertThrows(HubAuthRejected::class.java) {
             HubAuthCoordinator.completeOAuthCallback(
                 rawUri = "botark://auth/callback?exchange_code=exch_1&app_state=tampered_state",
@@ -498,10 +552,25 @@ class HubAuthTest {
             ) { p, s -> HubClient(s, hub, "0.27.1", { now }) {} }
         }
         assertEquals(HubAuthErrorCode.OAUTH_STATE_INVALID, wrongStateErr.authCode)
-        assertNull(storeWrongState.serializedJson)
+        assertNotNull("Wrong app_state must not wipe active pending state", storeWrongState.serializedJson)
         assertFalse("auth/oauth/exchange" in hub.requestedPaths)
 
-        // 2. Expired PKCE state (>10m TTL) is rejected
+        // Following legitimate callback with matching app_state still succeeds and consumes once.
+        hub.expectedExchangeCode = "exch_legit_after_forgery"
+        hub.expectedVerifier = validPending.appCodeVerifier
+        val recoveredClient = HubAuthCoordinator.completeOAuthCallback(
+            rawUri = "botark://auth/callback?exchange_code=exch_legit_after_forgery&app_state=${
+                URLEncoder.encode(validPending.appState, "UTF-8")
+            }",
+            store = storeWrongState,
+            version = "0.27.1",
+            port = hub,
+            now = { now }
+        ) { _, s -> HubClient(s, hub, "0.27.1", { now }) {} }
+        assertEquals("acct_oauth", recoveredClient.state.profile.accountId)
+        assertNull("Matched callback must consume pending state", storeWrongState.serializedJson)
+
+        // 2. Expired PKCE state (>10m TTL) is rejected and cleared
         val storeExpired = SerializedPendingOAuthStore(now = { now })
         HubAuthCoordinator.beginOAuth(discovery, OAuthProvider.GITHUB, storeExpired, now = { now })
         val expiredState = storeExpired.load()!!.appState
@@ -516,12 +585,26 @@ class HubAuthTest {
             ) { p, s -> HubClient(s, hub, "0.27.1", { now }) {} }
         }
         assertEquals(HubAuthErrorCode.OAUTH_STATE_INVALID, expiredErr.authCode)
-        assertFalse("auth/oauth/exchange" in hub.requestedPaths)
+        assertNull("Expired pending state must be cleared", storeExpired.serializedJson)
+        assertEquals(1, hub.exchangeCalls.get())
 
-        // 3. Long-lived token in callback URL query or fragment is strictly rejected
+        // 3. Long-lived token in callback URL query or fragment is strictly rejected.
+        // Forged unsafe callback (wrong app_state) preserves pending state; matching app_state consumes it.
         val storeUnsafe = SerializedPendingOAuthStore(now = { now })
         HubAuthCoordinator.beginOAuth(discovery, OAuthProvider.GITHUB, storeUnsafe, now = { now })
         val unsafeState = storeUnsafe.load()!!.appState
+        val forgedUnsafeErr = assertThrows(HubAuthRejected::class.java) {
+            HubAuthCoordinator.completeOAuthCallback(
+                rawUri = "botark://auth/callback?access_token=leaked_secret&app_state=wrong_state",
+                store = storeUnsafe,
+                version = "0.27.1",
+                port = hub,
+                now = { now }
+            ) { p, s -> HubClient(s, hub, "0.27.1", { now }) {} }
+        }
+        assertEquals(HubAuthErrorCode.OAUTH_UNSAFE_CALLBACK, forgedUnsafeErr.authCode)
+        assertNotNull("Forged unsafe callback must not abort valid pending flow", storeUnsafe.serializedJson)
+
         val unsafeErr = assertThrows(HubAuthRejected::class.java) {
             HubAuthCoordinator.completeOAuthCallback(
                 rawUri = "botark://auth/callback?access_token=leaked_secret&app_state=$unsafeState",
@@ -532,7 +615,8 @@ class HubAuthTest {
             ) { p, s -> HubClient(s, hub, "0.27.1", { now }) {} }
         }
         assertEquals(HubAuthErrorCode.OAUTH_UNSAFE_CALLBACK, unsafeErr.authCode)
-        assertFalse("auth/oauth/exchange" in hub.requestedPaths)
+        assertNull("Unsafe callback carrying matching state must consume pending flow", storeUnsafe.serializedJson)
+        assertEquals(1, hub.exchangeCalls.get())
 
         // 4. Restricted OAuth callback errors map accurately without persisting credentials
         for ((code, expected) in listOf(
@@ -712,6 +796,147 @@ class HubAuthTest {
             val rendered = describeHubFailure(HubAuthRejected(403, mapped, raw))
             assertTrue(rendered.contains(msg.title))
         }
+    }
+
+    @Test
+    fun advancingClockDuringLoginRegisterDirectSessionAndOAuthExchangePassesGrantValidation() {
+        for (delayMs in listOf(80L, 500L)) {
+            val hub = MockAuthHub("hub-adv-$delayMs").apply {
+                oauthProviders = listOf("google", "github")
+                requestDelayMs = delayMs
+                registerDirectSession = true
+            }
+
+            // 1. Password login with advancing clock (+delayMs during request)
+            val beforeLogin = now
+            val loginClient = HubAuthCoordinator.loginWithPasswordUrlFirst(
+                rawEndpointUrl = "https://bots.example.com",
+                identifier = "alice@example.com",
+                password = hub.currentPassword,
+                version = "0.27.1",
+                port = hub,
+                now = { now }
+            ) { _, s -> HubClient(s, hub, "0.27.1", { now }) {} }
+            assertNotNull(loginClient.state.grant)
+            assertEquals("acct_alice", loginClient.state.profile.accountId)
+            val loginReqTs = hub.recordedRequestTimestamps.last { it.first == "auth/login" }.second
+            assertEquals(beforeLogin, loginReqTs)
+            assertEquals(beforeLogin + delayMs, now)
+
+            // 2. Invite registration direct-session branch with advancing clock (+delayMs during request)
+            val beforeReg = now
+            val regClient = HubAuthCoordinator.registerWithInviteUrlFirst(
+                rawEndpointUrl = "https://bots.example.com",
+                inviteToken = "hubinv_valid",
+                email = "new@example.com",
+                password = hub.currentPassword,
+                version = "0.27.1",
+                port = hub,
+                now = { now }
+            ) { _, s -> HubClient(s, hub, "0.27.1", { now }) {} }
+            assertNotNull(regClient.state.grant)
+            assertEquals("acct_invited", regClient.state.profile.accountId)
+            val regReqTs = hub.recordedRequestTimestamps.last { it.first == "auth/register" }.second
+            assertEquals(beforeReg, regReqTs)
+            assertEquals(beforeReg + delayMs, now)
+
+            // 3. PKCE OAuth exchange with advancing clock (+delayMs during request)
+            val discovery = HubAuthCoordinator.discover("https://bots.example.com", "0.27.1", hub, { now })
+            val store = SerializedPendingOAuthStore(now = { now })
+            HubAuthCoordinator.beginOAuth(discovery, OAuthProvider.GITHUB, store, now = { now })
+            val pending = store.load()!!
+            hub.expectedExchangeCode = "exch_adv_$delayMs"
+            hub.expectedVerifier = pending.appCodeVerifier
+            val beforeExchange = now
+            val oauthClient = HubAuthCoordinator.completeOAuthCallback(
+                rawUri = "botark://auth/callback?exchange_code=exch_adv_$delayMs&app_state=${
+                    URLEncoder.encode(pending.appState, "UTF-8")
+                }",
+                store = store,
+                version = "0.27.1",
+                port = hub,
+                now = { now }
+            ) { _, s -> HubClient(s, hub, "0.27.1", { now }) {} }
+            assertNotNull(oauthClient.state.grant)
+            assertEquals("acct_oauth", oauthClient.state.profile.accountId)
+            val exchangeReqTs = hub.recordedRequestTimestamps.last { it.first == "auth/oauth/exchange" }.second
+            assertEquals(beforeExchange, exchangeReqTs)
+            assertEquals(beforeExchange + delayMs, now)
+
+            // 4. Original 900s grant TTL upper bound remains strictly enforced (900_001ms must fail)
+            hub.grantLifetimeOverrideMs = 900_001L
+            assertThrows(IllegalArgumentException::class.java) {
+                HubAuthCoordinator.loginWithPasswordUrlFirst(
+                    rawEndpointUrl = "https://bots.example.com",
+                    identifier = "alice@example.com",
+                    password = hub.currentPassword,
+                    version = "0.27.1",
+                    port = hub,
+                    now = { now }
+                ) { _, s -> HubClient(s, hub, "0.27.1", { now }) {} }
+            }
+        }
+    }
+
+    @Test
+    fun concurrentOAuthCallbacksConsumeAtomicallyOnlyOnce() {
+        val hub = MockAuthHub("hub-race").apply { oauthProviders = listOf("github") }
+        val discovery = HubAuthCoordinator.discover("https://bots.example.com", "0.27.1", hub, { now })
+        val store = SerializedPendingOAuthStore(now = { now })
+        HubAuthCoordinator.beginOAuth(discovery, OAuthProvider.GITHUB, store, now = { now })
+        val pending = store.load()!!
+        hub.expectedExchangeCode = "exch_atomic_once"
+        hub.expectedVerifier = pending.appCodeVerifier
+
+        val callbackUri = "botark://auth/callback?exchange_code=exch_atomic_once&app_state=${
+            URLEncoder.encode(pending.appState, "UTF-8")
+        }"
+
+        val workers = 8
+        val pool = Executors.newFixedThreadPool(workers)
+        val ready = CountDownLatch(workers)
+        val start = CountDownLatch(1)
+        val successes = AtomicInteger(0)
+        val invalidStateFailures = AtomicInteger(0)
+        val unexpectedErrors = mutableListOf<Throwable>()
+
+        try {
+            val futures = (0 until workers).map {
+                pool.submit {
+                    ready.countDown()
+                    assertTrue(start.await(5, TimeUnit.SECONDS))
+                    try {
+                        HubAuthCoordinator.completeOAuthCallback(
+                            rawUri = callbackUri,
+                            store = store,
+                            version = "0.27.1",
+                            port = hub,
+                            now = { now }
+                        ) { _, s -> HubClient(s, hub, "0.27.1", { now }) {} }
+                        successes.incrementAndGet()
+                    } catch (e: HubAuthRejected) {
+                        if (e.authCode == HubAuthErrorCode.OAUTH_STATE_INVALID) {
+                            invalidStateFailures.incrementAndGet()
+                        } else {
+                            synchronized(unexpectedErrors) { unexpectedErrors.add(e) }
+                        }
+                    } catch (t: Throwable) {
+                        synchronized(unexpectedErrors) { unexpectedErrors.add(t) }
+                    }
+                }
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            start.countDown()
+            futures.forEach { it.get(10, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        assertTrue("Unexpected errors: $unexpectedErrors", unexpectedErrors.isEmpty())
+        assertEquals("Exactly one concurrent callback must succeed", 1, successes.get())
+        assertEquals("Remaining concurrent callbacks must fail closed", workers - 1, invalidStateFailures.get())
+        assertEquals("Backend /auth/oauth/exchange must be called strictly once", 1, hub.exchangeCalls.get())
+        assertNull("Pending OAuth state must be empty after atomic consume", store.serializedJson)
     }
 
     @Test
