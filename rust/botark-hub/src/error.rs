@@ -3,6 +3,10 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 use std::fmt;
 
+pub const MESSAGE_UNAVAILABLE_CODE: &str = "MESSAGE_UNAVAILABLE";
+pub const MESSAGE_UNAVAILABLE_MESSAGE: &str =
+    "Message is unavailable or you do not have permission to view it";
+
 #[derive(Debug, Clone)]
 pub struct HubError {
     pub code: String,
@@ -53,6 +57,16 @@ impl HubError {
 
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new("NOT_FOUND", message, StatusCode::NOT_FOUND)
+    }
+
+    /// Uniform anti-enumeration error envelope for RHEA-736 permalink/context/reference access
+    /// (zero metadata, zero `details`, byte-identical across E1-E8).
+    pub fn message_unavailable() -> Self {
+        Self::new(
+            MESSAGE_UNAVAILABLE_CODE,
+            MESSAGE_UNAVAILABLE_MESSAGE,
+            StatusCode::NOT_FOUND,
+        )
     }
 
     pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
@@ -138,6 +152,18 @@ impl IntoResponse for HubError {
             header::HeaderName::from_static("x-content-type-options"),
             HeaderValue::from_static("nosniff"),
         );
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let retry_after_secs = self
+                .details
+                .as_ref()
+                .and_then(|d| d.get("retryAfterMs"))
+                .and_then(|v| v.as_i64())
+                .map(|ms| ((ms.max(1) + 999) / 1000).max(1))
+                .unwrap_or(1);
+            if let Ok(hv) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+        }
         resp
     }
 }

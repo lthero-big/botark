@@ -853,3 +853,117 @@ async fn no_challenge_bootstrap_is_rate_limited_and_audited() {
     assert!(entries.iter().any(|e| e.action == "rate_limited"));
     api(&h, "POST", "auth/register", "", json!({}), 403).await;
 }
+
+#[tokio::test]
+async fn anonymous_invite_preview_is_rate_limited_and_avoids_disk_rewrite_amplification() {
+    use botark_hub::storage::EncryptedFileStorageBackend;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("synthetic748-inv-{}", random_hex(16)));
+    let key = generate_master_key_base64url();
+    let cfg = HubConfig {
+        master_key_base64url: key.clone(),
+        ..Default::default()
+    };
+    let storage = Arc::new(EncryptedFileStorageBackend::new(&dir, &key, &cfg.hub_id).unwrap());
+    let h = HubEngine::new(cfg, storage).unwrap();
+
+    // Bootstrap admin & create one valid invite
+    let bootstrap = h.issue_bootstrap().unwrap();
+    api(
+        &h,
+        "POST",
+        "auth/bootstrap",
+        "",
+        json!({"bootstrapToken": bootstrap, "email": "admin748@example.test", "password": PW}),
+        201,
+    )
+    .await;
+    let admin = login(&h, "admin748@example.test", PW);
+    api(
+        &h,
+        "POST",
+        "auth/password/change",
+        &admin.access_token,
+        json!({"currentPassword": PW, "newPassword": "Updated-synthetic-748!"}),
+        200,
+    )
+    .await;
+    let inv = api(
+        &h,
+        "POST",
+        "admin/invites",
+        &admin.access_token,
+        json!({"maxUses": 2}),
+        201,
+    )
+    .await;
+    let valid_token = inv["inviteToken"].as_str().unwrap().to_string();
+
+    let sec_path = dir.join("security-state.json");
+    let before_bytes = fs::read(&sec_path).unwrap();
+    let before_modified = fs::metadata(&sec_path).unwrap().modified().unwrap();
+
+    // 1. Valid preview succeeds (200) and consumes 1 of 5 IP tokens
+    let ok_preview = api(&h, "GET", &format!("auth/invites/{valid_token}"), "", json!({}), 200).await;
+    assert_eq!(ok_preview["valid"], true);
+    assert_eq!(ok_preview["status"], "valid");
+
+    // 2. Four invalid anonymous probes from same IP -> 403 INVITE_INVALID
+    for idx in 0..4 {
+        let err = api(
+            &h,
+            "GET",
+            &format!("auth/invites/nonexistent_probe_{idx}"),
+            "",
+            json!({}),
+            403,
+        )
+        .await;
+        assert_eq!(err["code"], "INVITE_INVALID");
+    }
+
+    // 3. Subsequent probes from same IP exceed 5/60s -> 429 RATE_LIMITED (even for valid token!)
+    for idx in 0..10 {
+        let tok = if idx == 0 {
+            valid_token.as_str()
+        } else {
+            "flood_probe_token"
+        };
+        let limited = api(&h, "GET", &format!("auth/invites/{tok}"), "", json!({}), 429).await;
+        assert_eq!(limited["code"], "RATE_LIMITED");
+    }
+
+    // 4. Zero full-file encrypted security-state.json rewrites occurred during all 15 anonymous preview requests
+    let after_bytes = fs::read(&sec_path).unwrap();
+    let after_modified = fs::metadata(&sec_path).unwrap().modified().unwrap();
+    assert_eq!(
+        before_bytes, after_bytes,
+        "anonymous invite preview probes must not rewrite security-state.json on disk"
+    );
+    assert_eq!(before_modified, after_modified);
+
+    // 5. Deny audit entries preserve reason_code != "OK" contract and are throttled (not 15x spam)
+    let entries = h.list_audit_entries(Some("default"));
+    let rejected: Vec<_> = entries
+        .iter()
+        .filter(|e| e.action == "invite.rejected")
+        .collect();
+    assert_eq!(rejected.len(), 1, "expected throttled single invite.rejected entry per IP window");
+    assert_eq!(rejected[0].outcome, "deny");
+    assert_ne!(rejected[0].reason_code, "OK");
+    assert_eq!(rejected[0].reason_code, "INVITE_INVALID");
+    let rl: Vec<_> = entries
+        .iter()
+        .filter(|e| e.action == "rate_limited")
+        .collect();
+    assert_eq!(rl.len(), 1, "expected throttled single rate_limited entry per IP window");
+    assert_eq!(rl[0].outcome, "deny");
+    assert_eq!(rl[0].reason_code, "RATE_LIMITED");
+
+    // 6. Independent IP is unaffected by 127.0.0.1 rate limit
+    let other_ip = h.preview_invite("10.0.0.99", &valid_token).unwrap();
+    assert_eq!(other_ip["valid"], true);
+
+    fs::remove_dir_all(dir).unwrap();
+}

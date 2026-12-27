@@ -55,8 +55,9 @@ export interface DynamicHubLoginFormProps {
         readonly status?: number
       }
   >
-  readonly onAuthenticated?: (result?: HubLoginCredentialsResult) => void
+  readonly onAuthenticated?: (result?: HubLoginCredentialsResult) => void | Promise<void>
   readonly onOAuthNavigate?: (provider: HubOAuthProvider, startUrl: string) => void
+  readonly onCancelPasswordGate?: () => void
   readonly onCancel?: () => void
   readonly className?: string
 }
@@ -74,6 +75,7 @@ export function DynamicHubLoginForm({
   onSubmitCredentials,
   onAuthenticated,
   onOAuthNavigate,
+  onCancelPasswordGate,
   onCancel,
   className
 }: DynamicHubLoginFormProps) {
@@ -155,14 +157,15 @@ export function DynamicHubLoginForm({
         auth={pendingPasswordGate.auth}
         initialCurrentPassword={pendingPasswordGate.initialPassword}
         client={client}
-        onCompleted={() => {
+        onCompleted={async () => {
           const result = pendingPasswordGate.result
+          await onAuthenticated?.(result)
           setPendingPasswordGate(null)
-          onAuthenticated?.(result)
         }}
         onCancelSignOut={() => {
           setPendingPasswordGate(null)
           setPassword('')
+          onCancelPasswordGate?.()
         }}
         className={className}
       />

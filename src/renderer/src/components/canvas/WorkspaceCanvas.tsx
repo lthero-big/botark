@@ -1,3 +1,4 @@
+import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import { useCallback, useMemo, useState, type KeyboardEvent } from 'react'
 import { Check, ChevronDown, ChevronRight, Coffee, Globe, MonitorOff, Plus, Search, Send, Server, Wifi, WifiOff } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
@@ -204,7 +205,7 @@ function MultiSourceSyncOverviewCard() {
             </h3>
             <p className="text-[11px] text-ink-muted">
               {connected && hubProfile
-                ? `${hubProfile.displayName} · ${wsStatus === 'connected' ? '实时同步' : '重连中'}`
+                ? `${hubProfile.displayName} · ${hubRealtimeLabel(wsStatus)}`
                 : desktopCopy('未连接中央服务器', 'Not connected to a central Hub')}
             </p>
           </div>
@@ -214,7 +215,7 @@ function MultiSourceSyncOverviewCard() {
           {connected && offlineNodeCount > 0 && (
             <span className="inline-flex items-center gap-1 rounded-full bg-status-error/10 px-2 py-0.5 text-[10.5px] font-medium text-status-error-ink">
               <MonitorOff className="size-3" aria-hidden />
-              节点离线 {offlineNodeCount} · 云端可用
+              节点离线 {offlineNodeCount} · {hubRealtimeLabel(wsStatus)}
             </span>
           )}
           <Button size="sm" variant="secondary" onClick={() => openHubOpsDrawer('server')}>

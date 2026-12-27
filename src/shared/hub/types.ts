@@ -1649,6 +1649,30 @@ export interface HubExecutionNodeStatus {
   readonly exposedBotKeys: readonly string[]
   readonly lastHeartbeatAtMs: number
   readonly offlineReason?: string
+  readonly relayMediaCapabilities?: {
+    readonly version: number
+    readonly supportsInboundAttachments: boolean
+    readonly allowedInboundMimes: string[]
+    readonly maxInboundBytesPerFile: number
+    readonly maxInboundFilesPerRun: number
+    readonly supportsOutboundArtifacts: boolean
+    readonly allowedOutboundMimes: string[]
+    readonly maxOutboundBytesPerFile: number
+    readonly maxOutboundArtifactsPerRun: number
+    readonly perBotOverrides?: Record<
+      string,
+      {
+        readonly supportsInboundAttachments?: boolean
+        readonly allowedInboundMimes?: string[]
+        readonly maxInboundBytesPerFile?: number
+        readonly maxInboundFilesPerRun?: number
+        readonly supportsOutboundArtifacts?: boolean
+        readonly allowedOutboundMimes?: string[]
+        readonly maxOutboundBytesPerFile?: number
+        readonly maxOutboundArtifactsPerRun?: number
+      }
+    >
+  }
 }
 
 export interface HubBotDirectoryItem {

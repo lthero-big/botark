@@ -25,6 +25,7 @@ import {
   formatCollabIdleLabel,
   formatFriendCollabStageLabel
 } from '@/components/hub-client/FriendCollabUI'
+import { CollabMediaDeliveryBadges } from '@/components/hub-client/CollabMediaAttachments'
 import { cn } from '@/lib/cn'
 import { useLocale, useT } from '@/lib/i18n'
 import { isKnownPlatformId } from '@/lib/platformCapabilities'
@@ -614,6 +615,10 @@ export function LiveRunsOverviewPanel(props: LiveRunsOverviewPanelProps) {
                             />
                             {stageText}
                           </span>
+                          <CollabMediaDeliveryBadges
+                            run={run}
+                            testIdPrefix="live-run-collab-media"
+                          />
                           {stuck && (
                             <span
                               role="status"

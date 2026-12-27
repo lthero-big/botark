@@ -159,6 +159,7 @@ import {
   removeDesktopProfileFromMain,
   saveDesktopSessionToVault,
   setDesktopActiveSelection,
+  waitForDesktopSelection,
   stripTokensForDesktopLocalStorage,
   syncDesktopProfileToMain
 } from '@/services/desktopHubVaultBridge'
@@ -195,6 +196,7 @@ export interface PairedAccountSession {
   readonly csrfToken?: string
   readonly authState?: 'active' | 'reauth_required'
   readonly reauthReason?: string | null
+  readonly mustChangePassword?: boolean
   readonly user?: HubUserProfile | null
 }
 
@@ -546,6 +548,7 @@ const NON_DESTRUCTIVE_SECURITY_BLOCK_CODES = new Set<string>([
 ])
 
 function isNonDestructiveSecurityRejection(err: HubClientError): boolean {
+  if (isRevokedAuthError(err)) return false
   if (NON_DESTRUCTIVE_SECURITY_BLOCK_CODES.has(err.code)) return true
   if (err.status === 400 || err.status === 403 || err.status === 431) return true
   return false
@@ -566,9 +569,23 @@ function isRevokedAuthError(err: HubClientError): boolean {
   ) {
     return false
   }
-  if (err.code === 'REPLAY_DETECTED' || err.code === 'DEVICE_REVOKED') return true
+  if (
+    err.code === 'REPLAY_DETECTED' ||
+    err.code === 'DEVICE_REVOKED' ||
+    err.code === 'USER_DISABLED' ||
+    err.code === 'ACCOUNT_PENDING'
+  ) {
+    return true
+  }
   if (err.status === 401) return true
   return false
+}
+
+function revokedReasonForError(err: HubClientError): string {
+  if (err.code === 'USER_DISABLED' || err.code === 'ACCOUNT_PENDING') {
+    return 'user_disabled'
+  }
+  return err.code.toLowerCase()
 }
 
 function persistState(state: Pick<HubConnectionStoreState, 'profiles' | 'activeProfileId' | 'activeAccountId' | 'scopedData'>): void {
@@ -700,6 +717,30 @@ export function mergeCollabRunUpdate(
     ...(prev?.outboundMessageId ? { outboundMessageId: prev.outboundMessageId } : {}),
     ...(prev?.inboundMessageId ? { inboundMessageId: prev.inboundMessageId } : {}),
     ...(prev?.contextAudit ? { contextAudit: prev.contextAudit } : {}),
+    ...(payload.forwardedAttachmentCount !== undefined
+      ? { forwardedAttachmentCount: payload.forwardedAttachmentCount }
+      : prev?.forwardedAttachmentCount !== undefined
+        ? { forwardedAttachmentCount: prev.forwardedAttachmentCount }
+        : {}),
+    ...(prev?.forwardedAttachments !== undefined
+      ? { forwardedAttachments: prev.forwardedAttachments }
+      : {}),
+    ...(payload.outputArtifactCount !== undefined
+      ? { outputArtifactCount: payload.outputArtifactCount }
+      : prev?.outputArtifactCount !== undefined
+        ? { outputArtifactCount: prev.outputArtifactCount }
+        : {}),
+    ...(prev?.outputArtifacts !== undefined ? { outputArtifacts: prev.outputArtifacts } : {}),
+    ...(payload.mediaDeliveryStatus !== undefined
+      ? { mediaDeliveryStatus: payload.mediaDeliveryStatus }
+      : prev?.mediaDeliveryStatus !== undefined
+        ? { mediaDeliveryStatus: prev.mediaDeliveryStatus }
+        : {}),
+    ...(payload.unsupportedMediaReason !== undefined
+      ? { unsupportedMediaReason: payload.unsupportedMediaReason }
+      : prev?.unsupportedMediaReason !== undefined
+        ? { unsupportedMediaReason: prev.unsupportedMediaReason }
+        : {}),
     createdAtMs: prev?.createdAtMs ?? payload.startedAtMs ?? payload.updatedAtMs,
     ...(payload.startedAtMs !== undefined
       ? { startedAtMs: payload.startedAtMs }
@@ -795,7 +836,9 @@ export function mergeCollabThreadUpdate(
   return next.slice(0, 200)
 }
 
+let wsGeneration = 0
 function teardownActiveWs(manual = true): void {
+  wsGeneration++
   wsManualClosed = manual
   if (wsReconnectTimer !== null) {
     clearTimeout(wsReconnectTimer)
@@ -858,8 +901,18 @@ export interface HubConnectionStoreState {
     profileId: string,
     input: { readonly username: string; readonly password: string; readonly deviceName: string }
   ) => Promise<
-    { ok: true; accountId: string; deviceId: string; user: HubUserProfile | null } | { ok: false; error: string }
+    | {
+        readonly ok: true
+        readonly accountId: string
+        readonly deviceId: string
+        readonly user: HubUserProfile | null
+        readonly mustChangePassword?: boolean
+        readonly accountLabel?: string
+        readonly authForPasswordChange?: HubAuthParams
+      }
+    | { readonly ok: false; readonly error: string; readonly code?: string; readonly status?: number }
   >
+  readonly completeMandatoryPasswordChange: (profileId: string, accountId: string) => Promise<void>
   readonly refreshAuthDirectory: (query?: HubAuthDevicesQuery) => Promise<void>
   readonly revokeManagedDevice: (targetDeviceId: string) => Promise<boolean>
   readonly archiveManagedDevice: (targetDeviceId: string) => Promise<boolean>
@@ -904,6 +957,13 @@ export interface HubConnectionStoreState {
     readonly replyToMessageId?: string
     readonly mentions?: readonly BotRouteTuple[]
     readonly attachmentIds?: readonly string[]
+    /**
+     * Explicit subset of current-turn attachmentIds authorized for Bot/collab execution
+     * (`RHEA-731` / `RHEA-734`). When omitted, defaults to `attachmentIds`.
+     * When passed explicitly (including `[]`), Rust `resolve_attachments_for_connector_run`
+     * honors the exact subset without falling back to all message attachments.
+     */
+    readonly authorizedAttachmentIds?: readonly string[]
   }) => Promise<{ ok: true; queued?: boolean } | { ok: false; error: string; code?: string }>
   readonly uploadAttachment: (
     conversationId: string,
@@ -1315,6 +1375,50 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     }
   }
 
+  const hydrateVault: HubConnectionStoreState['hydrateDesktopVault'] = async () => {
+    const bridge = getDesktopServerProfilesBridge()
+    if (!bridge) {
+      return { ok: true, migratedCount: 0, hydratedCount: 0 }
+    }
+    const summary = await migrateAndHydrateDesktopVaultSessions(get().profiles, bridge)
+    if (!summary.storageAvailable) {
+      pushNotice(
+        'warning',
+        `系统钥匙串加密（safeStorage）当前不可用，已暂停明文迁移并保留现有登录态：${summary.error ?? '请解锁系统钥匙串后重试'}`
+      )
+      return {
+        ok: false,
+        migratedCount: 0,
+        hydratedCount: 0,
+        error: summary.error
+      }
+    }
+    if (summary.migratedScopes.length > 0 || summary.hydratedScopes.length > 0) {
+      updateAndPersist(() => ({
+        profiles: summary.updatedProfiles
+      }))
+      const active = get().getActiveProfile()
+      if (active?.hubId) {
+        setDesktopActiveSelection({
+          hubId: active.hubId,
+          accountId: get().activeAccountId
+        })
+      }
+    }
+    if (summary.failedScopes.length > 0) {
+      pushNotice(
+        'warning',
+        `部分旧版凭据加密迁移未完成（已安全保留原登录态，未丢失凭据）：${summary.error ?? '请稍后重试'}`
+      )
+    }
+    return {
+      ok: summary.ok,
+      migratedCount: summary.migratedScopes.length,
+      hydratedCount: summary.hydratedScopes.length,
+      ...(summary.error ? { error: summary.error } : {})
+    }
+  }
+
   const ensureDesktopVaultHydrated = async (): Promise<void> => {
     const bridge = getDesktopServerProfilesBridge()
     if (!bridge) return
@@ -1330,15 +1434,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       )
       if (!hasUnhydratedEmptySession) return
     }
-    if (!desktopVaultHydrationPromise) {
-      desktopVaultHydrationPromise = get()
-        .hydrateDesktopVault()
-        .finally(() => {
-          desktopVaultHydrated = true
-          desktopVaultHydrationPromise = null
-        })
-    }
-    await desktopVaultHydrationPromise
+    await get().hydrateDesktopVault()
   }
 
   const ensureValidAuth = async (
@@ -1876,7 +1972,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             }
           } else if (isRevokedAuthError(err)) {
             if (profile.hubId) {
-              get().handleSessionRevoked(profile.hubId, accountId, err.code.toLowerCase())
+              get().handleSessionRevoked(profile.hubId, accountId, revokedReasonForError(err))
             }
           }
           // Non-destructive 403/400/431 security blocks & 0 NETWORK_ERROR:
@@ -1917,10 +2013,21 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     } catch (err) {
       if (
         err instanceof HubClientError &&
+        err.status !== 401 &&
+        isRevokedAuthError(err)
+      ) {
+        if (profile.hubId) {
+          get().handleSessionRevoked(profile.hubId, accountId, revokedReasonForError(err))
+        }
+        throw err
+      }
+      if (
+        err instanceof HubClientError &&
         err.status === 401 &&
         err.code !== 'VAULT_SESSION_UNAVAILABLE' &&
         err.code !== 'SAFE_STORAGE_UNAVAILABLE' &&
-        err.code !== 'REFRESH_COOKIE_MISSING'
+        err.code !== 'REFRESH_COOKIE_MISSING' &&
+        err.code !== 'session_not_authenticated'
       ) {
         // Retry once after refreshing short-lived token
         const refreshed = await ensureValidAuth(
@@ -1936,7 +2043,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               get().handleSessionRevoked(
                 refreshed.profile.hubId,
                 accountId,
-                retryErr.code.toLowerCase()
+                revokedReasonForError(retryErr)
               )
             }
           }
@@ -2766,7 +2873,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         abortDesktopHubScope({ hubId: target.hubId })
         removeDesktopProfileFromMain(target.hubId)
       }
-      if (get().activeProfileId === profileId) {
+      const removingActive = get().activeProfileId === profileId
+      if (removingActive) {
         teardownActiveWs(true)
         for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
         activeRunAbortControllers.clear()
@@ -2790,6 +2898,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ...(wasActive ? { wsStatus: 'disconnected' as const } : {})
         }
       })
+      if (removingActive && getDesktopServerProfilesBridge()) {
+        const fallback = get().getActiveProfile()
+        void setDesktopActiveSelection({ hubId: fallback?.hubId ?? null, accountId: get().activeAccountId })
+        if (fallback?.hubId && get().activeAccountId) void get().connectActiveWs()
+      }
       pushNotice('info', `已删除服务器「${target.displayName}」及其本机隔离缓存与凭据。`)
     },
 
@@ -3114,6 +3227,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             '服务器登录响应未确认 Cookie 刷新激活（缺少 cookieRefreshActive 或 csrfToken）。'
           )
         }
+        const mustChangePassword = Boolean(
+          issued.mustChangePassword || issued.user?.mustChangePassword
+        )
+        const normalizedUser: HubUserProfile | null = issued.user
+          ? { ...issued.user, ...(mustChangePassword ? { mustChangePassword: true } : {}) }
+          : null
         const session: PairedAccountSession = {
           accountId: issued.device.accountId,
           tenantId: issued.device.tenantId,
@@ -3128,6 +3247,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ...(isCookieSession ? { csrfToken: issued.csrfToken!.trim() } : {}),
           authState: 'active',
           reauthReason: null,
+          ...(mustChangePassword ? { mustChangePassword: true } : {}),
           accessExpiresAtMs:
             typeof issued.accessExpiresAtMs === 'number'
               ? issued.accessExpiresAtMs
@@ -3139,7 +3259,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           scopes: issued.device.scopes,
           pairedAtMs: Date.now(),
           authMode: oauth ? 'oauth' : 'user_password',
-          user: issued.user ?? null
+          user: normalizedUser
         }
 
         // Desktop new login MUST be backed by safeStorage sentinel — never silently fall back to plaintext localStorage.
@@ -3224,6 +3344,31 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           }
         })
 
+        if (mustChangePassword) {
+          const accountLabel =
+            normalizedUser?.email ||
+            normalizedUser?.displayName ||
+            normalizedUser?.username ||
+            ('username' in input ? input.username.trim() : '') ||
+            session.accountId
+          pushNotice('info', '检测到临时密码或首次强制改密要求，请完成密码修改后再进入工作区。')
+          return {
+            ok: true,
+            accountId: session.accountId,
+            deviceId: session.deviceId,
+            user: normalizedUser,
+            mustChangePassword: true,
+            accountLabel,
+            authForPasswordChange: {
+              endpointUrl: profile.endpointUrl,
+              accessToken: storedSession.accessToken,
+              clockOffsetMs: profile.clockOffsetMs,
+              hubId: profile.hubId,
+              accountId: storedSession.accountId
+            }
+          }
+        }
+
         if (isCookieSession && isOrdinaryWebBrowser()) {
           webAuth.broadcastRefreshed({
             hubId: profile.hubId,
@@ -3239,7 +3384,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         }
         const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
         await get().connectActiveWs(activeConvId)
-        const displayUser = issued.user?.displayName || issued.user?.username || session.accountId
+        const displayUser = normalizedUser?.displayName || normalizedUser?.username || session.accountId
         pushNotice(
           'success',
           `已登录 BotArk 账号「${displayUser}」（${profile.displayName} · 设备 ${session.deviceId.slice(0, 12)}…）`
@@ -3248,7 +3393,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ok: true,
           accountId: session.accountId,
           deviceId: session.deviceId,
-          user: issued.user ?? null
+          user: normalizedUser
         }
       } catch (err) {
         if (oauth) throw err
@@ -3257,14 +3402,75 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ? err.friendlyMessage
             : 'BotArk 账号登录失败，请检查用户名与口令。'
         pushNotice('error', msg)
-        return { ok: false, error: msg }
+        return {
+          ok: false,
+          error: msg,
+          ...(err instanceof HubClientError ? { code: err.code, status: err.status } : {})
+        }
       }
+    },
+
+    completeMandatoryPasswordChange: async (profileId, accountId) => {
+      const profile = get().profiles.find((p) => p.id === profileId)
+      const session = profile?.accounts.find((a) => a.accountId === accountId)
+      if (!profile?.hubId || !session) return
+
+      const clearedUser: HubUserProfile | null = session.user
+        ? { ...session.user, mustChangePassword: false }
+        : null
+      const clearedSession: PairedAccountSession = {
+        ...session,
+        mustChangePassword: false,
+        user: clearedUser
+      }
+
+      updateAndPersist((st) => ({
+        profiles: st.profiles.map((p) =>
+          p.id !== profileId
+            ? p
+            : {
+                ...p,
+                connectionState: 'connected',
+                lastError: null,
+                accounts: p.accounts.map((a) =>
+                  a.accountId === accountId ? clearedSession : a
+                )
+              }
+        ),
+        activeProfileId: profileId,
+        activeAccountId: accountId,
+        wsLastRevokeReason: null
+      }))
+
+      if (clearedSession.refreshTransport === 'cookie' && isOrdinaryWebBrowser()) {
+        webAuth.broadcastRefreshed({
+          hubId: profile.hubId,
+          accountId: clearedSession.accountId,
+          accessToken: clearedSession.accessToken,
+          accessExpiresAtMs: clearedSession.accessExpiresAtMs
+        })
+      }
+
+      const scopeKey = makeHubScopeKey(profile.hubId, accountId)
+      await get().syncActiveHub()
+      if ((get().scopedData[scopeKey]?.offlineOutbox.length ?? 0) > 0) {
+        await get().flushOfflineOutbox()
+      }
+      const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
+      await get().connectActiveWs(activeConvId)
+      const displayUser =
+        clearedUser?.displayName || clearedUser?.username || clearedSession.accountId
+      pushNotice(
+        'success',
+        `已完成密码修改并登录 BotArk 账号「${displayUser}」（${profile.displayName} · 设备 ${clearedSession.deviceId.slice(0, 12)}…）`
+      )
     },
 
     refreshAuthDirectory: async (query) => {
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return
+      if (session.mustChangePassword || session.user?.mustChangePassword) return
       const hubId = profile.hubId
       const accountId = session.accountId
       try {
@@ -3750,6 +3956,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       clearHubConversationPrefsForScope(key)
       clearHubBotAppearanceForScope(key)
       setPromptTemplatesHubAdapter(null)
+      const isDisabledOrPending = reason === 'user_disabled' || reason === 'account_pending'
+      const revokedLastError = isDisabledOrPending
+        ? `账号已停用或待激活（${reason}），本机凭据、聊天缓存与草稿已清退，请联系管理员。`
+        : `设备授权已被撤销（${reason}），本机凭据与敏感缓存已清退。`
+      const revokedNotice = isDisabledOrPending
+        ? `账号已停用或待激活（${reason}）：实时流已断流，本地凭据、聊天缓存与草稿已安全清退，请联系管理员。`
+        : `设备授权已撤销（${reason}）：实时流已断流，本地令牌与敏感消息缓存已安全清退。`
       updateAndPersist((st) => {
         const nextScoped = { ...st.scopedData }
         delete nextScoped[key]
@@ -3765,7 +3978,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               : {
                   ...p,
                   connectionState: 'revoked',
-                  lastError: `设备授权已被撤销（${reason}），本机凭据与敏感缓存已清退。`,
+                  lastError: revokedLastError,
                   accounts: p.accounts.filter((a) => a.accountId !== accountId)
                 }
           ),
@@ -3776,51 +3989,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               : st.activeAccountId
         }
       })
-      pushNotice('warning', `设备授权已撤销（${reason}）：实时流已断流，本地令牌与敏感消息缓存已安全清退。`)
+      pushNotice('warning', revokedNotice)
     },
 
-    hydrateDesktopVault: async () => {
-      const bridge = getDesktopServerProfilesBridge()
-      if (!bridge) {
-        return { ok: true, migratedCount: 0, hydratedCount: 0 }
+    hydrateDesktopVault: () => {
+      // App startup and authenticated calls must share the same vault read and selection write.
+      if (!desktopVaultHydrationPromise) {
+        desktopVaultHydrationPromise = hydrateVault().then(result => {
+          desktopVaultHydrated = result.ok
+          return result
+        }).finally(() => {
+          desktopVaultHydrationPromise = null
+        })
       }
-      const summary = await migrateAndHydrateDesktopVaultSessions(get().profiles, bridge)
-      if (!summary.storageAvailable) {
-        pushNotice(
-          'warning',
-          `系统钥匙串加密（safeStorage）当前不可用，已暂停明文迁移并保留现有登录态：${summary.error ?? '请解锁系统钥匙串后重试'}`
-        )
-        return {
-          ok: false,
-          migratedCount: 0,
-          hydratedCount: 0,
-          error: summary.error
-        }
-      }
-      if (summary.migratedScopes.length > 0 || summary.hydratedScopes.length > 0) {
-        updateAndPersist(() => ({
-          profiles: summary.updatedProfiles
-        }))
-        const active = get().getActiveProfile()
-        if (active?.hubId) {
-          setDesktopActiveSelection({
-            hubId: active.hubId,
-            accountId: get().activeAccountId
-          })
-        }
-      }
-      if (summary.failedScopes.length > 0) {
-        pushNotice(
-          'warning',
-          `部分旧版凭据加密迁移未完成（已安全保留原登录态，未丢失凭据）：${summary.error ?? '请稍后重试'}`
-        )
-      }
-      return {
-        ok: summary.ok,
-        migratedCount: summary.migratedScopes.length,
-        hydratedCount: summary.hydratedScopes.length,
-        ...(summary.error ? { error: summary.error } : {})
-      }
+      return desktopVaultHydrationPromise
     },
 
     syncActiveHub: async () => {
@@ -3830,6 +4012,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return
+      if (session.mustChangePassword || session.user?.mustChangePassword) return
       const hubId = profile.hubId
       const accountId = session.accountId
 
@@ -3997,7 +4180,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           )
         }))
       } catch (err) {
-        if (err instanceof HubClientError && err.status !== 401) {
+        if (err instanceof HubClientError && err.status !== 401 && !isRevokedAuthError(err)) {
           pushNotice('error', err.friendlyMessage)
         }
       } finally {
@@ -4012,6 +4195,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return
+      if (session.mustChangePassword || session.user?.mustChangePassword) return
       if (profile.connectionState === 'reauth_required' || session.authState === 'reauth_required') {
         return
       }
@@ -4021,10 +4205,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
       bindWsHealthListeners()
       teardownActiveWs(false)
+      const generation = wsGeneration
       set({ wsStatus: 'connecting', wsManualDisconnected: false })
 
       try {
+        if (getDesktopServerProfilesBridge()) {
+          const selected = await waitForDesktopSelection({ hubId, accountId })
+          if (generation !== wsGeneration || get().getActiveScopeKey() !== scopeKey) return
+          if (!selected) {
+            set({ wsStatus: 'disconnected' })
+            return
+          }
+        }
         const ticketRes = await runAuthed((auth) => issueHubWsTicket(auth))
+        if (generation !== wsGeneration || get().getActiveScopeKey() !== scopeKey) return
         const scoped = get().scopedData[scopeKey]
         const targetConvId = conversationId ?? scoped?.activeConversationId ?? undefined
         const afterCursor = targetConvId ? scoped?.cursorsByConversationId[targetConvId] : undefined
@@ -4032,7 +4226,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         activeWsScope = scopeKey
         activeWs = connectHubWebSocket({
           wsUrl: profile.wsUrl,
-          ticket: ticketRes.ticket,
+          ...('desktopSocketId' in ticketRes
+            ? { desktopSocketId: ticketRes.desktopSocketId }
+            : { ticket: ticketRes.ticket }),
           conversationId: targetConvId,
           afterCursor,
           onReady: (frame) => {
@@ -4130,7 +4326,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             get().handleSessionRevoked(hubId, accountId, reason)
           },
           onClose: ({ code }) => {
-            if (wsManualClosed || code === 4401 || code === 4403 || activeWsScope !== scopeKey) {
+            if (generation !== wsGeneration || wsManualClosed || code === 4401 || code === 4403 || activeWsScope !== scopeKey) {
               return
             }
             set({ wsStatus: 'reconnecting' })
@@ -4140,22 +4336,23 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           }
         })
       } catch (err) {
-        if (wsManualClosed || get().wsStatus === 'revoked') {
+        if (generation !== wsGeneration || wsManualClosed || get().wsStatus === 'revoked') {
           return
         }
-        if (err instanceof HubClientError && isReauthRequiredError(err)) {
+        if (err instanceof HubClientError && (
+          err.code === 'session_not_authenticated' || err.code === 'SCOPE_NOT_ACTIVE' ||
+          err.code === 'VAULT_SESSION_UNAVAILABLE' || isReauthRequiredError(err)
+        )) {
+          teardownActiveWs(true)
           set({ wsStatus: 'disconnected' })
+          return
+        }
+        if (err instanceof HubClientError && isRevokedAuthError(err)) {
+          get().handleSessionRevoked(hubId, accountId, revokedReasonForError(err))
           return
         }
         if (err instanceof HubClientError && isNonDestructiveSecurityRejection(err)) {
           set({ wsStatus: 'disconnected' })
-          return
-        }
-        const isRevoked =
-          err instanceof HubClientError &&
-          (err.code === 'DEVICE_REVOKED' || err.code === 'REPLAY_DETECTED')
-        if (isRevoked) {
-          get().handleSessionRevoked(hubId, accountId, err.code.toLowerCase())
           return
         }
         const isRecoverable =
@@ -4190,6 +4387,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return
+      if (session.mustChangePassword || session.user?.mustChangePassword) return
       const hubId = profile.hubId
       const accountId = session.accountId
 
@@ -4382,9 +4580,27 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
-    sendMessage: async ({ conversationId, text, replyToMessageId, mentions, attachmentIds }) => {
+    sendMessage: async ({
+      conversationId,
+      text,
+      replyToMessageId,
+      mentions,
+      attachmentIds,
+      authorizedAttachmentIds
+    }) => {
       const cleanText = text.trim()
-      const cleanAttachmentIds = (attachmentIds ?? []).filter((id) => typeof id === 'string' && id.trim().length > 0)
+      const cleanAttachmentIds = (attachmentIds ?? []).filter(
+        (id) => typeof id === 'string' && id.trim().length > 0
+      )
+      const explicitAuthorizedAttachmentIds =
+        authorizedAttachmentIds !== undefined
+          ? authorizedAttachmentIds.filter(
+              (id) =>
+                typeof id === 'string' &&
+                id.trim().length > 0 &&
+                cleanAttachmentIds.includes(id)
+            )
+          : undefined
       if (!cleanText && cleanAttachmentIds.length === 0) {
         return { ok: false, error: '消息内容或附件不能为空' }
       }
@@ -4626,7 +4842,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                     requestId: reqId,
                     ...(waveMessageId ? { messageId: waveMessageId } : {}),
                     ...(waveReplyToId ? { replyToMessageId: waveReplyToId } : {}),
-                    ...(waveAttachmentIds && waveAttachmentIds.length > 0
+                    ...(waveAttachmentIds !== undefined
                       ? { attachmentIds: waveAttachmentIds }
                       : {}),
                     ...(activeTopic?.topicKey ? { topicKey: activeTopic.topicKey } : {}),
@@ -4698,12 +4914,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const initialMatchingTargets = targetRoutes.filter((r) => Boolean(findConnectorForRoute(r)))
         if (initialMatchingTargets.length > 0) {
           void (async () => {
+            const firstWaveAttachmentIds =
+              explicitAuthorizedAttachmentIds !== undefined
+                ? explicitAuthorizedAttachmentIds
+                : cleanAttachmentIds.length > 0
+                  ? cleanAttachmentIds
+                  : undefined
             const firstWaveRes = await executeTargetWave(
               initialMatchingTargets,
               cleanText,
               posted.data.messageId,
               replyToMessageId,
-              cleanAttachmentIds.length > 0 ? cleanAttachmentIds : undefined
+              firstWaveAttachmentIds
             )
 
             // Bounded autonomous group relay (`auto` mode only, enforced authoritatively by Rust Hub relay caps)
@@ -5082,6 +5304,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) return
+      if (session.mustChangePassword || session.user?.mustChangePassword) return
       const hubId = profile.hubId
       const accountId = session.accountId
       const scopeKey = makeHubScopeKey(hubId, accountId)

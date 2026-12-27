@@ -129,6 +129,87 @@ export type FriendCollabRecoveryAction =
   | 'reauthorize_connector'
   | 'manual_review'
 
+/* -------------------------------------------------------------------------- */
+/* §3B. Multimodal Attachment & Output Artifact References (`RHEA-731`)       */
+/* -------------------------------------------------------------------------- */
+
+export type CollabMediaDeliveryStatus =
+  | 'none'
+  | 'forwarded'
+  | 'forwarded_scoped_read'
+  | 'unsupported_target'
+  | 'relay_unsupported'
+  | 'source_deleted'
+  | 'denied'
+
+export const COLLAB_MEDIA_DELIVERY_STATUSES: readonly CollabMediaDeliveryStatus[] = Object.freeze([
+  'none',
+  'forwarded',
+  'forwarded_scoped_read',
+  'unsupported_target',
+  'relay_unsupported',
+  'source_deleted',
+  'denied'
+])
+
+export type CollabMediaDeliveryMode = 'inline_ephemeral' | 'scoped_relay_grant'
+
+export const COLLAB_MEDIA_DELIVERY_MODES: readonly CollabMediaDeliveryMode[] = Object.freeze([
+  'inline_ephemeral',
+  'scoped_relay_grant'
+])
+
+/**
+ * Desensitized attachment/artifact reference carried by `FriendCollabRun` and
+ * `FriendDmExchangeRecord` (frozen by `rhea-731-multimodal-collab-contract/v1` §6.1).
+ * NEVER carries raw bytes, base64 payloads, local filesystem paths, or tokens.
+ */
+export interface CollabMediaRefSummary {
+  /** Present for forwarded inbound attachments (`att_<hex>`) */
+  attachmentId?: string
+  /** Present for returned generated artifacts (`art_<hex>`) */
+  artifactId?: string
+  kind: 'attachment' | 'artifact'
+  name: string
+  mimeType: string
+  sizeBytes: number
+  sha256: string
+  width?: number
+  height?: number
+  /** Cloud ephemeral inline forward vs Local Relay short-lived scoped read */
+  deliveryMode?: CollabMediaDeliveryMode
+  /** Present for generated output artifacts: producer bot route key */
+  producedByRouteKey?: string
+}
+
+/**
+ * Optional node-declared Local Relay media capabilities (`rhea-731` §3.2).
+ * Missing/omitted means default-deny (fail-closed).
+ */
+export interface RelayMediaBotCapabilityOverride {
+  supportsInboundAttachments?: boolean
+  allowedInboundMimes?: string[]
+  maxInboundBytesPerFile?: number
+  maxInboundFilesPerRun?: number
+  supportsOutboundArtifacts?: boolean
+  allowedOutboundMimes?: string[]
+  maxOutboundBytesPerFile?: number
+  maxOutboundArtifactsPerRun?: number
+}
+
+export interface RelayMediaCapabilities {
+  version: number
+  supportsInboundAttachments: boolean
+  allowedInboundMimes: string[]
+  maxInboundBytesPerFile: number
+  maxInboundFilesPerRun: number
+  supportsOutboundArtifacts: boolean
+  allowedOutboundMimes: string[]
+  maxOutboundBytesPerFile: number
+  maxOutboundArtifactsPerRun: number
+  perBotOverrides?: Record<string, RelayMediaBotCapabilityOverride>
+}
+
 export interface CollabContextAudit {
   modeUsed: 'stateful_collab_delta' | 'stateless_collab_rebuilt'
   includedRunIds: string[]
@@ -141,6 +222,13 @@ export interface CollabContextAudit {
   redactedSecretCount: number
   /** Hard invariant: always false */
   includesFullUserDm: false
+  /** RHEA-731 optional backward-compatible multimodal audit fields */
+  forwardedAttachmentIds?: string[]
+  forwardedAttachmentCount?: number
+  forwardedAttachmentBytes?: number
+  outputArtifactIds?: string[]
+  outputArtifactCount?: number
+  zeroCopyBlobReused?: boolean
 }
 
 export interface FriendCollabRun {
@@ -179,10 +267,50 @@ export interface FriendCollabRun {
   outboundMessageId?: string
   inboundMessageId?: string
   contextAudit?: CollabContextAudit
+  /** RHEA-731 optional backward-compatible multimodal fields */
+  forwardedAttachmentCount?: number
+  forwardedAttachments?: CollabMediaRefSummary[]
+  outputArtifactCount?: number
+  outputArtifacts?: CollabMediaRefSummary[]
+  mediaDeliveryStatus?: CollabMediaDeliveryStatus
+  unsupportedMediaReason?: string
   createdAtMs: number
   startedAtMs?: number
   updatedAtMs: number
   completedAtMs?: number
+}
+
+/**
+ * Single-turn friend DM exchange summary aligned 1:1 with Rust `FriendDmExchangeRecord`
+ * (`rust/botark-hub/src/delegation.rs:235-272`, `rhea-731-multimodal-collab-contract/v1` §6.2).
+ * All multimodal fields are optional for backward compatibility.
+ */
+export interface FriendDmExchangeRecord {
+  taskId?: string
+  runId?: string
+  collabRunId?: string
+  collabThreadId?: string
+  friendDmConversationId?: string
+  topicKey?: string
+  turnIndex?: number
+  deduplicated?: boolean
+  outboundMessageId?: string
+  inboundMessageId?: string
+  targetRoute: BotRouteTuple
+  targetRouteKey?: string
+  targetDisplayName: string
+  targetAccountAlias?: string
+  status: string
+  statusCode?: number
+  rawResponse?: string
+  errorCode?: string
+  errorMessage?: string
+  forwardedAttachmentCount?: number
+  forwardedAttachments?: CollabMediaRefSummary[]
+  outputArtifactCount?: number
+  outputArtifacts?: CollabMediaRefSummary[]
+  mediaDeliveryStatus?: CollabMediaDeliveryStatus
+  unsupportedMediaReason?: string
 }
 
 /* -------------------------------------------------------------------------- */
@@ -247,6 +375,10 @@ export const COLLAB_RUN_WS_ALLOWLIST_KEYS = Object.freeze([
   'retryable',
   'errorCode',
   'recoveryAction',
+  'forwardedAttachmentCount',
+  'outputArtifactCount',
+  'mediaDeliveryStatus',
+  'unsupportedMediaReason',
   'startedAtMs',
   'updatedAtMs',
   'completedAtMs'
@@ -289,6 +421,11 @@ export interface CollabRunUpdatedPayload {
   retryable: boolean
   errorCode?: string
   recoveryAction?: FriendCollabRecoveryAction
+  /** RHEA-731 frozen WS scalar keys (NEVER binary bytes or large arrays) */
+  forwardedAttachmentCount?: number
+  outputArtifactCount?: number
+  mediaDeliveryStatus?: CollabMediaDeliveryStatus
+  unsupportedMediaReason?: string
   startedAtMs?: number
   updatedAtMs: number
   completedAtMs?: number
@@ -331,6 +468,26 @@ export type FriendCollabErrorCode =
   | 'EXECUTION_NODE_OFFLINE'
   | 'HUB_RESTART_INTERRUPTED'
   | 'UPSTREAM_TIMEOUT'
+  | 'ISOLATED_RUN_ATTACHMENT_FORBIDDEN'
+  | 'ATTACHMENT_UNAUTHORIZED'
+  | 'INVALID_ATTACHMENT_ID'
+  | 'INVALID_ARTIFACT_ID'
+  | 'ATTACHMENT_SHREDDED'
+  | 'TOO_MANY_ATTACHMENTS'
+  | 'TOO_MANY_ARTIFACTS'
+  | 'ATTACHMENT_TOO_LARGE'
+  | 'COLLAB_ATTACHMENT_BUDGET_EXCEEDED'
+  | 'MIME_MISMATCH'
+  | 'UNSUPPORTED_MEDIA_TYPE'
+  | 'PROVIDER_UNSUPPORTED_ATTACHMENT'
+  | 'TARGET_NO_ISOLATED_SESSION'
+  | 'RELAY_MEDIA_CAPABILITY_UNSUPPORTED'
+  | 'RELAY_OUTBOUND_ARTIFACT_FORBIDDEN'
+  | 'RELAY_GRANT_INVALID'
+  | 'RELAY_GRANT_EXPIRED'
+  | 'ATTACHMENT_INTEGRITY_MISMATCH'
+  | 'OUTPUT_ARTIFACT_TOO_LARGE'
+  | 'TOO_MANY_OUTPUT_ARTIFACTS'
 
 export interface ConversationPreviewsResponse {
   ok: true

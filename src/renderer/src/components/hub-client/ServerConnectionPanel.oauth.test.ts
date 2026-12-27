@@ -1,4 +1,4 @@
-import { clickNode, findByTestId, testDoc } from '@/components/hub/_testDom'
+import { FakeEvent, changeInputValue, clickNode, findByTestId, testDoc } from '@/components/hub/_testDom'
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -55,6 +55,87 @@ it.each(['disabled', 'fallback', 'denied', 'enabled'])('desktop login button fol
     }
     expect(connected).toHaveBeenCalledTimes(mode === 'enabled' ? 1 : 0)
     expect(connectActiveWs).toHaveBeenCalledTimes(mode === 'enabled' ? 1 : 0)
+  } finally {
+    act(() => root.unmount())
+    testDoc.body.removeChild(el)
+  }
+})
+
+it('keeps desktop WS and sync locked until the authenticated password change succeeds', async () => {
+  const profile = {
+    id: 'temporary', hubId: 'temp-hub', endpointUrl: 'https://temporary.example.invalid',
+    displayName: 'Temporary', userAuthEnabled: true, accounts: [], clockOffsetMs: 0,
+    connectionState: 'disconnected'
+  } as unknown as HubServerProfile
+  const device = {
+    accountId: 'temporary-account', sessionId: 'session', deviceId: 'device', ownerId: 'owner',
+    tenantId: 'tenant', deviceName: 'test', scopes: [], accessExpiresAtMs: Date.now() + 600000,
+    refreshExpiresAtMs: Date.now() + 800000
+  }
+  let changed = false
+  const start = vi.fn()
+  const proxyRequest = vi.fn(async (request: { path: string }) => {
+    if (request.path === '/api/hub/v1/auth/methods') {
+      return { ok: true, data: { oauthProviders: ['github'] } }
+    }
+    if (request.path === '/api/hub/v1/auth/login') {
+      return { ok: true, data: { device, mustChangePassword: true }, sessionUpdated: { hasSession: true } }
+    }
+    if (request.path === '/api/hub/v1/auth/password/change' && changed) {
+      return { ok: true, data: { ok: true } }
+    }
+    return { ok: false, statusCode: 403, errorCode: 'MUST_CHANGE_PASSWORD' }
+  })
+  Object.assign(window, {
+    desktopHubOAuth: { start },
+    api: { serverProfiles: {
+      proxyRequest,
+      getStorageHealth: async () => ({ available: true }),
+      upsert: async () => ({ ok: true }),
+      setActive: async (active: unknown) => ({ ok: true, active })
+    } }
+  })
+  const syncActiveHub = vi.fn(async () => {})
+  const connectActiveWs = vi.fn(async () => {})
+  const onConnected = vi.fn()
+  useHubConnectionStore.setState({
+    profiles: [profile], probeProfile: async () => ({ ok: true }), syncActiveHub, connectActiveWs
+  })
+  const el = testDoc.createElement('div')
+  testDoc.body.appendChild(el)
+  const root = createRoot(el as unknown as Element)
+  const submit = async (id: string) => act(async () => {
+    findByTestId(el, id)?.dispatchEvent(new FakeEvent('submit', { bubbles: true }))
+  })
+  try {
+    await act(async () => root.render(createElement(ServerConnectionPanel, { onConnected })))
+    await act(async () => clickNode(findByTestId(el, 'open-pair-server-temp-hub')))
+    act(() => {
+      changeInputValue(findByTestId(el, 'auth-username-input'), 'temporary@example.invalid')
+      changeInputValue(findByTestId(el, 'auth-password-input'), 'SyntheticTemp!12')
+    })
+    await submit('user-login-form')
+    expect(findByTestId(el, 'force-change-password-gate')).toBeTruthy()
+    expect(findByTestId(el, 'oauth-login-btn-github')).toBeFalsy()
+    act(() => {
+      changeInputValue(findByTestId(el, 'force-new-password-input'), 'SyntheticChanged!23')
+      changeInputValue(findByTestId(el, 'force-confirm-password-input'), 'SyntheticChanged!23')
+    })
+    await submit('force-change-password-form')
+    expect(proxyRequest).toHaveBeenCalledWith(expect.objectContaining({
+      path: '/api/hub/v1/auth/password/change', requireAuth: true,
+      hubId: profile.hubId, accountId: device.accountId
+    }))
+    expect(findByTestId(el, 'force-change-password-gate')).toBeTruthy()
+    expect(syncActiveHub).not.toHaveBeenCalled()
+    expect(connectActiveWs).not.toHaveBeenCalled()
+    expect(onConnected).not.toHaveBeenCalled()
+    changed = true
+    await submit('force-change-password-form')
+    expect(syncActiveHub).toHaveBeenCalledOnce()
+    expect(connectActiveWs).toHaveBeenCalledOnce()
+    expect(onConnected).toHaveBeenCalledOnce()
+    expect(start).not.toHaveBeenCalled()
   } finally {
     act(() => root.unmount())
     testDoc.body.removeChild(el)

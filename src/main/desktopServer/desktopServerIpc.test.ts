@@ -77,6 +77,11 @@ describe('desktopServerIpc sender isolation & bridge handlers', () => {
     expect(() => listHandler(subframeEvent)).toThrow(/Unauthorized IPC sender/)
     expect(() => listHandler(webviewEvent)).toThrow(/Unauthorized IPC sender/)
     expect(listHandler(validEvent)).toEqual([])
+    for (const channel of [DESKTOP_SERVER_PROFILE_CHANNELS.issueWsTicket, DESKTOP_SERVER_PROFILE_CHANNELS.socket]) {
+      const handle = handlers.get(channel)!
+      expect(() => handle(subframeEvent, {})).toThrow(/Unauthorized IPC sender/)
+      expect(() => handle(webviewEvent, {})).toThrow(/Unauthorized IPC sender/)
+    }
   })
 
   it('upserts profile, broadcasts change, updates network policy snapshot, and suppresses legacy LAN autostart', async () => {

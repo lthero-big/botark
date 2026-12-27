@@ -1952,8 +1952,25 @@ pub fn compile_collab_turn_context(
         selected_excerpts.push(line);
     }
 
-    // Cap artifact refs count (default max 5)
-    let dropped_artifact_count = authorized_artifact_ids.len().saturating_sub(5);
+    // Fail-closed artifact count limit (`RHEA-731` §2.2: max 5 artifacts, never silently truncated)
+    let mut unique_artifacts: Vec<&str> = authorized_artifact_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    unique_artifacts.sort_unstable();
+    unique_artifacts.dedup();
+    if unique_artifacts.len() > 5 {
+        return Err(HubError::new(
+            "TOO_MANY_ARTIFACTS",
+            format!(
+                "Collaboration supports at most 5 authorized artifacts per run (got {})",
+                unique_artifacts.len()
+            ),
+            http::StatusCode::BAD_REQUEST,
+        ));
+    }
+    let dropped_artifact_count = 0usize;
 
     let mut effective_prompt = prompt_for_friend.trim().to_string();
     if effective_prompt.is_empty() {
@@ -2028,6 +2045,12 @@ pub fn compile_collab_turn_context(
         dropped_artifact_count,
         redacted_secret_count,
         includes_full_user_dm: false,
+        forwarded_attachment_ids: Vec::new(),
+        forwarded_attachment_count: None,
+        forwarded_attachment_bytes: None,
+        output_artifact_ids: Vec::new(),
+        output_artifact_count: None,
+        zero_copy_blob_reused: None,
     };
 
     Ok(CompiledCollabTurnContext {
