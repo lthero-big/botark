@@ -866,6 +866,25 @@ export function CollabHistoryDrawer({
     void loadDetail(selectedThreadId)
   }, [open, selectedThreadId, loadDetail])
 
+  const handleFetchArtifactFromDrawer = useMemo<FetchCollabMediaBlobFn | undefined>(() => {
+    if (!profile?.endpointUrl || !session?.accessToken) return undefined
+    const auth = {
+      endpointUrl: profile.endpointUrl,
+      accessToken: session.accessToken,
+      clockOffsetMs: profile.clockOffsetMs ?? 0,
+      hubId: profile.hubId ?? undefined,
+      accountId: session.accountId
+    }
+    return ({ conversationId, attachmentId }) =>
+      fetchHubAttachmentBlob(auth, conversationId, attachmentId)
+  }, [
+    profile?.endpointUrl,
+    profile?.clockOffsetMs,
+    profile?.hubId,
+    session?.accessToken,
+    session?.accountId
+  ])
+
   if (!open) return null
 
   const selectedThread =
@@ -933,25 +952,6 @@ export function CollabHistoryDrawer({
     await retryFriendCollabRun(runId)
     if (selectedThreadId) await loadDetail(selectedThreadId)
   }
-
-  const handleFetchArtifactFromDrawer = useMemo<FetchCollabMediaBlobFn | undefined>(() => {
-    if (!profile?.endpointUrl || !session?.accessToken) return undefined
-    const auth = {
-      endpointUrl: profile.endpointUrl,
-      accessToken: session.accessToken,
-      clockOffsetMs: profile.clockOffsetMs ?? 0,
-      hubId: profile.hubId ?? undefined,
-      accountId: session.accountId
-    }
-    return ({ conversationId, attachmentId }) =>
-      fetchHubAttachmentBlob(auth, conversationId, attachmentId)
-  }, [
-    profile?.endpointUrl,
-    profile?.clockOffsetMs,
-    profile?.hubId,
-    session?.accessToken,
-    session?.accountId
-  ])
 
   return (
     <div

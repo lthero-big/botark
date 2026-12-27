@@ -1128,6 +1128,126 @@ export function LunaChatPane({
     draftKey ?? undefined
   )
 
+  const primaryBotParticipant = conversationBots[0]
+  const primaryPlatformId: PlatformId = isKnownPlatformId(primaryBotParticipant?.route?.providerId)
+    ? primaryBotParticipant.route.providerId
+    : isKnownPlatformId(primaryBotParticipant?.platformId)
+      ? primaryBotParticipant.platformId
+      : 'grok'
+  const readyDraftAttachments = useMemo(
+    () =>
+      draftAttachments.filter(
+        (a): a is HubDraftAttachment & { uploaded: NonNullable<HubDraftAttachment['uploaded']> } =>
+          a.status === 'ready' && Boolean(a.uploaded)
+      ),
+    [draftAttachments]
+  )
+
+  const collabAttachmentCandidates = useMemo<CollabAttachmentCandidate[]>(
+    () =>
+      readyDraftAttachments.map((att) => ({
+        attachmentId: att.uploaded.attachmentId,
+        name: att.name,
+        mimeType: att.uploaded.sniffedMimeType || att.mimeType,
+        sizeBytes: att.uploaded.sizeBytes ?? att.sizeBytes,
+        width: att.width,
+        height: att.height,
+        status: 'staged'
+      })),
+    [readyDraftAttachments]
+  )
+
+  const collabTargetChoices = useMemo(() => {
+    const seen = new Set<string>()
+    const list: Array<{
+      readonly routeKey: string
+      readonly displayName: string
+      readonly providerId: string
+    }> = []
+    const addChoice = (routeKey: string, displayName: string, providerId: string) => {
+      if (!routeKey || seen.has(routeKey)) return
+      seen.add(routeKey)
+      list.push({ routeKey, displayName, providerId })
+    }
+    for (const r of selectedMentions) {
+      const rk = buildBotRouteKey(r)
+      const p = conversationBots.find((b) => b.route && buildBotRouteKey(b.route) === rk)
+      addChoice(rk, p?.displayName ?? r.botId, r.providerId)
+    }
+    if (primaryBotParticipant?.route) {
+      addChoice(
+        buildBotRouteKey(primaryBotParticipant.route),
+        primaryBotParticipant.displayName,
+        primaryBotParticipant.route.providerId
+      )
+    }
+    for (const bot of scoped?.bots ?? []) {
+      addChoice(bot.routeKey, bot.displayName, bot.providerId)
+    }
+    return list
+  }, [selectedMentions, conversationBots, primaryBotParticipant, scoped?.bots])
+
+  const effectiveCollabTarget = useMemo(() => {
+    if (collabTargetRouteKey) {
+      const chosen = collabTargetChoices.find((c) => c.routeKey === collabTargetRouteKey)
+      if (chosen) return chosen
+    }
+    if (collabTargetChoices[0]) return collabTargetChoices[0]
+    return {
+      routeKey: '',
+      displayName: promptSlashTitle || '目标好友',
+      providerId: primaryPlatformId
+    }
+  }, [collabTargetRouteKey, collabTargetChoices, promptSlashTitle, primaryPlatformId])
+
+  const effectiveTargetRelayCaps = useMemo(() => {
+    if (!effectiveCollabTarget.routeKey || !scoped?.nodes?.length) return null
+    const matched = scoped.nodes.find((n) =>
+      n.exposedBotKeys.includes(effectiveCollabTarget.routeKey)
+    )
+    return matched?.relayMediaCapabilities ?? null
+  }, [effectiveCollabTarget.routeKey, scoped?.nodes])
+
+  const defaultCompatibleAttachmentIds = useMemo(
+    () =>
+      collabAttachmentCandidates
+        .filter(
+          (candidate) =>
+            evaluateCollabAttachmentTargetSupport({
+              candidate,
+              targetProviderId: effectiveCollabTarget.providerId,
+              targetRouteKey: effectiveCollabTarget.routeKey || undefined,
+              relayMediaCapabilities: effectiveTargetRelayCaps
+            }).supported
+        )
+        .map((c) => c.attachmentId),
+    [collabAttachmentCandidates, effectiveCollabTarget, effectiveTargetRelayCaps]
+  )
+
+  const effectiveCollabAuthorizedIds = useMemo(() => {
+    const validIds = new Set(collabAttachmentCandidates.map((c) => c.attachmentId))
+    if (collabAuthorizedAttachmentIds === null) {
+      return defaultCompatibleAttachmentIds
+    }
+    return collabAuthorizedAttachmentIds.filter((id) => validIds.has(id))
+  }, [collabAttachmentCandidates, collabAuthorizedAttachmentIds, defaultCompatibleAttachmentIds])
+
+  const collabUnsupportedCandidateCount =
+    collabAttachmentCandidates.length - defaultCompatibleAttachmentIds.length
+
+  useEffect(() => {
+    setCollabSelectorOpen(false)
+    setCollabTargetRouteKey('')
+    setCollabAuthorizedAttachmentIds(null)
+  }, [activeConvId])
+
+  useEffect(() => {
+    if (readyDraftAttachments.length === 0) {
+      setCollabSelectorOpen(false)
+      setCollabAuthorizedAttachmentIds(null)
+    }
+  }, [readyDraftAttachments.length])
+
   if (!profile || !session || !scoped || !activeConvId) {
     return (
       <div className="flex h-full flex-col items-center justify-center bg-main p-8 text-center">
@@ -1147,12 +1267,6 @@ export function LunaChatPane({
   })
   const convKind = activeConv?.kind ?? activePreview?.kind ?? 'dm'
   const participantCount = activeConv?.participants.length ?? 0
-  const primaryBotParticipant = conversationBots[0]
-  const primaryPlatformId: PlatformId = isKnownPlatformId(primaryBotParticipant?.route?.providerId)
-    ? primaryBotParticipant.route.providerId
-    : isKnownPlatformId(primaryBotParticipant?.platformId)
-      ? primaryBotParticipant.platformId
-      : 'grok'
   const primaryDirBot = primaryBotParticipant?.route
     ? scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(primaryBotParticipant.route!))
     : undefined
@@ -1261,116 +1375,7 @@ export function LunaChatPane({
   const providerAttachmentCap = isProviderAttachmentSupported(
     convKind === 'dm' ? primaryPlatformId : undefined
   )
-  const readyDraftAttachments = draftAttachments.filter(
-    (a): a is HubDraftAttachment & { uploaded: NonNullable<HubDraftAttachment['uploaded']> } =>
-      a.status === 'ready' && Boolean(a.uploaded)
-  )
   const hasBlockingAttachments = draftAttachments.some((a) => a.status !== 'ready')
-
-  const collabAttachmentCandidates = useMemo<CollabAttachmentCandidate[]>(
-    () =>
-      readyDraftAttachments.map((att) => ({
-        attachmentId: att.uploaded.attachmentId,
-        name: att.name,
-        mimeType: att.uploaded.sniffedMimeType || att.mimeType,
-        sizeBytes: att.uploaded.sizeBytes ?? att.sizeBytes,
-        width: att.width,
-        height: att.height,
-        status: 'staged'
-      })),
-    [readyDraftAttachments]
-  )
-
-  const collabTargetChoices = useMemo(() => {
-    const seen = new Set<string>()
-    const list: Array<{
-      readonly routeKey: string
-      readonly displayName: string
-      readonly providerId: string
-    }> = []
-    const addChoice = (routeKey: string, displayName: string, providerId: string) => {
-      if (!routeKey || seen.has(routeKey)) return
-      seen.add(routeKey)
-      list.push({ routeKey, displayName, providerId })
-    }
-    for (const r of selectedMentions) {
-      const rk = buildBotRouteKey(r)
-      const p = conversationBots.find((b) => b.route && buildBotRouteKey(b.route) === rk)
-      addChoice(rk, p?.displayName ?? r.botId, r.providerId)
-    }
-    if (primaryBotParticipant?.route) {
-      addChoice(
-        buildBotRouteKey(primaryBotParticipant.route),
-        primaryBotParticipant.displayName,
-        primaryBotParticipant.route.providerId
-      )
-    }
-    for (const bot of scoped?.bots ?? []) {
-      addChoice(bot.routeKey, bot.displayName, bot.providerId)
-    }
-    return list
-  }, [selectedMentions, conversationBots, primaryBotParticipant, scoped?.bots])
-
-  const effectiveCollabTarget = useMemo(() => {
-    if (collabTargetRouteKey) {
-      const chosen = collabTargetChoices.find((c) => c.routeKey === collabTargetRouteKey)
-      if (chosen) return chosen
-    }
-    if (collabTargetChoices[0]) return collabTargetChoices[0]
-    return {
-      routeKey: '',
-      displayName: convTitle || '目标好友',
-      providerId: primaryPlatformId
-    }
-  }, [collabTargetRouteKey, collabTargetChoices, convTitle, primaryPlatformId])
-
-  const effectiveTargetRelayCaps = useMemo(() => {
-    if (!effectiveCollabTarget.routeKey || !scoped?.nodes?.length) return null
-    const matched = scoped.nodes.find((n) =>
-      n.exposedBotKeys.includes(effectiveCollabTarget.routeKey)
-    )
-    return matched?.relayMediaCapabilities ?? null
-  }, [effectiveCollabTarget.routeKey, scoped?.nodes])
-
-  const defaultCompatibleAttachmentIds = useMemo(
-    () =>
-      collabAttachmentCandidates
-        .filter(
-          (candidate) =>
-            evaluateCollabAttachmentTargetSupport({
-              candidate,
-              targetProviderId: effectiveCollabTarget.providerId,
-              targetRouteKey: effectiveCollabTarget.routeKey || undefined,
-              relayMediaCapabilities: effectiveTargetRelayCaps
-            }).supported
-        )
-        .map((c) => c.attachmentId),
-    [collabAttachmentCandidates, effectiveCollabTarget, effectiveTargetRelayCaps]
-  )
-
-  const effectiveCollabAuthorizedIds = useMemo(() => {
-    const validIds = new Set(collabAttachmentCandidates.map((c) => c.attachmentId))
-    if (collabAuthorizedAttachmentIds === null) {
-      return defaultCompatibleAttachmentIds
-    }
-    return collabAuthorizedAttachmentIds.filter((id) => validIds.has(id))
-  }, [collabAttachmentCandidates, collabAuthorizedAttachmentIds, defaultCompatibleAttachmentIds])
-
-  const collabUnsupportedCandidateCount =
-    collabAttachmentCandidates.length - defaultCompatibleAttachmentIds.length
-
-  useEffect(() => {
-    setCollabSelectorOpen(false)
-    setCollabTargetRouteKey('')
-    setCollabAuthorizedAttachmentIds(null)
-  }, [activeConvId])
-
-  useEffect(() => {
-    if (readyDraftAttachments.length === 0) {
-      setCollabSelectorOpen(false)
-      setCollabAuthorizedAttachmentIds(null)
-    }
-  }, [readyDraftAttachments.length])
   const canSubmitCurrentDraft =
     canWriteMessages &&
     !sending &&
@@ -1593,10 +1598,13 @@ export function LunaChatPane({
           setDraftState(draftKey ? getPersistedComposerDraft(draftKey) : '')
         }
       } else {
+        // Only pass explicit `authorizedAttachmentIds` when the user actively narrowed/edited
+        // the selection in `CollabAttachmentSelector` (`collabAuthorizedAttachmentIds !== null`).
+        // Never silently strip `attachmentIds` to `[]` based on heuristic target preview, so
+        // Rust Hub's authoritative capability/ACL gate can forward to multimodal friends or
+        // return an honest unsupported-media rejection.
         const hasExplicitCollabSubset =
-          attachmentIds.length > 0 &&
-          (collabAuthorizedAttachmentIds !== null ||
-            effectiveCollabAuthorizedIds.length !== attachmentIds.length)
+          attachmentIds.length > 0 && collabAuthorizedAttachmentIds !== null
         const res = await sendMessage({
           conversationId: activeConvId,
           text: clean,
@@ -3429,12 +3437,13 @@ export function LunaChatPane({
                 >
                   <Paperclip className="size-3 shrink-0" aria-hidden />
                   <span className="tabular-nums">
-                    本轮协作附件授权：已选 {effectiveCollabAuthorizedIds.length}/
-                    {collabAttachmentCandidates.length}
+                    {collabAuthorizedAttachmentIds === null && collabUnsupportedCandidateCount > 0
+                      ? `本轮协作附件授权：默认全部（${collabAttachmentCandidates.length}）`
+                      : `本轮协作附件授权：已选 ${effectiveCollabAuthorizedIds.length}/${collabAttachmentCandidates.length}`}
                   </span>
                   {collabUnsupportedCandidateCount > 0 && (
                     <span className="font-semibold">
-                      · {collabUnsupportedCandidateCount} 个目标不支持
+                      · {collabUnsupportedCandidateCount} 个当前目标不支持
                     </span>
                   )}
                 </button>

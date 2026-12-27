@@ -20,6 +20,7 @@ import {
 } from '@/components/hub-client/CollabMediaAttachments'
 import {
   ActiveCollabRunsStrip,
+  CollabHistoryDrawer,
   FriendCollabRunCard
 } from '@/components/hub-client/FriendCollabUI'
 import {
@@ -1159,6 +1160,331 @@ describe('RHEA-734 Stage 3 Mock UI & Contract Parity (rhea-731-multimodal-collab
           authorizedAttachmentIds: ['att_1111111111111111']
         })
       )
+    })
+
+    it('regression #1: LunaChatPane switches cleanly between valid activeConvId -> null empty state -> valid activeConvId with zero Hook-order errors', () => {
+      const scopeKey = makeHubScopeKey(RHEA734_HUB_ID, RHEA734_ACCOUNT_ID)
+      seedHubScopeWithRuns([SYNTHETIC_RUN_SCENARIOS.singleImageDirect])
+      useHubConnectionStore.setState((state) => ({
+        scopedData: {
+          ...state.scopedData,
+          [scopeKey]: {
+            ...state.scopedData[scopeKey]!,
+            activeConversationId: RHEA734_CONV_DM,
+            previews: [
+              {
+                conversationId: RHEA734_CONV_DM,
+                kind: 'dm',
+                surface: 'inbox',
+                title: 'Gemini A',
+                primaryBotRoute: RHEA734_ROUTE_GEMINI_A,
+                lastVisibleSeq: 1,
+                lastMessagePreview: 'ok',
+                lastActivityAtMs: 1_766_845_001_500,
+                unreadCount: 0,
+                pinned: false
+              }
+            ],
+            conversationsById: {
+              [RHEA734_CONV_DM]: {
+                tenantId: 'tenant_qa',
+                accountId: RHEA734_ACCOUNT_ID,
+                conversationId: RHEA734_CONV_DM,
+                kind: 'dm',
+                surface: 'inbox',
+                title: 'Gemini A',
+                primaryBotRoute: RHEA734_ROUTE_GEMINI_A,
+                createdBy: 'usr_qa_synthetic',
+                createdAtMs: 1_766_845_000_000,
+                updatedAtMs: 1_766_845_001_500,
+                latestSeq: 1,
+                participants: [
+                  {
+                    participantId: 'usr_qa_synthetic',
+                    kind: 'human',
+                    role: 'owner',
+                    displayName: 'QA Synthetic',
+                    joinedAtMs: 1_766_845_000_000
+                  },
+                  {
+                    participantId: 'bot_gemini_a',
+                    kind: 'bot',
+                    role: 'bot',
+                    displayName: 'Gemini A',
+                    platformId: 'gemini',
+                    accountId: RHEA734_ACCOUNT_ID,
+                    route: RHEA734_ROUTE_GEMINI_A,
+                    joinedAtMs: 1_766_845_000_000
+                  }
+                ]
+              }
+            },
+            messagesByConversationId: { [RHEA734_CONV_DM]: [] }
+          }
+        }
+      }))
+
+      const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+      expect(findByTestId(container, 'chat-composer-form')).toBeTruthy()
+
+      // Switch to null (empty state early return)
+      act(() => {
+        useHubConnectionStore.setState((state) => ({
+          scopedData: {
+            ...state.scopedData,
+            [scopeKey]: {
+              ...state.scopedData[scopeKey]!,
+              activeConversationId: null
+            }
+          }
+        }))
+      })
+      expect(container.textContent).toContain('选择一个会话')
+      expect(findByTestId(container, 'chat-composer-form')).toBeUndefined()
+
+      // Switch back to valid conversation
+      act(() => {
+        useHubConnectionStore.setState((state) => ({
+          scopedData: {
+            ...state.scopedData,
+            [scopeKey]: {
+              ...state.scopedData[scopeKey]!,
+              activeConversationId: RHEA734_CONV_DM
+            }
+          }
+        }))
+      })
+      expect(findByTestId(container, 'chat-composer-form')).toBeTruthy()
+    })
+
+    it('regression #2: CollabHistoryDrawer toggles open=false -> open=true -> open=false with zero Hook-order errors', async () => {
+      seedHubScopeWithRuns([SYNTHETIC_RUN_SCENARIOS.singleImageDirect])
+      const thread = makeSyntheticThread()
+      useHubConnectionStore.setState({
+        refreshCollabState: vi.fn().mockResolvedValue(undefined),
+        fetchCollabThreadDetailById: vi.fn().mockResolvedValue({
+          ok: true,
+          data: {
+            ok: true,
+            thread,
+            memory: null,
+            runs: [SYNTHETIC_RUN_SCENARIOS.singleImageDirect]
+          }
+        })
+      })
+
+      const onClose = vi.fn()
+      const { root, container } = mount(
+        createElement(CollabHistoryDrawer, {
+          open: false,
+          sourceConversationId: RHEA734_CONV_DM,
+          initialThreadId: thread.collabThreadId,
+          onClose
+        })
+      )
+      expect(findByTestId(container, 'collab-history-drawer')).toBeUndefined()
+
+      // Open drawer (crosses past `if (!open) return null`)
+      await act(async () => {
+        root.render(
+          createElement(CollabHistoryDrawer, {
+            open: true,
+            sourceConversationId: RHEA734_CONV_DM,
+            initialThreadId: thread.collabThreadId,
+            onClose
+          })
+        )
+        await new Promise((r) => setTimeout(r, 10))
+      })
+      expect(findByTestId(container, 'collab-history-drawer')).toBeTruthy()
+
+      // Close drawer again
+      act(() => {
+        root.render(
+          createElement(CollabHistoryDrawer, {
+            open: false,
+            sourceConversationId: RHEA734_CONV_DM,
+            initialThreadId: thread.collabThreadId,
+            onClose
+          })
+        )
+      })
+      expect(findByTestId(container, 'collab-history-drawer')).toBeUndefined()
+    })
+
+    it('regression #3: unmodified CollabAttachmentSelector in Qwen & unconfigured Local Relay DMs preserves full attachmentIds without silently stripping to []', async () => {
+      const cases = [
+        {
+          label: 'Qwen DM with PDF',
+          convId: 'conv_qwen_pdf_dm',
+          route: RHEA734_ROUTE_QWEN_B,
+          displayName: 'Qwen B',
+          providerId: 'qwen' as const,
+          attachment: {
+            localId: 'draft_pdf_qwen',
+            idempotencyKey: 'idem_pdf_qwen',
+            name: 'synthetic-doc-rhea-731.pdf',
+            mimeType: 'application/pdf',
+            sizeBytes: 726,
+            attachmentId: 'att_3333333333333333',
+            sha256: SYNTHETIC_MEDIA_REFS.syntheticPdf.sha256
+          }
+        },
+        {
+          label: 'Unconfigured Local Relay (Meta Muse) DM with PNG',
+          convId: 'conv_relay_png_dm',
+          route: RHEA734_ROUTE_MUSE_RELAY,
+          displayName: 'Meta Muse (Mac)',
+          providerId: 'meta-muse' as const,
+          attachment: {
+            localId: 'draft_png_relay',
+            idempotencyKey: 'idem_png_relay',
+            name: 'bicolor-red-blue-64x32.png',
+            mimeType: 'image/png',
+            sizeBytes: 112,
+            attachmentId: 'att_1111111111111111',
+            sha256: SYNTHETIC_MEDIA_REFS.bicolorPng.sha256
+          }
+        }
+      ]
+
+      for (const tc of cases) {
+        clearHubComposerDraftsForTests()
+        const scopeKey = makeHubScopeKey(RHEA734_HUB_ID, RHEA734_ACCOUNT_ID)
+        seedHubScopeWithRuns([])
+        const sendMessageSpy = vi.fn().mockResolvedValue({ ok: true })
+        useHubConnectionStore.setState((state) => ({
+          sendMessage: sendMessageSpy,
+          scopedData: {
+            ...state.scopedData,
+            [scopeKey]: {
+              ...state.scopedData[scopeKey]!,
+              activeConversationId: tc.convId,
+              nodes: [],
+              previews: [
+                {
+                  conversationId: tc.convId,
+                  kind: 'dm',
+                  surface: 'inbox',
+                  title: tc.displayName,
+                  primaryBotRoute: tc.route,
+                  lastVisibleSeq: 1,
+                  lastMessagePreview: 'ready',
+                  lastActivityAtMs: 1_766_845_001_500,
+                  unreadCount: 0,
+                  pinned: false
+                }
+              ],
+              conversationsById: {
+                [tc.convId]: {
+                  tenantId: 'tenant_qa',
+                  accountId: RHEA734_ACCOUNT_ID,
+                  conversationId: tc.convId,
+                  kind: 'dm',
+                  surface: 'inbox',
+                  title: tc.displayName,
+                  primaryBotRoute: tc.route,
+                  createdBy: 'usr_qa_synthetic',
+                  createdAtMs: 1_766_845_000_000,
+                  updatedAtMs: 1_766_845_001_500,
+                  latestSeq: 1,
+                  participants: [
+                    {
+                      participantId: 'usr_qa_synthetic',
+                      kind: 'human',
+                      role: 'owner',
+                      displayName: 'QA Synthetic',
+                      joinedAtMs: 1_766_845_000_000
+                    },
+                    {
+                      participantId: tc.route.botId,
+                      kind: 'bot',
+                      role: 'bot',
+                      displayName: tc.displayName,
+                      platformId: tc.providerId,
+                      accountId: RHEA734_ACCOUNT_ID,
+                      route: tc.route,
+                      joinedAtMs: 1_766_845_000_000
+                    }
+                  ]
+                }
+              },
+              messagesByConversationId: { [tc.convId]: [] },
+              bots: [
+                {
+                  tenantId: 'tenant_qa',
+                  route: tc.route,
+                  routeKey: `${RHEA734_HUB_ID}::${tc.providerId}::${RHEA734_ACCOUNT_ID}::${tc.route.botId}`,
+                  displayName: tc.displayName,
+                  providerId: tc.providerId,
+                  accountAlias: 'QA',
+                  disambiguationLabel: `${tc.displayName} · QA`,
+                  collaborationMode: 'shared_workspace',
+                  enabled: true,
+                  locality: tc.providerId === 'meta-muse' ? 'desktop_local_node' : 'cloud_bot',
+                  onlineStatus: 'online',
+                  capabilities: ['analysis'],
+                  acceptsDelegation: true
+                }
+              ]
+            }
+          }
+        }))
+
+        const draftKey = `${RHEA734_HUB_ID}::${RHEA734_ACCOUNT_ID}::${tc.convId}`
+        setHubComposerDraft(draftKey, {
+          text: '请交给 Gemini B 分析这份附件',
+          attachments: [
+            {
+              localId: tc.attachment.localId,
+              idempotencyKey: tc.attachment.idempotencyKey,
+              name: tc.attachment.name,
+              mimeType: tc.attachment.mimeType,
+              sizeBytes: tc.attachment.sizeBytes,
+              status: 'ready',
+              uploaded: {
+                attachmentId: tc.attachment.attachmentId,
+                tenantId: 'tenant_qa',
+                accountId: RHEA734_ACCOUNT_ID,
+                conversationId: tc.convId,
+                parentMessageId: '',
+                name: tc.attachment.name,
+                mimeType: tc.attachment.mimeType,
+                sniffedMimeType: tc.attachment.mimeType,
+                sizeBytes: tc.attachment.sizeBytes,
+                sha256: tc.attachment.sha256,
+                status: 'staged',
+                createdAtMs: 1_766_845_000_000,
+                createdBy: 'usr_qa_synthetic'
+              }
+            }
+          ]
+        })
+
+        const mounted = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+
+        // Shows honest compatibility hint without mutating outbound payload
+        const toggleBtn = findByTestId(mounted.container, 'composer-collab-att-toggle')!
+        expect(toggleBtn.textContent).toContain('默认全部（1）')
+        expect(toggleBtn.textContent).toContain('1 个当前目标不支持')
+
+        // Submit WITHOUT touching CollabAttachmentSelector
+        const form = findByTestId(mounted.container, 'chat-composer-form')!
+        await act(async () => {
+          invokeReactProp(form, 'onSubmit', { preventDefault: vi.fn() })
+          await new Promise((r) => setTimeout(r, 10))
+        })
+
+        expect(sendMessageSpy).toHaveBeenCalledTimes(1)
+        const sentPayload = sendMessageSpy.mock.calls[0]![0] as Record<string, unknown>
+        expect(sentPayload.attachmentIds).toEqual([tc.attachment.attachmentId])
+        // MUST NOT silently strip to authorizedAttachmentIds: []
+        expect(sentPayload).not.toHaveProperty('authorizedAttachmentIds')
+
+        const item = roots.pop()!
+        act(() => item.root.unmount())
+        if (item.container.parentNode) item.container.parentNode.removeChild(item.container)
+      }
     })
   })
 })
