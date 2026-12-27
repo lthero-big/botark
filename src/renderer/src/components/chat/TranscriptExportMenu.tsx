@@ -11,19 +11,32 @@ import { usePrefsStore } from '@/store/prefsStore'
 export interface TranscriptExportMenuProps {
   /** Build the transcript lazily when an action runs so header renders stay cheap. */
   getDocument: () => TranscriptDocument | null
+  /** Optional server-side authoritative export handler (e.g. Rust Hub `export-v1`); falls back to `getDocument` if it returns false. */
+  onServerExport?: (format: TranscriptExportFormat) => Promise<boolean>
   /** Extra items rendered below a separator (e.g. "Share conversation"). */
   children?: ReactNode
   disabled?: boolean
 }
 
 /** Header dropdown shared by bot chats, local collaboration rooms, and PeerSync rooms. */
-export function TranscriptExportMenu({ getDocument, children, disabled = false }: TranscriptExportMenuProps) {
+export function TranscriptExportMenu({
+  getDocument,
+  onServerExport,
+  children,
+  disabled = false
+}: TranscriptExportMenuProps) {
   const t = useT()
   const locale = usePrefsStore((s) => s.locale)
 
   const runSave = (format: TranscriptExportFormat) => {
-    const doc = getDocument()
-    if (doc) void saveTranscript(doc, format, locale)
+    void (async () => {
+      if (onServerExport) {
+        const handled = await onServerExport(format)
+        if (handled) return
+      }
+      const doc = getDocument()
+      if (doc) void saveTranscript(doc, format, locale)
+    })()
   }
 
   const runCopy = () => {

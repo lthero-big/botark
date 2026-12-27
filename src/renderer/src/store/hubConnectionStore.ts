@@ -38,16 +38,19 @@ import {
   cancelHubConnectorRun,
   completeHubPairing,
   connectHubWebSocket,
+  continueHubConversationRelay,
   createCollabThread,
   createHubConversation,
   createHubDelegation,
   createIdempotencyKey,
   deleteHubConversation,
   deleteHubMessage,
+  deleteHubPromptTemplate,
   detectSameOriginServerUrl,
   dispatchToHubBots,
   editHubMessage,
   executeHubConnectorRun,
+  exportHubConversation,
   fetchAccountPolicy,
   fetchCollabRuns,
   fetchCollabThreadDetail,
@@ -60,6 +63,7 @@ import {
   fetchHubAuthDevices,
   fetchHubAuthMe,
   fetchHubDelegations,
+  fetchHubPromptTemplates,
   fetchWorkspaceContacts,
   HubClientError,
   issueHubWsTicket,
@@ -77,8 +81,11 @@ import {
   revokeHubAuthDevice,
   revokeHubDevice,
   updateHubCloudConnectorConfig,
+  updateHubPromptTemplate,
   updateWorkspaceMembership,
   uploadHubAttachment,
+  upsertHubPromptTemplate,
+  WEB_HUB_CAPABILITIES,
   type ConversationWorkspacesView,
   type HubAttachmentSummary,
   type HubAuthDevicesQuery,
@@ -87,12 +94,15 @@ import {
   type HubBotRouteReceipt,
   type HubCloudConnectorView,
   type HubCollaborationImpact,
+  type HubConversationExportResult,
   type HubConversationPreview,
   type HubConversationView,
   type HubDelegationView,
   type HubHealthCompatibility,
   type HubManagedDevice,
   type HubManagedDeviceCounts,
+  type HubRoomRelayPauseInfo,
+  type HubRoomRelayState,
   type HubMessageView,
   type HubProjectedEvent,
   type WorkspaceOriginMetadata,
@@ -122,6 +132,7 @@ import {
   formatRichReceiptMessage,
   type HubRichActionReceipt
 } from '@/lib/hubMessageParser'
+import { setPromptTemplatesHubAdapter, usePromptStore } from './promptStore'
 
 const STORAGE_KEY = 'botark.hub.client.v1'
 const ACCESS_REFRESH_LEAD_MS = 60_000
@@ -164,6 +175,8 @@ export interface HubServerProfile {
   readonly hubUpdatedAt?: string | null
   readonly protocolVersion: string | null
   readonly minClientVersion: string | null
+  readonly capabilities?: readonly string[]
+  readonly negotiatedCapabilities?: readonly string[]
   readonly compatibility: HubHealthCompatibility | null
   readonly latencyMs: number | null
   readonly serverTimeMs: number | null
@@ -206,6 +219,7 @@ export interface ScopedHubData {
   readonly conversationsById: Record<string, HubConversationView>
   readonly messagesByConversationId: Record<string, readonly HubMessageView[]>
   readonly cursorsByConversationId: Record<string, string>
+  readonly relayStateByConversationId?: Record<string, HubRoomRelayState>
   readonly bots: readonly HubBotDirectoryItem[]
   readonly nodes: readonly HubExecutionNodeStatus[]
   readonly connectors?: readonly HubCloudConnectorView[]
@@ -733,6 +747,11 @@ export interface HubConnectionStoreState {
   readonly syncActiveHub: () => Promise<void>
   readonly connectActiveWs: (conversationId?: string) => Promise<void>
   readonly selectConversation: (conversationId: string) => Promise<void>
+  readonly continueConversationRelay: (conversationId: string) => Promise<boolean>
+  readonly exportConversationFromHub: (
+    conversationId: string,
+    format: 'md' | 'json'
+  ) => Promise<HubConversationExportResult | null>
   readonly createConversation: (input: {
     readonly kind: ConversationKind
     readonly title: string
@@ -1198,6 +1217,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           configSeq: Math.max(prev.configSeq ?? 0, incomingSeq)
         }))
       }
+      if (ev.payload['domain'] === 'prompt_templates') {
+        void usePromptStore.getState().refreshFromHub()
+        return
+      }
       const existingTimer = configSyncDebounceTimers.get(scopeKey)
       if (existingTimer) clearTimeout(existingTimer)
       const timer = setTimeout(() => {
@@ -1207,6 +1230,84 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         void get().syncActiveHub()
       }, 150)
       configSyncDebounceTimers.set(scopeKey, timer)
+      return
+    }
+
+    // RHEA-698: Group autonomous relay pause / resume real-time WS events
+    if (ev.type === 'conversation.relay_paused') {
+      const targetConvId =
+        typeof ev.payload['conversationId'] === 'string' && ev.payload['conversationId'].trim()
+          ? ev.payload['conversationId'].trim()
+          : ev.conversationId
+      const pauseInfo: HubRoomRelayPauseInfo = {
+        reason: String(ev.payload['reason'] ?? 'max-relay-hops'),
+        limit: typeof ev.payload['limit'] === 'number' ? ev.payload['limit'] : undefined,
+        hops: typeof ev.payload['hops'] === 'number' ? ev.payload['hops'] : 0,
+        memberTurns:
+          ev.payload['memberTurns'] && typeof ev.payload['memberTurns'] === 'object'
+            ? (ev.payload['memberTurns'] as Record<string, number>)
+            : {},
+        blockedBotIds: Array.isArray(ev.payload['blockedBotIds'])
+          ? (ev.payload['blockedBotIds'] as unknown[]).filter((v): v is string => typeof v === 'string')
+          : [],
+        speakerBotId:
+          typeof ev.payload['speakerBotId'] === 'string' ? ev.payload['speakerBotId'] : undefined,
+        invokedByBotId:
+          typeof ev.payload['invokedByBotId'] === 'string' ? ev.payload['invokedByBotId'] : undefined,
+        pausedAtMs:
+          typeof ev.payload['pausedAtMs'] === 'number' ? ev.payload['pausedAtMs'] : Date.now()
+      }
+      updateScopeData(hubId, accountId, (prev) => {
+        const curConv = prev.conversationsById[targetConvId]
+        const prevRelay = prev.relayStateByConversationId?.[targetConvId]
+        return {
+          ...prev,
+          relayStateByConversationId: {
+            ...(prev.relayStateByConversationId ?? {}),
+            [targetConvId]: {
+              chainId: prevRelay?.chainId ?? '',
+              hops: pauseInfo.hops,
+              memberTurns: pauseInfo.memberTurns,
+              paused: pauseInfo,
+              maxRelayHops: prevRelay?.maxRelayHops ?? curConv?.maxRelayHops ?? 6,
+              maxRevisitsPerMember:
+                prevRelay?.maxRevisitsPerMember ?? curConv?.maxRevisitsPerMember ?? 3,
+              allowRelayReturn:
+                prevRelay?.allowRelayReturn ?? curConv?.allowRelayReturn ?? true,
+              coordinatorId: prevRelay?.coordinatorId ?? curConv?.coordinatorId ?? null
+            }
+          }
+        }
+      })
+      pushNotice('warning', `群聊自主接力已触发防环保护暂停（${pauseInfo.reason}），可点击「继续接力」重置计数。`)
+      return
+    }
+
+    if (ev.type === 'conversation.relay_resumed') {
+      const targetConvId =
+        typeof ev.payload['conversationId'] === 'string' && ev.payload['conversationId'].trim()
+          ? ev.payload['conversationId'].trim()
+          : ev.conversationId
+      updateScopeData(hubId, accountId, (prev) => {
+        const prevRelay = prev.relayStateByConversationId?.[targetConvId]
+        if (!prevRelay) return prev
+        return {
+          ...prev,
+          relayStateByConversationId: {
+            ...(prev.relayStateByConversationId ?? {}),
+            [targetConvId]: {
+              ...prevRelay,
+              chainId:
+                typeof ev.payload['chainId'] === 'string'
+                  ? ev.payload['chainId']
+                  : prevRelay.chainId,
+              hops: 0,
+              memberTurns: {},
+              paused: null
+            }
+          }
+        }
+      })
       return
     }
 
@@ -1933,6 +2034,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   hubUpdatedAt: result.hubUpdatedAt ?? p.hubUpdatedAt ?? null,
                   protocolVersion: result.protocolVersion,
                   minClientVersion: result.minClientVersion,
+                  capabilities: [...result.capabilities],
+                  ...(result.negotiatedCapabilities
+                    ? { negotiatedCapabilities: [...result.negotiatedCapabilities] }
+                    : {}),
                   compatibility: result.compatibility,
                   latencyMs: result.latencyMs,
                   serverTimeMs: result.serverTimeMs,
@@ -2279,6 +2384,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
       clearHubConversationPrefsForScope(key)
       clearHubBotAppearanceForScope(key)
+      setPromptTemplatesHubAdapter(null)
       updateAndPersist((st) => {
         const nextScoped = { ...st.scopedData }
         delete nextScoped[key]
@@ -2387,6 +2493,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     disconnectActive: () => {
       const profileId = get().activeProfileId
       teardownActiveWs(true)
+      setPromptTemplatesHubAdapter(null)
       for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
       activeRunAbortControllers.clear()
       updateAndPersist((st) => ({
@@ -2481,6 +2588,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       // P0-FE-1: Purge scoped local UI caches on revocation so zero sensitive metadata survives
       clearHubConversationPrefsForScope(key)
       clearHubBotAppearanceForScope(key)
+      setPromptTemplatesHubAdapter(null)
       updateAndPersist((st) => {
         const nextScoped = { ...st.scopedData }
         delete nextScoped[key]
@@ -2634,8 +2742,45 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             cursorsByConversationId: {
               ...prev.cursorsByConversationId,
               [nextActiveConvId]: snapshot.resumeCursor
-            }
+            },
+            ...(snapshot.relayState
+              ? {
+                  relayStateByConversationId: {
+                    ...(prev.relayStateByConversationId ?? {}),
+                    [nextActiveConvId]: snapshot.relayState
+                  }
+                }
+              : {})
           }))
+        }
+
+        // RHEA-698: Bind authoritative Rust Hub Prompt Template adapter when supported by Hub
+        const activeScopeKey = makeHubScopeKey(hubId, accountId)
+        const hubSupportsPromptTemplates =
+          !profile.capabilities?.length || profile.capabilities.includes('prompt-templates-v1')
+        if (hubSupportsPromptTemplates) {
+          setPromptTemplatesHubAdapter({
+            scopeKey: activeScopeKey,
+            list: async () => {
+              const res = await runAuthed((auth) => fetchHubPromptTemplates(auth))
+              return { seeded: res.seeded, templates: [...res.templates] }
+            },
+            upsert: async (draft) => {
+              const res = await runAuthed((auth) => upsertHubPromptTemplate(auth, draft))
+              return { seeded: res.seeded, templates: [...res.templates] }
+            },
+            update: async (id, patch) => {
+              const res = await runAuthed((auth) => updateHubPromptTemplate(auth, id, patch))
+              return { seeded: res.seeded, templates: [...res.templates] }
+            },
+            remove: async (id) => {
+              const res = await runAuthed((auth) => deleteHubPromptTemplate(auth, id))
+              return { seeded: res.seeded, templates: [...res.templates] }
+            }
+          })
+          void usePromptStore.getState().refreshFromHub()
+        } else {
+          setPromptTemplatesHubAdapter(null)
         }
 
         updateAndPersist((st) => ({
@@ -2686,6 +2831,31 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   : p
               )
             }))
+            // RHEA-698: Advertise Web client capabilities (advisory feature discovery, never auth)
+            activeWs?.advertiseCapabilities(WEB_HUB_CAPABILITIES)
+            if (Array.isArray(frame['capabilities'])) {
+              const serverCaps = (frame['capabilities'] as unknown[]).filter(
+                (v): v is string => typeof v === 'string'
+              )
+              const negotiatedCaps = Array.isArray(frame['negotiatedCapabilities'])
+                ? (frame['negotiatedCapabilities'] as unknown[]).filter(
+                    (v): v is string => typeof v === 'string'
+                  )
+                : undefined
+              if (serverCaps.length > 0) {
+                updateAndPersist((st) => ({
+                  profiles: st.profiles.map((p) =>
+                    p.id === profile.id
+                      ? {
+                          ...p,
+                          capabilities: serverCaps,
+                          ...(negotiatedCaps ? { negotiatedCapabilities: negotiatedCaps } : {})
+                        }
+                      : p
+                  )
+                }))
+              }
+            }
             // Catch up any missed global config events across WS reconnects via monotonic afterConfigSeq
             const latestSeq =
               typeof frame['latestConfigSeq'] === 'number' && Number.isFinite(frame['latestConfigSeq'])
@@ -2721,6 +2891,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             }
             if (frame['requiresFullRefresh'] === true && get().getActiveScopeKey() === scopeKey) {
               void get().syncActiveHub()
+            } else if (
+              typeof frame['replayedCount'] === 'number' &&
+              frame['replayedCount'] > 0 &&
+              get().getActiveScopeKey() === scopeKey
+            ) {
+              void usePromptStore.getState().refreshFromHub()
             }
           },
           onSubscribed: (frame) => {
@@ -2820,6 +2996,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ...prev.cursorsByConversationId,
             [conversationId]: snapshot.resumeCursor
           },
+          ...(snapshot.relayState
+            ? {
+                relayStateByConversationId: {
+                  ...(prev.relayStateByConversationId ?? {}),
+                  [conversationId]: snapshot.relayState
+                }
+              }
+            : {}),
           previews: prev.previews.map((p) =>
             p.conversationId === conversationId ? { ...p, unreadCount: 0 } : p
           )
@@ -2836,6 +3020,51 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         if (err instanceof HubClientError) {
           pushNotice('error', err.friendlyMessage)
         }
+      }
+    },
+
+    continueConversationRelay: async (conversationId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return false
+      try {
+        const res = await runAuthed((auth) => continueHubConversationRelay(auth, conversationId))
+        updateScopeData(profile.hubId, session.accountId, (prev) => ({
+          ...prev,
+          relayStateByConversationId: {
+            ...(prev.relayStateByConversationId ?? {}),
+            [conversationId]: res.relayState
+          }
+        }))
+        pushNotice('success', '已重置群聊防环计数，自主接力已恢复。')
+        return true
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '恢复群聊接力失败'
+        pushNotice('error', msg)
+        return false
+      }
+    },
+
+    exportConversationFromHub: async (conversationId, format) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return null
+      if (profile.capabilities?.length && !profile.capabilities.includes('export-v1')) {
+        return null
+      }
+      try {
+        const result = await runAuthed((auth) =>
+          exportHubConversation(auth, conversationId, format)
+        )
+        if (result.truncated) {
+          pushNotice('warning', '会话导出已触达 2 MiB UTF-8 安全上限，已按消息边界截断并保留合法格式。')
+        }
+        return result
+      } catch (err) {
+        if (isUnsupportedRouteError(err)) return null
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '导出会话失败'
+        pushNotice('error', msg)
+        return null
       }
     },
 
@@ -3107,14 +3336,32 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           wavePrompt: string,
           waveMessageId?: string,
           waveReplyToId?: string,
-          waveAttachmentIds?: readonly string[]
-        ): Promise<Array<{ route: BotRouteTuple; finalText: string }>> => {
+          waveAttachmentIds?: readonly string[],
+          relayContextByTarget?: Readonly<
+            Record<
+              string,
+              {
+                readonly parentRequestId: string
+                readonly parentMessageId?: string
+                readonly speakerBotId: string
+              }
+            >
+          >
+        ): Promise<{
+          readonly completed: Array<{
+            route: BotRouteTuple
+            finalText: string
+            requestId: string
+            messageId?: string
+          }>
+          readonly relayPaused: boolean
+        }> => {
           const targets = waveRoutes
             .map((route) => ({ route, connector: findConnectorForRoute(route) }))
             .filter((item): item is { route: BotRouteTuple; connector: HubCloudConnectorView } =>
               Boolean(item.connector)
             )
-          if (targets.length === 0) return []
+          if (targets.length === 0) return { completed: [], relayPaused: false }
 
           const settled = await Promise.allSettled(
             targets.map(async ({ route, connector }) => {
@@ -3137,6 +3384,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   get().scopedData[makeHubScopeKey(hubId, accountId)]?.activeTopicByConversationId?.[
                     conversationId
                   ]
+                const relayParent = relayContextByTarget?.[routeKey]
                 const runRes = await runAuthed((auth) =>
                   executeHubConnectorRun(auth, {
                     connectorId: connector.connectorId,
@@ -3152,7 +3400,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                       ? { attachmentIds: waveAttachmentIds }
                       : {}),
                     ...(activeTopic?.topicKey ? { topicKey: activeTopic.topicKey } : {}),
-                    ...(activeTopic?.topicLabel ? { topicLabel: activeTopic.topicLabel } : {})
+                    ...(activeTopic?.topicLabel ? { topicLabel: activeTopic.topicLabel } : {}),
+                    ...(relayParent
+                      ? {
+                          relayMeta: {
+                            isRelay: true,
+                            parentRequestId: relayParent.parentRequestId,
+                            ...(relayParent.parentMessageId
+                              ? { parentMessageId: relayParent.parentMessageId }
+                              : {}),
+                            speakerBotId: relayParent.speakerBotId
+                          }
+                        }
+                      : {})
                   })
                 )
                 await get().selectConversation(conversationId)
@@ -3166,33 +3426,49 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 if (get().scopedData[makeHubScopeKey(hubId, accountId)]?.collabSupported !== false) {
                   void get().refreshCollabState()
                 }
-                return { route, finalText: runRes.finalText ?? '' }
+                return {
+                  route,
+                  finalText: runRes.finalText ?? '',
+                  requestId: runRes.requestId ?? reqId,
+                  messageId: runRes.messageId
+                }
               } finally {
                 get().clearConversationActiveRun(conversationId, reqId)
               }
             })
           )
 
-          const completed: Array<{ route: BotRouteTuple; finalText: string }> = []
+          const completed: Array<{
+            route: BotRouteTuple
+            finalText: string
+            requestId: string
+            messageId?: string
+          }> = []
+          let relayPaused = false
           for (const res of settled) {
             if (res.status === 'fulfilled') {
               completed.push(res.value)
             } else {
               const err = res.reason
-              const msg =
-                err instanceof HubClientError
-                  ? err.friendlyMessage
-                  : '云端连接器执行失败，请检查配置或重试'
-              pushNotice('error', msg)
+              if (err instanceof HubClientError && err.code === 'RELAY_PAUSED') {
+                relayPaused = true
+                pushNotice('warning', '群聊自主接力已触达服务端防环阈值并暂停，可点击「继续接力」重置。')
+              } else {
+                const msg =
+                  err instanceof HubClientError
+                    ? err.friendlyMessage
+                    : '云端连接器执行失败，请检查配置或重试'
+                pushNotice('error', msg)
+              }
             }
           }
-          return completed
+          return { completed, relayPaused }
         }
 
         const initialMatchingTargets = targetRoutes.filter((r) => Boolean(findConnectorForRoute(r)))
         if (initialMatchingTargets.length > 0) {
           void (async () => {
-            const firstWave = await executeTargetWave(
+            const firstWaveRes = await executeTargetWave(
               initialMatchingTargets,
               cleanText,
               posted.data.messageId,
@@ -3200,16 +3476,25 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               cleanAttachmentIds.length > 0 ? cleanAttachmentIds : undefined
             )
 
-            // Bounded autonomous group relay (`auto` mode only, capped by `maxTurns` + `[FINAL]` + anti-self-loop)
-            if (conv?.kind === 'group' && (conv.groupMode ?? 'auto') === 'auto' && firstWave.length > 0) {
+            // Bounded autonomous group relay (`auto` mode only, enforced authoritatively by Rust Hub relay caps)
+            if (
+              conv?.kind === 'group' &&
+              (conv.groupMode ?? 'auto') === 'auto' &&
+              !firstWaveRes.relayPaused &&
+              firstWaveRes.completed.length > 0
+            ) {
               const maxTurns = clampGroupMaxTurns(conv.maxTurns)
-              let turnsUsed = firstWave.length
-              let pendingReplies = firstWave
+              let turnsUsed = firstWaveRes.completed.length
+              let pendingReplies = firstWaveRes.completed
 
               while (pendingReplies.length > 0 && turnsUsed < maxTurns) {
                 const nextWaveRoutes: BotRouteTuple[] = []
                 const nextPrompts: string[] = []
                 const roundDedup = new Set<string>()
+                const relayContextByTarget: Record<
+                  string,
+                  { parentRequestId: string; parentMessageId?: string; speakerBotId: string }
+                > = {}
 
                 for (const item of pendingReplies) {
                   const relay = resolveAutonomousGroupRelay({
@@ -3222,12 +3507,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                     alreadyTriggeredRouteKeys: roundDedup
                   })
                   if (!relay.shouldRelay) continue
+                  const speakerKey = buildBotRouteKey(item.route)
                   for (const nextRoute of relay.targetRoutes) {
                     const rk = buildBotRouteKey(nextRoute)
                     if (roundDedup.has(rk)) continue
                     if (turnsUsed + nextWaveRoutes.length >= maxTurns) break
                     roundDedup.add(rk)
                     nextWaveRoutes.push(nextRoute)
+                    relayContextByTarget[rk] = {
+                      parentRequestId: item.requestId,
+                      parentMessageId: item.messageId,
+                      speakerBotId: speakerKey
+                    }
                   }
                   nextPrompts.push(item.finalText)
                 }
@@ -3235,7 +3526,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 if (nextWaveRoutes.length === 0) break
                 const relayPrompt = nextPrompts.join('\n\n')
                 turnsUsed += nextWaveRoutes.length
-                pendingReplies = await executeTargetWave(nextWaveRoutes, relayPrompt)
+                const nextWaveRes = await executeTargetWave(
+                  nextWaveRoutes,
+                  relayPrompt,
+                  undefined,
+                  undefined,
+                  undefined,
+                  relayContextByTarget
+                )
+                if (nextWaveRes.relayPaused) break
+                pendingReplies = nextWaveRes.completed
               }
             }
           })()
