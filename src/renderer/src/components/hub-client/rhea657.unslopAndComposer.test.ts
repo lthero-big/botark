@@ -417,11 +417,11 @@ describe('RHEA-657 unslop-ui, main chat maximization, multiline composer, and si
     expect(container.textContent).not.toContain('异步委派')
     expect(container.textContent).not.toContain('调用链深度')
 
-    // Single-line inline autonomous DM summary inside timeline
+    // Single-line inline autonomous DM summary inside timeline (B6: ONLY active delegations, never drags completed delegations back)
     const inlineStatus = findByTestId(container, 'inline-collab-status')
     expect(inlineStatus).toBeDefined()
     expect(inlineStatus!.textContent).toContain('正在私信 Muse…')
-    expect(inlineStatus!.textContent).toContain('已私信 Gemini → 已回传摘要')
+    expect(inlineStatus!.textContent).not.toContain('已私信 Gemini → 已回传摘要')
     expect(findByTestId(container, 'inline-collab-details')).toBeUndefined()
 
     // Clicking expands concise details inline without manual follow-up/ticket links
@@ -431,7 +431,7 @@ describe('RHEA-657 unslop-ui, main chat maximization, multiline composer, and si
     })
     const details = findByTestId(container, 'inline-collab-details')
     expect(details).toBeDefined()
-    expect(details!.textContent).toContain('移除顶端大卡片，改消息内一行状态。')
+    expect(details!.textContent).toContain('Muse')
     expect(details!.textContent).not.toContain('在右侧栏查看完整轨迹')
     expect(details!.textContent).not.toContain('追问')
 

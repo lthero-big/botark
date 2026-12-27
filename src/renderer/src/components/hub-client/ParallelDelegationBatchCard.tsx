@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import {
   AlertCircle,
+  ArrowRight,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -10,6 +11,7 @@ import {
   ShieldAlert,
   X
 } from 'lucide-react'
+import type { PlatformId } from '@adapters/types'
 import {
   ABNORMAL_PARALLEL_TASK_STATUSES,
   formatInlineCollaborationSummary,
@@ -18,7 +20,10 @@ import {
   type ParallelDelegationTaskSnapshot,
   type ParallelDelegationTaskStatus
 } from '@shared/botDelegation/parallelBatch'
+import { BotAvatar } from '@/components/ui/Avatar'
+import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
+import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import {
   makeParallelTaskKey,
   selectBatchesForConversation,
@@ -310,53 +315,75 @@ export function ParallelDelegationBatchCard({
   const hasActiveTasks = batch.runningCount > 0 || batch.queuedCount > 0
 
   if (variant === 'inline') {
+    const firstTask = batch.tasks[0]
+    const firstTargetPlatform: PlatformId = isKnownPlatformId(firstTask?.targetProviderId)
+      ? firstTask.targetProviderId
+      : 'gemini'
     return (
       <div
         data-testid={`parallel-batch-inline-${batch.batchId}`}
         data-variant="inline"
         className={cn('my-1.5 text-[12px]', className)}
       >
-        <button
-          type="button"
-          data-testid={`parallel-batch-inline-toggle-${batch.batchId}`}
-          aria-expanded={expanded}
-          onClick={() => toggleInlineExpanded(batch.batchId)}
-          className="group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left transition-colors hover:bg-hover/70"
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <span
-              className={cn(
-                'size-1.5 shrink-0 rounded-full',
-                summary.hasAbnormalState ? 'bg-status-attention' : 'bg-ink-faint'
+        <CollapsibleSection
+          id={`collab-detail:parallel:${batch.batchId}`}
+          variant="inline"
+          open={expanded}
+          onOpenChange={() => toggleInlineExpanded(batch.batchId)}
+          keepMounted={false}
+          headerTestId={`parallel-batch-inline-toggle-${batch.batchId}`}
+          leading={
+            <span className="inline-flex items-center gap-1" aria-hidden>
+              <span
+                className={cn(
+                  'size-1.5 shrink-0 rounded-full',
+                  summary.hasAbnormalState
+                    ? 'bg-status-attention'
+                    : hasActiveTasks
+                      ? 'bg-status-online animate-pulse motion-reduce:animate-none'
+                      : 'bg-ink-faint'
+                )}
+              />
+              {firstTask && (
+                <span className="inline-flex items-center gap-0.5">
+                  <ArrowRight className="size-2.5 text-ink-faint" />
+                  <BotAvatar
+                    emoji=""
+                    seed={firstTask.targetRouteKey}
+                    platformId={firstTargetPlatform}
+                    size="xs"
+                    ringClassName="ring-surface"
+                  />
+                </span>
               )}
-              aria-hidden
-            />
+            </span>
+          }
+          title={
             <span
               data-testid={`parallel-batch-inline-summary-${batch.batchId}`}
               className={cn(
                 'truncate text-[12px]',
-                summary.hasAbnormalState ? 'text-status-attention-ink font-medium' : 'text-ink-muted'
+                summary.hasAbnormalState ? 'font-medium text-status-attention-ink' : 'text-ink-muted'
               )}
             >
               {summary.text}
             </span>
-          </span>
-
-          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-ink-faint group-hover:text-ink-secondary">
-            <span>{expanded ? '收起' : '查看详情'}</span>
-            {expanded ? (
-              <ChevronDown className="size-3" aria-hidden />
-            ) : (
-              <ChevronRight className="size-3" aria-hidden />
-            )}
-          </span>
-        </button>
-
-        {expanded && (
-          <div
-            data-testid={`parallel-batch-inline-details-${batch.batchId}`}
-            className="mt-1 rounded-xl border border-line/80 bg-main px-3 py-1.5"
-          >
+          }
+          exceptionSummary={
+            summary.hasAbnormalState ? (
+              <span className="rounded-full bg-status-attention/15 px-1.5 py-0.2 text-[10px] font-medium text-status-attention-ink">
+                需关注
+              </span>
+            ) : undefined
+          }
+          badge={
+            <span className="text-[11px] text-ink-faint">
+              {expanded ? '收起' : '查看详情'}
+            </span>
+          }
+          bodyClassName="bg-main"
+        >
+          <div data-testid={`parallel-batch-inline-details-${batch.batchId}`}>
             {batch.tasks.map((task) => (
               <TaskDetailRow
                 key={task.taskId}
@@ -380,7 +407,7 @@ export function ParallelDelegationBatchCard({
               </div>
             )}
           </div>
-        )}
+        </CollapsibleSection>
       </div>
     )
   }
@@ -480,7 +507,7 @@ export function ParallelDelegationInlineSlot({
           { batchesById, batchIdsByConversation },
           conversationId,
           renderedMessageIds
-        )
+        ).filter((b) => b.runningCount > 0 || b.queuedCount > 0 || b.status !== 'completed')
       : selectBatchesForConversation({ batchesById, batchIdsByConversation }, conversationId)
 
   if (batches.length === 0) return null

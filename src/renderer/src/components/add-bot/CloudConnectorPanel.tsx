@@ -564,9 +564,12 @@ export function WebCloudConnectorStep({
       }
 
       if (editingConnectorId) {
-        const updated = await updateHubCloudConnectorConfig(auth, editingConnectorId, {
-          displayName: displayName.trim() || platform.name,
-          alias: displayName.trim() || platform.name,
+        const nextName = displayName.trim() || platform.name
+        const existingConn = useHubConnectionStore
+          .getState()
+          .getActiveScopedData()
+          ?.connectors?.find((c) => c.connectorId === editingConnectorId)
+        const patchBody = {
           ...(secret.trim()
             ? {
                 secret: isT3 ? { token: secret.trim() } : { apiKey: secret.trim() }
@@ -594,12 +597,38 @@ export function WebCloudConnectorStep({
                   systemInstruction,
                   ...(providerModels.length > 0 ? { models: providerModels } : {})
                 }
-        })
+        }
+
+        let updated: HubCloudConnectorView
+        if (existingConn && profile.hubId && existingConn.accountId && existingConn.botId) {
+          const renameRes = await useHubConnectionStore.getState().renameHubBotConnector({
+            connectorId: editingConnectorId,
+            route: {
+              hubId: profile.hubId,
+              providerId: platformId,
+              accountId: existingConn.accountId,
+              botId: existingConn.botId
+            },
+            nextDisplayName: nextName,
+            patch: patchBody
+          })
+          if (!renameRes.ok) {
+            throw new Error(renameRes.error)
+          }
+          updated = renameRes.connector
+        } else {
+          updated = await updateHubCloudConnectorConfig(auth, editingConnectorId, {
+            displayName: nextName,
+            alias: nextName,
+            ...patchBody
+          })
+          await syncActiveHub()
+        }
         setSecret('')
         setResultMsg(
           `已保存配置并加密落盘（${updated.alias || updated.connectorId} · 模型 ${updated.config?.model ?? model} · 指纹 ${updated.keyFingerprint ?? '已保留'}）`
         )
-        await Promise.all([syncActiveHub(), refreshConnectors()])
+        await refreshConnectors()
       } else {
         const res = await registerHubCloudConnector(auth, {
           providerId: platformId,

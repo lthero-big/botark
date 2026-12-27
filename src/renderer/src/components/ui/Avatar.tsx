@@ -84,14 +84,14 @@ export function BotAvatar({
           sizePx={BOT_PX[size]}
         />
       )}
-      {status && status !== 'online' && (
+      {status && (
         <StatusDot
           status={status}
           className={cn(
             'absolute -right-0.5 -bottom-0.5',
             DOT_SIZES[size],
             ringClassName,
-            (status === 'busy' || isWorking) && 'animate-pulse'
+            (status === 'busy' || isWorking) && 'animate-pulse motion-reduce:animate-none'
           )}
         />
       )}

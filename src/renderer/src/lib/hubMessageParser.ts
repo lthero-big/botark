@@ -15,6 +15,36 @@ export interface HubRichActionReceipt {
   readonly actorDeviceId: string
 }
 
+export type HubCollaborationEventStatus =
+  | 'running'
+  | 'queued'
+  | 'completed'
+  | 'failed'
+  | 'revoked'
+
+export interface HubCollaborationEventData {
+  readonly kind: 'collaboration_event'
+  readonly protocolKind: string
+  readonly callerDisplayName?: string
+  readonly callerProviderId?: string
+  readonly callerRouteKey?: string
+  readonly targetDisplayName: string
+  readonly targetAccountAlias?: string
+  readonly targetProviderId?: string
+  readonly targetAccountId?: string
+  readonly targetBotId?: string
+  readonly targetRouteKey?: string
+  readonly status: HubCollaborationEventStatus
+  readonly question?: string
+  readonly rawReply?: string
+  readonly errorReason?: string
+  readonly delegationId?: string
+  readonly delegationConversationId?: string
+  readonly requestId?: string
+  readonly correlationId?: string
+  readonly auditId?: string
+}
+
 export type ParsedHubMessageContent =
   | {
       readonly kind: 'rich_card'
@@ -24,6 +54,10 @@ export type ParsedHubMessageContent =
   | {
       readonly kind: 'rich_receipt'
       readonly receipt: HubRichActionReceipt
+    }
+  | {
+      readonly kind: 'collaboration_event'
+      readonly event: HubCollaborationEventData
     }
   | {
       readonly kind: 'long_markdown'
@@ -39,6 +73,147 @@ export type ParsedHubMessageContent =
 const RICH_BLOCK_RE = /```botark-rich\s*\n([\s\S]*?)\n```/
 const RECEIPT_BLOCK_RE = /```botark-rich-receipt\s*\n([\s\S]*?)\n```/
 const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/g
+
+const FRIEND_DM_DIRECTIVE_TAG_RE =
+  /\[\[BOTARK_FRIEND_DM\]\]\s*([\s\S]*?)\s*\[\[\/BOTARK_FRIEND_DM\]\]/i
+const FRIEND_DM_FENCE_RE = /```botark_friend_dm\s*\n?([\s\S]*?)\n?```/i
+const DELEGATION_PREFIX_RE = /^\[Delegation\s*[·:]\s*([^\]]+)\]\s*([\s\S]*)$/i
+const DELEGATED_REPLY_FRAME_RE = /<<<DELEGATED_REPLY[^>]*>>>([\s\S]*?)<<<\/DELEGATED_REPLY>>>/i
+
+const COLLAB_METADATA_KINDS = new Set([
+  'delegation_result',
+  'delegation_request',
+  'friend_dm_reply',
+  'friend_dm_request',
+  'parallel_delegation_batch',
+  'collaboration_protocol'
+])
+
+function readStr(meta: Record<string, unknown> | undefined, key: string): string | undefined {
+  const val = meta?.[key]
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined
+}
+
+function normalizeCollabStatus(raw: string | undefined, fallback: HubCollaborationEventStatus): HubCollaborationEventStatus {
+  const s = (raw ?? '').trim().toLowerCase()
+  if (s === 'completed' || s === 'done' || s === 'ok') return 'completed'
+  if (s === 'running' || s === 'in_progress' || s === 'consulting') return 'running'
+  if (s === 'queued' || s === 'pending') return 'queued'
+  if (s === 'revoked' || s === 'denied') return 'revoked'
+  if (s === 'failed' || s === 'error' || s === 'timeout' || s === 'cancelled') return 'failed'
+  return fallback
+}
+
+function stripDelegatedReplyFraming(text: string): string {
+  const framed = DELEGATED_REPLY_FRAME_RE.exec(text)
+  if (framed && framed[1]) return framed[1].trim()
+  return text.trim()
+}
+
+export function parseCollaborationProtocolMessage(
+  rawText: string,
+  metadata?: Record<string, unknown>
+): HubCollaborationEventData | null {
+  const trimmed = rawText.trim()
+  const metaKind = readStr(metadata, 'kind')
+
+  // 1. Structured `[[BOTARK_FRIEND_DM]]` or ```botark_friend_dm directive bubble
+  const directiveMatch = FRIEND_DM_DIRECTIVE_TAG_RE.exec(trimmed) ?? FRIEND_DM_FENCE_RE.exec(trimmed)
+  if (directiveMatch) {
+    let targets: string[] = []
+    let question = ''
+    try {
+      const parsed = JSON.parse(directiveMatch[1] ?? '{}') as {
+        targets?: unknown
+        target?: unknown
+        question?: unknown
+        instruction?: unknown
+      }
+      if (Array.isArray(parsed.targets)) {
+        targets = parsed.targets.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      } else if (typeof parsed.target === 'string' && parsed.target.trim()) {
+        targets = [parsed.target.trim()]
+      }
+      if (typeof parsed.question === 'string') question = parsed.question.trim()
+      else if (typeof parsed.instruction === 'string') question = parsed.instruction.trim()
+    } catch {
+      /* keep raw directive safe & hidden */
+    }
+    return {
+      kind: 'collaboration_event',
+      protocolKind: metaKind ?? 'friend_dm_request',
+      callerDisplayName: readStr(metadata, 'callerDisplayName'),
+      callerProviderId: readStr(metadata, 'callerProviderId'),
+      callerRouteKey: readStr(metadata, 'callerRouteKey'),
+      targetDisplayName:
+        readStr(metadata, 'targetDisplayName') ?? (targets.length > 0 ? targets.join('、') : '好友 Bot'),
+      targetAccountAlias: readStr(metadata, 'targetAccountAlias'),
+      targetProviderId: readStr(metadata, 'targetProviderId'),
+      targetAccountId: readStr(metadata, 'targetAccountId'),
+      targetBotId: readStr(metadata, 'targetBotId'),
+      targetRouteKey: readStr(metadata, 'targetRouteKey'),
+      status: normalizeCollabStatus(readStr(metadata, 'status'), 'running'),
+      question: question || readStr(metadata, 'instruction') || readStr(metadata, 'question'),
+      delegationId: readStr(metadata, 'delegationId'),
+      delegationConversationId: readStr(metadata, 'delegationConversationId'),
+      requestId: readStr(metadata, 'requestId'),
+      correlationId: readStr(metadata, 'correlationId'),
+      auditId: readStr(metadata, 'auditId')
+    }
+  }
+
+  // 2. Metadata-tagged collaboration protocol message or `[Delegation · ...]` / `<<<DELEGATED_REPLY` message
+  const delegationPrefixMatch = DELEGATION_PREFIX_RE.exec(trimmed)
+  const hasDelegatedFrame = DELEGATED_REPLY_FRAME_RE.test(trimmed)
+  const isTaggedCollab = Boolean(metaKind && COLLAB_METADATA_KINDS.has(metaKind))
+
+  if (isTaggedCollab || delegationPrefixMatch || hasDelegatedFrame) {
+    const rawHeaderTarget = delegationPrefixMatch?.[1]?.trim()
+    let targetDisplayName =
+      readStr(metadata, 'targetDisplayName') ?? rawHeaderTarget ?? readStr(metadata, 'targetBotId') ?? '协作好友'
+    let targetAccountAlias = readStr(metadata, 'targetAccountAlias')
+
+    if (!targetAccountAlias && rawHeaderTarget) {
+      const parenMatch = /^(.+?)\s*[（(]([^）)]+)[）)]$/.exec(rawHeaderTarget)
+      if (parenMatch) {
+        if (!readStr(metadata, 'targetDisplayName')) targetDisplayName = parenMatch[1]!.trim()
+        targetAccountAlias = parenMatch[2]!.trim()
+      }
+    }
+
+    const strippedBody = delegationPrefixMatch
+      ? stripDelegatedReplyFraming(delegationPrefixMatch[2] ?? '')
+      : stripDelegatedReplyFraming(trimmed)
+
+    const isRequestOnly = metaKind === 'delegation_request' || metaKind === 'friend_dm_request'
+    const fallbackStatus: HubCollaborationEventStatus = isRequestOnly ? 'running' : 'completed'
+
+    return {
+      kind: 'collaboration_event',
+      protocolKind: metaKind ?? (delegationPrefixMatch ? 'delegation_result' : 'collaboration_protocol'),
+      callerDisplayName: readStr(metadata, 'callerDisplayName'),
+      callerProviderId: readStr(metadata, 'callerProviderId'),
+      callerRouteKey: readStr(metadata, 'callerRouteKey'),
+      targetDisplayName,
+      targetAccountAlias,
+      targetProviderId: readStr(metadata, 'targetProviderId') ?? readStr(metadata, 'providerId'),
+      targetAccountId: readStr(metadata, 'targetAccountId'),
+      targetBotId: readStr(metadata, 'targetBotId') ?? readStr(metadata, 'botId'),
+      targetRouteKey: readStr(metadata, 'targetRouteKey'),
+      status: normalizeCollabStatus(readStr(metadata, 'status'), fallbackStatus),
+      question: readStr(metadata, 'instruction') ?? readStr(metadata, 'question') ?? (isRequestOnly ? strippedBody : undefined),
+      rawReply: isRequestOnly ? undefined : (readStr(metadata, 'replyText') ?? (strippedBody || undefined)),
+      errorReason: readStr(metadata, 'errorMessage') ?? readStr(metadata, 'revokedReason'),
+      delegationId: readStr(metadata, 'delegationId'),
+      delegationConversationId: readStr(metadata, 'delegationConversationId'),
+      requestId: readStr(metadata, 'requestId'),
+      correlationId: readStr(metadata, 'correlationId'),
+      auditId: readStr(metadata, 'auditId')
+    }
+  }
+
+  return null
+}
 
 export function extractExternalAttachments(markdown: string): {
   readonly cleanedMarkdown: string
@@ -106,10 +281,25 @@ export function formatConversationPreviewText(rawText: string | undefined): stri
     const titleMatch = /"title"\s*:\s*"([^"]+)"/.exec(trimmed)
     return titleMatch ? `[富交互卡片] ${titleMatch[1]}` : '[富交互卡片]'
   }
+  const collab = parseCollaborationProtocolMessage(trimmed)
+  if (collab) {
+    const statusText =
+      collab.status === 'completed'
+        ? '已完成'
+        : collab.status === 'failed'
+          ? '失败'
+          : collab.status === 'revoked'
+            ? '已撤权'
+            : '咨询中'
+    return `[协作] ${collab.targetDisplayName} · ${statusText}`
+  }
   return trimmed.replace(/^#+\s*/gm, '').replace(/\s+/g, ' ').slice(0, 96)
 }
 
-export function parseHubMessageContent(rawText: string): ParsedHubMessageContent {
+export function parseHubMessageContent(
+  rawText: string,
+  metadata?: Record<string, unknown>
+): ParsedHubMessageContent {
   const receiptMatch = RECEIPT_BLOCK_RE.exec(rawText)
   if (receiptMatch) {
     try {
@@ -134,7 +324,7 @@ export function parseHubMessageContent(rawText: string): ParsedHubMessageContent
         }
       }
     } catch {
-      /* fall through to plain text */
+      /* fall through */
     }
   }
 
@@ -160,7 +350,15 @@ export function parseHubMessageContent(rawText: string): ParsedHubMessageContent
         }
       }
     } catch {
-      /* fall through to plain text */
+      /* fall through */
+    }
+  }
+
+  const collabEvent = parseCollaborationProtocolMessage(rawText, metadata)
+  if (collabEvent) {
+    return {
+      kind: 'collaboration_event',
+      event: collabEvent
     }
   }
 

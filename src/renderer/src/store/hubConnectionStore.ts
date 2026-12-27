@@ -29,6 +29,7 @@ import {
   createHubConversation,
   createHubDelegation,
   createIdempotencyKey,
+  deleteHubConversation,
   deleteHubMessage,
   detectSameOriginServerUrl,
   dispatchToHubBots,
@@ -49,11 +50,14 @@ import {
   loginWithHubUser,
   logoutHubUser,
   normalizeServerUrl,
+  patchHubConversation,
+  pinHubConversation,
   postHubMessage,
   probeHubHealth,
   refreshHubSession,
   revokeHubAuthDevice,
   revokeHubDevice,
+  updateHubCloudConnectorConfig,
   updateWorkspaceMembership,
   type HubAuthDevicesQuery,
   type HubAuthMeResult,
@@ -72,6 +76,24 @@ import {
   type HubUserProfile,
   type LiveHubWsHandle
 } from '@/services/hubClient'
+import {
+  projectBotRenameIntoActiveRuns,
+  projectBotRenameIntoScopedData,
+  reprojectScopedDataFromDirectory,
+  rollbackBotRenameInActiveRuns,
+  rollbackBotRenameInScopedData
+} from '@/lib/botDisplayName'
+import { clearHubBotAppearanceForScope } from '@/lib/hubBotAppearance'
+import {
+  clearHubConversationPrefsForScope,
+  clearLocalHubConversationEntries,
+  clearLocalHubConversationPinned,
+  clearLocalHubConversationRenamedTitle,
+  getLocalHubConversationRenamedTitlesForScope,
+  markLocalHubConversationHidden,
+  setLocalHubConversationPinned,
+  setLocalHubConversationRenamedTitle
+} from '@/lib/hubConversationPrefs'
 import {
   buildRichReceiptSummary,
   formatRichReceiptMessage,
@@ -114,7 +136,9 @@ export interface HubServerProfile {
   readonly wsUrl: string
   readonly hubId: string | null
   readonly hubVersion: string | null
+  readonly hubRuntime?: 'ts' | 'rust' | string | null
   readonly buildCommit?: string | null
+  readonly hubUpdatedAt?: string | null
   readonly protocolVersion: string | null
   readonly minClientVersion: string | null
   readonly compatibility: HubHealthCompatibility | null
@@ -165,6 +189,10 @@ export interface ScopedHubData {
   readonly policy: HubAccountCollaborationPolicy | null
   readonly workspaceContacts: readonly WorkspaceContactGrant[]
   readonly delegations: readonly HubDelegationView[]
+  /** Monotonic config sequence cursor for Rust Hub `config.changed` / `config.invalidated` sync (P0-FE-4). */
+  readonly configSeq?: number
+  /** Per-entity monotonic version guard (`bot:<routeKey>`, `conv:<convId>`) to drop out-of-order WS frames. */
+  readonly entityVersions?: Record<string, number>
   readonly offlineOutbox: readonly OfflineOutboxItem[]
   readonly activeConversationId: string | null
   readonly lastCollaborationImpact: HubCollaborationImpact | null
@@ -338,6 +366,9 @@ export function deduplicateServerProfiles(
       wsUrl: mergedWsUrl,
       hubId: primary.hubId ?? secondary.hubId,
       hubVersion: primary.hubVersion ?? secondary.hubVersion,
+      hubRuntime: primary.hubRuntime ?? secondary.hubRuntime ?? null,
+      buildCommit: primary.buildCommit ?? secondary.buildCommit ?? null,
+      hubUpdatedAt: primary.hubUpdatedAt ?? secondary.hubUpdatedAt ?? null,
       protocolVersion: primary.protocolVersion ?? secondary.protocolVersion,
       minClientVersion: primary.minClientVersion ?? secondary.minClientVersion,
       compatibility: primary.compatibility ?? secondary.compatibility,
@@ -543,8 +574,72 @@ export interface HubConnectionStoreState {
     targetRoute: BotRouteTuple,
     text: string
   ) => Promise<{ ok: true; receipts: readonly HubBotRouteReceipt[] } | { ok: false; error: string; code?: string }>
+  readonly renameHubBotConnector: (input: {
+    readonly connectorId: string
+    readonly route: BotRouteTuple
+    readonly nextDisplayName: string
+    readonly patch?: Omit<Parameters<typeof updateHubCloudConnectorConfig>[2], 'displayName' | 'alias'>
+  }) => Promise<{ ok: true; connector: HubCloudConnectorView } | { ok: false; error: string }>
+  readonly pinHubConversation: (
+    conversationId: string,
+    pinned: boolean
+  ) => Promise<{ ok: true; pinned: boolean; mode: 'server' | 'local_only' } | { ok: false; error: string }>
+  readonly renameHubConversation: (
+    conversationId: string,
+    rawTitle: string
+  ) => Promise<{ ok: true; title: string; mode: 'server' | 'local_only' } | { ok: false; error: string }>
+  readonly deleteHubConversation: (
+    conversationId: string
+  ) => Promise<{ ok: true; mode: 'server' | 'local_only' } | { ok: false; error: string }>
+  readonly applyLiveWsEventForTest: (
+    hubId: string,
+    accountId: string,
+    frame: {
+      readonly conversationId: string
+      readonly opaqueCursor: string
+      readonly event: HubProjectedEvent
+    }
+  ) => void
   readonly dismissOfflineNodeAlert: () => void
   readonly clearNotice: () => void
+}
+
+const botRenameMutationEpochByKey = new Map<string, number>()
+const configSyncDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function readNumericVersion(
+  payload: Record<string, unknown>,
+  ...keys: string[]
+): number | undefined {
+  for (const key of keys) {
+    const val = payload[key]
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      return val
+    }
+  }
+  return undefined
+}
+
+function isUnsupportedRouteError(err: unknown): boolean {
+  return (
+    err instanceof HubClientError &&
+    (err.status === 404 || err.status === 405 || err.status === 501)
+  )
+}
+
+/**
+ * Rust Hub already implements `POST /api/hub/v1/conversations/{id}/pin`, so a `404`
+ * there typically means the conversation does not exist (not an unsupported route).
+ * Only degrade to local-only pin on explicit 405/501 or explicit route-unsupported codes.
+ */
+function isPinRouteUnsupportedError(err: unknown): boolean {
+  if (!(err instanceof HubClientError)) return false
+  if (err.status === 405 || err.status === 501) return true
+  return (
+    err.code === 'ROUTE_NOT_FOUND' ||
+    err.code === 'UNSUPPORTED_ROUTE' ||
+    err.code === 'NOT_IMPLEMENTED'
+  )
 }
 
 const persisted = loadPersistedState()
@@ -710,9 +805,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           return nextSession
         })()
         refreshLocks.set(lockKey, pending)
-        pending.finally(() => {
-          refreshLocks.delete(lockKey)
-        })
+        void pending
+          .finally(() => {
+            refreshLocks.delete(lockKey)
+          })
+          .catch(() => undefined)
       }
       try {
         currentSession = await pending
@@ -754,7 +851,23 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (err instanceof HubClientError && err.status === 401) {
         // Retry once after refreshing short-lived token
         const refreshed = await ensureValidAuth(profileId, accountId, true)
-        return fn(refreshed.auth, refreshed.profile, refreshed.session)
+        try {
+          return await fn(refreshed.auth, refreshed.profile, refreshed.session)
+        } catch (retryErr) {
+          if (
+            retryErr instanceof HubClientError &&
+            (retryErr.status === 401 || retryErr.code === 'DEVICE_REVOKED')
+          ) {
+            if (refreshed.profile.hubId) {
+              get().handleSessionRevoked(
+                refreshed.profile.hubId,
+                accountId,
+                retryErr.code.toLowerCase()
+              )
+            }
+          }
+          throw retryErr
+        }
       }
       if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
         updateAndPersist((st) => ({
@@ -779,6 +892,212 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     }
   ) => {
     const ev = frame.event
+    const scopeKey = makeHubScopeKey(hubId, accountId)
+
+    // P0-FE-4: Strict cross-Hub frame filtering — reject any event declaring a different hubId
+    const payloadHubId =
+      typeof ev.payload['hubId'] === 'string' && ev.payload['hubId'].trim()
+        ? ev.payload['hubId'].trim()
+        : null
+    if (payloadHubId && payloadHubId !== hubId) {
+      return
+    }
+
+    // Rust Hub unified config invalidation (`config.changed` / `config.invalidated`)
+    if (ev.type === 'config.changed' || ev.type === 'config.invalidated') {
+      const incomingSeq = readNumericVersion(ev.payload, 'configSeq', 'seq', 'version')
+      const curScope = get().scopedData[scopeKey]
+      const localSeq = curScope?.configSeq ?? 0
+      if (incomingSeq !== undefined && incomingSeq <= localSeq) {
+        return
+      }
+      if (incomingSeq !== undefined) {
+        updateScopeData(hubId, accountId, (prev) => ({
+          ...prev,
+          configSeq: Math.max(prev.configSeq ?? 0, incomingSeq)
+        }))
+      }
+      const existingTimer = configSyncDebounceTimers.get(scopeKey)
+      if (existingTimer) clearTimeout(existingTimer)
+      const timer = setTimeout(() => {
+        configSyncDebounceTimers.delete(scopeKey)
+        if (get().wsStatus === 'revoked') return
+        if (get().getActiveScopeKey() !== scopeKey) return
+        void get().syncActiveHub()
+      }, 150)
+      configSyncDebounceTimers.set(scopeKey, timer)
+      return
+    }
+
+    // Real-time Bot rename projection (`bot.updated`) with cross-Hub + monotonic version guard
+    if (ev.type === 'bot.updated') {
+      const route =
+        ev.payload['route'] && typeof ev.payload['route'] === 'object'
+          ? (ev.payload['route'] as BotRouteTuple)
+          : null
+      if (!route || route.hubId !== hubId) {
+        return
+      }
+      const displayName =
+        typeof ev.payload['displayName'] === 'string' ? ev.payload['displayName'].trim() : ''
+      const previousDisplayName =
+        typeof ev.payload['previousDisplayName'] === 'string'
+          ? ev.payload['previousDisplayName']
+          : undefined
+      if (!displayName) return
+
+      const routeKey = buildBotRouteKey(route)
+      const entityKey = `bot:${routeKey}`
+      const incomingVersion = readNumericVersion(
+        ev.payload,
+        'entityVersion',
+        'configVersion',
+        'configSeq',
+        'version'
+      )
+      const appliedVersion = get().scopedData[scopeKey]?.entityVersions?.[entityKey] ?? 0
+      if (incomingVersion !== undefined && incomingVersion <= appliedVersion) {
+        return
+      }
+
+      // Advance local rename epoch so an older in-flight PATCH failure cannot overwrite newer WS truth
+      const epochKey = `${scopeKey}::${routeKey}`
+      botRenameMutationEpochByKey.set(epochKey, (botRenameMutationEpochByKey.get(epochKey) ?? 0) + 1)
+
+      const localRenamedTitles = getLocalHubConversationRenamedTitlesForScope(scopeKey)
+      updateScopeData(hubId, accountId, (prev) => {
+        const projected = projectBotRenameIntoScopedData(prev, route, displayName, {
+          previousDisplayName,
+          localRenamedTitles
+        })
+        return {
+          ...projected,
+          ...(incomingVersion !== undefined
+            ? {
+                configSeq: Math.max(prev.configSeq ?? 0, incomingVersion),
+                entityVersions: {
+                  ...(prev.entityVersions ?? {}),
+                  [entityKey]: incomingVersion
+                }
+              }
+            : {})
+        }
+      })
+      set((st) => ({
+        activeBotRunsByConversationId: projectBotRenameIntoActiveRuns(
+          st.activeBotRunsByConversationId,
+          route,
+          displayName
+        )
+      }))
+      return
+    }
+
+    // Real-time conversation metadata / title / participant sync (`conversation.updated`)
+    if (ev.type === 'conversation.updated') {
+      const updatedBotRoute =
+        ev.payload['updatedBotRoute'] && typeof ev.payload['updatedBotRoute'] === 'object'
+          ? (ev.payload['updatedBotRoute'] as BotRouteTuple)
+          : null
+      if (updatedBotRoute && updatedBotRoute.hubId !== hubId) {
+        return
+      }
+
+      const convId =
+        typeof ev.payload['conversationId'] === 'string'
+          ? ev.payload['conversationId']
+          : frame.conversationId
+      const entityKey = `conv:${convId}`
+      const incomingVersion = readNumericVersion(
+        ev.payload,
+        'entityVersion',
+        'configVersion',
+        'configSeq',
+        'version'
+      )
+      const appliedVersion = get().scopedData[scopeKey]?.entityVersions?.[entityKey] ?? 0
+      if (incomingVersion !== undefined && incomingVersion <= appliedVersion) {
+        return
+      }
+
+      const nextTitle = typeof ev.payload['title'] === 'string' ? ev.payload['title'].trim() : ''
+      const titleCustomized =
+        typeof ev.payload['titleCustomized'] === 'boolean'
+          ? ev.payload['titleCustomized']
+          : undefined
+      const pinned =
+        typeof ev.payload['pinned'] === 'boolean' ? ev.payload['pinned'] : undefined
+      const updatedBotDisplayName =
+        typeof ev.payload['updatedBotDisplayName'] === 'string'
+          ? ev.payload['updatedBotDisplayName'].trim()
+          : ''
+
+      // P0-FE-3: Authoritative server conversation.updated clears stale local renamedTitles / pin overrides
+      if (nextTitle) {
+        clearLocalHubConversationRenamedTitle(scopeKey, convId)
+      }
+      if (pinned !== undefined) {
+        clearLocalHubConversationPinned(scopeKey, convId)
+      }
+
+      updateScopeData(hubId, accountId, (prev) => {
+        let next = prev
+        if (updatedBotRoute && updatedBotDisplayName) {
+          next = projectBotRenameIntoScopedData(next, updatedBotRoute, updatedBotDisplayName, {
+            localRenamedTitles: getLocalHubConversationRenamedTitlesForScope(scopeKey)
+          })
+        }
+        const existingConv = next.conversationsById[convId]
+        const nextConversationsById = existingConv
+          ? {
+              ...next.conversationsById,
+              [convId]: {
+                ...existingConv,
+                ...(nextTitle ? { title: nextTitle } : {}),
+                ...(titleCustomized !== undefined ? { titleCustomized } : {}),
+                ...(pinned !== undefined ? { pinned } : {}),
+                updatedAtMs: ev.occurredAtMs
+              }
+            }
+          : next.conversationsById
+        const nextPreviews = next.previews.map((p) =>
+          p.conversationId === convId
+            ? {
+                ...p,
+                ...(nextTitle ? { title: nextTitle } : {}),
+                ...(titleCustomized !== undefined ? { titleCustomized } : {}),
+                ...(pinned !== undefined ? { pinned } : {})
+              }
+            : p
+        )
+        return {
+          ...next,
+          conversationsById: nextConversationsById,
+          previews: nextPreviews,
+          ...(incomingVersion !== undefined
+            ? {
+                configSeq: Math.max(next.configSeq ?? 0, incomingVersion),
+                entityVersions: {
+                  ...(next.entityVersions ?? {}),
+                  [entityKey]: incomingVersion
+                }
+              }
+            : {})
+        }
+      })
+      return
+    }
+
+    // Cross-Hub guard on message authorRoute if present
+    if (
+      ev.payload['authorRoute'] &&
+      typeof ev.payload['authorRoute'] === 'object' &&
+      (ev.payload['authorRoute'] as BotRouteTuple).hubId &&
+      (ev.payload['authorRoute'] as BotRouteTuple).hubId !== hubId
+    ) {
+      return
+    }
+
     updateScopeData(hubId, accountId, (prev) => {
       const nextCursors = {
         ...prev.cursorsByConversationId,
@@ -1149,7 +1468,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   wsUrl: result.wsUrl,
                   hubId: result.hubId,
                   hubVersion: result.hubVersion,
+                  hubRuntime: result.hubRuntime ?? p.hubRuntime ?? null,
                   buildCommit: result.buildCommit ?? p.buildCommit ?? null,
+                  hubUpdatedAt: result.hubUpdatedAt ?? p.hubUpdatedAt ?? null,
                   protocolVersion: result.protocolVersion,
                   minClientVersion: result.minClientVersion,
                   compatibility: result.compatibility,
@@ -1484,12 +1805,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
 
       teardownActiveWs(true)
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
+      const debounceTimer = configSyncDebounceTimers.get(key)
+      if (debounceTimer) {
+        clearTimeout(debounceTimer)
+        configSyncDebounceTimers.delete(key)
+      }
+      clearHubConversationPrefsForScope(key)
+      clearHubBotAppearanceForScope(key)
       updateAndPersist((st) => {
         const nextScoped = { ...st.scopedData }
         delete nextScoped[key]
         return {
           wsStatus: 'disconnected',
           wsLastRevokeReason: null,
+          activeBotRunsByConversationId: {},
           scopedData: nextScoped,
           profiles: st.profiles.map((p) => {
             if (p.id !== profile.id) return p
@@ -1541,11 +1872,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
 
       teardownActiveWs(true)
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
       updateAndPersist(() => ({
         activeProfileId: targetProfileId,
         activeAccountId: resolvedAccountId,
         wsStatus: 'disconnected',
         wsLastRevokeReason: null,
+        activeBotRunsByConversationId: {},
         pendingSwitch: null
       }))
       if (resolvedAccountId) {
@@ -1562,11 +1896,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const pending = get().pendingSwitch
       if (!pending) return
       teardownActiveWs(true)
+      for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+      activeRunAbortControllers.clear()
       updateAndPersist(() => ({
         activeProfileId: pending.targetProfileId,
         activeAccountId: pending.targetAccountId,
         wsStatus: 'disconnected',
         wsLastRevokeReason: null,
+        activeBotRunsByConversationId: {},
         pendingSwitch: null
       }))
       if (pending.targetAccountId) {
@@ -1666,6 +2003,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
       for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
       activeRunAbortControllers.clear()
+      const debounceTimer = configSyncDebounceTimers.get(key)
+      if (debounceTimer) {
+        clearTimeout(debounceTimer)
+        configSyncDebounceTimers.delete(key)
+      }
+      // P0-FE-1: Purge scoped local UI caches on revocation so zero sensitive metadata survives
+      clearHubConversationPrefsForScope(key)
+      clearHubBotAppearanceForScope(key)
       updateAndPersist((st) => {
         const nextScoped = { ...st.scopedData }
         delete nextScoped[key]
@@ -1739,27 +2084,29 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ? existingConvId
             : (previews[0]?.conversationId ?? null)
 
-        updateScopeData(hubId, accountId, (prev) => ({
-          ...prev,
-          previews,
-          bots,
-          nodes,
-          connectors,
-          policy,
-          workspaceContacts,
-          delegations,
-          ...(authMe ? { authMe } : {}),
-          ...(authDevicesRes
-            ? {
-                authDevices: authDevicesRes.devices,
-                authDeviceTotalCount: authDevicesRes.totalCount,
-                authDeviceCounts: authDevicesRes.counts,
-                authDeviceAuditCount: authDevicesRes.auditEntryCount
-              }
-            : {}),
-          activeConversationId: nextActiveConvId,
-          lastSyncedAtMs: Date.now()
-        }))
+        updateScopeData(hubId, accountId, (prev) =>
+          reprojectScopedDataFromDirectory({
+            ...prev,
+            previews,
+            bots,
+            nodes,
+            connectors,
+            policy,
+            workspaceContacts,
+            delegations,
+            ...(authMe ? { authMe } : {}),
+            ...(authDevicesRes
+              ? {
+                  authDevices: authDevicesRes.devices,
+                  authDeviceTotalCount: authDevicesRes.totalCount,
+                  authDeviceCounts: authDevicesRes.counts,
+                  authDeviceAuditCount: authDevicesRes.auditEntryCount
+                }
+              : {}),
+            activeConversationId: nextActiveConvId,
+            lastSyncedAtMs: Date.now()
+          })
+        )
 
         if (authMe?.user) {
           updateAndPersist((st) => ({
@@ -2227,6 +2574,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   })
                 )
                 await get().selectConversation(conversationId)
+                // Also refresh conversation delegations so natural-language DM friend consultations
+                // surface immediately in timeline & Inspector without requiring a full manual sync.
+                void runAuthed((auth) => fetchHubDelegations(auth))
+                  .then((delegations) => {
+                    updateScopeData(hubId, accountId, (prev) => ({ ...prev, delegations }))
+                  })
+                  .catch(() => undefined)
                 return { route, finalText: runRes.finalText ?? '' }
               } finally {
                 get().clearConversationActiveRun(conversationId, reqId)
@@ -2650,6 +3004,376 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         pushNotice('error', msg)
         return { ok: false, error: msg, code: err instanceof HubClientError ? err.code : undefined }
       }
+    },
+
+    renameHubBotConnector: async ({ connectorId, route, nextDisplayName, patch }) => {
+      const cleanName = nextDisplayName.trim()
+      if (!cleanName) {
+        return { ok: false, error: 'Bot 名称不能为空' }
+      }
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+
+      // Capture ONLY minimal field-level previous values + local mutation epoch (P0-FE-1 / B4)
+      const currentScoped = get().scopedData[scopeKey]
+      const routeKey = buildBotRouteKey(route)
+      const epochKey = `${scopeKey}::${routeKey}`
+      const myEpoch = (botRenameMutationEpochByKey.get(epochKey) ?? 0) + 1
+      botRenameMutationEpochByKey.set(epochKey, myEpoch)
+
+      const previousBotName = currentScoped?.bots.find(
+        (b) => buildBotRouteKey(b.route) === routeKey
+      )?.displayName
+      const previousConnectorAlias = currentScoped?.connectors?.find(
+        (c) => c.connectorId === connectorId
+      )?.alias
+      const previousDisplayName = previousBotName ?? previousConnectorAlias
+      const localRenamedTitles = getLocalHubConversationRenamedTitlesForScope(scopeKey)
+
+      // Optimistic live projection across all surfaces (no reload required)
+      if (currentScoped) {
+        updateScopeData(hubId, accountId, (cur) =>
+          projectBotRenameIntoScopedData(cur, route, cleanName, {
+            previousDisplayName,
+            localRenamedTitles
+          })
+        )
+        set((st) => ({
+          activeBotRunsByConversationId: projectBotRenameIntoActiveRuns(
+            st.activeBotRunsByConversationId,
+            route,
+            cleanName
+          )
+        }))
+      }
+
+      try {
+        const updated = await runAuthed((auth) =>
+          updateHubCloudConnectorConfig(auth, connectorId, {
+            displayName: cleanName,
+            alias: cleanName,
+            ...(patch ?? {})
+          })
+        )
+        // Guard against post-revocation / post-account-switch late responses
+        const stAfter = get()
+        if (
+          stAfter.wsStatus === 'revoked' ||
+          !stAfter.scopedData[scopeKey] ||
+          stAfter.getActiveScopeKey() !== scopeKey ||
+          botRenameMutationEpochByKey.get(epochKey) !== myEpoch
+        ) {
+          return { ok: true, connector: updated }
+        }
+        const canonicalName = updated.alias?.trim() || cleanName
+        updateScopeData(hubId, accountId, (cur) => {
+          const withConnector = {
+            ...cur,
+            connectors: (cur.connectors ?? []).some((c) => c.connectorId === updated.connectorId)
+              ? (cur.connectors ?? []).map((c) => (c.connectorId === updated.connectorId ? updated : c))
+              : [updated, ...(cur.connectors ?? [])]
+          }
+          return projectBotRenameIntoScopedData(withConnector, route, canonicalName, {
+            previousDisplayName: cleanName,
+            localRenamedTitles: getLocalHubConversationRenamedTitlesForScope(scopeKey)
+          })
+        })
+        set((st) => ({
+          activeBotRunsByConversationId: projectBotRenameIntoActiveRuns(
+            st.activeBotRunsByConversationId,
+            route,
+            canonicalName
+          )
+        }))
+        void get().syncActiveHub()
+        return { ok: true, connector: updated }
+      } catch (err) {
+        // P0-FE-1: NEVER resurrect cleared scopedData after 401 revocation or account switch!
+        const stAfter = get()
+        const isRevokedOrSwitched =
+          stAfter.wsStatus === 'revoked' ||
+          !stAfter.scopedData[scopeKey] ||
+          stAfter.getActiveScopeKey() !== scopeKey
+
+        if (!isRevokedOrSwitched && botRenameMutationEpochByKey.get(epochKey) === myEpoch) {
+          // B4 / P0-FE-1: Field-level precision rollback ONLY (preserves all in-flight WS messages/previews/runs!)
+          updateScopeData(hubId, accountId, (cur) =>
+            rollbackBotRenameInScopedData(cur, {
+              connectorId,
+              route,
+              attemptedDisplayName: cleanName,
+              previousDisplayName,
+              previousConnectorAlias,
+              localRenamedTitles: getLocalHubConversationRenamedTitlesForScope(scopeKey)
+            })
+          )
+          set((st) => ({
+            activeBotRunsByConversationId: rollbackBotRenameInActiveRuns(
+              st.activeBotRunsByConversationId,
+              route,
+              cleanName,
+              previousDisplayName
+            )
+          }))
+        }
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '修改 Bot 名称失败，已回滚'
+        if (stAfter.wsStatus !== 'revoked') {
+          pushNotice('error', msg)
+        }
+        return { ok: false, error: msg }
+      }
+    },
+
+    pinHubConversation: async (conversationId, pinned) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+      const prevScoped = get().scopedData[scopeKey]
+      const prevPinned = Boolean(
+        prevScoped?.previews.find((p) => p.conversationId === conversationId)?.pinned ??
+          prevScoped?.conversationsById[conversationId]?.pinned
+      )
+
+      // Optimistic field-level pin update
+      if (prevScoped) {
+        updateScopeData(hubId, accountId, (cur) => {
+          const existingConv = cur.conversationsById[conversationId]
+          return {
+            ...cur,
+            previews: cur.previews.map((p) =>
+              p.conversationId === conversationId ? { ...p, pinned } : p
+            ),
+            conversationsById: existingConv
+              ? {
+                  ...cur.conversationsById,
+                  [conversationId]: { ...existingConv, pinned }
+                }
+              : cur.conversationsById
+          }
+        })
+      }
+
+      try {
+        await runAuthed((auth) => pinHubConversation(auth, conversationId, pinned))
+        const stAfter = get()
+        if (stAfter.wsStatus !== 'revoked' && stAfter.scopedData[scopeKey]) {
+          clearLocalHubConversationPinned(scopeKey, conversationId)
+          pushNotice('info', pinned ? '已置顶该会话' : '已取消置顶')
+        }
+        return { ok: true, pinned, mode: 'server' }
+      } catch (err) {
+        const stAfter = get()
+        const isRevokedOrSwitched =
+          stAfter.wsStatus === 'revoked' ||
+          !stAfter.scopedData[scopeKey] ||
+          stAfter.getActiveScopeKey() !== scopeKey
+
+        // Only explicit 405/501 (or route-unsupported code) degrades to local-device pin;
+        // 404 CONVERSATION_NOT_FOUND fails cleanly and rolls back instead of faking local pin.
+        if (!isRevokedOrSwitched && isPinRouteUnsupportedError(err)) {
+          setLocalHubConversationPinned(scopeKey, conversationId, pinned)
+          pushNotice(
+            'info',
+            pinned
+              ? '当前服务器暂不支持云端置顶，仅在本设备置顶'
+              : '当前服务器暂不支持云端置顶，已在本设备取消置顶'
+          )
+          return { ok: true, pinned, mode: 'local_only' }
+        }
+
+        // Strict fail-closed rollback on 401/403/5xx/network error (never resurrect cleared scope)
+        if (!isRevokedOrSwitched) {
+          updateScopeData(hubId, accountId, (cur) => {
+            const existingConv = cur.conversationsById[conversationId]
+            return {
+              ...cur,
+              previews: cur.previews.map((p) =>
+                p.conversationId === conversationId ? { ...p, pinned: prevPinned } : p
+              ),
+              conversationsById: existingConv
+                ? {
+                    ...cur.conversationsById,
+                    [conversationId]: { ...existingConv, pinned: prevPinned }
+                  }
+                : cur.conversationsById
+            }
+          })
+          const msg = err instanceof HubClientError ? err.friendlyMessage : '置顶会话失败'
+          pushNotice('error', msg)
+          return { ok: false, error: msg }
+        }
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '会话已撤权，置顶操作已中止'
+        return { ok: false, error: msg }
+      }
+    },
+
+    renameHubConversation: async (conversationId, rawTitle) => {
+      const nextTitle = rawTitle.trim().slice(0, 60)
+      if (!nextTitle) {
+        return { ok: false, error: '会话名称不能为空' }
+      }
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+
+      let mode: 'server' | 'local_only' = 'server'
+      try {
+        await runAuthed((auth) => patchHubConversation(auth, conversationId, { title: nextTitle }))
+      } catch (err) {
+        const stAfter = get()
+        const isRevokedOrSwitched =
+          stAfter.wsStatus === 'revoked' ||
+          !stAfter.scopedData[scopeKey] ||
+          stAfter.getActiveScopeKey() !== scopeKey
+        if (!isRevokedOrSwitched && isUnsupportedRouteError(err)) {
+          mode = 'local_only'
+        } else {
+          const msg = err instanceof HubClientError ? err.friendlyMessage : '重命名会话失败'
+          if (stAfter.wsStatus !== 'revoked') {
+            pushNotice('error', msg)
+          }
+          return { ok: false, error: msg }
+        }
+      }
+
+      const stAfter = get()
+      if (stAfter.wsStatus === 'revoked' || !stAfter.scopedData[scopeKey]) {
+        return { ok: false, error: '会话已撤权' }
+      }
+
+      if (mode === 'server') {
+        // Authoritative server rename clears any stale local override
+        clearLocalHubConversationRenamedTitle(scopeKey, conversationId)
+      } else {
+        setLocalHubConversationRenamedTitle(scopeKey, conversationId, nextTitle)
+      }
+
+      updateScopeData(hubId, accountId, (cur) => {
+        const existingConv = cur.conversationsById[conversationId]
+        return {
+          ...cur,
+          previews: cur.previews.map((p) =>
+            p.conversationId === conversationId
+              ? { ...p, title: nextTitle, titleCustomized: true }
+              : p
+          ),
+          conversationsById: existingConv
+            ? {
+                ...cur.conversationsById,
+                [conversationId]: {
+                  ...existingConv,
+                  title: nextTitle,
+                  titleCustomized: true,
+                  updatedAtMs: Date.now()
+                }
+              }
+            : cur.conversationsById
+        }
+      })
+      pushNotice(
+        mode === 'server' ? 'success' : 'info',
+        mode === 'server'
+          ? `已重命名为「${nextTitle}」并同步`
+          : `当前服务器暂不支持云端重命名，已仅在本设备重命名为「${nextTitle}」`
+      )
+      return { ok: true, title: nextTitle, mode }
+    },
+
+    deleteHubConversation: async (conversationId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+
+      let mode: 'server' | 'local_only' = 'server'
+      try {
+        await runAuthed((auth) => deleteHubConversation(auth, conversationId, 'user_deleted'))
+      } catch (err) {
+        const stAfter = get()
+        const isRevokedOrSwitched =
+          stAfter.wsStatus === 'revoked' ||
+          !stAfter.scopedData[scopeKey] ||
+          stAfter.getActiveScopeKey() !== scopeKey
+        if (!isRevokedOrSwitched && isUnsupportedRouteError(err)) {
+          mode = 'local_only'
+        } else {
+          const msg = err instanceof HubClientError ? err.friendlyMessage : '删除会话失败'
+          if (stAfter.wsStatus !== 'revoked') {
+            pushNotice('error', msg)
+          }
+          return { ok: false, error: msg }
+        }
+      }
+
+      const stAfter = get()
+      if (stAfter.wsStatus === 'revoked' || !stAfter.scopedData[scopeKey]) {
+        return { ok: false, error: '会话已撤权' }
+      }
+
+      if (mode === 'server') {
+        clearLocalHubConversationEntries(scopeKey, conversationId)
+      } else {
+        markLocalHubConversationHidden(scopeKey, conversationId)
+      }
+
+      let nextActiveToSelect: string | null = null
+      updateScopeData(hubId, accountId, (cur) => {
+        const remainingPreviews = cur.previews.filter((p) => p.conversationId !== conversationId)
+        const nextConversationsById = { ...cur.conversationsById }
+        delete nextConversationsById[conversationId]
+        const nextMessagesByConv = { ...cur.messagesByConversationId }
+        delete nextMessagesByConv[conversationId]
+        const nextActiveId =
+          cur.activeConversationId === conversationId
+            ? (remainingPreviews[0]?.conversationId ?? null)
+            : cur.activeConversationId
+        if (cur.activeConversationId === conversationId && nextActiveId) {
+          nextActiveToSelect = nextActiveId
+        }
+        return {
+          ...cur,
+          previews: remainingPreviews,
+          conversationsById: nextConversationsById,
+          messagesByConversationId: nextMessagesByConv,
+          activeConversationId: nextActiveId
+        }
+      })
+
+      pushNotice(
+        'info',
+        mode === 'server'
+          ? '已删除会话并同步'
+          : '当前服务器暂不支持云端删除，已仅在本设备隐藏该会话'
+      )
+
+      if (nextActiveToSelect) {
+        void get().selectConversation(nextActiveToSelect)
+      }
+      return { ok: true, mode }
+    },
+
+    applyLiveWsEventForTest: (hubId, accountId, frame) => {
+      applyLiveWsEvent(hubId, accountId, frame)
     },
 
     dismissOfflineNodeAlert: () => {

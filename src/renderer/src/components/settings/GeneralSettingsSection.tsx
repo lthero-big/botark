@@ -6,12 +6,20 @@ import { adapterRegistry } from '@adapters/registry'
 import { SecurityVaultCenter } from '@/components/info/SecurityVaultCard'
 import { NotificationSettingsCard } from '@/components/settings/NotificationSettingsCard'
 import { Button } from '@/components/ui/Button'
+import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { SwitchPill } from '@/components/ui/Controls'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { desktopCopy } from '@/lib/desktopCopy'
 import { useT, t } from '@/lib/i18n'
+import {
+  checkWebBuildUpdate,
+  formatBuildTimestamp,
+  getClientWebBuildInfo,
+  persistAllClientStateBeforeReload,
+  type WebBuildInfo
+} from '@/lib/webBuildUpdate'
 import {
   AUTO_COLLAPSE_THRESHOLD_PRESETS,
   type ReadingFontSize,
@@ -250,11 +258,8 @@ export function GeneralSettingsSection({
 
   const [version, setVersion] = useState('')
   const activeHubProfile = useHubConnectionStore((s) => s.getActiveProfile())
-  const webBuildCommit =
-    typeof __BOTARK_BUILD_COMMIT__ === 'string' && __BOTARK_BUILD_COMMIT__.trim()
-      ? __BOTARK_BUILD_COMMIT__.trim()
-      : ''
-  const resolvedBuildCommit = activeHubProfile?.buildCommit || webBuildCommit
+  const clientBuild = getClientWebBuildInfo()
+  const [webUpdateAvailable, setWebUpdateAvailable] = useState<WebBuildInfo | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const checking = useRef(false)
 
@@ -275,14 +280,25 @@ export function GeneralSettingsSection({
     const updates = getBridge()?.updates
     setHint(undefined)
     setError(undefined)
-    if (!updates?.check) {
-      setError(tr('Update checks require the desktop app'))
-      return
-    }
     checking.current = true
     setCheckingUpdate(true)
     try {
-      if (!(await updates.check()).ok) throw new Error(tr('Something went wrong.'))
+      if (updates?.check) {
+        if (!(await updates.check()).ok) throw new Error(tr('Something went wrong.'))
+        return
+      }
+      const res = await checkWebBuildUpdate()
+      if (!res.checked) {
+        setError(`无法获取部署版本信息：${res.error ?? '未知错误'}`)
+        return
+      }
+      if (res.hasUpdate && res.remote) {
+        setWebUpdateAvailable(res.remote)
+        setHint(`发现新部署的前端版本 ${res.remote.appVersion} (${res.remote.buildCommit})，点击刷新即可更新。`)
+      } else {
+        setWebUpdateAvailable(null)
+        setHint(`当前 Web 前端已是最新构建（${res.current.buildCommit}）。`)
+      }
     } catch (err) {
       setError(tr('Could not check for updates: {reason}', { reason: errorMessage(err) }))
     } finally {
@@ -290,6 +306,15 @@ export function GeneralSettingsSection({
       setCheckingUpdate(false)
     }
   }
+
+  const hubRuntimeLabel =
+    activeHubProfile?.hubRuntime === 'rust'
+      ? 'Rust Hub'
+      : activeHubProfile?.hubRuntime === 'ts'
+        ? 'TS Hub'
+        : activeHubProfile?.hubRuntime
+          ? `${activeHubProfile.hubRuntime} Hub`
+          : '未上报引擎'
 
   const handleExportSanitizedConfig = () => {
     const payload = {
@@ -396,7 +421,19 @@ export function GeneralSettingsSection({
       </div>
 
       {/* Appearance & Version */}
-      <div className="divide-y divide-line rounded-2xl border border-line bg-surface shadow-soft">
+      <CollapsibleSection
+        id="settings:appearance-version"
+        title={desktopCopy('外观与版本信息', 'Appearance & Version')}
+        defaultOpen
+        exceptionSummary={
+          webUpdateAvailable ? (
+            <span className="rounded-full bg-status-attention/15 px-2 py-0.5 text-[10.5px] font-medium text-status-attention-ink">
+              发现新版 {webUpdateAvailable.buildCommit}
+            </span>
+          ) : undefined
+        }
+        bodyClassName="divide-y divide-line"
+      >
         <div className="flex items-center justify-between px-4 py-3.5">
           <div>
             <p className="text-[14px] font-medium text-ink">{tr('Appearance')}</p>
@@ -434,23 +471,67 @@ export function GeneralSettingsSection({
           />
         </div>
 
-        <div className="flex items-center justify-between px-4 py-3.5">
-          <div>
-            <p className="text-[14px] font-medium text-ink">{tr('Current version')}</p>
-            <p className="font-mono text-[12px] text-ink-muted" data-testid="settings-build-commit">
-              BotArk {version || activeHubProfile?.hubVersion || '0.27.0'}
-              {resolvedBuildCommit ? ` (${resolvedBuildCommit})` : ''}
-            </p>
+        <div className="space-y-2.5 px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-[14px] font-medium text-ink">{tr('Current version')}</p>
+              <p className="font-mono text-[12px] text-ink-muted" data-testid="settings-build-commit">
+                Web {version || clientBuild.appVersion} ({clientBuild.buildCommit})
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {webUpdateAvailable && (
+                <Button
+                  size="sm"
+                  data-testid="settings-reload-new-build-btn"
+                  onClick={() => {
+                    persistAllClientStateBeforeReload()
+                    window.location.reload()
+                  }}
+                >
+                  立即刷新（保留草稿与位置）
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={checkingUpdate}
+                data-testid="settings-check-update-btn"
+                onClick={() => void handleCheckForUpdates()}
+              >
+                <RefreshCw className={cn('size-3.5', checkingUpdate && 'animate-spin motion-reduce:animate-none')} />
+                {tr('Check for updates')}
+              </Button>
+            </div>
           </div>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={checkingUpdate}
-            onClick={() => void handleCheckForUpdates()}
-          >
-            <RefreshCw className={cn('size-3.5', checkingUpdate && 'animate-spin')} />
-            {tr('Check for updates')}
-          </Button>
+
+          <div className="grid gap-2 rounded-xl bg-sunken/70 p-3 text-[12px] sm:grid-cols-2">
+            <div data-testid="settings-web-build-info" className="space-y-0.5">
+              <span className="block text-[11px] font-medium text-ink-muted">前端构建（Web / Renderer）</span>
+              <p className="font-mono text-[12px] text-ink">
+                v{version || clientBuild.appVersion} · SHA {clientBuild.buildCommit}
+              </p>
+              <p className="text-[11px] tabular-nums text-ink-muted">
+                构建时间：{formatBuildTimestamp(clientBuild.builtAt)}
+              </p>
+            </div>
+            <div data-testid="settings-hub-build-info" className="space-y-0.5">
+              <span className="block text-[11px] font-medium text-ink-muted">Hub 服务端引擎</span>
+              {activeHubProfile ? (
+                <>
+                  <p className="font-mono text-[12px] text-ink">
+                    {hubRuntimeLabel} · v{activeHubProfile.hubVersion ?? '未上报'}
+                    {activeHubProfile.buildCommit ? ` · SHA ${activeHubProfile.buildCommit}` : ''}
+                  </p>
+                  <p className="text-[11px] tabular-nums text-ink-muted">
+                    更新时间：{formatBuildTimestamp(activeHubProfile.hubUpdatedAt)}
+                  </p>
+                </>
+              ) : (
+                <p className="text-[12px] text-ink-muted">未连接 Hub 服务器</p>
+              )}
+            </div>
+          </div>
         </div>
 
         <div className="flex items-center justify-between px-4 py-3.5">
@@ -476,32 +557,25 @@ export function GeneralSettingsSection({
             {tr('Open the onboarding guide')}
           </Button>
         </div>
-      </div>
+      </CollapsibleSection>
 
       {/* Long-Message Inline Reading Preferences (AC-8B) */}
-      <section
-        aria-label={desktopCopy('长消息阅读偏好', 'Long-message reading preferences')}
-        data-settings-section="reading-prefs"
-        className="divide-y divide-line rounded-2xl border border-line bg-surface shadow-soft"
+      <CollapsibleSection
+        id="settings:reading-prefs"
+        title={desktopCopy('长消息阅读体验', 'Long-message reading')}
+        subtitle={desktopCopy(
+          '默认在聊天流内联完整展开长新闻与长文章（Canvas 仅作可选分栏查看）。',
+          'Long news and articles expand inline in the chat stream by default (Canvas stays optional).'
+        )}
+        leading={
+          <span className="grid size-7 place-items-center rounded-full bg-accent-50 text-accent-600">
+            <BookOpen className="size-3.5" aria-hidden />
+          </span>
+        }
+        defaultOpen
+        dataAttributes={{ 'data-settings-section': 'reading-prefs' }}
+        bodyClassName="divide-y divide-line"
       >
-        <div className="flex items-start justify-between gap-4 px-4 py-3.5">
-          <div className="flex min-w-0 items-start gap-3">
-            <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-accent-50 text-accent-600">
-              <BookOpen className="size-4" aria-hidden />
-            </span>
-            <div className="min-w-0">
-              <p className="text-[14px] font-medium text-ink">
-                {desktopCopy('长消息阅读体验', 'Long-message reading')}
-              </p>
-              <p className="mt-0.5 text-[12px] leading-[18px] text-ink-muted">
-                {desktopCopy(
-                  '默认在聊天流内联完整展开长新闻与长文章（Canvas 仅作可选分栏查看）。',
-                  'Long news and articles expand inline in the chat stream by default (Canvas stays optional).'
-                )}
-              </p>
-            </div>
-          </div>
-        </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="min-w-0">
@@ -601,14 +675,17 @@ export function GeneralSettingsSection({
             )}
           </span>
         </div>
-      </section>
+      </CollapsibleSection>
 
       <NotificationSettingsCard />
 
       {/* Sidebar Section / Group Management */}
-      <div className="overflow-hidden rounded-2xl border border-line bg-surface shadow-soft">
-        <div className="flex items-center justify-between border-b border-line bg-sunken/40 px-4 py-2.5">
-          <span className="text-[13px] font-medium text-ink">{tr('Sidebar groups ({count})', { count: groups.length })}</span>
+      <CollapsibleSection
+        id="settings:sidebar-groups"
+        title={tr('Sidebar groups ({count})', { count: groups.length })}
+        defaultOpen
+      >
+        <div className="flex items-center justify-end border-b border-line bg-sunken/40 px-4 py-2.5">
           <form
             className="flex items-center gap-1.5"
             onSubmit={(e) => {
@@ -697,23 +774,21 @@ export function GeneralSettingsSection({
             )
           })}
         </ul>
-      </div>
+      </CollapsibleSection>
 
       {/* Live OS Keychain & Security Vault Audit */}
       <SecurityVaultCenter />
 
       {/* Security & Sanitization Center */}
-      <div className="overflow-hidden rounded-2xl border border-status-error/25 bg-surface shadow-soft">
-        <div className="border-b border-line bg-status-error/5 px-4 py-3">
-          <div className="flex items-center gap-2">
-            <ShieldAlert className="size-4 text-status-error" />
-            <h3 className="text-[14px] font-semibold text-ink">{tr('Credential security')}</h3>
-          </div>
-          <p className="mt-1 text-[12px] text-ink-secondary">
-            {tr('BotArk encrypts OAuth tokens, refresh tokens, and proxy passwords using system secure storage.')}
-          </p>
-        </div>
-        <div className="divide-y divide-line">
+      <CollapsibleSection
+        id="settings:credential-security"
+        title={tr('Credential security')}
+        subtitle={tr('BotArk encrypts OAuth tokens, refresh tokens, and proxy passwords using system secure storage.')}
+        leading={<ShieldAlert className="size-4 text-status-error" aria-hidden />}
+        defaultOpen
+        className="border-status-error/25"
+        bodyClassName="divide-y divide-line"
+      >
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
             <div>
               <p className="text-[13.5px] font-medium text-ink">{tr('Export sanitized workspace metadata')}</p>
@@ -763,8 +838,7 @@ export function GeneralSettingsSection({
               {tr(confirmResetAll ? 'Confirm factory reset' : 'Factory reset')}
             </Button>
           </div>
-        </div>
-      </div>
+      </CollapsibleSection>
     </div>
   )
 }

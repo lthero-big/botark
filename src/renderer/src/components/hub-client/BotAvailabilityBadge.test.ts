@@ -48,8 +48,11 @@ describe('BotAvailabilityBadge (RHEA-658 orthogonal 5-state UI)', () => {
     expect(cloudBadge).toBeDefined()
     expect(cloudEl.textContent).toContain('云端可用')
     expect(cloudEl.textContent).not.toContain('本地节点离线')
-    // Normal healthy state stays quiet neutral text (no bright green pill class)
+    // Normal healthy state stays quiet neutral text (no loud pill background), with restrained green dot
     expect(cloudBadge?.getAttribute('class')).not.toContain('bg-status-online')
+    expect(cloudBadge?.getAttribute('data-dot-tone')).toBe('online')
+    const cloudDot = findAll(cloudEl, (n) => n.getAttribute('data-testid') === 'availability-status-dot')[0]
+    expect(cloudDot?.getAttribute('class')).toContain('bg-status-online')
 
     const localEl = mount(
       createElement(BotAvailabilityBadge, {
@@ -68,6 +71,8 @@ describe('BotAvailabilityBadge (RHEA-658 orthogonal 5-state UI)', () => {
     expect(localBadge).toBeDefined()
     expect(localEl.textContent).toContain('本机在线')
     expect(localBadge?.getAttribute('class')).not.toContain('bg-status-online')
+    const localDot = findAll(localEl, (n) => n.getAttribute('data-testid') === 'availability-status-dot')[0]
+    expect(localDot?.getAttribute('class')).toContain('bg-status-online')
   })
 
   it('renders semantic warning/error states with error codes and clickable recovery/fallback actions in detailed mode', () => {

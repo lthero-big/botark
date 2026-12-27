@@ -13,6 +13,11 @@ import {
   ParallelDelegationInspectorSection
 } from './ParallelDelegationBatchCard'
 
+vi.mock('@/components/ui/GrokBotMark', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/components/ui/GrokBotMark')>()),
+  GrokBotMark: () => null
+}))
+
 let roots: Array<{ root: Root; container: ReturnType<typeof testDoc.createElement> }> = []
 
 function mount(el: ReturnType<typeof createElement>) {

@@ -21,7 +21,12 @@ import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { cn } from '@/lib/cn'
+import {
+  resolveLiveBotDisplayName,
+  resolveLiveConversationTitle
+} from '@/lib/botDisplayName'
 import { isKnownPlatformId } from '@/lib/platformCapabilities'
+import { getLocalHubConversationRenamedTitle, useHubConversationPrefsVersion } from '@/components/sidebar/BotList'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
@@ -42,6 +47,8 @@ export function HubConversationInspector() {
   const session = useHubConnectionStore((s) => s.getActiveSession())
   const scoped = useHubConnectionStore((s) => s.getActiveScopedData())
   const wsStatus = useHubConnectionStore((s) => s.wsStatus)
+  const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
+  const hubConvPrefsVersion = useHubConversationPrefsVersion()
   const selectConversation = useHubConnectionStore((s) => s.selectConversation)
 
   const [expandedDelId, setExpandedDelId] = useState<string | null>(null)
@@ -62,10 +69,14 @@ export function HubConversationInspector() {
   const duplicateNames = useMemo(() => {
     const counts = new Map<string, number>()
     for (const p of activeConv?.participants ?? []) {
-      counts.set(p.displayName, (counts.get(p.displayName) ?? 0) + 1)
+      const liveName =
+        p.kind === 'bot' && p.route
+          ? resolveLiveBotDisplayName(scoped, p.route, p.displayName)
+          : p.displayName
+      counts.set(liveName, (counts.get(liveName) ?? 0) + 1)
     }
     return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([name]) => name))
-  }, [activeConv?.participants])
+  }, [activeConv?.participants, scoped])
 
   const conversationDelegations = useMemo(() => {
     if (!activeConvId || !scoped) return []
@@ -89,7 +100,14 @@ export function HubConversationInspector() {
     return null
   }
 
-  const title = activeConv?.title ?? activePreview?.title ?? activeConvId
+  void hubConvPrefsVersion
+  const title = resolveLiveConversationTitle({
+    scoped,
+    preview: activePreview,
+    conv: activeConv,
+    localRenamedTitle: getLocalHubConversationRenamedTitle(hubScopeKey, activeConvId),
+    fallbackTitle: activeConvId
+  })
   const kind = activeConv?.kind ?? activePreview?.kind ?? 'group'
   const participants = activeConv?.participants ?? []
   const botParticipants = participants.filter((p) => p.kind === 'bot')
@@ -165,7 +183,10 @@ export function HubConversationInspector() {
                       providerAuthState: 'unauthenticated',
                       nodeHealth: 'offline'
                     })
-                const isDup = duplicateNames.has(member.displayName)
+                const liveMemberName = member.route
+                  ? resolveLiveBotDisplayName(scoped, member.route, member.displayName)
+                  : member.displayName
+                const isDup = duplicateNames.has(liveMemberName)
                 const status = !availability.isAvailable
                   ? 'offline'
                   : dirEntry?.onlineStatus === 'busy'
@@ -205,7 +226,7 @@ export function HubConversationInspector() {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-1.5">
                           <span className="truncate text-[13px] font-medium text-ink">
-                            {member.displayName}
+                            {liveMemberName}
                           </span>
                           <BotAvailabilityBadge
                             resolution={availability}
@@ -228,6 +249,29 @@ export function HubConversationInspector() {
                             </span>
                           )}
                         </div>
+                        {member.route && (
+                          <dl
+                            data-testid={`inspector-bot-tuple-${member.participantId}`}
+                            className="mt-1 space-y-0.5 rounded-lg bg-sunken/70 px-2.5 py-1.5 font-mono text-[10.5px] leading-4 text-ink-muted"
+                          >
+                            <div className="truncate" title={`hubId: ${member.route.hubId}`}>
+                              <dt className="inline text-ink-faint">hubId: </dt>
+                              <dd className="inline text-ink-secondary">{member.route.hubId}</dd>
+                            </div>
+                            <div className="truncate" title={`providerId: ${member.route.providerId}`}>
+                              <dt className="inline text-ink-faint">providerId: </dt>
+                              <dd className="inline text-ink-secondary">{member.route.providerId}</dd>
+                            </div>
+                            <div className="truncate" title={`accountId: ${member.route.accountId}`}>
+                              <dt className="inline text-ink-faint">accountId: </dt>
+                              <dd className="inline text-ink-secondary">{member.route.accountId}</dd>
+                            </div>
+                            <div className="truncate" title={`botId: ${member.route.botId}`}>
+                              <dt className="inline text-ink-faint">botId: </dt>
+                              <dd className="inline text-ink-secondary">{member.route.botId}</dd>
+                            </div>
+                          </dl>
+                        )}
                       </div>
                       {isApiKeyMember && (
                         <button

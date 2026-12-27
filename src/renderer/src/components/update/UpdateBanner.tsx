@@ -6,13 +6,21 @@ import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { t } from '@/lib/i18n'
+import {
+  checkWebBuildUpdate,
+  persistAllClientStateBeforeReload,
+  type WebBuildInfo
+} from '@/lib/webBuildUpdate'
 
 type BannerState =
   | { kind: 'hidden' }
   | { kind: 'available'; version: string; manualInstall?: boolean }
   | { kind: 'downloading'; version?: string; percent: number }
   | { kind: 'ready'; version: string }
+  | { kind: 'web-update'; remote: WebBuildInfo }
   | { kind: 'message'; text: string }
+
+const WEB_UPDATE_POLL_INTERVAL_MS = 120_000
 
 export function UpdateBanner() {
   useDesktopLocale()
@@ -57,6 +65,55 @@ export function UpdateBanner() {
     })
   }, [])
 
+  // Web-mode low-intrusion deployed SHA update detector (`dist/web/build-info.json`, Cache-Control: no-store)
+  useEffect(() => {
+    if (getBridge()?.updates) return
+    let cancelled = false
+    let dismissedCommit: string | null = null
+
+    const runCheck = async () => {
+      const res = await checkWebBuildUpdate()
+      if (cancelled) return
+      if (res.hasUpdate && res.remote && res.remote.buildCommit !== dismissedCommit) {
+        setState({ kind: 'web-update', remote: res.remote })
+      }
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void runCheck()
+      }
+    }
+    const onManualTrigger = () => {
+      dismissedCommit = null
+      void runCheck()
+    }
+
+    const timer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void runCheck()
+      }
+    }, WEB_UPDATE_POLL_INTERVAL_MS)
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('botark:web-update-check', onManualTrigger)
+    }
+
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility)
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('botark:web-update-check', onManualTrigger)
+      }
+    }
+  }, [])
+
   // Auto-hide transient messages.
   useEffect(() => {
     if (state.kind !== 'message') return
@@ -81,12 +138,45 @@ export function UpdateBanner() {
 
   return (
     <div
+      data-testid={view.kind === 'web-update' ? 'web-update-banner' : 'desktop-update-banner'}
       className={cn(
-        'no-drag pointer-events-auto absolute inset-x-0 bottom-[104px] z-50 mx-auto flex w-fit max-w-[min(520px,92vw)] items-center gap-2.5 rounded-xl border border-line-strong bg-main py-1.5 pr-1.5 pl-3 text-[13px] shadow-toast',
+        'no-drag pointer-events-auto absolute inset-x-0 bottom-[104px] z-50 mx-auto flex w-fit max-w-[min(540px,92vw)] items-center gap-2.5 rounded-xl border border-line-strong bg-main py-1.5 pr-1.5 pl-3 text-[13px] shadow-toast motion-reduce:animate-none',
         leaving ? 'pointer-events-none animate-scrim-out' : 'animate-toast-in'
       )}
       role="status"
+      aria-live="polite"
     >
+      {view.kind === 'web-update' && (
+        <>
+          <RefreshCw className="size-3.5 shrink-0 text-accent-600" aria-hidden />
+          <span className="truncate text-ink">
+            发现新版本{' '}
+            <span className="font-mono text-[12px] text-ink-secondary">
+              {view.remote.buildCommit}
+            </span>
+          </span>
+          <Button
+            size="sm"
+            variant="primary"
+            data-testid="web-update-reload-btn"
+            onClick={() => {
+              persistAllClientStateBeforeReload()
+              window.location.reload()
+            }}
+          >
+            立即刷新
+          </Button>
+          <button
+            type="button"
+            data-testid="web-update-dismiss-btn"
+            className="press-icon grid size-7 place-items-center rounded-full text-ink-muted hover:bg-hover hover:text-ink"
+            aria-label={t('Dismiss')}
+            onClick={() => setState({ kind: 'hidden' })}
+          >
+            <X className="size-3.5" />
+          </button>
+        </>
+      )}
       {view.kind === 'available' && view.manualInstall && (
         <>
           <Download className="size-4 text-accent-600" aria-hidden />

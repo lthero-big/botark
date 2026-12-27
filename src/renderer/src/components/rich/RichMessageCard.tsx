@@ -24,11 +24,12 @@ import {
 import { ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
-import { BotIdentityHeader } from './BotIdentityHeader'
+import { BotIdentityHeader, type BotIdentityHeaderDensity } from './BotIdentityHeader'
 
 export interface RichMessageCardProps {
   readonly envelope: RichMessageEnvelope
   readonly viewport?: 'desktop' | 'mobile'
+  readonly density?: BotIdentityHeaderDensity
   readonly deviceId?: string
   readonly pendingDraftId?: string
   readonly errorMessage?: string
@@ -92,6 +93,7 @@ export const RichMessageCard = memo(function RichMessageCard(props: RichMessageC
 function RichMessageCardInner({
   envelope,
   viewport = 'desktop',
+  density = 'inspector',
   deviceId = 'desktop_renderer',
   pendingDraftId,
   errorMessage,
@@ -747,6 +749,7 @@ function RichMessageCardInner({
         identity={envelope.botIdentity}
         state={envelope.state}
         viewport={viewport}
+        density={density}
       />
 
       {renderBody()}

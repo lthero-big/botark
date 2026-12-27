@@ -180,11 +180,25 @@ function InlineMarkdownImage({ src, alt }: { src: string; alt: string }) {
   )
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+function CodeBlock({
+  lang,
+  code,
+  onCopyCode
+}: {
+  lang: string
+  code: string
+  onCopyCode?: (code: string) => void
+}) {
   useDesktopLocale()
   const [copied, setCopied] = useState(false)
 
   const onCopy = () => {
+    if (onCopyCode) {
+      onCopyCode(code)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1600)
+      return
+    }
     void navigator.clipboard.writeText(code).then(
       () => {
         setCopied(true)
@@ -201,7 +215,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
         <button
           type="button"
           onClick={onCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
         >
           {copied ? <Check className="size-3 text-status-online" /> : <Copy className="size-3" />}
           {copied ? desktopCopy("已复制", "Copied") : t('Copy')}
@@ -212,6 +226,56 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
       </pre>
     </div>
   )
+}
+
+export function stripInlineMarkdownSyntax(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`+([^`]+)`+/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .trim()
+}
+
+export function buildSequentialHeadingId(rawText: string, idx: number, scopePrefix?: string): string {
+  const clean = stripInlineMarkdownSyntax(rawText)
+  const base = clean
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .trim()
+    .replace(/\s+/g, '-')
+    .slice(0, 48)
+  const safePrefix = scopePrefix?.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)
+  return safePrefix ? `${safePrefix}-sec-${idx}-${base || 'section'}` : `sec-${idx}-${base || 'section'}`
+}
+
+function renderSearchHighlightedText(text: string, query: string | undefined, keyPrefix: string): ReactNode {
+  const q = query?.trim().toLowerCase()
+  if (!q) return text
+  const lower = text.toLowerCase()
+  if (!lower.includes(q)) return text
+  const parts: ReactNode[] = []
+  let cursor = 0
+  let pos = lower.indexOf(q, cursor)
+  let idx = 0
+  while (pos !== -1) {
+    if (pos > cursor) parts.push(text.slice(cursor, pos))
+    parts.push(
+      <mark
+        key={`${keyPrefix}-hit-${idx++}`}
+        data-search-hit
+        className="rounded bg-status-attention/25 px-0.5 text-ink"
+      >
+        {text.slice(pos, pos + q.length)}
+      </mark>
+    )
+    cursor = pos + q.length
+    pos = lower.indexOf(q, cursor)
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor))
+  return parts.length === 1 ? parts[0] : <Fragment key={`${keyPrefix}-hl`}>{parts}</Fragment>
 }
 
 type InlineLink = { end: number; bracket: number; closeLabel: number; image: boolean }
@@ -407,7 +471,9 @@ function renderInline(
   suppressWorkspaceImages?: boolean,
   onLinkClick?: (href: string, label: string) => boolean,
   handlers?: HandlerUsage,
-  inLinkLabel = false
+  inLinkLabel = false,
+  searchQuery?: string,
+  isSafeUrl?: (href: string) => boolean
 ): ReactNode[] {
   const nodes: ReactNode[] = []
   const scanLink = createInlineLinkScanner(text)
@@ -416,10 +482,12 @@ function renderInline(
   const afterUnmatchedBrackets = /[*`~h$\\]/g
   let nextStar = -1
   let nextTilde = -1
-  let nextBacktick = -1
   let nextNewline = -1
   let last = 0
   let i = 0
+  const pushPlain = (slice: string, tag: string) => {
+    nodes.push(renderSearchHighlightedText(slice, searchQuery, `${keyPrefix}-${tag}`))
+  }
 
   let match: RegExpExecArray | null
   let tokenStart = candidates
@@ -471,11 +539,14 @@ function renderInline(
       case '*': {
         const bold = text[start + 1] === '*'
         const content = start + (bold ? 2 : 1)
-        if (nextStar < content) nextStar = text.indexOf('*', content)
-        if (nextStar <= content) continue
         if (bold) {
-          if (text[nextStar + 1] === '*') end = nextStar + 2
+          const closeBold = text.indexOf('**', content)
+          if (closeBold > content && !text.slice(content, closeBold).includes('\n\n')) {
+            end = closeBold + 2
+          }
         } else {
+          if (nextStar < content) nextStar = text.indexOf('*', content)
+          if (nextStar <= content) continue
           if (nextNewline < content) {
             const index = text.indexOf('\n', content)
             nextNewline = index === -1 ? text.length : index
@@ -491,10 +562,14 @@ function renderInline(
         if (nextTilde > content && text[nextTilde + 1] === '~') end = nextTilde + 2
         break
       }
-      case '`':
-        if (nextBacktick < start + 1) nextBacktick = text.indexOf('`', start + 1)
-        if (nextBacktick > start + 1) end = nextBacktick + 1
+      case '`': {
+        let ticks = 1
+        while (text[start + ticks] === '`') ticks += 1
+        const opener = '`'.repeat(ticks)
+        const close = text.indexOf(opener, start + ticks)
+        if (close > start + ticks) end = close + ticks
         break
+      }
       case 'h':
         if (!inLinkLabel) {
           bareUrl.lastIndex = start
@@ -507,7 +582,7 @@ function renderInline(
     const label = link ? text.slice(link.bracket + 1, link.closeLabel) : ''
     const href = link ? text.slice(link.closeLabel + 2, link.end - 1).trim() : ''
     if (start > last) {
-      nodes.push(text.slice(last, start))
+      pushPlain(text.slice(last, start), `t${i}`)
     }
     if (math) {
       nodes.push(renderMathNode(math.tex, text.slice(start, end), math.displayMode, `${keyPrefix}-math-${i}`, true))
@@ -560,19 +635,29 @@ function renderInline(
           }
         }
       } else {
-        nodes.push(text.slice(start, end))
+        pushPlain(text.slice(start, end), `imf${i}`)
       }
     } else if (link) {
       const renderLabel = (suffix: string) =>
-        renderInline(label, `${keyPrefix}-${suffix}-${i}`, undefined, suppressWorkspaceImages, undefined, undefined, true)
-      if (/^https?:\/\//i.test(href)) {
+        renderInline(label, `${keyPrefix}-${suffix}-${i}`, undefined, suppressWorkspaceImages, undefined, undefined, true, searchQuery, isSafeUrl)
+      if (/^(?:javascript|vbscript|data):/i.test(href) || (isSafeUrl && /^https?:\/\//i.test(href) && !isSafeUrl(href))) {
+        nodes.push(
+          <span
+            key={`${keyPrefix}-unsafe-${i}`}
+            className="rounded bg-sunken px-1 text-ink-muted"
+            title="已拦截不安全链接"
+          >
+            {renderLabel('unsafe')}
+          </span>
+        )
+      } else if (/^https?:\/\//i.test(href)) {
         if (handlers) handlers.used = true
         nodes.push(
           <a
             key={`${keyPrefix}-a-${i}`}
             href={href}
             target="_blank"
-            rel="noreferrer"
+            rel="noreferrer noopener"
             onClick={(e) => {
               if (onLinkClick?.(href, label)) {
                 e.preventDefault()
@@ -645,17 +730,22 @@ function renderInline(
     } else if (token.startsWith('**')) {
       nodes.push(
         <strong key={`${keyPrefix}-b-${i}`} className="font-semibold text-ink">
-          {renderInline(token.slice(2, -2), `${keyPrefix}-b-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers, inLinkLabel)}
+          {renderInline(token.slice(2, -2), `${keyPrefix}-b-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers, inLinkLabel, searchQuery, isSafeUrl)}
         </strong>
       )
     } else if (token.startsWith('~~')) {
       nodes.push(
         <del key={`${keyPrefix}-s-${i}`} className="text-ink-muted line-through">
-          {renderInline(token.slice(2, -2), `${keyPrefix}-s-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers, inLinkLabel)}
+          {renderInline(token.slice(2, -2), `${keyPrefix}-s-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers, inLinkLabel, searchQuery, isSafeUrl)}
         </del>
       )
     } else if (token.startsWith('`')) {
-      const inner = token.slice(1, -1)
+      let tickLen = 1
+      while (token[tickLen] === '`') tickLen += 1
+      let inner = token.slice(tickLen, token.length - tickLen)
+      if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && inner.trim().length > 0) {
+        inner = inner.slice(1, -1)
+      }
       if (!inLinkLabel && (inner.startsWith('workspace/') || /^[\w./-]+\.(md|markdown|html|json|csv|txt|py|ts|tsx|js)$/i.test(inner))) {
         if (handlers) handlers.used = true
         if (onFileLinkClick) {
@@ -667,55 +757,63 @@ function renderInline(
               title={desktopCopy("点击原生打开预览", "Click to open a raw preview")}
               className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[0.9em] text-accent-600 underline decoration-dotted underline-offset-2 hover:bg-hover"
             >
-              {inner}
+              {renderSearchHighlightedText(inner, searchQuery, `${keyPrefix}-fc-${i}`)}
             </button>
           )
         } else {
           nodes.push(
             <code key={`${keyPrefix}-c-${i}`} className="rounded bg-sunken px-1 py-0.5 font-mono text-[0.9em]">
-              {inner}
+              {renderSearchHighlightedText(inner, searchQuery, `${keyPrefix}-c-${i}`)}
             </code>
           )
         }
       } else {
         nodes.push(
           <code key={`${keyPrefix}-c-${i}`} className="rounded bg-sunken px-1 py-0.5 font-mono text-[0.9em]">
-            {inner}
+            {renderSearchHighlightedText(inner, searchQuery, `${keyPrefix}-c-${i}`)}
           </code>
         )
       }
     } else if (token.startsWith('*')) {
       nodes.push(
         <em key={`${keyPrefix}-i-${i}`} className="italic">
-          {renderInline(token.slice(1, -1), `${keyPrefix}-i-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers, inLinkLabel)}
+          {renderInline(token.slice(1, -1), `${keyPrefix}-i-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers, inLinkLabel, searchQuery, isSafeUrl)}
         </em>
       )
     } else if (/^https?:\/\//i.test(token)) {
-      if (handlers) handlers.used = true
-      nodes.push(
-        <a
-          key={`${keyPrefix}-u-${i}`}
-          href={token}
-          target="_blank"
-          rel="noreferrer"
-          onClick={(e) => {
-            if (onLinkClick?.(token, token)) {
-              e.preventDefault()
-            }
-          }}
-          className="break-all text-accent-600 underline decoration-accent-600/40 underline-offset-2 hover:decoration-accent-600"
-        >
-          {token}
-        </a>
-      )
+      if (isSafeUrl && !isSafeUrl(token)) {
+        nodes.push(
+          <span key={`${keyPrefix}-uu-${i}`} className="rounded bg-sunken px-1 text-ink-muted" title="已拦截不安全链接">
+            {renderSearchHighlightedText(token, searchQuery, `${keyPrefix}-uu-${i}`)}
+          </span>
+        )
+      } else {
+        if (handlers) handlers.used = true
+        nodes.push(
+          <a
+            key={`${keyPrefix}-u-${i}`}
+            href={token}
+            target="_blank"
+            rel="noreferrer noopener"
+            onClick={(e) => {
+              if (onLinkClick?.(token, token)) {
+                e.preventDefault()
+              }
+            }}
+            className="break-all text-accent-600 underline decoration-accent-600/40 underline-offset-2 hover:decoration-accent-600"
+          >
+            {renderSearchHighlightedText(token, searchQuery, `${keyPrefix}-u-${i}`)}
+          </a>
+        )
+      }
     } else {
-      nodes.push(token)
+      pushPlain(token, `o${i}`)
     }
     last = end
     tokenStart.lastIndex = end
     i += 1
   }
-  if (last < text.length) nodes.push(text.slice(last))
+  if (last < text.length) pushPlain(text.slice(last), 'tail')
   return nodes
 }
 
@@ -738,15 +836,148 @@ function splitTableCells(line: string): string[] {
     .map((c) => c.trim())
 }
 
+const HR_LINE_RE = /^\s*(?:---+|\*\*\*+|___+|(?:-\s+){2,}-|(?:\*\s+){2,}\*)\s*$/
+
+interface ParsedListLine {
+  readonly indent: number
+  readonly ordered: boolean
+  readonly content: string
+}
+
+function parseListLine(line: string): ParsedListLine | null {
+  const expanded = line.replace(/\t/g, '  ')
+  const leadMatch = /^(\s*)(.*)$/.exec(expanded)
+  if (!leadMatch) return null
+  const indent = leadMatch[1]!.length
+  const rest = leadMatch[2]!
+  const ulMatch = /^[-*+•]\s+(.*)$/.exec(rest)
+  if (ulMatch) return { indent, ordered: false, content: ulMatch[1]! }
+  const olMatch = /^\d+\.\s+(.*)$/.exec(rest)
+  if (olMatch) return { indent, ordered: true, content: olMatch[1]! }
+  return null
+}
+
+function renderListAt(
+  lines: readonly string[],
+  startIndex: number,
+  baseIndent: number,
+  ordered: boolean,
+  inline: (s: string, key: string) => ReactNode[],
+  keyPrefix: string,
+  depth = 0
+): { node: ReactNode; nextIndex: number } {
+  const items: ReactNode[] = []
+  let i = startIndex
+  let itemIdx = 0
+
+  while (i < lines.length) {
+    const parsed = parseListLine(lines[i] ?? '')
+    if (!parsed) break
+    if (parsed.indent < baseIndent) break
+    if (parsed.indent > baseIndent) {
+      // Malformed extra indent before any parent item: treat as sibling at current level
+      break
+    }
+    if (parsed.ordered !== ordered) break
+
+    const rawItem = parsed.content
+    const key = `${keyPrefix}-i${itemIdx++}`
+    i += 1
+
+    const nestedLists: ReactNode[] = []
+    while (i < lines.length) {
+      const nextParsed = parseListLine(lines[i] ?? '')
+      if (!nextParsed || nextParsed.indent <= baseIndent) break
+      const nested = renderListAt(
+        lines,
+        i,
+        nextParsed.indent,
+        nextParsed.ordered,
+        inline,
+        `${key}-n${nestedLists.length}`,
+        depth + 1
+      )
+      nestedLists.push(nested.node)
+      i = nested.nextIndex
+    }
+
+    const taskMatch = !ordered ? /^\[([ xX])\]\s+(.*)$/.exec(rawItem) : null
+    if (taskMatch) {
+      const checked = taskMatch[1]!.toLowerCase() === 'x'
+      items.push(
+        <li key={key} className="list-none -ml-4 leading-[1.55]">
+          <div className="flex items-start gap-2">
+            <input
+              type="checkbox"
+              checked={checked}
+              readOnly
+              className="mt-1 size-3.5 shrink-0 rounded border-line accent-accent-600"
+            />
+            <span className={cn(checked && 'text-ink-muted line-through')}>
+              {inline(taskMatch[2]!, key)}
+            </span>
+          </div>
+          {nestedLists}
+        </li>
+      )
+    } else {
+      items.push(
+        <li key={key} className="leading-[1.55]">
+          <span>{inline(rawItem, key)}</span>
+          {nestedLists}
+        </li>
+      )
+    }
+  }
+
+  const listClass = ordered
+    ? cn(depth === 0 ? 'my-1.5' : 'mt-1', 'list-decimal space-y-1 pl-5')
+    : cn(depth === 0 ? 'my-1.5' : 'mt-1', depth === 0 ? 'list-disc' : depth === 1 ? 'list-[circle]' : 'list-[square]', 'space-y-1 pl-5')
+
+  return {
+    node: ordered ? (
+      <ol key={`${keyPrefix}-ol`} className={listClass}>
+        {items}
+      </ol>
+    ) : (
+      <ul key={`${keyPrefix}-ul`} className={listClass}>
+        {items}
+      </ul>
+    ),
+    nextIndex: i
+  }
+}
+
+interface RenderBlockExtras {
+  readonly searchQuery?: string
+  readonly isSafeUrl?: (href: string) => boolean
+  readonly onCopyCode?: (code: string) => void
+  readonly headingAnchorStyle?: 'slug' | 'sequential'
+  readonly headingIdPrefix?: string
+  readonly headingCounter?: { count: number }
+  readonly onHeadingClick?: (id: string) => void
+}
+
 function renderBlocks(
   text: string,
   onFileLinkClick?: (path: string, label: string) => void,
   suppressWorkspaceImages?: boolean,
   onLinkClick?: (href: string, label: string) => boolean,
-  handlers?: HandlerUsage
+  handlers?: HandlerUsage,
+  extras?: RenderBlockExtras
 ): ReactNode[] {
   const inline = (s: string, key: string) =>
-    renderInline(s, key, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers)
+    renderInline(
+      s,
+      key,
+      onFileLinkClick,
+      suppressWorkspaceImages,
+      onLinkClick,
+      handlers,
+      false,
+      extras?.searchQuery,
+      extras?.isSafeUrl
+    )
   const cleaned = removeHatchWidgets(text).replace(/\r\n/g, '\n')
   const lines = cleaned.split('\n')
   const blocks: ReactNode[] = []
@@ -766,7 +997,7 @@ function renderBlocks(
         i += 1
       }
       if (i < lines.length) i += 1
-      blocks.push(<CodeBlock key={`code-${block++}`} lang={lang} code={code.join('\n')} />)
+      blocks.push(<CodeBlock key={`code-${block++}`} lang={lang} code={code.join('\n')} onCopyCode={extras?.onCopyCode} />)
       continue
     }
 
@@ -810,7 +1041,7 @@ function renderBlocks(
         if (closed && tex) {
           blocks.push(renderMathNode(tex, rawLines.join('\n'), true, `math-${block++}`, false))
           if (remainder) {
-            blocks.push(...renderBlocks(remainder, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers))
+            blocks.push(...renderBlocks(remainder, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers, extras))
           }
         } else {
           blocks.push(
@@ -824,8 +1055,8 @@ function renderBlocks(
     }
 
     // Horizontal rule
-    if (/^\s*(?:---|___|\*\*\*)\s*$/.test(line)) {
-      blocks.push(<hr key={`hr-${block++}`} className="my-2.5 border-t border-line" />)
+    if (HR_LINE_RE.test(line)) {
+      blocks.push(<hr key={`hr-${block++}`} className="my-3 border-t border-line" />)
       i += 1
       continue
     }
@@ -835,7 +1066,16 @@ function renderBlocks(
     if (heading) {
       const level = heading[1]!.length
       const headingRaw = heading[2]!
-      const anchorSlug = slugifyHeadingText(headingRaw)
+      const isSequential = extras?.headingAnchorStyle === 'sequential'
+      const seqId =
+        isSequential && level <= 4
+          ? buildSequentialHeadingId(
+              headingRaw,
+              extras.headingCounter ? ++extras.headingCounter.count : 1,
+              extras.headingIdPrefix
+            )
+          : undefined
+      const anchorSlug = seqId ?? slugifyHeadingText(headingRaw)
       const cls =
         level === 1
           ? 'mt-4 mb-2 scroll-mt-4 text-[17px] leading-6 font-semibold tracking-tight text-ink first:mt-0'
@@ -845,7 +1085,13 @@ function renderBlocks(
               ? 'mt-2.5 mb-1 scroll-mt-4 text-[14.5px] leading-5 font-semibold text-ink first:mt-0'
               : 'mt-2 mb-0.5 scroll-mt-4 text-[13.5px] font-semibold text-ink first:mt-0'
       blocks.push(
-        <div key={`h-${block++}`} data-heading-anchor={anchorSlug} className={cls}>
+        <div
+          key={`h-${block++}`}
+          id={seqId}
+          data-heading-anchor={anchorSlug}
+          onClick={seqId && extras?.onHeadingClick ? () => extras.onHeadingClick!(seqId) : undefined}
+          className={cls}
+        >
           {inline(headingRaw, `h${block}`)}
         </div>
       )
@@ -909,61 +1155,19 @@ function renderBlocks(
       continue
     }
 
-    // Unordered / Task list run
-    if (/^\s*[-*•]\s+/.test(line)) {
-      const items: ReactNode[] = []
-      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i] ?? '')) {
-        const rawItem = (lines[i] ?? '').replace(/^\s*[-*•]\s+/, '')
-        const taskMatch = /^\[([ xX])\]\s+(.*)$/.exec(rawItem)
-        if (taskMatch) {
-          const checked = taskMatch[1]!.toLowerCase() === 'x'
-          items.push(
-            <li key={`li-${block}-${items.length}`} className="flex items-start gap-2 leading-[1.55] list-none -ml-4">
-              <input
-                type="checkbox"
-                checked={checked}
-                readOnly
-                className="mt-1 size-3.5 shrink-0 rounded border-line accent-accent-600"
-              />
-              <span className={cn(checked && 'text-ink-muted line-through')}>
-                {inline(taskMatch[2]!, `li${block}-${items.length}`)}
-              </span>
-            </li>
-          )
-        } else {
-          items.push(
-            <li key={`li-${block}-${items.length}`} className="leading-[1.55]">
-              {inline(rawItem, `li${block}-${items.length}`)}
-            </li>
-          )
-        }
-        i += 1
-      }
-      blocks.push(
-        <ul key={`ul-${block++}`} className="my-1.5 list-disc space-y-1 pl-5">
-          {items}
-        </ul>
+    // Unordered / Ordered / Task list (with full nested indentation support)
+    const firstList = parseListLine(line)
+    if (firstList) {
+      const parsedList = renderListAt(
+        lines,
+        i,
+        firstList.indent,
+        firstList.ordered,
+        inline,
+        `list-${block++}`
       )
-      continue
-    }
-
-    // Ordered list run
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: ReactNode[] = []
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i] ?? '')) {
-        const itemText = (lines[i] ?? '').replace(/^\s*\d+\.\s+/, '')
-        items.push(
-          <li key={`oli-${block}-${items.length}`} className="leading-[1.55]">
-            {inline(itemText, `oli${block}-${items.length}`)}
-          </li>
-        )
-        i += 1
-      }
-      blocks.push(
-        <ol key={`ol-${block++}`} className="my-1.5 list-decimal space-y-1 pl-5">
-          {items}
-        </ol>
-      )
+      blocks.push(parsedList.node)
+      i = parsedList.nextIndex
       continue
     }
 
@@ -980,10 +1184,9 @@ function renderBlocks(
       i < lines.length &&
       (lines[i] ?? '').trim() &&
       !/^(#{1,6})\s+/.test(lines[i] ?? '') &&
-      !/^\s*[-*•]\s+/.test(lines[i] ?? '') &&
-      !/^\s*\d+\.\s+/.test(lines[i] ?? '') &&
+      !parseListLine(lines[i] ?? '') &&
       !/^\s*>\s?/.test(lines[i] ?? '') &&
-      !/^\s*(?:---|___|\*\*\*)\s*$/.test(lines[i] ?? '') &&
+      !HR_LINE_RE.test(lines[i] ?? '') &&
       !isTableRow(lines[i] ?? '') &&
       !(lines[i] ?? '').trimStart().startsWith('```')
     ) {
@@ -1028,6 +1231,12 @@ interface MarkdownBlockOptions {
   onFileLinkClick?: (path: string, label: string) => void
   suppressWorkspaceImages?: boolean
   onLinkClick?: (href: string, label: string) => boolean
+  searchQuery?: string
+  isSafeUrl?: (href: string) => boolean
+  onCopyCode?: (code: string) => void
+  headingAnchorStyle?: 'slug' | 'sequential'
+  headingIdPrefix?: string
+  onHeadingClick?: (id: string) => void
 }
 
 const BLOCK_CACHE_GENERATION_LIMIT = 2048
@@ -1124,6 +1333,33 @@ function saveStreamCursor(cursor: MarkdownStreamCursor): void {
  * completed block boundary instead of re-splitting the whole transcript.
  */
 export function renderMarkdownBlocks(text: string, options: MarkdownBlockOptions): ReactNode[] {
+  const hasDynamicExtras = Boolean(
+    options.searchQuery?.trim() ||
+      options.isSafeUrl ||
+      options.onCopyCode ||
+      options.headingAnchorStyle === 'sequential' ||
+      options.onHeadingClick
+  )
+  if (hasDynamicExtras) {
+    const headingCounter = { count: 0 }
+    return renderBlocks(
+      text,
+      options.onFileLinkClick,
+      options.suppressWorkspaceImages,
+      options.onLinkClick,
+      undefined,
+      {
+        searchQuery: options.searchQuery,
+        isSafeUrl: options.isSafeUrl,
+        onCopyCode: options.onCopyCode,
+        headingAnchorStyle: options.headingAnchorStyle,
+        headingIdPrefix: options.headingIdPrefix,
+        headingCounter,
+        onHeadingClick: options.onHeadingClick
+      }
+    )
+  }
+
   const suppress = options.suppressWorkspaceImages ? 1 : 0
   const neutralFlags = `${options.locale}|neutral|${suppress}`
   const flags = `${options.locale}|${handlerId(options.onFileLinkClick)}|${suppress}|${handlerId(options.onLinkClick)}`
@@ -1215,32 +1451,78 @@ export const MarkdownText = memo(function MarkdownText({
   className,
   onFileLinkClick,
   suppressWorkspaceImages,
-  onLinkClick
+  onLinkClick,
+  searchQuery,
+  isSafeUrl,
+  onCopyCode,
+  headingAnchorStyle,
+  headingIdPrefix,
+  onHeadingClick
 }: {
   text: string
   className?: string
   onFileLinkClick?: (path: string, label: string) => void
   suppressWorkspaceImages?: boolean
   onLinkClick?: (href: string, label: string) => boolean
+  searchQuery?: string
+  isSafeUrl?: (href: string) => boolean
+  onCopyCode?: (code: string) => void
+  headingAnchorStyle?: 'slug' | 'sequential'
+  headingIdPrefix?: string
+  onHeadingClick?: (id: string) => void
 }) {
   const locale = usePrefsStore((s) => s.locale)
-  const handlersRef = useRef({ onFileLinkClick, onLinkClick })
-  handlersRef.current = { onFileLinkClick, onLinkClick }
+  const handlersRef = useRef({ onFileLinkClick, onLinkClick, isSafeUrl, onCopyCode, onHeadingClick })
+  handlersRef.current = { onFileLinkClick, onLinkClick, isSafeUrl, onCopyCode, onHeadingClick }
   const [dispatchers] = useState(() => ({
     fileLink: (path: string, label: string) => handlersRef.current.onFileLinkClick?.(path, label),
-    link: (href: string, label: string) => handlersRef.current.onLinkClick?.(href, label) ?? false
+    link: (href: string, label: string) => handlersRef.current.onLinkClick?.(href, label) ?? false,
+    safeUrl: (href: string) => handlersRef.current.isSafeUrl?.(href) ?? true,
+    copyCode: (code: string) => handlersRef.current.onCopyCode?.(code),
+    headingClick: (id: string) => handlersRef.current.onHeadingClick?.(id)
   }))
   const hasFileLink = Boolean(onFileLinkClick)
   const hasLink = Boolean(onLinkClick)
-  const plain = !/[*_`#\-|>~[\]$\\]|\n\d+\.|https?:\/\//.test(text) && !text.includes('```')
+  const hasSafeUrl = Boolean(isSafeUrl)
+  const hasCopyCode = Boolean(onCopyCode)
+  const hasHeadingClick = Boolean(onHeadingClick)
+  const normalizedQuery = searchQuery?.trim() || undefined
+  const plain =
+    !normalizedQuery &&
+    headingAnchorStyle !== 'sequential' &&
+    !/[*_`#\-+•|>~[\]$\\]|\n\d+\.|https?:\/\//.test(text) &&
+    !text.includes('```')
   const nodes = useMemo(
-    () => plain ? null : renderMarkdownBlocks(text, {
+    () =>
+      plain
+        ? null
+        : renderMarkdownBlocks(text, {
+            locale,
+            onFileLinkClick: hasFileLink ? dispatchers.fileLink : undefined,
+            suppressWorkspaceImages,
+            onLinkClick: hasLink ? dispatchers.link : undefined,
+            searchQuery: normalizedQuery,
+            isSafeUrl: hasSafeUrl ? dispatchers.safeUrl : undefined,
+            onCopyCode: hasCopyCode ? dispatchers.copyCode : undefined,
+            headingAnchorStyle,
+            headingIdPrefix,
+            onHeadingClick: hasHeadingClick ? dispatchers.headingClick : undefined
+          }),
+    [
+      plain,
+      text,
       locale,
-      onFileLinkClick: hasFileLink ? dispatchers.fileLink : undefined,
+      hasFileLink,
+      hasLink,
+      hasSafeUrl,
+      hasCopyCode,
+      hasHeadingClick,
       suppressWorkspaceImages,
-      onLinkClick: hasLink ? dispatchers.link : undefined
-    }),
-    [plain, text, locale, hasFileLink, hasLink, suppressWorkspaceImages, dispatchers]
+      normalizedQuery,
+      headingAnchorStyle,
+      headingIdPrefix,
+      dispatchers
+    ]
   )
   if (plain) {
     return <span className={cn('whitespace-pre-wrap break-words', className)}>{text}</span>

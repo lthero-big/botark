@@ -18,7 +18,10 @@
  *   `workspace/contacts`, `workspace/actions`, 4-tuple `(hubId, providerId, accountId, botId)`
  *   directory/group `@`/delegation routing, and cloud vs offline desktop execution node routing.
  */
+import { execFileSync } from 'node:child_process'
 import { timingSafeEqual } from 'node:crypto'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
 import type { Duplex } from 'node:stream'
@@ -117,6 +120,8 @@ export interface StandaloneHubServerOptions {
   bootstrapToken: string
   hubId?: string
   hubVersion?: string
+  buildCommit?: string
+  updatedAt?: string
   protocolVersion?: string
   supportedProtocolVersions?: readonly string[]
   minClientVersion?: string
@@ -242,11 +247,32 @@ function decodeSegment(raw: string): string {
   }
 }
 
+function resolveTsHubBuildCommit(explicit?: string): string {
+  const fromOpt = (explicit ?? '').trim()
+  if (fromOpt) return fromOpt
+  const fromEnv = (process.env.BOTARK_BUILD_COMMIT ?? '').trim()
+  if (fromEnv) return fromEnv
+  try {
+    const repoDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+    const sha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim()
+    if (sha) return sha
+  } catch {
+    /* ignore if outside git repo */
+  }
+  return 'dev'
+}
+
 export class StandaloneHubServer {
   readonly hubId: string
   private readonly store: HubStore
   private readonly bootstrapToken: string
   private readonly hubVersion: string
+  private readonly buildCommit: string
+  private readonly updatedAt: string
   private readonly protocolVersion: string
   private readonly supportedProtocolVersions: readonly string[]
   private readonly minClientVersion: string
@@ -275,6 +301,11 @@ export class StandaloneHubServer {
     this.hubId = options.hubId?.trim() || options.store.hubId
     this.bootstrapToken = options.bootstrapToken
     this.hubVersion = options.hubVersion ?? DEFAULT_HUB_VERSION
+    this.buildCommit = resolveTsHubBuildCommit(options.buildCommit)
+    this.updatedAt =
+      options.updatedAt?.trim() ||
+      (process.env.BOTARK_BUILT_AT ?? '').trim() ||
+      new Date(options.now ? options.now() : Date.now()).toISOString()
     this.protocolVersion = options.protocolVersion ?? DEFAULT_PROTOCOL_VERSION
     this.supportedProtocolVersions = options.supportedProtocolVersions ?? [this.protocolVersion]
     this.minClientVersion = options.minClientVersion ?? DEFAULT_MIN_CLIENT_VERSION
@@ -893,6 +924,9 @@ export class StandaloneHubServer {
 
     return {
       ok: true,
+      runtime: 'ts',
+      buildCommit: this.buildCommit,
+      updatedAt: this.updatedAt,
       protocol: 'hub-prototype-v1',
       ...handshake,
       handshake,
