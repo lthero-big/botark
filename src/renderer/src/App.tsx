@@ -21,6 +21,9 @@ import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { HubConversationInspector } from '@/components/hub-client/HubConversationInspector'
 import { HubNewConversationDialog, HubOpsDrawer } from '@/components/hub-client/HubOpsDrawer'
 import { LunaChatPane } from '@/components/hub-client/LunaChatPane'
+import { InviteActivationView } from '@/components/hub-client/auth'
+import { extractInviteTokenFromPath } from '@/services/hubAdminClient'
+import { detectSameOriginServerUrl } from '@/services/hubClient'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { startMcpAutoStart } from '@/services/mcpAutoStart'
@@ -466,6 +469,11 @@ export default function App() {
       ? window.matchMedia('(max-width: 767px)').matches
       : false
   )
+  const [inviteRouteToken, setInviteRouteToken] = useState<string | null>(() =>
+    typeof window !== 'undefined' && window.location?.pathname
+      ? extractInviteTokenFromPath(window.location.pathname)
+      : null
+  )
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
@@ -475,6 +483,30 @@ export default function App() {
     mq.addEventListener('change', onChange)
     return () => mq.removeEventListener('change', onChange)
   }, [])
+
+  if (inviteRouteToken) {
+    const inviteEndpoint =
+      activeHubProfile?.endpointUrl ??
+      detectSameOriginServerUrl() ??
+      (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18741')
+    const closeInviteRoute = (openLogin = false) => {
+      if (typeof window !== 'undefined' && window.history?.replaceState) {
+        window.history.replaceState(null, '', '/')
+      }
+      setInviteRouteToken(null)
+      if (openLogin) openHubOpsDrawer('server')
+    }
+    return (
+      <div className="flex h-full min-h-0 w-full flex-col overflow-y-auto bg-canvas text-ink">
+        <InviteActivationView
+          endpointUrl={inviteEndpoint}
+          token={inviteRouteToken}
+          onActivated={() => closeInviteRoute(false)}
+          onBackToLogin={() => closeInviteRoute(true)}
+        />
+      </div>
+    )
+  }
 
   return (
     <>
