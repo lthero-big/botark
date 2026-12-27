@@ -23,26 +23,10 @@ private const val ACTIVE_HUB = "activeHubKey"
 internal fun selectedHub(clients: List<HubClient>, key: String?) =
     clients.singleOrNull { it.state.profile.key == key }
 
-private fun hubFailure(error: Exception, client: HubClient): String = when {
-    error is CancellationException -> throw error
-    error is ClockSkew -> "设备时钟偏差过大，请校时。"
-    error is InvalidPairing -> "配对码无效、已过期或已使用，请获取新码。"
-    error is Revoked -> "账号或设备授权已撤销，已清除该账号本机数据。"
-    error is NodeOffline -> NODE_NOTICE + if (error.queueable) "本地任务可排队，尚未提交。" else "请在桌面上线后重试。"
-    error is Unauthorized -> "认证失败，请检查账号权限。"
-    error is HubRejected && error.status == 403 -> "权限不足。读取图片需配对码允许 attachment:read，可关闭附件授权后仅配对文字。"
-    error is HubRejected -> "服务器拒绝请求或协议不兼容（HTTP ${error.status}）。"
-    error is javax.net.ssl.SSLException -> "安全连接失败，请核对服务器地址与证书。"
-    error is java.io.IOException -> "网络不可达或连接中断，已保留待发队列。"
-    client.state.blocked -> "服务器身份或协议版本不兼容，已停止收发。"
-    error is IllegalArgumentException || error is NoSuchElementException -> "协议数据不兼容，请核对账号和服务器版本。"
-    else -> "操作失败（${error.javaClass.simpleName}），请检查本机存储与授权状态。"
-}
-
 internal object HubDirectory {
     @Synchronized fun reset() = clients.clear()
     private val clients = mutableMapOf<String, HubClient>()
-    private val port = HttpsHub()
+    internal val port = HttpsHub()
     @Synchronized fun load(vault: SecureVault): List<HubClient> {
         for (key in vault.prefs.all.keys.filter { it.startsWith("hub:") }) {
             clients.getOrPut(key) {
@@ -79,6 +63,22 @@ internal object HubDirectory {
         return client
     }
 
+    @Synchronized fun upsertAuthenticated(vault: SecureVault, profile: HubProfile, state: HubState): HubClient {
+        val key = "hub:" + profile.key
+        val existing = clients[key]
+        if (existing != null) {
+            require(existing.state.profile.endpointUrl == profile.endpointUrl) {
+                "更改域名需删除旧配置并重新登录。"
+            }
+            val mergedProfile = existing.state.profile.copy(displayName = profile.displayName)
+            existing.replaceState(state.copy(profile = mergedProfile))
+            return existing
+        }
+        val client = create(vault, state.copy(profile = profile))
+        clients[key] = client
+        return client
+    }
+
     @Synchronized fun delete(vault: SecureVault, client: HubClient) {
         val key = "hub:" + client.state.profile.key
         synchronized(client) {
@@ -90,13 +90,22 @@ internal object HubDirectory {
 }
 
 @Composable
-internal fun HubPanel(initiallyExpanded: Boolean) {
-    val context = LocalContext.current.applicationContext
+internal fun HubPanel(
+    initiallyExpanded: Boolean,
+    pendingOAuthCallbackUri: String? = null,
+    onConsumeOAuthCallback: () -> Unit = {}
+) {
+    val hostContext = LocalContext.current
+    val context = hostContext.applicationContext
     val vault = remember { SecureVault(context) }
     var clients by remember { mutableStateOf(emptyList<HubClient>()) }
     var selected by remember { mutableStateOf<HubClient?>(null) }
     var expanded by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
+    var discovery by remember { mutableStateOf<HubDiscoveryResult?>(null) }
+    var legacyManualEntry by remember { mutableStateOf(false) }
+    var selfPairingResult by remember { mutableStateOf<PairingChallengeResult?>(null) }
+    var showChangePasswordDialog by remember { mutableStateOf(false) }
     LaunchedEffect(vault) {
         val (saved, active) = withContext(Dispatchers.IO) {
             val entries = HubDirectory.load(vault)
@@ -106,7 +115,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
         }
         clients = saved
         selected = active
-        expanded = initiallyExpanded || selected != null
+        expanded = initiallyExpanded || selected != null || pendingOAuthCallbackUri != null
         loaded = true
     }
     var busy by remember { mutableStateOf(false) }
@@ -121,16 +130,68 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
         selected = next
         notice = ""
     }
+    fun runGlobal(work: suspend () -> String) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                notice = work()
+            } catch (e: Exception) {
+                notice = describeHubFailure(e, selected)
+            } finally {
+                revision++
+                busy = false
+            }
+        }
+    }
     fun run(client: HubClient, probeOnly: Boolean = false, work: () -> String) {
         if (busy) return
         busy = true
         scope.launch {
             try {
                 notice = withContext(Dispatchers.IO) { work() }
-                online = (!probeOnly || online) && client.state.grant != null && !client.state.blocked
+                online = (!probeOnly || online) && client.state.grant != null &&
+                    !client.state.blocked && !client.state.mustChangePassword
             } catch (e: Exception) {
-                notice = hubFailure(e, client)
+                notice = describeHubFailure(e, client)
                 if (e !is NodeOffline) online = false
+            } finally {
+                revision++
+                busy = false
+            }
+        }
+    }
+
+    LaunchedEffect(loaded, pendingOAuthCallbackUri) {
+        val callbackUri = pendingOAuthCallbackUri ?: return@LaunchedEffect
+        if (!loaded) return@LaunchedEffect
+        expanded = true
+        onConsumeOAuthCallback()
+        scope.launch {
+            while (busy) delay(50)
+            busy = true
+            try {
+                val authed = withContext(Dispatchers.IO) {
+                    HubAuthCoordinator.completeOAuthCallback(
+                        rawUri = callbackUri,
+                        store = vault.asPendingOAuthStore(),
+                        version = BuildConfig.VERSION_NAME,
+                        port = HubDirectory.port
+                    ) { profile, nextState ->
+                        HubDirectory.upsertAuthenticated(vault, profile, nextState)
+                    }
+                }
+                clients = withContext(Dispatchers.IO) { HubDirectory.load(vault) }
+                select(authed)
+                online = !authed.state.blocked && !authed.state.mustChangePassword && authed.state.grant != null
+                notice = if (authed.state.mustChangePassword) {
+                    describeHubAuthError(HubAuthErrorCode.MUST_CHANGE_PASSWORD).summary
+                } else {
+                    "OAuth 登录成功"
+                }
+            } catch (e: Exception) {
+                notice = describeHubFailure(e, selected)
+                online = false
             } finally {
                 revision++
                 busy = false
@@ -154,29 +215,121 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
         }
         val current = selected
         if (current == null) {
-            var sharing by remember { mutableStateOf<Boolean?>(null) }
-            var space by remember { mutableStateOf("") }
-            var name by remember { mutableStateOf("") }
-            var id by remember { mutableStateOf("") }
-            var account by remember { mutableStateOf("") }
-            var url by remember { mutableStateOf("") }
-            OutlinedTextField(name, { name = it }, label = { Text("账号别名") })
-            OutlinedTextField(id, { id = it }, label = { Text("服务器 ID") })
-            OutlinedTextField(account, { account = it }, label = { Text("账号 ID") })
-            OutlinedTextField(url, { url = it }, label = { Text("HTTPS 地址") })
-            Text("选择通讯范围。共享仅限同一服务器已授权成员，不转移私聊、凭据或额度。")
-            Row {
-                TextButton(onClick = { sharing = false }) { Text(if (sharing == false) "✓ 隔离账号" else "隔离账号") }
-                TextButton(onClick = { sharing = true }) { Text(if (sharing == true) "✓ 共享协作空间" else "共享协作空间") }
+            if (!legacyManualEntry) {
+                HubUrlFirstAuthForm(
+                    busy = busy,
+                    discovery = discovery,
+                    onDiscover = { targetUrl ->
+                        runGlobal {
+                            val found = withContext(Dispatchers.IO) {
+                                HubAuthCoordinator.discover(targetUrl, BuildConfig.VERSION_NAME, HubDirectory.port)
+                            }
+                            discovery = found
+                            if (found.compatible) {
+                                "已探测服务器 ${found.hubId} · ${found.protocolVersion} · ${found.latencyMs} ms"
+                            } else {
+                                "服务器协议不兼容，需升级（最低 ${found.minClientVersion.ifBlank { "未知" }}）"
+                            }
+                        }
+                    },
+                    onLogin = { targetUrl, idInput, pwd, alias, attachments ->
+                        runGlobal {
+                            val authed = withContext(Dispatchers.IO) {
+                                HubAuthCoordinator.loginWithPasswordUrlFirst(
+                                    rawEndpointUrl = targetUrl,
+                                    identifier = idInput,
+                                    password = pwd,
+                                    version = BuildConfig.VERSION_NAME,
+                                    port = HubDirectory.port,
+                                    displayNameHint = alias,
+                                    attachments = attachments
+                                ) { profile, nextState ->
+                                    HubDirectory.upsertAuthenticated(vault, profile, nextState)
+                                }
+                            }
+                            clients = withContext(Dispatchers.IO) { HubDirectory.load(vault) }
+                            select(authed)
+                            online = !authed.state.blocked && !authed.state.mustChangePassword && authed.state.grant != null
+                            if (authed.state.mustChangePassword) {
+                                describeHubAuthError(HubAuthErrorCode.MUST_CHANGE_PASSWORD).summary
+                            } else {
+                                "登录成功"
+                            }
+                        }
+                    },
+                    onRegisterInvite = { targetUrl, inviteCode, mail, displayName, pwd, attachments ->
+                        runGlobal {
+                            val authed = withContext(Dispatchers.IO) {
+                                HubAuthCoordinator.registerWithInviteUrlFirst(
+                                    rawEndpointUrl = targetUrl,
+                                    inviteToken = inviteCode,
+                                    email = mail,
+                                    password = pwd,
+                                    version = BuildConfig.VERSION_NAME,
+                                    port = HubDirectory.port,
+                                    displayName = displayName,
+                                    attachments = attachments
+                                ) { profile, nextState ->
+                                    HubDirectory.upsertAuthenticated(vault, profile, nextState)
+                                }
+                            }
+                            clients = withContext(Dispatchers.IO) { HubDirectory.load(vault) }
+                            select(authed)
+                            online = !authed.state.blocked && !authed.state.mustChangePassword && authed.state.grant != null
+                            "邀请激活并登录成功"
+                        }
+                    },
+                    onStartOAuth = { targetUrl, provider, inviteCode, alias, attachments ->
+                        runGlobal {
+                            val startUrl = withContext(Dispatchers.IO) {
+                                val normalized = normalizeHubEndpointUrl(targetUrl)
+                                val resolved = discovery?.takeIf { it.endpointUrl == normalized }
+                                    ?: HubAuthCoordinator.discover(normalized, BuildConfig.VERSION_NAME, HubDirectory.port).also {
+                                        discovery = it
+                                    }
+                                HubAuthCoordinator.beginOAuth(
+                                    discovery = resolved,
+                                    provider = provider,
+                                    store = vault.asPendingOAuthStore(),
+                                    inviteToken = inviteCode,
+                                    attachments = attachments,
+                                    displayNameHint = alias
+                                )
+                            }
+                            launchCustomTab(hostContext, startUrl)
+                            "已打开浏览器继续 ${provider.label} 授权，完成后将自动返回 BotArk。"
+                        }
+                    },
+                    onSwitchLegacyManual = { legacyManualEntry = true }
+                )
+            } else {
+                TextButton(enabled = !busy, onClick = { legacyManualEntry = false }) {
+                    Text("← 返回账号登录 / 邀请激活")
+                }
+                var sharing by remember { mutableStateOf<Boolean?>(null) }
+                var space by remember { mutableStateOf("") }
+                var name by remember { mutableStateOf("") }
+                var id by remember { mutableStateOf("") }
+                var account by remember { mutableStateOf("") }
+                var url by remember { mutableStateOf("") }
+                OutlinedTextField(name, { name = it }, label = { Text("账号别名") })
+                OutlinedTextField(id, { id = it }, label = { Text("服务器 ID") })
+                OutlinedTextField(account, { account = it }, label = { Text("账号 ID") })
+                OutlinedTextField(url, { url = it }, label = { Text("HTTPS 地址") })
+                Text("选择通讯范围。共享仅限同一服务器已授权成员，不转移私聊、凭据或额度。")
+                Row {
+                    TextButton(onClick = { sharing = false }) { Text(if (sharing == false) "✓ 隔离账号" else "隔离账号") }
+                    TextButton(onClick = { sharing = true }) { Text(if (sharing == true) "✓ 共享协作空间" else "共享协作空间") }
+                }
+                if (sharing == true) OutlinedTextField(space, { space = it }, label = { Text("协作空间 ID") })
+                Button(enabled = sharing != null && (sharing == false || space.isNotBlank()), onClick = {
+                    runCatching {
+                        val profile = HubProfile(id.trim(), account.trim(), name.trim(), url.trim(), if (sharing == true) space.trim() else null)
+                        select(HubDirectory.add(vault, profile))
+                        clients = HubDirectory.load(vault)
+                    }.onFailure { notice = "检查地址和 ID。更改域名需删除旧配置并重新配对。" }
+                }) { Text("添加或更新名称") }
             }
-            if (sharing == true) OutlinedTextField(space, { space = it }, label = { Text("协作空间 ID") })
-            Button(enabled = sharing != null && (sharing == false || space.isNotBlank()), onClick = {
-                runCatching {
-                    val profile = HubProfile(id.trim(), account.trim(), name.trim(), url.trim(), if (sharing == true) space.trim() else null)
-                    select(HubDirectory.add(vault, profile))
-                    clients = HubDirectory.load(vault)
-                }.onFailure { notice = "检查地址和 ID。更改域名需删除旧配置并重新配对。" }
-            }) { Text("添加或更新名称") }
         } else key(current) {
             val state = remember(revision) { current.state }
             var requestImages by remember { mutableStateOf(false) }
@@ -186,9 +339,25 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
             var ticket by remember { mutableStateOf("") }
             var room by remember { mutableStateOf<String?>(null) }
             var draft by remember(room) { mutableStateOf("") }
+            var accountAuthMode by remember { mutableStateOf(HubAccountAuthMode.PASSWORD) }
+            var loginIdentifier by remember { mutableStateOf(state.user?.preferredIdentifier.orEmpty()) }
+            var loginPassword by remember { mutableStateOf("") }
+            var inviteCode by remember { mutableStateOf("") }
+            var inviteEmail by remember { mutableStateOf("") }
+            var inviteDisplayName by remember { mutableStateOf("") }
             Text("${state.profile.endpointUrl} · ${state.profile.accountId} · ${if (online) "已连接" else "未连接"}")
+            state.user?.let { user ->
+                val roleLabel = if (user.role == "admin") "管理员" else "成员"
+                Text("账号：${user.displayName}（${user.preferredIdentifier} · $roleLabel）")
+            }
             Row {
-                TextButton(enabled = !busy, onClick = { run(current, probeOnly = true) { current.probe() } }) { Text("测连") }
+                TextButton(enabled = !busy, onClick = {
+                    run(current, probeOnly = true) {
+                        val summary = current.probe()
+                        runCatching { current.fetchAuthMethods() }
+                        summary
+                    }
+                }) { Text("测连") }
                 TextButton(enabled = !busy, onClick = { confirm = { select(null) } }) { Text("断开") }
                 TextButton(enabled = !busy && state.queue.isEmpty(), onClick = {
                     confirm = {
@@ -202,26 +371,196 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                 run(current, probeOnly = true, work = work)
             }
             if (state.grant == null) {
+                revocationBannerText(current.lastRevokedReason)?.let { banner ->
+                    Text(banner)
+                }
+                LaunchedEffect(current) {
+                    runCatching { withContext(Dispatchers.IO) { current.fetchAuthMethods() } }
+                    revision++
+                }
+                Row {
+                    TextButton(enabled = !busy, onClick = { accountAuthMode = HubAccountAuthMode.PASSWORD }) {
+                        Text(if (accountAuthMode == HubAccountAuthMode.PASSWORD) "✓ 密码登录" else "密码登录")
+                    }
+                    TextButton(enabled = !busy, onClick = { accountAuthMode = HubAccountAuthMode.INVITE }) {
+                        Text(if (accountAuthMode == HubAccountAuthMode.INVITE) "✓ 邀请激活" else "邀请激活")
+                    }
+                    TextButton(enabled = !busy, onClick = { accountAuthMode = HubAccountAuthMode.PAIRING }) {
+                        Text(if (accountAuthMode == HubAccountAuthMode.PAIRING) "✓ 配对码" else "配对码")
+                    }
+                }
                 Row {
                     Checkbox(requestImages, { requestImages = it }, enabled = !busy)
                     Text("允许按需读取附件（attachment:read）")
                 }
-                OutlinedTextField(ticket, { ticket = it }, singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(), label = { Text("一次性配对码") })
-                Text("配对将向支持协作的服务器提交已选通讯范围。请先核对账号和空间。")
-                Button(enabled = !busy && ticket.isNotBlank(), onClick = {
-                    val code = ticket
-                    ticket = ""
-                    run(current, probeOnly = true) {
-                        // Pairing alone does not establish connectivity.
-                        current.pair(code,requestImages)
-                        val policy = current.state.profile
-                        val applied = current.setWorkspace(policy.workspace, policy.denied)
-                        // The grant starts the foreground sync effect below.
-                        if (applied) "已配对，服务器已确认通讯范围" else "已配对，跨账号通讯关闭"
+                when (accountAuthMode) {
+                    HubAccountAuthMode.PASSWORD -> {
+                        OutlinedTextField(loginIdentifier, { loginIdentifier = it }, singleLine = true,
+                            enabled = !busy, label = { Text("邮箱或旧用户名") })
+                        OutlinedTextField(loginPassword, { loginPassword = it }, singleLine = true,
+                            enabled = !busy, visualTransformation = PasswordVisualTransformation(),
+                            label = { Text("密码") })
+                        Button(
+                            enabled = !busy && loginIdentifier.isNotBlank() && loginPassword.isNotBlank(),
+                            onClick = {
+                                val idValue = loginIdentifier.trim()
+                                val pwdValue = loginPassword
+                                loginPassword = ""
+                                run(current, probeOnly = true) {
+                                    current.loginWithPassword(idValue, pwdValue, requestImages)
+                                    if (current.state.mustChangePassword) {
+                                        describeHubAuthError(HubAuthErrorCode.MUST_CHANGE_PASSWORD).summary
+                                    } else {
+                                        "登录成功"
+                                    }
+                                }
+                            }
+                        ) { Text("登录") }
+                        OAuthProvidersSection(
+                            methods = current.authMethods,
+                            busy = busy,
+                            isInviteMode = false,
+                            inviteToken = "",
+                            onStartOAuth = { provider ->
+                                runGlobal {
+                                    val startUrl = withContext(Dispatchers.IO) {
+                                        val found = HubAuthCoordinator.discover(
+                                            current.state.profile.endpointUrl,
+                                            BuildConfig.VERSION_NAME,
+                                            HubDirectory.port
+                                        )
+                                        HubAuthCoordinator.beginOAuth(
+                                            discovery = found,
+                                            provider = provider,
+                                            store = vault.asPendingOAuthStore(),
+                                            attachments = requestImages,
+                                            displayNameHint = current.state.profile.displayName,
+                                            workspace = current.state.profile.workspace
+                                        )
+                                    }
+                                    launchCustomTab(hostContext, startUrl)
+                                    "已打开浏览器继续 ${provider.label} 授权。"
+                                }
+                            }
+                        )
                     }
-                }) { Text("验证并配对") }
+                    HubAccountAuthMode.INVITE -> {
+                        OutlinedTextField(inviteCode, { inviteCode = it }, singleLine = true,
+                            enabled = !busy, label = { Text("管理员邀请码（hubinv_...）") })
+                        OutlinedTextField(inviteEmail, { inviteEmail = it }, singleLine = true,
+                            enabled = !busy, label = { Text("邮箱") })
+                        OutlinedTextField(inviteDisplayName, { inviteDisplayName = it }, singleLine = true,
+                            enabled = !busy, label = { Text("显示名称（选填）") })
+                        OutlinedTextField(loginPassword, { loginPassword = it }, singleLine = true,
+                            enabled = !busy, visualTransformation = PasswordVisualTransformation(),
+                            label = { Text("设置密码") })
+                        Button(
+                            enabled = !busy && inviteCode.isNotBlank() && inviteEmail.isNotBlank() && loginPassword.isNotBlank(),
+                            onClick = {
+                                val codeVal = inviteCode.trim()
+                                val mailVal = inviteEmail.trim()
+                                val nameVal = inviteDisplayName.trim()
+                                val pwdVal = loginPassword
+                                loginPassword = ""
+                                run(current, probeOnly = true) {
+                                    current.registerWithInvite(codeVal, mailVal, pwdVal, nameVal.ifBlank { null }, attachments = requestImages)
+                                    "邀请激活并登录成功"
+                                }
+                            }
+                        ) { Text("激活并登录") }
+                        OAuthProvidersSection(
+                            methods = current.authMethods,
+                            busy = busy,
+                            isInviteMode = true,
+                            inviteToken = inviteCode.trim(),
+                            onStartOAuth = { provider ->
+                                runGlobal {
+                                    val startUrl = withContext(Dispatchers.IO) {
+                                        val found = HubAuthCoordinator.discover(
+                                            current.state.profile.endpointUrl,
+                                            BuildConfig.VERSION_NAME,
+                                            HubDirectory.port
+                                        )
+                                        HubAuthCoordinator.beginOAuth(
+                                            discovery = found,
+                                            provider = provider,
+                                            store = vault.asPendingOAuthStore(),
+                                            inviteToken = inviteCode.trim(),
+                                            attachments = requestImages,
+                                            displayNameHint = inviteDisplayName.ifBlank { current.state.profile.displayName },
+                                            workspace = current.state.profile.workspace
+                                        )
+                                    }
+                                    launchCustomTab(hostContext, startUrl)
+                                    "已打开浏览器继续 ${provider.label} 邀请授权。"
+                                }
+                            }
+                        )
+                    }
+                    HubAccountAuthMode.PAIRING -> {
+                        OutlinedTextField(ticket, { ticket = it }, singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(), label = { Text("一次性配对码") })
+                        Text("配对将向支持协作的服务器提交已选通讯范围。请先核对账号和空间。")
+                        Button(enabled = !busy && ticket.isNotBlank(), onClick = {
+                            val code = ticket
+                            ticket = ""
+                            run(current, probeOnly = true) {
+                                // Pairing alone does not establish connectivity.
+                                current.pair(code, requestImages)
+                                val policy = current.state.profile
+                                val applied = current.setWorkspace(policy.workspace, policy.denied)
+                                // The grant starts the foreground sync effect below.
+                                if (applied) "已配对，服务器已确认通讯范围" else "已配对，跨账号通讯关闭"
+                            }
+                        }) { Text("验证并配对") }
+                    }
+                }
+            } else if (state.mustChangePassword) {
+                HubForceChangePasswordCard(
+                    busy = busy,
+                    userIdentifier = state.user?.preferredIdentifier ?: state.profile.accountId,
+                    onChangePassword = { currentPwd, newPwd ->
+                        run(current, probeOnly = true) {
+                            val reloggedIn = current.changePassword(
+                                currentPassword = currentPwd,
+                                newPassword = newPwd,
+                                autoRelogin = true,
+                                identifierFallback = loginIdentifier
+                            )
+                            if (reloggedIn) "密码已修改，已自动刷新设备会话。"
+                            else "密码已修改，请使用新密码重新登录。"
+                        }
+                    },
+                    onLogout = {
+                        run(current, probeOnly = true) {
+                            current.logout()
+                            "已退出登录并清除当前账号本机凭据。"
+                        }
+                    }
+                )
             } else {
+                Row {
+                    TextButton(enabled = !busy, onClick = {
+                        run(current, probeOnly = true) {
+                            val user = current.fetchMe()
+                            if (user != null) "当前账号：${user.displayName}（${user.role}）" else "已验证当前设备会话"
+                        }
+                    }) { Text("刷新身份") }
+                    TextButton(enabled = !busy, onClick = {
+                        run(current, probeOnly = true) {
+                            val challenge = current.issueSelfPairingChallenge()
+                            selfPairingResult = challenge
+                            "已生成一次性自助配对码"
+                        }
+                    }) { Text("生成配对码") }
+                    TextButton(enabled = !busy, onClick = { showChangePasswordDialog = true }) { Text("改密") }
+                    TextButton(enabled = !busy, onClick = {
+                        run(current, probeOnly = true) {
+                            val ack = current.logout()
+                            if (ack) "已退出登录并清除当前账号本机凭据。" else "已清除本机凭据。"
+                        }
+                    }) { Text("退出登录") }
+                }
                 var sheet by remember(room) { mutableStateOf(false) }
                 var topic by remember(room) { mutableStateOf<Topic?>(null) }
                 val poster = remember(context) { LocalNotificationPoster(context) }
@@ -237,11 +576,11 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                 var streaming by remember(room) { mutableStateOf(false) }
                 if (online) Text(if (streaming) "实时推送" else "正在连接推送 · HTTP 同步可用")
                 current.nodeNotice?.let { Text(it) }
-                LaunchedEffect(current, lifecycle, room, state.grant.deviceId) {
+                LaunchedEffect(current, lifecycle, room, state.grant.deviceId, state.mustChangePassword) {
                     lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
                         // Subscription lifetime follows the selected grant. A failed
                         // HTTP request must not cancel its own recovery loop.
-                        while (isActive && current.state.grant != null) {
+                        while (isActive && current.state.grant != null && !current.state.mustChangePassword) {
                             // Bursts need only one snapshot. Terminal signals always arrive last.
                             // A later config hint can replace EVENT in the conflated channel.
                             val roomDirty = AtomicBoolean()
@@ -262,10 +601,11 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                                             }
                                         }
                                     }
-                                    online = !current.state.blocked && current.state.grant != null
-                                    notice = if (current.state.grant == null) "账号或设备授权已撤销。"
-                                        else if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
-                                        else "已同步"
+                                    online = !current.state.blocked && !current.state.mustChangePassword && current.state.grant != null
+                                    notice = if (current.state.grant == null) {
+                                        revocationBannerText(current.lastRevokedReason) ?: "账号或设备授权已撤销。"
+                                    } else if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
+                                    else "已同步"
                                 } finally {
                                     revision++
                                     busy = false
@@ -278,13 +618,18 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                                             notice = "实时连接中断，正在重连。"
                                             break
                                         }
-                                        StreamSignal.DEVICE_REVOKED, StreamSignal.MEMBERSHIP_REVOKED -> {
+                                        StreamSignal.USER_DISABLED, StreamSignal.DEVICE_REVOKED, StreamSignal.MEMBERSHIP_REVOKED -> {
                                             online = false
                                             room = null
                                             revision++
-                                            notice = if (signal == StreamSignal.DEVICE_REVOKED)
-                                                "设备授权已撤销，已清除该账号本机数据。"
-                                            else "成员授权已撤销，已移除会话并暂停协作。"
+                                            notice = when (signal) {
+                                                StreamSignal.USER_DISABLED ->
+                                                    describeHubAuthError(HubAuthErrorCode.USER_DISABLED).summary
+                                                StreamSignal.DEVICE_REVOKED ->
+                                                    revocationBannerText(current.lastRevokedReason)
+                                                        ?: describeHubAuthError(HubAuthErrorCode.DEVICE_REVOKED).summary
+                                                else -> "成员授权已撤销，已移除会话并暂停协作。"
+                                            }
                                             return@repeatOnLifecycle
                                         }
                                         StreamSignal.CONFIG_CHANGED, StreamSignal.EVENT, null -> {
@@ -303,7 +648,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                                     }
                                 }
                             } catch (e: Exception) {
-                                notice = hubFailure(e, current)
+                                notice = describeHubFailure(e, current)
                                 online = false
                             } finally {
                                 streaming = false
@@ -372,7 +717,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                         HubMessages(current,state,target,busy,limit,autoFold,
                             feed?.runs.orEmpty().filter { it.topic.room == target },writable,change,
                             { showSheet(true,it) },{ reply = it },{ revision++ }) {
-                            notice = hubFailure(it,current)
+                            notice = describeHubFailure(it, current)
                             revision++
                         }
                     }
@@ -454,6 +799,25 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
         }
         if (busy) LinearProgressIndicator()
         Text(notice)
+        selfPairingResult?.let { challenge ->
+            HubSelfPairingDialog(
+                challenge = challenge,
+                onDismiss = { selfPairingResult = null }
+            )
+        }
+        if (showChangePasswordDialog && current != null && current.state.grant != null) {
+            HubVoluntaryChangePasswordDialog(
+                busy = busy,
+                onDismiss = { showChangePasswordDialog = false },
+                onSubmit = { curPwd, nextPwd ->
+                    showChangePasswordDialog = false
+                    run(current, probeOnly = true) {
+                        val relogged = current.changePassword(curPwd, nextPwd, autoRelogin = true)
+                        if (relogged) "密码已修改并自动刷新设备会话。" else "密码已修改，请使用新密码重新登录。"
+                    }
+                }
+            )
+        }
         confirm?.let { action ->
             AlertDialog(onDismissRequest = { confirm = null }, title = { Text("确认离开当前服务器？") },
                 text = { Text("待发 ${selected?.state?.queue?.size} 条。不会转移消息或身份。删除配置将清除本机记录。") },
