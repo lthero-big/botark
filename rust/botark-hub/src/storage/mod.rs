@@ -62,6 +62,9 @@ pub trait StorageBackend: Send + Sync {
     fn save_security_state(&self, snapshot: &SecurityStateSnapshot) -> HubResult<()>;
 
     fn load_users_state(&self) -> HubResult<Option<UserAuthStateSnapshot>>;
+    fn backup_users_v1(&self) -> HubResult<()> {
+        Ok(())
+    }
     fn save_users_state(&self, snapshot: &UserAuthStateSnapshot) -> HubResult<()>;
 
     fn load_connectors_vault(&self) -> HubResult<Option<VaultSnapshotFile>>;
@@ -141,6 +144,7 @@ impl StorageBackend for InMemoryStorageBackend {
     }
 
     fn save_users_state(&self, snapshot: &UserAuthStateSnapshot) -> HubResult<()> {
+        snapshot.validate_ownership()?;
         self.inner.write().unwrap().users_state = Some(snapshot.clone());
         Ok(())
     }
