@@ -45,7 +45,6 @@ CARGO_BUILD_JOBS=2 cargo build --release
 
 ```bash
 BOTARK_HUB_MASTER_KEY="<32-byte-base64url-key>" \
-BOTARK_HUB_BOOTSTRAP_TOKEN="<bootstrap-token-16+-chars>" \
 BOTARK_SEED_USERNAME="lab_tester" \
 BOTARK_SEED_PASSWORD="<synthetic-password>" \
 ./target/release/botark-hub serve \
@@ -91,3 +90,106 @@ A client that does not consume signed sync envelopes may request
 `X-Hub-Capabilities: omit-unused-signing-key-v1` on login, pairing and each
 refresh. Write grants, conflicting sync-envelope capabilities and requests
 without opt-in retain the signing key. Minimum client version is unchanged.
+
+## Account administration and upgrade
+
+Stop every writer before using `botark-hub admin`. Supply the same
+`BOTARK_HUB_MASTER_KEY`, Hub ID, data directory and storage backend used by
+the server. Keep command output containing a temporary password or bootstrap
+token out of logs. Run these commands on a trusted host.
+
+```sh
+botark-hub admin list-users --data-dir "$DATA" --hub-id "$HUB" --storage-backend "$STORE"
+botark-hub admin promote --user-id "$UID_TO_PROMOTE" --data-dir "$DATA" --hub-id "$HUB" --storage-backend "$STORE"
+```
+
+For a new installation use `admin bootstrap --username NAME --email EMAIL`
+with the same storage options and pipe a password on stdin from a trusted
+source. Alternatively, `admin init-token` issues a single-use token for
+`POST /api/hub/v1/auth/bootstrap` with `bootstrapToken`, `email` or `username`,
+and `password`. The challenge expires after 15 minutes or five bad attempts.
+Both paths require zero active administrators and force a password change on first login.
+The Hub trims and lowercases email addresses. The legacy static
+`BOTARK_HUB_BOOTSTRAP_TOKEN` is ignored on every listener. The old
+`/pairing/challenges` route requires an administrator device bearer and
+only issues challenges for that same owner and account.
+
+For an existing store run `list-users` on an isolated backup first. Check
+the intended account's tenant, user ID and status. Promote the existing
+identity with `--tenant-id` and `--user-id` to preserve ownership and devices.
+Promotion activates the account. Never promote a disabled account without
+explicit authorization. No account is automatically promoted during migration.
+
+For a new store the authorized operator can use this Bash example in an
+unrecorded local terminal with the master key already injected securely.
+Disable shell tracing and core dumps. Password input must be piped.
+Do not place secrets in arguments, shell history, env files or log collectors.
+
+```bash
+set +x
+ulimit -c 0
+umask 077
+read -r -p 'Admin email: ' mail
+( read -rs -p 'Initial password: ' pw && printf '%s\n' "$pw" ) |
+  botark-hub admin bootstrap --email "$mail" --data-dir "$DATA" --hub-id "$HUB" --storage-backend "$STORE"
+unset mail
+```
+
+Start on loopback, sign in, change the initial password and verify
+`auth/me` and `admin.bootstrap_completed` before enabling any other access.
+Keep invite URLs and activation paths out of proxy logs and referrers.
+Use a protected one-time delivery channel for temporary credentials.
+
+`admin reset-password --user-id ID` returns a temporary password once and
+revokes all sessions. The next login can only change the password or log out.
+
+Take a consistent backup of the full store before first startup. Each backend also saves the encrypted v1 user snapshot as
+`users-state.v1.<milliseconds>.bak` with mode 0600. SQLite adds metadata
+columns in place. Duplicate ownership within a tenant stops migration for
+manual review. Existing device sessions upgrade at refresh. For rollback,
+stop the Hub and restore the whole matching backup in isolation. Reconcile
+revocations before accepting traffic since an old backup can restore access.
+
+### Client contract
+
+Paths below are relative to `/api/hub/v1`. Send existing replay headers
+`X-Hub-Timestamp` and `X-Hub-Nonce` on writes. Use the device bearer for
+authenticated calls. Admin operations also require `device:manage`.
+
+- `GET /auth/methods` and the `auth` object in health advertise
+  `selfRegistrationEnabled=false`, `oauthProviders=[]`, and
+  `registrationPolicy` (`invite_only` by default, or `closed`).
+- `POST /admin/invites` accepts `role`, `targetEmail`, `expiresAtMs` or `expiresInHours`,
+  `maxUses` (1–50, default 1) and `note`. The response contains the only
+  copy of `inviteToken` (alias `token`). Preview via `GET /auth/invites/{token}` and activate via `POST /auth/invites/{token}/activate` for a JSON login session. List or revoke via `GET /admin/invites` and
+  `DELETE /admin/invites/{inviteId}`. Use `GET` or `PATCH /admin/auth-policy`
+  for policy. Only default-tenant admins can change the global policy.
+- `POST /auth/register` takes `inviteToken`, `password`, and `email` or
+  `username`. The invitation determines tenant and role. Matching a target
+  email leaves `emailVerified=false`. Login accepts either identifier.
+- `GET /admin/users` lists users. `POST /admin/users` returns a
+  `temporaryPassword` for the supplied identity. Set `generateTemporaryPassword=false`
+  for a pending account without a password. `POST /admin/users/{userId}/reset-password`
+  issues a temporary password, revokes sessions and forces a password change. `PATCH /admin/users/{userId}`
+  sets `role` or `status`. Use `POST /admin/users/{userId}/force-logout`
+  to terminate sessions. `POST /auth/password/change` accepts
+  `currentPassword` and `newPassword` and preserves only the requesting device.
+- `POST /auth/pairing/challenges` limits `allowedScopes` to the current
+  device. Use `POST /auth/logout` to revoke the current session.
+- `GET /audit` returns the caller's events. `GET /admin/audit?offset=0&limit=50`
+  reads the tenant's audit log newest first with a maximum page size of 200,
+  filters `category`, `action`, `actorId`, `outcome` and returns `total` and `hasMore`.
+
+### Synthetic verification
+
+On Linux with Node 22+, Bash, OpenSSL and esbuild 0.28.2 installed, run from
+the repository root. The test bundles the actual Web admin client in memory,
+starts a temporary SQLite Hub and a loopback TLS proxy with a pinned test
+certificate, and destroys their temporary store on exit.
+
+```sh
+export CARGO_BUILD_JOBS=2
+cargo test --locked --manifest-path rust/botark-hub/Cargo.toml --test auth_governance_security
+cargo build --locked --manifest-path rust/botark-hub/Cargo.toml
+node scripts/verify-rhea-723-auth.mjs
+```
