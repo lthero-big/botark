@@ -124,6 +124,11 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
         <button
           type="button"
           data-testid="sidebar-connect-server-btn"
+          title={
+            connected && activeProfile
+              ? `${activeProfile.displayName} (${activeProfile.hubId}) · ${userLabel ?? '已连接'}`
+              : '连接服务器'
+          }
           onClick={() => openHubOpsDrawer('server')}
           className={cn(
             'press flex min-w-0 flex-1 items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-colors',
@@ -133,7 +138,7 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
           )}
         >
           <span className="grid size-6 shrink-0 place-items-center rounded-lg bg-sunken text-ink-secondary">
-            {connected ? <Wifi className="size-3.5" aria-hidden /> : <WifiOff className="size-3.5" aria-hidden />}
+            {connected ? <Wifi className="size-3.5 text-status-online-ink" aria-hidden /> : <WifiOff className="size-3.5" aria-hidden />}
           </span>
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-1.5">
@@ -151,17 +156,9 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
             </span>
             <span className="mt-0.5 flex items-center gap-1.5 truncate text-[10.5px] text-ink-muted">
               {connected && activeProfile?.hubId ? (
-                <>
-                  <span className="truncate font-mono">{activeProfile.hubId}</span>
-                  {userLabel && (
-                    <>
-                      <span>·</span>
-                      <span className="truncate">{userLabel}</span>
-                    </>
-                  )}
-                </>
+                <span className="truncate">{userLabel ?? '已连接'}</span>
               ) : (
-                <span>未连接</span>
+                <span>仅本机模式</span>
               )}
             </span>
           </span>

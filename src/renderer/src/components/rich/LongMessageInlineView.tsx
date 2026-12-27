@@ -1,5 +1,14 @@
-import { memo, useMemo, useState } from 'react'
 import {
+  memo,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent
+} from 'react'
+import {
+  ArrowUp,
   BookOpen,
   Check,
   ChevronDown,
@@ -14,7 +23,8 @@ import {
   ListTree,
   Maximize2,
   Search,
-  Share2
+  Share2,
+  ShieldAlert
 } from 'lucide-react'
 import {
   DEFAULT_LONG_MESSAGE_POLICY,
@@ -35,6 +45,16 @@ import {
 } from '@/components/chat/MarkdownText'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import {
+  estimateReadingMetrics,
+  readingFontSizeClass,
+  resolveLongMessageAlignment,
+  type LongMessageDisplayResolution,
+  type ReadingFontSize,
+  type ReadingWidth
+} from '@/lib/longMessageReading'
+import { useReadingPrefsStore } from '@/store/readingPrefsStore'
 import { BotIdentityHeader, formatBotIdentityTooltip } from './BotIdentityHeader'
 import { RichMessageCard, type RichMessageCardProps } from './RichMessageCard'
 
@@ -59,12 +79,26 @@ export interface LongMessageInlineViewProps {
   readonly viewport?: 'desktop' | 'mobile'
   readonly policy?: LongMessageDisplayPolicy
   readonly readingStore?: LongMessageReadingStore
+  /**
+   * Optional shared display state resolved via `resolveLongMessageDisplayState`
+   * (e.g. from `useReadingPrefsStore` for unified Local + Hub reading prefs & sensitive shield).
+   */
+  readonly readingDisplayState?: LongMessageDisplayResolution
+  /** Syncs font size / width / alignment / TOC visibility from global `useReadingPrefsStore` when true. */
+  readonly syncGlobalReadingPrefs?: boolean
+  readonly showInlineToc?: boolean
+  readonly suppressWorkspaceImages?: boolean
+  readonly onLinkClick?: (href: string, label: string) => boolean
+  readonly onFileLinkClick?: (path: string, label: string) => void
+  readonly onToggleExpand?: (nextExpanded: boolean) => void
   readonly containsPrivateContent?: boolean
   readonly externalAttachments?: readonly ExternalAttachmentPreview[]
   readonly richEnvelopes?: readonly RichMessageEnvelope[]
   readonly nativeSessionFallback?: NativeWebFallback
   /** Optional prefilled in-message search query (highlights all occurrences per block). */
   readonly initialSearchQuery?: string
+  /** Hide built-in bottom copy/quote/share bar when the parent renders the unified `MessageActionBar`. */
+  readonly hideFooterActions?: boolean
   readonly onOpenCanvas?: (args: {
     readonly messageId: string
     readonly title: string
@@ -79,6 +113,11 @@ export interface LongMessageInlineViewProps {
   readonly onEditOfflineDraft?: RichMessageCardProps['onEditOfflineDraft']
   readonly onRevokeOfflineDraft?: RichMessageCardProps['onRevokeOfflineDraft']
   readonly onContentWidthChange?: (width: 'comfortable' | 'wide') => void
+  readonly onContextMenu?: (e: ReactMouseEvent<HTMLElement>) => void
+  readonly onPointerDown?: (e: ReactPointerEvent<HTMLElement>) => void
+  readonly onPointerMove?: (e: ReactPointerEvent<HTMLElement>) => void
+  readonly onPointerUp?: (e: ReactPointerEvent<HTMLElement>) => void
+  readonly onPointerCancel?: (e: ReactPointerEvent<HTMLElement>) => void
   readonly className?: string
 }
 
@@ -113,13 +152,25 @@ function extractLongDocHeadings(markdown: string, messageId: string): readonly P
   return headings
 }
 
+function toInternalFontSize(size: ReadingFontSize): 'sm' | 'md' | 'lg' {
+  if (size === 'compact') return 'sm'
+  if (size === 'large') return 'lg'
+  return 'md'
+}
+
+function toReadingFontSize(size: 'sm' | 'md' | 'lg'): ReadingFontSize {
+  if (size === 'sm') return 'compact'
+  if (size === 'lg') return 'large'
+  return 'comfortable'
+}
+
 /**
- * AC-8B Long-Message Inline Reader + Rich Interactive Coexistence View:
- * - Reuses the safe full-featured `MarkdownText` renderer (bold, italic, inline code,
- *   horizontal rules, nested/task lists, tables, blockquotes, fenced code blocks, safe links).
- * - Defaults to full inline expansion in the chat stream; Canvas stays optional, never forced.
- * - Keeps DM/Group headers restrained: internal user ID, provider slug, workspace mode,
- *   and Hub URL live in Bot/Conversation Inspector or on-demand tooltip, never repeated on every card.
+ * Canonical Unified Long-Message Inline Reader (shared across Local `MessageBubble`
+ * and Hub `LunaChatPane`):
+ * - Reuses the safe full-featured `MarkdownText` renderer.
+ * - Defaults to full inline expansion & left-alignment with standard Bot bubbles;
+ *   respects global/conversation reading preferences, sensitive credential guard,
+ *   TOC, in-message search, and optional Canvas.
  */
 export const LongMessageInlineView = memo(function LongMessageInlineView(
   props: LongMessageInlineViewProps
@@ -140,11 +191,19 @@ function LongMessageInlineViewInner({
   viewport = 'desktop',
   policy,
   readingStore,
+  readingDisplayState,
+  syncGlobalReadingPrefs = false,
+  showInlineToc,
+  suppressWorkspaceImages = false,
+  onLinkClick,
+  onFileLinkClick,
+  onToggleExpand,
   containsPrivateContent = false,
   externalAttachments,
   richEnvelopes,
   nativeSessionFallback,
   initialSearchQuery = '',
+  hideFooterActions = false,
   onOpenCanvas,
   onInspectRoute,
   onCopy,
@@ -155,9 +214,16 @@ function LongMessageInlineViewInner({
   onEditOfflineDraft,
   onRevokeOfflineDraft,
   onContentWidthChange,
+  onContextMenu,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+  onPointerCancel,
   className
 }: LongMessageInlineViewProps) {
+  useDesktopLocale()
   const isMobile = viewport === 'mobile'
+  const globalReadingPrefs = useReadingPrefsStore((s) => s.global)
   const effectivePolicy =
     policy ??
     readingStore?.getEffectivePolicy(route, conversationId) ??
@@ -171,43 +237,89 @@ function LongMessageInlineViewInner({
   const [privateRevealed, setPrivateRevealed] = useState<boolean>(
     Boolean(persisted?.privateRevealed)
   )
-  const [fontSize, setFontSize] = useState<'sm' | 'md' | 'lg'>(effectivePolicy.fontSize)
-  const [contentWidth, setContentWidth] = useState<'comfortable' | 'wide'>(
-    effectivePolicy.contentWidth
-  )
+  const [localFontSizeOverride, setLocalFontSizeOverride] = useState<'sm' | 'md' | 'lg' | null>(null)
+  const [localWidthOverride, setLocalWidthOverride] = useState<'comfortable' | 'wide' | null>(null)
   const [searchOpen, setSearchOpen] = useState(Boolean(initialSearchQuery))
   const [searchQuery, setSearchQuery] = useState(initialSearchQuery)
   const [tocOpen, setTocOpen] = useState(false)
   const [copiedAll, setCopiedAll] = useState(false)
   const [approvedMediaIds, setApprovedMediaIds] = useState<ReadonlySet<string>>(new Set())
+  const articleRef = useRef<HTMLElement>(null)
 
-  const expansion = resolveInlineExpansion({
+  const baseExpansion = resolveInlineExpansion({
     textLength: markdown.length,
     policy: effectivePolicy,
     manualExpanded,
     isStreaming
   })
 
+  const isExpanded = readingDisplayState ? readingDisplayState.expanded : baseExpansion.isExpanded
+  const canToggleCollapse = readingDisplayState
+    ? readingDisplayState.canCollapse
+    : baseExpansion.canToggleCollapse
+  const effectiveReason = readingDisplayState
+    ? readingDisplayState.reason
+    : isExpanded
+      ? 'default_inline'
+      : 'global_auto_collapse'
+  const effectiveAlignment = readingDisplayState
+    ? readingDisplayState.effectiveAlignment
+    : syncGlobalReadingPrefs
+      ? resolveLongMessageAlignment(globalReadingPrefs.longMessageAlignment)
+      : 'left'
+  const sensitiveReasons = readingDisplayState?.sensitiveReasons ?? []
+  const isSensitiveShieldActive =
+    effectiveReason === 'sensitive_guard' && !isExpanded
+
+  const baselineFontSize: 'sm' | 'md' | 'lg' = readingDisplayState
+    ? toInternalFontSize(readingDisplayState.effectiveFontSize)
+    : syncGlobalReadingPrefs
+      ? toInternalFontSize(globalReadingPrefs.fontSize)
+      : effectivePolicy.fontSize
+  const fontSize = localFontSizeOverride ?? baselineFontSize
+
+  const baselineReadingWidth: ReadingWidth | null = readingDisplayState
+    ? readingDisplayState.effectiveReadingWidth
+    : syncGlobalReadingPrefs
+      ? globalReadingPrefs.readingWidth
+      : null
+  const contentWidth: 'comfortable' | 'wide' =
+    localWidthOverride ??
+    (baselineReadingWidth === 'wide' || baselineReadingWidth === 'full'
+      ? 'wide'
+      : baselineReadingWidth === 'standard'
+        ? 'comfortable'
+        : effectivePolicy.contentWidth)
+
+  const tocAllowed =
+    showInlineToc ?? (readingDisplayState || syncGlobalReadingPrefs ? globalReadingPrefs.showInlineToc : true)
+
   const headings = useMemo(() => extractLongDocHeadings(markdown, messageId), [markdown, messageId])
-  const articleTitle = headings[0]?.text ?? '长文'
+  const metrics = useMemo(() => estimateReadingMetrics(markdown), [markdown])
+  const articleTitle = headings[0]?.text ?? desktopCopy('长文', 'Article')
   const routeKey = buildBotRouteKey(route)
   const routeTooltip = useMemo(
     () => formatBotIdentityTooltip(route, botIdentity),
     [route, botIdentity]
   )
 
-  const fontSizeCls =
-    fontSize === 'sm'
-      ? 'text-[13px] leading-[1.62]'
-      : fontSize === 'lg'
-        ? 'text-[16px] leading-[1.78]'
-        : 'text-[14.5px] leading-[1.7]'
+  const fontSizeCls = readingFontSizeClass(toReadingFontSize(fontSize))
 
   const widthCls = isMobile
     ? 'max-w-full'
-    : contentWidth === 'wide'
-      ? 'max-w-[920px]'
-      : 'max-w-[720px]'
+    : localWidthOverride
+      ? localWidthOverride === 'wide'
+        ? 'max-w-[920px]'
+        : 'max-w-[720px]'
+      : baselineReadingWidth === 'wide'
+        ? 'max-w-[960px]'
+        : baselineReadingWidth === 'full'
+          ? 'max-w-none'
+          : baselineReadingWidth === 'standard'
+            ? 'max-w-[720px]'
+            : contentWidth === 'wide'
+              ? 'max-w-[920px]'
+              : 'max-w-[720px]'
 
   const controlPillCls = cn(
     'inline-flex items-center gap-1 rounded-full border border-line bg-main text-[11px] text-ink-secondary hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40',
@@ -215,15 +327,23 @@ function LongMessageInlineViewInner({
   )
 
   const toggleExpand = () => {
-    const next = !expansion.isExpanded
-    setManualExpanded(next)
-    readingStore?.setManualExpanded(route, conversationId, messageId, next)
+    const next = !isExpanded
+    if (onToggleExpand) {
+      onToggleExpand(next)
+    } else {
+      setManualExpanded(next)
+      readingStore?.setManualExpanded(route, conversationId, messageId, next)
+    }
   }
 
   const selectAnchor = (anchorId: string) => {
     setActiveAnchor(anchorId)
     readingStore?.saveScrollAnchor(route, conversationId, messageId, { scrollAnchorId: anchorId })
   }
+
+  const scrollToArticleTop = useCallback(() => {
+    articleRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  }, [])
 
   const togglePrivateReveal = () => {
     const next = !privateRevealed
@@ -245,20 +365,30 @@ function LongMessageInlineViewInner({
 
   return (
     <article
+      ref={articleRef}
       data-long-message-inline={messageId}
+      data-long-message-state={isExpanded ? 'expanded' : 'collapsed'}
+      data-long-message-reason={effectiveReason}
+      data-long-message-alignment={effectiveAlignment}
       data-route-key={routeKey}
-      data-expanded={String(expansion.isExpanded)}
+      data-expanded={String(isExpanded)}
       data-viewport={viewport}
       data-content-width={contentWidth}
       data-scroll-anchor={activeAnchor ?? ''}
+      onContextMenu={onContextMenu}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerCancel}
       className={cn(
-        'flex w-full flex-col gap-3 rounded-2xl border border-line bg-surface shadow-soft',
+        'flex w-full min-w-0 flex-col gap-3 rounded-2xl border border-line bg-surface shadow-soft [overflow-anchor:auto]',
         widthCls,
+        effectiveAlignment === 'center' && baselineReadingWidth !== 'full' && 'mx-auto',
         isMobile ? 'p-3' : 'p-4',
         className
       )}
     >
-      {/* Restrained header: Group keeps speaker + tiny platform icon + duplicate-only tag; DM omits repeated identity/Hub/ID noise */}
+      {/* Restrained unified header shared across Local and Hub */}
       <div className="flex flex-col gap-2 border-b border-line/80 pb-2.5">
         {(showFullIdentityHeader || conversationKind === 'group') && (
           <BotIdentityHeader
@@ -272,19 +402,22 @@ function LongMessageInlineViewInner({
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-muted">
           <div className="flex min-w-0 items-center gap-1.5">
             <span
-              className="inline-flex min-w-0 items-center gap-1.5 font-medium text-ink-secondary"
+              className="inline-flex min-w-0 items-center gap-1.5 font-medium text-ink"
               title={routeTooltip}
             >
               <BookOpen className="size-3.5 shrink-0 text-accent-600" aria-hidden />
               <span className="truncate">{articleTitle}</span>
             </span>
             <span className="shrink-0 tabular-nums text-[11px] text-ink-faint">
-              {markdown.length} 字
+              {desktopCopy('{0} 字 · 约 {1} 分钟', '{0} chars · ~{1} min', [
+                markdown.length,
+                metrics.readingMinutes
+              ])}
             </span>
             {onInspectRoute && (
               <button
                 type="button"
-                aria-label="查看 Bot 与会话详情"
+                aria-label={desktopCopy('查看 Bot 与会话详情', 'Inspect bot & conversation details')}
                 title={routeTooltip}
                 onClick={onInspectRoute}
                 className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-ink-faint hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
@@ -297,13 +430,13 @@ function LongMessageInlineViewInner({
                 data-streaming-badge
                 className="shrink-0 rounded-full bg-accent-50 px-2 py-0.5 text-[10.5px] font-medium text-accent-700"
               >
-                生成中…
+                {desktopCopy('生成中…', 'Streaming…')}
               </span>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1">
-            {headings.length >= 2 && (
+            {isExpanded && tocAllowed && headings.length >= 2 && (
               <button
                 type="button"
                 aria-expanded={tocOpen}
@@ -311,7 +444,7 @@ function LongMessageInlineViewInner({
                 className={controlPillCls}
               >
                 <ListTree className="size-3" aria-hidden />
-                目录 ({headings.length})
+                {desktopCopy('目录 ({0})', 'Contents ({0})', [headings.length])}
               </button>
             )}
             <button
@@ -321,15 +454,18 @@ function LongMessageInlineViewInner({
               className={controlPillCls}
             >
               <Search className="size-3" aria-hidden />
-              搜索
+              {desktopCopy('搜索', 'Search')}
             </button>
             <button
               type="button"
               onClick={() =>
-                setFontSize((prev) => (prev === 'sm' ? 'md' : prev === 'md' ? 'lg' : 'sm'))
+                setLocalFontSizeOverride((prev) => {
+                  const cur = prev ?? baselineFontSize
+                  return cur === 'sm' ? 'md' : cur === 'md' ? 'lg' : 'sm'
+                })
               }
               className={controlPillCls}
-              title="切换字号"
+              title={desktopCopy('切换字号', 'Cycle font size')}
             >
               A {fontSize.toUpperCase()}
             </button>
@@ -337,35 +473,34 @@ function LongMessageInlineViewInner({
               <button
                 type="button"
                 data-toggle-width
-                onClick={() =>
-                  setContentWidth((prev) => {
-                    const next = prev === 'comfortable' ? 'wide' : 'comfortable'
-                    onContentWidthChange?.(next)
-                    return next
-                  })
-                }
+                onClick={() => {
+                  const next = contentWidth === 'wide' ? 'comfortable' : 'wide'
+                  setLocalWidthOverride(next)
+                  onContentWidthChange?.(next)
+                }}
                 className={controlPillCls}
               >
-                {contentWidth === 'wide' ? '标准宽度' : '宽幅阅读'}
+                {contentWidth === 'wide' ? desktopCopy('标准宽度', 'Standard width') : desktopCopy('宽幅阅读', 'Wide')}
               </button>
             )}
-            {expansion.canToggleCollapse && (
+            {canToggleCollapse && (
               <button
                 type="button"
                 data-toggle-collapse
-                aria-expanded={expansion.isExpanded}
+                data-action="toggle-long-message"
+                aria-expanded={isExpanded}
                 onClick={toggleExpand}
                 className={cn(controlPillCls, 'font-medium')}
               >
-                {expansion.isExpanded ? (
+                {isExpanded ? (
                   <>
                     <ChevronUp className="size-3" aria-hidden />
-                    收起
+                    {desktopCopy('收起', 'Collapse')}
                   </>
                 ) : (
                   <>
                     <ChevronDown className="size-3" aria-hidden />
-                    展开
+                    {desktopCopy('展开', 'Expand')}
                   </>
                 )}
               </button>
@@ -374,6 +509,7 @@ function LongMessageInlineViewInner({
               <button
                 type="button"
                 data-optional-canvas-btn
+                data-action="open-optional-canvas"
                 onClick={() => onOpenCanvas({ messageId, title: articleTitle, markdown })}
                 className={cn(
                   controlPillCls,
@@ -381,7 +517,7 @@ function LongMessageInlineViewInner({
                 )}
               >
                 <Maximize2 className="size-3" aria-hidden />
-                在 Canvas 查看
+                {desktopCopy('在 Canvas 查看', 'Open in Canvas')}
               </button>
             )}
           </div>
@@ -393,21 +529,23 @@ function LongMessageInlineViewInner({
             <Search className="size-3.5 text-ink-muted" aria-hidden />
             <input
               type="search"
-              aria-label="在消息内搜索"
+              aria-label={desktopCopy('在消息内搜索', 'Search inside message')}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索当前长文关键词…"
+              placeholder={desktopCopy('搜索当前长文关键词…', 'Search within this long message…')}
               className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none"
             />
             {searchQuery.trim() && (
-              <span className="shrink-0 text-[11px] text-ink-muted">{searchMatches} 处匹配</span>
+              <span className="shrink-0 text-[11px] text-ink-muted">
+                {desktopCopy('{0} 处匹配', '{0} matches', [searchMatches])}
+              </span>
             )}
           </div>
         )}
 
         {/* Optional inline TOC with persisted scroll anchors */}
-        {tocOpen && headings.length >= 2 && (
-          <nav aria-label="文章目录" className="rounded-xl bg-sunken/60 p-2.5 text-[12px]">
+        {isExpanded && tocAllowed && tocOpen && headings.length >= 2 && (
+          <nav aria-label={desktopCopy('文章目录', 'Article table of contents')} className="rounded-xl bg-sunken/60 p-2.5 text-[12px]">
             <ul className="flex flex-col gap-1">
               {headings.map((h) => (
                 <li key={h.id} style={{ paddingLeft: `${(h.level - 1) * 12}px` }}>
@@ -428,30 +566,70 @@ function LongMessageInlineViewInner({
         )}
       </div>
 
-      {/* Privacy shield: never expand private/sensitive content uncontrolled */}
-      {containsPrivateContent && !privateRevealed ? (
+      {/* Security Gate 1: Sensitive Credential Guard (never auto-expands without explicit confirmation) */}
+      {isSensitiveShieldActive ? (
+        <div
+          data-sensitive-guard="true"
+          className="flex flex-col gap-3 rounded-xl border border-status-attention/35 bg-status-attention/8 px-4 py-3.5 text-[13px] text-ink"
+        >
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="mt-0.5 size-4 shrink-0 text-status-attention-ink" aria-hidden />
+            <div className="min-w-0 flex-1">
+              <p className="font-medium text-ink">
+                {desktopCopy(
+                  '检测到疑似敏感凭据或隐私密钥，已默认保护折叠',
+                  'Possible credentials or private secrets detected — collapsed for safety'
+                )}
+              </p>
+              <p className="mt-0.5 text-[12px] text-ink-secondary">
+                {desktopCopy(
+                  '为避免私密内容在聊天流中无控制展开，需由你手动确认后显示全文（共 {0} 字）。',
+                  'To prevent uncontrolled exposure in the transcript, confirm before expanding ({0} chars).',
+                  [markdown.length]
+                )}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-action="confirm-sensitive-expand"
+              onClick={toggleExpand}
+              className="rounded-full border border-line-strong bg-main px-3 py-1 text-[12px] font-medium text-ink hover:bg-hover"
+            >
+              {desktopCopy('确认展开查看', 'Confirm & expand')}
+            </button>
+          </div>
+        </div>
+      ) : containsPrivateContent && !privateRevealed ? (
+        /* Security Gate 2: Explicit Hub privacy shield */
         <div
           data-privacy-shield
           className="flex flex-col items-start gap-2 rounded-xl border border-status-attention/35 bg-status-attention/8 p-3 text-[12.5px] text-status-attention-ink"
         >
           <div className="flex items-center gap-1.5 font-medium">
             <EyeOff className="size-4" aria-hidden />
-            <span>该消息包含受控隐私/敏感信息，默认已遮罩</span>
+            <span>{desktopCopy('该消息包含受控隐私/敏感信息，默认已遮罩', 'Contains private content — masked by default')}</span>
           </div>
           <Button size="sm" variant="secondary" onClick={togglePrivateReveal}>
             <Eye className="size-3.5" aria-hidden />
-            手动确认展开隐私内容
+            {desktopCopy('手动确认展开隐私内容', 'Confirm & reveal')}
           </Button>
         </div>
-      ) : !expansion.isExpanded ? (
+      ) : !isExpanded ? (
         <div
           data-collapsed-preview
           className="flex flex-col gap-2 rounded-xl bg-sunken/50 p-3 text-[13px] text-ink-secondary"
         >
           <p className="line-clamp-3">{stripInlineMarkdownSyntax(markdown.slice(0, 260))}…</p>
           <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="primary" onClick={toggleExpand}>
-              展开全部 {markdown.length} 字
+            <Button
+              size="sm"
+              variant="primary"
+              data-action="expand-long-message"
+              onClick={toggleExpand}
+            >
+              {desktopCopy('展开完整长文（共 {0} 字）', 'Expand full text ({0} chars)', [markdown.length])}
             </Button>
             {onOpenCanvas && (
               <Button
@@ -459,28 +637,87 @@ function LongMessageInlineViewInner({
                 variant="secondary"
                 onClick={() => onOpenCanvas({ messageId, title: articleTitle, markdown })}
               >
-                在 Canvas 查看
+                {desktopCopy('在 Canvas 查看', 'Open in Canvas')}
               </Button>
             )}
           </div>
         </div>
       ) : (
-        <div data-full-inline-body className={cn('text-ink', fontSizeCls)}>
-          <MarkdownText
-            text={markdown}
-            searchQuery={searchQuery}
-            headingAnchorStyle="sequential"
-            headingIdPrefix={messageId}
-            onHeadingClick={selectAnchor}
-            isSafeUrl={(url) => isSafeActionUrl(url, route.providerId)}
-            onCopyCode={onCopy}
-          />
-        </div>
+        <>
+          {sensitiveReasons.length > 0 && (
+            <div
+              data-sensitive-warning="expanded"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-attention/25 bg-status-attention/8 px-3 py-1.5 text-[11.5px] text-status-attention-ink"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <ShieldAlert className="size-3.5 shrink-0" aria-hidden />
+                {desktopCopy('此长文包含疑似敏感凭据片段，请注意屏幕隐私', 'Contains sensitive credential patterns — review privately')}
+              </span>
+              <button
+                type="button"
+                onClick={toggleExpand}
+                className="font-medium underline underline-offset-2 hover:opacity-80"
+              >
+                {desktopCopy('重新折叠保护', 'Re-collapse')}
+              </button>
+            </div>
+          )}
+
+          <div data-full-inline-body className={cn('text-ink', fontSizeCls)}>
+            <MarkdownText
+              text={markdown}
+              searchQuery={searchQuery}
+              headingAnchorStyle="sequential"
+              headingIdPrefix={messageId}
+              onHeadingClick={selectAnchor}
+              suppressWorkspaceImages={suppressWorkspaceImages}
+              onLinkClick={onLinkClick}
+              onFileLinkClick={onFileLinkClick}
+              isSafeUrl={onLinkClick ? undefined : (url) => isSafeActionUrl(url, route.providerId)}
+              onCopyCode={onCopy}
+            />
+          </div>
+
+          {markdown.length > 1000 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2 text-[11px] text-ink-muted">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={scrollToArticleTop}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-ink-secondary hover:bg-hover hover:text-ink"
+                >
+                  <ArrowUp className="size-3" aria-hidden />
+                  {desktopCopy('回到篇首', 'Back to top')}
+                </button>
+                {canToggleCollapse && (
+                  <button
+                    type="button"
+                    onClick={toggleExpand}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-ink-secondary hover:bg-hover hover:text-ink"
+                  >
+                    <ChevronUp className="size-3" aria-hidden />
+                    {desktopCopy('收起长文', 'Collapse')}
+                  </button>
+                )}
+              </div>
+              {onOpenCanvas && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCanvas({ messageId, title: articleTitle, markdown })}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-ink-secondary hover:bg-hover hover:text-ink"
+                >
+                  <Maximize2 className="size-3" aria-hidden />
+                  <span>{desktopCopy('在 Canvas 查看', 'Open in Canvas')}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </>
       )}
 
       {/* External attachments: NEVER auto-load unauthorized remote media; render real img/link only once authorized */}
       {externalAttachments && externalAttachments.length > 0 && (
-        <ul className="flex flex-col gap-2" aria-label="外部附件与图片">
+        <ul className="flex flex-col gap-2" aria-label={desktopCopy('外部附件与图片', 'External attachments')}>
           {externalAttachments.map((att) => {
             const safeUrl = isSafeActionUrl(att.url, route.providerId)
             const canRender =
@@ -504,10 +741,10 @@ function LongMessageInlineViewInner({
                       <p className="truncate font-medium text-ink">{att.name}</p>
                       <p className="text-[11px] text-ink-muted">
                         {!safeUrl
-                          ? '已拦截不安全外链协议'
+                          ? desktopCopy('已拦截不安全外链协议', 'Unsafe external protocol blocked')
                           : canRender
-                            ? '已获授权加载'
-                            : '默认不自动加载未授权外部附件/图片'}
+                            ? desktopCopy('已获授权加载', 'Authorized to load')
+                            : desktopCopy('默认不自动加载未授权外部附件/图片', 'Unauthorized remote media blocked by default')}
                         {att.sizeLabel ? ` · ${att.sizeLabel}` : ''}
                       </p>
                     </div>
@@ -520,7 +757,7 @@ function LongMessageInlineViewInner({
                         setApprovedMediaIds((prev) => new Set([...prev, att.id]))
                       }
                     >
-                      手动加载
+                      {desktopCopy('手动加载', 'Load manually')}
                     </Button>
                   )}
                   {canRender && att.kind === 'file' && (
@@ -532,7 +769,7 @@ function LongMessageInlineViewInner({
                       className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line-strong bg-main px-2.5 py-1 text-[11.5px] font-medium text-accent-600 hover:bg-hover"
                     >
                       <ExternalLink className="size-3" aria-hidden />
-                      打开安全附件
+                      {desktopCopy('打开安全附件', 'Open safe attachment')}
                     </a>
                   )}
                 </div>
@@ -570,51 +807,59 @@ function LongMessageInlineViewInner({
         </div>
       )}
 
-      {/* Footer action strip: Copy / Quote / Share / Optional Native Web */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/80 pt-2 text-[11.5px] text-ink-muted">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              onCopy?.(markdown)
-              setCopiedAll(true)
-            }}
-            className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
-          >
-            {copiedAll ? <Check className="size-3 text-status-online" /> : <Copy className="size-3" />}
-            <span>{copiedAll ? '已复制' : '复制'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onQuote?.(markdown.slice(0, 140))}
-            className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
-          >
-            <CornerDownRight className="size-3" />
-            <span>引用</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onShare?.(messageId)}
-            className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
-          >
-            <Share2 className="size-3" />
-            <span>分享</span>
-          </button>
-        </div>
+      {/* Optional Footer action strip (shown standalone; parent may hide when using unified MessageActionBar) */}
+      {!hideFooterActions && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/80 pt-2 text-[11.5px] text-ink-muted">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onCopy && (
+              <button
+                type="button"
+                onClick={() => {
+                  onCopy(markdown)
+                  setCopiedAll(true)
+                }}
+                className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
+              >
+                {copiedAll ? <Check className="size-3 text-status-online" /> : <Copy className="size-3" />}
+                <span>{copiedAll ? desktopCopy('已复制', 'Copied') : desktopCopy('复制', 'Copy')}</span>
+              </button>
+            )}
+            {onQuote && (
+              <button
+                type="button"
+                onClick={() => onQuote(markdown.slice(0, 140))}
+                className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
+              >
+                <CornerDownRight className="size-3" />
+                <span>{desktopCopy('引用', 'Quote')}</span>
+              </button>
+            )}
+            {onShare && (
+              <button
+                type="button"
+                onClick={() => onShare(messageId)}
+                className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
+              >
+                <Share2 className="size-3" />
+                <span>{desktopCopy('分享', 'Share')}</span>
+              </button>
+            )}
+          </div>
 
-        {nativeSessionFallback &&
-          onOpenNativeSession &&
-          isSafeActionUrl(nativeSessionFallback.url, route.providerId) && (
-          <button
-            type="button"
-            onClick={() => onOpenNativeSession(nativeSessionFallback)}
-            className="inline-flex min-h-[28px] items-center gap-1 rounded-full border border-line bg-main px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
-          >
-            <ExternalLink className="size-3 text-accent-600" aria-hidden />
-            <span>{nativeSessionFallback.label}</span>
-          </button>
-        )}
-      </div>
+          {nativeSessionFallback &&
+            onOpenNativeSession &&
+            isSafeActionUrl(nativeSessionFallback.url, route.providerId) && (
+            <button
+              type="button"
+              onClick={() => onOpenNativeSession(nativeSessionFallback)}
+              className="inline-flex min-h-[28px] items-center gap-1 rounded-full border border-line bg-main px-2.5 py-1 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
+            >
+              <ExternalLink className="size-3 text-accent-600" aria-hidden />
+              <span>{nativeSessionFallback.label}</span>
+            </button>
+          )}
+        </div>
+      )}
     </article>
   )
 }

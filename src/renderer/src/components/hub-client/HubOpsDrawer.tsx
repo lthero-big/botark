@@ -134,7 +134,12 @@ export function HubOpsDrawer() {
               variant="secondary"
               onClick={() => {
                 closeHubOpsDrawer()
-                setSettingsOpen(true, 'server-connection')
+                setSettingsOpen(
+                  true,
+                  activeTab === 'directory' || showAdminPanel
+                    ? 'directory-collab'
+                    : 'server-connection'
+                )
               }}
             >
               <ShieldCheck className="size-3.5" aria-hidden />

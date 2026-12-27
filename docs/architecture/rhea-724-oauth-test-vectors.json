@@ -1,0 +1,989 @@
+{
+  "schemaVersion": "rhea-724-oauth-test-vectors/v1",
+  "contractId": "rhea-724-oauth-engine-contract/v1",
+  "contractDoc": "docs/architecture/rhea-724-oauth-engine-contract.md",
+  "alignedIssues": [
+    "RHEA-720",
+    "RHEA-721",
+    "RHEA-722",
+    "RHEA-723",
+    "RHEA-724",
+    "RHEA-726",
+    "RHEA-727",
+    "RHEA-728",
+    "RHEA-710"
+  ],
+  "referenceNowSec": 1798383600,
+  "referenceNowMs": 1798383600000,
+  "privacyAttestation": {
+    "syntheticOnly": true,
+    "containsRealUserData": false,
+    "containsRealSecrets": false,
+    "containsPrivateKeyMaterial": false,
+    "liveGoogleGitHubTested": false
+  },
+  "canonicalCryptoVectors": {
+    "pkceGoogleS256": {
+      "codeVerifier": "rhea724_synth_google_pkce_verifier_0123456789ABCDEF",
+      "codeChallenge": "DJIEyNak_RGPZcz1_EA8ygIV0evGbQGjdKLiltBnf7o",
+      "codeChallengeMethod": "S256"
+    },
+    "pkceGithubS256": {
+      "codeVerifier": "rhea724_synth_github_pkce_verifier_0123456789ABCDEF",
+      "codeChallenge": "5WASVxPpVwWcoDUf6yR0RaQtQXT25D0Nyd8G5sq2ArI",
+      "codeChallengeMethod": "S256"
+    },
+    "appClientPkceS256": {
+      "appCodeVerifier": "rhea724_synth_app_client_pkce_verifier_9876543210XY",
+      "appCodeChallenge": "hVh8rXtGRV1JMAuWoWOavgD9E61ImTkTu7RAflu3XoA",
+      "wrongAppCodeVerifier": "rhea724_synth_wrong_client_pkce_verifier_0000000000",
+      "wrongAppCodeChallenge": "AKV_ofOvX0b94pbPw3IMe1aEqjHAHjfMbkPl1py3WHo"
+    },
+    "hashes": {
+      "state": "synth_state_google_rhea724_7f9a3c1e8b2d4f6a",
+      "stateHash": "92828061713dc5249bd5d4d18f1c44a1eae4a047f0fe56dd75807bb2b2fa029e",
+      "nonce": "synth_nonce_google_rhea724_9d4e2a7c5b1f8e3a",
+      "nonceHash": "128ec7758afd2b88bb702d5e82be9d323dbe5246dc28040bf28d1e6385e94a52",
+      "browserCookie": "synth_flow_cookie_rhea724_4c8b1e6f2a9d3c7e",
+      "browserBindingHash": "151a5b8edef92fb48fa739780e41c332834c30932ff203ab34bafcda7821860f",
+      "otherBrowserCookie": "synth_flow_cookie_other_browser_aaaaaaaaaa",
+      "otherBrowserBindingHash": "bd2a77730c3692ca46f38cff15aada36d9ef1b060c63a9aad0fa676f018b70ef",
+      "exchangeCode": "synth_exch_rhea724_1a2b3c4d5e6f708192a3b4c5",
+      "exchangeCodeHash": "fc975a5da764b3895c7812ab1308713eedfd433654642d37d7f250080d2eb739",
+      "linkCode": "synth_link_rhea724_9f8e7d6c5b4a39281706f5e4",
+      "linkCodeHash": "c2f41e44743f7106b1cb468cdc31647dcfd707efb33dd6235ee403c0d9e3c5e5"
+    },
+    "forbiddenQueryParamsFromSecurityRs": [
+      "token",
+      "access_token",
+      "auth",
+      "bearer",
+      "secret",
+      "api_key",
+      "ticket",
+      "ws_ticket"
+    ],
+    "allowedOAuthQueryParams": [
+      "code",
+      "state",
+      "exchange_code",
+      "app_state",
+      "mode",
+      "purpose",
+      "invite",
+      "returnTo",
+      "link_code",
+      "auth_error",
+      "link_error",
+      "linked"
+    ]
+  },
+  "publicOriginValidationVectors": [
+    {
+      "id": "ORIGIN-OK-01",
+      "value": "https://bots.example.test",
+      "allowLoopbackHttp": false,
+      "expectValid": true
+    },
+    {
+      "id": "ORIGIN-OK-02",
+      "value": "https://bots.example.test:8443",
+      "allowLoopbackHttp": false,
+      "expectValid": true
+    },
+    {
+      "id": "ORIGIN-OK-03",
+      "value": "http://127.0.0.1:18852",
+      "allowLoopbackHttp": true,
+      "expectValid": true
+    },
+    {
+      "id": "ORIGIN-BAD-01",
+      "value": "http://bots.example.test",
+      "allowLoopbackHttp": false,
+      "expectValid": false,
+      "reason": "non_https_public"
+    },
+    {
+      "id": "ORIGIN-BAD-02",
+      "value": "http://127.0.0.1:18852",
+      "allowLoopbackHttp": false,
+      "expectValid": false,
+      "reason": "http_disallowed_when_public"
+    },
+    {
+      "id": "ORIGIN-BAD-03",
+      "value": "https://*.example.test",
+      "allowLoopbackHttp": false,
+      "expectValid": false,
+      "reason": "wildcard_forbidden"
+    },
+    {
+      "id": "ORIGIN-BAD-04",
+      "value": "https://bots.example.test/subpath",
+      "allowLoopbackHttp": false,
+      "expectValid": false,
+      "reason": "path_forbidden"
+    },
+    {
+      "id": "ORIGIN-BAD-05",
+      "value": "https://bots.example.test?a=1",
+      "allowLoopbackHttp": false,
+      "expectValid": false,
+      "reason": "query_forbidden"
+    },
+    {
+      "id": "ORIGIN-BAD-06",
+      "value": "https://bots.example.test#frag",
+      "allowLoopbackHttp": false,
+      "expectValid": false,
+      "reason": "fragment_forbidden"
+    },
+    {
+      "id": "ORIGIN-BAD-07",
+      "value": "https://user:pass@bots.example.test",
+      "allowLoopbackHttp": false,
+      "expectValid": false,
+      "reason": "userinfo_forbidden"
+    },
+    {
+      "id": "ORIGIN-BAD-08",
+      "value": "",
+      "allowLoopbackHttp": true,
+      "expectValid": false,
+      "reason": "empty_origin"
+    }
+  ],
+  "redirectUriValidationVectors": [
+    {
+      "id": "REDIR-OK-WEB",
+      "clientKind": "web",
+      "provider": "google",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "https://bots.example.test/api/hub/v1/auth/oauth/google/callback",
+      "returnTo": "/settings/security",
+      "expectValid": true
+    },
+    {
+      "id": "REDIR-OK-DESKTOP-RFC8252",
+      "clientKind": "desktop",
+      "provider": "github",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "http://127.0.0.1:49152/botark-oauth/callback",
+      "expectValid": true
+    },
+    {
+      "id": "REDIR-OK-IOS",
+      "clientKind": "ios",
+      "provider": "google",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "botark://auth/callback",
+      "expectValid": true
+    },
+    {
+      "id": "REDIR-OK-ANDROID",
+      "clientKind": "android",
+      "provider": "github",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "botark://auth/callback",
+      "expectValid": true
+    },
+    {
+      "id": "REDIR-BAD-OPEN-HTTPS",
+      "vectorRef": "NV-AUTH-14",
+      "clientKind": "web",
+      "provider": "google",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "https://evil.example.test/callback",
+      "expectValid": false,
+      "expectedErrorCode": "OAUTH_REDIRECT_INVALID"
+    },
+    {
+      "id": "REDIR-BAD-WEB-RETURNTO-PROTOCOL-RELATIVE",
+      "vectorRef": "NV-AUTH-14",
+      "clientKind": "web",
+      "provider": "google",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "https://bots.example.test/api/hub/v1/auth/oauth/google/callback",
+      "returnTo": "//evil.example.test/phish",
+      "expectValid": false,
+      "expectedErrorCode": "OAUTH_REDIRECT_INVALID"
+    },
+    {
+      "id": "REDIR-BAD-WEB-RETURNTO-BACKSLASH",
+      "vectorRef": "NV-AUTH-14",
+      "clientKind": "web",
+      "provider": "google",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "https://bots.example.test/api/hub/v1/auth/oauth/google/callback",
+      "returnTo": "/\\evil.example.test",
+      "expectValid": false,
+      "expectedErrorCode": "OAUTH_REDIRECT_INVALID"
+    },
+    {
+      "id": "REDIR-BAD-DESKTOP-NON-LOOPBACK",
+      "vectorRef": "NV-AUTH-14",
+      "clientKind": "desktop",
+      "provider": "google",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "http://127.0.0.1.evil.example.test:49152/botark-oauth/callback",
+      "expectValid": false,
+      "expectedErrorCode": "OAUTH_REDIRECT_INVALID"
+    },
+    {
+      "id": "REDIR-BAD-DESKTOP-PRIVILEGED-PORT",
+      "vectorRef": "NV-AUTH-14",
+      "clientKind": "desktop",
+      "provider": "google",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "http://127.0.0.1:80/botark-oauth/callback",
+      "expectValid": false,
+      "expectedErrorCode": "OAUTH_REDIRECT_INVALID"
+    },
+    {
+      "id": "REDIR-BAD-DESKTOP-WRONG-PATH",
+      "vectorRef": "NV-AUTH-14",
+      "clientKind": "desktop",
+      "provider": "google",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "http://127.0.0.1:49152/wrong/path",
+      "expectValid": false,
+      "expectedErrorCode": "OAUTH_REDIRECT_INVALID"
+    },
+    {
+      "id": "REDIR-BAD-DESKTOP-USERINFO",
+      "vectorRef": "NV-AUTH-14",
+      "clientKind": "desktop",
+      "provider": "google",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "http://attacker@127.0.0.1:49152/botark-oauth/callback",
+      "expectValid": false,
+      "expectedErrorCode": "OAUTH_REDIRECT_INVALID"
+    },
+    {
+      "id": "REDIR-BAD-MOBILE-EVIL-HOST",
+      "vectorRef": "NV-AUTH-14",
+      "clientKind": "ios",
+      "provider": "google",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "botark://evil/callback",
+      "expectValid": false,
+      "expectedErrorCode": "OAUTH_REDIRECT_INVALID"
+    },
+    {
+      "id": "REDIR-BAD-JAVASCRIPT-SCHEME",
+      "vectorRef": "NV-AUTH-14",
+      "clientKind": "android",
+      "provider": "github",
+      "publicOrigin": "https://bots.example.test",
+      "redirectUri": "javascript:alert(1)",
+      "expectValid": false,
+      "expectedErrorCode": "OAUTH_REDIRECT_INVALID"
+    }
+  ],
+  "decisionStateMachineVectors": [
+    {
+      "id": "NV-AUTH-03",
+      "title": "Empty DB + OAuth enabled must never bootstrap first admin",
+      "dbState": {
+        "users": [],
+        "oauthIdentities": [],
+        "invites": [],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "login",
+        "provider": "google",
+        "inviteId": null
+      },
+      "verifiedIdentity": {
+        "provider": "google",
+        "subject": "109876543210987654321",
+        "email": "first.attacker@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "INVITATION_REQUIRED",
+        "auditAction": "oauth.login_denied",
+        "usersCreated": 0,
+        "identitiesCreated": 0,
+        "sessionIssued": false
+      }
+    },
+    {
+      "id": "NV-AUTH-08",
+      "title": "Default-off OAuth rejects all /auth/oauth/* with 404 OAUTH_DISABLED",
+      "config": {
+        "oauthEnabled": false,
+        "googleEnabled": false,
+        "githubEnabled": false
+      },
+      "endpointsTested": [
+        "GET /api/hub/v1/auth/oauth/google/start",
+        "GET /api/hub/v1/auth/oauth/github/start",
+        "GET /api/hub/v1/auth/oauth/google/callback",
+        "POST /api/hub/v1/auth/oauth/google/link/start",
+        "POST /api/hub/v1/auth/oauth/exchange",
+        "DELETE /api/hub/v1/auth/oauth/google"
+      ],
+      "expected": {
+        "httpStatus": 404,
+        "errorCode": "OAUTH_DISABLED",
+        "healthOAuthProviders": [],
+        "methodsOAuthProviders": []
+      }
+    },
+    {
+      "id": "NV-AUTH-09",
+      "title": "Unknown Google/GitHub user without invite is rejected with zero side effects",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_admin_1",
+            "accountId": "acct_admin_1",
+            "tenantId": "default",
+            "role": "admin",
+            "status": "active",
+            "email": "admin@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          }
+        ],
+        "oauthIdentities": [],
+        "invites": [],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "login",
+        "provider": "github",
+        "inviteId": null
+      },
+      "verifiedIdentity": {
+        "provider": "github",
+        "subject": "555000111",
+        "email": "stranger@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "INVITATION_REQUIRED",
+        "auditAction": "oauth.login_denied",
+        "usersCreated": 0,
+        "identitiesCreated": 0,
+        "sessionIssued": false
+      }
+    },
+    {
+      "id": "NV-AUTH-10",
+      "title": "Tampered / missing-cookie / cross-browser / replayed state is rejected",
+      "subcases": [
+        {
+          "case": "tampered_state",
+          "expectedErrorCode": "OAUTH_STATE_INVALID"
+        },
+        {
+          "case": "missing_flow_cookie",
+          "expectedErrorCode": "OAUTH_STATE_INVALID"
+        },
+        {
+          "case": "cross_browser_cookie_mismatch",
+          "expectedErrorCode": "OAUTH_STATE_INVALID"
+        },
+        {
+          "case": "replayed_consumed_state",
+          "expectedErrorCode": "OAUTH_STATE_INVALID"
+        },
+        {
+          "case": "expired_flow_ttl_over_600s",
+          "expectedErrorCode": "OAUTH_STATE_INVALID"
+        },
+        {
+          "case": "provider_mismatch_google_vs_github",
+          "expectedErrorCode": "OAUTH_STATE_INVALID"
+        }
+      ]
+    },
+    {
+      "id": "NV-AUTH-11",
+      "title": "PKCE code_verifier mismatch (upstream & app exchange) and 302 redirect trap rejected",
+      "subcases": [
+        {
+          "case": "upstream_pkce_verifier_rejected",
+          "expectedErrorCode": "OAUTH_PROVIDER_ERROR"
+        },
+        {
+          "case": "upstream_token_302_redirect_blocked",
+          "expectedErrorCode": "OAUTH_PROVIDER_ERROR"
+        },
+        {
+          "case": "exchange_wrong_app_code_verifier",
+          "expectedErrorCode": "OAUTH_PKCE_MISMATCH"
+        },
+        {
+          "case": "exchange_replayed_code",
+          "expectedErrorCode": "OAUTH_STATE_INVALID"
+        },
+        {
+          "case": "exchange_expired_code",
+          "expectedErrorCode": "OAUTH_STATE_INVALID"
+        }
+      ]
+    },
+    {
+      "id": "NV-AUTH-15a",
+      "title": "Same-email takeover against existing ACTIVE local password user blocked (no invite)",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_admin_1",
+            "accountId": "acct_admin_1",
+            "tenantId": "default",
+            "role": "admin",
+            "status": "active",
+            "email": "admin@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          },
+          {
+            "userId": "usr_alice_1",
+            "accountId": "acct_alice_1",
+            "tenantId": "default",
+            "role": "member",
+            "status": "active",
+            "email": "alice.synth@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          }
+        ],
+        "oauthIdentities": [],
+        "invites": [],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "login",
+        "provider": "google",
+        "inviteId": null
+      },
+      "verifiedIdentity": {
+        "provider": "google",
+        "subject": "109876543210987654321",
+        "email": "alice.synth@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 409,
+        "errorCode": "ACCOUNT_EXISTS_EXPLICIT_LINK_REQUIRED",
+        "auditAction": "oauth.takeover_blocked",
+        "usersCreated": 0,
+        "identitiesCreated": 0,
+        "sessionIssued": false
+      }
+    },
+    {
+      "id": "NV-AUTH-15b",
+      "title": "Same-email takeover against admin-precreated PENDING user blocked EVEN WITH valid invite",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_admin_1",
+            "accountId": "acct_admin_1",
+            "tenantId": "default",
+            "role": "admin",
+            "status": "active",
+            "email": "admin@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          },
+          {
+            "userId": "usr_pending_bob",
+            "accountId": "acct_pending_bob",
+            "tenantId": "default",
+            "role": "member",
+            "status": "pending",
+            "email": "bob.pending@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          }
+        ],
+        "oauthIdentities": [],
+        "invites": [
+          {
+            "inviteId": "inv_valid_1",
+            "tenantId": "default",
+            "role": "member",
+            "targetEmail": "bob.pending@example.test",
+            "maxUses": 1,
+            "uses": 0,
+            "expiresAtMs": 1798387200000,
+            "revokedAtMs": null,
+            "createdBy": "usr_admin_1"
+          }
+        ],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "invite_register",
+        "provider": "google",
+        "inviteId": "inv_valid_1"
+      },
+      "verifiedIdentity": {
+        "provider": "google",
+        "subject": "209876543210987654322",
+        "email": "bob.pending@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 409,
+        "errorCode": "ACCOUNT_EXISTS_EXPLICIT_LINK_REQUIRED",
+        "auditAction": "oauth.takeover_blocked",
+        "inviteConsumed": false,
+        "usersCreated": 0,
+        "identitiesCreated": 0,
+        "sessionIssued": false
+      }
+    },
+    {
+      "id": "NV-AUTH-16a",
+      "title": "Cross-account link hijacking returns 409 IDENTITY_IN_USE",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_alice_1",
+            "accountId": "acct_alice_1",
+            "tenantId": "default",
+            "role": "member",
+            "status": "active",
+            "email": "alice@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          },
+          {
+            "userId": "usr_mallory_1",
+            "accountId": "acct_mallory_1",
+            "tenantId": "default",
+            "role": "member",
+            "status": "active",
+            "email": "mallory@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          }
+        ],
+        "oauthIdentities": [
+          {
+            "tenantId": "default",
+            "userId": "usr_alice_1",
+            "provider": "google",
+            "subject": "109876543210987654321",
+            "email": "alice@example.test"
+          }
+        ],
+        "invites": [],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "link",
+        "provider": "google",
+        "linkUserId": "usr_mallory_1",
+        "linkTokenVersion": 1,
+        "reauthFresh": true
+      },
+      "verifiedIdentity": {
+        "provider": "google",
+        "subject": "109876543210987654321",
+        "email": "alice@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 409,
+        "errorCode": "IDENTITY_IN_USE",
+        "auditAction": "oauth.takeover_blocked",
+        "identitiesCreated": 0
+      }
+    },
+    {
+      "id": "NV-AUTH-16b",
+      "title": "Duplicate provider link on same user returns 409 PROVIDER_ALREADY_LINKED",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_alice_1",
+            "accountId": "acct_alice_1",
+            "tenantId": "default",
+            "role": "member",
+            "status": "active",
+            "email": "alice@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          }
+        ],
+        "oauthIdentities": [
+          {
+            "tenantId": "default",
+            "userId": "usr_alice_1",
+            "provider": "google",
+            "subject": "109876543210987654321",
+            "email": "alice@example.test"
+          }
+        ],
+        "invites": [],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "link",
+        "provider": "google",
+        "linkUserId": "usr_alice_1",
+        "linkTokenVersion": 1,
+        "reauthFresh": true
+      },
+      "verifiedIdentity": {
+        "provider": "google",
+        "subject": "999000999000999",
+        "email": "alice.other@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 409,
+        "errorCode": "PROVIDER_ALREADY_LINKED",
+        "identitiesCreated": 0
+      }
+    },
+    {
+      "id": "NV-AUTH-16c",
+      "title": "Link flow with stale re-auth or bumped token_version rejected",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_alice_1",
+            "accountId": "acct_alice_1",
+            "tenantId": "default",
+            "role": "member",
+            "status": "active",
+            "email": "alice@example.test",
+            "hasPassword": true,
+            "tokenVersion": 2
+          }
+        ],
+        "oauthIdentities": [],
+        "invites": [],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "link",
+        "provider": "github",
+        "linkUserId": "usr_alice_1",
+        "linkTokenVersion": 1,
+        "reauthFresh": true
+      },
+      "verifiedIdentity": {
+        "provider": "github",
+        "subject": "987654321",
+        "email": "alice@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 401,
+        "errorCode": "UNAUTHORIZED",
+        "identitiesCreated": 0
+      }
+    },
+    {
+      "id": "NV-AUTH-17a",
+      "title": "Unlinking last login method on OAuth-only account returns 409 LAST_LOGIN_METHOD",
+      "unlinkScenario": {
+        "hasPassword": false,
+        "linkedProviders": [
+          "google"
+        ],
+        "targetProvider": "google",
+        "reauthFresh": true
+      },
+      "expected": {
+        "httpStatus": 409,
+        "errorCode": "LAST_LOGIN_METHOD",
+        "unlinked": false
+      }
+    },
+    {
+      "id": "NV-AUTH-17b",
+      "title": "Unlinking OAuth succeeds when password exists or >= 2 OAuth providers exist",
+      "unlinkScenario": {
+        "hasPassword": true,
+        "linkedProviders": [
+          "google"
+        ],
+        "targetProvider": "google",
+        "reauthFresh": true
+      },
+      "expected": {
+        "httpStatus": 200,
+        "errorCode": null,
+        "unlinked": true,
+        "auditAction": "oauth.identity_unlinked"
+      }
+    },
+    {
+      "id": "POS-OAUTH-01",
+      "title": "Bound active user logs in via Google/GitHub and receives single-use exchange_code",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_alice_1",
+            "accountId": "acct_alice_1",
+            "tenantId": "default",
+            "role": "member",
+            "status": "active",
+            "email": "alice.synth@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          }
+        ],
+        "oauthIdentities": [
+          {
+            "tenantId": "default",
+            "userId": "usr_alice_1",
+            "provider": "google",
+            "subject": "109876543210987654321",
+            "email": "alice.synth@example.test"
+          }
+        ],
+        "invites": [],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "login",
+        "provider": "google",
+        "inviteId": null
+      },
+      "verifiedIdentity": {
+        "provider": "google",
+        "subject": "109876543210987654321",
+        "email": "alice.synth@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 200,
+        "errorCode": null,
+        "auditAction": "oauth.login_succeeded",
+        "sessionIssued": true,
+        "matchedUserId": "usr_alice_1"
+      }
+    },
+    {
+      "id": "POS-OAUTH-02-DISABLED",
+      "title": "Bound DISABLED user is rejected with 403 USER_DISABLED",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_alice_1",
+            "accountId": "acct_alice_1",
+            "tenantId": "default",
+            "role": "member",
+            "status": "disabled",
+            "email": "alice.synth@example.test",
+            "hasPassword": true,
+            "tokenVersion": 2
+          }
+        ],
+        "oauthIdentities": [
+          {
+            "tenantId": "default",
+            "userId": "usr_alice_1",
+            "provider": "google",
+            "subject": "109876543210987654321",
+            "email": "alice.synth@example.test"
+          }
+        ],
+        "invites": [],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "login",
+        "provider": "google",
+        "inviteId": null
+      },
+      "verifiedIdentity": {
+        "provider": "google",
+        "subject": "109876543210987654321",
+        "email": "alice.synth@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "USER_DISABLED",
+        "auditAction": "oauth.login_denied",
+        "sessionIssued": false
+      }
+    },
+    {
+      "id": "POS-OAUTH-03-INVITE",
+      "title": "Valid invite creates passwordless active user with server-generated IDs & binds OAuth",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_admin_1",
+            "accountId": "acct_admin_1",
+            "tenantId": "default",
+            "role": "admin",
+            "status": "active",
+            "email": "admin@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          }
+        ],
+        "oauthIdentities": [],
+        "invites": [
+          {
+            "inviteId": "inv_valid_carol",
+            "tenantId": "default",
+            "role": "member",
+            "targetEmail": "carol.invited@example.test",
+            "maxUses": 1,
+            "uses": 0,
+            "expiresAtMs": 1798387200000,
+            "revokedAtMs": null,
+            "createdBy": "usr_admin_1"
+          }
+        ],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "invite_register",
+        "provider": "github",
+        "inviteId": "inv_valid_carol"
+      },
+      "verifiedIdentity": {
+        "provider": "github",
+        "subject": "777888999",
+        "email": "carol.invited@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 200,
+        "errorCode": null,
+        "auditAction": "oauth.login_succeeded",
+        "inviteConsumed": true,
+        "usersCreated": 1,
+        "identitiesCreated": 1,
+        "sessionIssued": true
+      }
+    },
+    {
+      "id": "POS-OAUTH-04-INVITE-TARGET-MISMATCH",
+      "title": "Invite target_email mismatch denies OAuth registration without consuming invite",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_admin_1",
+            "accountId": "acct_admin_1",
+            "tenantId": "default",
+            "role": "admin",
+            "status": "active",
+            "email": "admin@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          }
+        ],
+        "oauthIdentities": [],
+        "invites": [
+          {
+            "inviteId": "inv_valid_carol",
+            "tenantId": "default",
+            "role": "member",
+            "targetEmail": "carol.invited@example.test",
+            "maxUses": 1,
+            "uses": 0,
+            "expiresAtMs": 1798387200000,
+            "revokedAtMs": null,
+            "createdBy": "usr_admin_1"
+          }
+        ],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "invite_register",
+        "provider": "github",
+        "inviteId": "inv_valid_carol"
+      },
+      "verifiedIdentity": {
+        "provider": "github",
+        "subject": "777888000",
+        "email": "wrong.person@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "INVITATION_REQUIRED",
+        "auditAction": "oauth.login_denied",
+        "inviteConsumed": false,
+        "usersCreated": 0,
+        "identitiesCreated": 0,
+        "sessionIssued": false
+      }
+    },
+    {
+      "id": "POS-OAUTH-05-EXPLICIT-LINK",
+      "title": "Authenticated user explicitly links GitHub with fresh re-auth",
+      "dbState": {
+        "users": [
+          {
+            "userId": "usr_alice_1",
+            "accountId": "acct_alice_1",
+            "tenantId": "default",
+            "role": "member",
+            "status": "active",
+            "email": "alice@example.test",
+            "hasPassword": true,
+            "tokenVersion": 1
+          }
+        ],
+        "oauthIdentities": [],
+        "invites": [],
+        "registrationPolicy": "invite_only"
+      },
+      "flow": {
+        "purpose": "link",
+        "provider": "github",
+        "linkUserId": "usr_alice_1",
+        "linkTokenVersion": 1,
+        "reauthFresh": true
+      },
+      "verifiedIdentity": {
+        "provider": "github",
+        "subject": "987654321",
+        "email": "alice@example.test",
+        "emailVerified": true
+      },
+      "expected": {
+        "httpStatus": 200,
+        "errorCode": null,
+        "auditAction": "oauth.identity_linked",
+        "identitiesCreated": 1
+      }
+    }
+  ],
+  "dualTrackExchangeContract": {
+    "rhea710CookieModeDisabled": {
+      "endpoint": "POST /api/hub/v1/auth/oauth/exchange",
+      "returnsJsonRefreshToken": true,
+      "setsRefreshCookie": false,
+      "setsCsrfHeader": false,
+      "exchangeCodeTtlWebSec": 30,
+      "exchangeCodeTtlAppSec": 60
+    },
+    "rhea710CookieModeEnabledWeb": {
+      "endpoint": "POST /api/hub/v1/auth/oauth/exchange",
+      "returnsJsonRefreshToken": false,
+      "setsRefreshCookie": true,
+      "setsCsrfHeader": true,
+      "forbidsRefreshCookieOnOAuthStartAndCallback": true,
+      "flowCookieNameHttps": "__Secure-botark_oauth_flow",
+      "flowCookieNameLoopbackHttp": "botark_oauth_flow"
+    }
+  },
+  "fixtureFiles": {
+    "jwksGoogle": "docs/architecture/fixtures/rhea-724/jwks_google_synthetic.json",
+    "googleIdTokens": "docs/architecture/fixtures/rhea-724/google_id_tokens_synthetic.json",
+    "githubIdp": "docs/architecture/fixtures/rhea-724/github_idp_synthetic.json"
+  }
+}
