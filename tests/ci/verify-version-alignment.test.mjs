@@ -130,14 +130,14 @@ function withSyntheticRepo(version, overrides, fn) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Live repository 0.27.0 baseline checks
+// 1. Live repository 0.27.1 baseline checks
 // ---------------------------------------------------------------------------
 
-test('current repository 0.27.0 baseline passes version alignment verification', () => {
+test('current repository 0.27.1 baseline passes version alignment verification', () => {
   const res = verifyVersionAlignment(REPO_ROOT)
   assert.equal(res.ok, true, `Expected live repo to pass, got errors: ${res.errors.join('; ')}`)
-  assert.equal(res.baselineVersion, '0.27.0')
-  assert.deepEqual(res.androidVersion, { versionName: '0.27.0', versionCode: 27000 })
+  assert.equal(res.baselineVersion, '0.27.1')
+  assert.deepEqual(res.androidVersion, { versionName: '0.27.1', versionCode: 27001 })
   assert.equal(res.errors.length, 0)
   assert.ok(
     res.exemptions.some((e) => e.target.includes('httpServer.ts')),
@@ -158,8 +158,8 @@ test('CLI exits 0 and emits structured JSON on current repository baseline', () 
   assert.equal(proc.status, 0, proc.stderr)
   const parsed = JSON.parse(proc.stdout)
   assert.equal(parsed.ok, true)
-  assert.equal(parsed.baselineVersion, '0.27.0')
-  assert.equal(parsed.androidVersion.versionCode, 27000)
+  assert.equal(parsed.baselineVersion, '0.27.1')
+  assert.equal(parsed.androidVersion.versionCode, 27001)
 })
 
 // ---------------------------------------------------------------------------

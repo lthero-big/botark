@@ -178,7 +178,7 @@ export function getClientWebBuildInfo(): WebBuildInfo {
   const appVersion =
     typeof __BOTARK_APP_VERSION__ === 'string' && __BOTARK_APP_VERSION__.trim()
       ? __BOTARK_APP_VERSION__.trim()
-      : '0.27.0'
+      : '0.27.1'
   const buildCommit =
     typeof __BOTARK_BUILD_COMMIT__ === 'string' && __BOTARK_BUILD_COMMIT__.trim()
       ? __BOTARK_BUILD_COMMIT__.trim()

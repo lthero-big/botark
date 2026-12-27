@@ -11,7 +11,7 @@ function resolveWebAppVersion(): string {
   } catch {
     /* ignore */
   }
-  return '0.27.0'
+  return '0.27.1'
 }
 
 function resolveWebBuildCommit(): string {

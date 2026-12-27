@@ -100,8 +100,10 @@ jobs:
       - run: npm test
       - name: Hub security negative contract tests
         run: node --test tests/hub-security/access.test.mjs
-      - name: CI change classifier, macOS build guards & brand asset unit tests
-        run: node --test tests/ci/ci-classify-changes.test.mjs tests/ci/mac-build-guards.test.mjs
+      - name: CI change classifier, macOS build guards, version alignment & Android APK unit tests
+        run: node --test tests/ci/ci-classify-changes.test.mjs tests/ci/mac-build-guards.test.mjs tests/ci/verify-version-alignment.test.mjs tests/ci/verify-android-apk.test.mjs
+      - name: Verify cross-platform version alignment
+        run: node scripts/verify-version-alignment.mjs
       - name: Verify brand & static icon assets
         run: node scripts/verify-brand-assets.mjs
       - run: npm run test:e2e
@@ -123,6 +125,9 @@ jobs:
       - name: Build Web-First client bundle
         if: ${{ needs.changes.outputs.run_web == 'true' }}
         run: npm run build:web
+      - name: Verify Web build-info.json version alignment
+        if: ${{ needs.changes.outputs.run_web == 'true' }}
+        run: node scripts/verify-version-alignment.mjs --check-web-dist
       - name: Build website bundle
         if: ${{ needs.changes.outputs.run_site == 'true' }}
         run: npm run build:site
@@ -170,14 +175,53 @@ jobs:
           ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon \
             -PbotarkVersionName="${{ steps.version.outputs.version_name }}" \
             -PbotarkVersionCode="${{ steps.version.outputs.version_code }}"
-      - name: Generate and verify debug APK SHA256
-        working-directory: android/BotArk/app/build/outputs/apk/debug
+      - name: Verify Android debug APK (version, signer fingerprint & SHA256)
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
           set -euo pipefail
-          test -s app-debug.apk
-          sha256sum app-debug.apk > app-debug.apk.sha256
-          sha256sum -c app-debug.apk.sha256
-          cat app-debug.apk.sha256
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/35.0.0"
+          APK_PATH="android/BotArk/app/build/outputs/apk/debug/app-debug.apk"
+          REPORT_PATH="android/BotArk/app/build/outputs/apk/debug/android-apk-verify.json"
+          test -s "$APK_PATH"
+          rm -f "${APK_PATH}.sha256" "$REPORT_PATH"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner" \
+          AAPT="$BUILD_TOOLS_DIR/aapt" \
+            node scripts/verify-android-apk.mjs "$APK_PATH" \
+              --version-name "$VERSION_NAME" \
+              --version-code "$VERSION_CODE" \
+              --allow-debug \
+              --write-sha256 | tee "$REPORT_PATH"
+          (cd android/BotArk/app/build/outputs/apk/debug && sha256sum -c app-debug.apk.sha256 && cat app-debug.apk.sha256)
+          node --input-type=module - "$REPORT_PATH" <<'EOF'
+          import { appendFileSync, readFileSync } from 'node:fs'
+          const report = JSON.parse(readFileSync(process.argv[2], 'utf8'))
+          const sizeMiB = (report.fileSize / (1024 * 1024)).toFixed(2)
+          console.log(
+            `[artifact:botark-android-debug-test-only] app-debug.apk (${report.fileSize} bytes / ${sizeMiB} MiB) version=${report.versionName} (${report.versionCode}) apkSha256=${report.apkSha256} certSha256=${report.certSha256} debuggable=${report.debuggable} debugSigner=${report.debugSigner}`
+          )
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              [
+                '### Android Debug APK Verification (`debug-test-only`)',
+                '- **Restriction**: Signed with ephemeral CI Android Debug certificate (`ANDROID_KEYSTORE_*` Secrets not configured on fork). **NOT eligible for same-signer overwrite install over a release-signed installation**; use on a clean test device only.',
+                '| Field | Value |',
+                '|---|---|',
+                `| Package | \`${report.packageName}\` |`,
+                `| Version | \`${report.versionName}\` (\`${report.versionCode}\`) |`,
+                `| Size | ${report.fileSize} bytes (${sizeMiB} MiB) |`,
+                `| APK SHA256 | \`${report.apkSha256}\` |`,
+                `| Signer DN | \`${report.certSubject}\` |`,
+                `| Signer Cert SHA256 | \`${report.certSha256}\` |`,
+                `| Debuggable / Debug Signer | \`${report.debuggable}\` / \`${report.debugSigner}\` |`,
+                ''
+              ].join('\n')
+            )
+          }
+          EOF
       - name: Upload test-only debug APK (debug signing untouched, NOT for release)
         uses: actions/upload-artifact@v7
         with:
@@ -185,6 +229,7 @@ jobs:
           path: |
             android/BotArk/app/build/outputs/apk/debug/app-debug.apk
             android/BotArk/app/build/outputs/apk/debug/app-debug.apk.sha256
+            android/BotArk/app/build/outputs/apk/debug/android-apk-verify.json
           retention-days: 3
           if-no-files-found: error
 
