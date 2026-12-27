@@ -27,6 +27,17 @@ impl BotRouteTuple {
     }
 }
 
+/// Server-internal Bot author quadruple used exclusively by trusted Hub components
+/// (connector runs, controlled delegations, autonomous friend DMs). Never accepted
+/// from external HTTP/WS client payloads.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InternalBotAuthor {
+    pub author_id: String,
+    pub author_display_name: String,
+    pub author_route: BotRouteTuple,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubHandshakeInfo {
@@ -547,6 +558,10 @@ pub struct HubConversation {
     pub latest_seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_conversation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -646,12 +661,18 @@ pub struct HubMessageRecord {
     pub reply_to_message_id: Option<String>,
     pub author_id: String,
     pub author_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_route: Option<BotRouteTuple>,
     pub author_device_id: String,
     pub current_content_slot_id: String,
     pub version: u32,
     pub status: String,
     #[serde(default)]
     pub visibility: MessageVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -680,11 +701,17 @@ pub struct HubMessage {
     pub reply_to_message_id: Option<String>,
     pub author_id: String,
     pub author_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_route: Option<BotRouteTuple>,
     pub author_device_id: String,
     pub text: String,
     pub version: u32,
     pub status: String,
     pub visibility: MessageVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]

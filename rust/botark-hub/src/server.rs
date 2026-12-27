@@ -12,12 +12,15 @@ use crate::connectors::{
 use crate::context_governance::{build_bidirectional_contracts_payload, CorrectRoomMemoryInput};
 use crate::crypto::{now_ms, random_hex, safe_equal_str};
 use crate::delegation::{
-    AutonomousFriendDmInput, ControlledDelegationInput, DelegateParallelInput, DelegationEngine,
+    build_controlled_friend_directory_prompt, parse_structured_friend_dm_directive,
+    resolve_authorized_directive_targets, AutonomousFriendDmInput, ControlledDelegationInput,
+    DelegateParallelInput, DelegationEngine,
 };
 use crate::error::{HubError, HubResult};
 use crate::hub_state::{HubEngine, WsOutgoingSignal};
 use crate::models::{
-    BotRouteTuple, DeviceGrantView, MessageVisibility, OfflineQueueReplayItem, RequestContext,
+    BotRouteTuple, DeviceGrantView, InternalBotAuthor, MessageVisibility, OfflineQueueReplayItem,
+    RequestContext,
 };
 use crate::security::{
     assert_no_auth_payload_secrets, assert_no_local_credential_upload, assert_no_url_query_token,
@@ -1261,10 +1264,41 @@ async fn handle_create_conversation(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let (conv, dup) = state.hub.create_conversation(
+    let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("group");
+    let group_mode_val = obj.get("groupMode").or_else(|| obj.get("collaborationMode"));
+    let group_mode_opt = if kind == "group" {
+        match group_mode_val {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(HubError::invalid_input(
+                    "groupMode must be \"auto\" or \"manual\"",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let max_turns_opt = if kind == "group" {
+        match obj.get("maxTurns") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_i64() {
+                Some(n) => Some(n),
+                None => {
+                    return Err(HubError::invalid_input(
+                        "maxTurns must be an integer between 1 and 24",
+                    ));
+                }
+            },
+        }
+    } else {
+        None
+    };
+
+    let (conv, dup) = state.hub.create_conversation_with_options(
         &ctx,
         obj.get("conversationId").and_then(|v| v.as_str()),
-        obj.get("kind").and_then(|v| v.as_str()).unwrap_or("group"),
+        kind,
         obj.get("title").and_then(|v| v.as_str()).unwrap_or(""),
         participants,
         obj.get("parentConversationId")
@@ -1273,6 +1307,8 @@ async fn handle_create_conversation(
         obj.get("parentMessageId")
             .and_then(|v| v.as_str())
             .map(String::from),
+        group_mode_opt,
+        max_turns_opt,
         idem.as_deref(),
     )?;
     Ok(json_ok(
@@ -2392,7 +2428,7 @@ async fn handle_connector_run(
         .map(String::from)
         .unwrap_or_else(|| format!("run_{}", random_hex(8)));
 
-    // Incremental per-Bot context compilation + traceable RoomMemory (RHEA-668 §3)
+    // Incremental per-Bot context compilation + traceable RoomMemory (RHEA-668 §3 / RHEA-675)
     let bot_route = BotRouteTuple {
         hub_id: view.hub_id.clone(),
         provider_id: view.provider_id.clone(),
@@ -2400,8 +2436,25 @@ async fn handle_connector_run(
         bot_id: view.bot_id.clone(),
     };
     let bot_route_key = bot_route.route_key();
+    let bot_author = InternalBotAuthor {
+        author_id: bot_route_key.clone(),
+        author_display_name: view.alias.clone(),
+        author_route: bot_route.clone(),
+    };
+    let trigger_message_id = obj
+        .get("messageId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reply_to_message_id = obj
+        .get("replyToMessageId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut effective_prompt = prompt.to_string();
     let compiled_turn = if !isolated_run {
-        let pkg = state.hub.context_governance.compile_turn_for_bot(
+        let pkg = state.hub.context_governance.compile_turn_for_bot_with_scope(
             &state.hub,
             &ctx,
             conversation_id,
@@ -2410,19 +2463,52 @@ async fn handle_connector_run(
             &view.provider_id,
             Some(prompt),
             None,
+            trigger_message_id,
+            reply_to_message_id,
         )?;
-        let has_constraints = pkg
-            .room_memory
-            .entries
-            .iter()
-            .any(|e| e.kind == "constraint" || e.kind == "decision")
-            || pkg.room_memory.human_notes.is_some();
-        if has_constraints && !pkg.system_prefix.is_empty() {
-            let merged = match cfg.system_instruction.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // Always merge any non-empty compiled system_prefix (RoomMemory constraints, decisions,
+        // humanNotes, preserved binding facts, or evicted earlier summaries) into system_instruction.
+        if !pkg.system_prefix.trim().is_empty() {
+            let merged = match cfg
+                .system_instruction
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(orig) => format!("{}\n\n{}", orig, pkg.system_prefix),
                 None => pkg.system_prefix.clone(),
             };
             cfg.system_instruction = Some(merged);
+        }
+
+        // Group reply scoping (G4): when explicitly replying to an earlier message in a group chat,
+        // instruct the Bot to address ONLY the current request and its referenced message.
+        let trigger_msg_rec = trigger_message_id.and_then(|tid| {
+            conv_snap
+                .messages
+                .iter()
+                .find(|m| m.message_id == tid)
+        });
+        let effective_reply_to_id = reply_to_message_id.or_else(|| {
+            trigger_msg_rec.and_then(|m| m.reply_to_message_id.as_deref())
+        });
+        if conv_snap.conversation.kind == "group" {
+            if let Some(quoted) = effective_reply_to_id.and_then(|rid| {
+                conv_snap
+                    .messages
+                    .iter()
+                    .find(|m| m.message_id == rid && m.status == "active")
+            }) {
+                let quoted_author = quoted
+                    .author_display_name
+                    .as_deref()
+                    .unwrap_or(&quoted.author_id);
+                let quoted_excerpt: String = quoted.text.chars().take(400).collect();
+                effective_prompt = format!(
+                    "[Reply Scope: The user explicitly replied to message #{} ({}): \"{}\"]\nAnswer ONLY the user's current message below and the referenced message above. Do NOT respond to earlier unrelated or unanswered group messages.\n\n{}",
+                    quoted.seq, quoted_author, quoted_excerpt, effective_prompt
+                );
+            }
         }
         Some(pkg)
     } else {
@@ -2439,10 +2525,29 @@ async fn handle_connector_run(
         })
         .unwrap_or_default();
 
-    // Automatic relationship-driven parallel friend-DM hook for normal 1:1 DMs (RHEA-668 §2.2)
-    let mut effective_prompt = prompt.to_string();
+    // Automatic relationship-driven parallel friend-DM hook + controlled friend directory
+    // and single-hop `[[BOTARK_FRIEND_DM]]` loopback for normal 1:1 DMs (RHEA-668 / RHEA-675)
     let mut friend_dm_summary: Option<Value> = None;
+    let base_system_instruction_without_friend_dir = cfg.system_instruction.clone();
+    let mut visible_friends_for_loopback: Vec<Value> = Vec::new();
+    let mut loopback_directive_enabled = false;
     if !isolated_run && conv_snap.conversation.kind == "dm" {
+        if let Ok(discovered_val) = state.delegation.discover_friends(
+            &state.hub,
+            &ctx,
+            &bot_route,
+            None,
+            None,
+            None,
+            false,
+            true,
+        ) {
+            visible_friends_for_loopback = discovered_val
+                .get("friends")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+        }
         let cand = state
             .delegation
             .execute_autonomous_friend_dm_turn(
@@ -2450,10 +2555,7 @@ async fn handle_connector_run(
                 &ctx,
                 AutonomousFriendDmInput {
                     source_conversation_id: conversation_id.to_string(),
-                    source_message_id: obj
-                        .get("messageId")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
+                    source_message_id: trigger_message_id.map(String::from),
                     caller_route: bot_route.clone(),
                     caller_display_name: Some(view.alias.clone()),
                     user_prompt: prompt.to_string(),
@@ -2462,6 +2564,7 @@ async fn handle_connector_run(
                     default_timeout_ms: None,
                     max_retries: None,
                     post_raw_batch_summary_message: Some(false),
+                    trigger_mode_override: None,
                 },
             )
             .await?;
@@ -2477,10 +2580,26 @@ async fn handle_connector_run(
                     "friendDmExchanges": cand.friend_dm_exchanges
                 }));
             }
+        } else if !visible_friends_for_loopback.is_empty() {
+            let friend_dir_block =
+                build_controlled_friend_directory_prompt(&visible_friends_for_loopback);
+            if !friend_dir_block.is_empty() {
+                let merged = match cfg
+                    .system_instruction
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(orig) => format!("{}\n\n{}", orig, friend_dir_block),
+                    None => friend_dir_block,
+                };
+                cfg.system_instruction = Some(merged);
+                loopback_directive_enabled = true;
+            }
         }
     }
 
-    let outcome = match invoke_connector_upstream_full(
+    let mut outcome = match invoke_connector_upstream_full(
         &view.provider_id,
         &cfg,
         &secret,
@@ -2506,6 +2625,106 @@ async fn handle_connector_run(
             return Err(err);
         }
     };
+
+    // Single-hop structured friend-DM loopback when heuristic did not pre-trigger
+    // and Bot A explicitly emitted a `[[BOTARK_FRIEND_DM]]` directive for authorized friends
+    if loopback_directive_enabled {
+        if let Some(directive) = parse_structured_friend_dm_directive(&outcome.text) {
+            let (matched_routes, ambiguous_names, _unmatched) =
+                resolve_authorized_directive_targets(
+                    &directive.targets,
+                    &visible_friends_for_loopback,
+                );
+            let loopback_prompt = if !matched_routes.is_empty() {
+                let loopback_res = state
+                    .delegation
+                    .execute_autonomous_friend_dm_turn(
+                        &state.hub,
+                        &ctx,
+                        AutonomousFriendDmInput {
+                            source_conversation_id: conversation_id.to_string(),
+                            source_message_id: trigger_message_id.map(String::from),
+                            caller_route: bot_route.clone(),
+                            caller_display_name: Some(view.alias.clone()),
+                            user_prompt: directive.question,
+                            explicit_target_routes: Some(matched_routes),
+                            trace: None,
+                            default_timeout_ms: None,
+                            max_retries: None,
+                            post_raw_batch_summary_message: Some(false),
+                            trigger_mode_override: Some("natural_language".to_string()),
+                        },
+                    )
+                    .await?;
+                if loopback_res.triggered {
+                    if let Some(ref batch) = loopback_res.batch {
+                        friend_dm_summary = Some(json!({
+                            "batchId": batch.batch_id,
+                            "triggerMode": loopback_res.trigger_mode,
+                            "compactSummaryLine": loopback_res.compact_summary_line,
+                            "friendDmExchanges": loopback_res.friend_dm_exchanges
+                        }));
+                    }
+                    if let Some(ref synth) = loopback_res.synthesis_prompt_block {
+                        format!("{}\n\n{}", prompt, synth)
+                    } else {
+                        format!(
+                            "{}\n\n[好友协作提示] 未能找到可调用的已授权好友，请如实回复用户，不要编造好友回复。",
+                            prompt
+                        )
+                    }
+                } else {
+                    format!(
+                        "{}\n\n[好友协作提示] 未能找到可调用的已授权好友，请如实回复用户，不要编造好友回复。",
+                        prompt
+                    )
+                }
+            } else {
+                let ambiguity_note = if !ambiguous_names.is_empty() {
+                    format!(
+                        "检测到同名好友歧义（{}），请提示用户明确账号/标识。",
+                        ambiguous_names.join("、")
+                    )
+                } else {
+                    "所请求的目标不在当前已授权可见好友目录中（严禁泄露或猜测隔离账号是否存在）。"
+                        .to_string()
+                };
+                format!(
+                    "{}\n\n[好友协作提示] {} 请直接如实回复用户，不要输出指令块，也不要编造任何好友回复。",
+                    prompt, ambiguity_note
+                )
+            };
+
+            // Strictly single-hop: strip friend directory instructions on synthesis pass
+            cfg.system_instruction = base_system_instruction_without_friend_dir;
+            outcome = match invoke_connector_upstream_full(
+                &view.provider_id,
+                &cfg,
+                &secret,
+                &loopback_prompt,
+                &history_pairs,
+                isolated_run,
+                state.hub.config.allow_loopback_connectors,
+                30_000,
+            )
+            .await
+            {
+                Ok(o) => o,
+                Err(err) => {
+                    if let Some(ref pkg) = compiled_turn {
+                        let _ = state.hub.context_governance.record_bot_turn_failure(
+                            &state.hub,
+                            &ctx,
+                            pkg,
+                            &err.code,
+                            &err.message,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+        }
+    }
 
     let final_text = outcome.text;
     if sensitive.iter().any(|s| !s.is_empty() && final_text.contains(s)) {
@@ -2541,6 +2760,7 @@ async fn handle_connector_run(
         "providerId": view.provider_id,
         "botId": view.bot_id,
         "requestId": request_id,
+        "streaming": false,
         "completed": true
     });
     if let Some(ref m) = outcome.model {
@@ -2556,17 +2776,13 @@ async fn handle_connector_run(
         completion_meta["autonomousFriendCollaboration"] = fdm.clone();
     }
 
-    let (msg, _, _) = state.hub.post_message(
+    let (msg, _, _) = state.hub.post_bot_message(
         &ctx,
         conversation_id,
         &final_text,
-        None,
-        None,
-        None,
-        None,
-        None,
         Some(&completion_meta),
         None,
+        &bot_author,
     )?;
     state
         .hub
@@ -2667,16 +2883,21 @@ async fn handle_conv_context_preview(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(bot_key);
-    let compiled = state.hub.context_governance.compile_turn_for_bot(
-        &state.hub,
-        &ctx,
-        &conversation_id,
-        bot_key,
-        bot_display_name,
-        provider_id,
-        None,
-        q.get("providerSessionId").map(String::as_str),
-    )?;
+    let compiled = state
+        .hub
+        .context_governance
+        .compile_turn_for_bot_with_scope(
+            &state.hub,
+            &ctx,
+            &conversation_id,
+            bot_key,
+            bot_display_name,
+            provider_id,
+            None,
+            q.get("providerSessionId").map(String::as_str),
+            q.get("triggerMessageId").map(String::as_str),
+            q.get("replyToMessageId").map(String::as_str),
+        )?;
     let mut payload = json!({
         "ok": true,
         "conversationId": conversation_id,
@@ -2920,6 +3141,7 @@ async fn handle_friends_autonomous_dm(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
         ),
+        trigger_mode_override: None,
     };
 
     let result = state

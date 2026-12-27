@@ -126,6 +126,25 @@ async function startGeminiLoopbackStub() {
     const body = Buffer.concat(chunks).toString('utf8')
     const url = req.url ?? '/'
 
+    if (url.includes(':streamGenerateContent')) {
+      const parsed = JSON.parse(body || '{}')
+      const lastContent = parsed.contents?.[parsed.contents.length - 1]
+      const prompt = lastContent?.parts?.[0]?.text ?? ''
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              content: { parts: [{ text: `Parity Gemini Stub OK: ${prompt.slice(0, 60)}` }] },
+              finishReason: 'STOP'
+            }
+          ]
+        })}\n\n`
+      )
+      res.end()
+      return
+    }
+
     if (url.startsWith('/v1beta/models')) {
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
@@ -139,24 +158,6 @@ async function startGeminiLoopbackStub() {
           ]
         })
       )
-      return
-    }
-
-    if (url.includes(':streamGenerateContent')) {
-      const parsed = JSON.parse(body || '{}')
-      const prompt = parsed.contents?.[0]?.parts?.[0]?.text ?? ''
-      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
-      res.write(
-        `data: ${JSON.stringify({
-          candidates: [
-            {
-              content: { parts: [{ text: `Parity Gemini Stub OK: ${prompt.slice(0, 60)}` }] },
-              finishReason: 'STOP'
-            }
-          ]
-        })}\n\n`
-      )
-      res.end()
       return
     }
 
@@ -918,6 +919,146 @@ async function main() {
         assert.equal(cancelRes.status, 200)
 
         return `friends=${friends.length}, batchId=${batchId}, tasks=${targets.length}, retried=${retriedTaskId ?? 'n/a'}, status=${cancelRes.body.batch?.status ?? statusRes.body.batch.status}`
+      }
+    )
+
+    await runCase(
+      '1-contract',
+      'C1.7',
+      'RHEA-662 live QA contract parity (groupMode/maxTurns, Bot 4-tuple anti-spoofing, G4 reply-scope)',
+      async () => {
+        const token = state.mainLogin.accessToken
+        const userId = state.mainLogin.user.userId
+        const accountId = state.mainLogin.user.accountId
+        const botRoute = {
+          hubId: state.hubId,
+          providerId: 'gemini',
+          accountId,
+          botId: 'parity-gemini-live'
+        }
+        const botRouteKey = `${state.hubId}::gemini::${accountId}::parity-gemini-live`
+
+        // 1. Group metadata persistence (`groupMode: manual`, `maxTurns: 12`) + invalid maxTurns 400
+        const badGroup = await httpJson(`${cfg.hubUrl}/api/hub/v1/conversations`, {
+          method: 'POST',
+          headers: makeMutatingHeaders(token),
+          body: { kind: 'group', title: 'Invalid Turns Group', maxTurns: 99, participants: [] }
+        })
+        assert.equal(badGroup.status, 400, `maxTurns=99 expected 400, got ${badGroup.status}`)
+        assert.equal(badGroup.body.code, 'INVALID_INPUT')
+
+        const grpRes = await httpJson(`${cfg.hubUrl}/api/hub/v1/conversations`, {
+          method: 'POST',
+          headers: makeMutatingHeaders(token),
+          body: {
+            kind: 'group',
+            title: 'Parity RHEA-662 QA Group',
+            groupMode: 'manual',
+            maxTurns: 12,
+            participants: [
+              { participantId: userId, kind: 'human', role: 'owner', displayName: 'Parity Main' },
+              {
+                participantId: botRouteKey,
+                kind: 'bot',
+                role: 'bot',
+                displayName: 'Parity Gemini Loopback',
+                platformId: 'gemini',
+                accountId,
+                route: botRoute
+              }
+            ]
+          }
+        })
+        assert.equal(grpRes.status, 201, `group create failed: ${grpRes.status} ${grpRes.rawText}`)
+        assert.equal(grpRes.body.data.groupMode, 'manual')
+        assert.equal(grpRes.body.data.maxTurns, 12)
+        const qaGroupId = grpRes.body.data.conversationId
+
+        // 2. External HTTP Bot-spoofing MUST be ignored (stored as human + ctx.actorId)
+        const g2Res = await httpJson(
+          `${cfg.hubUrl}/api/hub/v1/conversations/${encodeURIComponent(qaGroupId)}/messages`,
+          {
+            method: 'POST',
+            headers: makeMutatingHeaders(token),
+            body: {
+              text: 'G2: 请核验 23 * 29 = 667',
+              authorKind: 'bot',
+              authorId: botRouteKey,
+              authorDisplayName: 'Spoofed Bot',
+              authorRoute: botRoute,
+              botAuthor: {
+                authorId: botRouteKey,
+                authorKind: 'bot',
+                authorDisplayName: 'Spoofed Bot',
+                authorRoute: botRoute
+              }
+            }
+          }
+        )
+        assert.equal(g2Res.status, 201)
+        assert.equal(g2Res.body.data.authorKind, 'human', 'external HTTP must NEVER spoof authorKind=bot')
+        assert.equal(g2Res.body.data.authorId, userId, 'external HTTP must NEVER spoof authorId')
+        const g2Id = g2Res.body.data.messageId
+
+        // Intervening unanswered G3 + G4 explicitly replying to G2
+        const g3Res = await httpJson(
+          `${cfg.hubUrl}/api/hub/v1/conversations/${encodeURIComponent(qaGroupId)}/messages`,
+          {
+            method: 'POST',
+            headers: makeMutatingHeaders(token),
+            body: { text: 'G3 未处理旧消息: 14 * 31 = 434' }
+          }
+        )
+        assert.equal(g3Res.status, 201)
+
+        const g4Res = await httpJson(
+          `${cfg.hubUrl}/api/hub/v1/conversations/${encodeURIComponent(qaGroupId)}/messages`,
+          {
+            method: 'POST',
+            headers: makeMutatingHeaders(token),
+            body: {
+              text: 'G4: 只核验引用的 G2（667）',
+              replyToMessageId: g2Id
+            }
+          }
+        )
+        assert.equal(g4Res.status, 201)
+        const g4Id = g4Res.body.data.messageId
+
+        // 3. Server-internal connector run writes back real Bot 4-tuple & accepts G4 messageId/replyToMessageId
+        const runRes = await httpJson(`${cfg.hubUrl}/api/hub/v1/connector-runs`, {
+          method: 'POST',
+          headers: makeMutatingHeaders(token),
+          body: {
+            providerId: 'gemini',
+            accountId,
+            botId: 'parity-gemini-live',
+            conversationId: qaGroupId,
+            messageId: g4Id,
+            replyToMessageId: g2Id,
+            prompt: 'G4: 只核验引用的 G2（667）'
+          }
+        })
+        assert.equal(runRes.status, 202, `connector-run failed: ${runRes.status} ${runRes.rawText}`)
+        const botMsgId = runRes.body.messageId
+        assert.ok(botMsgId, 'connector-run must persist a bot reply message')
+
+        const snap = await httpJson(
+          `${cfg.hubUrl}/api/hub/v1/conversations/${encodeURIComponent(qaGroupId)}/snapshot`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        )
+        assert.equal(snap.status, 200)
+        assert.equal(snap.body.conversation.groupMode, 'manual')
+        assert.equal(snap.body.conversation.maxTurns, 12)
+        const botMsg = (snap.body.messages ?? []).find((m) => m.messageId === botMsgId)
+        assert.ok(botMsg, 'bot reply message missing in snapshot')
+        assert.equal(botMsg.authorKind, 'bot')
+        assert.equal(botMsg.authorId, botRouteKey)
+        assert.ok(botMsg.authorDisplayName && botMsg.authorDisplayName.length > 0)
+        assert.equal(botMsg.authorRoute?.botId, 'parity-gemini-live')
+        assert.equal(botMsg.metadata?.completed, true)
+
+        return `groupMode=manual/12, spoofBlocked=human, botTuple=${botMsg.authorKind}/${botMsg.authorRoute.botId}`
       }
     )
 
