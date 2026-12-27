@@ -82,7 +82,13 @@ fn byte_level_interoperability_with_nodejs_ts_crypto_primitives() {
     // Verify with Node.js stdlib crypto using identical TS parameters
     let script = r#"
 const crypto = require('node:crypto');
-const [master, hubId, rustVaultKey, rustEncrypted, rustScrypt] = process.argv.slice(1);
+const {
+  INTEROP_MASTER: master,
+  INTEROP_HUB_ID: hubId,
+  INTEROP_RUST_VAULT_KEY: rustVaultKey,
+  INTEROP_RUST_ENCRYPTED: rustEncrypted,
+  INTEROP_RUST_SCRYPT: rustScrypt,
+} = process.env;
 
 // 1. Verify HKDF-SHA256 TZ2B key exact match
 const nodeVaultKey = Buffer.from(
@@ -137,11 +143,11 @@ console.log(JSON.stringify({ nodeEncrypted, nodeScrypt }));
     let output = Command::new("node")
         .arg("-e")
         .arg(script)
-        .arg(&master)
-        .arg(hub_id)
-        .arg(&rust_vault_key)
-        .arg(&rust_encrypted)
-        .arg(&rust_scrypt)
+        .env("INTEROP_MASTER", &master)
+        .env("INTEROP_HUB_ID", hub_id)
+        .env("INTEROP_RUST_VAULT_KEY", &rust_vault_key)
+        .env("INTEROP_RUST_ENCRYPTED", &rust_encrypted)
+        .env("INTEROP_RUST_SCRYPT", &rust_scrypt)
         .output()
         .expect("node executable must be available for TS interop test");
 
