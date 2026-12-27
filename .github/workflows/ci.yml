@@ -19,6 +19,18 @@ on:
         description: 'Run 3-OS Electron installer packaging (macos/windows/ubuntu)'
         type: boolean
         default: false
+      desktop_package_targets:
+        description: 'Desktop package matrix filter (only applies when run_desktop_package is true)'
+        type: choice
+        default: all
+        options:
+          - all
+          - macos-arm64-dmg
+          - macos-arm64-and-windows
+          - macos-and-windows
+          - macos-all
+          - windows-x64
+          - linux-x64
       run_rust_hub:
         description: 'Run Rust Hub cargo tests & dual-stack parity verification'
         type: boolean
@@ -47,6 +59,8 @@ jobs:
       run_android: ${{ steps.classify.outputs.run_android }}
       run_desktop_package: ${{ steps.classify.outputs.run_desktop_package }}
       run_rust_hub: ${{ steps.classify.outputs.run_rust_hub }}
+      desktop_package_targets: ${{ steps.classify.outputs.desktop_package_targets }}
+      desktop_matrix_json: ${{ steps.classify.outputs.desktop_matrix_json }}
       should_run_schedule: ${{ steps.classify.outputs.should_run_schedule }}
       fail_closed: ${{ steps.classify.outputs.fail_closed }}
       reason: ${{ steps.classify.outputs.reason }}
@@ -68,6 +82,7 @@ jobs:
           INPUT_WEB: ${{ inputs.run_web_preview }}
           INPUT_ANDROID: ${{ inputs.run_android }}
           INPUT_DESKTOP: ${{ inputs.run_desktop_package }}
+          INPUT_DESKTOP_TARGETS: ${{ inputs.desktop_package_targets }}
           INPUT_RUST_HUB: ${{ inputs.run_rust_hub }}
         run: node scripts/ci-classify-changes.mjs
 
@@ -85,8 +100,8 @@ jobs:
       - run: npm test
       - name: Hub security negative contract tests
         run: node --test tests/hub-security/access.test.mjs
-      - name: CI change classifier & brand asset unit tests
-        run: node --test tests/ci/ci-classify-changes.test.mjs
+      - name: CI change classifier, macOS build guards & brand asset unit tests
+        run: node --test tests/ci/ci-classify-changes.test.mjs tests/ci/mac-build-guards.test.mjs
       - name: Verify brand & static icon assets
         run: node scripts/verify-brand-assets.mjs
       - run: npm run test:e2e
@@ -155,11 +170,21 @@ jobs:
           ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon \
             -PbotarkVersionName="${{ steps.version.outputs.version_name }}" \
             -PbotarkVersionCode="${{ steps.version.outputs.version_code }}"
+      - name: Generate and verify debug APK SHA256
+        working-directory: android/BotArk/app/build/outputs/apk/debug
+        run: |
+          set -euo pipefail
+          test -s app-debug.apk
+          sha256sum app-debug.apk > app-debug.apk.sha256
+          sha256sum -c app-debug.apk.sha256
+          cat app-debug.apk.sha256
       - name: Upload test-only debug APK (debug signing untouched, NOT for release)
         uses: actions/upload-artifact@v7
         with:
           name: botark-android-debug-test-only
-          path: android/BotArk/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            android/BotArk/app/build/outputs/apk/debug/app-debug.apk
+            android/BotArk/app/build/outputs/apk/debug/app-debug.apk.sha256
           retention-days: 3
           if-no-files-found: error
 
@@ -170,20 +195,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            target: --mac
-            update_file: latest-mac.yml
-          - os: windows-latest
-            target: --win
-            update_file: latest.yml
-          - os: ubuntu-latest
-            target: --linux
-            update_file: latest-linux.yml
+        include: ${{ fromJSON(needs.changes.outputs.desktop_matrix_json) }}
     runs-on: ${{ matrix.os }}
     env:
-      # No signing in CI checks; release.yml signs when secrets exist.
+      # No Developer ID / Windows Authenticode signing in CI checks;
+      # macOS uses bottom-up ad-hoc signing via scripts/mac-adhoc-sign.mjs.
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      BOTARK_ISOLATED_TRIAL: '1'
+      BOTARK_AUTO_UPDATE_ENABLED: '0'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -193,26 +212,298 @@ jobs:
       - run: npm ci
       # typecheck and full unit tests are already enforced by `needs: core-verify`.
       - run: npx electron-vite build
-      - name: Build installers (no publish)
+      - name: Build installers (no publish, isolated trial)
         run: npx electron-builder --config electron-builder.config.cjs ${{ matrix.target }} --publish never
-      - name: Check the auto-update manifest exists
+      - name: Verify auto-update manifest and packaged isolated-trial policy
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          UPDATE_FILE: ${{ matrix.update_file }}
         run: |
-          test -f "release/${{ matrix.update_file }}" || { echo "::error::release/${{ matrix.update_file }} missing"; ls release; exit 1; }
-          cat "release/${{ matrix.update_file }}"
-      - uses: actions/upload-artifact@v7
+          set -euo pipefail
+          node --input-type=module - <<'EOF'
+          import { existsSync, readFileSync, statSync } from 'node:fs'
+          import { join } from 'node:path'
+
+          const matrixOs = process.env.MATRIX_OS
+          const updateFile = join('release', process.env.UPDATE_FILE)
+          if (!existsSync(updateFile) || statSync(updateFile).size === 0) {
+            throw new Error(`Missing or empty update manifest: ${updateFile}`)
+          }
+          const manifestText = readFileSync(updateFile, 'utf8')
+          console.log(`=== ${updateFile} ===\n${manifestText.trim()}`)
+          if (/\bqybaihe\b/i.test(manifestText)) {
+            throw new Error(`${updateFile} must not reference upstream qybaihe`)
+          }
+
+          const resourcesDir =
+            matrixOs === 'macos-latest'
+              ? join('release', 'mac-arm64', 'BotArk.app', 'Contents', 'Resources')
+              : matrixOs === 'windows-latest'
+                ? join('release', 'win-unpacked', 'resources')
+                : join('release', 'linux-unpacked', 'resources')
+
+          const policyPath = join(resourcesDir, 'update-policy.json')
+          if (!existsSync(policyPath)) {
+            throw new Error(`Missing packaged update-policy.json at ${policyPath}`)
+          }
+          const policy = JSON.parse(readFileSync(policyPath, 'utf8'))
+          if (policy.autoUpdateEnabled !== false || policy.githubOwner !== 'lthero-big') {
+            throw new Error(`Unexpected update-policy.json: ${JSON.stringify(policy)}`)
+          }
+          console.log(`=== ${policyPath} ===\n${JSON.stringify(policy)}`)
+
+          const appUpdatePath = join(resourcesDir, 'app-update.yml')
+          if (matrixOs === 'macos-latest' || matrixOs === 'windows-latest' || existsSync(appUpdatePath)) {
+            if (!existsSync(appUpdatePath)) {
+              throw new Error(`Missing packaged app-update.yml at ${appUpdatePath}`)
+            }
+            const appUpdateText = readFileSync(appUpdatePath, 'utf8')
+            console.log(`=== ${appUpdatePath} ===\n${appUpdateText.trim()}`)
+            if (/\bqybaihe\b/i.test(appUpdateText)) {
+              throw new Error(`app-update.yml must not reference qybaihe:\n${appUpdateText}`)
+            }
+            if (!/^owner:\s*['"]?lthero-big['"]?\s*$/m.test(appUpdateText)) {
+              throw new Error(`app-update.yml must declare owner lthero-big:\n${appUpdateText}`)
+            }
+          }
+          EOF
+      - name: Verify mounted macOS ARM64 DMG codesign, nested bundles & isolated launch
+        if: ${{ matrix.os == 'macos-latest' }}
+        shell: bash
+        env:
+          ARCH_MODE: ${{ matrix.arch_mode }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          arm_dmgs=(release/BotArk-*-arm64.dmg)
+          if [ "${#arm_dmgs[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 macOS ARM64 DMG, found ${#arm_dmgs[@]}"
+            ls -la release
+            exit 1
+          fi
+          node scripts/verify-mac-dmg.mjs --dmg "${arm_dmgs[0]}" --expect-isolated-trial
+          if [ "$ARCH_MODE" = "all" ]; then
+            x64_dmgs=(release/BotArk-*-x64.dmg)
+            if [ "${#x64_dmgs[@]}" -ne 1 ]; then
+              echo "::error::Expected exactly 1 macOS x64 DMG, found ${#x64_dmgs[@]}"
+              ls -la release
+              exit 1
+            fi
+            node scripts/verify-mac-dmg.mjs --dmg "${x64_dmgs[0]}" --expect-isolated-trial --skip-launch
+          fi
+      - name: Stage per-architecture artifacts with verified SHA256
+        shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          ARCH_MODE: ${{ matrix.arch_mode }}
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'EOF'
+          import { createHash } from 'node:crypto'
+          import {
+            appendFileSync,
+            copyFileSync,
+            mkdirSync,
+            readdirSync,
+            readFileSync,
+            rmSync,
+            statSync,
+            writeFileSync
+          } from 'node:fs'
+          import { basename, join } from 'node:path'
+
+          const matrixOs = process.env.MATRIX_OS
+          const archMode = process.env.ARCH_MODE
+          const releaseFiles = readdirSync('release')
+          const stageRoot = join('release', 'artifacts')
+          rmSync(stageRoot, { recursive: true, force: true })
+          mkdirSync(stageRoot, { recursive: true })
+
+          const sha256Of = (filePath) => createHash('sha256').update(readFileSync(filePath)).digest('hex')
+          const findMatching = (pattern, minCount, maxCount = Infinity) => {
+            const matches = releaseFiles.filter((f) => pattern.test(f)).sort()
+            if (matches.length < minCount || matches.length > maxCount) {
+              throw new Error(
+                `Expected ${minCount}..${maxCount} release files matching ${pattern}, found ${matches.length}: ${JSON.stringify(matches)}`
+              )
+            }
+            return matches
+          }
+
+          const summaryRows = []
+          const stageGroup = (artifactName, fileNames, singleShaFile = false) => {
+            const dir = join(stageRoot, artifactName)
+            mkdirSync(dir, { recursive: true })
+            const checksumLines = []
+            for (const name of fileNames) {
+              const src = join('release', name)
+              const st = statSync(src)
+              if (!st.isFile() || st.size <= 0) {
+                throw new Error(`Release file is missing or empty: ${src}`)
+              }
+              const dst = join(dir, name)
+              copyFileSync(src, dst)
+              const digest = sha256Of(dst)
+              const line = `${digest}  ${name}\n`
+              checksumLines.push(line)
+              if (!singleShaFile) {
+                const shaPath = `${dst}.sha256`
+                writeFileSync(shaPath, line, 'utf8')
+                const recorded = readFileSync(shaPath, 'utf8').trim().split(/\s+/)[0]
+                if (recorded !== sha256Of(dst)) {
+                  throw new Error(`SHA256 verification failed for ${dst}`)
+                }
+              }
+              const sizeMiB = (st.size / (1024 * 1024)).toFixed(2)
+              console.log(`[artifact:${artifactName}] ${name} (${st.size} bytes / ${sizeMiB} MiB) sha256=${digest}`)
+              summaryRows.push(`| \`${artifactName}\` | \`${name}\` | ${st.size} (${sizeMiB} MiB) | \`${digest}\` |`)
+            }
+            if (singleShaFile) {
+              const shaPath = join(dir, 'SHA256SUMS.sha256')
+              writeFileSync(shaPath, checksumLines.join(''), 'utf8')
+              for (const line of readFileSync(shaPath, 'utf8').trim().split('\n')) {
+                const [expectedHash, fileName] = line.trim().split(/\s+/)
+                if (!expectedHash || !fileName || sha256Of(join(dir, fileName)) !== expectedHash) {
+                  throw new Error(`SHA256SUMS verification failed for ${artifactName}/${fileName}`)
+                }
+              }
+            }
+          }
+
+          if (matrixOs === 'macos-latest') {
+            stageGroup('botark-macos-arm64-dmg', findMatching(/^BotArk-.*-arm64\.dmg$/, 1, 1))
+            stageGroup('botark-macos-arm64-zip', findMatching(/^BotArk-.*-arm64\.zip$/, 1, 1))
+            if (archMode === 'all') {
+              stageGroup('botark-macos-x64-dmg', findMatching(/^BotArk-.*-x64\.dmg$/, 1, 1))
+              stageGroup('botark-macos-x64-zip', findMatching(/^BotArk-.*-x64\.zip$/, 1, 1))
+            }
+            const metaFiles = [
+              ...findMatching(/^latest-mac\.yml$/, 1, 1),
+              ...findMatching(/\.blockmap$/, 1)
+            ]
+            stageGroup('botark-macos-update-metadata', metaFiles, true)
+          } else if (matrixOs === 'windows-latest') {
+            stageGroup('botark-windows-x64-setup', findMatching(/^BotArk-Setup-.*-x64\.exe$/, 1, 1))
+            stageGroup('botark-windows-x64-portable', findMatching(/^BotArk-Portable-.*-x64\.exe$/, 1, 1))
+            const metaFiles = [
+              ...findMatching(/^latest\.yml$/, 1, 1),
+              ...findMatching(/\.blockmap$/, 1)
+            ]
+            stageGroup('botark-windows-update-metadata', metaFiles, true)
+          } else if (matrixOs === 'ubuntu-latest') {
+            stageGroup('botark-linux-x64-appimage', findMatching(/^BotArk-.*-linux-x64\.AppImage$/, 1, 1))
+            stageGroup('botark-linux-x64-deb', findMatching(/^BotArk-.*-linux-x64\.deb$/, 1, 1))
+            const metaFiles = [
+              ...findMatching(/^latest-linux\.yml$/, 1, 1),
+              ...findMatching(/\.blockmap$/, 0)
+            ]
+            stageGroup('botark-linux-update-metadata', metaFiles, true)
+          } else {
+            throw new Error(`Unsupported MATRIX_OS: ${matrixOs}`)
+          }
+
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              [
+                `### Desktop Artifacts (${matrixOs}, arch_mode=${archMode})`,
+                '| Artifact | File | Size (bytes / MiB) | SHA256 |',
+                '|---|---|---|---|',
+                ...summaryRows,
+                ''
+              ].join('\n')
+            )
+          }
+          EOF
+      - name: Upload macOS ARM64 DMG (primary Apple Silicon download)
+        if: ${{ matrix.os == 'macos-latest' }}
+        uses: actions/upload-artifact@v7
         with:
-          name: botark-${{ matrix.os }}
+          name: botark-macos-arm64-dmg
+          path: release/artifacts/botark-macos-arm64-dmg
           retention-days: 3
           if-no-files-found: error
-          path: |
-            release/*.dmg
-            release/*.zip
-            release/*.exe
-            release/*.AppImage
-            release/*.deb
-            release/*.blockmap
-            release/latest*.yml
+      - name: Upload macOS x64 DMG
+        if: ${{ matrix.os == 'macos-latest' && matrix.arch_mode == 'all' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-macos-x64-dmg
+          path: release/artifacts/botark-macos-x64-dmg
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload macOS ARM64 ZIP
+        if: ${{ matrix.os == 'macos-latest' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-macos-arm64-zip
+          path: release/artifacts/botark-macos-arm64-zip
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload macOS x64 ZIP
+        if: ${{ matrix.os == 'macos-latest' && matrix.arch_mode == 'all' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-macos-x64-zip
+          path: release/artifacts/botark-macos-x64-zip
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload macOS update metadata
+        if: ${{ matrix.os == 'macos-latest' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-macos-update-metadata
+          path: release/artifacts/botark-macos-update-metadata
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload Windows x64 Setup installer
+        if: ${{ matrix.os == 'windows-latest' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-windows-x64-setup
+          path: release/artifacts/botark-windows-x64-setup
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload Windows x64 Portable executable
+        if: ${{ matrix.os == 'windows-latest' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-windows-x64-portable
+          path: release/artifacts/botark-windows-x64-portable
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload Windows update metadata
+        if: ${{ matrix.os == 'windows-latest' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-windows-update-metadata
+          path: release/artifacts/botark-windows-update-metadata
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload Linux x64 AppImage
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-linux-x64-appimage
+          path: release/artifacts/botark-linux-x64-appimage
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload Linux x64 deb package
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-linux-x64-deb
+          path: release/artifacts/botark-linux-x64-deb
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload Linux update metadata
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: botark-linux-update-metadata
+          path: release/artifacts/botark-linux-update-metadata
+          retention-days: 3
+          if-no-files-found: error
 
   rust-hub:
     name: Rust Hub Verify (Cargo & Dual-Stack Parity)
