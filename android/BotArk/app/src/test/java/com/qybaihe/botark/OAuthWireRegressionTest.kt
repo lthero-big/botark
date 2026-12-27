@@ -1,7 +1,6 @@
 package com.qybaihe.botark
 
 import com.qybaihe.botark.service.*
-import com.sun.net.httpserver.HttpServer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -17,7 +16,6 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
@@ -594,85 +592,121 @@ class OAuthWireRegressionTest {
     // -------------------------------------------------------------------------
 
     private class SyntheticGitHubIdp : Closeable {
-        private val server: HttpServer = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+        private val serverSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         private val executor = Executors.newCachedThreadPool()
+        private val running = AtomicBoolean(true)
         private val nextSubject = AtomicInteger(9001)
         private val issuedCodes = mutableMapOf<String, Pair<Int, String>>()
         private val issuedTokens = mutableMapOf<String, Pair<Int, String>>()
         @Volatile var activeEmail: String = "oauth-wire@example.test"
 
-        val baseUrl: String get() = "http://127.0.0.1:${server.address.port}"
+        val baseUrl: String get() = "http://127.0.0.1:${serverSocket.localPort}"
 
         init {
-            server.executor = executor
-            server.createContext("/authorize") { ex ->
-                val params = parseQuery(ex.requestURI.rawQuery)
-                val redirectUri = params["redirect_uri"].orEmpty()
-                val state = params["state"].orEmpty()
-                val code = "ghcode_${UUID.randomUUID()}"
-                val subjectId = nextSubject.getAndIncrement()
-                synchronized(issuedCodes) {
-                    issuedCodes[code] = subjectId to activeEmail
+            executor.submit {
+                while (running.get()) {
+                    val sock = try {
+                        serverSocket.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    executor.submit { handleSocket(sock) }
                 }
-                val sep = if ('?' in redirectUri) '&' else '?'
-                val location = "$redirectUri${sep}code=${urlEncode(code)}&state=${urlEncode(state)}"
-                ex.responseHeaders.add("Location", location)
-                ex.sendResponseHeaders(302, -1)
-                ex.close()
             }
-            server.createContext("/token") { ex ->
-                val body = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
-                val form = parseQuery(body)
-                val code = form["code"].orEmpty()
-                val identity = synchronized(issuedCodes) { issuedCodes.remove(code) }
-                if (identity == null) {
-                    writeJson(ex, 400, """{"error":"invalid_grant"}""")
-                    return@createContext
-                }
-                val token = "ghacc_${UUID.randomUUID()}"
-                synchronized(issuedTokens) {
-                    issuedTokens[token] = identity
-                }
-                writeJson(ex, 200, """{"access_token":"$token","token_type":"bearer","scope":"read:user user:email"}""")
-            }
-            server.createContext("/user/emails") { ex ->
-                val token = ex.requestHeaders.getFirst("Authorization")?.removePrefix("Bearer ")?.trim().orEmpty()
-                val identity = synchronized(issuedTokens) { issuedTokens[token] }
-                if (identity == null) {
-                    writeJson(ex, 401, """{"message":"Bad credentials"}""")
-                    return@createContext
-                }
-                writeJson(
-                    ex,
-                    200,
-                    """[{"email":"${identity.second}","primary":true,"verified":true}]"""
-                )
-            }
-            server.createContext("/user") { ex ->
-                val token = ex.requestHeaders.getFirst("Authorization")?.removePrefix("Bearer ")?.trim().orEmpty()
-                val identity = synchronized(issuedTokens) { issuedTokens[token] }
-                if (identity == null) {
-                    writeJson(ex, 401, """{"message":"Bad credentials"}""")
-                    return@createContext
-                }
-                writeJson(
-                    ex,
-                    200,
-                    """{"id":${identity.first},"login":"synth_${identity.first}","name":"Synthetic OAuth User"}"""
-                )
-            }
-            server.start()
         }
 
-        private fun writeJson(ex: com.sun.net.httpserver.HttpExchange, status: Int, json: String) {
-            val bytes = json.toByteArray(Charsets.UTF_8)
-            ex.responseHeaders.add("Content-Type", "application/json")
-            ex.sendResponseHeaders(status, bytes.size.toLong())
-            ex.responseBody.use { it.write(bytes) }
+        private fun handleSocket(socket: Socket) {
+            try {
+                val input = BufferedInputStream(socket.getInputStream())
+                val out = BufferedOutputStream(socket.getOutputStream())
+                val requestLine = readLineCrlf(input) ?: return
+                val parts = requestLine.split(' ')
+                if (parts.size < 2) return
+                val rawTarget = parts[1]
+                val headers = linkedMapOf<String, String>()
+                while (true) {
+                    val line = readLineCrlf(input) ?: break
+                    if (line.isEmpty()) break
+                    val idx = line.indexOf(':')
+                    if (idx > 0) {
+                        headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+                    }
+                }
+                val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+                val bodyText = if (contentLength > 0) readExact(input, contentLength).toString(Charsets.UTF_8) else ""
+                val path = rawTarget.substringBefore('?')
+                val query = parseQuery(rawTarget.substringAfter('?', ""))
+
+                when (path) {
+                    "/authorize" -> {
+                        val redirectUri = query["redirect_uri"].orEmpty()
+                        val state = query["state"].orEmpty()
+                        val code = "ghcode_${UUID.randomUUID()}"
+                        val subjectId = nextSubject.getAndIncrement()
+                        synchronized(issuedCodes) {
+                            issuedCodes[code] = subjectId to activeEmail
+                        }
+                        val sep = if ('?' in redirectUri) '&' else '?'
+                        val location = "$redirectUri${sep}code=${urlEncode(code)}&state=${urlEncode(state)}"
+                        sendHttpResponse(out, 302, "Found", mapOf("Location" to location), ByteArray(0))
+                    }
+                    "/token" -> {
+                        val form = parseQuery(bodyText)
+                        val code = form["code"].orEmpty()
+                        val identity = synchronized(issuedCodes) { issuedCodes.remove(code) }
+                        if (identity == null) {
+                            sendHttpJson(out, 400, """{"error":"invalid_grant"}""")
+                        } else {
+                            val token = "ghacc_${UUID.randomUUID()}"
+                            synchronized(issuedTokens) {
+                                issuedTokens[token] = identity
+                            }
+                            sendHttpJson(
+                                out,
+                                200,
+                                """{"access_token":"$token","token_type":"bearer","scope":"read:user user:email"}"""
+                            )
+                        }
+                    }
+                    "/user/emails" -> {
+                        val token = headers["authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
+                        val identity = synchronized(issuedTokens) { issuedTokens[token] }
+                        if (identity == null) {
+                            sendHttpJson(out, 401, """{"message":"Bad credentials"}""")
+                        } else {
+                            sendHttpJson(
+                                out,
+                                200,
+                                """[{"email":"${identity.second}","primary":true,"verified":true}]"""
+                            )
+                        }
+                    }
+                    "/user" -> {
+                        val token = headers["authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
+                        val identity = synchronized(issuedTokens) { issuedTokens[token] }
+                        if (identity == null) {
+                            sendHttpJson(out, 401, """{"message":"Bad credentials"}""")
+                        } else {
+                            sendHttpJson(
+                                out,
+                                200,
+                                """{"id":${identity.first},"login":"synth_${identity.first}","name":"Synthetic OAuth User"}"""
+                            )
+                        }
+                    }
+                    else -> sendHttpJson(out, 404, """{"message":"Not found"}""")
+                }
+                out.flush()
+            } catch (_: Exception) {
+                // Socket closed during teardown
+            } finally {
+                runCatching { socket.close() }
+            }
         }
 
         override fun close() {
-            server.stop(0)
+            running.set(false)
+            runCatching { serverSocket.close() }
             executor.shutdownNow()
         }
     }
@@ -1236,17 +1270,8 @@ class OAuthWireRegressionTest {
             }
         }.toString()
 
-        private fun sendJson(out: BufferedOutputStream, status: Int, json: String) {
-            val reason = when (status) {
-                200 -> "OK"
-                400 -> "Bad Request"
-                401 -> "Unauthorized"
-                403 -> "Forbidden"
-                404 -> "Not Found"
-                else -> "Error"
-            }
-            sendResponse(out, status, reason, mapOf("Content-Type" to "application/json"), json.toByteArray(Charsets.UTF_8))
-        }
+        private fun sendJson(out: BufferedOutputStream, status: Int, json: String) =
+            sendHttpJson(out, status, json)
 
         private fun sendResponse(
             out: BufferedOutputStream,
@@ -1254,18 +1279,7 @@ class OAuthWireRegressionTest {
             reason: String,
             headers: Map<String, String>,
             body: ByteArray
-        ) {
-            val sb = StringBuilder()
-            sb.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
-            sb.append("Content-Length: ").append(body.size).append("\r\n")
-            sb.append("Connection: close\r\n")
-            for ((k, v) in headers) {
-                sb.append(k).append(": ").append(v).append("\r\n")
-            }
-            sb.append("\r\n")
-            out.write(sb.toString().toByteArray(Charsets.US_ASCII))
-            if (body.isNotEmpty()) out.write(body)
-        }
+        ) = sendHttpResponse(out, status, reason, headers, body)
 
         override fun close() {
             running.set(false)
@@ -1457,6 +1471,37 @@ class OAuthWireRegressionTest {
     }
 
     companion object {
+        private fun sendHttpJson(out: BufferedOutputStream, status: Int, json: String) {
+            val reason = when (status) {
+                200 -> "OK"
+                400 -> "Bad Request"
+                401 -> "Unauthorized"
+                403 -> "Forbidden"
+                404 -> "Not Found"
+                else -> "Error"
+            }
+            sendHttpResponse(out, status, reason, mapOf("Content-Type" to "application/json"), json.toByteArray(Charsets.UTF_8))
+        }
+
+        private fun sendHttpResponse(
+            out: BufferedOutputStream,
+            status: Int,
+            reason: String,
+            headers: Map<String, String>,
+            body: ByteArray
+        ) {
+            val sb = StringBuilder()
+            sb.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
+            sb.append("Content-Length: ").append(body.size).append("\r\n")
+            sb.append("Connection: close\r\n")
+            for ((k, v) in headers) {
+                sb.append(k).append(": ").append(v).append("\r\n")
+            }
+            sb.append("\r\n")
+            out.write(sb.toString().toByteArray(Charsets.US_ASCII))
+            if (body.isNotEmpty()) out.write(body)
+        }
+
         private fun urlEncode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
         private fun parseQuery(raw: String?): Map<String, String> {
