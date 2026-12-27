@@ -14,7 +14,7 @@ afterEach(() => {
   Reflect.deleteProperty(window, 'api')
 })
 
-it.each(['disabled', 'denied', 'enabled'])('desktop login button follows Hub policy (%s)', async mode => {
+it.each(['disabled', 'fallback', 'denied', 'enabled'])('desktop login button follows Hub policy (%s)', async mode => {
   const profile = {
     id: 'local', hubId: 'alpha', endpointUrl: 'https://hub.example.invalid', displayName: 'Alpha',
     userAuthEnabled: true, accounts: [], clockOffsetMs: 0, connectionState: 'disconnected'
@@ -32,7 +32,7 @@ it.each(['disabled', 'denied', 'enabled'])('desktop login button follows Hub pol
   })
   vi.spyOn(defaultHubAdminClient, 'fetchAuthMethods').mockResolvedValue({
     passwordEnabled: true, oauthEnabled: mode !== 'disabled', oauthProviders: mode === 'disabled' ? [] : ['github'],
-    registrationPolicy: 'closed', selfRegistrationEnabled: false, source: 'auth_methods'
+    registrationPolicy: 'closed', selfRegistrationEnabled: false, source: mode === 'fallback' ? 'health_fallback' : 'auth_methods'
   })
   const connected = vi.fn()
   const connectActiveWs = vi.fn(async () => {})
@@ -46,7 +46,7 @@ it.each(['disabled', 'denied', 'enabled'])('desktop login button follows Hub pol
     await act(async () => root.render(createElement(ServerConnectionPanel, { onConnected: connected })))
     await act(async () => clickNode(findByTestId(el, 'open-pair-server-alpha')))
     const button = findByTestId(el, 'oauth-login-btn-github')
-    if (mode === 'disabled') {
+    if (mode === 'disabled' || mode === 'fallback') {
       expect(button).toBeFalsy()
       expect(start).not.toHaveBeenCalled()
     } else {

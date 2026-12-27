@@ -25,7 +25,7 @@ import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
 import { formatBuildTimestamp, getClientWebBuildInfo } from '@/lib/webBuildUpdate'
 import { getDesktopServerProfilesBridge } from '@/services/desktopHubVaultBridge'
-import { extractAuthErrorFromUnknown, type HubOAuthProvider } from '@/services/hubAdminClient'
+import { defaultHubAdminClient, extractAuthErrorFromUnknown, type HubOAuthProvider } from '@/services/hubAdminClient'
 import { detectSameOriginServerUrl, normalizeServerUrl, WEB_HUB_CLIENT_VERSION } from '@/services/hubClient'
 import {
   makeHubScopeKey,
@@ -34,6 +34,18 @@ import {
 } from '@/store/hubConnectionStore'
 import { DynamicHubLoginForm } from './auth'
 import { UnifiedDeviceManager } from './UnifiedDeviceManager'
+
+// Desktop never offers a browser redirect based on the legacy health fallback.
+const desktopAuthClient = {
+  ...defaultHubAdminClient,
+  async fetchAuthMethods(endpointUrl: string) {
+    const methods = await defaultHubAdminClient.fetchAuthMethods(endpointUrl)
+    const bridge = (window as Window & { desktopHubOAuth?: { start?: unknown } }).desktopHubOAuth
+    if (methods.source === 'auth_methods' && endpointUrl.startsWith('https://') &&
+        typeof bridge?.start === 'function') return methods
+    return { ...methods, oauthEnabled: false, oauthProviders: [] }
+  }
+}
 
 export interface ServerConnectionPanelProps {
   readonly compact?: boolean
@@ -736,6 +748,7 @@ export function ServerConnectionPanel({
                       ) : authMode === 'password' ? (
                         <DynamicHubLoginForm
                           key={profile.endpointUrl}
+                          client={desktop ? desktopAuthClient : undefined}
                           onOAuthNavigate={desktop ? provider => { void startOAuth(profile, provider) } : undefined}
                           compact
                           endpointUrl={profile.endpointUrl}
