@@ -1,38 +1,41 @@
-# RHEA-680 后台好友协作与可持续内部协作线程双栈独立契约（FROZEN v1）
+# RHEA-680 后台好友协作与可持续内部协作线程 Rust-First 独立契约（FROZEN v1）
 
 - **Contract ID**: `rhea-680-collab-contract/v1`
-- **Status**: **FROZEN（Batch A0 · RHEA-683 冻结产出，作为 Batch A / B / C / D 单一规范源）**
+- **Architecture Mode**: **Rust-First 单一新功能后端（`rust/botark-hub`，优先适配 `18852`）+ 共享前端契约类型（`src/shared/`）**
+- **Status**: **FROZEN（Batch A0 · RHEA-683 冻结产出，作为 RHEA-685 / RHEA-686 / RHEA-687 单一规范源）**
 - **Parent Issue**: `RHEA-680`（`[P0 协作架构] 后台好友任务与连续上下文（不堆独立聊天）`）
 - **Baseline Commit**: `aa5ec454dc9259818643d391d39275f8bc0c341d33`（`main` @ `aa5ec45`）
 - **Golden Test Vectors**: [`docs/architecture/rhea-680-test-vectors.json`](./rhea-680-test-vectors.json)
 - **Target Consumers**:
-  - **Batch A (`RHEA-684`)**：`src/shared/hub/`、`src/shared/botDelegation/`、`src/main/hubPrototype/`
-  - **Batch B (`RHEA-685`)**：`rust/botark-hub/src/{models,hub_state,delegation,context_governance,server,storage}.rs`
-  - **Batch C (`RHEA-686`)**：Web / 桌面端（`src/renderer/src/services/hubClient.ts`、`hubConnectionStore.ts`、`LunaHubWorkspace.tsx`、`LunaChatPane.tsx`、`HubConversationInspector.tsx`、`liveRunsModel.ts`、`BotList.tsx`）与移动端（`android/.../HubClient.kt`、`LiveRunsSection.kt`、`LiveRunsSection.swift`）
-  - **Batch D (`RHEA-687`)**：合成上游全量回归（T1–T8）与交接 Dot 真实 Gemini 复验（T9）
+  - **Batch B (`RHEA-685`)**：`src/shared/` 共享契约类型声明 + `rust/botark-hub/src/{models,hub_state,delegation,context_governance,server,storage}.rs`（唯一新功能后端，优先适配 `18852`）
+  - **Batch C (`RHEA-686`)**：共享 Web / 桌面 / 移动端客户端（`src/renderer/src/services/hubClient.ts`、`hubConnectionStore.ts`、`LunaHubWorkspace.tsx`、`LunaChatPane.tsx`、`HubConversationInspector.tsx`、`liveRunsModel.ts`、`BotList.tsx`、`android/.../HubClient.kt`、`LiveRunsSection.kt`、`LiveRunsSection.swift`，优先适配 `18852` Rust Hub，并对旧基线优雅降级）
+  - **Batch D (`RHEA-687`)**：Rust Hub 合成上游全量回归验收（T1–T8）与交接 Dot 在 `18852` 环境执行真实 Gemini 复验（T9）
+- **Legacy TS Hub 历史基线边界（`18842` / `src/main/hubPrototype/`）**：
+  - 战略明确采用 **Rust-First**：仅在 `rust/botark-hub` 实现后台好友协作新功能后端（原重复 TS 引擎工单 `RHEA-684` 已取消，不再要求 TS Hub 重复实现新功能或 TS↔Rust 新功能双栈对拍）。
+  - 既有 TS Hub（`18842` / `src/main/hubPrototype/`）**仅保留为历史基线与回滚路径**：不新增后台好友协作后端引擎、不删除、不改动既有网络/安全保护边界、不迁移真实 Key，并保证既有 TS 单元与安全回归测试零破坏。
 
 ---
 
 ## 0. 设计目标、安全红线与端到端数据流
 
 ### 0.1 解决的核心问题（`main` @ `aa5ec45` 现状实证）
-1. **普通列表堆积临时会话**：现状每次 A 咨询 B 均创建一条 `kind: 'delegation'` 会话，且 `listConversationPreviews` 全量返回，导致 Web/桌面/移动端普通会话列表持续堆积一次性临时对话。
+1. **普通列表堆积临时会话**：现状每次 A 咨询 B 均创建一条 `kind: 'delegation'` 会话，且 `list_conversation_previews` 全量返回，导致 Web/桌面/移动端普通会话列表持续堆积一次性临时对话。
 2. **身份语义失真**：现状 `delegation` 会话以人类 `ctx.actorId` 作为出站作者，伪装成人类私信而非真实 Bot A 四元组代表用户在后台咨询 Bot B。
-3. **连续咨询冷启动失忆**：现状 TS `invokeUpstreamIsolated`（硬编码 `isolatedRun: true` 单条 prompt）与 Rust `invoke_connector_upstream` 均未维护线程级增量摘要与游标，同一主题连续咨询每轮彻底失忆。
+3. **连续咨询冷启动失忆**：现状 Rust `invoke_connector_upstream`（及历史 TS 基线）未维护线程级增量摘要与游标，同一主题连续咨询每轮彻底失忆。
 4. **运行态易失与 `runId` 割裂**：并行批次仅驻留进程内存，缺少持久化状态机、实时撤权中止与重启零重发收敛；多套 ID（`run_` / `batch_` / `task_` / `preq_` / `del_`）无法统一接入 Active Runs 与原会话折叠卡。
 
 ### 0.2 安全与合规红线（Fail-Closed）
 - 严禁读取、迁移或传输真实 API Key、Bearer Token、浏览器 Cookie、Electron Partition（`persist:*`）、OSID、`__Secure-1PSID` 或本地 CLI 凭据；任何明文凭据在入站/出站/WS/记忆/审计路径一律 fail-closed 拦截。
-- 开发、单测与 CI 阶段全程仅使用合成上游（synthetic upstream）与隔离测试目录，不触碰存量真实用户数据、不开放公网；真实 Gemini 复验仅在合流与安全部署后由 Dot 执行（T9）。
-- 所有 JSON Wire 字段严格采用 **`camelCase`**（Rust 端统一 `#[serde(rename_all = "camelCase")]`），确保 TS Hub 与 Rust Hub 字节级互操作。
+- 开发、单测与 CI 阶段全程仅使用合成上游（synthetic upstream）与隔离测试目录，不触碰存量真实用户数据、不开放公网；真实 Gemini 复验仅在合流与安全部署后由 Dot 在 `18852` Rust Hub 环境执行（T9），不以设计审核或合成模拟替代真实环境验收。
+- 所有 JSON Wire 字段严格采用 **`camelCase`**（Rust 后端 `rust/botark-hub` 统一 `#[serde(rename_all = "camelCase")]`，与 `src/shared/` TypeScript 共享类型声明 1:1 严格对齐）。
 
 ### 0.3 端到端数据流
 
 ```mermaid
 flowchart LR
-  U["用户在原会话 (DM / Group) 触发 A 找 B"] --> H["独立 Hub (TS / Rust)"]
+  U["用户在原会话 (DM / Group) 触发 A 找 B"] --> H["独立 Rust Hub (rust/botark-hub)"]
   H --> G["权限 / 隔离 / 防环 / 幂等去重 / 并发门禁"]
-  G --> T["解析或复用 FriendCollabThread (cth_...)<br/>computeCollabScopeKey (SHA-256)"]
+  G --> T["解析或复用 FriendCollabThread (cth_...)<br/>compute_collab_scope_key (SHA-256)"]
   T --> C["增量上下文编译器<br/>仅本线程 CollabThreadMemory + 近 K 轮 + 本轮核心问题"]
   C --> R["持久化 FriendCollabRun (fcr_...)<br/>状态机推送 WS: collab_run.updated"]
   R --> B["调用目标 Bot B 上游<br/>真实 Bot A 四元组 (authorKind='bot', 非人类私信)"]
@@ -48,15 +51,15 @@ flowchart LR
 
 ### 1.1 `HubConversation.surface` 语义与缺省推断
 
-在共享契约与双栈持久化模型中扩展可选字段 `surface`：
+在 `src/shared/` 共享契约类型与 Rust 后端持久化模型中扩展可选字段 `surface`：
 
 ```ts
 export type ConversationSurface = 'inbox' | 'internal_collab'
 ```
 
-- **TS 契约**：`HubConversation.surface?: ConversationSurface`、`LightweightConversationPreview.surface?: ConversationSurface`。
-- **Rust 契约**：`#[serde(default, skip_serializing_if = "Option::is_none")] pub surface: Option<String>`。
-- **确定性缺省推断函数（`resolveConversationSurface`，TS ↔ Rust 必须完全一致）**：
+- **共享类型声明（`src/shared/`）**：`HubConversation.surface?: ConversationSurface`、`LightweightConversationPreview.surface?: ConversationSurface`。
+- **Rust 后端模型（`rust/botark-hub/src/models.rs`）**：`#[serde(default, skip_serializing_if = "Option::is_none")] pub surface: Option<String>`。
+- **确定性缺省推断函数（`resolve_conversation_surface`，Rust 后端唯一权威执行，前端兼容读取遵循同一规则）**：
   1. 若持久化记录显式存在 `surface === 'inbox'` 或 `surface === 'internal_collab'` → 直接返回该值。
   2. 否则若 `kind === 'delegation'` → 推断为 `'internal_collab'`。
   3. 否则（`kind === 'dm'` 或 `kind === 'group'`）→ 推断为 `'inbox'`。
@@ -78,7 +81,7 @@ export type ConversationSurface = 'inbox' | 'internal_collab'
 
 ### 1.3 存量 `kind: 'delegation'` 会话原地只读归档映射
 
-- Hub 启动加载旧版 `event-log.json` / SQLite 数据时，若发现 `kind === 'delegation'` 且无 `surface` 字段的存量会话：
+- Rust Hub 启动加载存量 `event-log.json`（encrypted-file）或 SQLite 数据时，若发现 `kind === 'delegation'` 且无 `surface` 字段的存量会话：
   1. **原地兼容映射**：在内存与后续快照中推断/补齐 `surface: 'internal_collab'`，并在协作线程视图中投影为只读归档记录（`legacyDelegation: true`、`status: 'archived'`、`collabThreadId: "cth_legacy_<conversationId>"` 或稳定映射 ID）。
   2. **零破坏保留**：严禁删除任何历史消息、`revisions`、`contentSlotId`、附件记录或审计元数据。
   3. **立即降噪**：普通列表（默认 `surface=inbox`）立刻不再展示旧委派残留会话；用户可在原会话「协作历史归档」或显式 `GET /api/hub/v1/collab/threads?includeLegacy=true` / `GET /api/hub/v1/conversations/previews?surface=internal_collab` 中完整只读查阅。
@@ -87,6 +90,8 @@ export type ConversationSurface = 'inbox' | 'internal_collab'
 ---
 
 ## 2. 可持续内部协作线程（`FriendCollabThread`）与 `collabScopeKey` 规范化算法
+
+> **命名与实名别名说明**：本契约冻结的规范实体全名为 **`FriendCollabThread`** 与 **`FriendCollabRun`**（在工单摘要或口头讨论中可简称 `CollabThread` / `CollabRun`）；Wire 协议与持久化存储严格保留全部 `camelCase` 字段与精确 12 态状态机枚举。
 
 ### 2.1 实体主键与线程状态
 
@@ -99,31 +104,31 @@ export type ConversationSurface = 'inbox' | 'internal_collab'
   - `active → archived`：用户或系统调用 `POST /collab/threads/:id/archive` 归档。
   - `archived → active`：用户显式调用 `POST /collab/threads/:id/reopen` 重开，**前置条件**：当前实时重新计算的 `permissionBoundaryHash` 必须仍与线程记录一致且非 `legacyDelegation`；若权限边界已变更或隔离，必须 fail-closed 拒绝 `403 COLLAB_PERMISSION_REVOKED`。
   - `active | archived → closed_revoked`：账号切换 `isolated_account`、单对好友隔离、连接器吊销、Workspace Grant 撤销或主体撤权时强制转入；`closed_revoked` 为永久只读不可重开状态（再次授权后因 `permissionBoundaryHash` 变化自动落入全新 `collabScopeKey`）。
-- **已归档线程的后续触发行为**：若同一 `(A→B, sourceConversationId, topicKey)` 的既有线程已处于 `archived`，后续新咨询默认不静默复活旧归档，而是由 Hub 分配新主题键 `topic_<uuidv7>` 开启全新 `FriendCollabThread`（除非请求显式调用了 `reopen`）。
+- **已归档线程的后续触发行为**：若同一 `(A→B, sourceConversationId, topicKey)` 的既有线程已处于 `archived`，后续新咨询默认不静默复活旧归档，而是由 Rust Hub 分配新主题键 `topic_<uuidv7>` 开启全新 `FriendCollabThread`（除非请求显式调用了 `reopen`）。
 
-### 2.2 输入字段规范化规则（TS ↔ Rust 字节级一致）
+### 2.2 输入字段规范化规则（Rust Hub 权威实现，与黄金向量 100% 字节级一致）
 
-计算 `permissionBoundaryHash` 与 `collabScopeKey` 前，双栈必须执行完全相同的字段清洗与校验：
+计算 `permissionBoundaryHash` 与 `collabScopeKey` 前，必须执行完全确定的字段清洗与校验：
 
 1. **字符串清洗**：对所有字符串字段执行前后空白裁剪（`.trim()`，仅移除 Unicode 空白）。
 2. **禁止控制字符**：任何字段均不得包含 ASCII 控制字符（`0x00..=0x1F` 或 `0x7F`），否则拒绝 `400 INVALID_INPUT`。
-3. **四元组路由键（`formatBotRouteKey`）**：
+3. **四元组路由键（`BotRouteTuple::route_key` / `formatBotRouteKey`）**：
    - `BotRouteTuple = { hubId, providerId, accountId, botId }`。
    - 四个分量裁剪后必须均非空，且任一分量不得包含 `"::"`。
    - 拼接为精确 UTF-8 字符串：`${hubId}::${providerId}::${accountId}::${botId}`。
 4. **`topicKey` 规范化**：
-   - 缺省（`undefined` / `null`）或裁剪后为空字符串 → 规范化为 `"default"`。
+   - 缺省（`None` / `null`）或裁剪后为空字符串 → 规范化为 `"default"`。
    - 非空时 UTF-8 字节长度必须在 `1..=128` 之间，不得包含 `"::"` 或 ASCII 控制字符；允许包含合法 UTF-8 字符（如中文主题名 `"topic_架构评审-01"`，按原始 UTF-8 编码直接序列化，不做转义或大小写折叠）。
    - 显式新建主题推荐使用 `"topic_<uuidv7>"` 或短 slug（如 `"topic_pricing-v2"`）。
 5. **协作模式规范化**：
    - `callerMode` / `targetMode`：`"isolated"` 别名必须先规范化为 `"isolated_account"`；仅允许 `"shared_workspace"` 或 `"isolated_account"`。
-   - `workspaceId`：缺省 / `null` / 空白 → 规范化为 `""`（空字符串）。
+   - `workspaceId`：缺省 / `None` / `null` / 空白 → 规范化为 `""`（空字符串）。
    - `pairIsolationState`：仅允许 `"allowed"` 或 `"isolated"`。
    - `grantVersion`：裁剪后字符串，同账号无显式 grant 时为 `""`；跨账号时为稳定的授权修订串（如 `"rev-1"` 或 `"${sourceRevision}:${targetRevision}:${grantId}"`）。
 
 ### 2.3 规范序列化与 SHA-256 算法（零分隔符注入）
 
-为避免 `|` 拼接在极端字段值下的分隔符碰撞，同时确保 TypeScript（`JSON.stringify` + `src/shared/hub/crypto.ts#sha256Hex`）与 Rust（`serde_json::to_string` + `sha2::Sha256`）在**零外部 JCS 依赖**下输出 100% 字节级一致的 UTF-8 预映像，本契约冻结**固定顺序紧凑 JSON 字符串数组（带域分离版本前缀）**为唯一规范序列化格式：
+为避免 `|` 拼接在极端字段值下的分隔符碰撞，同时确保 Rust 后端（`serde_json::to_string` + `sha2::Sha256`）与 RFC 8259 黄金向量脚本/共享纯函数（`JSON.stringify` + `src/shared/hub/crypto.ts#sha256Hex`）在**零外部 JCS 依赖**下输出 100% 字节级一致的 UTF-8 预映像，本契约冻结**固定顺序紧凑 JSON 字符串数组（带域分离版本前缀）**为唯一规范序列化格式：
 
 #### (A) `permissionBoundaryHash`
 1. 构造长度固定为 6 的 UTF-8 字符串数组（严格顺序，无多余空格）：
@@ -134,7 +139,7 @@ export type ConversationSurface = 'inbox' | 'internal_collab'
 3. 计算 FIPS 180-4 SHA-256，输出 **64 位小写十六进制字符串**。
 
 #### (B) `collabScopeKey`
-1. 计算 `callerRouteKey = formatBotRouteKey(callerRouteTuple)` 与 `targetRouteKey = formatBotRouteKey(targetRouteTuple)`。
+1. 计算 `callerRouteKey = callerRoute.route_key()` 与 `targetRouteKey = targetRoute.route_key()`。
 2. 构造长度固定为 8 的 UTF-8 字符串数组（严格顺序，无多余空格）：
    ```json
    ["botark.collab_scope.v1", tenantId, hubId, callerRouteKey, targetRouteKey, sourceConversationId, topicKey, permissionBoundaryHash]
@@ -142,12 +147,12 @@ export type ConversationSurface = 'inbox' | 'internal_collab'
 3. 按 RFC 8259 紧凑 JSON 序列化为 UTF-8 字节串。
 4. 计算 FIPS 180-4 SHA-256，输出 **64 位小写十六进制字符串**。
 
-#### 强不变量（所有测试向量见 `rhea-680-test-vectors.json`）
+#### 强不变量（所有黄金测试向量见 `rhea-680-test-vectors.json`）
 - **同主题复用**：相同 `(tenantId, hubId, callerRouteTuple, targetRouteTuple, sourceConversationId, topicKey, permissionBoundaryHash)` 必命中同一 `collabScopeKey` 与同一 `active` `collabThreadId`，连续咨询按序累加 `turnCount`（`turnIndex = 1, 2, 3...`）。
 - **定向隔离（`A→B ≠ B→A`）**：数组下标 3（`callerRouteKey`）与下标 4（`targetRouteKey`）严格有序，B 找 A 必然产出不同 `collabScopeKey` 与独立线程及独立授权。
 - **多维硬隔离**：`topicKey`、`sourceConversationId`、任一路由分量（`hubId`/`providerId`/`accountId`/`botId`）或 `permissionBoundaryHash` 任一维度变更，均必然产出完全不同的 `collabScopeKey`，严禁串用上下文或游标。
 
-### 2.4 `FriendCollabThread` 完整数据结构（TS / Rust 1:1 对齐）
+### 2.4 `FriendCollabThread` 完整数据结构（`src/shared/` ↔ Rust `models.rs` 1:1 `camelCase` 对齐）
 
 ```ts
 export interface FriendCollabThread {
@@ -188,10 +193,10 @@ export interface FriendCollabThread {
 
 ### 3.1 统一主键与真实 Bot A 发起者身份
 
-- **统一 `runId`**：`fcr_<uuidv7>`（RFC 9562 UUIDv7），作为后台好友任务在 TS Hub、Rust Hub、Web、桌面 Active Runs、移动端与未来 `RHEA-640` 全局任务中心的唯一稳定运行实例 ID。
+- **统一 `runId`**：`fcr_<uuidv7>`（RFC 9562 UUIDv7），作为后台好友任务在 Rust Hub（`18852`）、Web、桌面 Active Runs、移动端与未来 `RHEA-640` 全局任务中心的唯一稳定运行实例 ID。
 - **关联标识**：保留可选 `batchId`（多目标并发批次）与必选 `correlationId`（防环/跳数追踪链路 ID）。
 - **真实 Bot A 发起者四元组（严禁伪装人类私信）**：
-  - 写入 `backingConversationId` 的出站协作请求必须走 Hub 服务端内部受信任通道（`InternalBotAuthor`），字段冻结如下：
+  - 写入 `backingConversationId` 的出站协作请求必须走 Rust Hub 服务端内部受信任通道（`InternalBotAuthor`），字段冻结如下：
     - `authorKind`: `'bot'`
     - `authorId`: `callerRouteKey`（即 `hubId::providerId::accountId::botId`）
     - `authorDisplayName`: `callerDisplayName`
@@ -230,7 +235,7 @@ export interface FriendCollabThread {
       ```
   - **防伪造约束**：外部 HTTP/WS 客户端调用 `POST /messages` 时，若尝试伪造 `authorKind: 'bot'` 或 `metadata.kind` 为 `friend_collab_request` / `friend_collab_reply`，服务端必须 fail-closed 拒绝 `403 FORBIDDEN`。
 
-### 3.2 有限状态机（6 活跃态 + 6 终态）
+### 3.2 有限状态机（完整保留 6 活跃态 + 6 终态）
 
 ```ts
 export type FriendCollabActiveState =
@@ -254,8 +259,8 @@ export type FriendCollabRunState = FriendCollabActiveState | FriendCollabTermina
 
 - **Active Runs 列表不变量**：
   - `isActive = ACTIVE_STATES.includes(state)`。
-  - **仅活跃态**（6 种）出现在 `GET /api/hub/v1/collab/runs?activeOnly=true` 与前端 Active Runs 运行条/面板中。
-  - **任意终态**（6 种）自动且确定性地从 Active Runs 活跃列表移除；终态结果与错误/重试入口仅保留在原会话折叠协作卡与协作历史归档中。
+  - **仅活跃态**（6 种，对应工单摘要中的排队/执行中细粒度阶段）出现在 `GET /api/hub/v1/collab/runs?activeOnly=true` 与前端 Active Runs 运行条/面板中。
+  - **任意终态**（6 种，`completed` / `failed` / `timeout` / `cancelled` / `revoked_cancelled` / `node_offline`）自动且确定性地从 Active Runs 活跃列表移除；终态结果与错误/重试入口仅保留在原会话折叠协作卡与协作历史归档中。
 
 #### 合法状态跃迁矩阵（严格校验，非法跃迁拒绝）
 
@@ -279,7 +284,7 @@ export interface FriendCollabRun {
   collabThreadId: string                 // "cth_<uuidv7>"
   collabScopeKey: string                 // 64-char hex
   batchId?: string                       // 群聊/多目标并发批次 ID
-  correlationId: string                  // delegationGuard 防环/跳数追踪 ID
+  correlationId: string                  // 防环/跳数追踪 ID
   sourceConversationId: string           // 原 DM/群聊 ID
   sourceMessageId: string                // 触发本轮协作的原会话消息 ID
   callerRoute: BotRouteTuple
@@ -325,12 +330,12 @@ export interface FriendCollabRun {
    - 用户主动与 Bot B 的普通私聊（`surface: 'inbox'`）历史或 session；
    - 其他 `topicKey`、其他 `sourceConversationId`、其他账号或反向 `B→A` 线程的任何消息。
 3. **密钥与敏感凭据 Fail-Closed 拦截**：
-   - 出站前对 `coreQuestion`、授权摘录与线程摘要执行 `redactSecretsInText` + `assertNoSecrets`；若出站请求包含明文密钥/Token/Cookie，直接 fail-closed 拒绝 `403 SECRET_REJECTED`（不发上游、不推进游标）。
-   - 入站目标回复先经 `redactSecretsInText` 与 `frameUntrustedBotReply` 包装（防恶意提示注入污染 Bot A 与原会话），若检测到受限凭据泄漏则脱敏并计入 `redactedSecretCount`（严重凭据泄漏拦截报错）。
+   - 出站前对 `coreQuestion`、授权摘录与线程摘要执行密钥扫描与脱敏校验；若出站请求包含明文密钥/Token/Cookie，直接 fail-closed 拒绝 `403 SECRET_REJECTED`（不发上游、不推进游标）。
+   - 入站目标回复先经敏感凭据扫描与不可信数据隔离包装（防恶意提示注入污染 Bot A 与原会话），若检测到受限凭据泄漏则脱敏并计入 `redactedSecretCount`（严重凭据泄漏拦截报错）。
 
 ### 4.2 `CollabThreadMemory` 数据结构与编译规则
 
-存储键：`${tenantId}::${collabThreadId}`（持久化于 `EventLogSnapshot.collabThreadMemories` / Rust SQLite）。
+存储键：`${tenantId}::${collabThreadId}`（持久化于 Rust Hub encrypted-file / SQLite 存储层的 `collabThreadMemories`）。
 
 ```ts
 export interface CollabThreadMemoryEntry {
@@ -366,10 +371,10 @@ export interface CollabThreadMemory {
 }
 ```
 
-#### 编译输入三段式组成（受 `ContextBudget` 严格约束）
+#### 编译输入三段式组成（在 `rust/botark-hub/src/context_governance.rs` 受 `ContextBudget` 严格约束）
 1. **线程摘要前缀（`systemPrefix`）**：由 `CollabThreadMemory.entries` 确定性编译，标注 `collabThreadId`、`topicKey`、每轮 `turnIndex` 与 `runId` 溯源标记，确保关键约束与历史结论不丢失。
-2. **近期相关问答（近 `K` 轮）**：从本 `backingConversationId` 读取最近 `K` 轮已完成问答（默认 `K = 3`，服务端允许范围 `1..=6`，按 Token 预算向下裁剪，遵循 `stripAccumulatedQuotedText` 零嵌套引用膨胀规则）。
-3. **本轮核心问题与授权摘录**：本轮提炼后的 `coreQuestion` + 用户显式授权的最小摘录（经 `trimDelegationContext` 按 `authorizedExcerptIds` 与 `maxContextChars` 裁剪）与授权附件引用（受 `maxAttachments` 与 Artifact ACL 门禁）。
+2. **近期相关问答（近 `K` 轮）**：从本 `backingConversationId` 读取最近 `K` 轮已完成问答（默认 `K = 3`，服务端允许范围 `1..=6`，按 Token 预算向下裁剪，遵循零嵌套引用膨胀剥离规则）。
+3. **本轮核心问题与授权摘录**：本轮提炼后的 `coreQuestion` + 用户显式授权的最小摘录（按 `authorizedExcerptIds` 与 `maxContextChars` 裁剪）与授权附件引用（受 `maxAttachments` 与 Artifact ACL 门禁）。
 
 ### 4.3 无状态与有状态提供商双模式游标规则
 
@@ -377,7 +382,7 @@ export interface CollabThreadMemory {
 | --- | --- | --- | --- | --- |
 | **无状态提供商**（`stateless` 或 `returnsStableSessionId === false`） | `gemini`, `qwen`, `doubao`, `grok`, `ds-bot` | 取消“单条冷启动 prompt”硬编码；传入 `systemPrefix`（含 `CollabThreadMemory`）+ 增量 `geminiHistory` / `openAiHistory`（近 `K` 轮）+ 本轮 `coreQuestion` | `botCursors["${tenantId}::${collabThreadId}::${targetRouteKey}"]` | **仅在目标回复成功送达并写入线程归档（`completed`）后推进**；`failed` / `timeout` / `cancelled` / `revoked_cancelled` / `node_offline` / `HUB_RESTART_INTERRUPTED` 严禁推进 |
 | **有状态提供商**（`stateful` 且 `returnsStableSessionId === true`） | `meta-muse`, `hark`, `hermes`, `antigravity`, `gemini-web` | 首次（`turnIndex === 1`）或 session 轮转时发送 `systemPrefix` + `coreQuestion` 并绑定 `collabProviderSessionId`；后续轮次仅发本轮增量 `coreQuestion` + 新增授权摘录 | 线程专属 `thread.collabProviderSessionId` + `botCursors["${tenantId}::${collabThreadId}::${targetRouteKey}"]`（严禁复用用户主动 DM session） | 仅在 `completed` 时推进游标；若上游 session 失效/轮转，自动用 `CollabThreadMemory` 重建（记录 `modeUsed: 'stateless_collab_rebuilt'`） |
-| **无隔离委派能力平台**（`isolatedDelegation === 'none'`） | `dot`, `cue`, `ds-bot`, `orca`, `today` | 遵循 `delegationGuard` 默认 fail-closed 约束（除非明确配置合规桥接）；T2/T4 桌面执行节点离线时诚实返回 `node_offline`（`503 EXECUTION_NODE_OFFLINE` + `nativeWebUrl`） | — | 不推进游标、不伪造在线 |
+| **无隔离委派能力平台**（`isolatedDelegation === 'none'`） | `dot`, `cue`, `ds-bot`, `orca`, `today` | 遵循默认 fail-closed 约束（除非明确配置合规桥接）；T2/T4 桌面执行节点离线时诚实返回 `node_offline`（`503 EXECUTION_NODE_OFFLINE` + `nativeWebUrl`） | — | 不推进游标、不伪造在线 |
 
 ### 4.4 `CollabContextAudit` 可观测审计结构
 
@@ -408,7 +413,7 @@ export interface CollabContextAudit {
   ```
 - `dedupKey = sha256Hex(utf8(canonicalDedupJson))`（64 位小写 hex）。
 - 同时计算请求业务内容哈希 `payloadHash = sha256Hex(utf8(JSON.stringify(["botark.collab_payload.v1", coreQuestion.trim(), authorizedExcerptIdsSorted, authorizedArtifactIdsSorted])))`。
-- **幂等行为（跨 Hub 重启持久生效）**：
+- **幂等行为（跨 Rust Hub 重启持久生效）**：
   - 若 `collabDedupLedger[dedupKey]` 已存在且 `payloadHash` 一致 → 不再发起上游调用，直接返回既有 `FriendCollabRun` 与 `{ deduplicated: true }`。
   - 若 `collabDedupLedger[dedupKey]` 已存在但 `payloadHash` 冲突 → fail-closed 拒绝 `409 IDEMPOTENCY_CONFLICT`。
   - 重试端点 `POST /collab/runs/:runId/retry` 必须携带全新的 `retryIdempotencyKey`（若复用同一个 `retryIdempotencyKey` 则返回对应的重试实例 `deduplicated: true`）。
@@ -416,30 +421,30 @@ export interface CollabContextAudit {
 ### 5.2 并发控制与防环护栏
 - **同线程串行队列**：同一 `collabThreadId` 同一时刻最多 1 个执行中（`compiling_context`..`synthesizing`）任务（`maxInFlightPerThread = 1`），后续请求按 FIFO 停留在 `queued`，确保 `turnIndex`、`CollabThreadMemory` 与 `botCursors` 严格有序不写乱。
 - **异目标受控并行**：不同 `targetRouteKey`（如 A 同时咨询 B 与 C，或群聊多目标并发）允许真正并行执行，硬上限 **`HARD_MAX_PARALLEL_CONCURRENCY = 4`**（单批次 / 单源会话活跃并发上限），超限 fail-closed 返回 **`429 CONCURRENCY_LIMIT_EXCEEDED`**。
-- **防环与跳数上限**（复用 `src/shared/hub/delegationGuard.ts`）：
+- **防环与跳数上限**（在 `rust/botark-hub/src/delegation.rs` 强制执行，常量与 `src/shared/hub/delegationGuard.ts` 一致）：
   - 持久化 `traceByCorrelation` 与 `hopsByCorrelation`；
   - `maxDepth <= 3`、`maxTotalHops <= 8`、`maxRoundsPerChain <= 6`（服务端向下钳制，调用方不可调高）；
   - 检测到 `self_delegation_forbidden`、`cycle_detected`（例如 `A → B → A`）、`duplicate_hop_in_chain`、`max_depth_exceeded`、`max_hops_exceeded` 时，一律 fail-closed 拒绝 **`403 DELEGATION_GUARD_BLOCKED`**（附具体 `denyCode`）；
   - 单次人类消息触发默认限制 `maxAutoHopsPerTrigger = 1`，杜绝 A↔B 乒乓循环。
 
-### 5.3 实时撤权中止（AbortController / CancellationToken）
+### 5.3 实时撤权中止（Rust `CancellationToken` 唯一后端实现）
 
-以下任意安全策略变更事件触发时，Hub 必须在同事务/同事件循环内定位所有受影响的活跃 `FriendCollabRun` 与 `FriendCollabThread`：
+以下任意安全策略变更事件触发时，Rust Hub 必须在同事务/同状态锁更新路径内定位所有受影响的活跃 `FriendCollabRun` 与 `FriendCollabThread`：
 1. 账号协作模式切换为 `isolated_account` 或离开目标 `workspaceId`；
 2. 单对好友设置隔离（`PATCH /api/hub/v1/friends/relationships` `isolated: true`）；
 3. 目标或发起方连接器被禁用/删除/吊销凭据；
 4. Workspace Contact Grant 被撤销或过期；
 5. 发起方设备被吊销（`device.revoked`）或用户被移出原会话（`participant.removed`）。
 
-**强制收敛动作**：
-- TS Hub 立即调用对应运行句柄的 `AbortController.abort('COLLAB_PERMISSION_REVOKED')`；Rust Hub 立即调用 `CancellationToken::cancel()`。
+**强制收敛动作（Rust `tokio_util::sync::CancellationToken`）**：
+- Rust Hub 立即调用对应运行句柄的 `CancellationToken::cancel()`，即时中止正在进行的 HTTP/SSE 上游调用或队列等待。
 - 活跃 `FriendCollabRun` 立即转入终态 `revoked_cancelled`（`retryable: false`、`errorCode: 'COLLAB_PERMISSION_REVOKED'`、`completedAtMs: nowMs`），**不写入延迟到达的脏回复、不推进 `botCursors`**。
 - 受影响 `FriendCollabThread` 状态置为 `closed_revoked`（`revokedAtMs: nowMs`、`revokedReason`）。
 - 推送 `collab_run.updated` 与 `collab_thread.updated` WS 事件（使客户端 Active Runs 立即移除），并写入允许列表结构化审计日志。
 
-### 5.4 WS 投影事件白名单（TS `eventStore.ts` ↔ Rust `hub_state.rs` 100% 一致）
+### 5.4 WS 投影事件白名单（Rust `hub_state.rs` + `src/shared/` 共享类型对齐）
 
-在 `HubEventType` 与 `allowKeysByType` / `project_event` 中新增 2 类事件，沿用现有 `ProjectedHubEvent` 信封（`eventId`, `conversationId = sourceConversationId`, `visibleSeq`, `type`, `actorId`, `occurredAtMs`, `payload`）与主体可见性过滤（仅 `sourceConversationId` 内同 `tenantId` 已授权活跃参与者可见）：
+在 Rust `rust/botark-hub/src/hub_state.rs`（`project_event`）与 `src/shared/` 共享事件类型中新增 2 类事件，沿用现有 `ProjectedHubEvent` 信封（`eventId`, `conversationId = sourceConversationId`, `visibleSeq`, `type`, `actorId`, `occurredAtMs`, `payload`）与主体可见性过滤（仅 `sourceConversationId` 内同 `tenantId` 已授权活跃参与者可见）：
 
 1. **`collab_run.updated` 允许字段白名单（严格 22 个字段）**：
    ```json
@@ -492,9 +497,9 @@ export interface CollabContextAudit {
   `rawPrompt`, `coreQuestion`, `rawResponse`, `replyText`, `replySummary`, `systemPrefix`, `geminiHistory`, `openAiHistory`, `apiKey`, `accessToken`, `refreshToken`, `cookie`, `cookies`, `authorization`, `signingKeyBase64Url`, `errorStack`, `collabProviderSessionId`。
 - **WS 断线重连对账协议**：客户端 WS 重连成功后，必须并行/顺序调用 `GET /api/hub/v1/collab/runs?activeOnly=true` 与基于 `opaqueCursor` 的增量拉取，以服务端最新快照覆盖本地 Active Runs 集合，确保断线期间已结束任务确定性清零、原会话折叠卡状态完整。
 
-### 5.5 Hub 重启收敛规则（零重复发送上游）
+### 5.5 Rust Hub 重启收敛规则（零重复发送上游）
 
-Hub（TS 或 Rust）在进程启动并完成持久化状态（加密 JSON 或 SQLite）加载后、对外开放 HTTP/WS 端口前，必须同步执行一次确定性恢复扫描 `reconcileCollabRunsOnStartup(nowMs)`：
+Rust Hub（`rust/botark-hub`）在进程启动并完成持久化状态（encrypted-file 或 SQLite）加载后、对外开放 HTTP/WS 端口前，必须同步执行一次确定性恢复扫描 `reconcile_collab_runs_on_startup(now_ms)`：
 
 1. 遍历全部持久化 `FriendCollabRun`：
    - **若 `state` 属于活跃态（`queued | compiling_context | waiting_approval | dispatching | waiting_reply | synthesizing`）**：
@@ -516,23 +521,23 @@ Hub（TS 或 Rust）在进程启动并完成持久化状态（加密 JSON 或 SQ
 
 ## 6. HTTP API 契约清单（8 个标准端点与向后兼容矩阵）
 
-> 统一错误信封（与现有 TS/Rust `httpServer` / `server.rs` 一致）：
+> 统一错误信封（与现有 Rust `rust/botark-hub/src/server.rs` 一致）：
 > `{ "ok": false, "error": { "code": "<ERROR_CODE>", "message": "<sanitized message>", "details"?: { ... } } }`（兼容顶层 `code`/`error` 断言，严禁含密钥或堆栈）。
 
-### 6.1 8 个核心端点契约总览
+### 6.1 8 个核心端点契约总览（Rust Hub 唯一权威实现）
 
 | # | Method & Path | Auth & 安全要求 | Query / Body 契约 | 响应契约（`200` / `201`） | 关键错误码与 ACL |
 | --- | --- | --- | --- | --- | --- |
 | **1** | `GET /api/hub/v1/conversations/previews` | `Bearer` (`sync:read`) | Query: `surface?: 'inbox' \| 'internal_collab' \| 'all'`（默认 `'inbox'`），`includeInternal?: 'true' \| 'false'` | `{ ok: true, surfaceFilter: 'inbox'\|'internal_collab'\|'all', previews: LightweightConversationPreview[] }`（每项含 `surface` 字段） | `400 INVALID_INPUT`（非法 `surface`）、`401 UNAUTHORIZED`、`403 DEVICE_REVOKED`；仅返回同 `tenantId` 且 `actorId` 为活跃参与者的会话 |
 | **2** | `GET /api/hub/v1/collab/runs` | `Bearer` (`sync:read`) | Query: `activeOnly?: 'true' \| 'false'`（默认 `'false'`），`sourceConversationId?: string`，`collabThreadId?: string`，`limit?: number`（默认 `50`，上限 `200`） | `{ ok: true, activeCount: number, runs: FriendCollabRun[], serverTimeMs: number }`（按 `updatedAtMs DESC, runId DESC` 排序；`activeOnly=true` 仅返回 6 种活跃态） | `400 INVALID_INPUT`、`403 FORBIDDEN`（指定了非参与者的 `sourceConversationId` 或跨租户 `collabThreadId`） |
-| **3** | `POST /api/hub/v1/collab/runs/:runId/cancel` | `Bearer` (`sync:write` + Replay 防重放) | Body（可选）: `{ reason?: string, idempotencyKey?: string }` | `{ ok: true, run: FriendCollabRun, alreadyTerminal: boolean, abortedUpstream: boolean }`（活跃态立即 abort 并置 `cancelled`；已是 `cancelled` 幂等返回 `200 alreadyTerminal: true`） | `404 NOT_FOUND`（跨租户/不可见一律隐藏或 `403 FORBIDDEN`）、`409 RUN_ALREADY_TERMINAL`（已 `completed`/`revoked_cancelled` 等非 `cancelled` 终态时返回当前状态语义或由 `alreadyTerminal: true` 幂等收敛——规范约定：**已是 `cancelled` 返回 `200 { alreadyTerminal: true }`；已是其他终态如 `completed`/`failed`/`revoked_cancelled` 返回 `409 RUN_ALREADY_TERMINAL`**） |
+| **3** | `POST /api/hub/v1/collab/runs/:runId/cancel` | `Bearer` (`sync:write` + Replay 防重放) | Body（可选）: `{ reason?: string, idempotencyKey?: string }` | `{ ok: true, run: FriendCollabRun, alreadyTerminal: boolean, abortedUpstream: boolean }`（活跃态立即 `CancellationToken::cancel()` 并置 `cancelled`；已是 `cancelled` 幂等返回 `200 alreadyTerminal: true`） | `404 NOT_FOUND`（跨租户/不可见一律隐藏或 `403 FORBIDDEN`）、`409 RUN_ALREADY_TERMINAL`（已是 `completed`/`failed`/`timeout`/`revoked_cancelled`/`node_offline` 等非 `cancelled` 终态时返回） |
 | **4** | `POST /api/hub/v1/collab/runs/:runId/retry` | `Bearer` (`sync:write` + Replay 防重放) | Body（必填）: `{ retryIdempotencyKey: string, topicKey?: string }` | `201 Created`（首次）或 `200 OK`（命中 `retryIdempotencyKey` 去重）：`{ ok: true, deduplicated: boolean, run: FriendCollabRun, retriedFromRunId: string }` | 仅允许 `retryable === true` 的终态（`failed` / `timeout` / `node_offline` / `HUB_RESTART_INTERRUPTED`）；活跃态或 `completed` → `409 RUN_NOT_RETRYABLE`；`revoked_cancelled` 或最新权限复核失败 → `403 COLLAB_PERMISSION_REVOKED` / `403 ISOLATED_ACCOUNT_DENIED` / `403 FRIEND_RELATIONSHIP_ISOLATED`；并发超限 → `429 CONCURRENCY_LIMIT_EXCEEDED`；去重冲突 → `409 IDEMPOTENCY_CONFLICT` |
 | **5** | `GET /api/hub/v1/collab/threads` | `Bearer` (`sync:read`) | Query: `sourceConversationId?: string`，`status?: 'active' \| 'archived' \| 'closed_revoked' \| 'all'`（默认 `'all'`），`includeLegacy?: 'true' \| 'false'`（默认 `'true'`），`limit?: number`（默认 `50`，上限 `200`） | `{ ok: true, threads: FriendCollabThread[] }`（按 `updatedAtMs DESC` 排序；含旧版 `kind: 'delegation'` 映射的 `legacyDelegation: true` 归档） | `400 INVALID_INPUT`、`403 FORBIDDEN`（无权访问目标 `sourceConversationId`） |
 | **6** | `GET /api/hub/v1/collab/threads/:collabThreadId` | `Bearer` (`sync:read`) | Query: `includeTurns?: 'true' \| 'false'`（默认 `'true'`），`runsLimit?: number`（默认 `50`，上限 `200`） | `{ ok: true, thread: FriendCollabThread, memory: CollabThreadMemory \| null, runs: FriendCollabRun[], messages?: HubMessage[] }`（`messages` 来自 `backingConversationId` 脱敏只读记录；含每轮 `contextAudit`） | `404 NOT_FOUND`、`403 FORBIDDEN`（非同租户或非 `sourceConversationId` 活跃参与者；跨账号隔离对象严格不可见） |
 | **7** | `POST /api/hub/v1/collab/threads` | `Bearer` (`sync:write` + Replay 防重放) | Body: `{ sourceConversationId: string, callerRoute: BotRouteTuple, targetRoute: BotRouteTuple, topicKey?: string, topicLabel?: string, idempotencyKey?: string }` | `201 Created`（新建）或 `200 OK`（同 `collabScopeKey` 已存在 `active` 线程或命中 `idempotencyKey`）：`{ ok: true, created: boolean, thread: FriendCollabThread }`（若未传 `topicKey` 且默认主题已有线程，自动生成 `topic_<uuidv7>`） | `400 INVALID_INPUT`、`403 FORBIDDEN`、`403 ISOLATED_ACCOUNT_DENIED`、`403 FRIEND_RELATIONSHIP_ISOLATED`、`403 DELEGATION_GUARD_BLOCKED`（如自委派 `caller === target`） |
-| **8** | `POST /api/hub/v1/collab/threads/:collabThreadId/archive` 与 `POST /api/hub/v1/collab/threads/:collabThreadId/reopen` | `Bearer` (`sync:write` + Replay 防重放) | Body（可选）: `{ reason?: string, idempotencyKey?: string }` | `200 OK`: `{ ok: true, thread: FriendCollabThread, changed: boolean }`（`archive` 在已有活跃任务时拒绝或等待——规范约定：**存在活跃 `FriendCollabRun` 时 `archive` 返回 `409 THREAD_HAS_ACTIVE_RUNS`，确保不会半途截断**；已归档再次 `archive` 幂等返回 `changed: false`；`reopen` 需复核当前实时权限边界哈希一致） | `404 NOT_FOUND`、`403 FORBIDDEN`、`403 COLLAB_PERMISSION_REVOKED`（`closed_revoked` 线程或权限边界已变化时禁止 `reopen`）、`409 LEGACY_THREAD_READ_ONLY`（存量只读归档禁止 `reopen`）、`409 THREAD_HAS_ACTIVE_RUNS` |
+| **8** | `POST /api/hub/v1/collab/threads/:collabThreadId/archive` 与 `POST /api/hub/v1/collab/threads/:collabThreadId/reopen` | `Bearer` (`sync:write` + Replay 防重放) | Body（可选）: `{ reason?: string, idempotencyKey?: string }` | `200 OK`: `{ ok: true, thread: FriendCollabThread, changed: boolean }`（存在活跃 `FriendCollabRun` 时 `archive` 返回 `409 THREAD_HAS_ACTIVE_RUNS`，确保不半途截断；已归档再次 `archive` 幂等返回 `changed: false`；`reopen` 需复核当前实时权限边界哈希一致） | `404 NOT_FOUND`、`403 FORBIDDEN`、`403 COLLAB_PERMISSION_REVOKED`（`closed_revoked` 线程或权限边界已变化时禁止 `reopen`）、`409 LEGACY_THREAD_READ_ONLY`（存量只读归档禁止 `reopen`）、`409 THREAD_HAS_ACTIVE_RUNS` |
 
-### 6.2 错误码增量清单（TS `HubErrorCode` ↔ Rust `HubError` 对齐）
+### 6.2 错误码增量清单（Rust `HubError` ↔ `src/shared/` 错误码对齐）
 
 | 错误码 | HTTP Status | 语义 |
 | --- | --- | --- |
@@ -549,17 +554,19 @@ Hub（TS 或 Rust）在进程启动并完成持久化状态（加密 JSON 或 SQ
 | `IDEMPOTENCY_CONFLICT` | `409` | 相同去重键 / 幂等键但业务载荷哈希不一致 |
 | `CONCURRENCY_LIMIT_EXCEEDED` | `429` | 超过并发上限（`HARD_MAX_PARALLEL_CONCURRENCY = 4`） |
 | `EXECUTION_NODE_OFFLINE` | `503` | T2/T4 本地桌面执行节点离线（附 `nativeWebUrl`） |
-| `HUB_RESTART_INTERRUPTED` | *(run.errorCode)* | Hub 进程重启时残留非终态任务的收敛错误码（`retryable: true`） |
+| `HUB_RESTART_INTERRUPTED` | *(run.errorCode)* | Rust Hub 进程重启时残留非终态任务的收敛错误码（`retryable: true`） |
 | `UPSTREAM_TIMEOUT` | *(run.errorCode)* | 上游超时收敛错误码（`retryable: true`，不推进游标） |
 
-### 6.3 向后兼容矩阵
+### 6.3 向后兼容与旧基线（`18842` TS Hub）优雅降级矩阵
 
-| 场景 | 兼容承诺 |
+| 场景 | 兼容与降级承诺 |
 | --- | --- |
 | 既有 `RHEA-630` / `653` / `656` / `662` / `665` / `668` 全部 HTTP/WS 路由 | 100% 保持路径、方法与响应字段兼容；`POST /api/hub/v1/friends/autonomous-dm` 与 `POST /api/hub/v1/connector-runs` 新增可选字段 `collabThreadId`、`collabRunId`、`topicKey`、`turnIndex`，旧字段（`batch`、`friendDmExchanges`）保持可读 |
-| 旧版 Web / 桌面 / Android / iOS 客户端连接新版 Hub | 调用无参 `GET /api/hub/v1/conversations/previews` 自动仅获取 `inbox` 会话，**升级后端即立刻消除普通列表堆积**，零崩溃 |
-| 新版 Web 客户端连接尚未升级的旧版 Hub（如过渡期旧 Rust Hub） | 当 `/api/hub/v1/collab/runs` 返回 `404` 时，前端优雅降级隐藏 Active Runs 条并在本地过滤 `kind === 'delegation'` 不渲染进普通列表 |
-| 旧版持久化文件（`event-log.json` / SQLite）升级启动 | 新增顶级字段（`collabThreads`, `collabRuns`, `collabThreadMemories`, `collabDedupLedger`）均为可选缺省空集合；存量 `kind: 'delegation'` 原地归档映射，零数据迁移破坏 |
+| 统一前端（Web / 桌面 / 移动）连接 **Rust Hub（`18852`）** | 优先完整启用后台好友任务引擎、Active Runs 活跃条、原会话 `RHEA-677` 折叠卡绑定、WS 实时增量更新与协作历史归档抽屉 |
+| 统一前端连接 **旧 TS 历史基线（`18842`）或任何未实现 `/api/hub/v1/collab/*` 的旧版 Hub** | 当 `/api/hub/v1/collab/runs` 或 `/api/hub/v1/collab/threads` 返回 `404` 时，客户端必须**优雅降级**：自动隐藏 Active Runs 活跃条与协作归档按钮、在本地会话列表过滤 `kind === 'delegation'` 不堆积进普通列表、保持正常 DM/群聊收发与既有功能可用、**绝不报错崩溃或轮询风暴** |
+| 既有 TS Hub（`18842` / `src/main/hubPrototype/`）历史基线与回滚路径 | 保持冻结不动（不新增重复后台协作引擎、不删除、不改网络/安全保护、不迁移真实 Key），所有既有 TS 单元测试与 `tests/hub-security/` 安全回归测试保持 100% 绿灯零破坏 |
+| 旧版 Web / 桌面 / Android / iOS 客户端连接新版 Rust Hub（`18852`） | 调用无参 `GET /api/hub/v1/conversations/previews` 自动仅获取 `inbox` 会话，**升级后端即立刻消除普通列表堆积**，零崩溃 |
+| 旧版 Rust Hub 持久化文件（encrypted-file `event-log.json` / SQLite）升级启动 | 新增顶级字段（`collabThreads`, `collabRuns`, `collabThreadMemories`, `collabDedupLedger`）均带 `#[serde(default)]` 缺省空集合；存量 `kind: 'delegation'` 原地只读归档映射，零数据迁移破坏 |
 
 ---
 
@@ -617,9 +624,9 @@ Batch C（`RHEA-686`）直接复用 `RHEA-677` 交付的折叠协作卡组件与
 
 ---
 
-## 8. 持久化存储增量 Schema（TS `EventLogSnapshot` ↔ Rust `models.rs` / SQLite）
+## 8. 持久化存储增量 Schema（Rust `models.rs` / encrypted-file / SQLite + `src/shared/` 对齐）
 
-在既有 `EventLogSnapshot`（保持 `schemaVersion: 1`，向后兼容缺省为空）中新增 4 个可选持久化集合：
+在 Rust Hub 持久化 `EventLogSnapshot`（`rust/botark-hub/src/models.rs`，保持 `schemaVersion: 1`，字段使用 `#[serde(default)]` 向后兼容缺省为空）及 SQLite 后端中新增 4 个持久化集合，并与 `src/shared/` 共享类型声明保持 `camelCase` 1:1 对齐：
 
 ```ts
 export interface PersistedCollabDedupEntry {
@@ -630,7 +637,7 @@ export interface PersistedCollabDedupEntry {
   expiresAtMs: number
 }
 
-// EventLogSnapshot 增量字段（TS & Rust camelCase 1:1 对齐）
+// Rust EventLogSnapshot 增量字段（#[serde(rename_all = "camelCase", default)]）
 export interface EventLogSnapshotCollabDelta {
   collabThreads?: FriendCollabThread[]
   collabRuns?: FriendCollabRun[]
@@ -641,12 +648,12 @@ export interface EventLogSnapshotCollabDelta {
 }
 ```
 
-- Rust 端 encrypted-file 后端与 SQLite 后端均须持久化上述 4 个集合，且重启恢复钩子在加载后立即执行第 5.5 节收敛逻辑。
+- Rust 端 encrypted-file 后端与 SQLite 后端均须持久化上述 4 个集合，兼容加载存量 `kind: 'delegation'` 会话（原地只读归档映射），且重启恢复钩子在加载后立即执行第 5.5 节收敛逻辑。
 - 对应 `botCursors` 复用既有键格式 `${tenantId}::${collabThreadId}::${targetRouteKey}`，与普通会话游标 `${tenantId}::${conversationId}::${botRouteKey}` 天然按主键隔离（`cth_...` 永不与 `conv_...` 碰撞）。
 
 ---
 
-## 9. 黄金测试向量与 T1–T9 合成验收矩阵
+## 9. 黄金测试向量与 T1–T9 合成验收矩阵（Rust-First）
 
 与本契约配套冻结的机器可执行黄金测试向量位于 [`docs/architecture/rhea-680-test-vectors.json`](./rhea-680-test-vectors.json)，涵盖：
 
@@ -656,6 +663,8 @@ export interface EventLogSnapshotCollabDelta {
 4. `wsProjectionWhitelistVectors`（`collab_run.updated` / `collab_thread.updated` 精确字段白名单与敏感字段剥离断言）；
 5. `dedupAndConcurrencyVectors`（`dedupKey` 规范 SHA-256、冲突 `409`、同线程串行与异目标并发上限 `4`）；
 6. `restartRecoveryVectors`（6 活跃态重启收敛为 `HUB_RESTART_INTERRUPTED` + 零上游重发 + 6 终态保持 + 重启后幂等去重）；
-7. `t1ToT9AcceptanceMatrix`（T1–T8 合成上游全量验收断言 + T9 Dot 真实 Gemini 复验交接标准）。
+7. `t1ToT9AcceptanceMatrix`（T1–T8 Rust Hub 合成上游全量验收断言 + 既有 TS 安全基线零回归 + T9 Dot `18852` Rust Hub 真实 Gemini 复验交接标准）。
 
-Batch A（`vitest`）与 Batch B（`cargo test`）**必须直接加载并 100% 通过** `docs/architecture/rhea-680-test-vectors.json` 全部断言，方可进入合流门禁。
+**强制门禁（Rust-First）**：
+- Batch B（`RHEA-685`）的 Rust `cargo test --locked` **必须直接加载并 100% 通过** `docs/architecture/rhea-680-test-vectors.json` 全部断言；
+- `src/shared/` 共享契约类型须通过 `npm run typecheck` 且与本契约 `camelCase` 字段 100% 一致；既有 TS 单元与安全回归测试须保持零破坏（不再要求 TS Hub 重复实现后台协作新引擎或 TS↔Rust 新功能双栈对拍）。

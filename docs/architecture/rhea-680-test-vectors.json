@@ -1,11 +1,11 @@
 {
   "schemaVersion": "rhea-680-test-vectors/v1",
   "contractId": "rhea-680-collab-contract/v1",
+  "architectureMode": "rust_first",
   "contractDoc": "docs/architecture/rhea-680-background-friend-collab-contract.md",
   "baselineCommit": "aa5ec454dc9259818643d391d39275f8bc0c341d33",
   "generatedFor": [
     "RHEA-683",
-    "RHEA-684",
     "RHEA-685",
     "RHEA-686",
     "RHEA-687"
@@ -395,7 +395,7 @@
     },
     {
       "id": "scope_unicode_utf8_topic",
-      "description": "UTF-8 CJK topicKey canonical serialization parity check across TS and Rust",
+      "description": "UTF-8 CJK topicKey canonical serialization check (Rust serde_json / RFC 8259 UTF-8)",
       "input": {
         "tenantId": "tenant-default",
         "hubId": "hub-152-lab",
@@ -1465,7 +1465,6 @@
       "title": "同主题三次 A 找 B 上下文连续 + 普通列表零增长",
       "upstreamMode": "synthetic",
       "verifiedInBatches": [
-        "Batch A",
         "Batch B",
         "Batch C",
         "Batch D"
@@ -1482,7 +1481,6 @@
       "title": "不同主题 / 房间 / 账号 / 主动私聊硬隔离",
       "upstreamMode": "synthetic",
       "verifiedInBatches": [
-        "Batch A",
         "Batch B",
         "Batch C",
         "Batch D"
@@ -1498,7 +1496,6 @@
       "title": "B 找 A 反向协作 + A->B->A 防环护栏",
       "upstreamMode": "synthetic",
       "verifiedInBatches": [
-        "Batch A",
         "Batch B",
         "Batch D"
       ],
@@ -1512,7 +1509,6 @@
       "title": "群聊并发协作 + 同线程串行 + 幂等去重",
       "upstreamMode": "synthetic",
       "verifiedInBatches": [
-        "Batch A",
         "Batch B",
         "Batch D"
       ],
@@ -1527,7 +1523,6 @@
       "title": "失败重试、超时、取消与实时撤权取消",
       "upstreamMode": "synthetic",
       "verifiedInBatches": [
-        "Batch A",
         "Batch B",
         "Batch C",
         "Batch D"
@@ -1540,17 +1535,16 @@
     },
     {
       "id": "T6",
-      "title": "WS 断线重连 & Hub 重启零重复发送",
+      "title": "WS 断线重连 & Rust Hub 重启零重复发送",
       "upstreamMode": "synthetic",
       "verifiedInBatches": [
-        "Batch A",
         "Batch B",
         "Batch C",
         "Batch D"
       ],
       "assertions": [
         "WS 断连期间任务转终态，客户端重连拉取 activeOnly=true 对账后活跃列表归零且原会话折叠卡完整",
-        "运行中重启 TS/Rust Hub 后合成上游调用数不增（upstreamCallsOnRestart === 0），残留非终态收敛为 failed (HUB_RESTART_INTERRUPTED, retryable: true)",
+        "运行中重启 Rust Hub 后合成上游调用数不增（upstreamCallsOnRestart === 0），残留非终态收敛为 failed (HUB_RESTART_INTERRUPTED, retryable: true)",
         "已完成任务的持久化 dedupKey 在重启后重放仍返回 deduplicated: true 且零上游调用"
       ]
     },
@@ -1559,7 +1553,6 @@
       "title": "旧历史兼容与协作归档操作",
       "upstreamMode": "synthetic",
       "verifiedInBatches": [
-        "Batch A",
         "Batch B",
         "Batch C",
         "Batch D"
@@ -1571,26 +1564,27 @@
     },
     {
       "id": "T8",
-      "title": "TS <-> Rust 双栈黄金向量与契约 100% 对拍",
+      "title": "Rust Hub 黄金向量全量校验 + 共享契约类型与既有 TS 安全基线零回归",
       "upstreamMode": "synthetic",
       "verifiedInBatches": [
         "Batch B",
         "Batch D"
       ],
       "assertions": [
-        "vitest 与 cargo test 直接加载 docs/architecture/rhea-680-test-vectors.json 全量通过",
-        "collabScopeKey、permissionBoundaryHash、dedupKey、HTTP 状态码/错误码、WS 投影白名单裁剪与重启收敛 100% 字节级一致"
+        "Rust Hub cargo test --locked 直接加载并 100% 通过 docs/architecture/rhea-680-test-vectors.json 全量断言",
+        "collabScopeKey、permissionBoundaryHash、dedupKey、HTTP 状态码/错误码、WS 白名单裁剪与重启收敛与 src/shared/ camelCase 共享类型 100% 一致",
+        "既有 TS Hub（18842）仅作历史基线/回滚路径保留，既有 TS 单元与安全回归测试零破坏（不再要求 TS Hub 重复实现新功能双栈对拍）"
       ]
     },
     {
       "id": "T9",
-      "title": "真实 Gemini 环境复验（合流后交接 Dot 执行）",
+      "title": "18852 Rust Hub 真实 Gemini 环境复验（合流后交接 Dot 执行）",
       "upstreamMode": "real_gemini_dot_only",
       "verifiedInBatches": [
-        "Batch D (Dot Handover)"
+        "Batch D (Dot 18852 Handover)"
       ],
       "assertions": [
-        "开发与 CI 阶段严禁触碰或读取真实 Key，仅在安全部署后由 Dot 执行真实 Gemini 复验",
+        "开发与 CI 阶段严禁触碰或读取真实 Key，且不以设计审核或合成模拟替代真实环境验收；仅在安全部署后由 Dot 在 18852 Rust Hub 环境执行真实 Gemini 复验",
         "真实验证同主题 3 轮 A->B 上下文连续记忆、普通会话列表零堆积、切新主题隔离、运行中取消与断线重连对账、归档抽屉可查"
       ]
     }
