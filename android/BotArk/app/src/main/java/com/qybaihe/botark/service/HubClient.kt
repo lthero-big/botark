@@ -211,20 +211,31 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     // Apply restrictions locally before attempting a remote change. Expansions require an ACK.
     @Synchronized fun setWorkspace(workspace: String?, denied: Set<ContactAction> = emptySet()): Boolean {
-        val updated = profile.copy(workspace = workspace, denied = denied,
-            revision = UUID.randomUUID().toString())
+        // Persist intent first. Neither the old policy nor an unconfirmed retry can authorize contacts.
+        val updated = profile.copy(workspace = workspace, denied = denied.toSet(), revision = "")
         save(state.copy(profile = updated, appliedRevision = null))
         if (state.grant == null) return false
         probe()
         if (!supportsWorkspace) return false
+        val mode = if (workspace == null) "isolated_account" else "shared_workspace"
+        val requestId = UUID.randomUUID().toString()
         val response = call("workspace/membership", token(), buildJsonObject {
-            put("workspaceMode", if (workspace == null) "isolated_account" else "shared_workspace")
+            put("workspaceMode", mode)
             workspace?.let { put("workspaceId", it) }
-            put("revision", updated.revision)
-            put("denied", Json.encodeToJsonElement(denied))
-        }, updated.revision)
-        check(response.field("revision") == updated.revision && response.field("accountId") == profile.accountId)
-        save(state.copy(appliedRevision = updated.revision))
+            put("denied", Json.encodeToJsonElement(updated.denied))
+        }, requestId)
+        require(response["ok"] == JsonPrimitive(true) &&
+            response["accountId"] == JsonPrimitive(updated.accountId) &&
+            response["workspaceMode"] == JsonPrimitive(mode) &&
+            // The TS Hub omits workspaceId for isolated accounts. Rust sends null.
+            (response["workspaceId"] ?: JsonNull) == JsonPrimitive(workspace))
+        val returned = response["denied"] as? JsonArray
+        require(returned != null && returned.size == updated.denied.size &&
+            updated.denied.all { JsonPrimitive(it.name) in returned })
+        val revision = response["revision"] as? JsonPrimitive
+        require(revision != null && revision.isString && revision.content.isNotBlank())
+        val serverRevision = revision.content
+        save(state.copy(profile = updated.copy(revision = serverRevision), appliedRevision = serverRevision))
         return true
     }
 
@@ -291,9 +302,10 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         nodeNotice = null
     }
 
-    @Synchronized fun sync(room: String? = null) {
+    // A configuration notification cannot select a room or flush the outbox.
+    @Synchronized fun refreshPreviews(): Set<String> {
         probe()
-        if (state.blocked) return
+        if (state.blocked) return emptySet()
         val previews = call("conversations/previews", token()).getValue("previews").jsonArray
         require(previews.size <= 2000)
         val ids = previews.map { item ->
@@ -307,6 +319,12 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         }
         save(state.copy(previews = previews, history = history, cachedAt = now(),
             expanded = state.expanded.filterKeys { it in ids }))
+        return ids
+    }
+
+    @Synchronized fun sync(room: String? = null) {
+        val ids = refreshPreviews()
+        if (state.blocked) return
         for (msg in state.queue) {
             // A room may disappear while offline. Never block unrelated cloud sends.
             if (msg.room !in ids) {
