@@ -2061,3 +2061,551 @@ async fn t4_t5_t6_concurrency_dedup_retry_cancel_revocation_and_ws_push() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ===========================================================================
+// Review Round 1 Regression & Negative Suite:
+// - (1a) Single-request 4-target parallel fan-out shares depth=1 (all 4 succeed, 5th -> 429)
+// - (1b) Explicit correlationId + idempotencyKey replay -> 200 deduplicated=true (0 upstream,
+//        no false duplicate_hop_in_chain); failed 403/409/429 does NOT pollute chain guard;
+//        same correlationId + NEW idempotencyKey for same edge still triggers 403 duplicate_hop_in_chain
+// - (2)  Immediate Hub restart after run completion preserves persisted `collab_run.updated`
+//        (state=completed) and `collab_thread.updated` in both disk event_log & HTTP incremental pull
+//        (verified on BOTH EncryptedFile and SQLite backends)
+// - (3)  `POST /api/hub/v1/connector-runs` forwards optional `topicKey`/`topicLabel` (and
+//        `collabTopicKey`/`collabTopicLabel`) on BOTH pre-trigger AND `[[BOTARK_FRIEND_DM]]`
+//        loopback paths, isolating from `"default"` topic
+// ===========================================================================
+
+#[tokio::test]
+async fn rhea_685_review_round1_fixes_fanout_dedup_persist_restart_and_connector_runs_topic() {
+    let dir = temp_dir("rhea685-rev1");
+    let master_key = generate_master_key_base64url();
+    let hub_id = "hub-rhea685-rev1";
+
+    // Mock upstream for friends B1..B5
+    let (friend_url, friend_mock) =
+        start_mock_upstream(MockBehavior::OkReply("Friend ACK from synthetic upstream".into()))
+            .await;
+
+    // Mock upstream for Bot A (handles both normal synthesis and [[BOTARK_FRIEND_DM]] loopback trigger)
+    let bot_a_calls = Arc::new(AtomicUsize::new(0));
+    let bot_a_calls_cl = bot_a_calls.clone();
+    let bot_a_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls = bot_a_calls_cl.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let user_msg = body["messages"]
+                    .as_array()
+                    .and_then(|a| a.last())
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                let reply = if user_msg.contains("TRIGGER_LOOPBACK_TOPIC")
+                    && !user_msg.contains("You autonomously consulted")
+                {
+                    "[[BOTARK_FRIEND_DM]]{\"targets\":[\"Beta1\"],\"question\":\"请评审 loopback 主题方案\"}[[/BOTARK_FRIEND_DM]]"
+                        .to_string()
+                } else {
+                    format!("AlphaBot synthesized: {}", user_msg.chars().take(120).collect::<String>())
+                };
+                (
+                    AxumStatus::OK,
+                    Json(json!({
+                        "choices": [{ "message": { "role": "assistant", "content": reply } }]
+                    })),
+                )
+            }
+        }),
+    );
+    let bot_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bot_a_url = format!("http://{}", bot_a_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(bot_a_listener, bot_a_app).await;
+    });
+
+    // Test with EncryptedFile backend first (then also test SQLite restart durability below)
+    let (base, hub, _) = start_hub_server(&dir, &master_key, hub_id, false).await;
+    hub.create_user(
+        "alice",
+        "AlicePass123!",
+        Some("Alice"),
+        Some("default"),
+        Some("acct_a"),
+        None,
+        Some("owner"),
+    )
+    .unwrap();
+    hub.create_user(
+        "charlie",
+        "CharPass123!",
+        Some("Charlie"),
+        Some("default"),
+        Some("acct_iso"),
+        None,
+        Some("member"),
+    )
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let (tok_a, _) = login_device(&client, &base, "alice", "AlicePass123!", "AliceWeb").await;
+    let (tok_iso, _) = login_device(&client, &base, "charlie", "CharPass123!", "IsoWeb").await;
+
+    let _ = post_json(
+        &client,
+        &format!("{}/api/hub/v1/accounts/policy", base),
+        &tok_iso,
+        json!({ "workspaceMode": "isolated_account", "accountAlias": "IsoAcct" }),
+    )
+    .await;
+
+    let _ = enroll_qwen_connector(&client, &base, &tok_a, "bot-a", "AlphaBot", &bot_a_url).await;
+    let _ = enroll_qwen_connector(&client, &base, &tok_a, "bot-b1", "Beta1", &friend_url).await;
+    let _ = enroll_qwen_connector(&client, &base, &tok_a, "bot-b2", "Beta2", &friend_url).await;
+    let _ = enroll_qwen_connector(&client, &base, &tok_a, "bot-b3", "Beta3", &friend_url).await;
+    let _ = enroll_qwen_connector(&client, &base, &tok_a, "bot-b4", "Beta4", &friend_url).await;
+    let _ = enroll_qwen_connector(&client, &base, &tok_a, "bot-b5", "Beta5", &friend_url).await;
+    let _ = enroll_qwen_connector(&client, &base, &tok_iso, "bot-iso", "IsoBot", &friend_url).await;
+
+    let route_a = json!({ "hubId": hub_id, "providerId": "qwen", "accountId": "acct_a", "botId": "bot-a" });
+    let route_b1 = json!({ "hubId": hub_id, "providerId": "qwen", "accountId": "acct_a", "botId": "bot-b1" });
+    let route_b2 = json!({ "hubId": hub_id, "providerId": "qwen", "accountId": "acct_a", "botId": "bot-b2" });
+    let route_b3 = json!({ "hubId": hub_id, "providerId": "qwen", "accountId": "acct_a", "botId": "bot-b3" });
+    let route_b4 = json!({ "hubId": hub_id, "providerId": "qwen", "accountId": "acct_a", "botId": "bot-b4" });
+    let route_b5 = json!({ "hubId": hub_id, "providerId": "qwen", "accountId": "acct_a", "botId": "bot-b5" });
+    let route_iso = json!({ "hubId": hub_id, "providerId": "qwen", "accountId": "acct_iso", "botId": "bot-iso" });
+
+    let (st_dm, dm_resp) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/conversations", base),
+        &tok_a,
+        json!({
+            "kind": "dm",
+            "title": "Alice <-> AlphaBot DM",
+            "participants": [
+                { "participantId": format!("{}::qwen::acct_a::bot-a", hub_id), "kind": "bot", "role": "bot", "displayName": "AlphaBot", "route": route_a }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_dm, 201);
+    let dm_id = dm_resp["data"]["conversationId"].as_str().unwrap().to_string();
+
+    // ----- (1a) Single-request 4-target parallel fan-out shares depth=1 & all 4 succeed -----
+    let (st_4, val_4) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/friends/autonomous-dm", base),
+        &tok_a,
+        json!({
+            "sourceConversationId": dm_id,
+            "sourceMessageId": "msg_fanout_4",
+            "callerRoute": route_a,
+            "callerDisplayName": "AlphaBot",
+            "userPrompt": "请并行询问 4 位好友的方案意见",
+            "correlationId": "corr_single_fanout_4",
+            "idempotencyKey": "idem_single_fanout_4",
+            "explicitTargetRoutes": [route_b1, route_b2, route_b3, route_b4]
+        }),
+    )
+    .await;
+    assert_eq!(st_4, 201, "4-target single-request fan-out must succeed: {}", val_4);
+    let ex_4 = val_4["friendDmExchanges"].as_array().unwrap();
+    assert_eq!(ex_4.len(), 4);
+    for ex in ex_4 {
+        assert_eq!(ex["status"], "completed", "all 4 siblings must complete: {}", ex);
+    }
+    {
+        let inner = hub.inner.read().unwrap();
+        let hops = &inner.event_log.delegation_guard_state.trace_by_correlation["corr_single_fanout_4"];
+        assert_eq!(hops.len(), 4);
+        assert!(hops.iter().all(|h| h.depth == 1), "all 4 siblings in same batch must share depth=1");
+        assert_eq!(
+            inner.event_log.delegation_guard_state.hops_by_correlation["corr_single_fanout_4"],
+            4
+        );
+    }
+
+    // 5 targets in one request -> 429 CONCURRENCY_LIMIT_EXCEEDED & ZERO chain pollution
+    let (st_5, val_5) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/friends/autonomous-dm", base),
+        &tok_a,
+        json!({
+            "sourceConversationId": dm_id,
+            "sourceMessageId": "msg_fanout_5",
+            "callerRoute": route_a,
+            "userPrompt": "5 targets overflow",
+            "correlationId": "corr_single_fanout_5_429",
+            "explicitTargetRoutes": [route_b1, route_b2, route_b3, route_b4, route_b5]
+        }),
+    )
+    .await;
+    assert_eq!(st_5, 429);
+    assert_eq!(val_5["code"], "CONCURRENCY_LIMIT_EXCEEDED");
+    {
+        let inner = hub.inner.read().unwrap();
+        assert!(
+            !inner
+                .event_log
+                .delegation_guard_state
+                .trace_by_correlation
+                .contains_key("corr_single_fanout_5_429"),
+            "rejected 429 must not pollute trace_by_correlation"
+        );
+    }
+
+    // ----- (1b) Explicit correlationId + idempotencyKey replay -> 200 deduplicated=true, 0 upstream -----
+    let calls_before_idem = friend_mock.calls();
+    let (st_id1, val_id1) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/friends/autonomous-dm", base),
+        &tok_a,
+        json!({
+            "sourceConversationId": dm_id,
+            "sourceMessageId": "msg_idem_corr",
+            "callerRoute": route_a,
+            "userPrompt": "显式 correlationId 幂等验证",
+            "correlationId": "corr_explicit_dedup_test",
+            "idempotencyKey": "idem_explicit_corr_1",
+            "explicitTargetRoutes": [route_b1]
+        }),
+    )
+    .await;
+    assert_eq!(st_id1, 201);
+    let orig_run_id = val_id1["collabRunId"].as_str().unwrap().to_string();
+    assert_eq!(friend_mock.calls(), calls_before_idem + 1);
+
+    // Exact replay with SAME correlationId + idempotencyKey -> 200 deduplicated=true (NOT 403 duplicate_hop!)
+    let (st_id2, val_id2) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/friends/autonomous-dm", base),
+        &tok_a,
+        json!({
+            "sourceConversationId": dm_id,
+            "sourceMessageId": "msg_idem_corr",
+            "callerRoute": route_a,
+            "userPrompt": "显式 correlationId 幂等验证",
+            "correlationId": "corr_explicit_dedup_test",
+            "idempotencyKey": "idem_explicit_corr_1",
+            "explicitTargetRoutes": [route_b1]
+        }),
+    )
+    .await;
+    assert_eq!(st_id2, 200, "explicit correlationId replay must return 200: {}", val_id2);
+    assert_eq!(val_id2["deduplicated"], true);
+    assert_eq!(val_id2["collabRunId"], orig_run_id);
+    assert_eq!(friend_mock.calls(), calls_before_idem + 1, "dedup replay must have 0 upstream calls");
+
+    // Negative: conflicting payload on SAME correlationId + idempotencyKey -> 409, no hop pollution
+    let (st_conf, val_conf) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/friends/autonomous-dm", base),
+        &tok_a,
+        json!({
+            "sourceConversationId": dm_id,
+            "sourceMessageId": "msg_idem_corr",
+            "callerRoute": route_a,
+            "userPrompt": "完全不同的冲突问题",
+            "correlationId": "corr_explicit_dedup_test",
+            "idempotencyKey": "idem_explicit_corr_1",
+            "explicitTargetRoutes": [route_b1]
+        }),
+    )
+    .await;
+    assert_eq!(st_conf, 409);
+    assert_eq!(val_conf["code"], "IDEMPOTENCY_CONFLICT");
+    assert_eq!(
+        hub.inner.read().unwrap().event_log.delegation_guard_state.hops_by_correlation
+            ["corr_explicit_dedup_test"],
+        1
+    );
+
+    // Negative: SAME correlationId + NEW idempotencyKey repeating A->B1 -> 403 duplicate_hop_in_chain
+    let (st_duphop, val_duphop) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/friends/autonomous-dm", base),
+        &tok_a,
+        json!({
+            "sourceConversationId": dm_id,
+            "sourceMessageId": "msg_idem_corr",
+            "callerRoute": route_a,
+            "userPrompt": "显式 correlationId 幂等验证",
+            "correlationId": "corr_explicit_dedup_test",
+            "idempotencyKey": "idem_explicit_corr_NEW_KEY",
+            "explicitTargetRoutes": [route_b1]
+        }),
+    )
+    .await;
+    assert_eq!(st_duphop, 403);
+    assert_eq!(val_duphop["code"], "DELEGATION_GUARD_BLOCKED");
+    assert_eq!(val_duphop["details"]["denyCode"], "duplicate_hop_in_chain");
+
+    // Negative: failed 403 ISOLATED_ACCOUNT_DENIED must NOT pollute chain guard on that correlationId
+    let (st_iso_fail, val_iso_fail) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/friends/autonomous-dm", base),
+        &tok_a,
+        json!({
+            "sourceConversationId": dm_id,
+            "sourceMessageId": "msg_no_pollute",
+            "callerRoute": route_a,
+            "userPrompt": "fail isolated first",
+            "correlationId": "corr_clean_after_403",
+            "explicitTargetRoutes": [route_iso]
+        }),
+    )
+    .await;
+    assert_eq!(st_iso_fail, 403);
+    assert_eq!(val_iso_fail["code"], "ISOLATED_ACCOUNT_DENIED");
+    assert!(
+        !hub.inner
+            .read()
+            .unwrap()
+            .event_log
+            .delegation_guard_state
+            .trace_by_correlation
+            .contains_key("corr_clean_after_403"),
+        "403 failure must not pollute trace_by_correlation"
+    );
+    let (st_clean_ok, _) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/friends/autonomous-dm", base),
+        &tok_a,
+        json!({
+            "sourceConversationId": dm_id,
+            "sourceMessageId": "msg_no_pollute_ok",
+            "callerRoute": route_a,
+            "userPrompt": "valid request on clean correlationId",
+            "correlationId": "corr_clean_after_403",
+            "explicitTargetRoutes": [route_b1]
+        }),
+    )
+    .await;
+    assert_eq!(st_clean_ok, 201);
+
+    // ----- (3) `POST /api/hub/v1/connector-runs` forwards topicKey/topicLabel on BOTH paths -----
+    // Path 3a: pre-trigger (@Beta1 mention) with default topic vs explicit topicKey/topicLabel
+    let (st_cr_def, cr_def) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/connector-runs", base),
+        &tok_a,
+        json!({
+            "providerId": "qwen",
+            "accountId": "acct_a",
+            "botId": "bot-a",
+            "conversationId": dm_id,
+            "prompt": "问一下 @Beta1 默认主题的看法"
+        }),
+    )
+    .await;
+    assert_eq!(st_cr_def, 202, "connector-run default failed: {}", cr_def);
+    let def_tid = cr_def["autonomousFriendCollaboration"]["collabThreadId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(cr_def["autonomousFriendCollaboration"]["topicKey"], "default");
+
+    let (st_cr_top, cr_top) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/connector-runs", base),
+        &tok_a,
+        json!({
+            "providerId": "qwen",
+            "accountId": "acct_a",
+            "botId": "bot-a",
+            "conversationId": dm_id,
+            "prompt": "问一下 @Beta1 新主题方案怎么样",
+            "topicKey": "topic_stage4_arch",
+            "topicLabel": "Stage 4 架构评审"
+        }),
+    )
+    .await;
+    assert_eq!(st_cr_top, 202, "connector-run topicKey failed: {}", cr_top);
+    let top_tid = cr_top["autonomousFriendCollaboration"]["collabThreadId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(top_tid, def_tid, "explicit topicKey must isolate from default thread");
+    assert_eq!(
+        cr_top["autonomousFriendCollaboration"]["topicKey"],
+        "topic_stage4_arch"
+    );
+    let (_, top_detail) = get_json(
+        &client,
+        &format!("{}/api/hub/v1/collab/threads/{}", base, top_tid),
+        &tok_a,
+    )
+    .await;
+    assert_eq!(top_detail["thread"]["topicKey"], "topic_stage4_arch");
+    assert_eq!(top_detail["thread"]["topicLabel"], "Stage 4 架构评审");
+
+    // Path 3b: [[BOTARK_FRIEND_DM]] loopback with `collabTopicKey` / `collabTopicLabel`
+    let (st_cr_loop, cr_loop) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/connector-runs", base),
+        &tok_a,
+        json!({
+            "providerId": "qwen",
+            "accountId": "acct_a",
+            "botId": "bot-a",
+            "conversationId": dm_id,
+            "prompt": "TRIGGER_LOOPBACK_TOPIC 请结合同事意见给出建议",
+            "collabTopicKey": "topic_loopback_v2",
+            "collabTopicLabel": "Loopback 专项主题"
+        }),
+    )
+    .await;
+    assert_eq!(st_cr_loop, 202, "connector-run loopback failed: {}", cr_loop);
+    let loop_tid = cr_loop["autonomousFriendCollaboration"]["collabThreadId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(loop_tid, def_tid);
+    assert_ne!(loop_tid, top_tid);
+    assert_eq!(
+        cr_loop["autonomousFriendCollaboration"]["topicKey"],
+        "topic_loopback_v2"
+    );
+    let (_, loop_detail) = get_json(
+        &client,
+        &format!("{}/api/hub/v1/collab/threads/{}", base, loop_tid),
+        &tok_a,
+    )
+    .await;
+    assert_eq!(loop_detail["thread"]["topicKey"], "topic_loopback_v2");
+    assert_eq!(loop_detail["thread"]["topicLabel"], "Loopback 专项主题");
+
+    // ----- (2) Persist-before-broadcast: immediate Hub restart after run completion (EncryptedFile & SQLite) -----
+    for use_sqlite in [false, true] {
+        let rdir = temp_dir(if use_sqlite {
+            "rhea685-persist-ev-sqlite"
+        } else {
+            "rhea685-persist-ev-files"
+        });
+        let rkey = generate_master_key_base64url();
+        let rhid = "hub-rhea685-persist-ev";
+        let (rbase, rhub, _) = start_hub_server(&rdir, &rkey, rhid, use_sqlite).await;
+        rhub.create_user(
+            "alice",
+            "AlicePass123!",
+            Some("Alice"),
+            Some("default"),
+            Some("acct_a"),
+            None,
+            Some("owner"),
+        )
+        .unwrap();
+        let (rtok, _) = login_device(&client, &rbase, "alice", "AlicePass123!", "PersistDev").await;
+        let _ = enroll_qwen_connector(&client, &rbase, &rtok, "bot-a", "Alpha", &friend_url).await;
+        let _ = enroll_qwen_connector(&client, &rbase, &rtok, "bot-b", "Beta", &friend_url).await;
+        let r_route_a = json!({ "hubId": rhid, "providerId": "qwen", "accountId": "acct_a", "botId": "bot-a" });
+        let r_route_b = json!({ "hubId": rhid, "providerId": "qwen", "accountId": "acct_a", "botId": "bot-b" });
+        let (_, rconv) = post_json(
+            &client,
+            &format!("{}/api/hub/v1/conversations", rbase),
+            &rtok,
+            json!({
+                "kind": "dm",
+                "title": "Persist Check DM",
+                "participants": [
+                    { "participantId": format!("{}::qwen::acct_a::bot-a", rhid), "kind": "bot", "role": "bot", "displayName": "Alpha", "route": r_route_a }
+                ]
+            }),
+        )
+        .await;
+        let rconv_id = rconv["data"]["conversationId"].as_str().unwrap().to_string();
+
+        // Capture cursor BEFORE the collab run completes (so incremental pull after restart fetches it)
+        let (_, snap_before) = get_json(
+            &client,
+            &format!("{}/api/hub/v1/conversations/{}/snapshot", rbase, rconv_id),
+            &rtok,
+        )
+        .await;
+        let cursor_before = snap_before["resumeCursor"].as_str().unwrap().to_string();
+
+        // Execute ONE collab run to completion, then perform ZERO further writes before restarting Hub!
+        let (st_run, run_res) = post_json(
+            &client,
+            &format!("{}/api/hub/v1/friends/autonomous-dm", rbase),
+            &rtok,
+            json!({
+                "sourceConversationId": rconv_id,
+                "sourceMessageId": "msg_persist_check",
+                "callerRoute": r_route_a,
+                "userPrompt": "完成后立即重启不得丢失 completed 事件",
+                "explicitTargetRoutes": [r_route_b],
+                "idempotencyKey": "idem_persist_check_1"
+            }),
+        )
+        .await;
+        assert_eq!(st_run, 201);
+        let done_run_id = run_res["collabRunId"].as_str().unwrap().to_string();
+        let done_tid = run_res["collabThreadId"].as_str().unwrap().to_string();
+
+        // Immediately restart fresh HubEngine on the same storage dir (no extra writes occurred!)
+        drop(rhub);
+        let (rbase2, rhub2, _) = start_hub_server(&rdir, &rkey, rhid, use_sqlite).await;
+
+        // 1) Verify directly in disk-loaded event_log.events
+        {
+            let inner = rhub2.inner.read().unwrap();
+            assert!(
+                inner.event_log.events.iter().any(|e| {
+                    e.event_type == "collab_run.updated"
+                        && e.payload.get("runId").and_then(|v| v.as_str()) == Some(done_run_id.as_str())
+                        && e.payload.get("state").and_then(|v| v.as_str()) == Some("completed")
+                }),
+                "use_sqlite={}: persisted event_log must contain completed collab_run.updated",
+                use_sqlite
+            );
+            assert!(
+                inner.event_log.events.iter().any(|e| {
+                    e.event_type == "collab_thread.updated"
+                        && e.payload.get("collabThreadId").and_then(|v| v.as_str())
+                            == Some(done_tid.as_str())
+                        && e.payload.get("memoryVersion").and_then(|v| v.as_u64()) == Some(1)
+                }),
+                "use_sqlite={}: persisted event_log must contain completed collab_thread.updated",
+                use_sqlite
+            );
+        }
+
+        // 2) Verify HTTP incremental pull with pre-run opaqueCursor returns both completed events!
+        let (st_pull, pull_val) = get_json(
+            &client,
+            &format!(
+                "{}/api/hub/v1/conversations/{}/events?cursor={}",
+                rbase2, rconv_id, cursor_before
+            ),
+            &rtok,
+        )
+        .await;
+        assert_eq!(st_pull, 200, "incremental pull after restart failed: {}", pull_val);
+        let evs = pull_val["events"].as_array().unwrap();
+        assert!(
+            evs.iter().any(|e| {
+                e["type"] == "collab_run.updated"
+                    && e["payload"]["runId"] == done_run_id
+                    && e["payload"]["state"] == "completed"
+                    && e["payload"]["isActive"] == false
+            }),
+            "use_sqlite={}: HTTP incremental pull must return completed collab_run.updated",
+            use_sqlite
+        );
+        assert!(
+            evs.iter().any(|e| {
+                e["type"] == "collab_thread.updated"
+                    && e["payload"]["collabThreadId"] == done_tid
+                    && e["payload"]["memoryVersion"] == 1
+            }),
+            "use_sqlite={}: HTTP incremental pull must return updated collab_thread.updated",
+            use_sqlite
+        );
+
+        let _ = std::fs::remove_dir_all(&rdir);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

@@ -3007,6 +3007,20 @@ async fn handle_connector_run(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
+    let collab_topic_key: Option<String> = obj
+        .get("topicKey")
+        .or_else(|| obj.get("collabTopicKey"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let collab_topic_label: Option<String> = obj
+        .get("topicLabel")
+        .or_else(|| obj.get("collabTopicLabel"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let explicit_attachment_ids: Option<Vec<String>> = match obj.get("attachmentIds") {
         None | Some(Value::Null) => None,
         Some(v) => Some(
@@ -3244,8 +3258,8 @@ async fn handle_connector_run(
                     max_retries: None,
                     post_raw_batch_summary_message: Some(false),
                     trigger_mode_override: None,
-                    topic_key: None,
-                    topic_label: None,
+                    topic_key: collab_topic_key.clone(),
+                    topic_label: collab_topic_label.clone(),
                     idempotency_key: None,
                     correlation_id: None,
                     excerpts: None,
@@ -3396,8 +3410,8 @@ async fn handle_connector_run(
                             max_retries: None,
                             post_raw_batch_summary_message: Some(false),
                             trigger_mode_override: Some("natural_language".to_string()),
-                            topic_key: None,
-                            topic_label: None,
+                            topic_key: collab_topic_key.clone(),
+                            topic_label: collab_topic_label.clone(),
                             idempotency_key: None,
                             correlation_id: None,
                             excerpts: None,

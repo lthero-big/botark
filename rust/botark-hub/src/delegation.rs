@@ -9,7 +9,8 @@ use crate::context_governance::{compile_collab_turn_context, CollabContextExcerp
 use crate::crypto::{generate_uuid_v7, now_ms, random_hex, sha256_hex};
 use crate::error::{HubError, HubResult};
 use crate::hub_state::{
-    ActiveCollabRunHandle, HubEngine, PreparedCollabRun, DEFAULT_DESKTOP_NODE_TTL_MS,
+    ActiveCollabRunHandle, HubEngine, PreflightCollabSubmission, PreparedCollabRun,
+    DEFAULT_DESKTOP_NODE_TTL_MS,
 };
 use crate::models::{
     BotRouteTuple, DelegationTraceHop, FriendCollabRun, FriendCollabRunState, InternalBotAuthor,
@@ -2155,13 +2156,76 @@ impl DelegationEngine {
     // RHEA-680 Persistent Background Friend Collaboration Engine
     // -----------------------------------------------------------------------
 
-    fn check_and_record_collab_chain_guard(
+    /// Read-only chain snapshot for a single fan-out batch (`correlation_id`).
+    /// All sibling targets in the same parallel fan-out share a single `batch_depth`
+    /// and `batch_round` while accumulating `total_hops <= DEFAULT_MAX_TOTAL_HOPS`.
+    fn load_collab_batch_chain_snapshot(
         hub: &Arc<HubEngine>,
         correlation_id: &str,
+        supplied_trace: Option<&[DelegationTraceHop]>,
+    ) -> (
+        Vec<DelegationTraceHop>,
+        HashSet<String>,
+        HashSet<(String, String)>,
+        usize,
+        usize,
+        usize,
+    ) {
+        let inner = hub.inner.read().unwrap();
+        let guard_state = &inner.event_log.delegation_guard_state;
+        let mut combined_trace = guard_state
+            .trace_by_correlation
+            .get(correlation_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(extra) = supplied_trace {
+            for hop in extra {
+                if !combined_trace.iter().any(|h| h.request_id == hop.request_id) {
+                    combined_trace.push(hop.clone());
+                }
+            }
+        }
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut edges: HashSet<(String, String)> = HashSet::new();
+        for hop in &combined_trace {
+            visited.insert(hop.caller_bot_id.clone());
+            visited.insert(hop.target_bot_id.clone());
+            edges.insert((hop.caller_bot_id.clone(), hop.target_bot_id.clone()));
+        }
+        let max_prev_depth = combined_trace.iter().map(|h| h.depth).max().unwrap_or(0);
+        let batch_depth = if combined_trace.is_empty() {
+            1
+        } else {
+            max_prev_depth + 1
+        };
+        let prev_hops = guard_state
+            .hops_by_correlation
+            .get(correlation_id)
+            .copied()
+            .unwrap_or(0)
+            .max(combined_trace.len());
+        let batch_round = combined_trace.len() + 1;
+        (
+            combined_trace,
+            visited,
+            edges,
+            batch_depth,
+            prev_hops,
+            batch_round,
+        )
+    }
+
+    /// Pure read-only validation of a single non-deduplicated hop within a fan-out batch.
+    /// Does NOT mutate `delegation_guard_state`.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_collab_chain_hop_readonly(
         caller_route_key: &str,
         target_route_key: &str,
-        supplied_trace: Option<&[DelegationTraceHop]>,
-        task_fingerprint: &str,
+        visited: &HashSet<String>,
+        edges: &HashSet<(String, String)>,
+        batch_depth: usize,
+        batch_round: usize,
+        next_hops: usize,
     ) -> HubResult<()> {
         if caller_route_key == target_route_key {
             return Err(HubError::with_details(
@@ -2171,35 +2235,13 @@ impl DelegationEngine {
                 json!({ "denyCode": "self_delegation_forbidden" }),
             ));
         }
-        let mut inner = hub.inner.write().unwrap();
-        let guard_state = &mut inner.event_log.delegation_guard_state;
-        let persisted_trace = guard_state
-            .trace_by_correlation
-            .get(correlation_id)
-            .cloned()
-            .unwrap_or_default();
-        let mut combined_trace = persisted_trace;
-        if let Some(extra) = supplied_trace {
-            for hop in extra {
-                if !combined_trace.iter().any(|h| h.request_id == hop.request_id) {
-                    combined_trace.push(hop.clone());
-                }
-            }
-        }
-
-        // Collect all visited bot route keys in this correlation chain
-        let mut visited: HashSet<String> = HashSet::new();
-        for hop in &combined_trace {
-            visited.insert(hop.caller_bot_id.clone());
-            visited.insert(hop.target_bot_id.clone());
-            if hop.caller_bot_id == caller_route_key && hop.target_bot_id == target_route_key {
-                return Err(HubError::with_details(
-                    "DELEGATION_GUARD_BLOCKED",
-                    "Duplicate delegation hop in the same correlation chain is forbidden",
-                    StatusCode::FORBIDDEN,
-                    json!({ "denyCode": "duplicate_hop_in_chain" }),
-                ));
-            }
+        if edges.contains(&(caller_route_key.to_string(), target_route_key.to_string())) {
+            return Err(HubError::with_details(
+                "DELEGATION_GUARD_BLOCKED",
+                "Duplicate delegation hop in the same correlation chain is forbidden",
+                StatusCode::FORBIDDEN,
+                json!({ "denyCode": "duplicate_hop_in_chain" }),
+            ));
         }
         if visited.contains(target_route_key) {
             return Err(HubError::with_details(
@@ -2209,14 +2251,7 @@ impl DelegationEngine {
                 json!({ "denyCode": "cycle_detected" }),
             ));
         }
-
-        let max_prev_depth = combined_trace.iter().map(|h| h.depth).max().unwrap_or(0);
-        let next_depth = if combined_trace.is_empty() {
-            1
-        } else {
-            max_prev_depth + 1
-        };
-        if next_depth > DEFAULT_MAX_DEPTH {
+        if batch_depth > DEFAULT_MAX_DEPTH {
             return Err(HubError::with_details(
                 "DELEGATION_GUARD_BLOCKED",
                 format!("Delegation depth exceeded max {}", DEFAULT_MAX_DEPTH),
@@ -2224,25 +2259,18 @@ impl DelegationEngine {
                 json!({ "denyCode": "max_depth_exceeded" }),
             ));
         }
-
-        let prev_hops = guard_state
-            .hops_by_correlation
-            .get(correlation_id)
-            .copied()
-            .unwrap_or(0)
-            .max(combined_trace.len());
-        let next_hops = prev_hops + 1;
         if next_hops > DEFAULT_MAX_TOTAL_HOPS {
             return Err(HubError::with_details(
                 "DELEGATION_GUARD_BLOCKED",
-                format!("Delegation total hops exceeded max {}", DEFAULT_MAX_TOTAL_HOPS),
+                format!(
+                    "Delegation total hops exceeded max {}",
+                    DEFAULT_MAX_TOTAL_HOPS
+                ),
                 StatusCode::FORBIDDEN,
                 json!({ "denyCode": "max_hops_exceeded" }),
             ));
         }
-
-        let next_rounds = combined_trace.len() + 1;
-        if next_rounds > DEFAULT_MAX_ROUNDS_PER_CHAIN {
+        if batch_round > DEFAULT_MAX_ROUNDS_PER_CHAIN {
             return Err(HubError::with_details(
                 "DELEGATION_GUARD_BLOCKED",
                 format!(
@@ -2253,23 +2281,60 @@ impl DelegationEngine {
                 json!({ "denyCode": "max_rounds_exceeded" }),
             ));
         }
+        Ok(())
+    }
 
+    /// Commits accepted non-deduplicated fan-out hops to `delegation_guard_state` ONLY AFTER
+    /// authorization, dedup, chain validation, submission, and concurrency slots all succeed.
+    fn record_collab_chain_hops(
+        hub: &Arc<HubEngine>,
+        correlation_id: &str,
+        supplied_trace: Option<&[DelegationTraceHop]>,
+        batch_depth: usize,
+        accepted_hops: &[(String, String, String)],
+    ) {
+        if accepted_hops.is_empty() {
+            return;
+        }
         let now = now_ms();
-        combined_trace.push(DelegationTraceHop {
-            request_id: format!("hop_{}", generate_uuid_v7(now)),
-            caller_bot_id: caller_route_key.to_string(),
-            target_bot_id: target_route_key.to_string(),
-            task_fingerprint: task_fingerprint.to_string(),
-            depth: next_depth,
-            started_at_ms: now,
-        });
+        let mut inner = hub.inner.write().unwrap();
+        let guard_state = &mut inner.event_log.delegation_guard_state;
+        let mut combined_trace = guard_state
+            .trace_by_correlation
+            .get(correlation_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(extra) = supplied_trace {
+            for hop in extra {
+                if !combined_trace.iter().any(|h| h.request_id == hop.request_id) {
+                    combined_trace.push(hop.clone());
+                }
+            }
+        }
+        let prev_hops = guard_state
+            .hops_by_correlation
+            .get(correlation_id)
+            .copied()
+            .unwrap_or(0)
+            .max(combined_trace.len());
+        for (caller_rk, target_rk, fp) in accepted_hops {
+            combined_trace.push(DelegationTraceHop {
+                request_id: format!("hop_{}", generate_uuid_v7(now)),
+                caller_bot_id: caller_rk.clone(),
+                target_bot_id: target_rk.clone(),
+                task_fingerprint: fp.clone(),
+                depth: batch_depth,
+                started_at_ms: now,
+            });
+        }
+        let next_hops = prev_hops + accepted_hops.len();
         guard_state
             .trace_by_correlation
             .insert(correlation_id.to_string(), combined_trace);
         guard_state
             .hops_by_correlation
             .insert(correlation_id.to_string(), next_hops);
-        Ok(())
+        let _ = hub.storage.save_event_log(&inner.event_log);
     }
 
     fn current_collab_run_snapshot(
@@ -2956,24 +3021,38 @@ impl DelegationEngine {
             },
         }
 
-        let mut plans: Vec<TargetPlan> = Vec::with_capacity(target_specs.len());
-        let mut any_dedup = false;
+        enum PreflightAction {
+            Deduplicated {
+                task_id: String,
+                prepared: PreparedCollabRun,
+            },
+            SubmitNew {
+                task_id: String,
+                target_route: BotRouteTuple,
+                target_idem: String,
+                core_q: String,
+                prompt_for_friend: String,
+                hop_fp: String,
+                existing_active_thread_id: Option<String>,
+            },
+            ImmediateError {
+                task_id: String,
+                target_route: BotRouteTuple,
+                err: HubError,
+            },
+        }
+
+        // Phase 1 (pure read-only): check auth, permissions, persisted dedup, and batch-level chain guard
+        // BEFORE mutating `collab_runs`, `collab_dedup_ledger`, or `delegation_guard_state`.
+        let (_existing_trace, visited, mut edges, batch_depth, base_hops, batch_round) =
+            Self::load_collab_batch_chain_snapshot(hub, &correlation_id, input.trace.as_deref());
+        let mut cumulative_hops = base_hops;
+        let mut preflight_actions: Vec<PreflightAction> = Vec::with_capacity(target_specs.len());
 
         for (idx, (target_route, task_id, core_q, prompt_for_friend)) in
             target_specs.into_iter().enumerate()
         {
             let target_rk = target_route.route_key();
-            let fp = sha256_hex(&format!("{}::{}::{}", caller_rk, target_rk, core_q));
-            // Enforce cycle/depth/hops/rounds guard for every target (always fail-closed 403!)
-            Self::check_and_record_collab_chain_guard(
-                hub,
-                &correlation_id,
-                &caller_rk,
-                &target_rk,
-                input.trace.as_deref(),
-                &fp,
-            )?;
-
             let target_idem = match input
                 .idempotency_key
                 .as_deref()
@@ -2985,7 +3064,7 @@ impl DelegationEngine {
                 None => format!("fdm_auto_{}_{}", generate_uuid_v7(now), idx),
             };
 
-            match hub.prepare_collab_run_submission(
+            match hub.preflight_collab_run_submission(
                 ctx,
                 &input.source_conversation_id,
                 &resolved_source_msg_id,
@@ -2993,107 +3072,68 @@ impl DelegationEngine {
                 input.caller_display_name.as_deref(),
                 &target_route,
                 input.topic_key.as_deref(),
-                input.topic_label.as_deref(),
-                Some(batch_id.clone()),
-                &correlation_id,
                 &target_idem,
                 &core_q,
                 &prompt_for_friend,
-                excerpts_val.clone(),
-                auth_excerpts.clone(),
-                auth_artifacts.clone(),
-                input.default_timeout_ms,
-                None,
+                &auth_excerpts,
+                &auth_artifacts,
             ) {
-                Ok(prepared) => {
-                    if prepared.deduplicated {
-                        any_dedup = true;
-                        plans.push(TargetPlan::Ready {
-                            task_id,
-                            prepared,
-                            slot_acquired: false,
-                        });
-                    } else {
-                        match self.acquire_collab_thread_slot(
-                            &ctx.tenant_id,
-                            &prepared.thread.collab_thread_id,
-                        ) {
-                            Ok(()) => {
-                                plans.push(TargetPlan::Ready {
-                                    task_id,
-                                    prepared,
-                                    slot_acquired: true,
-                                });
-                            }
-                            Err(cap_err) => {
-                                // Clean up the just-persisted queued run so rejected 429 never lingers as active!
-                                {
-                                    let mut inner = hub.inner.write().unwrap();
-                                    inner
-                                        .event_log
-                                        .collab_runs
-                                        .retain(|r| r.run_id != prepared.run.run_id);
-                                    inner
-                                        .event_log
-                                        .collab_dedup_ledger
-                                        .remove(&prepared.run.dedup_key);
-                                    if let Some(t) = inner
-                                        .event_log
-                                        .collab_threads
-                                        .iter_mut()
-                                        .find(|t| {
-                                            t.collab_thread_id == prepared.thread.collab_thread_id
-                                        })
-                                    {
-                                        t.turn_count = t.turn_count.saturating_sub(1);
-                                    }
-                                    let _ = hub.storage.save_event_log(&inner.event_log);
-                                }
-                                // Release any earlier slots acquired in this batch before returning 429
-                                for prev in &plans {
-                                    if let TargetPlan::Ready {
-                                        prepared: p,
-                                        slot_acquired: true,
-                                        ..
-                                    } = prev
-                                    {
-                                        self.release_collab_thread_slot(
-                                            &ctx.tenant_id,
-                                            &p.thread.collab_thread_id,
-                                        );
-                                    }
-                                }
-                                return Err(cap_err);
-                            }
-                        }
-                    }
+                Ok(PreflightCollabSubmission::Deduplicated {
+                    run,
+                    thread,
+                    permission,
+                }) => {
+                    // Deduplicated replay bypasses chain guard & does NOT record another hop!
+                    preflight_actions.push(PreflightAction::Deduplicated {
+                        task_id,
+                        prepared: PreparedCollabRun {
+                            run,
+                            thread,
+                            deduplicated: true,
+                            permission,
+                            prompt_for_friend,
+                            excerpts: excerpts_val.clone(),
+                            authorized_excerpt_ids: auth_excerpts.clone(),
+                            authorized_artifact_ids: auth_artifacts.clone(),
+                        },
+                    });
+                }
+                Ok(PreflightCollabSubmission::New {
+                    existing_active_thread_id,
+                    ..
+                }) => {
+                    cumulative_hops += 1;
+                    Self::validate_collab_chain_hop_readonly(
+                        &caller_rk,
+                        &target_rk,
+                        &visited,
+                        &edges,
+                        batch_depth,
+                        batch_round,
+                        cumulative_hops,
+                    )?;
+                    edges.insert((caller_rk.clone(), target_rk.clone()));
+                    let fp = sha256_hex(&format!("{}::{}::{}", caller_rk, target_rk, core_q));
+                    preflight_actions.push(PreflightAction::SubmitNew {
+                        task_id,
+                        target_route,
+                        target_idem,
+                        core_q,
+                        prompt_for_friend,
+                        hop_fp: fp,
+                        existing_active_thread_id,
+                    });
                 }
                 Err(err) => {
-                    // Conflict/validation/guard errors always propagate directly; single-target
-                    // permission errors also propagate directly; multi-target permission errors
-                    // degrade gracefully per-target inside `friendDmExchanges` for partial success.
                     if single_target
                         || err.code == "IDEMPOTENCY_CONFLICT"
                         || err.code == "DELEGATION_GUARD_BLOCKED"
                         || err.code == "SECRET_REJECTED"
                         || err.code == "INVALID_INPUT"
                     {
-                        for prev in &plans {
-                            if let TargetPlan::Ready {
-                                prepared: p,
-                                slot_acquired: true,
-                                ..
-                            } = prev
-                            {
-                                self.release_collab_thread_slot(
-                                    &ctx.tenant_id,
-                                    &p.thread.collab_thread_id,
-                                );
-                            }
-                        }
                         return Err(err);
                     }
-                    plans.push(TargetPlan::ImmediateError {
+                    preflight_actions.push(PreflightAction::ImmediateError {
                         task_id,
                         target_route,
                         err,
@@ -3101,6 +3141,202 @@ impl DelegationEngine {
                 }
             }
         }
+
+        // Phase 1.5 (fail-closed pre-check before any event_log mutation):
+        // Verify parallel distinct-thread concurrency cap BEFORE persisting any runs or emitting WS.
+        {
+            let pending = self.collab_thread_pending.read().unwrap();
+            let active_threads = pending.get(&ctx.tenant_id);
+            let mut distinct_now = active_threads.map(|m| m.len()).unwrap_or(0);
+            let mut added_keys: HashSet<String> = HashSet::new();
+            for act in &preflight_actions {
+                if let PreflightAction::SubmitNew {
+                    existing_active_thread_id,
+                    target_route,
+                    ..
+                } = act
+                {
+                    let already_counted = existing_active_thread_id
+                        .as_ref()
+                        .is_some_and(|tid| active_threads.is_some_and(|m| m.contains_key(tid)));
+                    if !already_counted {
+                        let key = existing_active_thread_id
+                            .clone()
+                            .unwrap_or_else(|| target_route.route_key());
+                        if added_keys.insert(key) {
+                            distinct_now += 1;
+                        }
+                    }
+                }
+            }
+            if distinct_now > HARD_MAX_PARALLEL_CONCURRENCY {
+                return Err(HubError::new(
+                    "CONCURRENCY_LIMIT_EXCEEDED",
+                    format!(
+                        "Concurrent background collaboration limit exceeded (max {} distinct targets)",
+                        HARD_MAX_PARALLEL_CONCURRENCY
+                    ),
+                    StatusCode::TOO_MANY_REQUESTS,
+                ));
+            }
+        }
+
+        // Phase 2: persist accepted new submissions, acquire concurrency slots, and record chain hops
+        // ONLY after every target succeeds (rolling back cleanly on 429 or any error with zero chain pollution).
+        let mut plans: Vec<TargetPlan> = Vec::with_capacity(preflight_actions.len());
+        let mut accepted_hops: Vec<(String, String, String)> = Vec::new();
+        let mut created_in_phase2: Vec<(String, String, String)> = Vec::new();
+        let mut any_dedup = false;
+
+        let rollback_phase2 = |hub: &Arc<HubEngine>,
+                               plans: &[TargetPlan],
+                               created: &[(String, String, String)]| {
+            if !created.is_empty() {
+                let mut inner = hub.inner.write().unwrap();
+                for (rid, dedup_k, tid) in created {
+                    inner.event_log.collab_runs.retain(|r| r.run_id != *rid);
+                    inner.event_log.collab_dedup_ledger.remove(dedup_k);
+                    inner.event_log.collab_run_internals.remove(rid);
+                    if let Some(t) = inner
+                        .event_log
+                        .collab_threads
+                        .iter_mut()
+                        .find(|t| t.collab_thread_id == *tid)
+                    {
+                        t.turn_count = t.turn_count.saturating_sub(1);
+                    }
+                }
+                let _ = hub.storage.save_event_log(&inner.event_log);
+            }
+            for prev in plans {
+                if let TargetPlan::Ready {
+                    prepared: p,
+                    slot_acquired: true,
+                    ..
+                } = prev
+                {
+                    self.release_collab_thread_slot(&ctx.tenant_id, &p.thread.collab_thread_id);
+                }
+            }
+        };
+
+        for action in preflight_actions {
+            match action {
+                PreflightAction::Deduplicated { task_id, prepared } => {
+                    any_dedup = true;
+                    plans.push(TargetPlan::Ready {
+                        task_id,
+                        prepared,
+                        slot_acquired: false,
+                    });
+                }
+                PreflightAction::ImmediateError {
+                    task_id,
+                    target_route,
+                    err,
+                } => {
+                    plans.push(TargetPlan::ImmediateError {
+                        task_id,
+                        target_route,
+                        err,
+                    });
+                }
+                PreflightAction::SubmitNew {
+                    task_id,
+                    target_route,
+                    target_idem,
+                    core_q,
+                    prompt_for_friend,
+                    hop_fp,
+                    ..
+                } => {
+                    let target_rk = target_route.route_key();
+                    match hub.prepare_collab_run_submission(
+                        ctx,
+                        &input.source_conversation_id,
+                        &resolved_source_msg_id,
+                        &input.caller_route,
+                        input.caller_display_name.as_deref(),
+                        &target_route,
+                        input.topic_key.as_deref(),
+                        input.topic_label.as_deref(),
+                        Some(batch_id.clone()),
+                        &correlation_id,
+                        &target_idem,
+                        &core_q,
+                        &prompt_for_friend,
+                        excerpts_val.clone(),
+                        auth_excerpts.clone(),
+                        auth_artifacts.clone(),
+                        input.default_timeout_ms,
+                        None,
+                    ) {
+                        Ok(prepared) => {
+                            if prepared.deduplicated {
+                                any_dedup = true;
+                                plans.push(TargetPlan::Ready {
+                                    task_id,
+                                    prepared,
+                                    slot_acquired: false,
+                                });
+                            } else {
+                                created_in_phase2.push((
+                                    prepared.run.run_id.clone(),
+                                    prepared.run.dedup_key.clone(),
+                                    prepared.thread.collab_thread_id.clone(),
+                                ));
+                                match self.acquire_collab_thread_slot(
+                                    &ctx.tenant_id,
+                                    &prepared.thread.collab_thread_id,
+                                ) {
+                                    Ok(()) => {
+                                        accepted_hops.push((
+                                            caller_rk.clone(),
+                                            target_rk,
+                                            hop_fp,
+                                        ));
+                                        plans.push(TargetPlan::Ready {
+                                            task_id,
+                                            prepared,
+                                            slot_acquired: true,
+                                        });
+                                    }
+                                    Err(cap_err) => {
+                                        rollback_phase2(hub, &plans, &created_in_phase2);
+                                        return Err(cap_err);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if single_target
+                                || err.code == "IDEMPOTENCY_CONFLICT"
+                                || err.code == "DELEGATION_GUARD_BLOCKED"
+                                || err.code == "SECRET_REJECTED"
+                                || err.code == "INVALID_INPUT"
+                            {
+                                rollback_phase2(hub, &plans, &created_in_phase2);
+                                return Err(err);
+                            }
+                            plans.push(TargetPlan::ImmediateError {
+                                task_id,
+                                target_route,
+                                err,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Record accepted non-dedup hops ONCE with unified `batch_depth` (zero pollution on errors/dedup!)
+        Self::record_collab_chain_hops(
+            hub,
+            &correlation_id,
+            input.trace.as_deref(),
+            batch_depth,
+            &accepted_hops,
+        );
 
         let async_mode = input.async_mode.unwrap_or(false);
         let timeout_override = input.default_timeout_ms;

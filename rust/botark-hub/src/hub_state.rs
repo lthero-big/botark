@@ -10590,6 +10590,19 @@ pub struct PreparedCollabRun {
 }
 
 #[derive(Debug, Clone)]
+pub enum PreflightCollabSubmission {
+    Deduplicated {
+        run: FriendCollabRun,
+        thread: FriendCollabThread,
+        permission: LiveCollabPermission,
+    },
+    New {
+        permission: LiveCollabPermission,
+        existing_active_thread_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct CollabThreadContextInputs {
     pub thread: FriendCollabThread,
     pub memory: Option<CollabThreadMemory>,
@@ -10791,13 +10804,12 @@ impl HubEngine {
         Ok(count)
     }
 
-    fn emit_collab_run_event_locked(
-        &self,
+    fn append_collab_run_event_locked(
         inner: &mut HubInner,
         run: &FriendCollabRun,
         device_id: &str,
         at_ms: i64,
-    ) {
+    ) -> HubEvent {
         let conv_seq = inner
             .event_log
             .conversations
@@ -10808,7 +10820,7 @@ impl HubEngine {
             .map(|c| c.latest_seq)
             .unwrap_or(0);
         let payload = Self::build_collab_run_ws_payload(run);
-        let ev = Self::append_event_locked(
+        Self::append_event_locked(
             inner,
             &run.tenant_id,
             &run.source_conversation_id,
@@ -10821,18 +10833,16 @@ impl HubEngine {
             MessageVisibility::All,
             None,
             payload,
-        );
-        self.broadcast_event_locked(inner, &ev);
+        )
     }
 
-    fn emit_collab_thread_event_locked(
-        &self,
+    fn append_collab_thread_event_locked(
         inner: &mut HubInner,
         thread: &FriendCollabThread,
         actor_id: &str,
         device_id: &str,
         at_ms: i64,
-    ) {
+    ) -> HubEvent {
         let conv_seq = inner
             .event_log
             .conversations
@@ -10844,7 +10854,7 @@ impl HubEngine {
             .map(|c| c.latest_seq)
             .unwrap_or(0);
         let payload = Self::build_collab_thread_ws_payload(thread);
-        let ev = Self::append_event_locked(
+        Self::append_event_locked(
             inner,
             &thread.tenant_id,
             &thread.source_conversation_id,
@@ -10857,8 +10867,7 @@ impl HubEngine {
             MessageVisibility::All,
             None,
             payload,
-        );
-        self.broadcast_event_locked(inner, &ev);
+        )
     }
 
     pub fn register_collab_cancel_handle(&self, handle: ActiveCollabRunHandle) {
@@ -11182,8 +11191,14 @@ impl HubEngine {
                 }
             }
 
+            let mut pending_broadcasts: Vec<HubEvent> = Vec::new();
             for run in &updated_runs {
-                self.emit_collab_run_event_locked(&mut inner, run, "hub-revocation", now);
+                pending_broadcasts.push(Self::append_collab_run_event_locked(
+                    &mut inner,
+                    run,
+                    "hub-revocation",
+                    now,
+                ));
                 Self::push_audit(
                     &mut inner,
                     "collab.run_revoked",
@@ -11198,17 +11213,20 @@ impl HubEngine {
                 );
             }
             for thread in &updated_threads {
-                self.emit_collab_thread_event_locked(
+                pending_broadcasts.push(Self::append_collab_thread_event_locked(
                     &mut inner,
                     thread,
                     &thread.created_by_actor_id,
                     "hub-revocation",
                     now,
-                );
+                ));
             }
             if revoked_runs_count > 0 || revoked_threads_count > 0 {
                 self.persist_event_log(&inner)?;
                 self.persist_security_state(&mut inner)?;
+                for ev in &pending_broadcasts {
+                    self.broadcast_event_locked(&inner, ev);
+                }
             }
         }
 
@@ -11487,7 +11505,7 @@ impl HubEngine {
                 run.updated_at_ms = now;
             }
             let updated = inner.event_log.collab_runs[idx].clone();
-            self.emit_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
+            let ev = Self::append_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
             Self::push_audit(
                 &mut inner,
                 "collab.run_cancelled",
@@ -11502,6 +11520,7 @@ impl HubEngine {
             );
             self.persist_event_log(&inner)?;
             self.persist_security_state(&mut inner)?;
+            self.broadcast_event_locked(&inner, &ev);
             (updated, false, true)
         };
 
@@ -11971,7 +11990,13 @@ impl HubEngine {
             revoked_reason: None,
         };
         inner.event_log.collab_threads.push(thread.clone());
-        self.emit_collab_thread_event_locked(&mut inner, &thread, &ctx.actor_id, &ctx.device_id, now);
+        let ev = Self::append_collab_thread_event_locked(
+            &mut inner,
+            &thread,
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+        );
         if let Some(lk) = ledger_key {
             Self::record_idempotency(
                 &mut inner,
@@ -11996,6 +12021,7 @@ impl HubEngine {
         );
         self.persist_event_log(&inner)?;
         self.persist_security_state(&mut inner)?;
+        self.broadcast_event_locked(&inner, &ev);
         Ok((thread, true))
     }
 
@@ -12071,7 +12097,13 @@ impl HubEngine {
             thread.updated_at_ms = now;
         }
         let updated = inner.event_log.collab_threads[idx].clone();
-        self.emit_collab_thread_event_locked(&mut inner, &updated, &ctx.actor_id, &ctx.device_id, now);
+        let ev = Self::append_collab_thread_event_locked(
+            &mut inner,
+            &updated,
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+        );
         Self::push_audit(
             &mut inner,
             "collab.thread_archived",
@@ -12086,6 +12118,7 @@ impl HubEngine {
         );
         self.persist_event_log(&inner)?;
         self.persist_security_state(&mut inner)?;
+        self.broadcast_event_locked(&inner, &ev);
         Ok((updated, true))
     }
 
@@ -12179,7 +12212,13 @@ impl HubEngine {
             thread.updated_at_ms = now;
         }
         let updated = inner.event_log.collab_threads[idx].clone();
-        self.emit_collab_thread_event_locked(&mut inner, &updated, &ctx.actor_id, &ctx.device_id, now);
+        let ev = Self::append_collab_thread_event_locked(
+            &mut inner,
+            &updated,
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+        );
         Self::push_audit(
             &mut inner,
             "collab.thread_reopened",
@@ -12194,7 +12233,133 @@ impl HubEngine {
         );
         self.persist_event_log(&inner)?;
         self.persist_security_state(&mut inner)?;
+        self.broadcast_event_locked(&inner, &ev);
         Ok((updated, true))
+    }
+
+    /// Pure read-only preflight before chain-guard mutation or run submission:
+    /// validates device, source conversation membership, live collaboration permissions,
+    /// and checks persisted `collabDedupLedger` (`Deduplicated` or `409 IDEMPOTENCY_CONFLICT`)
+    /// with ZERO side effects on `event_log` or `delegation_guard_state`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preflight_collab_run_submission(
+        &self,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        source_message_id: &str,
+        caller_route: &BotRouteTuple,
+        caller_display_override: Option<&str>,
+        target_route: &BotRouteTuple,
+        topic_key_opt: Option<&str>,
+        idempotency_key: &str,
+        core_question: &str,
+        prompt_for_friend: &str,
+        authorized_excerpt_ids: &[String],
+        authorized_artifact_ids: &[String],
+    ) -> HubResult<PreflightCollabSubmission> {
+        let clean_q = core_question.trim();
+        if clean_q.is_empty() {
+            return Err(HubError::invalid_input("coreQuestion must not be empty"));
+        }
+        assert_no_secrets(clean_q, None)?;
+        assert_no_secrets(prompt_for_friend, None)?;
+
+        let now = now_ms();
+        let inner = self.inner.read().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            source_conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+
+        let perm = self.evaluate_collab_permission_locked(
+            &inner,
+            ctx,
+            caller_route,
+            target_route,
+            caller_display_override,
+        )?;
+
+        let requested_topic = normalize_collab_topic_key(topic_key_opt)?;
+        let (_, dedup_key) = compute_collab_dedup_key(
+            &ctx.tenant_id,
+            source_conversation_id,
+            source_message_id,
+            &perm.caller_route_key,
+            &perm.target_route_key,
+            Some(&requested_topic),
+            idempotency_key,
+        )?;
+        let (_, payload_hash) = compute_collab_payload_hash(
+            clean_q,
+            authorized_excerpt_ids,
+            authorized_artifact_ids,
+        )?;
+
+        if let Some(entry) = inner.event_log.collab_dedup_ledger.get(&dedup_key) {
+            let existing_run = inner
+                .event_log
+                .collab_runs
+                .iter()
+                .find(|r| r.tenant_id == ctx.tenant_id && r.run_id == entry.run_id)
+                .cloned();
+            let still_valid = entry.expires_at_ms > now
+                || existing_run.as_ref().is_some_and(|r| r.state.is_active());
+            if still_valid {
+                if !safe_equal_str(&entry.payload_hash, &payload_hash) {
+                    return Err(HubError::conflict(
+                        "IDEMPOTENCY_CONFLICT",
+                        "Idempotency key already used with a different collaboration payload",
+                    ));
+                }
+                if let Some(run) = existing_run {
+                    if let Some(thread) = inner
+                        .event_log
+                        .collab_threads
+                        .iter()
+                        .find(|t| {
+                            t.tenant_id == ctx.tenant_id
+                                && t.collab_thread_id == run.collab_thread_id
+                        })
+                        .cloned()
+                    {
+                        return Ok(PreflightCollabSubmission::Deduplicated {
+                            run,
+                            thread,
+                            permission: perm,
+                        });
+                    }
+                }
+            }
+        }
+
+        let (_, scope_key, _, _, _) = compute_collab_scope_key(
+            &ctx.tenant_id,
+            &self.config.hub_id,
+            &perm.caller_route,
+            &perm.target_route,
+            source_conversation_id,
+            Some(&requested_topic),
+            &perm.permission_boundary_hash,
+        )?;
+        let existing_active_thread_id = inner
+            .event_log
+            .collab_threads
+            .iter()
+            .find(|t| {
+                t.tenant_id == ctx.tenant_id
+                    && t.collab_scope_key == scope_key
+                    && t.status == FriendCollabThreadStatus::Active
+            })
+            .map(|t| t.collab_thread_id.clone());
+
+        Ok(PreflightCollabSubmission::New {
+            permission: perm,
+            existing_active_thread_id,
+        })
     }
 
     /// Single-write-lock submission of a `FriendCollabRun`:
@@ -12475,14 +12640,14 @@ impl HubEngine {
             },
         );
 
-        self.emit_collab_thread_event_locked(
+        let thread_ev = Self::append_collab_thread_event_locked(
             &mut inner,
             &thread_snap,
             &ctx.actor_id,
             &ctx.device_id,
             now,
         );
-        self.emit_collab_run_event_locked(&mut inner, &run, &ctx.device_id, now);
+        let run_ev = Self::append_collab_run_event_locked(&mut inner, &run, &ctx.device_id, now);
         Self::push_audit(
             &mut inner,
             "collab.run_created",
@@ -12497,6 +12662,8 @@ impl HubEngine {
         );
         self.persist_event_log(&inner)?;
         self.persist_security_state(&mut inner)?;
+        self.broadcast_event_locked(&inner, &thread_ev);
+        self.broadcast_event_locked(&inner, &run_ev);
 
         Ok(PreparedCollabRun {
             run,
@@ -12715,8 +12882,9 @@ impl HubEngine {
             run.updated_at_ms = now;
         }
         let updated = inner.event_log.collab_runs[idx].clone();
-        self.emit_collab_run_event_locked(&mut inner, &updated, device_id, now);
+        let ev = Self::append_collab_run_event_locked(&mut inner, &updated, device_id, now);
         self.persist_event_log(&inner)?;
+        self.broadcast_event_locked(&inner, &ev);
         Ok(Some(updated))
     }
 
@@ -12873,8 +13041,10 @@ impl HubEngine {
             run.completed_at_ms = Some(now);
             run.updated_at_ms = now;
             let updated = run.clone();
-            self.emit_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
-            let _ = self.persist_event_log(&inner);
+            let ev = Self::append_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
+            if self.persist_event_log(&inner).is_ok() {
+                self.broadcast_event_locked(&inner, &ev);
+            }
             return Ok(None);
         }
 
@@ -12926,11 +13096,13 @@ impl HubEngine {
             run.updated_at_ms = now;
         }
         let updated = inner.event_log.collab_runs[idx].clone();
+        let run_ev = Self::append_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
 
-        // Write content slots BEFORE event log commit so orphaned slots never corrupt event log
+        // Persist content slots FIRST, then event log (including collab_run.updated),
+        // and broadcast WS ONLY AFTER durable persistence succeeds!
         self.persist_content_slots(&inner)?;
         self.persist_event_log(&inner)?;
-        self.emit_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
+        self.broadcast_event_locked(&inner, &run_ev);
         Ok(Some((updated, out_msg_id, out_seq)))
     }
 
@@ -13020,8 +13192,10 @@ impl HubEngine {
             run.completed_at_ms = Some(now);
             run.updated_at_ms = now;
             let updated = run.clone();
-            self.emit_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
-            let _ = self.persist_event_log(&inner);
+            let ev = Self::append_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
+            if self.persist_event_log(&inner).is_ok() {
+                self.broadcast_event_locked(&inner, &ev);
+            }
             return Ok(None);
         }
 
@@ -13164,18 +13338,22 @@ impl HubEngine {
             dedup_entry.expires_at_ms = now + COLLAB_DEDUP_TTL_MS;
         }
         let updated_run = inner.event_log.collab_runs[idx].clone();
-
-        // Persist content slots FIRST, then event log, then broadcast WS events
-        self.persist_content_slots(&inner)?;
-        self.persist_event_log(&inner)?;
-        self.emit_collab_thread_event_locked(
+        let thread_ev = Self::append_collab_thread_event_locked(
             &mut inner,
             &updated_thread,
             &ctx.actor_id,
             &ctx.device_id,
             now,
         );
-        self.emit_collab_run_event_locked(&mut inner, &updated_run, &ctx.device_id, now);
+        let run_ev =
+            Self::append_collab_run_event_locked(&mut inner, &updated_run, &ctx.device_id, now);
+
+        // Persist content slots FIRST, then event log (including completed collab_run.updated &
+        // collab_thread.updated), and broadcast WS ONLY AFTER durable persistence succeeds!
+        self.persist_content_slots(&inner)?;
+        self.persist_event_log(&inner)?;
+        self.broadcast_event_locked(&inner, &thread_ev);
+        self.broadcast_event_locked(&inner, &run_ev);
         Ok(Some((updated_run, updated_thread, in_msg_id)))
     }
 }
