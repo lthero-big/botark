@@ -125,6 +125,14 @@ export function setHubComposerDraft(
   totalStoredBytes += approxBytes
 }
 
+export function purgeHubComposerMemory(scope: string): void {
+  for (const key of scopedDrafts.keys()) {
+    if (key === scope || key.startsWith(`${scope}::`)) {
+      setHubComposerDraft(key, { text: '', attachments: [] })
+    }
+  }
+}
+
 export function clearHubComposerDraftsForTests(): void {
   scopedDrafts.clear()
   totalStoredBytes = 0

@@ -1,3 +1,4 @@
+import { mountWebE2eHarness } from './lib/webE2eHarnessGate'
 import { desktopCopy } from '@/lib/desktopCopy'
 import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { ShieldAlert } from 'lucide-react'
@@ -448,25 +449,16 @@ export default function App() {
   }, [])
   useGlobalShortcuts()
 
-  // Test harness for CDP/E2E scripts (dev, or ?e2e=1 / localStorage BOTHUB_E2E).
   useEffect(() => {
-    const e2e =
-      import.meta.env.DEV ||
-      (typeof window !== 'undefined' &&
-        (new URLSearchParams(window.location.search).get('e2e') === '1' ||
-          window.localStorage.getItem('BOTHUB_E2E') === '1'))
-    if (!e2e) return
-    Object.assign(window, {
-      __bothub: {
-        store: useBotStore,
-        hub: useHubConnectionStore,
-        surface: useUnifiedSurfaceStore,
-        rooms: useRooms,
-        outbox: useOutboxStore,
-        prefs: usePrefsStore,
-        adapterRegistry
-      }
-    })
+    mountWebE2eHarness(window as unknown as Record<string, unknown>, () => ({
+      store: useBotStore,
+      hub: useHubConnectionStore,
+      surface: useUnifiedSurfaceStore,
+      rooms: useRooms,
+      outbox: useOutboxStore,
+      prefs: usePrefsStore,
+      adapterRegistry
+    }))
   }, [])
 
   const [isNarrowViewport, setIsNarrowViewport] = useState(() =>

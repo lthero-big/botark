@@ -496,3 +496,47 @@ async fn devices_25_pagination_search_filter_revoke_archive_and_security_negativ
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn origin_and_signing_key_opt_in() {
+    let (base, _, handle) = spawn_test_hub().await;
+    let client = reqwest::Client::new();
+    for method in [reqwest::Method::OPTIONS, reqwest::Method::GET] {
+        let resp = client.request(method, format!("{base}/health"))
+            .header("Origin", "http://localhost:1").send().await.unwrap();
+        assert_eq!(resp.status(), 403);
+    }
+    for (opt_in, write) in [(false, false), (true, false), (true, true)] {
+        let mut req = client.post(format!("{base}/api/hub/v1/auth/login"));
+        for (k, v) in replay_headers(0) {
+            req = req.header(k, v);
+        }
+        if opt_in {
+            req = req.header("x-hub-capabilities", "omit-unused-signing-key-v1");
+        }
+        let mut scopes = vec!["sync:read"];
+        if write {
+            scopes.push("sync:write");
+        }
+        let resp = req.json(&json!({
+            "username":"lab_tester","password":"SynthPass!Lab1234",
+            "deviceName":"web test","platform":"web","requestedScopes":scopes
+        })).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body.get("signingKeyBase64Url").is_some(), !opt_in || write);
+        let mut refresh = client.post(format!("{base}/api/hub/v1/auth/refresh"));
+        for (k, v) in replay_headers(0) {
+            refresh = refresh.header(k, v);
+        }
+        if opt_in {
+            refresh = refresh.header("x-hub-capabilities", "omit-unused-signing-key-v1");
+        }
+        let rotated: Value = refresh.json(&json!({
+            "refreshToken": body["refreshToken"], "deviceId": body["device"]["deviceId"]
+        })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(rotated.get("signingKeyBase64Url").is_some(), !opt_in || write);
+        assert!(rotated["refreshToken"].is_string());
+    }
+    handle.abort();
+}

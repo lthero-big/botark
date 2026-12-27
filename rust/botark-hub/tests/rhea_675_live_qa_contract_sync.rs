@@ -141,8 +141,11 @@ async fn start_hub_with_handle() -> (
     let storage = Arc::new(
         EncryptedFileStorageBackend::new(dir.path(), &master, "hub-rhea675-test").unwrap(),
     );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     let hub = HubEngine::new(
         HubConfig {
+            allowed_origins: vec![format!("http://{}", addr)],
             hub_id: "hub-rhea675-test".into(),
             bootstrap_token: "bootstrap_rhea675_secret_123456".into(),
             master_key_base64url: master,
@@ -186,8 +189,6 @@ async fn start_hub_with_handle() -> (
         hub: hub.clone(),
         delegation: DelegationEngine::new(),
     });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
         let _ = axum::serve(
             listener,

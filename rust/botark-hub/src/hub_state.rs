@@ -542,6 +542,7 @@ impl HubEngine {
                 "export-v1".to_string(),
                 "relay-caps-v1".to_string(),
                 "capability-negotiation-v1".to_string(),
+                "omit-unused-signing-key-v1".to_string(),
             ],
             supported_transports: vec![
                 "http".to_string(),

@@ -268,3 +268,12 @@ export async function checkWebBuildUpdate(options?: {
     }
   }
 }
+
+// Drop hydrated entries too, otherwise a later flush resurrects purged data.
+export function purgeWebBuildMemory(scope: string): void {
+  for (const map of [draftMap, readingPositionMap]) {
+    for (const key of map.keys()) {
+      if (key === scope || key.startsWith(`${scope}::`)) map.delete(key)
+    }
+  }
+}
