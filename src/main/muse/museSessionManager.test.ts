@@ -379,4 +379,76 @@ describe('Muse session lifecycle', () => {
     expect(rpcScript).not.toContain('"node_id":"account"')
     expect(rpcScript).toMatch(/"node_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"/i)
   })
+
+  it('propagates native gateway credentials/connecting/handshake/ready/reconnecting/error phases honestly (RHEA-743)', async () => {
+    await manager.ensure('direct-bot', 'account')
+    const internals = manager as unknown as {
+      native: { get: (id: string) => { gateway: { lastErrorCode: string | null; emit: (ev: string, ...args: unknown[]) => void } } }
+      sessions: Map<string, { status: { signedIn: boolean } }>
+    }
+    internals.sessions.get('account')!.status.signedIn = true
+    const gateway = internals.native.get('account').gateway
+
+    gateway.emit('phase', 'credentials', null)
+    expect(manager.getStatus('account')).toMatchObject({
+      ready: false,
+      transport: 'none',
+      phase: 'connecting',
+      phaseDetail: 'Fetching Muse gateway credentials…'
+    })
+
+    gateway.emit('phase', 'handshake', null)
+    expect(manager.getStatus('account')).toMatchObject({
+      ready: false,
+      phase: 'connecting',
+      phaseDetail: 'Completing Muse Noise handshake…'
+    })
+
+    gateway.emit('phase', 'ready', null)
+    expect(manager.getStatus('account')).toMatchObject({
+      ready: true,
+      transport: 'native',
+      phase: 'ready',
+      phaseDetail: undefined,
+      gatewayErrorCode: undefined
+    })
+
+    gateway.lastErrorCode = 'closed'
+    gateway.emit('phase', 'reconnecting', 'gateway closed (4002 heartbeat timeout)')
+    expect(manager.getStatus('account')).toMatchObject({
+      ready: false,
+      transport: 'none',
+      phase: 'reconnecting',
+      gatewayErrorCode: 'closed',
+      phaseDetail: 'gateway closed (4002 heartbeat timeout)'
+    })
+
+    gateway.lastErrorCode = 'timeout'
+    gateway.emit('phase', 'error', 'noise handshake timeout')
+    expect(manager.getStatus('account')).toMatchObject({
+      ready: false,
+      phase: 'error',
+      gatewayErrorCode: 'timeout',
+      phaseDetail: 'noise handshake timeout'
+    })
+
+    gateway.lastErrorCode = 'cvm_required'
+    gateway.emit('phase', 'error', 'Owner RV challenge')
+    expect(manager.getStatus('account')).toMatchObject({
+      ready: false,
+      phase: 'error',
+      gatewayErrorCode: 'cvm_required'
+    })
+    expect(manager.getStatus('account')?.phaseDetail).toContain('CVM')
+
+    gateway.lastErrorCode = null
+    gateway.emit('phase', 'ready', null)
+    expect(manager.getStatus('account')).toMatchObject({
+      ready: true,
+      transport: 'native',
+      phase: 'ready',
+      phaseDetail: undefined,
+      gatewayErrorCode: undefined
+    })
+  })
 })

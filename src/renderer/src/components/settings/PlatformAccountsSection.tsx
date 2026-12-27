@@ -3,14 +3,15 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObje
 import { Globe, KeyRound, LogOut, Plus, RefreshCw, Shuffle, Trash2 } from 'lucide-react'
 import type { ConnectionStatus, PlatformId } from '@adapters/types'
 import { createId } from '@shared/id'
+import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import { keepMuseBatchProxyAssignments, MuseBatchImport } from '@/components/add-bot/MuseBatchImport'
 import { WebDesktopNodeRequirementStep } from '@/components/add-bot/CloudConnectorPanel'
+import { AccountStatusPill } from '@/components/ui/AccountStatusPill'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { SwitchPill } from '@/components/ui/Controls'
 import { Dialog } from '@/components/ui/Dialog'
 import { Select } from '@/components/ui/Select'
-import { StatusBadge } from '@/components/ui/Status'
 import { getBridge, isPureWebBrowser } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { importHarkCredentialsForAccount } from '@/lib/harkCredentialImport'
@@ -204,7 +205,19 @@ function MuseAccountsSection({
             <div className="rounded-2xl border border-line bg-surface p-3.5 shadow-soft">
               <p className="text-[12px] text-ink-muted">{desktopCopy("在线就绪", "Ready")}</p>
               <p className="mt-1 text-[22px] font-semibold tabular-nums text-status-online-ink">
-                {museAccounts.filter((account) => isOnlineStatus(account.status)).length}
+                {
+                  museAccounts.filter(
+                    (account) =>
+                      resolveLocalAccountStatus({
+                        platformId: account.platformId,
+                        status: account.status,
+                        statusDetail: account.statusDetail,
+                        gatewayState: account.gatewayState,
+                        runState: account.runState,
+                        pending: account.pending
+                      }).isReady
+                  ).length
+                }
               </p>
             </div>
             <div className="rounded-2xl border border-line bg-surface p-3.5 shadow-soft">
@@ -252,6 +265,17 @@ function MuseAccountsSection({
                   const ownerBot = botsByAccountId.get(acc.id)?.[0]
                   const px = accountProxies[acc.id]
                   const hasProxy = px && px.mode !== 'direct' && px.host && px.port
+                  const resolvedStatus = resolveLocalAccountStatus({
+                    platformId: acc.platformId,
+                    status: acc.status,
+                    statusDetail: acc.statusDetail,
+                    gatewayState: acc.gatewayState,
+                    runState: acc.runState,
+                    pending: acc.pending
+                  })
+                  const showLoginButton =
+                    resolvedStatus.gatewayState === 'offline' ||
+                    resolvedStatus.gatewayState === 'awaiting_auth'
                   return (
                     <li key={acc.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 hover:bg-hover/30">
                       <div className="flex min-w-0 items-center gap-3">
@@ -260,15 +284,15 @@ function MuseAccountsSection({
                           avatar={ownerBot?.avatar}
                           avatarShape={ownerBot?.avatarShape}
                           avatarColor={ownerBot?.avatarColor}
-                          status={acc.status}
+                          status={resolvedStatus.connectionStatus}
                           size="md"
                         />
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="truncate text-[14px] font-medium text-ink">
                               {ownerBot?.name || acc.displayName}
                             </span>
-                            <StatusBadge status={acc.status} />
+                            <AccountStatusPill account={acc} variant="badge" />
                           </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[12px] text-ink-muted">
                             <span className="font-mono text-[11px]">{acc.handle || acc.id}</span>
@@ -283,9 +307,18 @@ function MuseAccountsSection({
                               <span className="rounded-md bg-sunken px-1.5 py-0.5 text-[11px] text-ink-muted">{desktopCopy("直连 (无代理)", "Direct connection (no proxy)")}</span>
                             )}
                           </div>
-                          {acc.statusDetail && (
-                            <p className="mt-1 truncate text-[11.5px] text-status-attention-ink">
-                              {desktopNotice(acc.statusDetail)}
+                          {resolvedStatus.detail && (
+                            <p
+                              className={cn(
+                                'mt-1 truncate text-[11.5px]',
+                                resolvedStatus.dotTone === 'error'
+                                  ? 'text-status-error-ink'
+                                  : resolvedStatus.dotTone === 'attention'
+                                    ? 'text-status-attention-ink'
+                                    : 'text-ink-muted'
+                              )}
+                            >
+                              {desktopNotice(resolvedStatus.detail)}
                             </p>
                           )}
                         </div>
@@ -299,7 +332,7 @@ function MuseAccountsSection({
                             onClick={() => selectBot(ownerBot.id)}
                           >{desktopCopy("进入对话", "Open conversation")}</Button>
                         )}
-                        {acc.status === 'offline' ? (
+                        {showLoginButton ? (
                           <Button
                             size="sm"
                             variant="primary"
@@ -661,7 +694,7 @@ function DotAccountsSection({
                         <span className="truncate text-[14px] font-medium text-ink">
                           {ownerBot?.name || acc.displayName}
                         </span>
-                        <StatusBadge status={acc.status} />
+                        <AccountStatusPill account={acc} variant="badge" />
                         {meta?.planType && (
                           <span className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[10.5px] uppercase text-ink-secondary">
                             {meta.planType}
@@ -920,7 +953,7 @@ function GrokAccountsSection({
                           <span className="truncate text-[14px] font-medium text-ink">
                             {acc.handle || acc.displayName || tr("Grok Bot account")}
                           </span>
-                          <StatusBadge status={acc.status} />
+                          <AccountStatusPill account={acc} variant="badge" />
                           <span className="rounded-md bg-sunken px-1.5 py-0.5 text-[11px] text-ink-secondary">
                             {tr("Bots: {n}", { n: accountBots.length })}
                           </span>
@@ -1167,7 +1200,7 @@ function HarkAccountsSection({
                         <span className="truncate text-[14px] font-medium text-ink">
                           {ownerBot?.name || acc.displayName}
                         </span>
-                        <StatusBadge status={acc.status} />
+                        <AccountStatusPill account={acc} variant="badge" />
                       </div>
                       <p className="mt-0.5 truncate font-mono text-[11px] text-ink-muted">
                         {acc.handle || acc.id}
@@ -1514,7 +1547,7 @@ function CueAccountsSection({
                           <span className="truncate text-[14px] font-medium text-ink">
                             {ownerBot?.name || acc.handle || acc.displayName || desktopCopy("Cue 账号", "Cue Account")}
                           </span>
-                          <StatusBadge status={acc.status} />
+                          <AccountStatusPill account={acc} variant="badge" />
                           <span className="rounded-md bg-sunken px-1.5 py-0.5 text-[11px] text-ink-secondary">
                             {accountBots.length}{desktopCopy(" 个 Bot", " bots")}</span>
                         </div>

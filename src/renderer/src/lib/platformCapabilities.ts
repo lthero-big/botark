@@ -234,6 +234,17 @@ export function resolveExecutionBadge(input: {
   }
 
   // Electron desktop mode
+  if (input.accountStatus === 'connecting') {
+    return {
+      kind: 'local_desktop',
+      label: '等待网关连接',
+      compactLabel: '连接中',
+      toneClass: 'bg-status-attention/12 text-status-attention-ink',
+      dotClass: 'bg-status-attention',
+      detail: '正在等待平台网关握手就绪，连接确认前不会标记为在线。'
+    }
+  }
+
   if (cap.tier === 'T1') {
     return {
       kind: 'cloud_ready',
@@ -257,13 +268,23 @@ export function resolveExecutionBadge(input: {
     input.accountStatus === 'attention'
   return {
     kind: localOnline ? 'node_online' : 'local_desktop',
-    label: localOnline ? '本地节点在线' : '本机待登录',
-    compactLabel: localOnline ? '本地在线' : '本机',
+    label: localOnline ? '本地节点在线' : input.accountStatus === 'error' ? '连接异常' : '本机待登录',
+    compactLabel: localOnline ? '本地在线' : input.accountStatus === 'error' ? '异常' : '本机',
     toneClass: localOnline
       ? 'bg-status-online/10 text-status-online-ink'
-      : 'bg-sunken text-ink-secondary',
-    dotClass: localOnline ? 'bg-status-online' : 'bg-ink-muted',
-    detail: localOnline ? '当前运行在本机桌面执行节点。' : '在本机桌面端登录或连接后即可启用。'
+      : input.accountStatus === 'error'
+        ? 'bg-status-error/10 text-status-error-ink'
+        : 'bg-sunken text-ink-secondary',
+    dotClass: localOnline
+      ? 'bg-status-online'
+      : input.accountStatus === 'error'
+        ? 'bg-status-error'
+        : 'bg-ink-muted',
+    detail: localOnline
+      ? '当前运行在本机桌面执行节点。'
+      : input.accountStatus === 'error'
+        ? '本地平台会话或网关异常，请检查网络、代理或重新登录。'
+        : '在本机桌面端登录或连接后即可启用。'
   }
 }
 

@@ -47,6 +47,7 @@ const LOGIN_CTA_LABEL: Record<PlatformId, string> = {
 const STATUS_TOOLTIP_LABEL: Record<ConnectionStatus, string> = {
   online: 'Idle',
   busy: 'Running',
+  connecting: 'Connecting',
   attention: 'Action required',
   offline: 'Offline',
   error: 'Error'
@@ -122,10 +123,12 @@ export function AccountList({ bot, accounts }: AccountListProps) {
           account.status === 'online' ||
           account.status === 'busy' ||
           account.status === 'attention'
+        const connecting = account.status === 'connecting'
         const unread = account.unread ?? 0
         const name = account.label || account.displayName
         const showError = account.status === 'error' && account.statusDetail
-        const showSignInRow = !connected && editingId !== account.id
+        const showConnectingDetail = connecting && account.statusDetail
+        const showSignInRow = !connected && !connecting && editingId !== account.id
         const loginLabel = t(LOGIN_CTA_LABEL[account.platformId])
 
         return (
@@ -167,6 +170,11 @@ export function AccountList({ bot, accounts }: AccountListProps) {
                   <span className="block truncate text-[13px] leading-[18px] text-ink">{name}</span>
                   {showError && (
                     <span className="block truncate text-[12px] leading-4 text-status-error">
+                      {desktopNotice(account.statusDetail)}
+                    </span>
+                  )}
+                  {showConnectingDetail && (
+                    <span className="block truncate text-[12px] leading-4 text-status-attention-ink">
                       {desktopNotice(account.statusDetail)}
                     </span>
                   )}

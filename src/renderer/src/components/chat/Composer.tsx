@@ -68,6 +68,7 @@ function ConnectionNotice({
 }) {
   useDesktopLocale()
   const isError = account.status === 'error'
+  const isConnecting = account.status === 'connecting'
   const isMuse = account.platformId === 'meta-muse'
   const isGrok = account.platformId === 'grok'
   const isHark = account.platformId === 'hark'
@@ -77,6 +78,22 @@ function ConnectionNotice({
   const isGeminiWeb = account.platformId === 'gemini-web'
   const isCue = account.platformId === 'cue'
   const isDsBot = account.platformId === 'ds-bot'
+  if (isConnecting) {
+    return (
+      <div
+        className="mb-2 flex animate-step-in flex-wrap items-center gap-2 rounded-xl border border-status-attention/25 bg-status-attention/6 py-1.5 pr-1.5 pl-3 text-ink"
+        role="status"
+      >
+        <Loader2 className="size-4 shrink-0 animate-spin text-status-attention-ink motion-reduce:animate-none" aria-hidden />
+        <span className="min-w-0 flex-1 text-[13px] text-ink-secondary">
+          {account.statusDetail ?? desktopCopy("正在连接平台网关，连接确认前暂不可发送…", "Connecting to provider gateway…")}
+        </span>
+        <Button size="sm" variant="ghost" onClick={onConnect} disabled={account.pending}>
+          {desktopCopy("重新连接", "Reconnect")}
+        </Button>
+      </div>
+    )
+  }
   return (
     <div
       className={cn(

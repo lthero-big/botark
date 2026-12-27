@@ -4,6 +4,7 @@ import { persist } from 'zustand/middleware'
 import { shallow } from 'zustand/shallow'
 import { adapterRegistry } from '@adapters/registry'
 import { AdapterError, type AttachmentMeta, type ConnectionStatus, type IncomingMessage, type PlatformId, type SendReceipt } from '@adapters/types'
+import type { BotRunState, ProviderGatewayState } from '@shared/hub/localAccountStatus'
 import { createId } from '@shared/id'
 import { classifyOutboxSendError, outboxMessageId, outboxQueueKey, type OutboxPauseReason } from '@shared/outbox'
 import type { MobileSendCommand, MobileSendResult } from '@shared/mobileSync'
@@ -352,7 +353,12 @@ export interface BotHubState {
   removeAndClearAccount: (botId: string, accountId: string) => Promise<void>
   /** Sign out and remove an account that no longer belongs to any bot. */
   removeOrphanedAccount: (accountId: string) => Promise<void>
-  setAccountStatus: (accountId: string, status: ConnectionStatus, detail?: string) => void
+  setAccountStatus: (
+    accountId: string,
+    status: ConnectionStatus,
+    detail?: string,
+    meta?: { gatewayState?: ProviderGatewayState; runState?: BotRunState }
+  ) => void
   connectAccount: (accountId: string) => Promise<void>
   /** Muse: open same-partition login BrowserWindow. */
   openMuseLogin: (accountId: string) => Promise<void>
@@ -590,11 +596,19 @@ export const useBotStore = create<BotHubState>()(
     const acc = accountsMap[accountId]
     if (!acc) return accountsMap
     if (acc.status === 'attention') return accountsMap
+    if (acc.status === 'connecting' && phase === 'online') return accountsMap
     if (onlyFrom && !onlyFrom.includes(acc.status)) return accountsMap
     if (acc.status === phase && acc.statusDetail === undefined) return accountsMap
     return {
       ...accountsMap,
-      [accountId]: { ...acc, status: phase, statusDetail: undefined }
+      [accountId]: {
+        ...acc,
+        status: phase,
+        ...(acc.gatewayState === 'ready' || !acc.gatewayState
+          ? { gatewayState: 'ready', runState: phase === 'busy' ? 'running' : 'idle' }
+          : { runState: phase === 'busy' ? 'running' : 'idle' }),
+        statusDetail: undefined
+      }
     }
   }
 
@@ -613,9 +627,21 @@ export const useBotStore = create<BotHubState>()(
     if (botsList.some((b) => b.activeAccountId === accountId && typingMap[b.id] === true)) {
       return accountsMap
     }
+    if (acc.gatewayState && acc.gatewayState !== 'ready') {
+      const nextStatus: ConnectionStatus =
+        acc.gatewayState === 'connecting' || acc.gatewayState === 'reconnecting'
+          ? 'connecting'
+          : acc.gatewayState === 'error'
+            ? 'error'
+            : 'offline'
+      return {
+        ...accountsMap,
+        [accountId]: { ...acc, status: nextStatus, runState: 'idle' }
+      }
+    }
     return {
       ...accountsMap,
-      [accountId]: { ...acc, status: 'online', statusDetail: undefined }
+      [accountId]: { ...acc, status: 'online', gatewayState: 'ready', runState: 'idle', statusDetail: undefined }
     }
   }
 
@@ -2855,7 +2881,30 @@ export const useBotStore = create<BotHubState>()(
       if (account.platformId === 'doubao') await electronBridge()?.doubao?.clearHistory(accountId)
     },
 
-    setAccountStatus: (accountId, status, detail) => patchAccount(accountId, { status, statusDetail: detail }),
+    setAccountStatus: (accountId, status, detail, meta) => {
+      const inferredGateway: ProviderGatewayState =
+        meta?.gatewayState ??
+        (status === 'online' || status === 'busy' || status === 'attention'
+          ? 'ready'
+          : status === 'connecting'
+            ? 'connecting'
+            : status === 'error'
+              ? 'error'
+              : 'offline')
+      const inferredRun: BotRunState =
+        meta?.runState ??
+        (status === 'attention'
+          ? 'awaiting_approval'
+          : status === 'busy'
+            ? 'running'
+            : 'idle')
+      patchAccount(accountId, {
+        status,
+        gatewayState: inferredGateway,
+        runState: inferredRun,
+        statusDetail: detail
+      })
+    },
 
     connectAccount: async (accountId) => {
       const account = get().accounts[accountId]
@@ -2872,9 +2921,13 @@ export const useBotStore = create<BotHubState>()(
         const status = await connection.transport
         if (!isCurrent()) return
         const isLive = status === 'online' || status === 'busy' || status === 'attention'
+        const latestAcc = get().accounts[accountId]
         patchAccount(accountId, {
           status,
-          statusDetail: isLive ? undefined : get().accounts[accountId]?.statusDetail
+          statusDetail:
+            status === 'online'
+              ? undefined
+              : latestAcc?.statusDetail
         })
         if (account.platformId === 'hark' && isLive) {
           const bridge = electronBridge()
@@ -3001,7 +3054,7 @@ export const useBotStore = create<BotHubState>()(
           statusDetail:
             status === 'offline'
               ? '在弹出的窗口里完成 Muse 登录'
-              : status === 'error'
+              : status === 'error' || status === 'connecting'
                 ? get().accounts[accountId]?.statusDetail
                 : undefined
         })

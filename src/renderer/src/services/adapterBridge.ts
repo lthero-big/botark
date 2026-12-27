@@ -91,7 +91,10 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       break
     }
     case "status":
-      store.setAccountStatus(event.accountId, event.status, event.detail)
+      store.setAccountStatus(event.accountId, event.status, event.detail, {
+        gatewayState: event.gatewayState,
+        runState: event.runState
+      })
       break
     case "message_delta": {
       const bot = getEventBot(store.bots, accountId, event.conversationId, event.sessionId)
@@ -123,7 +126,27 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       if (event.pending.length > 0) store.setAccountStatus(event.accountId, "attention")
       break
     case "login":
-      store.setAccountStatus(event.accountId, event.signedIn ? "online" : "offline")
+      if (!event.signedIn) {
+        store.setAccountStatus(event.accountId, "offline", undefined, {
+          gatewayState: "offline",
+          runState: "idle"
+        })
+      } else if (platformId === "meta-muse") {
+        // Muse gateway handshake completes asynchronously after cookie sign-in;
+        // never mark green/online until the authoritative Muse `status` event confirms ready.
+        const current = store.accounts[event.accountId]
+        if (!current || current.status === "offline" || current.status === "error") {
+          store.setAccountStatus(event.accountId, "connecting", "Connecting to Muse gateway…", {
+            gatewayState: "connecting",
+            runState: "idle"
+          })
+        }
+      } else {
+        store.setAccountStatus(event.accountId, "online", undefined, {
+          gatewayState: "ready",
+          runState: "idle"
+        })
+      }
       break
     case "activity": {
       const targets = store.bots.filter((bot) => bot.activeAccountId === accountId &&

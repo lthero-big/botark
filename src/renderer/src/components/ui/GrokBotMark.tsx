@@ -165,6 +165,7 @@ export const GrokBotMark = memo(function GrokBotMark({
     if (isWorking || status === 'busy') return 'working'
     if (status === 'attention') return 'blocked'
     if (status === 'error') return 'failed'
+    if (status === 'connecting') return 'idle'
     if (status === 'offline') return 'idle'
     return 'idle'
   }, [grokState, isWorking, status])

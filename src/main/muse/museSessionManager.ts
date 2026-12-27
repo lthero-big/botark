@@ -493,12 +493,18 @@ export class MuseSessionManager {
       if (signal.aborted || this.views.getView(session.viewId) !== view) return
       session.status.ready = this.nativeReady(accountId) || Boolean(result?.ready)
       session.status.hook = result?.hook ?? 'none'
+      session.status.transport = this.nativeReady(accountId)
+        ? 'native'
+        : session.status.hook === 'sendRequest'
+          ? 'hook'
+          : 'none'
       this.emitStatus(accountId)
     } catch (error) {
       if (signal.aborted || this.views.getView(session.viewId) !== view) return
       console.error('[muse] hook install failed', error)
       session.status.ready = this.nativeReady(accountId)
       session.status.hook = 'none'
+      session.status.transport = session.status.ready ? 'native' : 'none'
       this.emitStatus(accountId)
     }
   }
@@ -588,15 +594,42 @@ export class MuseSessionManager {
       signal.throwIfAborted()
       if (this.nativeReady(accountId)) {
         session.status.ready = true
+        session.status.transport = 'native'
         session.status.phase = 'ready'
         session.status.phaseDetail = undefined
+        session.status.gatewayErrorCode = undefined
         this.refreshDuplicateViewer(session)
         this.ensureChatWatch(accountId)
         if (view) this.views.setPinned(session.viewId, false)
+      } else if (session.status.hook === 'sendRequest') {
+        session.status.ready = true
+        session.status.transport = 'hook'
+        session.status.phase = 'ready'
+        session.status.phaseDetail = undefined
+        session.status.gatewayErrorCode = undefined
+      } else {
+        session.status.ready = false
+        session.status.transport = 'none'
+        if (!session.status.phase || session.status.phase === 'ready' || session.status.phase === 'signed-out') {
+          const gw = this.native.peek(accountId)?.gateway
+          if (gw?.phase === 'reconnecting') {
+            session.status.phase = 'reconnecting'
+            session.status.gatewayErrorCode = gw.lastErrorCode ?? undefined
+            session.status.phaseDetail = gw.lastError || 'Reconnecting to Muse gateway…'
+          } else if (gw?.phase === 'error' && gw.lastErrorCode !== 'signed_out') {
+            session.status.phase = 'error'
+            session.status.gatewayErrorCode = gw.lastErrorCode ?? undefined
+            session.status.phaseDetail = gw.lastError || 'Muse gateway connection failed'
+          } else {
+            session.status.phase = 'connecting'
+            session.status.phaseDetail = session.status.phaseDetail || 'Waiting for muse.ai gateway…'
+          }
+        }
       }
       void this.refreshApprovals(accountId)
     } else {
       session.status.ready = false
+      session.status.transport = 'none'
       if (session.status.phase !== 'signed-out' || !session.status.phaseDetail) {
         session.status.phaseDetail = nativeDisplayCopy('请在网页会话中登录 muse.ai', 'Sign in to muse.ai in the web session')
       }
@@ -629,8 +662,11 @@ export class MuseSessionManager {
       return
     }
     if (st.hook === 'sendRequest' || this.nativeReady(accountId)) {
+      st.ready = true
+      st.transport = this.nativeReady(accountId) ? 'native' : 'hook'
       st.phase = 'ready'
       st.phaseDetail = undefined
+      st.gatewayErrorCode = undefined
       session.notReadySince = undefined
       session.wakeRetry = 0
       session.nextWakeAt = undefined
@@ -698,17 +734,60 @@ export class MuseSessionManager {
     if (!session) return
     if (phase === 'ready') {
       session.status.ready = true
+      session.status.transport = 'native'
       session.status.phase = 'ready'
       session.status.phaseDetail = undefined
+      session.status.gatewayErrorCode = undefined
       this.ensureChatWatch(accountId)
-    } else if (phase === 'reconnecting' || phase === 'error') {
-      const gateway = this.native.peek(accountId)?.gateway
-      if (phase === 'error' && gateway?.lastErrorCode === 'signed_out') {
-        this.confirmNativeSignedOut(session, gateway)
+    } else if (phase === 'credentials' || phase === 'connecting' || phase === 'handshake') {
+      const hookReady = session.status.hook === 'sendRequest'
+      session.status.ready = hookReady
+      session.status.transport = hookReady ? 'hook' : 'none'
+      if (!hookReady) {
+        session.status.phase = 'connecting'
+        session.status.gatewayErrorCode = undefined
+        session.status.phaseDetail =
+          phase === 'credentials'
+            ? 'Fetching Muse gateway credentials…'
+            : phase === 'handshake'
+              ? 'Completing Muse Noise handshake…'
+              : 'Connecting to Muse gateway…'
       }
-      session.status.ready = session.status.hook === 'sendRequest'
-      if (!session.status.ready) session.status.phase = 'connecting'
-      if (error && /cvm|owner/i.test(error)) session.status.phaseDetail = 'Muse needs Owner verification (CVM) — finish it in the web session'
+    } else if (phase === 'reconnecting') {
+      const gateway = this.native.peek(accountId)?.gateway
+      const hookReady = session.status.hook === 'sendRequest'
+      session.status.ready = hookReady
+      session.status.transport = hookReady ? 'hook' : 'none'
+      if (!hookReady) {
+        session.status.phase = 'reconnecting'
+        session.status.gatewayErrorCode = gateway?.lastErrorCode ?? undefined
+        session.status.phaseDetail = error || 'Reconnecting to Muse gateway…'
+      }
+    } else if (phase === 'error') {
+      const gateway = this.native.peek(accountId)?.gateway
+      const errCode = gateway?.lastErrorCode ?? undefined
+      if (errCode === 'signed_out') {
+        this.confirmNativeSignedOut(session, gateway!)
+      }
+      const hookReady = session.status.hook === 'sendRequest'
+      session.status.ready = hookReady
+      session.status.transport = hookReady ? 'hook' : 'none'
+      if (!hookReady) {
+        if (errCode === 'signed_out') {
+          // Keep signed-in until confirmNativeSignedOut settles, but NEVER report ready/green.
+          session.status.phase = 'reconnecting'
+          session.status.gatewayErrorCode = 'signed_out'
+          session.status.phaseDetail = error || 'Verifying Muse session…'
+        } else if (errCode === 'cvm_required' || (error && /cvm|owner/i.test(error))) {
+          session.status.phase = 'error'
+          session.status.gatewayErrorCode = 'cvm_required'
+          session.status.phaseDetail = 'Muse needs Owner verification (CVM) — finish it in the web session'
+        } else {
+          session.status.phase = 'error'
+          session.status.gatewayErrorCode = errCode
+          session.status.phaseDetail = error || 'Muse gateway connection failed'
+        }
+      }
     }
     this.emitStatus(accountId)
   }
@@ -770,7 +849,9 @@ export class MuseSessionManager {
     const wasSignedIn = session.status.signedIn
     session.status.signedIn = false
     session.status.ready = false
+    session.status.transport = 'none'
     session.status.phase = 'signed-out'
+    session.status.gatewayErrorCode = 'signed_out'
     session.status.phaseDetail = nativeDisplayCopy(
       'Muse 会话已失效或被登出，请重新登录',
       'Muse session expired or was signed out — sign in again'
@@ -1405,8 +1486,10 @@ export class MuseSessionManager {
       session.quotaRead = undefined
       session.quotaReadChunkHead = undefined
       session.status.ready = false
-      session.status.phase = 'connecting'
-      session.status.phaseDetail = undefined
+      session.status.transport = 'none'
+      session.status.phase = 'reconnecting'
+      session.status.gatewayErrorCode = undefined
+      session.status.phaseDetail = 'Proxy updated — reconnecting to Muse gateway…'
       this.emitStatus(accountId)
     } else {
       this.native.dispose(accountId)

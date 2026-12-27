@@ -1,5 +1,6 @@
 import { memo, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import type { ConnectionStatus } from '@adapters/types'
+import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import { FolderInput, Pin, PinOff, Palette, Pencil, Trash2 } from 'lucide-react'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
@@ -14,6 +15,7 @@ import { platformIcon } from '@/lib/platformIcons'
 import { useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import type { Bot, BotActivity, ChatMessage } from '@/types'
 import { t } from '@/lib/i18n'
@@ -93,6 +95,7 @@ export const BotListItem = memo(function BotListItem({
   const togglePinBot = useBotStore((s) => s.togglePinBot)
   const identityEntries = useAccountIdentityStore((s) => s.entries)
   const hubNodes = useHubConnectionStore((s) => s.getActiveScopedData()?.nodes)
+  const locale = usePrefsStore((s) => s.locale)
   const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
   const [menuOpen, setMenuOpen] = useState(false)
   const [renaming, setRenaming] = useState(false)
@@ -105,6 +108,23 @@ export const BotListItem = memo(function BotListItem({
   const isPinnedTile = layout === 'pinned'
   const isCollapsedRail = layout === 'collapsed'
 
+  const activeAccount = allAccounts[bot.activeAccountId]
+  const resolvedAccountStatus = useMemo(
+    () =>
+      resolveLocalAccountStatus({
+        platformId: bot.platformId,
+        status,
+        statusDetail: activeAccount?.statusDetail,
+        gatewayState: activeAccount?.gatewayState,
+        runState: activeAccount?.runState,
+        pending: activeAccount?.pending,
+        typing,
+        activityBusy: activity?.busy,
+        locale
+      }),
+    [bot.platformId, status, activeAccount?.statusDetail, activeAccount?.gatewayState, activeAccount?.runState, activeAccount?.pending, typing, activity?.busy, locale]
+  )
+  const effectiveStatus = resolvedAccountStatus.connectionStatus
   const identity = useMemo(
     () => resolveBotIdentity(bot, allBots, allAccounts, identityEntries),
     [bot, allBots, allAccounts, identityEntries]
@@ -114,10 +134,10 @@ export const BotListItem = memo(function BotListItem({
       resolveExecutionBadge({
         platformId: bot.platformId,
         isElectron,
-        accountStatus: status,
+        accountStatus: effectiveStatus,
         nodes: hubNodes
       }),
-    [bot.platformId, status, hubNodes]
+    [bot.platformId, effectiveStatus, hubNodes]
   )
   const showDisambiguation = identity.isDuplicateName || identity.showHubBadge
   const pIcon = platformIcon(bot.platformId)
@@ -291,7 +311,11 @@ export const BotListItem = memo(function BotListItem({
         timeLabel={isPinnedTile || isCollapsedRail ? undefined : timeLabel}
         preview={isPinnedTile || isCollapsedRail ? undefined : preview}
         previewWorking={isWorking}
-        fallback={status === 'offline' ? t('Offline') : t('Idle')}
+        fallback={
+          resolvedAccountStatus.isReady
+            ? t('Idle')
+            : resolvedAccountStatus.gatewayLabel
+        }
         unread={bot.unread}
         avatar={(
           <BotAvatar
@@ -301,7 +325,7 @@ export const BotListItem = memo(function BotListItem({
             avatarShape={bot.avatarShape}
             avatarColor={bot.avatarColor}
             platformId={bot.platformId}
-            status={status}
+            status={effectiveStatus}
             isWorking={isWorking}
             gaze={gaze}
             pokeSignal={pokeSignal}
