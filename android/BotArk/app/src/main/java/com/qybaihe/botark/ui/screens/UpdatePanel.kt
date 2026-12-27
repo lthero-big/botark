@@ -18,15 +18,16 @@ import kotlinx.coroutines.*
         busy = true
         try {
             release = withContext(Dispatchers.IO) { Updates.checkRelease(context, manual) }
-            status = if (manual && release == null) "已是最新稳定版" else ""
+            status = if (manual && release == null) "暂无可用的稳定版更新" else ""
         } catch (_: Exception) {
-            status = "更新信息不可用，请稍后重试"
+            release = null
+            status = if (manual) "更新信息不可用，请稍后重试" else ""
         } finally { busy = false }
     }
     LaunchedEffect(Unit) { refresh(false) }
     Column {
         OutlinedButton(enabled = !busy, onClick = { scope.launch { refresh(true) } }) {
-            Text("稳定版 ${BuildConfig.VERSION_NAME} · 检查更新")
+            Text("当前版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · 检查更新")
         }
         if (status.isNotEmpty()) Text(status)
         release?.let { available ->
