@@ -31,6 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{mpsc, watch, Semaphore};
 
+pub(crate) mod grok_collab;
 pub(crate) mod relay;
 
 pub const DEFAULT_TENANT_ID: &str = "default";
@@ -295,6 +296,7 @@ pub struct HubConfig {
     pub require_replay_headers: bool,
     pub allow_loopback_connectors: bool,
     pub allow_synthetic_relay: bool,
+    pub allow_live_grok_routine_requests: bool,
     pub allowed_origins: Vec<String>,
     pub web_dist_dir: Option<std::path::PathBuf>,
     pub bind_policy: crate::security::BindPolicy,
@@ -330,6 +332,7 @@ impl Default for HubConfig {
             require_replay_headers: true,
             allow_loopback_connectors: false,
             allow_synthetic_relay: false,
+            allow_live_grok_routine_requests: false,
             allowed_origins: Vec::new(),
             web_dist_dir: None,
             bind_policy: crate::security::BindPolicy::Loopback,
@@ -363,6 +366,10 @@ pub struct HubInner {
 
 pub struct HubEngine {
     relay: std::sync::Mutex<HashMap<String, relay::Job>>,
+    pub friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry,
+    pub grok_routine: Arc<crate::grok_routine::GrokRoutineBridge>,
+    pub(crate) grok_routine_collab_links:
+        RwLock<HashMap<String, grok_collab::GrokRoutineCollabLink>>,
     pub config: HubConfig,
     pub storage: Arc<dyn StorageBackend>,
     pub context_governance: Arc<ContextGovernanceEngine>,
@@ -456,6 +463,14 @@ impl HubEngine {
         let device_limiter = RateLimiter::new(2000, 60_000);
         let login_failures = LoginFailureTracker::new(config.login_max_failures, 60_000);
         let upload_permits = config.max_concurrent_attachment_uploads.max(1);
+        let grok_routine = crate::grok_routine::GrokRoutineBridge::new(
+            crate::grok_routine::GrokRoutineBridgeConfig {
+                allow_loopback_stub: config.allow_loopback_connectors,
+                allow_live_external_requests: config.allow_live_grok_routine_requests,
+                require_callback_signature: true,
+                ..crate::grok_routine::GrokRoutineBridgeConfig::default()
+            },
+        );
 
         Ok(Arc::new(Self {
             config,
@@ -464,6 +479,9 @@ impl HubEngine {
             upload_semaphore: Arc::new(Semaphore::new(upload_permits)),
             active_runs: RwLock::new(HashMap::new()),
             relay: Default::default(),
+            friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry::new(),
+            grok_routine,
+            grok_routine_collab_links: RwLock::new(HashMap::new()),
             collab_cancel_tokens: RwLock::new(HashMap::new()),
             inner: RwLock::new(HubInner {
                 event_log,
@@ -11388,6 +11406,7 @@ impl HubEngine {
     {
         let now = now_ms();
         let mut cancelled_run_ids: Vec<String> = Vec::new();
+        let mut revoked_grok_routines: Vec<(String, String)> = Vec::new();
         let mut revoked_runs_count = 0usize;
         let mut revoked_threads_count = 0usize;
 
@@ -11403,6 +11422,9 @@ impl HubEngine {
                 }
                 let internal = internals_snapshot.get(&run.run_id);
                 if run_pred(run, internal) {
+                    if let Some(req_id) = internal.and_then(|m| m.grok_routine_request_id.as_ref()) {
+                        revoked_grok_routines.push((run.caller_route.account_id.clone(), req_id.clone()));
+                    }
                     run.state = FriendCollabRunState::RevokedCancelled;
                     run.stage_label = "权限变更已中止".to_string();
                     run.retryable = false;
@@ -11485,6 +11507,14 @@ impl HubEngine {
                     let _ = h.cancel_tx.send(true);
                 }
             }
+        }
+        for (acct_id, req_id) in &revoked_grok_routines {
+            self.abort_linked_grok_routine_best_effort(
+                tenant_id,
+                acct_id,
+                req_id,
+                Some("COLLAB_PERMISSION_REVOKED"),
+            );
         }
 
         Ok((revoked_runs_count, revoked_threads_count))
@@ -11703,7 +11733,7 @@ impl HubEngine {
         reason_opt: Option<&str>,
     ) -> HubResult<(FriendCollabRun, bool, bool)> {
         let now = now_ms();
-        let (run_out, already_terminal, need_abort) = {
+        let (run_out, already_terminal, need_abort, linked_grok_req_id) = {
             let mut inner = self.inner.write().unwrap();
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
@@ -11738,6 +11768,12 @@ impl HubEngine {
                 ));
             }
 
+            let grok_req_id = inner
+                .event_log
+                .collab_run_internals
+                .get(run_id)
+                .and_then(|m| m.grok_routine_request_id.clone());
+
             if let Some(meta) = inner.event_log.collab_run_internals.get_mut(run_id) {
                 if meta.lease_binding.is_some()
                     && current_state != FriendCollabRunState::Synthesizing
@@ -11749,7 +11785,9 @@ impl HubEngine {
             }
             {
                 let run = &mut inner.event_log.collab_runs[idx];
-                if matches!(
+                if grok_req_id.is_some() {
+                    run.cancellation_outcome = Some("local_wait_aborted".into());
+                } else if matches!(
                     current_state,
                     FriendCollabRunState::Queued | FriendCollabRunState::CompilingContext
                 ) {
@@ -11783,8 +11821,17 @@ impl HubEngine {
             self.persist_event_log(&inner)?;
             self.persist_security_state(&mut inner)?;
             self.broadcast_event_locked(&inner, &ev);
-            (updated, false, true)
+            (updated, false, true, grok_req_id)
         };
+
+        if let Some(ref req_id) = linked_grok_req_id {
+            self.abort_linked_grok_routine_best_effort(
+                &ctx.tenant_id,
+                &ctx.account_id,
+                req_id,
+                reason_opt,
+            );
+        }
 
         let mut aborted_upstream = false;
         if need_abort {
@@ -12900,6 +12947,7 @@ impl HubEngine {
                 lease_binding: None,
                 relay_device_id: None,
                 relay_node_id: None,
+                grok_routine_request_id: None,
                 cancel_requested: false,
                 initiated_device_id: ctx.device_id.clone(),
                 caller_connector_id: perm.caller_connector_id.clone(),

@@ -1144,7 +1144,7 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
         )
         .unwrap();
     // Unanswered G3 between G2 and G4
-    let _g3_id = post_grp("G3 未处理旧问题：请两位算一下 14 * 31 = 434", None).await;
+    let g3_id = post_grp("G3 未处理旧问题：请两位算一下 14 * 31 = 434", None).await;
     // G4 explicitly replies to G2 and targets Beta
     let g4_id = post_grp(
         "G4: @Gemini Beta 只核验上面引用的 G2（667）是否正确",
@@ -1179,19 +1179,48 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
     {
         let breqs = beta_reqs.lock().unwrap();
         assert!(breqs.len() > beta_reqs_before_g4);
-        let g4_payload_str = breqs.last().unwrap().body.to_string();
+        let g4_body = &breqs.last().unwrap().body;
+        let parts_texts: Vec<&str> = g4_body["contents"]
+            .as_array()
+            .expect("Gemini contents array")
+            .iter()
+            .flat_map(|c| c["parts"].as_array().into_iter().flatten())
+            .filter_map(|p| p["text"].as_str())
+            .collect();
         assert!(
-            g4_payload_str.contains("[Reply Scope:"),
-            "G4 must inject [Reply Scope] focus directive"
+            parts_texts.iter().any(|t| t.contains("[Reply Scope:")),
+            "G4 must inject [Reply Scope] focus directive: {:?}",
+            parts_texts
         );
         assert!(
-            g4_payload_str.contains("667"),
-            "G4 must include referenced G2 content"
+            parts_texts.iter().any(|t| t.contains("667")),
+            "G4 must include referenced G2 content: {:?}",
+            parts_texts
         );
         assert!(
-            !g4_payload_str.contains("434"),
-            "G4 MUST NOT feed intervening unanswered G3 (434) into Beta's upstream request: {}",
-            g4_payload_str
+            !parts_texts.iter().any(|t| t.contains(&g3_id)),
+            "G4 MUST NOT include intervening unanswered G3 message ID ({}): {:?}",
+            g3_id,
+            parts_texts
+        );
+        // Strip structured `[#N Author | id:msg_<uuid>] ` headers before checking sentinel values so
+        // random UUID hex substrings never cause false positives while keeping full body checks.
+        let stripped_bodies: Vec<&str> = parts_texts
+            .iter()
+            .map(|t| {
+                if t.starts_with("[#") {
+                    t.split_once("] ").map(|(_, rest)| rest).unwrap_or(t)
+                } else {
+                    t
+                }
+            })
+            .collect();
+        assert!(
+            !stripped_bodies
+                .iter()
+                .any(|t| t.contains("G3 未处理旧问题") || t.contains("14 * 31") || t.contains("434")),
+            "G4 MUST NOT feed intervening unanswered G3 sentinel/content into Beta's upstream request: {:?}",
+            stripped_bodies
         );
     }
 

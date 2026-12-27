@@ -2095,6 +2095,8 @@ pub struct PersistedCollabRunInternal {
     pub relay_device_id: Option<String>,
     #[serde(default)]
     pub relay_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grok_routine_request_id: Option<String>,
     #[serde(default)]
     pub cancel_requested: bool,
     pub initiated_device_id: String,

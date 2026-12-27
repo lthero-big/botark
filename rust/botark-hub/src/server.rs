@@ -27,7 +27,7 @@ use crate::security::{
     parse_client_capabilities_header, resolve_allowed_cors_origin, CORS_ALLOWED_HEADERS,
     CORS_ALLOWED_METHODS, CORS_EXPOSED_HEADERS,
 };
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
@@ -351,6 +351,44 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/hub/v1/collab/threads/{collab_thread_id}/reopen",
             post(handle_reopen_collab_thread),
+        )
+        // RHEA-700 Phase C: Rust Native External MCP (`/mcp/friends`) & Grok Routine Webhook/Callback
+        .route("/mcp/friends", post(handle_friend_mcp))
+        .route(
+            "/api/hub/v1/mcp/friends/tokens",
+            post(handle_issue_friend_mcp_token),
+        )
+        .route(
+            "/api/hub/v1/mcp/friends/tokens/{token_id}/revoke",
+            post(handle_revoke_friend_mcp_token),
+        )
+        .route(
+            "/mcp/grok-routine-callback",
+            post(handle_grok_routine_mcp_callback),
+        )
+        .route(
+            "/api/hub/v1/grok-routines/callback",
+            post(handle_grok_routine_mcp_callback),
+        )
+        .route(
+            "/api/hub/v1/grok-routines/trigger",
+            post(handle_grok_routine_trigger),
+        )
+        .route(
+            "/api/hub/v1/grok-routines/runs/{request_id}",
+            get(handle_grok_routine_get_run),
+        )
+        .route(
+            "/api/hub/v1/grok-routines/runs/{request_id}/cancel",
+            post(handle_grok_routine_cancel_run),
+        )
+        .route(
+            "/api/hub/v1/grok-routines/callback-credentials",
+            post(handle_grok_routine_register_callback_cred),
+        )
+        .route(
+            "/api/hub/v1/grok-routines/callback-credentials/{token_id}/revoke",
+            post(handle_grok_routine_revoke_callback_cred),
         )
         // Fallback: same-origin static `--web-dist` SPA or diagnostic status page / 404 JSON
         .fallback(handle_fallback)
@@ -4531,7 +4569,9 @@ async fn handle_friends_batch_status(
     Path(batch_id): Path<String>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
-    let batch = state.delegation.get_batch_status(&ctx, &batch_id)?;
+    let batch = state
+        .delegation
+        .get_batch_status_live(&state.hub, &ctx, &batch_id)?;
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "batch": batch })))
 }
 
@@ -4582,7 +4622,8 @@ async fn handle_friends_cancel_task(
         header_str(&headers, "x-hub-client-seq"),
     )?;
     let obj = parse_json_object(body)?;
-    let batch = state.delegation.cancel_task(
+    let batch = state.delegation.cancel_task_with_hub(
+        &state.hub,
         &ctx,
         &batch_id,
         &task_id,
@@ -4606,7 +4647,8 @@ async fn handle_friends_cancel_batch(
         header_str(&headers, "x-hub-client-seq"),
     )?;
     let obj = parse_json_object(body)?;
-    let batch = state.delegation.cancel_batch(
+    let batch = state.delegation.cancel_batch_with_hub(
+        &state.hub,
         &ctx,
         &batch_id,
         obj.get("reason").and_then(|v| v.as_str()),
@@ -4813,6 +4855,7 @@ async fn handle_list_collab_runs(
     Query(q): Query<HashMap<String, String>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let _ = state.hub.sync_grok_routine_timeouts();
     let active_only = parse_bool_query(&q, "activeOnly", false)?;
     let limit = parse_limit_query(&q, "limit")?;
     let (active_count, runs) = state.hub.list_collab_runs(
@@ -5261,4 +5304,474 @@ async fn handle_delete_prompt_template(
             "configSeq": config_seq
         }),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// RHEA-700 Phase C: Rust Native External MCP (`/mcp/friends`) & Grok Routine Bridge
+// ---------------------------------------------------------------------------
+
+async fn handle_friend_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    crate::friend_mcp::handle_friend_mcp_http(&state.hub, &state.delegation, &headers, body).await
+}
+
+async fn handle_issue_friend_mcp_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let mut caller_route: BotRouteTuple = obj
+        .get("callerRoute")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or_else(|| HubError::invalid_input("callerRoute is required"))?;
+    if caller_route.hub_id.trim().is_empty() {
+        caller_route.hub_id = state.hub.config.hub_id.clone();
+    }
+    if caller_route.hub_id != state.hub.config.hub_id {
+        return Err(HubError::forbidden("callerRoute.hubId does not match this Hub"));
+    }
+    let caller_display_name = obj
+        .get("callerDisplayName")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let default_source_conversation_id = obj
+        .get("defaultSourceConversationId")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let allowed_tools: Option<Vec<String>> = obj
+        .get("allowedTools")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| HubError::invalid_input(format!("Invalid allowedTools: {}", e)))?;
+    let allowed_target_route_keys: Option<Vec<String>> = obj
+        .get("allowedTargetRouteKeys")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| HubError::invalid_input(format!("Invalid allowedTargetRouteKeys: {}", e)))?;
+    let ttl_ms = obj.get("ttlMs").and_then(|v| v.as_i64());
+
+    let issued = state.hub.friend_mcp_tokens.issue_token(
+        ctx,
+        caller_route,
+        caller_display_name,
+        default_source_conversation_id,
+        allowed_tools,
+        allowed_target_route_keys,
+        ttl_ms,
+    )?;
+    Ok(json_ok(
+        StatusCode::CREATED,
+        json!({ "ok": true, "token": issued }),
+    ))
+}
+
+async fn handle_revoke_friend_mcp_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    state
+        .hub
+        .friend_mcp_tokens
+        .revoke_token_owned(&ctx, &token_id)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "tokenId": token_id, "revoked": true }),
+    ))
+}
+
+async fn handle_grok_routine_register_callback_cred(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let token_id = obj
+        .get("tokenId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HubError::invalid_input("tokenId is required"))?
+        .to_string();
+    let bearer_token = obj
+        .get("bearerToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HubError::invalid_input("bearerToken is required"))?
+        .to_string();
+    let allowed_account_ids: Option<Vec<String>> = obj
+        .get("allowedAccountIds")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| HubError::invalid_input(format!("Invalid allowedAccountIds: {}", e)))?;
+    // Enforce account isolation: caller cannot authorize another account unless explicitly same account
+    let scoped_accounts = match allowed_account_ids {
+        Some(list) => {
+            if list.iter().any(|a| a != &ctx.account_id) {
+                return Err(HubError::forbidden(
+                    "Cannot register Grok routine callback credentials for another account",
+                ));
+            }
+            Some(list)
+        }
+        None => Some(vec![ctx.account_id.clone()]),
+    };
+    let allowed_routine_ids: Option<Vec<String>> = obj
+        .get("allowedRoutineIds")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| HubError::invalid_input(format!("Invalid allowedRoutineIds: {}", e)))?;
+
+    let signing_secret = obj
+        .get("signingSecret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    state.hub.grok_routine.register_callback_credential_owned(
+        crate::grok_routine::McpCallbackCredentialInput {
+            token_id: token_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            bearer_token,
+            allowed_account_ids: scoped_accounts,
+            allowed_routine_ids,
+        },
+        &ctx.account_id,
+        signing_secret,
+    )?;
+    Ok(json_ok(
+        StatusCode::CREATED,
+        json!({ "ok": true, "tokenId": token_id }),
+    ))
+}
+
+async fn handle_grok_routine_revoke_callback_cred(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let revoked = state.hub.grok_routine.revoke_callback_credential_owned(
+        &ctx.tenant_id,
+        &ctx.account_id,
+        &token_id,
+    )?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "tokenId": token_id, "revoked": revoked }),
+    ))
+}
+
+async fn handle_grok_routine_trigger(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let header_idem = idempotency_key_from(&headers, &obj);
+    let mut input: crate::hub_state::grok_collab::TriggerGrokRoutineCollabInput =
+        serde_json::from_value(obj).map_err(|e| {
+            HubError::invalid_input(format!("Invalid Grok routine trigger input: {}", e))
+        })?;
+    if input.caller_route.hub_id.trim().is_empty() {
+        input.caller_route.hub_id = state.hub.config.hub_id.clone();
+    }
+    if input.target_route.hub_id.trim().is_empty() {
+        input.target_route.hub_id = state.hub.config.hub_id.clone();
+    }
+    let (collab_run, trig) = state
+        .hub
+        .trigger_grok_routine_collab_run(&ctx, input, header_idem)
+        .await?;
+    let status = if trig.deduplicated {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok(json_ok(
+        status,
+        json!({
+            "ok": true,
+            "deduplicated": trig.deduplicated,
+            "webhookHttpStatus": trig.webhook_http_status,
+            "awaitingMcpCallback": trig.run.awaiting_mcp_callback,
+            "cursorAdvanced": false,
+            "requestId": trig.run.request_id,
+            "correlationId": trig.run.correlation_id,
+            "runId": collab_run.run_id,
+            "collabThreadId": collab_run.collab_thread_id,
+            "run": collab_run,
+            "routineRun": trig.run
+        }),
+    ))
+}
+
+async fn handle_grok_routine_get_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(request_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let _ = state.hub.sync_grok_routine_timeouts();
+    let routine_run = state
+        .hub
+        .grok_routine
+        .get_run(&request_id)
+        .ok_or_else(|| HubError::not_found("Unknown Grok routine requestId"))?;
+    if routine_run.tenant_id != ctx.tenant_id || routine_run.account_id != ctx.account_id {
+        return Err(HubError::forbidden(
+            "Cannot inspect a Grok routine run belonging to another principal",
+        ));
+    }
+    let linked_run = {
+        let link = state
+            .hub
+            .grok_routine_collab_links
+            .read()
+            .unwrap()
+            .get(&request_id)
+            .cloned();
+        link.and_then(|l| state.hub.get_collab_run_for_ctx(&ctx, &l.run_id).ok())
+    };
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "routineRun": routine_run,
+            "run": linked_run
+        }),
+    ))
+}
+
+async fn handle_grok_routine_cancel_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(request_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = body
+        .and_then(|Json(v)| v.as_object().cloned())
+        .unwrap_or_default();
+    let reason = obj.get("reason").and_then(|v| v.as_str());
+    let (collab_run, routine_run) = state
+        .hub
+        .cancel_grok_routine_collab_run(&ctx, &request_id, reason)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "cancellationOutcome": "local_wait_aborted",
+            "cursorAdvanced": false,
+            "run": collab_run,
+            "routineRun": routine_run
+        }),
+    ))
+}
+
+fn is_strict_loopback_host_header(raw_host: Option<&str>) -> bool {
+    let Some(raw) = raw_host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        raw.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "::1")
+}
+
+fn has_single_https_forwarded_proto(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("x-forwarded-proto").iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .is_some_and(|s| !s.contains(',') && s.eq_ignore_ascii_case("https")),
+        _ => false,
+    }
+}
+
+async fn handle_grok_routine_mcp_callback(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Aligned with RHEA-697 proxy trust invariant: only trust a single overwriting
+    // X-Forwarded-Proto=https header from an explicit loopback proxy when trust_proxy=true.
+    let peer_is_loopback = peer.ip().is_loopback();
+    let is_tls = state.hub.config.trust_proxy
+        && peer_is_loopback
+        && has_single_https_forwarded_proto(&headers);
+    let host_loopback = is_strict_loopback_host_header(header_str(&headers, "host"));
+    if (!peer_is_loopback || !host_loopback) && !is_tls {
+        return HubError::with_details(
+            "TLS_REQUIRED",
+            "Grok routine callback endpoint requires loopback (127.0.0.1 / ::1) or trusted loopback TLS proxy",
+            StatusCode::FORBIDDEN,
+            json!({ "bridgeCode": "TLS_REQUIRED" }),
+        )
+        .into_response();
+    }
+
+    if body.len() > crate::grok_routine::GROK_ROUTINE_MAX_WEBHOOK_BODY_BYTES {
+        return HubError::with_details(
+            "INVALID_INPUT",
+            "MCP callback request body exceeds 1 MiB limit",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({ "bridgeCode": "PAYLOAD_TOO_LARGE" }),
+        )
+        .into_response();
+    }
+
+    let raw_body = match std::str::from_utf8(&body) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            return HubError::invalid_input("MCP callback request body must be valid UTF-8")
+                .into_response();
+        }
+    };
+    let rpc: Value = match serde_json::from_str::<Value>(&raw_body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return HubError::invalid_input("Malformed JSON-RPC 2.0 body").into_response();
+        }
+    };
+    let rpc_id = rpc.get("id").cloned().unwrap_or(Value::Null);
+    let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+    match method {
+        "initialize" => json_ok(
+            StatusCode::OK,
+            json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "serverInfo": { "name": "botark-grok-routine-mcp", "version": "1.0.0" },
+                    "capabilities": { "tools": {} }
+                }
+            }),
+        ),
+        "tools/list" => json_ok(
+            StatusCode::OK,
+            json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "tools": [crate::grok_routine::grok_routine_callback_mcp_tool_schema()]
+                }
+            }),
+        ),
+        "tools/call" => {
+            let params = rpc.get("params").cloned().unwrap_or(Value::Null);
+            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if tool_name != crate::grok_routine::GROK_ROUTINE_MCP_CALLBACK_TOOL_NAME {
+                return HubError::with_details(
+                    "NOT_FOUND",
+                    format!("Unknown MCP callback tool: {}", tool_name),
+                    StatusCode::NOT_FOUND,
+                    json!({ "bridgeCode": "REQUEST_NOT_FOUND" }),
+                )
+                .into_response();
+            }
+            let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+            let parsed_input: crate::grok_routine::GrokRoutineMcpCallbackInput =
+                match serde_json::from_value(args) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        return HubError::with_details(
+                            "INVALID_INPUT",
+                            format!("Invalid callback arguments: {}", e),
+                            StatusCode::BAD_REQUEST,
+                            json!({ "bridgeCode": "INVALID_INPUT" }),
+                        )
+                        .into_response();
+                    }
+                };
+            let auth = crate::grok_routine::McpCallbackAuthContext {
+                authorization_header: header_str(&headers, "authorization").map(String::from),
+                url_query: uri.query().map(String::from),
+                webhook_id: header_str(&headers, "webhook-id").map(String::from),
+                webhook_timestamp: header_str(&headers, "webhook-timestamp").map(String::from),
+                webhook_signature: header_str(&headers, "webhook-signature").map(String::from),
+                raw_body: Some(raw_body),
+            };
+            match state
+                .hub
+                .handle_grok_routine_collab_callback(parsed_input, &auth)
+            {
+                Ok(res) => json_ok(
+                    StatusCode::OK,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string(&res).unwrap_or_default()
+                            }],
+                            "structuredContent": res
+                        }
+                    }),
+                ),
+                Err(err) => err.into_response(),
+            }
+        }
+        _ => HubError::invalid_input(format!("Unsupported MCP method: {}", method)).into_response(),
+    }
 }
