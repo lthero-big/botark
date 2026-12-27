@@ -83,6 +83,27 @@ export function setHubBotAppearance(
   writeAll(all)
 }
 
+export function clearHubBotAppearanceForScope(scopeKey: string): void {
+  const all = readAll()
+  if (!Object.prototype.hasOwnProperty.call(all, scopeKey)) return
+  const next = { ...all }
+  delete next[scopeKey]
+  cache = next
+  version += 1
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      if (Object.keys(next).length === 0) {
+        window.localStorage.removeItem(STORAGE_KEY)
+      } else {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const listener of listeners) listener()
+}
+
 export function clearHubBotAppearanceForTests(): void {
   cache = {}
   version += 1

@@ -166,6 +166,18 @@ export function projectBotRenameIntoScopedData(
     }
   }
 
+  // Count same-account bots whose displayName matches `prevNameNorm` BEFORE projecting the rename.
+  // Legacy title fallback is ONLY permitted when that count is strictly === 1, and NEVER writes
+  // an unverified `primaryBotRoute` onto an unopened preview (P0-FE-2).
+  const ownBotsMatchingPrevName = prevNameNorm
+    ? scoped.bots.filter(
+        (b) =>
+          b.route.accountId === scoped.accountId &&
+          b.displayName.trim().toLowerCase() === prevNameNorm
+      ).length
+    : 0
+  const allowLegacyTitleFallback = ownBotsMatchingPrevName === 1
+
   const nextPreviews = scoped.previews.map((p) => {
     if (p.titleCustomized || customizedConvIds.has(p.conversationId) || options?.localRenamedTitles?.[p.conversationId]) {
       return p
@@ -175,18 +187,26 @@ export function projectBotRenameIntoScopedData(
       p.primaryBotRoute && buildBotRouteKey(p.primaryBotRoute) === targetKey
     )
     const matchesLoadedConv = dmConvIdsForTarget.has(p.conversationId)
-    // Legacy Hub compatibility: unopened DM preview without `primaryBotRoute` whose title equals the old bot name
+    if (matchesExplicitRoute || matchesLoadedConv) {
+      return {
+        ...p,
+        title: cleanName,
+        primaryBotRoute: p.primaryBotRoute ?? route
+      }
+    }
+    // Legacy Hub compatibility: unopened DM preview without `primaryBotRoute` whose title uniquely matches old bot name.
+    // Strictly update display title ONLY; NEVER fabricate or bind `primaryBotRoute` from a title match.
     const matchesLegacyTitle =
+      allowLegacyTitleFallback &&
       !p.primaryBotRoute &&
       !scoped.conversationsById[p.conversationId] &&
       route.accountId === scoped.accountId &&
       Boolean(prevNameNorm && p.title.trim().toLowerCase() === prevNameNorm)
 
-    if (matchesExplicitRoute || matchesLoadedConv || matchesLegacyTitle) {
+    if (matchesLegacyTitle) {
       return {
         ...p,
-        title: cleanName,
-        primaryBotRoute: p.primaryBotRoute ?? route
+        title: cleanName
       }
     }
     return p
@@ -223,6 +243,153 @@ export function projectBotRenameIntoActiveRuns(
       if (r.botRouteKey === targetKey && r.botDisplayName !== cleanName) {
         anyChanged = true
         return { ...r, botDisplayName: cleanName }
+      }
+      return r
+    })
+    next[convId] = mapped
+  }
+  return anyChanged ? next : runsByConv
+}
+
+/**
+ * Field-level precision rollback of an optimistic Bot rename (P0-FE-1 / B4).
+ * ONLY reverts the fields touched for `(connectorId, route)` if they still hold
+ * `attemptedDisplayName`, preserving every message, preview, cursor, and active run
+ * that arrived over WS while the PATCH request was in flight.
+ */
+export function rollbackBotRenameInScopedData(
+  scoped: ScopedHubData,
+  input: {
+    readonly connectorId: string
+    readonly route: BotRouteTuple
+    readonly attemptedDisplayName: string
+    readonly previousDisplayName?: string
+    readonly previousConnectorAlias?: string
+    readonly localRenamedTitles?: Readonly<Record<string, string>>
+  }
+): ScopedHubData {
+  const targetKey = buildBotRouteKey(input.route)
+  const attempted = input.attemptedDisplayName.trim()
+  const prevName = input.previousDisplayName?.trim()
+  const prevAlias = input.previousConnectorAlias?.trim() ?? prevName
+  if (!prevName && !prevAlias) return scoped
+
+  const nextConnectors = scoped.connectors?.map((c) => {
+    const matchesConnector =
+      c.connectorId === input.connectorId ||
+      (c.providerId === input.route.providerId &&
+        c.accountId === input.route.accountId &&
+        c.botId === input.route.botId)
+    if (matchesConnector && c.alias === attempted && prevAlias) {
+      return { ...c, alias: prevAlias }
+    }
+    return c
+  })
+
+  const nextBots = scoped.bots.map((b) =>
+    buildBotRouteKey(b.route) === targetKey && b.displayName === attempted && prevName
+      ? {
+          ...b,
+          displayName: prevName,
+          disambiguationLabel: `${prevName} · ${b.accountAlias} (${b.providerId})`
+        }
+      : b
+  )
+
+  const dmConvIdsForTarget = new Set<string>()
+  const nextConversationsById: Record<string, HubConversationView> = {}
+  for (const [convId, conv] of Object.entries(scoped.conversationsById)) {
+    let changed = false
+    const nextParticipants = conv.participants.map((p) => {
+      if (
+        p.kind === 'bot' &&
+        p.route &&
+        buildBotRouteKey(p.route) === targetKey &&
+        p.displayName === attempted &&
+        prevName
+      ) {
+        changed = true
+        return { ...p, displayName: prevName }
+      }
+      return p
+    })
+    const dmRoute =
+      conv.kind === 'dm'
+        ? (conv.participants.find((p) => p.kind === 'bot' && p.route)?.route ?? conv.primaryBotRoute)
+        : undefined
+    const matchesDmTarget = Boolean(dmRoute && buildBotRouteKey(dmRoute) === targetKey)
+    if (matchesDmTarget) dmConvIdsForTarget.add(convId)
+
+    const shouldRevertTitle =
+      matchesDmTarget &&
+      !conv.titleCustomized &&
+      !input.localRenamedTitles?.[convId] &&
+      conv.title === attempted &&
+      Boolean(prevName)
+
+    if (changed || shouldRevertTitle) {
+      nextConversationsById[convId] = {
+        ...conv,
+        ...(shouldRevertTitle && prevName ? { title: prevName } : {}),
+        participants: nextParticipants
+      }
+    } else {
+      nextConversationsById[convId] = conv
+    }
+  }
+
+  const nextPreviews = scoped.previews.map((p) => {
+    if (p.kind !== 'dm' || p.titleCustomized || input.localRenamedTitles?.[p.conversationId]) {
+      return p
+    }
+    if (!prevName || p.title !== attempted) return p
+    const matchesExplicitRoute = Boolean(
+      p.primaryBotRoute && buildBotRouteKey(p.primaryBotRoute) === targetKey
+    )
+    const matchesLoadedConv = dmConvIdsForTarget.has(p.conversationId)
+    const matchesUnopenedLegacy =
+      !p.primaryBotRoute &&
+      !scoped.conversationsById[p.conversationId] &&
+      input.route.accountId === scoped.accountId
+    if (matchesExplicitRoute || matchesLoadedConv || matchesUnopenedLegacy) {
+      return { ...p, title: prevName }
+    }
+    return p
+  })
+
+  const nextDelegations = scoped.delegations.map((d) =>
+    d.targetRouteKey === targetKey && d.targetDisplayName === attempted && prevName
+      ? { ...d, targetDisplayName: prevName }
+      : d
+  )
+
+  return {
+    ...scoped,
+    ...(nextConnectors ? { connectors: nextConnectors } : {}),
+    bots: nextBots,
+    conversationsById: nextConversationsById,
+    previews: nextPreviews,
+    delegations: nextDelegations
+  }
+}
+
+export function rollbackBotRenameInActiveRuns(
+  runsByConv: Record<string, readonly ActiveHubBotRun[]>,
+  route: BotRouteTuple,
+  attemptedDisplayName: string,
+  previousDisplayName: string | undefined
+): Record<string, readonly ActiveHubBotRun[]> {
+  const prev = previousDisplayName?.trim()
+  if (!prev) return runsByConv
+  const targetKey = buildBotRouteKey(route)
+  const attempted = attemptedDisplayName.trim()
+  let anyChanged = false
+  const next: Record<string, readonly ActiveHubBotRun[]> = {}
+  for (const [convId, runs] of Object.entries(runsByConv)) {
+    const mapped = runs.map((r) => {
+      if (r.botRouteKey === targetKey && r.botDisplayName === attempted) {
+        anyChanged = true
+        return { ...r, botDisplayName: prev }
       }
       return r
     })

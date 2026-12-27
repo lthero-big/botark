@@ -483,15 +483,6 @@ function requiredScopeForAction(
   return 'sync:read'
 }
 
-export interface WorkspaceBroadcastEvent {
-  readonly tenantId: string
-  readonly accountId: string
-  /** Optional strict participant actor allowlist (for conversation-scoped events). */
-  readonly allowedActorIds?: ReadonlySet<string>
-  readonly conversationId: string
-  readonly event: ProjectedHubEvent
-}
-
 export class HubStore {
   readonly hubId: string
   readonly stores: HubStorageBundle
@@ -504,7 +495,6 @@ export class HubStore {
   private readonly envelopeReplayGuard: ReplayGuard
   private readonly activeStreams = new Map<string, InternalStreamSubscription>()
   private readonly revocationListeners = new Set<(info: DeviceRevocationNotification) => void>()
-  private readonly workspaceEventListeners = new Set<(ev: WorkspaceBroadcastEvent) => void>()
   private logState: EventLogSnapshot
   private secState: SecurityStateSnapshot
 
@@ -545,28 +535,6 @@ export class HubStore {
         /* isolate listener failures */
       }
     }
-  }
-
-  onWorkspaceEvent(listener: (ev: WorkspaceBroadcastEvent) => void): () => void {
-    this.workspaceEventListeners.add(listener)
-    return () => {
-      this.workspaceEventListeners.delete(listener)
-    }
-  }
-
-  private emitWorkspaceEvent(ev: WorkspaceBroadcastEvent): void {
-    for (const listener of this.workspaceEventListeners) {
-      try {
-        listener(ev)
-      } catch {
-        /* isolate listener failures */
-      }
-    }
-  }
-
-  canAccountsCollaboratePublic(tenantId: string, accountA: string, accountB: string): boolean {
-    if (accountA === accountB) return true
-    return this.canAccountsCollaborate(normalizeTenant(tenantId), accountA, accountB)
   }
 
   private get cursorSecret(): Buffer {
@@ -686,15 +654,6 @@ export class HubStore {
     const safePayload: Record<string, unknown> = {}
     const allowKeysByType: Record<HubEvent['type'], readonly string[]> = {
       'conversation.created': ['kind', 'title', 'participantIds', 'groupMode', 'maxTurns'],
-      'conversation.updated': [
-        'conversationId',
-        'title',
-        'titleCustomized',
-        'pinned',
-        'updatedBotRoute',
-        'updatedBotDisplayName'
-      ],
-      'bot.updated': ['route', 'routeKey', 'displayName', 'previousDisplayName', 'accountAlias'],
       'participant.added': ['participant'],
       'participant.updated': ['participantId', 'patch'],
       'participant.removed': ['participantId'],
@@ -3684,17 +3643,10 @@ export class HubStore {
       const lastText = lastVisible ? (this.stores.content.get(lastVisible.currentContentSlotId) ?? '') : undefined
       const watermark = this.buildWatermark(conv, ctx)
 
-      const primaryBotRoute =
-        conv.kind === 'dm'
-          ? (conv.primaryBotRoute ?? conv.participants.find((p) => p.kind === 'bot' && p.route)?.route)
-          : undefined
-
       previews.push({
         conversationId: conv.conversationId,
         kind: conv.kind,
         title: conv.title,
-        ...(conv.titleCustomized ? { titleCustomized: true } : {}),
-        ...(primaryBotRoute ? { primaryBotRoute: clone(primaryBotRoute) } : {}),
         lastVisibleSeq: visibleMessages.length,
         ...(lastVisible && lastText !== undefined
           ? {
@@ -4508,98 +4460,6 @@ export class HubStore {
     return { ...response, deduplicated: false }
   }
 
-  updateConversation(
-    ctx: RequestContext,
-    conversationId: string,
-    input: { readonly title?: string; readonly pinned?: boolean; readonly idempotencyKey?: string }
-  ): HubConversation {
-    this.ensureDeviceActiveIfRegistered(ctx)
-    const tenantId = normalizeTenant(ctx.tenantId)
-    const conv = this.getConversationMutable(tenantId, conversationId)
-    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
-    const nowMs = this.now()
-    const idem = input.idempotencyKey?.trim()
-    const ledgerKey = idem
-      ? `${tenantId}:${ctx.actorId}:updateConversation:${conversationId}:${idem}`
-      : undefined
-    const payloadHash = ledgerKey
-      ? sha256Hex(JSON.stringify({ title: input.title ?? null, pinned: input.pinned ?? null }))
-      : ''
-
-    if (ledgerKey) {
-      const existing = this.lookupIdempotent<HubConversation>(ledgerKey, payloadHash, nowMs)
-      if (existing) {
-        return clone(existing.data)
-      }
-    }
-
-    let changed = false
-    if (typeof input.title === 'string') {
-      const cleanTitle = input.title.trim()
-      if (!cleanTitle || cleanTitle.length > 120) {
-        throw new HubError('INVALID_INPUT', 'Conversation title must be 1-120 characters', 400)
-      }
-      this.enforceSecretGuard(ctx, cleanTitle)
-      conv.title = cleanTitle
-      conv.titleCustomized = true
-      changed = true
-    }
-    if (typeof input.pinned === 'boolean') {
-      conv.pinned = input.pinned
-      changed = true
-    }
-
-    if (changed) {
-      conv.updatedAtMs = nowMs
-      conv.latestSeq += 1
-      const event = this.appendEvent(
-        {
-          tenantId,
-          conversationId: conv.conversationId,
-          conversationSeq: conv.latestSeq,
-          type: 'conversation.updated',
-          actorId: ctx.actorId,
-          deviceId: ctx.deviceId,
-          occurredAtMs: nowMs,
-          idempotencyKey: idem,
-          visibility: { mode: 'all' },
-          payload: {
-            conversationId: conv.conversationId,
-            title: conv.title,
-            titleCustomized: Boolean(conv.titleCustomized),
-            pinned: Boolean(conv.pinned)
-          }
-        },
-        conv
-      )
-      const allowedActorIds = new Set(
-        conv.participants
-          .filter((p) => p.kind === 'human' && p.leftAtMs === undefined)
-          .map((p) => p.participantId)
-      )
-      this.emitWorkspaceEvent({
-        tenantId,
-        accountId: conv.accountId,
-        allowedActorIds,
-        conversationId: conv.conversationId,
-        event: {
-          eventId: event.eventId,
-          conversationId: conv.conversationId,
-          visibleSeq: event.conversationSeq,
-          type: 'conversation.updated',
-          actorId: ctx.actorId,
-          occurredAtMs: nowMs,
-          payload: clone(event.payload)
-        }
-      })
-      this.persistAll()
-      if (ledgerKey) {
-        this.recordIdempotent(ledgerKey, payloadHash, event.eventId, clone(conv), nowMs)
-      }
-    }
-    return clone(conv)
-  }
-
   registerBot(ctx: RequestContext, input: RegisterHubBotInput): HubBotDirectoryItem {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
@@ -4657,118 +4517,10 @@ export class HubStore {
 
     const bots = (this.logState.bots ??= [])
     const idx = bots.findIndex((b) => b.tenantId === tenantId && b.routeKey === routeKey)
-    const prevDisplayName = idx >= 0 ? bots[idx]?.displayName : undefined
     if (idx >= 0) bots[idx] = record
     else bots.push(record)
 
-    const nowMs = this.now()
-    const renamed = prevDisplayName !== undefined && prevDisplayName !== displayName
-    const affectedConversations: HubConversation[] = []
-
-    if (renamed) {
-      for (const conv of this.logState.conversations) {
-        if (conv.tenantId !== tenantId) continue
-        let convChanged = false
-        for (const p of conv.participants) {
-          if (p.kind === 'bot' && p.route && buildBotRouteKey(p.route) === routeKey) {
-            if (p.displayName !== displayName) {
-              p.displayName = displayName
-              convChanged = true
-            }
-          }
-        }
-        if (conv.kind === 'dm' && conv.accountId === accountId && !conv.titleCustomized) {
-          const dmBot = conv.participants.find((p) => p.kind === 'bot' && p.route)
-          const dmRouteKey = dmBot?.route
-            ? buildBotRouteKey(dmBot.route)
-            : conv.primaryBotRoute
-              ? buildBotRouteKey(conv.primaryBotRoute)
-              : null
-          if (dmRouteKey === routeKey && conv.title !== displayName) {
-            conv.title = displayName
-            conv.primaryBotRoute = clone(route)
-            convChanged = true
-          }
-        }
-        if (convChanged) {
-          conv.updatedAtMs = nowMs
-          affectedConversations.push(conv)
-        }
-      }
-    }
-
     this.persistEventLog()
-
-    if (renamed) {
-      this.emitWorkspaceEvent({
-        tenantId,
-        accountId,
-        conversationId: '__workspace__',
-        event: {
-          eventId: `evt_bot_${nowMs}_${Math.random().toString(36).slice(2, 8)}`,
-          conversationId: '__workspace__',
-          visibleSeq: 0,
-          type: 'bot.updated',
-          actorId: ctx.actorId,
-          occurredAtMs: nowMs,
-          payload: {
-            route: clone(route),
-            routeKey,
-            displayName,
-            previousDisplayName: prevDisplayName,
-            accountAlias
-          }
-        }
-      })
-
-      for (const conv of affectedConversations) {
-        conv.latestSeq += 1
-        const event = this.appendEvent(
-          {
-            tenantId,
-            conversationId: conv.conversationId,
-            conversationSeq: conv.latestSeq,
-            type: 'conversation.updated',
-            actorId: ctx.actorId,
-            deviceId: ctx.deviceId,
-            occurredAtMs: nowMs,
-            visibility: { mode: 'all' },
-            payload: {
-              conversationId: conv.conversationId,
-              title: conv.title,
-              titleCustomized: Boolean(conv.titleCustomized),
-              updatedBotRoute: clone(route),
-              updatedBotDisplayName: displayName
-            }
-          },
-          conv
-        )
-        const allowedActorIds = new Set(
-          conv.participants
-            .filter((p) => p.kind === 'human' && p.leftAtMs === undefined)
-            .map((p) => p.participantId)
-        )
-        this.emitWorkspaceEvent({
-          tenantId,
-          accountId: conv.accountId,
-          allowedActorIds,
-          conversationId: conv.conversationId,
-          event: {
-            eventId: event.eventId,
-            conversationId: conv.conversationId,
-            visibleSeq: event.conversationSeq,
-            type: 'conversation.updated',
-            actorId: ctx.actorId,
-            occurredAtMs: nowMs,
-            payload: clone(event.payload)
-          }
-        })
-      }
-      if (affectedConversations.length > 0) {
-        this.persistEventLog()
-      }
-    }
-
     return clone({ ...record, onlineStatus: this.resolveBotOnlineStatus(tenantId, record) })
   }
 

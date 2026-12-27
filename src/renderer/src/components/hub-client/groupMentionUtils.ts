@@ -117,7 +117,7 @@ export function buildGroupMentionCandidates(input: {
   const activeBots = input.participants.filter((p) => {
     if (p.kind !== 'bot' || !p.route) return false
     if (p.muted || p.leftAtMs) return false
-    if (input.authorizedRouteKeys && input.authorizedRouteKeys.size > 0) {
+    if (input.authorizedRouteKeys != null) {
       return input.authorizedRouteKeys.has(buildBotRouteKey(p.route))
     }
     return true

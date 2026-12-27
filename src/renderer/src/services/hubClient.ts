@@ -287,7 +287,17 @@ export interface HubDelegationView {
   readonly locality: 'cloud_bot' | 'desktop_local_node'
   readonly executionNodeId?: string
   readonly instruction: string
-  readonly status: 'completed' | 'queued' | 'revoked'
+  readonly status:
+    | 'pending_approval'
+    | 'queued'
+    | 'running'
+    | 'blocked'
+    | 'completed'
+    | 'failed'
+    | 'cancelled'
+    | 'timed_out'
+    | 'partial'
+    | 'revoked'
   readonly replyText?: string
   readonly createdAtMs: number
   readonly updatedAtMs: number
@@ -928,6 +938,70 @@ export async function fetchConversationPreviews(
     }
   )
   return res.previews ?? []
+}
+
+export async function pinHubConversation(
+  auth: HubAuthParams,
+  conversationId: string,
+  pinned: boolean
+): Promise<{ ok: boolean; conversation?: HubConversationView }> {
+  return requestJson<{ ok: boolean; conversation?: HubConversationView }>(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/pin`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({ pinned })
+    }
+  )
+}
+
+export async function patchHubConversation(
+  auth: HubAuthParams,
+  conversationId: string,
+  patch: { readonly title?: string; readonly pinned?: boolean; readonly idempotencyKey?: string }
+): Promise<{ ok: boolean; conversation?: HubConversationView }> {
+  const idem = patch.idempotencyKey ?? createIdempotencyKey('conv_ren')
+  return requestJson<{ ok: boolean; conversation?: HubConversationView }>(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': idem,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({ ...patch, idempotencyKey: idem })
+    }
+  )
+}
+
+export async function deleteHubConversation(
+  auth: HubAuthParams,
+  conversationId: string,
+  reason = 'user_deleted'
+): Promise<{ ok: boolean }> {
+  const idem = createIdempotencyKey('conv_del')
+  return requestJson<{ ok: boolean }>(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': idem,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({ reason, idempotencyKey: idem })
+    }
+  )
 }
 
 export async function fetchConversationSnapshot(

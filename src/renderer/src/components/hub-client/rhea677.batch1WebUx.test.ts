@@ -20,10 +20,20 @@ import { GeneralSettingsSection } from '@/components/settings/GeneralSettingsSec
 import {
   BotList,
   clearHubConversationPrefsForTests,
+  deleteHubConversationAction,
+  getLocalHubConversationGroupId,
+  getLocalHubConversationRenamedTitle,
   isHubConversationPinned,
   renameHubConversationAction,
+  setLocalHubConversationGroupId,
   togglePinHubConversationAction
 } from '@/components/sidebar/BotList'
+import { projectBotRenameIntoScopedData } from '@/lib/botDisplayName'
+import {
+  clearLocalHubConversationRenamedTitle,
+  HUB_CONV_PREFS_STORAGE_KEY,
+  setLocalHubConversationRenamedTitle
+} from '@/lib/hubConversationPrefs'
 import {
   clearCollapsibleStateForTests,
   CollapsibleSection,
@@ -888,14 +898,36 @@ describe('RHEA-677 Batch 1 · 8 P0 Web UX Regression Fixes', () => {
     expect(findByTestId(container, 'load-older-messages-btn')).toBeDefined()
   })
 
-  it('Item 5: separates sidebar conversation menu from message context menu, enforces permission gating, and persists pin ordering', () => {
+  it('Item 5: separates sidebar conversation menu from message context menu, enforces permission gating, and persists pin ordering via POST /pin', async () => {
     const { scopeKey, convDm, convGroup } = seedBatch1Workspace({ activeConv: 'dm' })
 
-    // Pin group conversation -> moves above DM in sidebar list & persists
+    // Pin group conversation -> calls real Rust Hub POST /api/hub/v1/conversations/{id}/pin & moves above DM in sidebar
+    const pinCalls: Array<{ url: string; method: string; body: string }> = []
+    const pinFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      pinCalls.push({
+        url: String(input),
+        method: String(init?.method ?? 'GET'),
+        body: String(init?.body ?? '')
+      })
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    })
     expect(isHubConversationPinned(scopeKey, convGroup)).toBe(false)
-    const pinRes = togglePinHubConversationAction(convGroup)
-    expect(pinRes).toEqual({ ok: true, pinned: true })
-    expect(isHubConversationPinned(scopeKey, convGroup)).toBe(true)
+    const pinRes = await act(async () => togglePinHubConversationAction(convGroup))
+    expect(pinRes).toEqual({ ok: true, pinned: true, mode: 'server' })
+    expect(pinCalls[0]?.method).toBe('POST')
+    expect(pinCalls[0]?.url).toContain(`/api/hub/v1/conversations/${convGroup}/pin`)
+    expect(JSON.parse(pinCalls[0]?.body ?? '{}')).toEqual({ pinned: true })
+    expect(
+      useHubConnectionStore.getState().scopedData[scopeKey]?.previews.find((p) => p.conversationId === convGroup)?.pinned
+    ).toBe(true)
+    pinFetch.mockRestore()
+
+    // Local device group assignment ("移动到分组（仅本设备）") persists per scope
+    setLocalHubConversationGroupId(scopeKey, convGroup, 'g-work')
+    expect(getLocalHubConversationGroupId(scopeKey, convGroup)).toBe('g-work')
 
     const { container: listContainer } = mount(createElement(BotList, { kindFilter: 'all' }))
     const rows = findAll(listContainer, (n) => (n.getAttribute('data-testid') ?? '').startsWith('hub-conv-row-'))
@@ -1130,96 +1162,7 @@ describe('RHEA-677 Batch 1 · 8 P0 Web UX Regression Fixes', () => {
     expect(findByTestId(srv, 'collapsible-exception-hub-server:hub-backup-offline')?.textContent).toContain('已离线')
   })
 
-  it('Item 9: Bot rename syncs instantaneously across DM/Group/Sidebar/Inspector/@mentions, preserves custom DM titles, rolls back on failure, and enforces cross-account isolation', async () => {
-    // 1. TS Hub backend: registerBot updates participants[].displayName + non-customized DM title, preserves titleCustomized, emits workspace events
-    const hubStore = new HubStore({ hubId: 'hub-rename-ts' })
-    const workCtx = { tenantId: 't-ren', accountId: 'acc_work', actorId: 'u-work', deviceId: 'dev-1' }
-    const homeCtx = { tenantId: 't-ren', accountId: 'acc_home', actorId: 'u-home', deviceId: 'dev-2' }
-
-    hubStore.setAccountCollaborationPolicy(workCtx, {
-      accountId: 'acc_work',
-      accountAlias: '工作号',
-      providerId: 'gemini',
-      workspaceMode: 'isolated_account',
-      revision: 'r1',
-      idempotencyKey: 'p-w'
-    })
-    hubStore.setAccountCollaborationPolicy(homeCtx, {
-      accountId: 'acc_home',
-      accountAlias: '家庭号',
-      providerId: 'gemini',
-      workspaceMode: 'isolated_account',
-      revision: 'r1',
-      idempotencyKey: 'p-h'
-    })
-
-    const workBot = hubStore.registerBot(workCtx, {
-      providerId: 'gemini',
-      botId: 'shared-bot-id',
-      displayName: '旧名助手',
-      locality: 'cloud_bot'
-    })
-    const homeBot = hubStore.registerBot(homeCtx, {
-      providerId: 'gemini',
-      botId: 'shared-bot-id',
-      displayName: '旧名助手',
-      locality: 'cloud_bot'
-    })
-
-    const dmAuto = hubStore.createConversation(workCtx, {
-      kind: 'dm',
-      title: '旧名助手',
-      participants: [
-        { participantId: 'u-work', kind: 'human', role: 'owner', displayName: 'Work' },
-        { participantId: workBot.routeKey, kind: 'bot', role: 'bot', displayName: '旧名助手', route: workBot.route }
-      ]
-    }).data
-    const dmCustom = hubStore.createConversation(workCtx, {
-      kind: 'dm',
-      title: '旧名助手',
-      participants: [
-        { participantId: 'u-work', kind: 'human', role: 'owner', displayName: 'Work' },
-        { participantId: workBot.routeKey, kind: 'bot', role: 'bot', displayName: '旧名助手', route: workBot.route }
-      ]
-    }).data
-    // User explicitly customizes dmCustom title -> sets titleCustomized: true
-    hubStore.updateConversation(workCtx, dmCustom.conversationId, { title: '我的专属项目私聊' })
-
-    const dmHome = hubStore.createConversation(homeCtx, {
-      kind: 'dm',
-      title: '旧名助手',
-      participants: [
-        { participantId: 'u-home', kind: 'human', role: 'owner', displayName: 'Home' },
-        { participantId: homeBot.routeKey, kind: 'bot', role: 'bot', displayName: '旧名助手', route: homeBot.route }
-      ]
-    }).data
-
-    const broadcasts: Array<{ accountId: string; type: string }> = []
-    hubStore.onWorkspaceEvent((ev) => broadcasts.push({ accountId: ev.accountId, type: ev.event.type }))
-
-    // Rename workBot -> auto DM updates, custom DM stays preserved, home account's same-name bot stays untouched!
-    hubStore.registerBot(workCtx, {
-      providerId: 'gemini',
-      botId: 'shared-bot-id',
-      displayName: '架构总顾问',
-      locality: 'cloud_bot'
-    })
-
-    const workPreviews = hubStore.listConversationPreviews(workCtx)
-    const pAuto = workPreviews.find((p) => p.conversationId === dmAuto.conversationId)!
-    const pCustom = workPreviews.find((p) => p.conversationId === dmCustom.conversationId)!
-    expect(pAuto.title).toBe('架构总顾问')
-    expect(pAuto.primaryBotRoute?.botId).toBe('shared-bot-id')
-    expect(pAuto.titleCustomized).toBeUndefined()
-    expect(pCustom.title).toBe('我的专属项目私聊')
-    expect(pCustom.titleCustomized).toBe(true)
-
-    const homePreviews = hubStore.listConversationPreviews(homeCtx)
-    expect(homePreviews.find((p) => p.conversationId === dmHome.conversationId)?.title).toBe('旧名助手')
-    expect(broadcasts.some((b) => b.accountId === 'acc_work' && b.type === 'bot.updated')).toBe(true)
-    expect(broadcasts.some((b) => b.accountId === 'acc_work' && b.type === 'conversation.updated')).toBe(true)
-
-    // 2. Frontend Store optimistic projection + rollback on failure + zero-refresh UI sync across all surfaces
+  it('Item 9 & B5: Bot rename syncs instantaneously across DM/Group/Sidebar/Inspector/@mentions against Rust Hub contract, preserves custom DM titles, and rolls back on failure', async () => {
     const { scopeKey, convDm, convGroup } = seedBatch1Workspace({ activeConv: 'group' })
     const alphaRoute = { hubId: 'hub-rhea677', providerId: 'gemini' as const, accountId: 'acc_work', botId: 'gemini-alpha' }
 
@@ -1308,12 +1251,17 @@ describe('RHEA-677 Batch 1 · 8 P0 Web UX Regression Fixes', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         )
       }
+      if (url.includes(`/conversations/${convDm}`)) {
+        return new Response(JSON.stringify({ ok: false, code: 'NOT_FOUND', message: 'Route not implemented' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }
       return new Response(JSON.stringify({ ok: true, previews: [], bots: [], nodes: [], delegations: [] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' }
       })
     })
-    // Prevent background syncActiveHub from overwriting our test seed with empty mock
     const syncSpy = vi.spyOn(useHubConnectionStore.getState(), 'syncActiveHub').mockResolvedValue()
 
     const okRes = await act(async () =>
@@ -1328,15 +1276,13 @@ describe('RHEA-677 Batch 1 · 8 P0 Web UX Regression Fixes', () => {
     expect(findByTestId(findByTestId(groupPane, 'msg-gm-bot-unique')!, 'msg-author-name')?.textContent).toBe('星辰架构师')
     expect(inspEl.textContent).toContain('星辰架构师')
     expect(useHubConnectionStore.getState().activeBotRunsByConversationId[convGroup]?.[0]?.botDisplayName).toBe('星辰架构师')
-    // Historical 4-tuple stays immutable
     expect(findByTestId(groupPane, 'msg-gm-bot-unique')?.getAttribute('data-bot-route-key')).toBe(
       'hub-rhea677::gemini::acc_work::gemini-alpha'
     )
 
-    // Custom user-renamed DM title MUST remain preserved after subsequent Bot rename
-    await act(async () => {
-      await renameHubConversationAction(convDm, '我的自定义私聊名')
-    })
+    // Custom user-renamed DM title (honest local_only when Rust returns 404) MUST remain preserved after subsequent Bot rename
+    const localRen = await act(async () => renameHubConversationAction(convDm, '我的自定义私聊名'))
+    expect(localRen).toEqual({ ok: true, title: '我的自定义私聊名', mode: 'local_only' })
     await act(async () => {
       await useHubConnectionStore.getState().renameHubBotConnector({
         connectorId: 'conn-alpha',
@@ -1347,6 +1293,655 @@ describe('RHEA-677 Batch 1 · 8 P0 Web UX Regression Fixes', () => {
     expect(listEl.textContent).toContain('我的自定义私聊名')
 
     okFetch.mockRestore()
+    syncSpy.mockRestore()
+  })
+
+  it('B6: terminal delegation statuses (failed/cancelled/timed_out/partial/revoked) NEVER stick below latest Bot message or drag completed delegations back', () => {
+    const { scopeKey, convDm } = seedBatch1Workspace({ activeConv: 'dm' })
+    act(() => {
+      const cur = useHubConnectionStore.getState().scopedData[scopeKey]!
+      useHubConnectionStore.setState({
+        scopedData: {
+          ...useHubConnectionStore.getState().scopedData,
+          [scopeKey]: {
+            ...cur,
+            delegations: [
+              {
+                delegationId: 'del-done-1',
+                hubId: 'hub-rhea677',
+                sourceConversationId: convDm,
+                delegationConversationId: 'conv-del-1',
+                callerAccountId: 'acc_work',
+                callerActorId: 'u-owner',
+                targetRoute: { hubId: 'hub-rhea677', providerId: 'gemini', accountId: 'acc_work', botId: 'gemini-beta' },
+                targetRouteKey: 'hub-rhea677::gemini::acc_work::gemini-beta',
+                targetDisplayName: 'Gemini Beta',
+                targetAccountAlias: '工作号',
+                targetProviderId: 'gemini',
+                locality: 'cloud_bot',
+                instruction: '历史完成任务',
+                status: 'completed',
+                replyText: '已完成',
+                createdAtMs: Date.now() - 5000,
+                updatedAtMs: Date.now() - 4000
+              },
+              {
+                delegationId: 'del-failed-1',
+                hubId: 'hub-rhea677',
+                sourceConversationId: convDm,
+                delegationConversationId: 'conv-del-2',
+                callerAccountId: 'acc_work',
+                callerActorId: 'u-owner',
+                targetRoute: { hubId: 'hub-rhea677', providerId: 'gemini', accountId: 'acc_work', botId: 'gemini-beta' },
+                targetRouteKey: 'hub-rhea677::gemini::acc_work::gemini-beta',
+                targetDisplayName: 'Gemini Beta',
+                targetAccountAlias: '工作号',
+                targetProviderId: 'gemini',
+                locality: 'cloud_bot',
+                instruction: '已失败任务',
+                status: 'failed',
+                createdAtMs: Date.now() - 3000,
+                updatedAtMs: Date.now() - 2000
+              },
+              {
+                delegationId: 'del-cancelled-1',
+                hubId: 'hub-rhea677',
+                sourceConversationId: convDm,
+                delegationConversationId: 'conv-del-3',
+                callerAccountId: 'acc_work',
+                callerActorId: 'u-owner',
+                targetRoute: { hubId: 'hub-rhea677', providerId: 'gemini', accountId: 'acc_work', botId: 'gemini-beta' },
+                targetRouteKey: 'hub-rhea677::gemini::acc_work::gemini-beta',
+                targetDisplayName: 'Gemini Beta',
+                targetAccountAlias: '工作号',
+                targetProviderId: 'gemini',
+                locality: 'cloud_bot',
+                instruction: '已取消任务',
+                status: 'cancelled',
+                createdAtMs: Date.now() - 2000,
+                updatedAtMs: Date.now() - 1000
+              }
+            ]
+          }
+        }
+      })
+    })
+    const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    // None of completed/failed/cancelled should pin the bottom inline collaboration strip
+    expect(findByTestId(container, 'inline-collab-status')).toBeUndefined()
+
+    // Now add ONE truly active `running` delegation -> ONLY the active one appears (completed is NOT dragged back!)
+    act(() => {
+      const cur = useHubConnectionStore.getState().scopedData[scopeKey]!
+      useHubConnectionStore.setState({
+        scopedData: {
+          ...useHubConnectionStore.getState().scopedData,
+          [scopeKey]: {
+            ...cur,
+            delegations: [
+              ...cur.delegations,
+              {
+                delegationId: 'del-running-1',
+                hubId: 'hub-rhea677',
+                sourceConversationId: convDm,
+                delegationConversationId: 'conv-del-4',
+                callerAccountId: 'acc_work',
+                callerActorId: 'u-owner',
+                targetRoute: { hubId: 'hub-rhea677', providerId: 'gemini', accountId: 'acc_work', botId: 'gemini-beta' },
+                targetRouteKey: 'hub-rhea677::gemini::acc_work::gemini-beta',
+                targetDisplayName: 'Gemini Beta',
+                targetAccountAlias: '工作号',
+                targetProviderId: 'gemini',
+                locality: 'cloud_bot',
+                instruction: '正在进行中的实时咨询',
+                status: 'running',
+                createdAtMs: Date.now(),
+                updatedAtMs: Date.now()
+              }
+            ]
+          }
+        }
+      })
+    })
+    expect(findByTestId(container, 'inline-collab-status')).toBeDefined()
+    const toggle = findByTestId(container, 'inline-collab-toggle')!
+    act(() => {
+      clickNode(toggle)
+    })
+    const details = findByTestId(container, 'inline-collab-details')!
+    expect(details.textContent).toContain('正在进行中的实时咨询')
+    expect(details.textContent).not.toContain('历史完成任务')
+    expect(details.textContent).not.toContain('已失败任务')
+  })
+
+  it('NEG-FE-01: 401 revocation during rename NEVER resurrects cleared scopedData/localStorage and purges convPrefs & botAppearance', async () => {
+    const { scopeKey, convDm } = seedBatch1Workspace({ activeConv: 'dm' })
+    const alphaRoute = { hubId: 'hub-rhea677', providerId: 'gemini' as const, accountId: 'acc_work', botId: 'gemini-alpha' }
+    const routeKey = 'hub-rhea677::gemini::acc_work::gemini-alpha'
+
+    // Populate scoped local caches that MUST be purged upon 401 revocation
+    setLocalHubConversationRenamedTitle(scopeKey, convDm, '敏感本地重命名')
+    setHubBotAppearance(scopeKey, routeKey, { avatarShape: 'star', avatarColor: 'mint' })
+    expect(getLocalHubConversationRenamedTitle(scopeKey, convDm)).toBe('敏感本地重命名')
+    expect(getHubBotAppearance(scopeKey, routeKey)?.avatarShape).toBe('star')
+
+    // Mock 401 on PATCH AND 401 on /sessions/refresh -> triggers handleSessionRevoked
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ ok: false, code: 'DEVICE_REVOKED', message: '设备授权已撤销' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+
+    const res = await act(async () =>
+      useHubConnectionStore.getState().renameHubBotConnector({
+        connectorId: 'conn-alpha',
+        route: alphaRoute,
+        nextDisplayName: '不应复活的名称'
+      })
+    )
+
+    expect(res.ok).toBe(false)
+    expect(useHubConnectionStore.getState().wsStatus).toBe('revoked')
+    // scopedData MUST stay deleted (NEVER resurrected by rollback!)
+    expect(useHubConnectionStore.getState().scopedData[scopeKey]).toBeUndefined()
+    // localStorage hub cache MUST NOT contain resurrected scopedData
+    const rawPersisted = window.localStorage.getItem('botark.hub.client.v1')
+    expect(rawPersisted ? JSON.parse(rawPersisted).scopedData?.[scopeKey] : undefined).toBeUndefined()
+    // Scoped convPrefs & botAppearance MUST be purged!
+    expect(getLocalHubConversationRenamedTitle(scopeKey, convDm)).toBeNull()
+    expect(window.localStorage.getItem(HUB_CONV_PREFS_STORAGE_KEY)).toBeNull()
+    expect(getHubBotAppearance(scopeKey, routeKey)).toBeUndefined()
+
+    fetchSpy.mockRestore()
+  })
+
+  it('NEG-FE-02: PATCH failure rolls back ONLY rename fields and preserves new WS messages arrived while in-flight', async () => {
+    const { scopeKey, convDm } = seedBatch1Workspace({ activeConv: 'dm' })
+    const alphaRoute = { hubId: 'hub-rhea677', providerId: 'gemini' as const, accountId: 'acc_work', botId: 'gemini-alpha' }
+
+    let rejectFetch!: (res: Response) => void
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      () => new Promise<Response>((resolve) => { rejectFetch = resolve })
+    )
+
+    const pendingPromise = useHubConnectionStore.getState().renameHubBotConnector({
+      connectorId: 'conn-alpha',
+      route: alphaRoute,
+      nextDisplayName: '在途乐观新名称'
+    })
+    // Allow runAuthed -> ensureValidAuth microtask to reach fetch()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Confirm optimistic projection took effect
+    expect(
+      useHubConnectionStore.getState().scopedData[scopeKey]?.bots.find((b) => b.route.botId === 'gemini-alpha')?.displayName
+    ).toBe('在途乐观新名称')
+
+    // While PATCH is in flight, a brand-new WS message arrives!
+    useHubConnectionStore.getState().applyLiveWsEventForTest('hub-rhea677', 'acc_work', {
+      conversationId: convDm,
+      opaqueCursor: 'cur-inflight-99',
+      event: {
+        eventId: 'ev-inflight-1',
+        conversationId: convDm,
+        visibleSeq: 99,
+        type: 'message.created',
+        actorId: 'u-owner',
+        occurredAtMs: Date.now(),
+        payload: {
+          messageId: 'msg-inflight-ws-99',
+          text: 'PATCH 飞行期间到达的新消息，绝对不能被回滚抹除！',
+          authorKind: 'human'
+        }
+      }
+    })
+
+    // Now PATCH fails with HTTP 500
+    rejectFetch(
+      new Response(JSON.stringify({ ok: false, code: 'INTERNAL_ERROR', message: '后端失败' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    const res = await pendingPromise
+    expect(res.ok).toBe(false)
+
+    const afterScope = useHubConnectionStore.getState().scopedData[scopeKey]!
+    // Bot name & DM title rolled back accurately
+    expect(afterScope.bots.find((b) => b.route.botId === 'gemini-alpha')?.displayName).toBe('Gemini Alpha')
+    expect(afterScope.previews.find((p) => p.conversationId === convDm)?.title).toBe('Gemini Alpha')
+    // In-flight WS message & cursor MUST survive intact!
+    expect(
+      afterScope.messagesByConversationId[convDm]?.some((m) => m.messageId === 'msg-inflight-ws-99')
+    ).toBe(true)
+    expect(afterScope.cursorsByConversationId[convDm]).toBe('cur-inflight-99')
+
+    fetchSpy.mockRestore()
+  })
+
+  it('NEG-FE-03: same-account duplicate-name Bots with unopened DM preview cause ZERO cross-binding and NEVER overwrite primaryBotRoute', () => {
+    const { scopeKey } = seedBatch1Workspace({ activeConv: 'dm' })
+    const base = useHubConnectionStore.getState().scopedData[scopeKey]!
+    const routeDup1 = { hubId: 'hub-rhea677', providerId: 'gemini' as const, accountId: 'acc_work', botId: 'bot-dup-1' }
+    const routeDup2 = { hubId: 'hub-rhea677', providerId: 'gemini' as const, accountId: 'acc_work', botId: 'bot-dup-2' }
+
+    const scopedWithDups = {
+      ...base,
+      bots: [
+        ...base.bots,
+        {
+          tenantId: 'tenant-1',
+          route: routeDup1,
+          routeKey: 'hub-rhea677::gemini::acc_work::bot-dup-1',
+          displayName: '同名研究员',
+          accountAlias: '工作号',
+          providerId: 'gemini' as const,
+          locality: 'cloud_bot' as const,
+          onlineStatus: 'online' as const,
+          collaborationMode: 'shared_workspace' as const,
+          enabled: true,
+          disambiguationLabel: '同名研究员 · 工作号 (gemini)',
+          capabilities: ['analysis' as const],
+          acceptsDelegation: true
+        },
+        {
+          tenantId: 'tenant-1',
+          route: routeDup2,
+          routeKey: 'hub-rhea677::gemini::acc_work::bot-dup-2',
+          displayName: '同名研究员',
+          accountAlias: '工作号',
+          providerId: 'gemini' as const,
+          locality: 'cloud_bot' as const,
+          onlineStatus: 'online' as const,
+          collaborationMode: 'shared_workspace' as const,
+          enabled: true,
+          disambiguationLabel: '同名研究员 · 工作号 (gemini)',
+          capabilities: ['analysis' as const],
+          acceptsDelegation: true
+        }
+      ],
+      previews: [
+        ...base.previews,
+        {
+          conversationId: 'conv-unopened-ambiguous',
+          kind: 'dm' as const,
+          title: '同名研究员',
+          lastVisibleSeq: 1,
+          unreadCount: 0,
+          pinned: false,
+          lastActivityAtMs: Date.now()
+          // Deliberately NO primaryBotRoute and NOT in conversationsById
+        }
+      ]
+    }
+
+    const projected = projectBotRenameIntoScopedData(scopedWithDups, routeDup1, '专属研究员一号', {
+      previousDisplayName: '同名研究员'
+    })
+    const ambiguousPreview = projected.previews.find((p) => p.conversationId === 'conv-unopened-ambiguous')!
+    // Must NOT rename ambiguous preview and MUST NOT fabricate primaryBotRoute!
+    expect(ambiguousPreview.title).toBe('同名研究员')
+    expect(ambiguousPreview.primaryBotRoute).toBeUndefined()
+
+    // Even when uniquely matched (count === 1), legacy title match updates display title ONLY and STILL NEVER writes primaryBotRoute
+    const singleLegacyScoped = {
+      ...scopedWithDups,
+      bots: scopedWithDups.bots.filter((b) => b.route.botId !== 'bot-dup-2')
+    }
+    const projectedUnique = projectBotRenameIntoScopedData(singleLegacyScoped, routeDup1, '专属研究员一号', {
+      previousDisplayName: '同名研究员'
+    })
+    const uniquePreview = projectedUnique.previews.find((p) => p.conversationId === 'conv-unopened-ambiguous')!
+    expect(uniquePreview.title).toBe('专属研究员一号')
+    expect(uniquePreview.primaryBotRoute).toBeUndefined()
+  })
+
+  it('NEG-FE-04: group chat with identical botId across accounts and second Bot long_markdown enforces strict 4-tuple attribution', () => {
+    const { scopeKey, convGroup } = seedBatch1Workspace({ activeConv: 'group' })
+    const routeWorkShared = { hubId: 'hub-rhea677', providerId: 'gemini' as const, accountId: 'acc_work', botId: 'shared-bot' }
+    const routeHomeShared = { hubId: 'hub-rhea677', providerId: 'gemini' as const, accountId: 'acc_home', botId: 'shared-bot' }
+    const longMd = [
+      '# 第二 Bot 长文分析报告',
+      '',
+      '## 一、核心结论',
+      '',
+      '包含 **真实粗体**、`inline_code` 与分隔线：',
+      '',
+      '---',
+      '',
+      '## 二、归属隔离核验',
+      '',
+      '- 外层要点',
+      '  - 内层子项',
+      '',
+      '补充足够字符以稳定触发长文内联卡片路径，验证跨账号同 botId 绝不串绑或回落到主 Bot。'.repeat(12)
+    ].join('\n')
+
+    act(() => {
+      const cur = useHubConnectionStore.getState().scopedData[scopeKey]!
+      const grp = cur.conversationsById[convGroup]!
+      useHubConnectionStore.setState({
+        scopedData: {
+          ...useHubConnectionStore.getState().scopedData,
+          [scopeKey]: {
+            ...cur,
+            bots: [
+              ...cur.bots,
+              {
+                tenantId: 'tenant-1',
+                route: routeWorkShared,
+                routeKey: 'hub-rhea677::gemini::acc_work::shared-bot',
+                displayName: '工作共享 Bot',
+                accountAlias: '工作号',
+                providerId: 'gemini',
+                locality: 'cloud_bot',
+                onlineStatus: 'online',
+                collaborationMode: 'shared_workspace',
+                enabled: true,
+                disambiguationLabel: '工作共享 Bot · 工作号 (gemini)',
+                capabilities: ['analysis'],
+                acceptsDelegation: true
+              },
+              {
+                tenantId: 'tenant-1',
+                route: routeHomeShared,
+                routeKey: 'hub-rhea677::gemini::acc_home::shared-bot',
+                displayName: '家庭独立 Bot',
+                accountAlias: '家庭号',
+                providerId: 'gemini',
+                locality: 'cloud_bot',
+                onlineStatus: 'online',
+                collaborationMode: 'shared_workspace',
+                enabled: true,
+                disambiguationLabel: '家庭独立 Bot · 家庭号 (gemini)',
+                capabilities: ['analysis'],
+                acceptsDelegation: true
+              }
+            ],
+            conversationsById: {
+              ...cur.conversationsById,
+              [convGroup]: {
+                ...grp,
+                participants: [
+                  ...grp.participants,
+                  {
+                    participantId: 'hub-rhea677::gemini::acc_work::shared-bot',
+                    kind: 'bot',
+                    role: 'bot',
+                    displayName: '工作共享 Bot',
+                    platformId: 'gemini',
+                    accountAlias: '工作号',
+                    joinedAtMs: Date.now(),
+                    route: routeWorkShared
+                  },
+                  {
+                    participantId: 'hub-rhea677::gemini::acc_home::shared-bot',
+                    kind: 'bot',
+                    role: 'bot',
+                    displayName: '家庭独立 Bot',
+                    platformId: 'gemini',
+                    accountAlias: '家庭号',
+                    joinedAtMs: Date.now(),
+                    route: routeHomeShared
+                  }
+                ]
+              }
+            },
+            messagesByConversationId: {
+              ...cur.messagesByConversationId,
+              [convGroup]: [
+                ...(cur.messagesByConversationId[convGroup] ?? []),
+                {
+                  tenantId: 'tenant-1',
+                  messageId: 'm-second-bot-longdoc',
+                  conversationId: convGroup,
+                  seq: 50,
+                  authorId: 'hub-rhea677::gemini::acc_home::shared-bot',
+                  authorKind: 'bot',
+                  authorDisplayName: '家庭独立 Bot',
+                  authorRoute: routeHomeShared,
+                  authorDeviceId: 'hub',
+                  text: longMd,
+                  version: 1,
+                  status: 'active',
+                  createdAtMs: Date.now(),
+                  updatedAtMs: Date.now()
+                },
+                {
+                  // Spoofed bare metadata.botId without accountId/authorRoute MUST NOT match acc_work::shared-bot
+                  tenantId: 'tenant-1',
+                  messageId: 'm-bare-botid-only',
+                  conversationId: convGroup,
+                  seq: 51,
+                  authorId: 'unknown-bot-actor',
+                  authorKind: 'bot',
+                  authorDisplayName: '未知外部发送方',
+                  authorDeviceId: 'hub',
+                  text: '仅携带裸 botId 的消息不应串绑到工作号 Bot',
+                  metadata: { botId: 'shared-bot' },
+                  version: 1,
+                  status: 'active',
+                  createdAtMs: Date.now(),
+                  updatedAtMs: Date.now()
+                }
+              ]
+            }
+          }
+        }
+      })
+    })
+
+    const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const longWrap = findByTestId(container, 'long-msg-m-second-bot-longdoc')!
+    const longArticle = findAll(longWrap, (n) => n.getAttribute('data-long-message-inline') === 'm-second-bot-longdoc')[0]!
+    // Strictly attributed to second Bot (acc_home::shared-bot), NOT conversationBots[0] (gemini-alpha) and NOT acc_work::shared-bot!
+    expect(longArticle.getAttribute('data-route-key')).toBe('hub-rhea677::gemini::acc_home::shared-bot')
+    expect(longArticle.textContent).toContain('家庭独立 Bot')
+    expect(longArticle.textContent).not.toContain('Gemini Alpha')
+    expect(longArticle.textContent).not.toContain('工作共享 Bot')
+
+    // Bare botId message MUST NOT spoof "工作共享 Bot"
+    const bareMsg = findByTestId(container, 'msg-m-bare-botid-only')!
+    expect(findByTestId(bareMsg, 'msg-author-name')?.textContent).toBe('未知外部发送方')
+  })
+
+  it('NEG-FE-05: @ mention candidates strictly return [] (fail-closed) when authorizedRouteKeys is an empty Set', () => {
+    const { scopeKey, convGroup } = seedBatch1Workspace({ activeConv: 'group' })
+    const participants = useHubConnectionStore.getState().scopedData[scopeKey]!.conversationsById[convGroup]!.participants
+    const emptyAuthorized = new Set<string>()
+    const candidates = buildGroupMentionCandidates({
+      participants,
+      authorizedRouteKeys: emptyAuthorized,
+      query: ''
+    })
+    expect(candidates).toEqual([])
+  })
+
+  it('NEG-FE-06: pin/rename/delete fail-closed on 401/403/network error (401 triggers purge), degrade honestly on 404, and higher-version conversation.updated clears stale local renamedTitles', async () => {
+    const { scopeKey, convDm } = seedBatch1Workspace({ activeConv: 'dm' })
+
+    // 1. Network error on pin -> MUST fail-closed and roll back pinned=false (NEVER masquerade as route_unsupported!)
+    const netSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    const pinNetRes = await act(async () => togglePinHubConversationAction(convDm))
+    expect(pinNetRes.ok).toBe(false)
+    expect(
+      useHubConnectionStore.getState().scopedData[scopeKey]?.previews.find((p) => p.conversationId === convDm)?.pinned
+    ).toBe(false)
+    expect(isHubConversationPinned(scopeKey, convDm, false)).toBe(false)
+    netSpy.mockRestore()
+
+    // 2. 403 Forbidden on delete -> MUST fail-closed (conversation NOT hidden locally!)
+    const forbiddenSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: false, code: 'FORBIDDEN', message: '无权限删除' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    const del403 = await act(async () => deleteHubConversationAction(convDm))
+    expect(del403.ok).toBe(false)
+    expect(useHubConnectionStore.getState().scopedData[scopeKey]?.previews.some((p) => p.conversationId === convDm)).toBe(true)
+    forbiddenSpy.mockRestore()
+
+    // 3. Explicit 404 on rename -> honest local_only fallback, then higher-version WS conversation.updated clears stale local renamedTitles!
+    const notFoundSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: false, code: 'NOT_FOUND', message: 'Not Found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    const ren404 = await act(async () => renameHubConversationAction(convDm, '本地临时名'))
+    expect(ren404).toEqual({ ok: true, title: '本地临时名', mode: 'local_only' })
+    expect(useHubConnectionStore.getState().notice?.text).toContain('仅在本设备')
+    expect(getLocalHubConversationRenamedTitle(scopeKey, convDm)).toBe('本地临时名')
+    notFoundSpy.mockRestore()
+
+    // Authoritative WS conversation.updated (version 5) arrives -> MUST clear stale local renamedTitles and apply server title!
+    useHubConnectionStore.getState().applyLiveWsEventForTest('hub-rhea677', 'acc_work', {
+      conversationId: convDm,
+      opaqueCursor: 'cur-5',
+      event: {
+        eventId: 'ev-conv-upd-5',
+        conversationId: convDm,
+        visibleSeq: 5,
+        type: 'conversation.updated',
+        actorId: 'u-other-device',
+        occurredAtMs: Date.now(),
+        payload: {
+          conversationId: convDm,
+          title: '服务端权威跨端名称',
+          titleCustomized: true,
+          entityVersion: 5
+        }
+      }
+    })
+    expect(getLocalHubConversationRenamedTitle(scopeKey, convDm)).toBeNull()
+    expect(
+      useHubConnectionStore.getState().scopedData[scopeKey]?.previews.find((p) => p.conversationId === convDm)?.title
+    ).toBe('服务端权威跨端名称')
+    clearLocalHubConversationRenamedTitle(scopeKey, convDm)
+
+    // 4. 401 on pin (and refresh 401) -> triggers handleSessionRevoked purge!
+    const revSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ ok: false, code: 'DEVICE_REVOKED', message: '已撤销' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    const pin401 = await act(async () => togglePinHubConversationAction(convDm))
+    expect(pin401.ok).toBe(false)
+    expect(useHubConnectionStore.getState().wsStatus).toBe('revoked')
+    expect(useHubConnectionStore.getState().scopedData[scopeKey]).toBeUndefined()
+    revSpy.mockRestore()
+  })
+
+  it('NEG-FE-07: cross-hubId WS frames and stale/out-of-order configVersion events are silently dropped; newer config.changed updates configSeq', () => {
+    const { scopeKey, convDm } = seedBatch1Workspace({ activeConv: 'dm' })
+    const validRoute = { hubId: 'hub-rhea677', providerId: 'gemini' as const, accountId: 'acc_work', botId: 'gemini-alpha' }
+    const foreignRoute = { hubId: 'hub-OTHER-evil', providerId: 'gemini' as const, accountId: 'acc_work', botId: 'gemini-alpha' }
+
+    // 1. Cross-hubId bot.updated frame -> MUST be silently ignored!
+    useHubConnectionStore.getState().applyLiveWsEventForTest('hub-rhea677', 'acc_work', {
+      conversationId: convDm,
+      opaqueCursor: 'c-1',
+      event: {
+        eventId: 'ev-cross-hub',
+        conversationId: convDm,
+        visibleSeq: 1,
+        type: 'bot.updated',
+        actorId: 'hub',
+        occurredAtMs: Date.now(),
+        payload: {
+          hubId: 'hub-OTHER-evil',
+          route: foreignRoute,
+          displayName: '跨Hub篡改名',
+          entityVersion: 99
+        }
+      }
+    })
+    expect(
+      useHubConnectionStore.getState().scopedData[scopeKey]?.bots.find((b) => b.route.botId === 'gemini-alpha')?.displayName
+    ).toBe('Gemini Alpha')
+
+    // 2. Valid bot.updated with entityVersion=10 applies cleanly
+    useHubConnectionStore.getState().applyLiveWsEventForTest('hub-rhea677', 'acc_work', {
+      conversationId: convDm,
+      opaqueCursor: 'c-10',
+      event: {
+        eventId: 'ev-v10',
+        conversationId: convDm,
+        visibleSeq: 10,
+        type: 'bot.updated',
+        actorId: 'hub',
+        occurredAtMs: Date.now(),
+        payload: {
+          hubId: 'hub-rhea677',
+          route: validRoute,
+          displayName: '权威版本V10',
+          entityVersion: 10
+        }
+      }
+    })
+    expect(
+      useHubConnectionStore.getState().scopedData[scopeKey]?.bots.find((b) => b.route.botId === 'gemini-alpha')?.displayName
+    ).toBe('权威版本V10')
+
+    // 3. Stale out-of-order bot.updated (entityVersion=8 <= 10) -> MUST be silently dropped!
+    useHubConnectionStore.getState().applyLiveWsEventForTest('hub-rhea677', 'acc_work', {
+      conversationId: convDm,
+      opaqueCursor: 'c-8',
+      event: {
+        eventId: 'ev-v8-stale',
+        conversationId: convDm,
+        visibleSeq: 8,
+        type: 'bot.updated',
+        actorId: 'hub',
+        occurredAtMs: Date.now() - 5000,
+        payload: {
+          hubId: 'hub-rhea677',
+          route: validRoute,
+          displayName: '乱序旧名V8',
+          entityVersion: 8
+        }
+      }
+    })
+    expect(
+      useHubConnectionStore.getState().scopedData[scopeKey]?.bots.find((b) => b.route.botId === 'gemini-alpha')?.displayName
+    ).toBe('权威版本V10')
+
+    // 4. Rust Hub `config.changed` advances monotonic configSeq (and drops stale configSeq <= localSeq)
+    const syncSpy = vi.spyOn(useHubConnectionStore.getState(), 'syncActiveHub').mockResolvedValue()
+    useHubConnectionStore.getState().applyLiveWsEventForTest('hub-rhea677', 'acc_work', {
+      conversationId: '',
+      opaqueCursor: '',
+      event: {
+        eventId: 'ev-cfg-12',
+        conversationId: '',
+        visibleSeq: 0,
+        type: 'config.changed',
+        actorId: 'hub',
+        occurredAtMs: Date.now(),
+        payload: { hubId: 'hub-rhea677', configSeq: 12 }
+      }
+    })
+    expect(useHubConnectionStore.getState().scopedData[scopeKey]?.configSeq).toBe(12)
+
+    // Stale config.changed (configSeq=9 <= 12) ignored
+    useHubConnectionStore.getState().applyLiveWsEventForTest('hub-rhea677', 'acc_work', {
+      conversationId: '',
+      opaqueCursor: '',
+      event: {
+        eventId: 'ev-cfg-9',
+        conversationId: '',
+        visibleSeq: 0,
+        type: 'config.changed',
+        actorId: 'hub',
+        occurredAtMs: Date.now(),
+        payload: { hubId: 'hub-rhea677', configSeq: 9 }
+      }
+    })
+    expect(useHubConnectionStore.getState().scopedData[scopeKey]?.configSeq).toBe(12)
     syncSpy.mockRestore()
   })
 })

@@ -620,11 +620,12 @@ export function LunaChatPane({
     )
   }, [scoped, activeConvId, renderedDelegationIds])
 
-  // Only show fallback inline summary bar if there is at least one active/queued/abnormal delegation
-  // (completed historical delegations stay in chronological message context, NOT stuck to bottom/composer)
+  // B6: ONLY truly active states stay visible in the inline progress bar.
+  // Terminal states (`completed`, `failed`, `cancelled`, `timed_out`, `partial`, `revoked`)
+  // NEVER stick to the bottom/composer and NEVER drag completed delegations back to the bottom.
   const activeOrPendingDelegations = useMemo(() => {
-    const hasLive = conversationDelegations.some((d) => d.status !== 'completed')
-    return hasLive ? conversationDelegations : []
+    const ACTIVE_STATUSES = new Set(['pending_approval', 'queued', 'running', 'blocked'])
+    return conversationDelegations.filter((d) => ACTIVE_STATUSES.has(d.status))
   }, [conversationDelegations])
 
   const inlineCollabMeta = useMemo(
@@ -1766,14 +1767,32 @@ export function LunaChatPane({
                   : typeof msg.metadata?.['targetProviderId'] === 'string'
                     ? msg.metadata['targetProviderId']
                     : undefined
+              const metaAccountId =
+                typeof msg.metadata?.['accountId'] === 'string'
+                  ? msg.metadata['accountId']
+                  : typeof msg.metadata?.['targetAccountId'] === 'string'
+                    ? msg.metadata['targetAccountId']
+                    : undefined
               const msgRoute = msg.authorRoute
+              const matchesMetaTriple = (route: BotRouteTuple | undefined): boolean =>
+                Boolean(
+                  route &&
+                    metaBotId &&
+                    metaProviderId &&
+                    metaAccountId &&
+                    route.botId === metaBotId &&
+                    route.providerId === metaProviderId &&
+                    route.accountId === metaAccountId
+                )
+              // P0-FE-2: Strict 4-tuple / full `(providerId, accountId, botId)` matching ONLY —
+              // NEVER match on bare `botId` alone (prevents cross-account spoofing in groups).
               const participant = isBotMessage
                 ? activeConv?.participants.find(
                     (p) =>
                       p.kind === 'bot' &&
                       (p.participantId === msg.authorId ||
                         (msgRoute && p.route && buildBotRouteKey(p.route) === buildBotRouteKey(msgRoute)) ||
-                        (metaBotId && p.route?.botId === metaBotId))
+                        matchesMetaTriple(p.route))
                   )
                 : activeConv?.participants.find((p) => p.participantId === msg.authorId)
               const dirBot = isBotMessage
@@ -1781,7 +1800,7 @@ export function LunaChatPane({
                     (b) =>
                       (msgRoute && buildBotRouteKey(b.route) === buildBotRouteKey(msgRoute)) ||
                       buildBotRouteKey(b.route) === msg.authorId ||
-                      (metaBotId && b.route.botId === metaBotId)
+                      matchesMetaTriple(b.route)
                   )
                 : undefined
               const connectorMatch =
@@ -1903,18 +1922,18 @@ export function LunaChatPane({
                 )
               }
 
-              // 2. Long Markdown Message (reuses safe MarkdownText; denoised DM/Group header)
+              // 2. Long Markdown Message (reuses safe MarkdownText; denoised DM/Group header; strict P0-FE-2 attribution)
               if (parsed?.kind === 'long_markdown') {
-                const primaryBot = conversationBots[0]
+                const dmFallbackRoute = convKind === 'dm' ? conversationBots[0]?.route : undefined
                 const resolvedRoute: BotRouteTuple =
                   msgRoute ??
                   participant?.route ??
                   dirBot?.route ??
-                  primaryBot?.route ?? {
+                  dmFallbackRoute ?? {
                     hubId: profile.hubId ?? 'hub',
                     providerId: resolvedBotPlatform,
-                    accountId: session.accountId,
-                    botId: msg.authorId
+                    accountId: metaAccountId ?? session.accountId,
+                    botId: metaBotId ?? msg.authorId
                   }
                 const identity: BotIdentityBadge = {
                   botDisplayName: authorLabel,

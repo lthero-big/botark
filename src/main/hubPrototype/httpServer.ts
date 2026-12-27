@@ -291,7 +291,6 @@ export class StandaloneHubServer {
   private readonly wsClients = new Set<ActiveWsClient>()
   private wsSeq = 0
   private unsubscribeRevocation: (() => void) | null = null
-  private unsubscribeWorkspaceEvents: (() => void) | null = null
   private server: HttpServer | HttpsServer | null = null
   private listeningPort: number | null = null
 
@@ -407,30 +406,6 @@ export class StandaloneHubServer {
       this.unsubscribeRevocation = this.store.onDeviceRevoked((info) => {
         this.disconnectRevokedDeviceWs(info.tenantId, info.deviceId, info.reason, info.occurredAtMs)
       })
-      this.unsubscribeWorkspaceEvents = this.store.onWorkspaceEvent((ev) => {
-        for (const client of [...this.wsClients]) {
-          if (client.ctx.tenantId !== ev.tenantId) continue
-          const clientAccount = client.ctx.accountId?.trim() || client.ctx.actorId
-          if (ev.allowedActorIds) {
-            if (!ev.allowedActorIds.has(client.ctx.actorId)) continue
-          } else if (
-            clientAccount !== ev.accountId &&
-            !this.store.canAccountsCollaboratePublic(ev.tenantId, clientAccount, ev.accountId)
-          ) {
-            continue
-          }
-          try {
-            client.conn.sendJson({
-              type: 'event',
-              conversationId: ev.conversationId,
-              opaqueCursor: '',
-              event: ev.event
-            })
-          } catch {
-            /* ignore closed socket during broadcast */
-          }
-        }
-      })
 
       server.once('error', reject)
       server.listen(this.requestedPort, this.host, () => {
@@ -447,10 +422,6 @@ export class StandaloneHubServer {
     if (this.unsubscribeRevocation) {
       this.unsubscribeRevocation()
       this.unsubscribeRevocation = null
-    }
-    if (this.unsubscribeWorkspaceEvents) {
-      this.unsubscribeWorkspaceEvents()
-      this.unsubscribeWorkspaceEvents = null
     }
     for (const client of [...this.wsClients]) {
       for (const stream of client.streams.values()) {
@@ -1351,22 +1322,6 @@ export class StandaloneHubServer {
           idempotencyKey
         })
         sendJson(res, result.deduplicated ? 200 : 201, { ok: true, ...result })
-        return
-      }
-
-      const convItemMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)$/.exec(pathname)
-      if (convItemMatch && method === 'PATCH') {
-        const { ctx } = this.authenticate(req, 'sync:write')
-        this.enforceReplayProtection(req, `dev:${ctx.deviceId}`, ctx.actorId, ctx.deviceId, ctx.tenantId)
-        const conversationId = decodeSegment(convItemMatch[1]!)
-        const body = await readJsonBody(req)
-        const idempotencyKey = headerIdempotencyKey(req, body)
-        const updated = this.store.updateConversation(ctx, conversationId, {
-          title: typeof body['title'] === 'string' ? body['title'] : undefined,
-          pinned: typeof body['pinned'] === 'boolean' ? body['pinned'] : undefined,
-          idempotencyKey
-        })
-        sendJson(res, 200, { ok: true, data: updated })
         return
       }
 

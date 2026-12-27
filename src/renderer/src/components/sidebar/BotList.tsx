@@ -1,6 +1,6 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
-import { memo, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
-import { AlertTriangle, ChevronRight, MoreHorizontal, Palette, Pencil, Pin, PinOff, Plus, SlidersHorizontal, Sparkles, Trash2, Users, UsersRound } from 'lucide-react'
+import { memo, useMemo, useRef, useState, type DragEvent } from 'react'
+import { AlertTriangle, ChevronRight, FolderInput, MoreHorizontal, Palette, Pencil, Pin, PinOff, Plus, SlidersHorizontal, Sparkles, Trash2, Users, UsersRound } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import { buildBotRouteKey } from '@shared/richMessage'
@@ -10,7 +10,7 @@ import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { ArkProjectStackSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { InlineEdit } from '@/components/ui/InlineEdit'
-import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
+import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { cn } from '@/lib/cn'
 import {
   resolveDmPrimaryBotRoute,
@@ -21,13 +21,25 @@ import {
   setHubBotAppearance,
   useHubBotAppearanceVersion
 } from '@/lib/hubBotAppearance'
+import {
+  clearHubConversationPrefsForScope,
+  clearHubConversationPrefsForTests,
+  getEffectiveHubConversationTitle,
+  getLocalHubConversationGroupId,
+  getLocalHubConversationRenamedTitle,
+  isHubConversationDeleted,
+  isHubConversationPinned,
+  setLocalHubConversationGroupId,
+  subscribeHubConversationPrefs,
+  useHubConversationPrefsVersion
+} from '@/lib/hubConversationPrefs'
 import { formatConversationPreviewText } from '@/lib/hubMessageParser'
 import { useOverlayLock } from '@/lib/overlay'
 import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { moveBetweenBotRows } from '@/lib/rowNavigation'
 import { getBotStatus, lastMessage } from '@/lib/selectors'
 import { isGroupChatBot } from '@/lib/sidebarSections'
-import { buildReplayHeaders, createIdempotencyKey, type HubConversationPreview } from '@/services/hubClient'
+import type { HubConversationPreview } from '@/services/hubClient'
 import { useBotStore } from '@/store/botStore'
 import {
   makeHubScopeKey,
@@ -52,375 +64,44 @@ import { t } from '@/lib/i18n'
 /** Private drag type for reordering sidebar sections (ignored by room/bot DnD). */
 const GROUP_DRAG_MIME = 'application/x-botark-group'
 
-const HUB_CONV_PREFS_STORAGE_KEY = 'botark.hub.convPrefs.v1'
-const HUB_CLIENT_STORAGE_KEY = 'botark.hub.client.v1'
-
-interface ScopedHubConversationPrefs {
-  renamedTitles: Record<string, string>
-  deletedIds: Record<string, number>
-  pinnedIds: Record<string, number>
+export {
+  clearHubConversationPrefsForScope,
+  clearHubConversationPrefsForTests,
+  getEffectiveHubConversationTitle,
+  getLocalHubConversationGroupId,
+  getLocalHubConversationRenamedTitle,
+  isHubConversationDeleted,
+  isHubConversationPinned,
+  setLocalHubConversationGroupId,
+  subscribeHubConversationPrefs,
+  useHubConversationPrefsVersion
 }
 
-let hubConvPrefsVersion = 0
-let hubConvPrefsCache: Record<string, ScopedHubConversationPrefs> | null = null
-const hubConvPrefsListeners = new Set<() => void>()
-
-function readHubConvPrefs(): Record<string, ScopedHubConversationPrefs> {
-  if (hubConvPrefsCache) return hubConvPrefsCache
-  if (typeof window === 'undefined' || !window.localStorage) {
-    hubConvPrefsCache = {}
-    return hubConvPrefsCache
-  }
-  try {
-    const raw = window.localStorage.getItem(HUB_CONV_PREFS_STORAGE_KEY)
-    if (!raw) {
-      hubConvPrefsCache = {}
-      return hubConvPrefsCache
-    }
-    const parsed = JSON.parse(raw) as Record<string, Partial<ScopedHubConversationPrefs>>
-    const normalized: Record<string, ScopedHubConversationPrefs> = {}
-    if (parsed && typeof parsed === 'object') {
-      for (const [scopeKey, entry] of Object.entries(parsed)) {
-        if (!entry || typeof entry !== 'object') continue
-        normalized[scopeKey] = {
-          renamedTitles:
-            entry.renamedTitles && typeof entry.renamedTitles === 'object'
-              ? { ...entry.renamedTitles }
-              : {},
-          deletedIds:
-            entry.deletedIds && typeof entry.deletedIds === 'object' ? { ...entry.deletedIds } : {},
-          pinnedIds:
-            entry.pinnedIds && typeof entry.pinnedIds === 'object' ? { ...entry.pinnedIds } : {}
-        }
-      }
-    }
-    hubConvPrefsCache = normalized
-  } catch {
-    hubConvPrefsCache = {}
-  }
-  return hubConvPrefsCache
-}
-
-function writeHubConvPrefs(next: Record<string, ScopedHubConversationPrefs>): void {
-  hubConvPrefsCache = next
-  hubConvPrefsVersion += 1
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
-      window.localStorage.setItem(HUB_CONV_PREFS_STORAGE_KEY, JSON.stringify(next))
-    } catch {
-      /* ignore storage quota errors */
-    }
-  }
-  for (const listener of hubConvPrefsListeners) listener()
-}
-
-function persistHubStoreSnapshot(): void {
-  if (typeof window === 'undefined' || !window.localStorage) return
-  try {
-    const st = useHubConnectionStore.getState()
-    window.localStorage.setItem(
-      HUB_CLIENT_STORAGE_KEY,
-      JSON.stringify({
-        version: 1,
-        profiles: st.profiles,
-        activeProfileId: st.activeProfileId,
-        activeAccountId: st.activeAccountId,
-        scopedData: st.scopedData
-      })
-    )
-  } catch {
-    /* ignore storage quota errors */
-  }
-}
-
-export function clearHubConversationPrefsForTests(): void {
-  hubConvPrefsCache = {}
-  hubConvPrefsVersion += 1
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
-      window.localStorage.removeItem(HUB_CONV_PREFS_STORAGE_KEY)
-    } catch {
-      /* ignore */
-    }
-  }
-  for (const listener of hubConvPrefsListeners) listener()
-}
-
-export function subscribeHubConversationPrefs(listener: () => void): () => void {
-  hubConvPrefsListeners.add(listener)
-  return () => {
-    hubConvPrefsListeners.delete(listener)
-  }
-}
-
-export function useHubConversationPrefsVersion(): number {
-  return useSyncExternalStore(
-    subscribeHubConversationPrefs,
-    () => hubConvPrefsVersion,
-    () => hubConvPrefsVersion
-  )
-}
-
-export function getLocalHubConversationRenamedTitle(
-  scopeKey: string | null | undefined,
+export async function togglePinHubConversationAction(
   conversationId: string
-): string | null {
-  if (!scopeKey) return null
-  const override = readHubConvPrefs()[scopeKey]?.renamedTitles[conversationId]
-  return override && override.trim() ? override.trim() : null
-}
-
-export function getEffectiveHubConversationTitle(
-  scopeKey: string | null | undefined,
-  conversationId: string,
-  fallbackTitle: string
-): string {
-  return getLocalHubConversationRenamedTitle(scopeKey, conversationId) ?? fallbackTitle
-}
-
-export function isHubConversationDeleted(
-  scopeKey: string | null | undefined,
-  conversationId: string
-): boolean {
-  if (!scopeKey) return false
-  return Boolean(readHubConvPrefs()[scopeKey]?.deletedIds[conversationId])
-}
-
-export function isHubConversationPinned(
-  scopeKey: string | null | undefined,
-  conversationId: string,
-  serverPinned = false
-): boolean {
-  if (!scopeKey) return serverPinned
-  const entry = readHubConvPrefs()[scopeKey]?.pinnedIds
-  if (entry && Object.prototype.hasOwnProperty.call(entry, conversationId)) {
-    return entry[conversationId]! > 0
-  }
-  return serverPinned
-}
-
-export function togglePinHubConversationAction(conversationId: string): { ok: true; pinned: boolean } | { ok: false } {
+): Promise<{ ok: true; pinned: boolean; mode: 'server' | 'local_only' } | { ok: false; error?: string }> {
   const st = useHubConnectionStore.getState()
   const profile = st.getActiveProfile()
   const session = st.getActiveSession()
-  if (!profile?.hubId || !session) return { ok: false }
+  if (!profile?.hubId || !session) return { ok: false, error: '尚未连接服务器' }
   const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
   const curScoped = st.scopedData[scopeKey]
   const preview = curScoped?.previews.find((p) => p.conversationId === conversationId)
   const currentlyPinned = isHubConversationPinned(scopeKey, conversationId, Boolean(preview?.pinned))
-  const nextPinned = !currentlyPinned
-
-  const allPrefs = { ...readHubConvPrefs() }
-  const curPrefs = allPrefs[scopeKey] ?? { renamedTitles: {}, deletedIds: {}, pinnedIds: {} }
-  allPrefs[scopeKey] = {
-    renamedTitles: { ...curPrefs.renamedTitles },
-    deletedIds: { ...curPrefs.deletedIds },
-    pinnedIds: { ...curPrefs.pinnedIds, [conversationId]: nextPinned ? Date.now() : 0 }
-  }
-  writeHubConvPrefs(allPrefs)
-
-  if (curScoped) {
-    useHubConnectionStore.setState({
-      scopedData: {
-        ...st.scopedData,
-        [scopeKey]: {
-          ...curScoped,
-          previews: curScoped.previews.map((p) =>
-            p.conversationId === conversationId ? { ...p, pinned: nextPinned } : p
-          )
-        }
-      },
-      notice: { id: Date.now(), kind: 'info', text: nextPinned ? '已置顶该会话' : '已取消置顶' }
-    })
-    persistHubStoreSnapshot()
-    // Best-effort sync pin state to Hub server when PATCH /conversations/:id is supported
-    void tryHubConversationMutation('PATCH', conversationId, { pinned: nextPinned })
-  }
-  return { ok: true, pinned: nextPinned }
-}
-
-async function tryHubConversationMutation(
-  method: 'PATCH' | 'DELETE',
-  conversationId: string,
-  body: Record<string, unknown>
-): Promise<{ status: 'server_ok' | 'route_unsupported' | 'error'; message?: string }> {
-  const st = useHubConnectionStore.getState()
-  const profile = st.getActiveProfile()
-  const session = st.getActiveSession()
-  if (!profile?.endpointUrl || !session?.accessToken || typeof fetch !== 'function') {
-    return { status: 'route_unsupported' }
-  }
-  const idem = createIdempotencyKey(method === 'PATCH' ? 'conv_ren' : 'conv_del')
-  try {
-    const res = await fetch(
-      `${profile.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}`,
-      {
-        method,
-        mode: 'cors',
-        credentials: 'omit',
-        cache: 'no-store',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.accessToken}`,
-          'Idempotency-Key': idem,
-          ...buildReplayHeaders(profile.clockOffsetMs)
-        },
-        body: JSON.stringify({ ...body, idempotencyKey: idem })
-      }
-    )
-    if (res.ok) return { status: 'server_ok' }
-    if (res.status === 404 || res.status === 405 || res.status === 501) {
-      return { status: 'route_unsupported' }
-    }
-    let msg = `服务器操作失败（HTTP ${res.status}）`
-    try {
-      const json = (await res.json()) as { message?: string }
-      if (typeof json.message === 'string' && json.message.trim()) msg = json.message
-    } catch {
-      /* ignore non-JSON body */
-    }
-    return { status: 'error', message: msg }
-  } catch {
-    return { status: 'route_unsupported' }
-  }
+  return st.pinHubConversation(conversationId, !currentlyPinned)
 }
 
 export async function renameHubConversationAction(
   conversationId: string,
   rawTitle: string
-): Promise<{ ok: true; title: string } | { ok: false; error: string }> {
-  const nextTitle = rawTitle.trim().slice(0, 60)
-  if (!nextTitle) {
-    return { ok: false, error: '会话名称不能为空' }
-  }
-  const st = useHubConnectionStore.getState()
-  const profile = st.getActiveProfile()
-  const session = st.getActiveSession()
-  if (!profile?.hubId || !session) {
-    return { ok: false, error: '尚未连接服务器' }
-  }
-  const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
-  const remote = await tryHubConversationMutation('PATCH', conversationId, { title: nextTitle })
-  if (remote.status === 'error') {
-    useHubConnectionStore.setState({
-      notice: { id: Date.now(), kind: 'error', text: remote.message ?? '重命名会话失败' }
-    })
-    return { ok: false, error: remote.message ?? '重命名会话失败' }
-  }
-
-  const allPrefs = { ...readHubConvPrefs() }
-  const curPrefs = allPrefs[scopeKey] ?? { renamedTitles: {}, deletedIds: {}, pinnedIds: {} }
-  allPrefs[scopeKey] = {
-    renamedTitles: { ...curPrefs.renamedTitles, [conversationId]: nextTitle },
-    deletedIds: { ...curPrefs.deletedIds },
-    pinnedIds: { ...curPrefs.pinnedIds }
-  }
-  writeHubConvPrefs(allPrefs)
-
-  const latest = useHubConnectionStore.getState()
-  const curScoped = latest.scopedData[scopeKey]
-  if (curScoped) {
-    const existingConv = curScoped.conversationsById[conversationId]
-    useHubConnectionStore.setState({
-      scopedData: {
-        ...latest.scopedData,
-        [scopeKey]: {
-          ...curScoped,
-          previews: curScoped.previews.map((p) =>
-            p.conversationId === conversationId
-              ? { ...p, title: nextTitle, titleCustomized: true }
-              : p
-          ),
-          conversationsById: existingConv
-            ? {
-                ...curScoped.conversationsById,
-                [conversationId]: {
-                  ...existingConv,
-                  title: nextTitle,
-                  titleCustomized: true,
-                  updatedAtMs: Date.now()
-                }
-              }
-            : curScoped.conversationsById
-        }
-      },
-      notice: { id: Date.now(), kind: 'success', text: `已重命名为「${nextTitle}」` }
-    })
-    persistHubStoreSnapshot()
-  }
-
-  return { ok: true, title: nextTitle }
+): Promise<{ ok: true; title: string; mode: 'server' | 'local_only' } | { ok: false; error: string }> {
+  return useHubConnectionStore.getState().renameHubConversation(conversationId, rawTitle)
 }
 
 export async function deleteHubConversationAction(
   conversationId: string
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const st = useHubConnectionStore.getState()
-  const profile = st.getActiveProfile()
-  const session = st.getActiveSession()
-  if (!profile?.hubId || !session) {
-    return { ok: false, error: '尚未连接服务器' }
-  }
-  const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
-  const remote = await tryHubConversationMutation('DELETE', conversationId, {
-    reason: 'user_deleted'
-  })
-  if (remote.status === 'error') {
-    useHubConnectionStore.setState({
-      notice: { id: Date.now(), kind: 'error', text: remote.message ?? '删除会话失败' }
-    })
-    return { ok: false, error: remote.message ?? '删除会话失败' }
-  }
-
-  const allPrefs = { ...readHubConvPrefs() }
-  const curPrefs = allPrefs[scopeKey] ?? { renamedTitles: {}, deletedIds: {}, pinnedIds: {} }
-  const nextRenamed = { ...curPrefs.renamedTitles }
-  delete nextRenamed[conversationId]
-  const nextPinned = { ...curPrefs.pinnedIds }
-  delete nextPinned[conversationId]
-  allPrefs[scopeKey] = {
-    renamedTitles: nextRenamed,
-    deletedIds: { ...curPrefs.deletedIds, [conversationId]: Date.now() },
-    pinnedIds: nextPinned
-  }
-  writeHubConvPrefs(allPrefs)
-
-  const latest = useHubConnectionStore.getState()
-  const curScoped = latest.scopedData[scopeKey]
-  if (curScoped) {
-    const remainingPreviews = curScoped.previews.filter(
-      (p) => p.conversationId !== conversationId && !allPrefs[scopeKey]?.deletedIds[p.conversationId]
-    )
-    const nextConversationsById = { ...curScoped.conversationsById }
-    delete nextConversationsById[conversationId]
-    const nextMessagesByConv = { ...curScoped.messagesByConversationId }
-    delete nextMessagesByConv[conversationId]
-    const nextActiveId =
-      curScoped.activeConversationId === conversationId
-        ? (remainingPreviews[0]?.conversationId ?? null)
-        : curScoped.activeConversationId
-
-    useHubConnectionStore.setState({
-      scopedData: {
-        ...latest.scopedData,
-        [scopeKey]: {
-          ...curScoped,
-          previews: remainingPreviews,
-          conversationsById: nextConversationsById,
-          messagesByConversationId: nextMessagesByConv,
-          activeConversationId: nextActiveId
-        }
-      },
-      notice: { id: Date.now(), kind: 'info', text: '已删除会话并同步持久化' }
-    })
-    persistHubStoreSnapshot()
-
-    if (curScoped.activeConversationId === conversationId && nextActiveId) {
-      void useHubConnectionStore.getState().selectConversation(nextActiveId)
-    }
-  }
-
-  return { ok: true }
+): Promise<{ ok: true; mode: 'server' | 'local_only' } | { ok: false; error: string }> {
+  return useHubConnectionStore.getState().deleteHubConversation(conversationId)
 }
 
 function SectionHeader({
@@ -611,8 +292,13 @@ const HubConversationRow = memo(function HubConversationRow({
   const [renaming, setRenaming] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
+  const groups = useBotStore((s) => s.groups)
   const appearanceVersion = useHubBotAppearanceVersion()
   void appearanceVersion
+  const assignedLocalGroupId = getLocalHubConversationGroupId(scopeKey, conv.conversationId)
+  const assignedLocalGroupName = assignedLocalGroupId
+    ? groups.find((g) => g.id === assignedLocalGroupId)?.name
+    : undefined
   const rowRef = useRef<HTMLButtonElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const botSeed = routeKey ?? conv.conversationId
@@ -691,7 +377,7 @@ const HubConversationRow = memo(function HubConversationRow({
         data-testid={`hub-conv-pin-${conv.conversationId}`}
         onSelect={() => {
           setMenuOpen(false)
-          togglePinHubConversationAction(conv.conversationId)
+          void togglePinHubConversationAction(conv.conversationId)
         }}
       >
         {pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />} {pinned ? '取消置顶' : '置顶会话'}
@@ -735,6 +421,37 @@ const HubConversationRow = memo(function HubConversationRow({
           </>
         )}
       </MenuItem>
+      {groups.length > 0 && (
+        <>
+          <MenuSeparator />
+          <MenuLabel>移动到分组（仅本设备）</MenuLabel>
+          {assignedLocalGroupId && (
+            <MenuItem
+              data-testid={`hub-conv-move-group-default-${conv.conversationId}`}
+              onSelect={() => {
+                setMenuOpen(false)
+                setLocalHubConversationGroupId(scopeKey, conv.conversationId, null)
+              }}
+            >
+              <FolderInput aria-hidden /> 移回默认列表
+            </MenuItem>
+          )}
+          {groups
+            .filter((g) => g.id !== assignedLocalGroupId)
+            .map((g) => (
+              <MenuItem
+                key={g.id}
+                data-testid={`hub-conv-move-group-${g.id}-${conv.conversationId}`}
+                onSelect={() => {
+                  setMenuOpen(false)
+                  setLocalHubConversationGroupId(scopeKey, conv.conversationId, g.id)
+                }}
+              >
+                <FolderInput aria-hidden /> {g.name || t('Unallocated')}
+              </MenuItem>
+            ))}
+        </>
+      )}
       {canManageConversation && (
         <>
           <MenuSeparator />
@@ -807,6 +524,15 @@ const HubConversationRow = memo(function HubConversationRow({
             <span className="min-w-0 flex-1 truncate text-[13.5px] leading-5 font-medium text-ink">
               {effectiveTitle}
             </span>
+            {assignedLocalGroupName && (
+              <span
+                data-testid={`hub-conv-local-group-${conv.conversationId}`}
+                className="shrink-0 rounded bg-sunken px-1 py-0.2 text-[9.5px] text-ink-muted"
+                title={`本设备分组：${assignedLocalGroupName}`}
+              >
+                {assignedLocalGroupName}
+              </span>
+            )}
             {availability ? (
               <BotAvailabilityBadge
                 resolution={availability}
