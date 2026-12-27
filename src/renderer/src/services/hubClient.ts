@@ -37,13 +37,28 @@ import type {
   AccountCollaborationMode,
   BotRouteTuple,
   ConversationKind,
+  ConversationMessagesPagination,
   HubAccountCollaborationPolicy,
   HubBotDirectoryItem,
   HubExecutionNodeStatus,
   HubHandshakeInfo,
   HubPlatformId,
+  MessageContextWindow,
+  HubMessageReference,
+  ResolvedMessageReferenceItem,
+  ResolvedMessageReferencePreview,
+  ResolvedReferenceAttachment,
   WorkspaceContactGrant
 } from '@shared/hub/types'
+
+export type {
+  ConversationMessagesPagination,
+  MessageContextWindow,
+  HubMessageReference,
+  ResolvedMessageReferenceItem,
+  ResolvedMessageReferencePreview,
+  ResolvedReferenceAttachment
+}
 
 export type {
   CancelCollabRunRequest,
@@ -78,7 +93,9 @@ export const WEB_HUB_CAPABILITIES = [
   'prompt-templates-v1',
   'export-v1',
   'relay-caps-v1',
-  'capability-negotiation-v1'
+  'capability-negotiation-v1',
+  'message_permalink_v1',
+  'cross_conversation_references_v1'
 ] as const
 
 export interface HubHealthCompatibility {
@@ -110,6 +127,7 @@ export interface HubHealthProbeResult {
   readonly tlsEnabled: boolean
   readonly replayProtection: boolean
   readonly userAuthEnabled: boolean
+  readonly publicOrigin?: string | null
   readonly compatibility: HubHealthCompatibility
   readonly handshake: HubHandshakeInfo
 }
@@ -430,10 +448,38 @@ export interface HubMessageView {
   readonly status: 'active' | 'deleted'
   readonly metadata?: Record<string, unknown>
   readonly attachments?: readonly HubAttachmentSummary[]
+  readonly references?: readonly HubMessageReference[]
   readonly createdAtMs: number
   readonly updatedAtMs: number
   readonly deletedAtMs?: number
   readonly deletedBy?: string
+}
+
+export interface HubMessageContextResponse {
+  readonly ok: boolean
+  readonly hubId: string
+  readonly conversationId: string
+  readonly conversationTitle: string
+  readonly conversationKind: ConversationKind | string
+  readonly targetMessageId: string
+  readonly targetSeq: number
+  readonly targetDeleted: boolean
+  readonly messages: readonly HubMessageView[]
+  readonly window: MessageContextWindow
+}
+
+export interface HubConversationMessagesPageResponse {
+  readonly ok: boolean
+  readonly hubId: string
+  readonly conversationId: string
+  readonly messages: readonly HubMessageView[]
+  readonly pagination: ConversationMessagesPagination
+}
+
+export interface HubResolveReferencesResponse {
+  readonly ok: boolean
+  readonly hubId: string
+  readonly results: readonly ResolvedMessageReferenceItem[]
 }
 
 export interface HubConversationSnapshot {
@@ -601,6 +647,10 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
       return '附件标识格式无效。'
     case 'ATTACHMENT_UNAUTHORIZED':
       return '无权访问或引用该附件（跨会话、跨账号或受限消息附件已隔离）。'
+    case 'MESSAGE_UNAVAILABLE':
+      return '消息不可用或无访问权限。'
+    case 'REFERENCE_BATCH_LIMIT_EXCEEDED':
+      return '单次引用解析数量超过上限，请稍后分批重试。'
     case 'STAGED_QUOTA_EXCEEDED':
       return '当前账号待发送附件草稿过多或总容量超限，请先发送或移除部分草稿附件。'
     case 'UPLOAD_CONCURRENCY_LIMIT':
@@ -1064,6 +1114,12 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
       tlsEnabled: tested.tlsEnabled ?? normalized.endpointUrl.startsWith('https://'),
       replayProtection: tested.replayProtection !== false,
       userAuthEnabled: Boolean(tested.userAuthEnabled),
+      publicOrigin:
+        typeof handshake.publicOrigin === 'string'
+          ? handshake.publicOrigin
+          : handshake.publicOrigin === null
+            ? null
+            : undefined,
       compatibility,
       handshake
     }
@@ -1126,6 +1182,15 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
     ? (raw['negotiatedCapabilities'] as unknown[]).filter((v): v is string => typeof v === 'string')
     : undefined
 
+  const publicOrigin =
+    typeof handshake.publicOrigin === 'string'
+      ? handshake.publicOrigin
+      : typeof raw['publicOrigin'] === 'string'
+        ? raw['publicOrigin']
+        : handshake.publicOrigin === null || raw['publicOrigin'] === null
+          ? null
+          : undefined
+
   return {
     endpointUrl: normalized.endpointUrl,
     wsUrl,
@@ -1144,6 +1209,7 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
     tlsEnabled: Boolean(raw['tlsEnabled']),
     replayProtection: raw['replayProtection'] !== false,
     userAuthEnabled,
+    ...(publicOrigin !== undefined ? { publicOrigin } : {}),
     compatibility,
     handshake
   }
@@ -1911,6 +1977,7 @@ export async function postHubMessage(
     readonly replyToMessageId?: string
     readonly mentions?: readonly BotRouteTuple[]
     readonly attachmentIds?: readonly string[]
+    readonly references?: readonly HubMessageReference[]
     readonly idempotencyKey?: string
   }
 ): Promise<{
@@ -1936,7 +2003,96 @@ export async function postHubMessage(
         ...(input.attachmentIds && input.attachmentIds.length > 0
           ? { attachmentIds: input.attachmentIds }
           : {}),
+        ...(input.references && input.references.length > 0
+          ? { references: input.references }
+          : {}),
         idempotencyKey: idem
+      })
+    }
+  )
+}
+
+/**
+ * RHEA-736 Endpoint 1: Load a message context window around a target messageId.
+ * Returns `404 MESSAGE_UNAVAILABLE` uniformly across all unauthorized/non-existent cases.
+ */
+export async function fetchHubMessageContext(
+  auth: HubAuthParams,
+  conversationId: string,
+  messageId: string,
+  options?: { readonly before?: number; readonly after?: number }
+): Promise<HubMessageContextResponse> {
+  const params = new URLSearchParams()
+  if (typeof options?.before === 'number') {
+    params.set('before', String(Math.max(0, Math.min(100, Math.floor(options.before)))))
+  }
+  if (typeof options?.after === 'number') {
+    params.set('after', String(Math.max(0, Math.min(100, Math.floor(options.after)))))
+  }
+  const qs = params.toString()
+  const url = `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/context${qs ? `?${qs}` : ''}`
+  return requestAuthedJson<HubMessageContextResponse>(auth, url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${auth.accessToken}`,
+      'X-Client-Version': WEB_HUB_CLIENT_VERSION
+    }
+  })
+}
+
+/**
+ * RHEA-736 Endpoint 2: Bidirectional cursor pagination (`beforeSeq` or `afterSeq`, mutually exclusive).
+ */
+export async function fetchHubConversationMessagesPage(
+  auth: HubAuthParams,
+  conversationId: string,
+  options?: {
+    readonly beforeSeq?: number
+    readonly afterSeq?: number
+    readonly limit?: number
+  }
+): Promise<HubConversationMessagesPageResponse> {
+  const params = new URLSearchParams()
+  if (typeof options?.beforeSeq === 'number') {
+    params.set('beforeSeq', String(Math.max(0, Math.floor(options.beforeSeq))))
+  } else if (typeof options?.afterSeq === 'number') {
+    params.set('afterSeq', String(Math.max(0, Math.floor(options.afterSeq))))
+  }
+  if (typeof options?.limit === 'number') {
+    params.set('limit', String(Math.max(1, Math.min(100, Math.floor(options.limit)))))
+  }
+  const qs = params.toString()
+  const url = `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages${qs ? `?${qs}` : ''}`
+  return requestAuthedJson<HubConversationMessagesPageResponse>(auth, url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${auth.accessToken}`,
+      'X-Client-Version': WEB_HUB_CLIENT_VERSION
+    }
+  })
+}
+
+/**
+ * RHEA-736 Endpoint 3: Batch authorize-before-project cross-conversation reference resolution.
+ */
+export async function resolveHubMessageReferences(
+  auth: HubAuthParams,
+  references: readonly HubMessageReference[],
+  maxPreviewChars = 240
+): Promise<HubResolveReferencesResponse> {
+  return requestAuthedJson<HubResolveReferencesResponse>(
+    auth,
+    `${auth.endpointUrl}/api/hub/v1/messages/references/resolve`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      },
+      body: JSON.stringify({
+        references,
+        maxPreviewChars
       })
     }
   )

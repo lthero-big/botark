@@ -325,7 +325,12 @@ function parseHandshakeInfo(body: Record<string, unknown>): HubHandshakeInfo | n
       ? { capabilities: candidate['capabilities'].map(String) }
       : {}),
     ...(typeof candidate['wsPath'] === 'string' ? { wsPath: candidate['wsPath'] } : {}),
-    ...(typeof candidate['serverTimeMs'] === 'number' ? { serverTimeMs: candidate['serverTimeMs'] } : {})
+    ...(typeof candidate['serverTimeMs'] === 'number' ? { serverTimeMs: candidate['serverTimeMs'] } : {}),
+    ...(typeof candidate['publicOrigin'] === 'string'
+      ? { publicOrigin: candidate['publicOrigin'] }
+      : candidate['publicOrigin'] === null
+        ? { publicOrigin: null }
+        : {})
   }
 }
 
