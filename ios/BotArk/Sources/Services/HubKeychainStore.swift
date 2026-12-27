@@ -372,7 +372,11 @@ public final class HubDomainStore: @unchecked Sendable {
             lastConfigSeq: 0,
             lastReadMessageId: [:],
             lastReadSeqByConversation: [:],
-            readAnchors: [:]
+            readAnchors: [:],
+            collabNotificationsMuted: false,
+            hasInitializedCollabNotificationBaseline: false,
+            notifiedCollabRunIds: [],
+            notifiedCollabEventIds: []
         )
         if let data = try? encoder.encode(reset) {
             try? backend.saveData(data, forAccount: key)
