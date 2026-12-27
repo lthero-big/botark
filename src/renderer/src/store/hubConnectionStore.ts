@@ -85,6 +85,7 @@ import {
   issueHubWsTicket,
   listHubCloudConnectors,
   loginWithHubUser,
+  loginWithDesktopOAuth,
   logoutHubUser,
   normalizeServerUrl,
   patchHubConversation,
@@ -204,7 +205,7 @@ export interface PairedAccountSession {
   readonly refreshExpiresAtMs: number
   readonly scopes: readonly string[]
   readonly pairedAtMs: number
-  readonly authMode?: 'user_password' | 'pairing_token'
+  readonly authMode?: 'user_password' | 'pairing_token' | 'oauth'
   readonly refreshTransport?: HubRefreshTransport
   readonly csrfToken?: string
   readonly authState?: 'active' | 'reauth_required'
@@ -912,6 +913,10 @@ function teardownActiveWs(manual = true): void {
   }
 }
 
+type HubSignInInput =
+  | { username: string; password: string; deviceName: string }
+  | { provider: 'google' | 'github'; signal: AbortSignal; hubId: string; endpointUrl: string }
+
 export interface HubConnectionStoreState {
   readonly profiles: readonly HubServerProfile[]
   readonly activeProfileId: string | null
@@ -997,6 +1002,7 @@ export interface HubConnectionStoreState {
     profileId: string,
     input: { readonly pairingToken: string; readonly deviceName: string }
   ) => Promise<{ ok: true; accountId: string; deviceId: string } | { ok: false; error: string }>
+  readonly signIn: (profileId: string, input: HubSignInInput) => ReturnType<HubConnectionStoreState['loginWithPassword']>
   readonly loginWithPassword: (
     profileId: string,
     input: { readonly username: string; readonly password: string; readonly deviceName: string }
@@ -2114,7 +2120,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     } catch (err) {
       if (
         err instanceof HubClientError &&
-        err.status !== 401 &&
+        (err.status !== 401 || err.code === 'USER_DISABLED' || err.code === 'DEVICE_REVOKED' ||
+          err.code === 'ACCOUNT_PENDING') &&
         isRevokedAuthError(err)
       ) {
         if (profile.hubId) {
@@ -3668,7 +3675,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
-    loginWithPassword: async (profileId, { username, password, deviceName }) => {
+    loginWithPassword: (profileId, input) => get().signIn(profileId, input),
+    signIn: async (profileId, input) => {
       const probe = await get().probeProfile(profileId)
       if (!probe.ok) {
         return { ok: false, error: probe.error }
@@ -3678,6 +3686,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         return { ok: false, error: '无法读取服务器 Hub 标识，请重试连接探测。' }
       }
 
+      const oauth = 'provider' in input ? input : null
+      if (oauth && (oauth.signal.aborted || !getDesktopServerProfilesBridge() ||
+          oauth.hubId !== profile.hubId || oauth.endpointUrl !== profile.endpointUrl)) {
+        return { ok: false, error: '服务器已变更或登录已取消。' }
+      }
       try {
         if (getDesktopServerProfilesBridge()) {
           const synced = await syncDesktopProfileToMain({
@@ -3695,18 +3708,24 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           profile.endpointUrl,
           profile.capabilities
         )
-        const issued = await loginWithHubUser(
-          profile.endpointUrl,
-          profile.clockOffsetMs,
-          {
-            username,
-            password,
-            deviceName,
-            platform: getDesktopServerProfilesBridge() ? 'linux' : 'web',
-            ...(useCookieTrack ? { refreshTransport: 'cookie' as const } : {})
-          },
-          profile.hubId
-        )
+        const issued = 'provider' in input
+          ? await loginWithDesktopOAuth(profile.hubId, input.provider, input.signal)
+          : await loginWithHubUser(
+              profile.endpointUrl,
+              profile.clockOffsetMs,
+              {
+                username: input.username,
+                password: input.password,
+                deviceName: input.deviceName,
+                platform: getDesktopServerProfilesBridge() ? 'linux' : 'web',
+                ...(useCookieTrack ? { refreshTransport: 'cookie' as const } : {})
+              },
+              profile.hubId
+            )
+        if (oauth && (oauth.signal.aborted || !get().profiles.some(p =>
+          p.id === profileId && p.hubId === oauth.hubId && p.endpointUrl === oauth.endpointUrl))) {
+          return { ok: false, error: '服务器已变更或登录已取消。' }
+        }
         const isCookieSession =
           useCookieTrack && issued.cookieRefreshActive === true && Boolean(issued.csrfToken?.trim())
         if (useCookieTrack && !isCookieSession) {
@@ -3747,7 +3766,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               : issued.device.refreshExpiresAtMs,
           scopes: issued.device.scopes,
           pairedAtMs: Date.now(),
-          authMode: 'user_password',
+          authMode: oauth ? 'oauth' : 'user_password',
           user: normalizedUser
         }
 
@@ -3838,7 +3857,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             normalizedUser?.email ||
             normalizedUser?.displayName ||
             normalizedUser?.username ||
-            username.trim() ||
+            ('username' in input ? input.username.trim() : '') ||
             session.accountId
           pushNotice('info', '检测到临时密码或首次强制改密要求，请完成密码修改后再进入工作区。')
           return {
@@ -3873,6 +3892,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         }
         const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
         await get().connectActiveWs(activeConvId)
+        if (oauth && (get().getActiveScopeKey() !== scopeKey ||
+            get().getActiveSession()?.sessionId !== storedSession.sessionId)) {
+          return { ok: false, error: '登录会话已变更或被撤销，请重新验证。' }
+        }
         const displayUser = normalizedUser?.displayName || normalizedUser?.username || session.accountId
         pushNotice(
           'success',
@@ -3885,6 +3908,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           user: normalizedUser
         }
       } catch (err) {
+        if (oauth) throw err
         const msg =
           err instanceof HubClientError
             ? err.friendlyMessage

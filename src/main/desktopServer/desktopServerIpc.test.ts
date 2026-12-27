@@ -1,3 +1,5 @@
+import { once } from 'node:events'
+import { WebSocketServer } from 'ws'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -46,6 +48,7 @@ const { registerDesktopServerIpc, shouldAutoStartLegacyLanSync, stopDesktopExecu
 const mainFrame = { routingId: 1 }
 const subFrame = { routingId: 2 }
 const mainWebContents = {
+  on: vi.fn(), once: vi.fn(), removeListener: vi.fn(),
   mainFrame,
   isDestroyed: () => false,
   send: vi.fn()
@@ -124,4 +127,61 @@ describe('desktopServerIpc sender isolation & bridge handlers', () => {
     await disableLegacyHandler(validEvent)
     expect(stopMobileSyncMock).toHaveBeenCalledOnce()
   })
+})
+
+it('restricts OAuth to the main frame and rejects renderer-supplied URLs', async () => {
+  const start = handlers.get('desktop-hub:oauth-start')!
+  const cancel = handlers.get('desktop-hub:oauth-cancel')!
+  await expect(start(subframeEvent, 'hub-main', 'github')).rejects.toThrow(/Unauthorized IPC sender/)
+  expect(() => cancel(webviewEvent, 'hub-main')).toThrow(/Unauthorized IPC sender/)
+  await expect(start(validEvent, 'hub-main', 'https://redirect.invalid')).resolves.toEqual({
+    ok: false, errorCode: 'AUTH_FAILED'
+  })
+})
+
+it('closes the old native connection synchronously before broadcasting an OAuth device change', async () => {
+  const { getDesktopHubProxyService, getDesktopServerProfileStore } = await import('./desktopServerIpc')
+  const store = getDesktopServerProfileStore()
+  const proxy = getDesktopHubProxyService()
+  const ref = { hubId: 'oauth-hub', accountId: 'account' }
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  try {
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing loopback listener')
+    const endpointUrl = 'http://127.0.0.1:' + address.port
+    await store.upsertProfile({ hubId: ref.hubId, endpointUrl, displayName: 'Test', allowIsolatedLoopback: true })
+    const save = (id: string) => store.saveSessionCredential({
+      ...ref, deviceId: id, sessionId: 'session-' + id, deviceKeyFingerprint: 'fp-' + id,
+      accessToken: 'synthetic-' + id, accessExpiresAtMs: Date.now() + 60000, scopes: []
+    })
+    await save('old')
+    await store.setActiveSelection(ref)
+    vi.spyOn(proxy, 'issueWsTicket').mockResolvedValue({
+      ok: true, ticketId: 'test', ticket: 'mock_ticket', expiresAtMs: Date.now() + 60000,
+      wsOrigin: endpointUrl.replace('http:', 'ws:'), wsPath: '/api/hub/v1/ws'
+    })
+    const ticket = await handlers.get(DESKTOP_SERVER_PROFILE_CHANNELS.issueWsTicket)!(validEvent, ref) as { id: string }
+    expect(Object.keys(ticket).sort()).toEqual(['id', 'ok'])
+    const connected = once(server, 'connection')
+    const command = handlers.get(DESKTOP_SERVER_PROFILE_CHANNELS.socket)!
+    expect(command(validEvent, { id: ticket.id, action: 'open' })).toBe(true)
+    const [peer] = await connected
+    const closed = once(peer, 'close')
+    vi.spyOn(proxy, 'startDesktopOAuth').mockImplementation(async () => ({ ok: true, session: await save('new') }))
+    mainWebContents.send.mockClear()
+    const result = await handlers.get('desktop-hub:oauth-start')!(validEvent, ref.hubId, 'github')
+    expect(result).toMatchObject({ ok: true, session: { ...ref, deviceId: 'new' } })
+    expect(mainWebContents.send.mock.calls[0]).toEqual([
+      DESKTOP_SERVER_PROFILE_CHANNELS.socketEvent, { id: ticket.id, code: 1006 }
+    ])
+    expect(mainWebContents.send.mock.calls[1][0]).toBe(DESKTOP_SERVER_PROFILE_CHANNELS.changed)
+    expect(command(validEvent, { id: ticket.id, action: 'send', data: '{"type":"ping"}' })).toBe(false)
+    await closed
+    expect(await store.getSessionStatus(ref)).toMatchObject({ hasSession: true, deviceId: 'new' })
+  } finally {
+    vi.restoreAllMocks()
+    for (const peer of server.clients) peer.terminate()
+    server.close()
+  }
 })

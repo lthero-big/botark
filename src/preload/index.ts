@@ -739,6 +739,11 @@ const desktopServerApi: DesktopServerApiSurface = {
 try {
   contextBridge.exposeInMainWorld('electron', bridge)
   contextBridge.exposeInMainWorld('api', desktopServerApi)
+  contextBridge.exposeInMainWorld('desktopHubOAuth', {
+    start: (hubId: string, provider: 'google' | 'github') =>
+      ipcRenderer.invoke('desktop-hub:oauth-start', hubId, provider),
+    cancel: (hubId: string) => ipcRenderer.invoke('desktop-hub:oauth-cancel', hubId)
+  })
 } catch (error) {
   console.error('[preload] failed to expose bridge', error)
 }
