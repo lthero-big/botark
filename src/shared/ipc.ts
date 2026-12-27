@@ -1334,7 +1334,7 @@ export interface HermesApprovalView {
 }
 
 export type HermesMainEvent =
-  | { type: 'accepted'; accountId: string; requestId: string }
+  | { type: 'accepted'; accountId: string; requestId: string; sessionId?: string }
   | {
       type: 'login'
       accountId: string
