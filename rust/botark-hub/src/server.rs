@@ -5,9 +5,9 @@
 use crate::availability::resolve_hub_bot_availability;
 use crate::connectors::{
     fetch_t1_provider_models, get_catalog_entry, invoke_connector_upstream_full,
-    invoke_connector_upstream_multimodal, list_connector_catalog, probe_connector_upstream,
-    sanitize_upstream_error, CloudConnectorTestResult, ConnectorRunChunk, EnrollConnectorInput,
-    FetchProviderModelsInput, UpdateConnectorConfigInput,
+    invoke_connector_upstream_multimodal_with_session, list_connector_catalog,
+    probe_connector_upstream, sanitize_upstream_error, CloudConnectorTestResult, ConnectorRunChunk,
+    EnrollConnectorInput, FetchProviderModelsInput, UpdateConnectorConfigInput,
 };
 use crate::context_governance::{build_bidirectional_contracts_payload, CorrectRoomMemoryInput};
 use crate::crypto::{now_ms, random_hex, safe_equal_str, sha256_hex};
@@ -24,7 +24,8 @@ use crate::models::{
 };
 use crate::security::{
     assert_no_auth_payload_secrets, assert_no_local_credential_upload, assert_no_url_query_token,
-    resolve_allowed_cors_origin, CORS_ALLOWED_HEADERS, CORS_ALLOWED_METHODS,
+    parse_client_capabilities_header, resolve_allowed_cors_origin, CORS_ALLOWED_HEADERS,
+    CORS_ALLOWED_METHODS, CORS_EXPOSED_HEADERS,
 };
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -176,6 +177,22 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/hub/v1/conversations/{conversation_id}/offline-replay",
             post(handle_offline_replay),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/relay/continue",
+            post(handle_continue_conversation_relay),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/export",
+            get(handle_export_conversation),
+        )
+        .route(
+            "/api/hub/v1/prompt-templates",
+            get(handle_list_prompt_templates).post(handle_upsert_prompt_template),
+        )
+        .route(
+            "/api/hub/v1/prompt-templates/{template_id}",
+            patch(handle_update_prompt_template).delete(handle_delete_prompt_template),
         )
         .route("/api/hub/v1/events", get(handle_pull_global_events))
         .route("/api/hub/v1/messages/search", get(handle_global_search_messages))
@@ -423,10 +440,13 @@ async fn security_and_cors_middleware(
 fn attach_cors_headers(mut resp: Response, allowed_origin: Option<&str>) -> Response {
     if let Some(origin) = allowed_origin {
         if let Ok(ov) = HeaderValue::from_str(origin) {
-            resp.headers_mut()
-                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, ov);
-            resp.headers_mut()
-                .insert(header::VARY, HeaderValue::from_static("Origin"));
+            let h = resp.headers_mut();
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, ov);
+            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+            h.insert(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static(CORS_EXPOSED_HEADERS),
+            );
         }
     }
     resp
@@ -535,7 +555,21 @@ async fn handle_health(
         .get("clientVersion")
         .map(String::as_str)
         .or_else(|| header_str(&headers, "x-client-version"));
-    json_ok(StatusCode::OK, state.hub.health_payload(client_ver))
+    let client_caps = parse_client_capabilities_header(header_str(&headers, "x-hub-capabilities"));
+    let mut resp = json_ok(
+        StatusCode::OK,
+        state
+            .hub
+            .health_payload_with_capabilities(client_ver, &client_caps),
+    );
+    if !client_caps.is_empty() {
+        let negotiated = state.hub.negotiate_capabilities(&client_caps);
+        if let Ok(hv) = HeaderValue::from_str(&negotiated.join(",")) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-hub-capabilities"), hv);
+        }
+    }
+    resp
 }
 
 async fn handle_auth_stats(
@@ -1034,6 +1068,8 @@ async fn handle_ws_upgrade(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let client_caps = parse_client_capabilities_header(header_str(&headers, "x-hub-capabilities"));
+
     let upgrade = if let Some(proto) = selected_protocol {
         ws.protocols([proto])
     } else {
@@ -1041,7 +1077,15 @@ async fn handle_ws_upgrade(
     };
 
     Ok(upgrade.on_upgrade(move |socket| {
-        run_ws_connection(state, socket, device, ctx, initial_conv, initial_cursor)
+        run_ws_connection(
+            state,
+            socket,
+            device,
+            ctx,
+            initial_conv,
+            initial_cursor,
+            client_caps,
+        )
     }))
 }
 
@@ -1087,15 +1131,19 @@ async fn run_ws_connection(
     ctx: RequestContext,
     initial_conv: Option<String>,
     initial_cursor: Option<String>,
+    client_caps: Vec<String>,
 ) {
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<WsOutgoingSignal>();
     let (revoke_tx, mut revoke_rx) = tokio::sync::watch::channel(false);
     let ws_id = state.hub.register_ws_session(&device, tx.clone(), revoke_tx);
+    if !client_caps.is_empty() {
+        state.hub.set_ws_session_capabilities(&ws_id, &client_caps);
+    }
 
     let hs = state.hub.handshake_info();
     let (latest_cfg_seq, min_retained_cfg_seq) = state.hub.current_config_seq_info();
-    let ready_frame = json!({
+    let mut ready_obj = json!({
         "type": "ws.ready",
         "hubId": hs.hub_id,
         "protocolVersion": hs.protocol_version,
@@ -1106,8 +1154,11 @@ async fn run_ws_connection(
         "latestConfigSeq": latest_cfg_seq,
         "minRetainedConfigSeq": min_retained_cfg_seq,
         "serverTimeMs": hs.server_time_ms
-    })
-    .to_string();
+    });
+    if !client_caps.is_empty() {
+        ready_obj["negotiatedCapabilities"] = json!(state.hub.negotiate_capabilities(&client_caps));
+    }
+    let ready_frame = ready_obj.to_string();
     let _ = tx.send(WsOutgoingSignal::Text(ready_frame));
 
     if let Some(conv_id) = initial_conv {
@@ -1202,6 +1253,32 @@ async fn run_ws_connection(
                             json!({
                                 "type": "pong",
                                 "hubId": state.hub.config.hub_id,
+                                "serverTimeMs": now_ms()
+                            })
+                            .to_string(),
+                        ));
+                    }
+                    "client.capabilities" => {
+                        let raw_list: String = parsed
+                            .get("capabilities")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .unwrap_or_default();
+                        let parsed_caps = parse_client_capabilities_header(Some(&raw_list));
+                        state.hub.set_ws_session_capabilities(&ws_id, &parsed_caps);
+                        let hs_now = state.hub.handshake_info();
+                        let negotiated = state.hub.negotiate_capabilities(&parsed_caps);
+                        let _ = tx.send(WsOutgoingSignal::Text(
+                            json!({
+                                "type": "capabilities.negotiated",
+                                "hubId": hs_now.hub_id,
+                                "capabilities": hs_now.capabilities,
+                                "negotiatedCapabilities": negotiated,
                                 "serverTimeMs": now_ms()
                             })
                             .to_string(),
@@ -1508,6 +1585,62 @@ async fn handle_create_conversation(
         None
     };
 
+    let max_relay_hops_opt = if kind == "group" {
+        match obj.get("maxRelayHops") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_i64() {
+                Some(n) => Some(n),
+                None => {
+                    return Err(HubError::invalid_input(
+                        "maxRelayHops must be an integer between 1 and 15",
+                    ));
+                }
+            },
+        }
+    } else {
+        None
+    };
+    let max_revisits_opt = if kind == "group" {
+        match obj.get("maxRevisitsPerMember") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_i64() {
+                Some(n) => Some(n),
+                None => {
+                    return Err(HubError::invalid_input(
+                        "maxRevisitsPerMember must be an integer between 1 and 10",
+                    ));
+                }
+            },
+        }
+    } else {
+        None
+    };
+    let allow_relay_return_opt = if kind == "group" {
+        match obj.get("allowRelayReturn") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                return Err(HubError::invalid_input(
+                    "allowRelayReturn must be a boolean",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let coordinator_id_opt = if kind == "group" {
+        match obj.get("coordinatorId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(HubError::invalid_input(
+                    "coordinatorId must be a string",
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let (conv, dup) = state.hub.create_conversation_with_options(
         &ctx,
         obj.get("conversationId").and_then(|v| v.as_str()),
@@ -1522,6 +1655,10 @@ async fn handle_create_conversation(
             .map(String::from),
         group_mode_opt,
         max_turns_opt,
+        coordinator_id_opt,
+        max_relay_hops_opt,
+        max_revisits_opt,
+        allow_relay_return_opt,
         idem.as_deref(),
     )?;
     Ok(json_ok(
@@ -1599,16 +1736,61 @@ async fn handle_patch_conversation(
             }
         },
     };
+    let coordinator_id_opt: Option<Option<&str>> = match obj.get("coordinatorId") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(trimmed))
+            }
+        }
+        Some(_) => return Err(HubError::invalid_input("coordinatorId must be a string or null")),
+    };
+    let max_relay_hops_opt = match obj.get("maxRelayHops") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) => Some(n),
+            None => {
+                return Err(HubError::invalid_input(
+                    "maxRelayHops must be an integer between 1 and 15",
+                ));
+            }
+        },
+    };
+    let max_revisits_opt = match obj.get("maxRevisitsPerMember") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) => Some(n),
+            None => {
+                return Err(HubError::invalid_input(
+                    "maxRevisitsPerMember must be an integer between 1 and 10",
+                ));
+            }
+        },
+    };
+    let allow_relay_return_opt = match obj.get("allowRelayReturn") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(HubError::invalid_input("allowRelayReturn must be a boolean")),
+    };
     let expected_cfg_ver = obj.get("expectedConfigVersion").and_then(|v| v.as_u64());
 
-    if title_opt.is_none()
-        && !reset_title
-        && pinned_opt.is_none()
-        && group_mode_opt.is_none()
-        && max_turns_opt.is_none()
-    {
+    let has_base_patch = title_opt.is_some()
+        || reset_title
+        || pinned_opt.is_some()
+        || group_mode_opt.is_some()
+        || max_turns_opt.is_some();
+    let has_relay_patch = coordinator_id_opt.is_some()
+        || max_relay_hops_opt.is_some()
+        || max_revisits_opt.is_some()
+        || allow_relay_return_opt.is_some();
+
+    if !has_base_patch && !has_relay_patch {
         return Err(HubError::invalid_input(
-            "At least one of title, resetTitleToDefault, pinned, groupMode, or maxTurns is required",
+            "At least one of title, resetTitleToDefault, pinned, groupMode, maxTurns, coordinatorId, maxRelayHops, maxRevisitsPerMember, or allowRelayReturn is required",
         ));
     }
 
@@ -1620,6 +1802,10 @@ async fn handle_patch_conversation(
         pinned_opt,
         group_mode_opt,
         max_turns_opt,
+        coordinator_id_opt,
+        max_relay_hops_opt,
+        max_revisits_opt,
+        allow_relay_return_opt,
         expected_cfg_ver,
         idem.as_deref(),
     )?;
@@ -3383,6 +3569,51 @@ async fn handle_connector_run(
         }
     }
 
+    let relay_meta: Option<crate::relay_caps::RelayRunMetaInput> = match obj.get("relayMeta") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value::<crate::relay_caps::RelayRunMetaInput>(v.clone())
+                .map_err(|_| HubError::invalid_input("Invalid relayMeta payload"))?,
+        ),
+    };
+
+    // RHEA-698: Server-authoritative autonomous group-chat relay loop-prevention gate.
+    // Atomic reservation under write lock BEFORE spawning upstream execution prevents
+    // forged exemptions, `isolatedRun` bypasses, replays, and concurrent bursts from
+    // ever exceeding thresholds (since every run writes back a bot message to the room).
+    let mut relay_guard = match state.hub.reserve_group_relay_turn(
+        &ctx,
+        conversation_id,
+        &request_id,
+        &bot_route_key,
+        trigger_message_id,
+        reply_to_message_id,
+        relay_meta.as_ref(),
+    )? {
+        crate::relay_caps::RelayReservationOutcome::NotApplicable => None,
+        crate::relay_caps::RelayReservationOutcome::Reserved(_) => Some(RelayReservationGuard {
+            hub: state.hub.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            conversation_id: conversation_id.to_string(),
+            request_id: request_id.clone(),
+            disarmed: false,
+        }),
+        crate::relay_caps::RelayReservationOutcome::Paused { pause, .. } => {
+            return Err(HubError::with_details(
+                "RELAY_PAUSED",
+                format!(
+                    "Autonomous group relay paused by server cap ({})",
+                    pause.reason
+                ),
+                StatusCode::CONFLICT,
+                json!({
+                    "conversationId": conversation_id,
+                    "pause": pause
+                }),
+            ));
+        }
+    };
+
     let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
     let invoke_provider = view.provider_id.clone();
     let invoke_cfg = cfg.clone();
@@ -3391,8 +3622,37 @@ async fn handle_connector_run(
     let invoke_history = history_pairs.clone();
     let invoke_attachments = run_attachments.clone();
     let allow_loopback = state.hub.config.allow_loopback_connectors;
+    let scoped_provider_session_id = if !isolated_run && invoke_provider == "hermes" {
+        state.hub.get_scoped_provider_session_id(
+            &ctx,
+            conversation_id,
+            &view.connector_id,
+            &bot_route_key,
+        )?
+    } else {
+        None
+    };
+    let early_session_cb: Option<Box<dyn FnMut(&str) + Send>> =
+        if !isolated_run && invoke_provider == "hermes" {
+            let hub_clone = state.hub.clone();
+            let ctx_clone = ctx.clone();
+            let conv_clone = conversation_id.to_string();
+            let conn_clone = view.connector_id.clone();
+            let route_clone = bot_route_key.clone();
+            Some(Box::new(move |sid: &str| {
+                let _ = hub_clone.persist_provider_session_id_early(
+                    &ctx_clone,
+                    &conv_clone,
+                    &conn_clone,
+                    &route_clone,
+                    sid,
+                );
+            }))
+        } else {
+            None
+        };
     let join_handle = tokio::spawn(async move {
-        invoke_connector_upstream_multimodal(
+        invoke_connector_upstream_multimodal_with_session(
             &invoke_provider,
             &invoke_cfg,
             &invoke_secret,
@@ -3400,6 +3660,8 @@ async fn handle_connector_run(
             &invoke_history,
             &invoke_attachments,
             isolated_run,
+            scoped_provider_session_id.as_deref(),
+            early_session_cb,
             allow_loopback,
             30_000,
         )
@@ -3640,10 +3902,34 @@ async fn handle_connector_run(
         None,
         &bot_author,
     )?;
+    if let Some(ref mut guard) = relay_guard {
+        guard.disarmed = true;
+        let _ = state.hub.complete_group_relay_turn(
+            &ctx.tenant_id,
+            conversation_id,
+            &request_id,
+            &msg.message_id,
+            &final_text,
+        );
+    }
     state
         .hub
         .context_governance
         .mark_bot_reply_message(&msg.message_id);
+
+    // Ensure final Hermes session ID is bound to the real authorization scope even if
+    // it arrived only in the final non-streaming JSON body.
+    if !isolated_run && view.provider_id == "hermes" {
+        if let Some(ref psid) = outcome.provider_session_id {
+            let _ = state.hub.persist_provider_session_id_early(
+                &ctx,
+                conversation_id,
+                &view.connector_id,
+                &bot_route_key,
+                psid,
+            );
+        }
+    }
 
     // Commit per-Bot incremental cursor ONLY after verified delivery success!
     let context_metrics = if let Some(ref pkg) = compiled_turn {
@@ -3651,7 +3937,7 @@ async fn handle_connector_run(
             &state.hub,
             &ctx,
             pkg,
-            None,
+            outcome.provider_session_id.as_deref(),
         )?;
         Some(json!({
             "modeUsed": pkg.report.mode_used,
@@ -4782,6 +5068,197 @@ async fn handle_reopen_collab_thread(
             "ok": true,
             "thread": thread,
             "changed": changed
+        }),
+    ))
+}
+
+struct RelayReservationGuard {
+    hub: Arc<HubEngine>,
+    tenant_id: String,
+    conversation_id: String,
+    request_id: String,
+    disarmed: bool,
+}
+
+impl Drop for RelayReservationGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.hub.release_group_relay_reservation(
+                &self.tenant_id,
+                &self.conversation_id,
+                &self.request_id,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RHEA-698 Handlers: Relay Continue, Prompt Templates Sync & Whitelisted Export
+// ---------------------------------------------------------------------------
+
+async fn handle_continue_conversation_relay(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let relay_state = state
+        .hub
+        .continue_conversation_relay(&ctx, &conversation_id)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "conversationId": conversation_id,
+            "relayState": relay_state
+        }),
+    ))
+}
+
+async fn handle_export_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let format = crate::export::ExportFormat::parse(q.get("format").map(String::as_str))?;
+    let rendered = state
+        .hub
+        .export_conversation(&ctx, &conversation_id, format)?;
+    let mut resp = (StatusCode::OK, rendered.body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(rendered.content_type),
+    );
+    if let Ok(cd) = HeaderValue::from_str(&rendered.content_disposition) {
+        h.insert(header::CONTENT_DISPOSITION, cd);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        HeaderName::from_static("x-export-truncated"),
+        HeaderValue::from_static(if rendered.truncated { "true" } else { "false" }),
+    );
+    h.insert(
+        HeaderName::from_static("x-export-limit-bytes"),
+        HeaderValue::from_static("2097152"),
+    );
+    Ok(resp)
+}
+
+async fn handle_list_prompt_templates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let (templates, seeded, config_seq) = state.hub.list_prompt_templates(&ctx)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "seeded": seeded,
+            "templates": templates,
+            "configSeq": config_seq
+        }),
+    ))
+}
+
+async fn handle_upsert_prompt_template(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let (template, templates, created, config_seq) =
+        state.hub.upsert_prompt_template(&ctx, &obj)?;
+    Ok(json_ok(
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        json!({
+            "ok": true,
+            "template": template,
+            "templates": templates,
+            "seeded": true,
+            "configSeq": config_seq
+        }),
+    ))
+}
+
+async fn handle_update_prompt_template(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(template_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let (template, templates, config_seq) =
+        state.hub.update_prompt_template(&ctx, &template_id, &obj)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "template": template,
+            "templates": templates,
+            "seeded": true,
+            "configSeq": config_seq
+        }),
+    ))
+}
+
+async fn handle_delete_prompt_template(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(template_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let (templates, config_seq) = state.hub.delete_prompt_template(&ctx, &template_id)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "deleted": true,
+            "templateId": template_id,
+            "templates": templates,
+            "seeded": true,
+            "configSeq": config_seq
         }),
     ))
 }

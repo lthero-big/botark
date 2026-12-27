@@ -52,6 +52,15 @@ export type {
 
 export const WEB_HUB_CLIENT_VERSION = '0.27.0'
 
+export const WEB_HUB_CAPABILITIES = [
+  'workspace-contacts/1',
+  'collab-runs-v1',
+  'prompt-templates-v1',
+  'export-v1',
+  'relay-caps-v1',
+  'capability-negotiation-v1'
+] as const
+
 export interface HubHealthCompatibility {
   readonly compatible: boolean
   readonly upgradeRequired: boolean
@@ -74,6 +83,7 @@ export interface HubHealthProbeResult {
   readonly protocolVersion: string
   readonly minClientVersion: string
   readonly capabilities: readonly string[]
+  readonly negotiatedCapabilities?: readonly string[]
   readonly serverTimeMs: number
   readonly clockOffsetMs: number
   readonly latencyMs: number
@@ -232,6 +242,28 @@ export interface HubParticipantView {
   readonly leftAtMs?: number
 }
 
+export interface HubRoomRelayPauseInfo {
+  readonly reason: 'max-relay-hops' | 'max-revisits' | 'relay-return' | string
+  readonly limit?: number
+  readonly hops: number
+  readonly memberTurns: Readonly<Record<string, number>>
+  readonly blockedBotIds: readonly string[]
+  readonly speakerBotId?: string
+  readonly invokedByBotId?: string
+  readonly pausedAtMs: number
+}
+
+export interface HubRoomRelayState {
+  readonly chainId: string
+  readonly hops: number
+  readonly memberTurns: Readonly<Record<string, number>>
+  readonly paused?: HubRoomRelayPauseInfo | null
+  readonly maxRelayHops: number
+  readonly maxRevisitsPerMember: number
+  readonly allowRelayReturn: boolean
+  readonly coordinatorId?: string | null
+}
+
 export interface HubConversationView {
   readonly tenantId: string
   readonly accountId: string
@@ -248,6 +280,10 @@ export interface HubConversationView {
   readonly pinned?: boolean
   readonly groupMode?: 'auto' | 'manual'
   readonly maxTurns?: number
+  readonly coordinatorId?: string
+  readonly maxRelayHops?: number
+  readonly maxRevisitsPerMember?: number
+  readonly allowRelayReturn?: boolean
   readonly participants: readonly HubParticipantView[]
 }
 
@@ -387,6 +423,7 @@ export interface HubConversationSnapshot {
     readonly unreadMentionCount: number
     readonly updatedAtMs: number
   }
+  readonly relayState?: HubRoomRelayState | null
 }
 
 export interface HubProjectedEvent {
@@ -721,7 +758,8 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
     {
       method: 'GET',
       headers: {
-        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        'X-Hub-Capabilities': WEB_HUB_CAPABILITIES.join(',')
       }
     }
   )
@@ -767,6 +805,10 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
         ? raw['builtAt'].trim()
         : undefined
 
+  const negotiatedCapabilities = Array.isArray(raw['negotiatedCapabilities'])
+    ? (raw['negotiatedCapabilities'] as unknown[]).filter((v): v is string => typeof v === 'string')
+    : undefined
+
   return {
     endpointUrl: normalized.endpointUrl,
     wsUrl,
@@ -778,6 +820,7 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
     protocolVersion: handshake.protocolVersion,
     minClientVersion: handshake.minClientVersion,
     capabilities: handshake.capabilities ?? [],
+    ...(negotiatedCapabilities ? { negotiatedCapabilities } : {}),
     serverTimeMs,
     clockOffsetMs,
     latencyMs,
@@ -2010,6 +2053,7 @@ export async function fetchHubConfigEvents(
 export interface LiveHubWsHandle {
   readonly subscribe: (conversationId: string, afterCursor?: string) => void
   readonly syncConfig: (afterConfigSeq: number) => void
+  readonly advertiseCapabilities: (capabilities: readonly string[]) => void
   readonly sendMessage: (input: {
     readonly conversationId: string
     readonly text: string
@@ -2126,6 +2170,11 @@ export function connectHubWebSocket(options: {
       sendJson({
         type: 'config.sync',
         afterConfigSeq: Math.max(0, afterConfigSeq)
+      }),
+    advertiseCapabilities: (capabilities) =>
+      sendJson({
+        type: 'client.capabilities',
+        capabilities: [...capabilities]
       }),
     sendMessage: (input) =>
       sendJson({
@@ -2635,6 +2684,16 @@ export async function executeHubConnectorRun(
     readonly isolatedRun?: boolean
     readonly topicKey?: string
     readonly topicLabel?: string
+    readonly relayMeta?: {
+      readonly isRelay?: boolean
+      readonly parentRequestId?: string
+      readonly parentMessageId?: string
+      readonly speakerBotId?: string
+      readonly speakerDepth?: number
+      readonly invokedByBotId?: string
+      readonly isCoordinatorReport?: boolean
+      readonly isToolContinuation?: boolean
+    }
   }
 ): Promise<HubConnectorRunResult> {
   const normalized = normalizeServerUrl(auth.endpointUrl)
@@ -2694,5 +2753,220 @@ export async function deleteHubCloudConnector(
   return {
     revoked: res['revoked'] === true,
     connector: parseConnectorView(res)
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* RHEA-698: Relay Continue, Prompt Templates Sync & Server Whitelisted Export */
+/* -------------------------------------------------------------------------- */
+
+export async function continueHubConversationRelay(
+  auth: HubAuthParams,
+  conversationId: string
+): Promise<{ ok: boolean; conversationId: string; relayState: HubRoomRelayState }> {
+  return requestJson(
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/relay/continue`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        'X-Hub-Capabilities': WEB_HUB_CAPABILITIES.join(','),
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({})
+    }
+  )
+}
+
+export interface HubPromptTemplatesResponse {
+  readonly ok: boolean
+  readonly seeded: boolean
+  readonly templates: readonly {
+    readonly id: string
+    readonly title: string
+    readonly description?: string
+    readonly body: string
+    readonly trigger?: string
+    readonly category?: string
+    readonly pinned?: boolean
+    readonly usageCount?: number
+    readonly builtIn?: boolean
+    readonly createdAt: number
+    readonly updatedAt: number
+  }[]
+  readonly configSeq: number
+}
+
+export async function fetchHubPromptTemplates(
+  auth: HubAuthParams
+): Promise<HubPromptTemplatesResponse> {
+  return requestJson<HubPromptTemplatesResponse>(
+    `${auth.endpointUrl}/api/hub/v1/prompt-templates`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        'X-Hub-Capabilities': WEB_HUB_CAPABILITIES.join(',')
+      }
+    }
+  )
+}
+
+export async function upsertHubPromptTemplate(
+  auth: HubAuthParams,
+  payload: {
+    readonly id?: string
+    readonly title: string
+    readonly body: string
+    readonly description?: string
+    readonly trigger?: string
+    readonly category?: string
+    readonly pinned?: boolean
+    readonly builtIn?: boolean
+    readonly usageCount?: number
+  }
+): Promise<HubPromptTemplatesResponse & { readonly template: HubPromptTemplatesResponse['templates'][number] }> {
+  return requestJson(
+    `${auth.endpointUrl}/api/hub/v1/prompt-templates`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        'X-Hub-Capabilities': WEB_HUB_CAPABILITIES.join(','),
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify(payload)
+    }
+  )
+}
+
+export async function updateHubPromptTemplate(
+  auth: HubAuthParams,
+  templateId: string,
+  patch: {
+    readonly title?: string
+    readonly body?: string
+    readonly description?: string | null
+    readonly trigger?: string | null
+    readonly category?: string | null
+    readonly pinned?: boolean
+    readonly recordUse?: boolean
+  }
+): Promise<HubPromptTemplatesResponse & { readonly template: HubPromptTemplatesResponse['templates'][number] }> {
+  return requestJson(
+    `${auth.endpointUrl}/api/hub/v1/prompt-templates/${encodeURIComponent(templateId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        'X-Hub-Capabilities': WEB_HUB_CAPABILITIES.join(','),
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify(patch)
+    }
+  )
+}
+
+export async function deleteHubPromptTemplate(
+  auth: HubAuthParams,
+  templateId: string
+): Promise<HubPromptTemplatesResponse & { readonly deleted: boolean; readonly templateId: string }> {
+  return requestJson(
+    `${auth.endpointUrl}/api/hub/v1/prompt-templates/${encodeURIComponent(templateId)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        'X-Hub-Capabilities': WEB_HUB_CAPABILITIES.join(','),
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      }
+    }
+  )
+}
+
+export interface HubConversationExportResult {
+  readonly content: string
+  readonly filename: string
+  readonly contentType: string
+  readonly truncated: boolean
+  readonly limitBytes: number
+}
+
+function parseContentDispositionFilename(headerValue: string | null, fallbackExt: 'md' | 'json'): string {
+  if (headerValue) {
+    const starMatch = /filename\*=UTF-8''([^;\s]+)/i.exec(headerValue)
+    if (starMatch?.[1]) {
+      try {
+        const decoded = decodeURIComponent(starMatch[1]).replace(/[\r\n/\\]+/g, '-')
+        if (decoded.trim()) return decoded.trim()
+      } catch {
+        /* fall through to ASCII filename */
+      }
+    }
+    const plainMatch = /filename="([^"]+)"/i.exec(headerValue)
+    if (plainMatch?.[1]?.trim()) {
+      return plainMatch[1].trim().replace(/[\r\n/\\]+/g, '-')
+    }
+  }
+  return `conversation.${fallbackExt}`
+}
+
+export async function exportHubConversation(
+  auth: HubAuthParams,
+  conversationId: string,
+  format: 'md' | 'json'
+): Promise<HubConversationExportResult> {
+  let response: Response
+  try {
+    response = await fetch(
+      `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/export?format=${format}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${auth.accessToken}`,
+          'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+          'X-Hub-Capabilities': WEB_HUB_CAPABILITIES.join(',')
+        }
+      }
+    )
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'Network error'
+    throw new HubClientError(0, 'NETWORK_ERROR', rawMsg)
+  }
+  const text = await response.text()
+  if (!response.ok) {
+    let code = 'HTTP_ERROR'
+    let message = response.statusText || `HTTP ${response.status}`
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>
+      if (typeof parsed['code'] === 'string') code = parsed['code']
+      if (typeof parsed['message'] === 'string') message = parsed['message']
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new HubClientError(response.status, code, message)
+  }
+  const filename = parseContentDispositionFilename(
+    response.headers.get('content-disposition'),
+    format
+  )
+  const truncated = response.headers.get('x-export-truncated') === 'true'
+  const limitBytes = Number(response.headers.get('x-export-limit-bytes')) || 2 * 1024 * 1024
+  return {
+    content: text,
+    filename,
+    contentType:
+      response.headers.get('content-type') ||
+      (format === 'json' ? 'application/json; charset=utf-8' : 'text/markdown; charset=utf-8'),
+    truncated,
+    limitBytes
   }
 }

@@ -23,7 +23,40 @@ pub const REPLAY_WINDOW_WIDTH: u64 = 64;
 pub const DEFAULT_HTTP_REPLAY_SKEW_MS: i64 = 60_000;
 pub const CORS_ALLOWED_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
 pub const CORS_ALLOWED_HEADERS: &str =
-    "Content-Type, Authorization, X-Hub-Timestamp, X-Hub-Nonce, Idempotency-Key, X-Client-Version, X-Hub-Ws-Ticket, X-Hub-Client-Seq";
+    "Content-Type, Authorization, X-Hub-Timestamp, X-Hub-Nonce, Idempotency-Key, X-Client-Version, X-Hub-Ws-Ticket, X-Hub-Client-Seq, X-Hub-Capabilities";
+pub const CORS_EXPOSED_HEADERS: &str =
+    "Content-Disposition, X-Export-Truncated, X-Export-Limit-Bytes, X-Hub-Capabilities";
+
+pub const MAX_CLIENT_CAPABILITY_TOKENS: usize = 32;
+pub const MAX_CLIENT_CAPABILITY_TOKEN_LEN: usize = 64;
+
+/// Parses optional `X-Hub-Capabilities` header into a bounded, deduplicated list of safe
+/// lowercase ASCII capability tokens. Advisory feature discovery ONLY — NEVER authorization.
+pub fn parse_client_capabilities_header(raw: Option<&str>) -> Vec<String> {
+    let Some(header_val) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for piece in header_val.split(',') {
+        if out.len() >= MAX_CLIENT_CAPABILITY_TOKENS {
+            break;
+        }
+        let tok = piece.trim().to_ascii_lowercase();
+        if tok.is_empty() || tok.len() > MAX_CLIENT_CAPABILITY_TOKEN_LEN {
+            continue;
+        }
+        if !tok
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == &tok) {
+            out.push(tok);
+        }
+    }
+    out
+}
 
 const FORBIDDEN_URL_TOKEN_PARAMS: &[&str] = &[
     "token",

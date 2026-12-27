@@ -243,13 +243,57 @@ function desktopBridge() {
   return getBridge()?.promptTemplates
 }
 
+/**
+ * Optional Rust Hub sync adapter registered while a Hub session is active.
+ * When present, Rust Hub is the authoritative source of truth for prompt templates
+ * (scoped to the authenticated account, secret-checked, AES-256-GCM persisted, and
+ * cross-device synced via `configSeq` / `config.sync`). Without a Hub adapter,
+ * desktop bridge or localStorage behavior is preserved unchanged.
+ */
+export interface PromptTemplatesHubAdapter {
+  readonly scopeKey: string
+  readonly list: () => Promise<PromptTemplatesStateView>
+  readonly upsert: (
+    draft: Draft & { id?: string; pinned?: boolean; builtIn?: boolean; usageCount?: number }
+  ) => Promise<PromptTemplatesStateView>
+  readonly update: (
+    id: string,
+    patch: Partial<Draft> & { pinned?: boolean; recordUse?: boolean }
+  ) => Promise<PromptTemplatesStateView>
+  readonly remove: (id: string) => Promise<PromptTemplatesStateView>
+}
+
+let activeHubPromptAdapter: PromptTemplatesHubAdapter | null = null
+
+export function setPromptTemplatesHubAdapter(adapter: PromptTemplatesHubAdapter | null): void {
+  const wasHubBound = activeHubPromptAdapter !== null
+  const scopeChanged =
+    adapter !== null &&
+    activeHubPromptAdapter !== null &&
+    adapter.scopeKey !== activeHubPromptAdapter.scopeKey
+  activeHubPromptAdapter = adapter
+  // Security invariant (P1 #6): When detaching from a Hub session (logout/disconnect/revocation)
+  // or switching accounts, purge Hub-synced templates from in-memory store immediately.
+  if ((wasHubBound && adapter === null) || scopeChanged) {
+    usePromptStore.setState({
+      templates: starterPromptTemplates(),
+      hydrated: adapter === null
+    })
+  }
+}
+
+export function getPromptTemplatesHubAdapter(): PromptTemplatesHubAdapter | null {
+  return activeHubPromptAdapter
+}
+
 interface PromptState {
   templates: PromptTemplate[]
   libraryOpen: boolean
-  /** True once the desktop main-process store has hydrated (always true without a desktop bridge). */
+  /** True once the desktop main-process or Hub store has hydrated (always true without a remote store). */
   hydrated: boolean
   setLibraryOpen: (open: boolean) => void
   applyState: (view: PromptTemplatesStateView) => void
+  refreshFromHub: () => Promise<boolean>
   save: (draft: Draft, id?: string) => void | Promise<void>
   remove: (id: string) => void | Promise<void>
   togglePin: (id: string) => void
@@ -298,6 +342,22 @@ export const usePromptStore = create<PromptState>()(
           if (!safe) return
           set({ templates: safe.templates, hydrated: true })
         },
+        refreshFromHub: async () => {
+          const hub = activeHubPromptAdapter
+          if (!hub) return false
+          try {
+            const view = await hub.list()
+            if (activeHubPromptAdapter?.scopeKey !== hub.scopeKey) return false
+            if (!view.seeded && view.templates.length === 0) {
+              set({ templates: starterPromptTemplates(), hydrated: true })
+            } else {
+              get().applyState(view)
+            }
+            return true
+          } catch {
+            return false
+          }
+        },
         save: (draft, id) => {
           const cleaned = cleanDraft(draft)
           const previous = get().templates
@@ -308,6 +368,7 @@ export const usePromptStore = create<PromptState>()(
             throw new Error(`Maximum of ${PROMPT_TEMPLATE_MAX_COUNT} templates reached`)
           }
           const now = Date.now()
+          const hub = activeHubPromptAdapter
           if (id) {
             set({
               templates: previous.map((t) =>
@@ -324,6 +385,19 @@ export const usePromptStore = create<PromptState>()(
                   : t
               )
             })
+            if (hub) {
+              return hub
+                .upsert({ id, ...cleaned })
+                .then((view) => {
+                  if (activeHubPromptAdapter?.scopeKey === hub.scopeKey) {
+                    get().applyState(view)
+                  }
+                })
+                .catch((error: unknown) => {
+                  set({ templates: previous })
+                  throw error
+                })
+            }
             return sync({ op: 'update', id, draft: cleaned }, previous)
           }
           const created: PromptTemplate = {
@@ -335,23 +409,76 @@ export const usePromptStore = create<PromptState>()(
             updatedAt: now
           }
           set({ templates: [...previous, created] })
+          if (hub) {
+            return hub
+              .upsert({ id: created.id, ...cleaned })
+              .then((view) => {
+                if (activeHubPromptAdapter?.scopeKey === hub.scopeKey) {
+                  get().applyState(view)
+                }
+              })
+              .catch((error: unknown) => {
+                set({ templates: previous })
+                throw error
+              })
+          }
           return sync({ op: 'create', draft: cleaned }, previous)
         },
         remove: (id) => {
           const previous = get().templates
           set({ templates: previous.filter((t) => t.id !== id) })
+          const hub = activeHubPromptAdapter
+          if (hub) {
+            return hub
+              .remove(id)
+              .then((view) => {
+                if (activeHubPromptAdapter?.scopeKey === hub.scopeKey) {
+                  get().applyState(view)
+                }
+              })
+              .catch((error: unknown) => {
+                set({ templates: previous })
+                throw error
+              })
+          }
           return sync({ op: 'delete', id }, previous)
         },
         togglePin: (id) => {
+          const current = get().templates.find((t) => t.id === id)
+          const nextPinned = !current?.pinned
           set((s) => ({
-            templates: s.templates.map((t) => (t.id === id ? { ...t, pinned: !t.pinned, updatedAt: Date.now() } : t))
+            templates: s.templates.map((t) => (t.id === id ? { ...t, pinned: nextPinned, updatedAt: Date.now() } : t))
           }))
+          const hub = activeHubPromptAdapter
+          if (hub) {
+            void hub
+              .update(id, { pinned: nextPinned })
+              .then((view) => {
+                if (activeHubPromptAdapter?.scopeKey === hub.scopeKey) {
+                  get().applyState(view)
+                }
+              })
+              .catch(() => undefined)
+            return
+          }
           syncQuietly({ op: 'togglePin', id })
         },
         recordUse: (id) => {
           set((s) => ({
             templates: s.templates.map((t) => (t.id === id ? { ...t, usageCount: (t.usageCount ?? 0) + 1 } : t))
           }))
+          const hub = activeHubPromptAdapter
+          if (hub) {
+            void hub
+              .update(id, { recordUse: true })
+              .then((view) => {
+                if (activeHubPromptAdapter?.scopeKey === hub.scopeKey) {
+                  get().applyState(view)
+                }
+              })
+              .catch(() => undefined)
+            return
+          }
           syncQuietly({ op: 'recordUse', id })
         },
         importJson: (json) => {
@@ -368,16 +495,32 @@ export const usePromptStore = create<PromptState>()(
             })
           if (additions.length) {
             set({ templates: [...existing, ...additions] })
-            syncQuietly({
-              op: 'import',
-              templates: additions.map(({ title, body, description, trigger, category }) => ({
-                title,
-                body,
-                ...(description ? { description } : {}),
-                ...(trigger ? { trigger } : {}),
-                ...(category ? { category } : {})
-              }))
-            })
+            const hub = activeHubPromptAdapter
+            if (hub) {
+              void Promise.allSettled(
+                additions.map((t) =>
+                  hub.upsert({
+                    id: t.id,
+                    title: t.title,
+                    body: t.body,
+                    ...(t.description ? { description: t.description } : {}),
+                    ...(t.trigger ? { trigger: t.trigger } : {}),
+                    ...(t.category ? { category: t.category } : {})
+                  })
+                )
+              ).then(() => get().refreshFromHub())
+            } else {
+              syncQuietly({
+                op: 'import',
+                templates: additions.map(({ title, body, description, trigger, category }) => ({
+                  title,
+                  body,
+                  ...(description ? { description } : {}),
+                  ...(trigger ? { trigger } : {}),
+                  ...(category ? { category } : {})
+                }))
+              })
+            }
           }
           return additions.length
         },
@@ -390,6 +533,23 @@ export const usePromptStore = create<PromptState>()(
             .map((t) => ({ ...t, trigger: availableTrigger(t.trigger!, used) }))
           const next = [...restored, ...custom]
           set({ templates: next })
+          const hub = activeHubPromptAdapter
+          if (hub) {
+            void Promise.allSettled(
+              restored.map((t) =>
+                hub.upsert({
+                  id: t.id,
+                  title: t.title,
+                  body: t.body,
+                  ...(t.description ? { description: t.description } : {}),
+                  ...(t.trigger ? { trigger: t.trigger } : {}),
+                  ...(t.category ? { category: t.category } : {}),
+                  builtIn: true
+                })
+              )
+            ).then(() => get().refreshFromHub())
+            return
+          }
           syncQuietly({ op: 'replaceAll', templates: next })
         },
         wipeAll: async () => {
@@ -410,8 +570,8 @@ export const usePromptStore = create<PromptState>()(
       partialize: ({ templates }) => ({ templates }),
       storage: createJSONStorage(() => ({
         getItem(key) {
-          // When the desktop bridge owns persistence, the main-process 0600 file is the source of truth.
-          if (desktopBridge()) return null
+          // When desktop bridge OR Rust Hub owns persistence, never read/leak Hub templates via localStorage.
+          if (desktopBridge() || activeHubPromptAdapter) return null
           try {
             return localStorage.getItem(key)
           } catch {
@@ -419,7 +579,7 @@ export const usePromptStore = create<PromptState>()(
           }
         },
         setItem(key, value) {
-          if (desktopBridge()) return
+          if (desktopBridge() || activeHubPromptAdapter) return
           try {
             localStorage.setItem(key, value)
           } catch {
@@ -435,7 +595,7 @@ export const usePromptStore = create<PromptState>()(
         }
       })),
       merge: (saved, state) => {
-        if (desktopBridge()) return state
+        if (desktopBridge() || activeHubPromptAdapter) return state
         if (!saved || typeof saved !== 'object' || !('templates' in saved)) return state
         const list = (saved as { templates: unknown }).templates
         if (!Array.isArray(list)) return state

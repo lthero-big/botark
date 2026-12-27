@@ -126,6 +126,11 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "connector.revoked",
     "conversation.updated",
     "conversation.deleted",
+    "conversation.relay_paused",
+    "conversation.relay_resumed",
+    "conversation.exported",
+    "prompt_template.updated",
+    "prompt_template.deleted",
     "friends.updated",
     "bot_group.updated",
     "message.deleted",
@@ -173,6 +178,10 @@ const ALLOWED_AUDIT_REASONS: &[&str] = &[
     "FRIEND_RELATIONSHIP_ISOLATED",
     "DELEGATION_GUARD_BLOCKED",
     "CONCURRENCY_LIMIT_EXCEEDED",
+    "RELAY_PAUSED",
+    "RELAY_REPLAY_REJECTED",
+    "RELAY_CHAIN_MISMATCH",
+    "EXPORT_TRUNCATED",
 ];
 
 pub const COLLAB_RUN_WS_ALLOWLIST_KEYS: &[&str] = &[
@@ -267,6 +276,7 @@ pub struct ActiveWsSession {
     pub owner_id: String,
     pub device_id: String,
     pub subscribed_conversations: HashSet<String>,
+    pub client_capabilities: HashSet<String>,
     pub tx: mpsc::UnboundedSender<WsOutgoingSignal>,
     pub revoke_tx: watch::Sender<bool>,
 }
@@ -507,7 +517,14 @@ impl HubEngine {
             min_client_version: DEFAULT_MIN_CLIENT_VERSION.to_string(),
             recommended_client_version: Some(DEFAULT_HUB_VERSION.to_string()),
             read_only_degraded_supported: true,
-            capabilities: vec!["workspace-contacts/1".to_string()],
+            capabilities: vec![
+                "workspace-contacts/1".to_string(),
+                "collab-runs-v1".to_string(),
+                "prompt-templates-v1".to_string(),
+                "export-v1".to_string(),
+                "relay-caps-v1".to_string(),
+                "capability-negotiation-v1".to_string(),
+            ],
             supported_transports: vec![
                 "http".to_string(),
                 "ws".to_string(),
@@ -549,7 +566,23 @@ impl HubEngine {
         }
     }
 
+    pub fn negotiate_capabilities(&self, client_caps: &[String]) -> Vec<String> {
+        let server_caps = self.handshake_info().capabilities;
+        server_caps
+            .into_iter()
+            .filter(|sc| client_caps.iter().any(|cc| cc == sc))
+            .collect()
+    }
+
     pub fn health_payload(&self, client_version: Option<&str>) -> Value {
+        self.health_payload_with_capabilities(client_version, &[])
+    }
+
+    pub fn health_payload_with_capabilities(
+        &self,
+        client_version: Option<&str>,
+        client_caps: &[String],
+    ) -> Value {
         let hs = self.handshake_info();
         let web_mounted = self.web_dist_mounted();
         let web_build = if web_mounted {
@@ -643,6 +676,9 @@ impl HubEngine {
         });
         if let Some(comp) = compatibility {
             payload["compatibility"] = comp;
+        }
+        if !client_caps.is_empty() {
+            payload["negotiatedCapabilities"] = json!(self.negotiate_capabilities(client_caps));
         }
         payload
     }
@@ -2449,6 +2485,7 @@ impl HubEngine {
                 owner_id: device.owner_id.clone(),
                 device_id: device.device_id.clone(),
                 subscribed_conversations: HashSet::new(),
+                client_capabilities: HashSet::new(),
                 tx,
                 revoke_tx,
             },
@@ -3010,7 +3047,34 @@ impl HubEngine {
         }
 
         let allow_keys: &[&str] = match event.event_type.as_str() {
-            "conversation.created" => &["kind", "title", "participantIds", "groupMode", "maxTurns"],
+            "conversation.created" => &[
+                "kind",
+                "title",
+                "participantIds",
+                "groupMode",
+                "maxTurns",
+                "coordinatorId",
+                "maxRelayHops",
+                "maxRevisitsPerMember",
+                "allowRelayReturn",
+            ],
+            "conversation.relay_paused" => &[
+                "conversationId",
+                "reason",
+                "limit",
+                "hops",
+                "memberTurns",
+                "blockedBotIds",
+                "speakerBotId",
+                "invokedByBotId",
+                "pausedAtMs",
+            ],
+            "conversation.relay_resumed" => &[
+                "conversationId",
+                "chainId",
+                "hops",
+                "resumedAtMs",
+            ],
             "participant.added" => &["participant"],
             "participant.updated" => &["participantId", "patch"],
             "participant.removed" => &["participantId"],
@@ -3243,6 +3307,10 @@ impl HubEngine {
             parent_message_id,
             None,
             None,
+            None,
+            None,
+            None,
+            None,
             idempotency_key,
         )
     }
@@ -3259,6 +3327,10 @@ impl HubEngine {
         parent_message_id: Option<String>,
         group_mode_opt: Option<&str>,
         max_turns_opt: Option<i64>,
+        coordinator_id_opt: Option<&str>,
+        max_relay_hops_opt: Option<i64>,
+        max_revisits_opt: Option<i64>,
+        allow_relay_return_opt: Option<bool>,
         idempotency_key: Option<&str>,
     ) -> HubResult<(HubConversation, bool)> {
         if !matches!(kind, "dm" | "group" | "thread" | "delegation") {
@@ -3275,7 +3347,13 @@ impl HubEngine {
         }
         assert_no_secrets(clean_title, None)?;
 
-        let (normalized_group_mode, normalized_max_turns) = if kind == "group" {
+        let (
+            normalized_group_mode,
+            normalized_max_turns,
+            normalized_max_relay_hops,
+            normalized_max_revisits,
+            normalized_allow_relay_return,
+        ) = if kind == "group" {
             let mode = match group_mode_opt {
                 Some("auto") | None => "auto".to_string(),
                 Some("manual") => "manual".to_string(),
@@ -3294,9 +3372,21 @@ impl HubEngine {
                     ));
                 }
             };
-            (Some(mode), Some(turns))
+            let hops = crate::relay_caps::validate_max_relay_hops(max_relay_hops_opt)?
+                .unwrap_or(crate::relay_caps::DEFAULT_MAX_RELAY_HOPS);
+            let revisits = crate::relay_caps::validate_max_revisits_per_member(max_revisits_opt)?
+                .unwrap_or(crate::relay_caps::DEFAULT_MAX_REVISITS_PER_MEMBER);
+            let allow_ret =
+                allow_relay_return_opt.unwrap_or(crate::relay_caps::DEFAULT_ALLOW_RELAY_RETURN);
+            (
+                Some(mode),
+                Some(turns),
+                Some(hops),
+                Some(revisits),
+                Some(allow_ret),
+            )
         } else {
-            (None, None)
+            (None, None, None, None, None)
         };
 
         let ledger_key = match idempotency_key {
@@ -3317,7 +3407,11 @@ impl HubEngine {
                 "title": clean_title,
                 "participants": participants_raw,
                 "groupMode": normalized_group_mode,
-                "maxTurns": normalized_max_turns
+                "maxTurns": normalized_max_turns,
+                "coordinatorId": coordinator_id_opt.map(str::trim),
+                "maxRelayHops": normalized_max_relay_hops,
+                "maxRevisitsPerMember": normalized_max_revisits,
+                "allowRelayReturn": normalized_allow_relay_return
             })
             .to_string(),
         );
@@ -3418,6 +3512,12 @@ impl HubEngine {
         };
         let conv_cfg_ver = inner.event_log.config_seq;
 
+        let validated_coordinator_id = if kind == "group" {
+            crate::relay_caps::validate_coordinator_member(&participants, coordinator_id_opt)?
+        } else {
+            None
+        };
+
         let conv = HubConversation {
             tenant_id: ctx.tenant_id.clone(),
             account_id: ctx.account_id.clone(),
@@ -3435,6 +3535,10 @@ impl HubEngine {
             pinned: Some(false),
             group_mode: normalized_group_mode,
             max_turns: normalized_max_turns,
+            coordinator_id: validated_coordinator_id,
+            max_relay_hops: normalized_max_relay_hops,
+            max_revisits_per_member: normalized_max_revisits,
+            allow_relay_return: normalized_allow_relay_return,
             parent_conversation_id,
             parent_message_id,
             participants,
@@ -3454,6 +3558,18 @@ impl HubEngine {
         }
         if let Some(mt) = conv.max_turns {
             ev_payload.insert("maxTurns".into(), json!(mt));
+        }
+        if let Some(ref cid) = conv.coordinator_id {
+            ev_payload.insert("coordinatorId".into(), json!(cid));
+        }
+        if let Some(h) = conv.max_relay_hops {
+            ev_payload.insert("maxRelayHops".into(), json!(h));
+        }
+        if let Some(r) = conv.max_revisits_per_member {
+            ev_payload.insert("maxRevisitsPerMember".into(), json!(r));
+        }
+        if let Some(a) = conv.allow_relay_return {
+            ev_payload.insert("allowRelayReturn".into(), json!(a));
         }
 
         let ev = Self::append_event_locked(
@@ -4343,12 +4459,33 @@ impl HubEngine {
         };
 
         let hydrated = Self::hydrate_message(&inner, &record);
+        let is_human_post = bot_author.is_none();
         inner
             .event_log
             .messages_by_conversation
-            .entry(key)
+            .entry(key.clone())
             .or_default()
             .push(record);
+
+        // Human steering in a group room starts a fresh relay chain bound to this exact human messageId.
+        if is_human_post {
+            let is_group = inner
+                .event_log
+                .conversations
+                .iter()
+                .any(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id && c.kind == "group");
+            if is_group {
+                inner
+                    .event_log
+                    .room_relay_states
+                    .entry(key)
+                    .or_default()
+                    .reset_for_new_chain(
+                        format!("rchain_{}", generate_uuid_v7(now)),
+                        Some(message_id.clone()),
+                    );
+            }
+        }
 
         Self::record_idempotency(
             &mut inner,
@@ -4925,6 +5062,10 @@ impl HubEngine {
         pinned_opt: Option<bool>,
         group_mode_opt: Option<&str>,
         max_turns_opt: Option<i64>,
+        coordinator_id_opt: Option<Option<&str>>,
+        max_relay_hops_opt: Option<i64>,
+        max_revisits_opt: Option<i64>,
+        allow_relay_return_opt: Option<bool>,
         expected_config_version: Option<u64>,
         idempotency_key: Option<&str>,
     ) -> HubResult<(HubConversation, bool, u64)> {
@@ -4951,6 +5092,9 @@ impl HubEngine {
                 ));
             }
         }
+        let valid_relay_hops = crate::relay_caps::validate_max_relay_hops(max_relay_hops_opt)?;
+        let valid_revisits =
+            crate::relay_caps::validate_max_revisits_per_member(max_revisits_opt)?;
 
         let ledger_key = match idempotency_key {
             Some(k) => {
@@ -4972,6 +5116,10 @@ impl HubEngine {
                 "pinned": pinned_opt,
                 "groupMode": group_mode_opt,
                 "maxTurns": max_turns_opt,
+                "coordinatorId": coordinator_id_opt.map(|o| o.map(str::trim)),
+                "maxRelayHops": valid_relay_hops,
+                "maxRevisitsPerMember": valid_revisits,
+                "allowRelayReturn": allow_relay_return_opt,
             })
             .to_string(),
         );
@@ -4980,7 +5128,15 @@ impl HubEngine {
         let mut inner = self.inner.write().unwrap();
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
-        let (conv_kind, conv_owner_account, conv_cfg_ver, caller_role, caller_muted, primary_route_existing) = {
+        let (
+            conv_kind,
+            conv_owner_account,
+            conv_cfg_ver,
+            caller_role,
+            caller_muted,
+            primary_route_existing,
+            validated_coord,
+        ) = {
             let (conv, caller) = Self::require_active_participant(
                 &inner,
                 &ctx.tenant_id,
@@ -4988,6 +5144,23 @@ impl HubEngine {
                 &ctx.actor_id,
                 &ctx.account_id,
             )?;
+            let touches_relay = coordinator_id_opt.is_some()
+                || valid_relay_hops.is_some()
+                || valid_revisits.is_some()
+                || allow_relay_return_opt.is_some();
+            if touches_relay && conv.kind != "group" {
+                return Err(HubError::invalid_input(
+                    "Relay loop-prevention caps apply only to group conversations",
+                ));
+            }
+            let coord = match coordinator_id_opt {
+                None => None,
+                Some(None) => Some(None),
+                Some(Some(raw)) => Some(crate::relay_caps::validate_coordinator_member(
+                    &conv.participants,
+                    Some(raw),
+                )?),
+            };
             (
                 conv.kind.clone(),
                 conv.account_id.clone(),
@@ -4995,6 +5168,7 @@ impl HubEngine {
                 caller.role.clone(),
                 caller.muted,
                 Self::derive_primary_bot_route(conv),
+                coord,
             )
         };
 
@@ -5012,14 +5186,18 @@ impl HubEngine {
         let touches_group_admin_fields = title_opt.is_some()
             || reset_title_to_default
             || group_mode_opt.is_some()
-            || max_turns_opt.is_some();
+            || max_turns_opt.is_some()
+            || coordinator_id_opt.is_some()
+            || valid_relay_hops.is_some()
+            || valid_revisits.is_some()
+            || allow_relay_return_opt.is_some();
         if conv_kind == "group"
             && touches_group_admin_fields
             && caller_role != "owner"
             && caller_role != "admin"
         {
             return Err(HubError::forbidden(
-                "Only group owner or admin may modify group title, mode, or maxTurns",
+                "Only group owner or admin may modify group title, mode, maxTurns, or relay caps",
             ));
         }
 
@@ -5056,7 +5234,17 @@ impl HubEngine {
             None
         };
 
-        let (next_title, next_title_customized, next_pinned, next_group_mode, next_max_turns) = {
+        let (
+            next_title,
+            next_title_customized,
+            next_pinned,
+            next_group_mode,
+            next_max_turns,
+            next_coordinator_id,
+            next_max_relay_hops,
+            next_max_revisits,
+            next_allow_relay_return,
+        ) = {
             let conv = inner
                 .event_log
                 .conversations
@@ -5085,6 +5273,18 @@ impl HubEngine {
                 if let Some(mt) = max_turns_opt {
                     conv.max_turns = Some(mt as u32);
                 }
+                if let Some(coord_val) = validated_coord {
+                    conv.coordinator_id = coord_val;
+                }
+                if let Some(h) = valid_relay_hops {
+                    conv.max_relay_hops = Some(h);
+                }
+                if let Some(r) = valid_revisits {
+                    conv.max_revisits_per_member = Some(r);
+                }
+                if let Some(a) = allow_relay_return_opt {
+                    conv.allow_relay_return = Some(a);
+                }
             }
             conv.updated_at_ms = now;
             (
@@ -5093,6 +5293,10 @@ impl HubEngine {
                 conv.pinned.unwrap_or(false),
                 conv.group_mode.clone(),
                 conv.max_turns,
+                conv.coordinator_id.clone(),
+                conv.max_relay_hops,
+                conv.max_revisits_per_member,
+                conv.allow_relay_return,
             )
         };
 
@@ -5106,6 +5310,18 @@ impl HubEngine {
         }
         if let Some(mt) = next_max_turns {
             ev_payload.insert("maxTurns".into(), json!(mt));
+        }
+        if let Some(ref cid) = next_coordinator_id {
+            ev_payload.insert("coordinatorId".into(), json!(cid));
+        }
+        if let Some(h) = next_max_relay_hops {
+            ev_payload.insert("maxRelayHops".into(), json!(h));
+        }
+        if let Some(r) = next_max_revisits {
+            ev_payload.insert("maxRevisitsPerMember".into(), json!(r));
+        }
+        if let Some(a) = next_allow_relay_return {
+            ev_payload.insert("allowRelayReturn".into(), json!(a));
         }
         if let Some(ref pbr) = primary_route_existing {
             ev_payload.insert("primaryBotRoute".into(), json!(pbr));
@@ -5408,11 +5624,23 @@ impl HubEngine {
         if conv_out.primary_bot_route.is_none() {
             conv_out.primary_bot_route = Self::derive_primary_bot_route(&conv_out);
         }
+        let relay_state = if conv_out.kind == "group" {
+            let st = inner
+                .event_log
+                .room_relay_states
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            Some(st.public_view(&conv_out))
+        } else {
+            None
+        };
         Ok(ConversationSnapshot {
             conversation: conv_out,
             resume_cursor,
             messages,
             watermark,
+            relay_state,
         })
     }
 
@@ -11862,6 +12090,10 @@ impl HubEngine {
             pinned: Some(false),
             group_mode: None,
             max_turns: None,
+            coordinator_id: None,
+            max_relay_hops: None,
+            max_revisits_per_member: None,
+            allow_relay_return: None,
             parent_conversation_id: Some(source_conversation_id.to_string()),
             parent_message_id: None,
             participants,
@@ -13385,6 +13617,7 @@ impl HubEngine {
                 last_processed_message_id: Some(in_msg_id.clone()),
                 thread_cursors: None,
                 provider_session_id: updated_thread.collab_provider_session_id.clone(),
+                provider_session_scope: None,
                 provider_session_generation: existing_gen,
                 session_mode: session_mode.to_string(),
                 brief_version_seen: None,
@@ -13434,5 +13667,988 @@ impl HubEngine {
         self.broadcast_event_locked(&inner, &thread_ev);
         self.broadcast_event_locked(&inner, &run_ev);
         Ok(Some((updated_run, updated_thread, in_msg_id)))
+    }
+
+    // -----------------------------------------------------------------------
+    // RHEA-698: Capabilities, Group Relay Caps, Hermes Scoped Session,
+    // Prompt Templates Sync, and Whitelisted Conversation Export
+    // -----------------------------------------------------------------------
+
+    pub fn set_ws_session_capabilities(&self, ws_id: &str, caps: &[String]) {
+        let mut inner = self.inner.write().unwrap();
+        if let Some(sess) = inner.ws_sessions.get_mut(ws_id) {
+            sess.client_capabilities = caps.iter().cloned().collect();
+        }
+    }
+
+    /// Configures room-level relay loop-prevention policy on an existing group conversation.
+    /// Enforces active device, active participant, and owner/admin role checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_group_relay_policy(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        coordinator_id_opt: Option<Option<&str>>,
+        max_relay_hops_opt: Option<i64>,
+        max_revisits_opt: Option<i64>,
+        allow_relay_return_opt: Option<bool>,
+    ) -> HubResult<(HubConversation, u64)> {
+        let valid_hops = crate::relay_caps::validate_max_relay_hops(max_relay_hops_opt)?;
+        let valid_revisits =
+            crate::relay_caps::validate_max_revisits_per_member(max_revisits_opt)?;
+
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+
+        let (conv_owner_account, validated_coord) = {
+            let (conv, caller) = Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            if conv.kind != "group" {
+                return Err(HubError::invalid_input(
+                    "Relay loop-prevention caps apply only to group conversations",
+                ));
+            }
+            if caller.role != "owner" && caller.role != "admin" {
+                return Err(HubError::forbidden(
+                    "Only group owner or admin may configure relay loop-prevention caps or coordinator",
+                ));
+            }
+            if caller.muted == Some(true) {
+                return Err(HubError::forbidden(
+                    "Muted participants cannot modify group relay caps",
+                ));
+            }
+            let coord = match coordinator_id_opt {
+                None => None,
+                Some(None) => Some(None),
+                Some(Some(raw)) => Some(crate::relay_caps::validate_coordinator_member(
+                    &conv.participants,
+                    Some(raw),
+                )?),
+            };
+            (conv.account_id.clone(), coord)
+        };
+
+        let mut ev_payload = serde_json::Map::new();
+        ev_payload.insert("conversationId".into(), json!(conversation_id));
+
+        let updated_conv = {
+            let conv = inner
+                .event_log
+                .conversations
+                .iter_mut()
+                .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+                .ok_or_else(|| HubError::not_found("Conversation not found"))?;
+            if let Some(coord_val) = validated_coord {
+                conv.coordinator_id = coord_val;
+            }
+            if let Some(h) = valid_hops {
+                conv.max_relay_hops = Some(h);
+            }
+            if let Some(r) = valid_revisits {
+                conv.max_revisits_per_member = Some(r);
+            }
+            if let Some(allow_ret) = allow_relay_return_opt {
+                conv.allow_relay_return = Some(allow_ret);
+            }
+            conv.updated_at_ms = now;
+            if let Some(ref c) = conv.coordinator_id {
+                ev_payload.insert("coordinatorId".into(), json!(c));
+            }
+            if let Some(h) = conv.max_relay_hops {
+                ev_payload.insert("maxRelayHops".into(), json!(h));
+            }
+            if let Some(r) = conv.max_revisits_per_member {
+                ev_payload.insert("maxRevisitsPerMember".into(), json!(r));
+            }
+            if let Some(a) = conv.allow_relay_return {
+                ev_payload.insert("allowRelayReturn".into(), json!(a));
+            }
+            conv.clone()
+        };
+
+        let cfg_seq = self.record_and_broadcast_config_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            &conv_owner_account,
+            "conversation_participants",
+            Some(conversation_id),
+            "conversation",
+            "conversation.updated",
+            &format!("conv:{}", conversation_id),
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            ev_payload,
+            None,
+        );
+        if let Some(conv) = inner
+            .event_log
+            .conversations
+            .iter_mut()
+            .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+        {
+            conv.config_version = cfg_seq;
+        }
+        let mut out_conv = updated_conv;
+        out_conv.config_version = cfg_seq;
+        self.persist_event_log(&inner)?;
+        Ok((out_conv, cfg_seq))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_group_relay_turn(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        request_id: &str,
+        target_bot_route_key: &str,
+        trigger_message_id: Option<&str>,
+        reply_to_message_id: Option<&str>,
+        relay_meta: Option<&crate::relay_caps::RelayRunMetaInput>,
+    ) -> HubResult<crate::relay_caps::RelayReservationOutcome> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+        let conv = {
+            let (c, _) = Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            c.clone()
+        };
+        if conv.kind != "group" || conv.group_mode.as_deref().unwrap_or("auto") != "auto" {
+            return Ok(crate::relay_caps::RelayReservationOutcome::NotApplicable);
+        }
+
+        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+        let trigger_author_kind: Option<String> = trigger_message_id.and_then(|mid| {
+            inner
+                .event_log
+                .messages_by_conversation
+                .get(&key)
+                .and_then(|list| {
+                    list.iter()
+                        .find(|m| m.message_id == mid && m.status == "active")
+                        .map(|m| m.author_kind.clone())
+                })
+        });
+
+        let state = inner
+            .event_log
+            .room_relay_states
+            .entry(key.clone())
+            .or_default();
+        if state.chain_id.is_empty() {
+            state.chain_id = format!("rchain_{}", generate_uuid_v7(now));
+        }
+
+        let outcome = crate::relay_caps::reserve_relay_turn_locked(
+            &conv,
+            state,
+            request_id,
+            target_bot_route_key,
+            trigger_message_id,
+            trigger_author_kind.as_deref(),
+            reply_to_message_id,
+            relay_meta,
+            now,
+        )?;
+
+        if let crate::relay_caps::RelayReservationOutcome::Paused {
+            ref pause,
+            newly_paused,
+        } = outcome
+        {
+            if newly_paused {
+                let seq = {
+                    let c = inner
+                        .event_log
+                        .conversations
+                        .iter_mut()
+                        .find(|c| {
+                            c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id
+                        })
+                        .ok_or_else(|| HubError::not_found("Conversation not found"))?;
+                    c.latest_seq += 1;
+                    c.updated_at_ms = now;
+                    c.latest_seq
+                };
+                let mut payload = serde_json::Map::new();
+                payload.insert("conversationId".into(), json!(conversation_id));
+                payload.insert("reason".into(), json!(pause.reason));
+                if let Some(lim) = pause.limit {
+                    payload.insert("limit".into(), json!(lim));
+                }
+                payload.insert("hops".into(), json!(pause.hops));
+                payload.insert("memberTurns".into(), json!(pause.member_turns));
+                payload.insert("blockedBotIds".into(), json!(pause.blocked_bot_ids));
+                if let Some(ref spk) = pause.speaker_bot_id {
+                    payload.insert("speakerBotId".into(), json!(spk));
+                }
+                if let Some(ref inv) = pause.invoked_by_bot_id {
+                    payload.insert("invokedByBotId".into(), json!(inv));
+                }
+                payload.insert("pausedAtMs".into(), json!(pause.paused_at_ms));
+
+                let ev = Self::append_event_locked(
+                    &mut inner,
+                    &ctx.tenant_id,
+                    conversation_id,
+                    seq,
+                    "conversation.relay_paused",
+                    &ctx.actor_id,
+                    &ctx.device_id,
+                    now,
+                    None,
+                    MessageVisibility::All,
+                    None,
+                    payload,
+                );
+                Self::push_audit(
+                    &mut inner,
+                    "conversation.relay_paused",
+                    "deny",
+                    Some(&ctx.tenant_id),
+                    Some(&ctx.actor_id),
+                    Some(&ctx.device_id),
+                    Some(conversation_id),
+                    Some("conversation"),
+                    Some(conversation_id),
+                    Some("RELAY_PAUSED"),
+                );
+                self.persist_event_log(&inner)?;
+                let _ = self.persist_security_state(&mut inner);
+                self.broadcast_event_locked(&inner, &ev);
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    pub fn complete_group_relay_turn(
+        &self,
+        tenant_id: &str,
+        conversation_id: &str,
+        request_id: &str,
+        message_id: &str,
+        reply_text: &str,
+    ) -> HubResult<()> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        let key = conv_composite_key(tenant_id, conversation_id);
+        if let Some(state) = inner.event_log.room_relay_states.get_mut(&key) {
+            crate::relay_caps::complete_relay_turn_locked(
+                state,
+                request_id,
+                message_id,
+                reply_text,
+                now,
+            );
+            self.persist_event_log(&inner)?;
+        }
+        Ok(())
+    }
+
+    pub fn release_group_relay_reservation(
+        &self,
+        tenant_id: &str,
+        conversation_id: &str,
+        request_id: &str,
+    ) {
+        if let Ok(mut inner) = self.inner.write() {
+            let key = conv_composite_key(tenant_id, conversation_id);
+            let mut changed = false;
+            if let Some(state) = inner.event_log.room_relay_states.get_mut(&key) {
+                if state.in_flight.contains_key(request_id) {
+                    crate::relay_caps::release_relay_reservation_locked(state, request_id);
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.persist_event_log(&inner);
+            }
+        }
+    }
+
+    /// Resets a group conversation's autonomous relay counters & paused flag after explicit
+    /// authorized human action (`POST /api/hub/v1/conversations/{id}/relay/continue`).
+    pub fn continue_conversation_relay(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+    ) -> HubResult<crate::relay_caps::RoomRelayPublicView> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+        let (conv_clone, caller_role, caller_muted) = {
+            let (c, caller) = Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            (c.clone(), caller.role.clone(), caller.muted)
+        };
+        if conv_clone.kind != "group" {
+            return Err(HubError::invalid_input(
+                "Relay continuation applies only to group conversations",
+            ));
+        }
+        if caller_role == "observer" || caller_muted == Some(true) {
+            return Err(HubError::forbidden(
+                "Observer or muted participants cannot resume autonomous group relay",
+            ));
+        }
+
+        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+        let new_chain_id = format!("rchain_{}", generate_uuid_v7(now));
+        let public_view = {
+            let state = inner
+                .event_log
+                .room_relay_states
+                .entry(key)
+                .or_default();
+            state.reset_for_new_chain(new_chain_id.clone(), None);
+            state.public_view(&conv_clone)
+        };
+
+        let seq = {
+            let c = inner
+                .event_log
+                .conversations
+                .iter_mut()
+                .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+                .ok_or_else(|| HubError::not_found("Conversation not found"))?;
+            c.latest_seq += 1;
+            c.updated_at_ms = now;
+            c.latest_seq
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert("conversationId".into(), json!(conversation_id));
+        payload.insert("chainId".into(), json!(new_chain_id));
+        payload.insert("hops".into(), json!(0));
+        payload.insert("resumedAtMs".into(), json!(now));
+
+        let ev = Self::append_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            conversation_id,
+            seq,
+            "conversation.relay_resumed",
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            None,
+            MessageVisibility::All,
+            None,
+            payload,
+        );
+        Self::push_audit(
+            &mut inner,
+            "conversation.relay_resumed",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(conversation_id),
+            Some("conversation"),
+            Some(conversation_id),
+            Some("OK"),
+        );
+        self.persist_event_log(&inner)?;
+        let _ = self.persist_security_state(&mut inner);
+        self.broadcast_event_locked(&inner, &ev);
+
+        Ok(public_view)
+    }
+
+    pub fn compute_hermes_session_scope(
+        tenant_id: &str,
+        account_id: &str,
+        conversation_id: &str,
+        connector_id: &str,
+        bot_route_key: &str,
+    ) -> String {
+        sha256_hex(&format!(
+            "hermes-session-v1|{}|{}|{}|{}|{}",
+            tenant_id, account_id, conversation_id, connector_id, bot_route_key
+        ))
+    }
+
+    /// Reads a persisted `provider_session_id` ONLY if it is bound to the exact current
+    /// authorization scope `(tenant_id, account_id, conversation_id, connector_id, bot_route_key)`.
+    pub fn get_scoped_provider_session_id(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        connector_id: &str,
+        bot_route_key: &str,
+    ) -> HubResult<Option<String>> {
+        let expected_scope = Self::compute_hermes_session_scope(
+            &ctx.tenant_id,
+            &ctx.account_id,
+            conversation_id,
+            connector_id,
+            bot_route_key,
+        );
+        let Some(cursor) = self.get_bot_cursor(ctx, conversation_id, bot_route_key)? else {
+            return Ok(None);
+        };
+        if cursor.provider_session_scope.as_deref() != Some(expected_scope.as_str()) {
+            return Ok(None);
+        }
+        Ok(cursor
+            .provider_session_id
+            .as_deref()
+            .and_then(crate::connectors::validate_provider_session_id))
+    }
+
+    /// Immediately persists a validated `provider_session_id` bound to its real authorization
+    /// scope (e.g., on Hermes `accepted` frame or header), WITHOUT advancing `last_processed_seq`.
+    /// Never logs the raw session ID.
+    pub fn persist_provider_session_id_early(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        connector_id: &str,
+        bot_route_key: &str,
+        session_id: &str,
+    ) -> HubResult<bool> {
+        let Some(clean_sid) = crate::connectors::validate_provider_session_id(session_id) else {
+            return Ok(false);
+        };
+        // Re-verify active device, active conversation membership, and active connector authorization.
+        self.verify_run_writeback_authorized(ctx, conversation_id, connector_id)?;
+        let expected_scope = Self::compute_hermes_session_scope(
+            &ctx.tenant_id,
+            &ctx.account_id,
+            conversation_id,
+            connector_id,
+            bot_route_key,
+        );
+
+        let mut inner = self.inner.write().unwrap();
+        let composite = format!("{}::{}::{}", ctx.tenant_id, conversation_id, bot_route_key);
+        let entry = inner
+            .event_log
+            .bot_cursors
+            .entry(composite)
+            .or_insert_with(|| BotConversationCursor {
+                conversation_id: conversation_id.to_string(),
+                bot_id: bot_route_key.to_string(),
+                last_processed_seq: 0,
+                last_processed_message_id: None,
+                thread_cursors: None,
+                provider_session_id: None,
+                provider_session_scope: None,
+                provider_session_generation: 1,
+                session_mode: "stateful".to_string(),
+                brief_version_seen: None,
+                last_compiled_at_ms: None,
+                delivered_versions: Some(HashMap::new()),
+                delivered_memory_ids: None,
+            });
+        if entry.provider_session_id.as_deref() == Some(clean_sid.as_str())
+            && entry.provider_session_scope.as_deref() == Some(expected_scope.as_str())
+        {
+            return Ok(false);
+        }
+        entry.provider_session_id = Some(clean_sid);
+        entry.provider_session_scope = Some(expected_scope);
+        entry.session_mode = "stateful".to_string();
+        self.persist_event_log(&inner)?;
+        Ok(true)
+    }
+
+    // -----------------------------------------------------------------------
+    // Prompt Template Library CRUD + AES-256-GCM + `configSeq` Sync
+    // -----------------------------------------------------------------------
+
+    fn prompt_seed_key(tenant_id: &str, account_id: &str) -> String {
+        format!("{}::{}", tenant_id, account_id)
+    }
+
+    pub fn list_prompt_templates(
+        &self,
+        ctx: &RequestContext,
+    ) -> HubResult<(Vec<crate::prompt_templates::HubPromptTemplateView>, bool, u64)> {
+        let inner = self.inner.read().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+        let list: Vec<crate::prompt_templates::HubPromptTemplateView> = inner
+            .event_log
+            .prompt_templates
+            .iter()
+            .filter(|t| t.tenant_id == ctx.tenant_id && t.account_id == ctx.account_id)
+            .map(crate::prompt_templates::HubPromptTemplateView::from)
+            .collect();
+        let seed_key = Self::prompt_seed_key(&ctx.tenant_id, &ctx.account_id);
+        let seeded = inner
+            .event_log
+            .prompt_templates_seeded
+            .get(&seed_key)
+            .copied()
+            .unwrap_or(!list.is_empty());
+        Ok((list, seeded, inner.event_log.config_seq))
+    }
+
+    pub fn upsert_prompt_template(
+        &self,
+        ctx: &RequestContext,
+        body: &Value,
+    ) -> HubResult<(
+        crate::prompt_templates::HubPromptTemplateView,
+        Vec<crate::prompt_templates::HubPromptTemplateView>,
+        bool,
+        u64,
+    )> {
+        let draft = crate::prompt_templates::validate_prompt_template_draft(body)?;
+        let requested_id = match body.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else if !crate::prompt_templates::is_valid_prompt_template_id(t) {
+                    return Err(HubError::invalid_input("Invalid prompt template id"));
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            Some(_) => return Err(HubError::invalid_input("Template id must be a string")),
+        };
+        let pinned_opt = body.get("pinned").and_then(|v| v.as_bool());
+        let built_in_opt = body.get("builtIn").and_then(|v| v.as_bool());
+        let usage_count_opt = body.get("usageCount").and_then(|v| v.as_u64());
+
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+
+        let existing_idx = requested_id.as_deref().and_then(|rid| {
+            inner
+                .event_log
+                .prompt_templates
+                .iter()
+                .position(|t| {
+                    t.tenant_id == ctx.tenant_id
+                        && t.account_id == ctx.account_id
+                        && t.id == rid
+                })
+        });
+
+        let account_count = inner
+            .event_log
+            .prompt_templates
+            .iter()
+            .filter(|t| t.tenant_id == ctx.tenant_id && t.account_id == ctx.account_id)
+            .count();
+
+        if existing_idx.is_none() {
+            crate::prompt_templates::enforce_template_count_limit(account_count)?;
+        }
+
+        let target_id = requested_id.unwrap_or_else(|| format!("prompt_{}", generate_uuid_v7(now)));
+
+        // Enforce trigger uniqueness within the caller's own `(tenant_id, account_id)` scope.
+        if let Some(ref trig) = draft.trigger {
+            let duplicate = inner.event_log.prompt_templates.iter().any(|t| {
+                t.tenant_id == ctx.tenant_id
+                    && t.account_id == ctx.account_id
+                    && t.id != target_id
+                    && t.trigger.as_deref() == Some(trig.as_str())
+            });
+            if duplicate {
+                return Err(HubError::conflict(
+                    "CONFLICT",
+                    "This trigger is already in use.",
+                ));
+            }
+        }
+
+        let created;
+        let saved_view = if let Some(idx) = existing_idx {
+            created = false;
+            let t = &mut inner.event_log.prompt_templates[idx];
+            t.title = draft.title;
+            t.description = draft.description;
+            t.body = draft.body;
+            t.trigger = draft.trigger;
+            t.category = draft.category;
+            if let Some(p) = pinned_opt {
+                t.pinned = p;
+            }
+            if let Some(b) = built_in_opt {
+                t.built_in = b;
+            }
+            if let Some(u) = usage_count_opt {
+                t.usage_count = u;
+            }
+            t.updated_at = now;
+            crate::prompt_templates::HubPromptTemplateView::from(&*t)
+        } else {
+            created = true;
+            let rec = crate::prompt_templates::HubPromptTemplate {
+                tenant_id: ctx.tenant_id.clone(),
+                account_id: ctx.account_id.clone(),
+                id: target_id.clone(),
+                title: draft.title,
+                description: draft.description,
+                body: draft.body,
+                trigger: draft.trigger,
+                category: draft.category,
+                pinned: pinned_opt.unwrap_or(false),
+                usage_count: usage_count_opt.unwrap_or(0),
+                built_in: built_in_opt.unwrap_or(false),
+                created_at: now,
+                updated_at: now,
+            };
+            let view = crate::prompt_templates::HubPromptTemplateView::from(&rec);
+            inner.event_log.prompt_templates.push(rec);
+            view
+        };
+
+        let seed_key = Self::prompt_seed_key(&ctx.tenant_id, &ctx.account_id);
+        inner
+            .event_log
+            .prompt_templates_seeded
+            .insert(seed_key, true);
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!(if created { "created" } else { "updated" }));
+        payload.insert("templateId".into(), json!(saved_view.id));
+
+        let cfg_seq = self.record_and_broadcast_config_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            &ctx.account_id,
+            "account_only",
+            None,
+            "prompt_templates",
+            "config.changed",
+            &format!("prompt_templates:{}", ctx.account_id),
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            payload,
+            None,
+        );
+
+        Self::push_audit(
+            &mut inner,
+            "prompt_template.updated",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            None,
+            Some("prompt_template"),
+            Some(&saved_view.id),
+            Some("OK"),
+        );
+
+        let all: Vec<crate::prompt_templates::HubPromptTemplateView> = inner
+            .event_log
+            .prompt_templates
+            .iter()
+            .filter(|t| t.tenant_id == ctx.tenant_id && t.account_id == ctx.account_id)
+            .map(crate::prompt_templates::HubPromptTemplateView::from)
+            .collect();
+
+        self.persist_event_log(&inner)?;
+        let _ = self.persist_security_state(&mut inner);
+        Ok((saved_view, all, created, cfg_seq))
+    }
+
+    pub fn update_prompt_template(
+        &self,
+        ctx: &RequestContext,
+        template_id: &str,
+        body: &Value,
+    ) -> HubResult<(
+        crate::prompt_templates::HubPromptTemplateView,
+        Vec<crate::prompt_templates::HubPromptTemplateView>,
+        u64,
+    )> {
+        if !crate::prompt_templates::is_valid_prompt_template_id(template_id) {
+            return Err(HubError::invalid_input("Invalid prompt template id"));
+        }
+        let Some(map) = body.as_object() else {
+            return Err(HubError::invalid_input("Payload must be a JSON object"));
+        };
+        let has_content_fields = map.contains_key("title")
+            || map.contains_key("body")
+            || map.contains_key("content")
+            || map.contains_key("description")
+            || map.contains_key("trigger")
+            || map.contains_key("category");
+        let pinned_opt = map.get("pinned").and_then(|v| v.as_bool());
+        let record_use = map.get("recordUse").and_then(|v| v.as_bool()) == Some(true);
+
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+
+        let idx = inner
+            .event_log
+            .prompt_templates
+            .iter()
+            .position(|t| {
+                t.tenant_id == ctx.tenant_id
+                    && t.account_id == ctx.account_id
+                    && t.id == template_id
+            })
+            .ok_or_else(|| HubError::not_found("Prompt template not found"))?;
+
+        let validated_draft = if has_content_fields {
+            let cur = &inner.event_log.prompt_templates[idx];
+            let merged = json!({
+                "title": map.get("title").cloned().unwrap_or_else(|| json!(cur.title)),
+                "body": map.get("body").or_else(|| map.get("content")).cloned().unwrap_or_else(|| json!(cur.body)),
+                "description": if map.contains_key("description") { map.get("description").cloned().unwrap_or(Value::Null) } else { json!(cur.description) },
+                "trigger": if map.contains_key("trigger") { map.get("trigger").cloned().unwrap_or(Value::Null) } else { json!(cur.trigger) },
+                "category": if map.contains_key("category") { map.get("category").cloned().unwrap_or(Value::Null) } else { json!(cur.category) },
+            });
+            let d = crate::prompt_templates::validate_prompt_template_draft(&merged)?;
+            if let Some(ref trig) = d.trigger {
+                let dup = inner.event_log.prompt_templates.iter().any(|t| {
+                    t.tenant_id == ctx.tenant_id
+                        && t.account_id == ctx.account_id
+                        && t.id != template_id
+                        && t.trigger.as_deref() == Some(trig.as_str())
+                });
+                if dup {
+                    return Err(HubError::conflict(
+                        "CONFLICT",
+                        "This trigger is already in use.",
+                    ));
+                }
+            }
+            Some(d)
+        } else {
+            None
+        };
+
+        let updated_view = {
+            let t = &mut inner.event_log.prompt_templates[idx];
+            if let Some(d) = validated_draft {
+                t.title = d.title;
+                t.description = d.description;
+                t.body = d.body;
+                t.trigger = d.trigger;
+                t.category = d.category;
+            }
+            if let Some(p) = pinned_opt {
+                t.pinned = p;
+            }
+            if record_use {
+                t.usage_count = t.usage_count.saturating_add(1);
+            }
+            t.updated_at = now;
+            crate::prompt_templates::HubPromptTemplateView::from(&*t)
+        };
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("updated"));
+        payload.insert("templateId".into(), json!(template_id));
+
+        let cfg_seq = self.record_and_broadcast_config_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            &ctx.account_id,
+            "account_only",
+            None,
+            "prompt_templates",
+            "config.changed",
+            &format!("prompt_templates:{}", ctx.account_id),
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            payload,
+            None,
+        );
+
+        Self::push_audit(
+            &mut inner,
+            "prompt_template.updated",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            None,
+            Some("prompt_template"),
+            Some(template_id),
+            Some("OK"),
+        );
+
+        let all: Vec<crate::prompt_templates::HubPromptTemplateView> = inner
+            .event_log
+            .prompt_templates
+            .iter()
+            .filter(|t| t.tenant_id == ctx.tenant_id && t.account_id == ctx.account_id)
+            .map(crate::prompt_templates::HubPromptTemplateView::from)
+            .collect();
+
+        self.persist_event_log(&inner)?;
+        let _ = self.persist_security_state(&mut inner);
+        Ok((updated_view, all, cfg_seq))
+    }
+
+    pub fn delete_prompt_template(
+        &self,
+        ctx: &RequestContext,
+        template_id: &str,
+    ) -> HubResult<(Vec<crate::prompt_templates::HubPromptTemplateView>, u64)> {
+        if !crate::prompt_templates::is_valid_prompt_template_id(template_id) {
+            return Err(HubError::invalid_input("Invalid prompt template id"));
+        }
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+
+        let idx = inner
+            .event_log
+            .prompt_templates
+            .iter()
+            .position(|t| {
+                t.tenant_id == ctx.tenant_id
+                    && t.account_id == ctx.account_id
+                    && t.id == template_id
+            })
+            .ok_or_else(|| HubError::not_found("Prompt template not found"))?;
+        inner.event_log.prompt_templates.remove(idx);
+
+        let seed_key = Self::prompt_seed_key(&ctx.tenant_id, &ctx.account_id);
+        inner
+            .event_log
+            .prompt_templates_seeded
+            .insert(seed_key, true);
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".into(), json!("deleted"));
+        payload.insert("templateId".into(), json!(template_id));
+
+        let cfg_seq = self.record_and_broadcast_config_event_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            &ctx.account_id,
+            "account_only",
+            None,
+            "prompt_templates",
+            "config.changed",
+            &format!("prompt_templates:{}", ctx.account_id),
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+            payload,
+            None,
+        );
+
+        Self::push_audit(
+            &mut inner,
+            "prompt_template.deleted",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            None,
+            Some("prompt_template"),
+            Some(template_id),
+            Some("OK"),
+        );
+
+        let all: Vec<crate::prompt_templates::HubPromptTemplateView> = inner
+            .event_log
+            .prompt_templates
+            .iter()
+            .filter(|t| t.tenant_id == ctx.tenant_id && t.account_id == ctx.account_id)
+            .map(crate::prompt_templates::HubPromptTemplateView::from)
+            .collect();
+
+        self.persist_event_log(&inner)?;
+        let _ = self.persist_security_state(&mut inner);
+        Ok((all, cfg_seq))
+    }
+
+    // -----------------------------------------------------------------------
+    // Server-Side Whitelisted Conversation Export (4-Layer ACL + 2 MiB Budget)
+    // -----------------------------------------------------------------------
+
+    pub fn export_conversation(
+        &self,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        format: crate::export::ExportFormat,
+    ) -> HubResult<crate::export::ExportRenderResult> {
+        let now = now_ms();
+        let (conv_clone, visible_messages) = {
+            let inner = self.inner.read().unwrap();
+            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+            let (conv, _) = Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+            let msgs: Vec<HubMessage> = inner
+                .event_log
+                .messages_by_conversation
+                .get(&key)
+                .map(|list| {
+                    list.iter()
+                        .filter(|m| {
+                            m.status == "active"
+                                && m.deleted_at_ms.is_none()
+                                && m.visibility.can_see(&ctx.actor_id)
+                        })
+                        .map(|m| Self::hydrate_message(&inner, m))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (conv.clone(), msgs)
+        };
+
+        let rendered = crate::export::render_whitelisted_export(
+            &conv_clone,
+            &visible_messages,
+            format,
+            now,
+            crate::export::MAX_EXPORT_UTF8_BYTES,
+        );
+
+        {
+            let mut inner = self.inner.write().unwrap();
+            Self::push_audit(
+                &mut inner,
+                "conversation.exported",
+                "allow",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                Some(conversation_id),
+                Some("conversation"),
+                Some(conversation_id),
+                Some(if rendered.truncated {
+                    "EXPORT_TRUNCATED"
+                } else {
+                    "OK"
+                }),
+            );
+            let _ = self.persist_security_state(&mut inner);
+        }
+
+        Ok(rendered)
     }
 }
