@@ -26,6 +26,75 @@ import { fileURLToPath } from 'node:url'
 export const MAX_SAFE_FILE_COUNT = 300
 export const SCHEDULE_LOOKBACK_MS = 24 * 60 * 60 * 1000
 
+const DESKTOP_MATRIX_ENTRIES = {
+  macosAll: {
+    os: 'macos-latest',
+    target: '--mac',
+    arch_mode: 'all',
+    update_file: 'latest-mac.yml'
+  },
+  macosArm64: {
+    os: 'macos-latest',
+    target: '--mac --arm64',
+    arch_mode: 'arm64',
+    update_file: 'latest-mac.yml'
+  },
+  windowsX64: {
+    os: 'windows-latest',
+    target: '--win',
+    arch_mode: 'x64',
+    update_file: 'latest.yml'
+  },
+  linuxX64: {
+    os: 'ubuntu-latest',
+    target: '--linux',
+    arch_mode: 'x64',
+    update_file: 'latest-linux.yml'
+  }
+}
+
+export const VALID_DESKTOP_PACKAGE_TARGETS = [
+  'all',
+  'macos-arm64-dmg',
+  'macos-arm64-and-windows',
+  'macos-and-windows',
+  'macos-all',
+  'windows-x64',
+  'linux-x64'
+]
+
+export function resolveDesktopPackageTargets(rawTarget) {
+  const normalized = String(rawTarget || '').trim()
+  if (VALID_DESKTOP_PACKAGE_TARGETS.includes(normalized)) {
+    return normalized
+  }
+  return 'all'
+}
+
+export function buildDesktopPackageMatrix(target = 'all') {
+  switch (resolveDesktopPackageTargets(target)) {
+    case 'macos-arm64-dmg':
+      return [DESKTOP_MATRIX_ENTRIES.macosArm64]
+    case 'macos-arm64-and-windows':
+      return [DESKTOP_MATRIX_ENTRIES.macosArm64, DESKTOP_MATRIX_ENTRIES.windowsX64]
+    case 'macos-and-windows':
+      return [DESKTOP_MATRIX_ENTRIES.macosAll, DESKTOP_MATRIX_ENTRIES.windowsX64]
+    case 'macos-all':
+      return [DESKTOP_MATRIX_ENTRIES.macosAll]
+    case 'windows-x64':
+      return [DESKTOP_MATRIX_ENTRIES.windowsX64]
+    case 'linux-x64':
+      return [DESKTOP_MATRIX_ENTRIES.linuxX64]
+    case 'all':
+    default:
+      return [
+        DESKTOP_MATRIX_ENTRIES.macosAll,
+        DESKTOP_MATRIX_ENTRIES.windowsX64,
+        DESKTOP_MATRIX_ENTRIES.linuxX64
+      ]
+  }
+}
+
 const FULL_BRANCH_RE = /^(integration|rc|release)\//
 const PURE_BUILD_ICON_RE = /^build\/icon\.[^/]+$/
 const WORKFLOW_SELF_RE = /^(\.github\/workflows\/ci\.yml|scripts\/ci-classify-changes\.mjs)$/
@@ -39,17 +108,20 @@ const SITE_PATH_RE =
 const ANDROID_PATH_RE = /^(android\/|scripts\/android-version\.mjs$|package\.json$)/
 
 const DESKTOP_PACKAGE_PATH_RE =
-  /^(electron-builder\.config\.cjs$|electron\.vite\.config\.ts$|tsconfig\.node\.json$|src\/main\/(index|updater|appIcon|portableDataDir|webContentsViewManager|settingsMenu)\.ts$|src\/preload\/|resources\/|package\.json$|package-lock\.json$|\.github\/workflows\/ci\.yml$|scripts\/ci-classify-changes\.mjs$)/
+  /^(electron-builder\.config\.cjs$|electron\.vite\.config\.ts$|tsconfig\.node\.json$|src\/main\/(index|updater|updateCheck|appIcon|portableDataDir|webContentsViewManager|settingsMenu)\.ts$|src\/preload\/|resources\/|scripts\/(mac-adhoc-sign|verify-mac-dmg)\.mjs$|package\.json$|package-lock\.json$|\.github\/workflows\/ci\.yml$|scripts\/ci-classify-changes\.mjs$)/
 
 const RUST_HUB_PATH_RE = /^(rust\/|tests\/rust-hub-compat\/|scripts\/rust-hub-lab\/)/
 
 function makeFullResult(reason, extra = {}) {
+  const desktopTargets = 'all'
   return {
     run_web: true,
     run_site: true,
     run_android: true,
     run_desktop_package: true,
     run_rust_hub: true,
+    desktop_package_targets: desktopTargets,
+    desktop_matrix_json: JSON.stringify(buildDesktopPackageMatrix(desktopTargets)),
     should_run_schedule: extra.should_run_schedule ?? false,
     fail_closed: extra.fail_closed ?? false,
     reason
@@ -126,6 +198,8 @@ export function classifyChangedFiles(files, options = {}) {
     run_android: runAndroid,
     run_desktop_package: runDesktopPackage,
     run_rust_hub: runRustHub,
+    desktop_package_targets: 'all',
+    desktop_matrix_json: JSON.stringify(buildDesktopPackageMatrix('all')),
     should_run_schedule: false,
     fail_closed: false,
     reason
@@ -157,15 +231,18 @@ export function classifyEvent(context) {
     const runAndroid = toBool(dispatchInputs.run_android, false)
     const runDesktop = toBool(dispatchInputs.run_desktop_package, false)
     const runRustHub = toBool(dispatchInputs.run_rust_hub, false)
+    const desktopTargets = resolveDesktopPackageTargets(dispatchInputs.desktop_package_targets)
     return {
       run_web: runWeb,
       run_site: runWeb,
       run_android: runAndroid,
       run_desktop_package: runDesktop,
       run_rust_hub: runRustHub,
+      desktop_package_targets: desktopTargets,
+      desktop_matrix_json: JSON.stringify(buildDesktopPackageMatrix(desktopTargets)),
       should_run_schedule: false,
       fail_closed: false,
-      reason: `workflow_dispatch(web=${runWeb},android=${runAndroid},desktop=${runDesktop},rustHub=${runRustHub})`
+      reason: `workflow_dispatch(web=${runWeb},android=${runAndroid},desktop=${runDesktop},desktopTargets=${desktopTargets},rustHub=${runRustHub})`
     }
   }
 
@@ -194,6 +271,8 @@ export function classifyEvent(context) {
       run_android: false,
       run_desktop_package: false,
       run_rust_hub: false,
+      desktop_package_targets: 'all',
+      desktop_matrix_json: JSON.stringify(buildDesktopPackageMatrix('all')),
       should_run_schedule: false,
       fail_closed: false,
       reason: 'schedule_no_commits_24h'
@@ -217,12 +296,16 @@ export function classifyEvent(context) {
 }
 
 export function formatGitHubOutputs(result) {
+  const desktopTargets = resolveDesktopPackageTargets(result.desktop_package_targets)
+  const matrixJson = result.desktop_matrix_json || JSON.stringify(buildDesktopPackageMatrix(desktopTargets))
   return [
     `run_web=${Boolean(result.run_web)}`,
     `run_site=${Boolean(result.run_site)}`,
     `run_android=${Boolean(result.run_android)}`,
     `run_desktop_package=${Boolean(result.run_desktop_package)}`,
     `run_rust_hub=${Boolean(result.run_rust_hub)}`,
+    `desktop_package_targets=${desktopTargets}`,
+    `desktop_matrix_json=${String(matrixJson).replace(/[\r\n]+/g, '')}`,
     `should_run_schedule=${Boolean(result.should_run_schedule)}`,
     `fail_closed=${Boolean(result.fail_closed)}`,
     `reason=${String(result.reason).replace(/[\r\n]+/g, ' ')}`
@@ -263,6 +346,7 @@ export function resolveEventFromEnv(env = process.env, options = {}) {
         run_web_preview: env.INPUT_WEB,
         run_android: env.INPUT_ANDROID,
         run_desktop_package: env.INPUT_DESKTOP,
+        desktop_package_targets: env.INPUT_DESKTOP_TARGETS,
         run_rust_hub: env.INPUT_RUST_HUB
       }
     })
