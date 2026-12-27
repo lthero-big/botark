@@ -307,5 +307,5 @@ it('invalidates only the requesting Hub on an authenticated USER_DISABLED error'
   const result = await proxy.executeProxyRequest({ ...ref, method: 'GET', path: '/api/hub/v1/auth/me' })
   expect(result.errorCode).toBe('USER_DISABLED')
   expect(await store.readSessionSecretForMain(ref)).toBeNull()
-  expect(await store.readSessionSecretForMain({ ...ref, hubId: 'other' })).toMatchObject(tokens)
+  expect(await store.readSessionSecretForMain({ ...ref, hubId: 'other' })).toMatchObject(otherTokens)
 })
