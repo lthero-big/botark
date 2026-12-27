@@ -196,6 +196,16 @@ pub struct FetchProviderModelsResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ConnectorGeneratedArtifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub mime_type: String,
+    pub data_base64: String,
+    pub size_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectorStreamOutcome {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,6 +216,8 @@ pub struct ConnectorStreamOutcome {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_artifacts: Vec<ConnectorGeneratedArtifact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2911,15 +2923,128 @@ fn normalize_gemini_attachment_mime(mime: &str) -> Option<String> {
     let lower = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf"
-    ) || lower.starts_with("audio/")
-    {
+        "image/png"
+            | "image/jpeg"
+            | "image/webp"
+            | "image/gif"
+            | "application/pdf"
+            | "audio/wav"
+            | "audio/mpeg"
+            | "audio/mp4"
+            | "audio/ogg"
+            | "audio/aac"
+    ) {
         return Some(lower);
     }
-    if lower.starts_with("text/") || lower == "application/json" {
+    if matches!(
+        lower.as_str(),
+        "text/plain" | "text/markdown" | "text/csv" | "application/json"
+    ) {
         return Some("text/plain".to_string());
     }
     None
+}
+
+/// Fail-closed pre-check of whether a cloud/gateway provider supports every attachment in a
+/// collaboration turn (`RHEA-731` §3.1). Never drops attachments silently.
+pub fn validate_provider_attachment_support(
+    provider_id: &str,
+    items: &[(&str, usize, &str)],
+) -> HubResult<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    match provider_id {
+        "gemini" => {
+            for (mime, _size, name) in items {
+                if normalize_gemini_attachment_mime(mime).is_none() {
+                    return Err(HubError::new(
+                        "PROVIDER_UNSUPPORTED_ATTACHMENT",
+                        format!(
+                            "Provider gemini does not support attachment \"{}\" ({}); attachments are never silently dropped",
+                            name, mime
+                        ),
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "qwen" | "doubao" | "hermes" => {
+            for (mime, size_bytes, name) in items {
+                let lower = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                let is_img = matches!(
+                    lower.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                );
+                let is_small_text = matches!(
+                    lower.as_str(),
+                    "text/plain" | "text/markdown" | "text/csv" | "application/json"
+                ) && *size_bytes <= 96 * 1024;
+                if !is_img && !is_small_text {
+                    return Err(HubError::new(
+                        "PROVIDER_UNSUPPORTED_ATTACHMENT",
+                        format!(
+                            "Provider {} does not support attachment \"{}\" ({} / {} bytes); attachments are never silently dropped",
+                            provider_id, name, lower, size_bytes
+                        ),
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(HubError::new(
+            "PROVIDER_UNSUPPORTED_ATTACHMENT",
+            format!(
+                "Provider {} does not support direct multimodal attachments in collaboration",
+                provider_id
+            ),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        )),
+    }
+}
+
+pub fn validate_provider_collab_attachments(
+    provider_id: &str,
+    attachments: &[crate::models::ConnectorAttachmentInput],
+) -> HubResult<()> {
+    let refs: Vec<(&str, usize, &str)> = attachments
+        .iter()
+        .map(|a| (a.mime_type.as_str(), a.size_bytes, a.name.as_str()))
+        .collect();
+    validate_provider_attachment_support(provider_id, &refs)
+}
+
+fn extract_json_output_artifacts(v: &Value) -> Vec<ConnectorGeneratedArtifact> {
+    let mut out = Vec::new();
+    let Some(arr) = v.get("outputArtifacts").and_then(|x| x.as_array()) else {
+        return out;
+    };
+    for item in arr {
+        let Some(mime) = item.get("mimeType").and_then(|x| x.as_str()).map(str::trim) else {
+            continue;
+        };
+        let Some(b64) = item.get("dataBase64").and_then(|x| x.as_str()).map(str::trim) else {
+            continue;
+        };
+        if mime.is_empty() || b64.is_empty() {
+            continue;
+        }
+        let approx_bytes = (b64.len() / 4) * 3;
+        out.push(ConnectorGeneratedArtifact {
+            name: item
+                .get("name")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            mime_type: mime.to_string(),
+            data_base64: b64.to_string(),
+            size_bytes: approx_bytes,
+        });
+    }
+    out
 }
 
 fn build_openai_user_content(
@@ -3241,6 +3366,7 @@ pub async fn invoke_connector_upstream_multimodal_with_session(
             let mut acc = String::new();
             let mut thought_acc = String::new();
             let mut usage: Option<Value> = None;
+            let mut output_artifacts: Vec<ConnectorGeneratedArtifact> = Vec::new();
 
             for line in text_body.lines() {
                 let trimmed = line.trim();
@@ -3263,6 +3389,35 @@ pub async fn invoke_connector_upstream_multimodal_with_session(
                                     acc.push_str(t);
                                 }
                             }
+                            if !is_thought {
+                                if let Some(inline) = part
+                                    .get("inlineData")
+                                    .or_else(|| part.get("inline_data"))
+                                    .and_then(|x| x.as_object())
+                                {
+                                    let mime_opt = inline
+                                        .get("mimeType")
+                                        .or_else(|| inline.get("mime_type"))
+                                        .and_then(|x| x.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
+                                    let data_opt = inline
+                                        .get("data")
+                                        .and_then(|x| x.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
+                                    if let (Some(mime), Some(b64)) = (mime_opt, data_opt) {
+                                        let approx_bytes = (b64.len() / 4) * 3;
+                                        let idx = output_artifacts.len() + 1;
+                                        output_artifacts.push(ConnectorGeneratedArtifact {
+                                            name: Some(format!("generated-artifact-{}", idx)),
+                                            mime_type: mime.to_string(),
+                                            data_base64: b64.to_string(),
+                                            size_bytes: approx_bytes,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                     if let Some(um) = v.get("usageMetadata") {
@@ -3272,7 +3427,7 @@ pub async fn invoke_connector_upstream_multimodal_with_session(
                     }
                 }
             }
-            if acc.trim().is_empty() {
+            if acc.trim().is_empty() && output_artifacts.is_empty() {
                 return Err(HubError::new(
                     "UPSTREAM_ERROR",
                     "Gemini upstream returned empty response",
@@ -3289,6 +3444,7 @@ pub async fn invoke_connector_upstream_multimodal_with_session(
                 usage,
                 model: Some(model.to_string()),
                 provider_session_id: None,
+                output_artifacts,
             })
         }
         "qwen" | "doubao" | "hermes" | "ds-bot" => {
@@ -3540,7 +3696,8 @@ pub async fn invoke_connector_upstream_multimodal_with_session(
                     .or_else(|| v.get("reply").and_then(|x| x.as_str()))
                     .or_else(|| v.pointer("/result/text").and_then(|x| x.as_str()))
                     .unwrap_or("");
-                if !extracted.trim().is_empty() {
+                let output_artifacts = extract_json_output_artifacts(&v);
+                if !extracted.trim().is_empty() || !output_artifacts.is_empty() {
                     let usage = v.get("usage").cloned();
                     return Ok(ConnectorStreamOutcome {
                         text: extracted.to_string(),
@@ -3548,6 +3705,7 @@ pub async fn invoke_connector_upstream_multimodal_with_session(
                         usage,
                         model: used_model,
                         provider_session_id: discovered_session_id.or(header_session_id),
+                        output_artifacts,
                     });
                 }
             }
@@ -3585,6 +3743,7 @@ pub async fn invoke_connector_upstream_multimodal_with_session(
                 usage: None,
                 model: used_model,
                 provider_session_id: discovered_session_id.or(header_session_id),
+                output_artifacts: Vec::new(),
             })
         }
         _ => Err(HubError::new(
@@ -3595,10 +3754,12 @@ pub async fn invoke_connector_upstream_multimodal_with_session(
     }
 }
 
-/// Invokes an enrolled connector upstream for a RHEA-680 background friend collaboration turn.
-/// - Stateless providers receive thread-scoped `system_prefix` + recent `K` thread turns + `prompt`.
+/// Invokes an enrolled connector upstream for a RHEA-680 / RHEA-731 background friend collaboration turn.
+/// - Stateless providers receive thread-scoped `system_prefix` + recent `K` thread turns + `prompt` + explicitly authorized `attachments`.
 /// - Stateful providers (`hermes`) additionally receive/propagate `provider_session_id` (thread-exclusive,
-///   never reusing the user's direct DM session) and send delta-only payloads on resumed sessions.
+///   never reusing the user's direct DM session), encode authorized multimodal attachments via OpenAI content arrays,
+///   and send delta-only payloads on resumed sessions.
+/// - Fails closed (`415 PROVIDER_UNSUPPORTED_ATTACHMENT`) when the target provider does not support any attachment.
 #[allow(clippy::too_many_arguments)]
 pub async fn invoke_connector_upstream_collab(
     provider_id: &str,
@@ -3607,10 +3768,12 @@ pub async fn invoke_connector_upstream_collab(
     system_prefix: Option<&str>,
     prompt: &str,
     history_turns: &[(String, String)],
+    attachments: &[crate::models::ConnectorAttachmentInput],
     provider_session_id: Option<&str>,
     allow_loopback: bool,
     timeout_ms: u64,
 ) -> HubResult<ConnectorStreamOutcome> {
+    validate_provider_collab_attachments(provider_id, attachments)?;
     let clamped_timeout = timeout_ms.clamp(50, 90_000);
     if provider_id == "hermes" {
         let client = reqwest::Client::builder()
@@ -3638,7 +3801,8 @@ pub async fn invoke_connector_upstream_collab(
                 "content": content
             }));
         }
-        msgs.push(json!({ "role": "user", "content": prompt }));
+        let user_content = build_openai_user_content("hermes", prompt, attachments)?;
+        msgs.push(json!({ "role": "user", "content": user_content }));
         let mut req_body = json!({
             "model": m,
             "messages": msgs,
@@ -3690,13 +3854,15 @@ pub async fn invoke_connector_upstream_collab(
                 .or_else(|| v.get("text").and_then(|x| x.as_str()))
                 .or_else(|| v.get("reply").and_then(|x| x.as_str()))
                 .unwrap_or("");
-            if !extracted.trim().is_empty() {
+            let output_artifacts = extract_json_output_artifacts(&v);
+            if !extracted.trim().is_empty() || !output_artifacts.is_empty() {
                 return Ok(ConnectorStreamOutcome {
                     text: extracted.to_string(),
                     thought: None,
                     usage: v.get("usage").cloned(),
                     model: Some(m.to_string()),
                     provider_session_id: body_sid,
+                    output_artifacts,
                 });
             }
         }
@@ -3721,15 +3887,15 @@ pub async fn invoke_connector_upstream_collab(
         };
         collab_cfg.system_instruction = Some(merged);
     }
-    // Use isolated_run = false so thread-scoped systemInstruction & history_turns are transmitted.
-    // Attachments are empty here unless explicitly authorized, preserving strict isolation.
+    // Use isolated_run = false so thread-scoped systemInstruction, history_turns & explicitly
+    // authorized attachments are transmitted to the target provider.
     let fut = invoke_connector_upstream_multimodal(
         provider_id,
         &collab_cfg,
         secret,
         prompt,
         history_turns,
-        &[],
+        attachments,
         false,
         allow_loopback,
         clamped_timeout.max(500),
