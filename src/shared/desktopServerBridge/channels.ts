@@ -10,6 +10,8 @@ export const DESKTOP_SERVER_PROFILE_CHANNELS = {
   clearSession: 'desktop-server:profiles:clear-session',
   proxyRequest: 'desktop-server:profiles:proxy-request',
   refreshSession: 'desktop-server:profiles:refresh-session',
+  socket: 'desktop-server:profiles:socket',
+  socketEvent: 'desktop-server:profiles:socket-event',
   issueWsTicket: 'desktop-server:profiles:issue-ws-ticket',
   abortScope: 'desktop-server:profiles:abort-scope',
   getStorageHealth: 'desktop-server:profiles:storage-health',
