@@ -805,6 +805,10 @@ describe.skipIf(!process.env.BOTARK_RUST_HUB_BIN)(
         }>('auth/login', {
           username: 'admin_ci', password: 'WireAdminPass!2026', deviceName: 'CI', platform: 'linux'
         })
+        // Bootstrap administrators must complete the normal password rotation first.
+        await mutate('auth/password/change', {
+          currentPassword: 'WireAdminPass!2026', newPassword: 'RotatedWirePass!2026'
+        }, admin.accessToken)
         const { inviteToken } = await mutate<{ inviteToken: string }>('admin/invites', { maxUses: 1 }, admin.accessToken)
         expect(inviteToken).toMatch(/^hubinv_/)
         openExternalMock.mockImplementation(followRedirectsInBrowser)

@@ -603,6 +603,7 @@ jobs:
           cd android/BotArk
           bash gradlew :app:testDebugUnitTest --tests '*OAuthWireRegressionTest' --no-daemon || result=1
           report=app/build/test-results/testDebugUnitTest/TEST-com.qybaihe.botark.OAuthWireRegressionTest.xml
+          grep -E 'at com.qybaihe.botark.*\.kt:[0-9]+' "$report" | head -30 || true
           grep -F 'OAuthWireRegression[rust_hub_bin]' "$report" || result=1
           exit "$result"
       - name: Dual-stack Hub parity verification (ephemeral loopback)

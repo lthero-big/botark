@@ -1242,7 +1242,9 @@ export async function loginWithDesktopOAuth(
   const cancel = (): void => { void bridge.cancel(hubId).catch(() => undefined) }
   signal?.addEventListener('abort', cancel, { once: true })
   try {
-    const result = await bridge.start(hubId, provider, invite)
+    const result = invite === undefined
+      ? await bridge.start(hubId, provider)
+      : await bridge.start(hubId, provider, invite)
     if (signal?.aborted) throw new HubClientError(400, 'OAUTH_CANCELLED', '登录已取消。')
     if (!result.ok) throw new HubClientError(403, result.errorCode, '桌面 OAuth 登录失败。')
     const { session, device } = result
