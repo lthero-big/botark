@@ -588,6 +588,11 @@ export interface ClosedPlatformCollabCapability {
 }
 
 export interface LocalNodeCollabJobLease {
+  readonly jobKind?: 'group_chat_relay' | 'friend_collab'
+  readonly prompt?: string
+  readonly nodeId?: string
+  readonly deviceId?: string
+  readonly targetRouteKey?: string
   readonly leaseId: string
   readonly runId: string
   readonly collabThreadId: string

@@ -1,3 +1,5 @@
+import { workspaceDirectory, relayReady } from '@/lib/workspaceDirectory'
+import { publishLocalBot, withdrawLocalBot, pruneLocalNode, type LocalGrant } from '@/services/localNodeAccess'
 import {
   clearPendingRefreshAttempt,
   createWebAuthTabCoordinator,
@@ -1042,6 +1044,7 @@ export interface HubConnectionStoreState {
   }>
 
   // Real data sync & messaging
+  readonly changeLocalGrant: (grant: LocalGrant | HubBotDirectoryItem) => Promise<void>
   readonly syncActiveHub: () => Promise<void>
   readonly connectActiveWs: (conversationId?: string) => Promise<void>
   readonly selectConversation: (conversationId: string) => Promise<void>
@@ -2171,6 +2174,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     }
   }
 
+  let directoryEpoch = 0
+  const invalidateBot = (hubId: string, accountId: string, routeKey: string) => {
+    directoryEpoch++
+    updateScopeData(hubId, accountId, prev => ({ ...prev, bots: prev.bots.filter(b => b.routeKey !== routeKey) }))
+    const bridge = globalThis.window?.botark?.executionNode
+    if (bridge) void pruneLocalNode(bridge, hubId, accountId, key => key === routeKey).catch(() => undefined)
+  }
+
   const applyLiveWsEvent = (
     hubId: string,
     accountId: string,
@@ -2192,6 +2203,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return
     }
 
+    if (ev.type === 'bot.revoked') {
+      if (typeof ev.payload.routeKey === 'string') invalidateBot(hubId, accountId, ev.payload.routeKey)
+      if (get().getActiveScopeKey() === scopeKey) void get().syncActiveHub()
+      return
+    }
+    if (ev.type === 'group_relay.job_updated' && get().getActiveScopeKey() === scopeKey &&
+        get().getActiveScopedData()?.activeConversationId === frame.conversationId) {
+      const { state, targetDisplayName } = ev.payload
+      if (typeof state === 'string' && typeof targetDisplayName === 'string') {
+        pushNotice(state === 'completed' ? 'success' : 'warning', targetDisplayName + ' · 本地节点 · ' + state)
+      }
+    }
+
     // Rust Hub unified config invalidation (`config.changed` / `config.invalidated`)
     if (ev.type === 'config.changed' || ev.type === 'config.invalidated') {
       const incomingSeq = readNumericVersion(ev.payload, 'configSeq', 'seq', 'version')
@@ -2204,6 +2228,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         updateScopeData(hubId, accountId, (prev) => ({
           ...prev,
           configSeq: Math.max(prev.configSeq ?? 0, incomingSeq)
+        }))
+      }
+      if (ev.payload.domain === 'node' && ev.payload.status === 'offline') {
+        directoryEpoch++
+        updateScopeData(hubId, accountId, prev => ({
+          ...prev,
+          nodes: prev.nodes.map(n => n.nodeId === ev.payload.nodeId ? { ...n, status: 'offline' as const } : n)
         }))
       }
       if (ev.payload['domain'] === 'prompt_templates') {
@@ -4531,6 +4562,34 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return desktopVaultHydrationPromise
     },
 
+    changeLocalGrant: async grant => {
+      const bridge = globalThis.window?.botark?.executionNode
+      const scope = get().getActiveScopedData()
+      const key = get().getActiveScopeKey()
+      if (!bridge || !scope || !key) throw new Error('No desktop session')
+      const { hubId, accountId } = scope
+      const active = () => get().getActiveScopeKey() === key && get().wsStatus === 'connected' &&
+        get().getActiveProfile()?.connectionState === 'connected' &&
+        get().getActiveScopedData()?.policy?.workspaceMode === 'shared_workspace' &&
+        get().getActiveScopedData()?.policy?.workspaceId === grant.workspaceId
+      try {
+        await runAuthed(async (auth, profile, session) => {
+          if (profile.hubId !== hubId || session.accountId !== accountId) throw new Error('Session changed')
+          if ('route' in grant) {
+            if (grant.route.accountId !== accountId || grant.route.hubId !== hubId ||
+                grant.locality !== 'desktop_local_node' || grant.tenantId !== session.tenantId) throw new Error('Wrong owner')
+            await withdrawLocalBot(bridge, auth, grant)
+            invalidateBot(hubId, accountId, grant.routeKey)
+          } else {
+            if (grant.hubId !== hubId || grant.accountId !== accountId || !active()) throw new Error('Workspace changed')
+            await publishLocalBot(bridge, auth, grant, session.deviceId, active)
+          }
+        })
+      } finally {
+        if (get().getActiveScopeKey() === key) await get().syncActiveHub()
+      }
+    },
+
     syncActiveHub: async () => {
       if (getDesktopServerProfilesBridge()) {
         await ensureDesktopVaultHydrated()
@@ -4542,6 +4601,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const hubId = profile.hubId
       const accountId = session.accountId
 
+      const epoch = ++directoryEpoch
       set({ syncing: true })
       try {
         const shouldFetchUserAuth =
@@ -4588,6 +4648,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ])
         )
 
+        if (epoch !== directoryEpoch || get().getActiveScopeKey() !== makeHubScopeKey(hubId, accountId)) return
         const currentScoped = get().scopedData[makeHubScopeKey(hubId, accountId)]
         const existingConvId = currentScoped?.activeConversationId
         const nextActiveConvId =
@@ -4607,7 +4668,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           return reprojectScopedDataFromDirectory({
             ...prev,
             previews,
-            bots,
+            bots: workspaceDirectory(bots, policy, hubId, accountId, session.tenantId),
             nodes,
             connectors,
             policy,
@@ -5059,6 +5120,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       try {
         const botParticipants = botRoutes.map((route) => {
           const found = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))
+          if (!found || (kind === 'dm' && found.locality === 'desktop_local_node') ||
+              (kind === 'group' && !relayReady(found, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected'))) {
+            throw new HubClientError(403, 'WORKSPACE_MISMATCH', '请检查工作区授权、独立会话能力及节点心跳')
+          }
           return {
             participantId: `${route.providerId}_${route.accountId}_${route.botId}`,
             kind: 'bot' as const,
@@ -5224,11 +5289,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         targetRoutes = groupBotParticipants.map((p) => p.route)
       }
 
+      if (conv?.kind === 'group' && targetRoutes.some(r => !scoped.bots.some(b => b.routeKey === buildBotRouteKey(r)))) {
+        pushNotice('error', '目标已撤权或不属于当前工作区，请刷新群成员')
+        return { ok: false, error: '目标未授权' }
+      }
+      if (conv?.kind === 'group' && targetRoutes.some(r => {
+        const bot = scoped.bots.find(b => b.routeKey === buildBotRouteKey(r))
+        return bot?.availability?.closedPlatformCollabCapability?.targetSupport?.isolatedSessionMode === 'none'
+      })) {
+        const error = '目标没有独立会话，请改用官方 MCP 或手工桥接'
+        pushNotice('warning', error)
+        return { ok: false, error }
+      }
       const offlineLocalRoutes = targetRoutes.filter((route) => {
         const dirBot = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))
         if (!dirBot || dirBot.locality !== 'desktop_local_node') return false
-        const node = scoped.nodes.find((n) => n.nodeId === dirBot.executionNodeId)
-        return !node || node.status !== 'online'
+        return !relayReady(dirBot, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected')
       })
 
       if (offlineLocalRoutes.length > 0 && offlineLocalRoutes.length === targetRoutes.length) {
@@ -5237,7 +5313,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           await runAuthed((auth) =>
             dispatchToHubBots(auth, conversationId, {
               targetRoutes: offlineLocalRoutes,
-              text: cleanText,
               failOnAllOffline: true
             })
           )
@@ -5282,12 +5357,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           postHubMessage(auth, conversationId, {
             text: cleanText,
             replyToMessageId,
-            mentions,
+            mentions: conv?.kind === 'group' ? targetRoutes : mentions,
             ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
             ...(cleanReferences.length > 0 ? { references: cleanReferences } : {}),
             idempotencyKey: idem
           })
         )
+        for (const receipt of posted.routingReceipts ?? []) {
+          if (receipt.locality === 'desktop_local_node') pushNotice(receipt.relayState ? 'success' : 'warning',
+            receipt.routeKey + ' · ' + (receipt.relayState ?? receipt.deliveryStatus))
+        }
         const previewSnippet =
           posted.data.text.trim() ||
           (posted.data.attachments && posted.data.attachments.length > 0
@@ -5324,12 +5403,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           (c) => !c.revoked && c.hasCredential !== false
         )
         const findConnectorForRoute = (route: BotRouteTuple): HubCloudConnectorView | undefined =>
+          scoped.bots.some(b => b.routeKey === buildBotRouteKey(route) && b.locality === 'cloud_bot') && route.hubId === hubId ?
           enrolledConnectors.find(
             (c) =>
               c.providerId === route.providerId &&
               c.accountId === route.accountId &&
               c.botId === route.botId
-          )
+          ) : undefined
         const resolveBotDisplayName = (route: BotRouteTuple, connector: HubCloudConnectorView): string =>
           conv?.participants.find((p) => p.route && buildBotRouteKey(p.route) === buildBotRouteKey(route))
             ?.displayName ??
@@ -5538,6 +5618,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 if (nextWaveRoutes.length === 0) break
                 const relayPrompt = nextPrompts.join('\n\n')
                 turnsUsed += nextWaveRoutes.length
+                for (const route of nextWaveRoutes) {
+                  const key = buildBotRouteKey(route)
+                  if (!get().getActiveScopedData()?.bots.some(b => b.routeKey === key && b.locality === 'desktop_local_node')) continue
+                  const sourceMessageId = relayContextByTarget[key]?.parentMessageId
+                  if (!sourceMessageId) continue
+                  await runAuthed(auth => dispatchToHubBots(auth, conversationId, { targetRoutes: [route], sourceMessageId }))
+                    .catch(() => pushNotice('warning', '本地接力失败，请检查授权与节点状态'))
+                }
                 const nextWaveRes = await executeTargetWave(
                   nextWaveRoutes,
                   relayPrompt,
@@ -5807,8 +5895,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             workspaceId: mode === 'shared_workspace' ? (workspaceId ?? 'ws-boardroom-alpha') : null
           })
         )
+        if (mode === 'isolated_account') {
+          directoryEpoch++
+          const bridge = globalThis.window?.botark?.executionNode
+          if (bridge) await pruneLocalNode(bridge, hubId, accountId, () => true)
+        }
         updateScopeData(hubId, accountId, (prev) => ({
           ...prev,
+          ...(mode === 'isolated_account' ? { bots: [] } : {}),
           policy: res.policy,
           lastCollaborationImpact: res.impact
         }))

@@ -518,7 +518,8 @@ export interface HubBotRouteReceipt {
   readonly providerId: HubPlatformId
   readonly locality: 'cloud_bot' | 'desktop_local_node'
   readonly executionNodeId?: string
-  readonly deliveryStatus: 'routed_cloud' | 'routed_local_node' | 'node_offline_queueable'
+  readonly relayState?: string
+  readonly deliveryStatus: 'capability_restricted' | 'routed_cloud' | 'routed_local_node' | 'node_offline_queueable'
   readonly queueable: boolean
   readonly errorCode?: 'EXECUTION_NODE_OFFLINE'
   readonly errorMessage?: string
@@ -697,6 +698,8 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
       return '请求过于频繁，请稍候几秒后再试。'
     case 'FULL_HISTORY_FORBIDDEN':
       return '安全边界禁止向好友转发完整人类私聊历史，请仅授权必要摘要或摘录。'
+    case 'WORKSPACE_MISMATCH':
+      return '目标不属于当前工作区。请在通讯录核对工作区 ID，并在 Bot 接入中重新授权。'
     case 'ISOLATED_ACCOUNT_DENIED':
       return '目标或发起账号处于隔离模式，无法发起跨账号协作。'
     case 'FRIEND_RELATIONSHIP_ISOLATED':
@@ -2382,17 +2385,11 @@ export async function ackHubCursor(
 }
 
 export async function fetchDirectoryBots(auth: HubAuthParams): Promise<HubBotDirectoryItem[]> {
-  const res = await requestAuthedJson<{ bots: HubBotDirectoryItem[] }>(auth, 
-    `${auth.endpointUrl}/api/hub/v1/directory/bots`,
-    {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${auth.accessToken}`,
-        'X-Client-Version': WEB_HUB_CLIENT_VERSION
-      }
-    }
-  )
-  return res.bots ?? []
+  const res = await requestAuthedJson<{ bots: { bot: HubBotDirectoryItem; availability: HubBotDirectoryItem['availability'] }[] }>(
+    auth, auth.endpointUrl + '/api/hub/v1/directory/bots/availability', {
+      method: 'GET', headers: { Authorization: 'Bearer ' + auth.accessToken, 'X-Client-Version': WEB_HUB_CLIENT_VERSION }
+    })
+  return res.bots.map(({ bot, availability }) => ({ ...bot, availability }))
 }
 
 export async function fetchExecutionNodes(
@@ -2417,6 +2414,8 @@ export async function dispatchToHubBots(
   input: {
     readonly targetRoutes: readonly BotRouteTuple[]
     readonly text?: string
+    readonly prompt?: string
+    readonly sourceMessageId?: string
     readonly failOnAllOffline?: boolean
   }
 ): Promise<{ receipts: readonly HubBotRouteReceipt[]; anyNodeOffline: boolean }> {
@@ -3912,4 +3911,26 @@ export async function exportHubConversation(
     truncated,
     limitBytes
   }
+}
+
+export async function registerLocalBot(auth: HubAuthParams, input: {
+  botId: string; displayName: string; executionNodeId: string; workspaceId: string
+}) {
+  const result = await requestAuthedJson<{ bot: HubBotDirectoryItem }>(auth, auth.endpointUrl + '/api/hub/v1/directory/bots', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + auth.accessToken, 'Content-Type': 'application/json', ...buildReplayHeaders(auth.clockOffsetMs) },
+    body: JSON.stringify({
+      botId: input.botId, displayName: input.displayName, providerId: 'gemini-web',
+      executionNodeId: input.executionNodeId, workspaceId: input.workspaceId,
+      locality: 'desktop_local_node', visibilityScope: 'shared_workspace', onlineStatus: 'offline',
+      enabled: true, acceptsDelegation: true, capabilities: ['text']
+    })
+  })
+  return result.bot
+}
+
+export function revokeLocalBot(auth: HubAuthParams, routeKey: string) {
+  return requestAuthedJson(auth, auth.endpointUrl + '/api/hub/v1/directory/bots/' + encodeURIComponent(routeKey), {
+    method: 'DELETE', headers: { Authorization: 'Bearer ' + auth.accessToken, ...buildReplayHeaders(auth.clockOffsetMs) }
+  })
 }

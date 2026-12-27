@@ -739,6 +739,7 @@ const desktopServerApi: DesktopServerApiSurface = {
 try {
   contextBridge.exposeInMainWorld('electron', bridge)
   contextBridge.exposeInMainWorld('api', desktopServerApi)
+  contextBridge.exposeInMainWorld('botark', { executionNode: desktopServerApi.executionNode })
   contextBridge.exposeInMainWorld('desktopHubOAuth', {
     start: (hubId: string, provider: 'google' | 'github') =>
       ipcRenderer.invoke('desktop-hub:oauth-start', hubId, provider),
