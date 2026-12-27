@@ -82,6 +82,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hub/v1/auth/register", post(handle_registration))
         .route("/api/hub/v1/auth/bootstrap", post(handle_registration))
         .route("/api/hub/v1/auth/methods", get(handle_methods))
+        .route("/api/hub/v1/auth/identities", get(handle_auth_identities))
+        .route("/api/hub/v1/auth/oauth/exchange", post(handle_oauth_exchange))
+        .route(
+            "/api/hub/v1/auth/oauth/{provider}/start",
+            get(handle_oauth_start).post(handle_oauth_start),
+        )
+        .route(
+            "/api/hub/v1/auth/oauth/{provider}/link/start",
+            post(handle_oauth_link_start),
+        )
+        .route(
+            "/api/hub/v1/auth/oauth/{provider}/callback",
+            get(handle_oauth_callback),
+        )
+        .route(
+            "/api/hub/v1/auth/oauth/{provider}",
+            delete(handle_oauth_unlink),
+        )
         .route(
             "/api/hub/v1/auth/password/change",
             post(handle_change_password),
@@ -972,8 +990,412 @@ async fn handle_pull_config_events(
 async fn handle_methods(State(state): State<AppState>) -> Response {
     json_ok(
         StatusCode::OK,
-        json!({"ok":true,"selfRegistrationEnabled":false,"registrationPolicy":state.hub.inner.read().unwrap().users_state.registration_policy,"oauthProviders":[]}),
+        json!({
+            "ok": true,
+            "selfRegistrationEnabled": false,
+            "registrationPolicy": state.hub.inner.read().unwrap().users_state.registration_policy,
+            "oauthProviders": state.hub.oauth_enabled_providers()
+        }),
     )
+}
+
+async fn handle_auth_identities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    Ok(json_ok(
+        StatusCode::OK,
+        state.hub.oauth_list_my_identities(&ctx)?,
+    ))
+}
+
+async fn handle_oauth_link_start(
+    State(state): State<AppState>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    if !state.hub.config.oauth.enabled {
+        return Err(HubError::new(
+            "OAUTH_DISABLED",
+            "OAuth is disabled",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    let (_, ctx) = auth_device(&state.hub, &headers, "device:manage")?;
+    replay(&state.hub, &headers, &format!("oauth-link:{}", ctx.device_id))?;
+    let obj = parse_json_object(body)?;
+    assert_no_auth_payload_secrets(&obj, false)?;
+    let current_password = obj.get("currentPassword").and_then(Value::as_str);
+    Ok(json_ok(
+        StatusCode::OK,
+        state
+            .hub
+            .oauth_start_link(&ctx, &provider, current_password)?,
+    ))
+}
+
+async fn handle_oauth_start(
+    State(state): State<AppState>,
+    method: Method,
+    Path(provider): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let obj = if method == Method::POST {
+        let b = parse_json_object(body)?;
+        assert_no_auth_payload_secrets(&b, false)?;
+        b
+    } else {
+        json!({})
+    };
+
+    let pick = |json_keys: &[&str], query_keys: &[&str]| -> Option<String> {
+        for k in json_keys {
+            if let Some(s) = obj.get(*k).and_then(Value::as_str) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        for k in query_keys {
+            if let Some(s) = q.get(*k) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let start_input = crate::oauth::OAuthStartInput {
+        provider,
+        client_kind: pick(&["clientKind", "client_kind"], &["clientKind", "client_kind"]),
+        purpose: pick(&["purpose", "mode"], &["purpose", "mode"]),
+        invite_token: pick(&["inviteToken", "invite"], &["inviteToken", "invite"]),
+        redirect_uri: pick(&["redirectUri", "redirect_uri"], &["redirectUri", "redirect_uri"]),
+        return_to: pick(&["returnTo", "return_to"], &["returnTo", "return_to"]),
+        app_code_challenge: pick(
+            &["appCodeChallenge", "app_code_challenge", "codeChallenge", "code_challenge"],
+            &["appCodeChallenge", "app_code_challenge", "codeChallenge", "code_challenge"],
+        ),
+        app_code_challenge_method: pick(
+            &["appCodeChallengeMethod", "codeChallengeMethod", "code_challenge_method"],
+            &["appCodeChallengeMethod", "codeChallengeMethod", "code_challenge_method"],
+        ),
+        app_state: pick(&["appState", "app_state"], &["appState", "app_state"]),
+        link_code: pick(&["linkCode", "link_code"], &["linkCode", "link_code"]),
+    };
+
+    let started = state.hub.oauth_start_flow(start_input)?;
+    let wants_json = method == Method::POST
+        || header_str(&headers, "accept")
+            .is_some_and(|a| a.to_ascii_lowercase().contains("application/json"));
+
+    let mut resp = if wants_json {
+        json_ok(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "provider": started.provider,
+                "clientKind": started.client_kind,
+                "authorizeUrl": started.authorize_url,
+                "state": started.state
+            }),
+        )
+    } else {
+        let mut r = StatusCode::FOUND.into_response();
+        if let Ok(loc) = HeaderValue::from_str(&started.authorize_url) {
+            r.headers_mut().insert(header::LOCATION, loc);
+        }
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        r.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        r
+    };
+    if let Ok(hv) = HeaderValue::from_str(&started.set_cookie_header) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    Ok(resp)
+}
+
+async fn handle_oauth_callback(
+    State(state): State<AppState>,
+    Path(provider): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let is_https = state.hub.config.oauth.is_https_public_origin();
+    let clear_cookie = crate::oauth::build_clear_flow_cookie_header(is_https);
+    let flow_cookie = crate::oauth::extract_flow_cookie(&headers, is_https);
+    let wants_json = header_str(&headers, "accept")
+        .is_some_and(|a| a.to_ascii_lowercase().contains("application/json"));
+
+    let outcome = match state
+        .hub
+        .oauth_handle_callback(
+            &provider,
+            q.get("code").map(String::as_str),
+            q.get("state").map(String::as_str),
+            flow_cookie.as_deref(),
+        )
+        .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            let mut resp = err.into_response();
+            if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+            return resp;
+        }
+    };
+
+    let attach_common = |resp: &mut Response| {
+        if let Ok(hv) = HeaderValue::from_str(&outcome.clear_cookie_header) {
+            resp.headers_mut().append(header::SET_COOKIE, hv);
+        }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        resp.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    };
+
+    if wants_json {
+        let mut resp = if let Some(err) = outcome.error {
+            err.into_response()
+        } else {
+            json_ok(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "provider": outcome.provider,
+                    "purpose": outcome.purpose,
+                    "clientKind": outcome.client_kind,
+                    "exchangeCode": outcome.exchange_code,
+                    "linked": outcome.linked_provider,
+                    "appState": outcome.app_state,
+                    "returnTo": outcome.return_to
+                }),
+            )
+        };
+        attach_common(&mut resp);
+        return resp;
+    }
+
+    // Build validated browser/app redirect URL (NEVER puts access/refresh tokens in query)
+    let base_target = if outcome.client_kind == "web" {
+        let origin = state
+            .hub
+            .config
+            .oauth
+            .public_origin
+            .as_deref()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let path = outcome.return_to.as_deref().unwrap_or("/");
+        format!("{}{}", origin, path)
+    } else {
+        outcome.client_redirect_uri.clone()
+    };
+
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(ref err) = outcome.error {
+        let key = if outcome.purpose == "link" {
+            "link_error"
+        } else {
+            "auth_error"
+        };
+        params.push((key, err.code.clone()));
+    } else if let Some(ref linked) = outcome.linked_provider {
+        params.push(("linked", linked.clone()));
+    } else if let Some(ref code) = outcome.exchange_code {
+        params.push(("exchange_code", code.clone()));
+    }
+    if let Some(ref app_st) = outcome.app_state {
+        params.push(("app_state", app_st.clone()));
+    }
+
+    let encoded_qs = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(params.iter().map(|(k, v)| (*k, v.as_str())))
+        .finish();
+    let sep = if base_target.contains('?') { '&' } else { '?' };
+    let location = if encoded_qs.is_empty() {
+        base_target
+    } else {
+        format!("{}{}{}", base_target, sep, encoded_qs)
+    };
+
+    let mut resp = StatusCode::FOUND.into_response();
+    if let Ok(loc) = HeaderValue::from_str(&location) {
+        resp.headers_mut().insert(header::LOCATION, loc);
+    }
+    attach_common(&mut resp);
+    resp
+}
+
+async fn handle_oauth_exchange(
+    listen_port_ext: Option<axum::Extension<LocalListenPort>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    if !state.hub.config.oauth.enabled {
+        return Err(HubError::new(
+            "OAUTH_DISABLED",
+            "OAuth is disabled",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    let scheme = resolve_auth_scheme(
+        &state.hub,
+        &headers,
+        peer.ip(),
+        "/api/hub/v1/auth/oauth/exchange",
+    )?;
+    let obj = parse_json_object(body)?;
+    assert_no_auth_payload_secrets(&obj, false)?;
+    let exchange_code = obj
+        .get("exchangeCode")
+        .or_else(|| obj.get("exchange_code"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let app_code_verifier = obj
+        .get("appCodeVerifier")
+        .or_else(|| obj.get("app_code_verifier"))
+        .or_else(|| obj.get("codeVerifier"))
+        .or_else(|| obj.get("code_verifier"))
+        .and_then(Value::as_str);
+    let requested_transport = obj.get("refreshTransport").and_then(Value::as_str);
+    let scopes = obj
+        .get("requestedScopes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        });
+
+    match requested_transport {
+        Some("cookie") => {
+            let cookie_ctx = validate_cookie_route_context(
+                &state.hub,
+                &headers,
+                scheme,
+                listen_port_ext.map(|e| e.0),
+                "/api/hub/v1/auth/oauth/exchange",
+            )?;
+            replay(&state.hub, &headers, "auth:oauth-exchange")?;
+            let spec = CookieTransportSpec {
+                canonical_origin: &cookie_ctx.canonical_origin,
+                scheme: cookie_ctx.scheme,
+                listen_port: cookie_ctx.listen_port,
+                expected_cookie_name: &cookie_ctx.expected_cookie_name,
+            };
+            let session = state.hub.oauth_exchange_cookie(
+                exchange_code,
+                app_code_verifier,
+                obj.get("deviceName").and_then(Value::as_str),
+                obj.get("platform").and_then(Value::as_str),
+                obj.get("peerId").and_then(Value::as_str),
+                scopes,
+                spec,
+            )?;
+            let hs = state.hub.handshake_info();
+            let mut resp = json!({
+                "ok": true,
+                "cookieRefreshActive": true,
+                "csrfToken": session.csrf_token,
+                "mustChangePassword": session.user.as_ref().is_some_and(|u| u.must_change_password),
+                "user": session.user,
+                "device": session.issued.device,
+                "accessToken": session.issued.access_token,
+                "signingKeyBase64Url": session.issued.signing_key_base64_url,
+                "credential": session.issued.credential,
+                "hubId": hs.hub_id,
+                "protocolVersion": hs.protocol_version,
+                "minClientVersion": hs.min_client_version,
+                "serverTimeMs": hs.server_time_ms,
+                "wsPath": hs.ws_path,
+                "handshake": hs
+            });
+            filter_signing_key(&headers, &session.issued.device.scopes, &mut resp);
+            let mut http_resp = json_ok(StatusCode::OK, resp);
+            if let Ok(hv) = HeaderValue::from_str(&session.set_cookie_header) {
+                http_resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+            Ok(http_resp)
+        }
+        None | Some("json") => {
+            replay(&state.hub, &headers, "auth:oauth-exchange")?;
+            let (user, issued) = state.hub.oauth_exchange_json(
+                exchange_code,
+                app_code_verifier,
+                obj.get("deviceName").and_then(Value::as_str),
+                obj.get("platform").and_then(Value::as_str),
+                obj.get("peerId").and_then(Value::as_str),
+                scopes,
+            )?;
+            let hs = state.hub.handshake_info();
+            let mut resp = json!({
+                "ok": true,
+                "mustChangePassword": user.must_change_password,
+                "user": user,
+                "device": issued.device,
+                "accessToken": issued.access_token,
+                "refreshToken": issued.refresh_token,
+                "signingKeyBase64Url": issued.signing_key_base64_url,
+                "credential": issued.credential,
+                "hubId": hs.hub_id,
+                "protocolVersion": hs.protocol_version,
+                "minClientVersion": hs.min_client_version,
+                "serverTimeMs": hs.server_time_ms,
+                "wsPath": hs.ws_path,
+                "handshake": hs
+            });
+            filter_signing_key(&headers, &issued.device.scopes, &mut resp);
+            Ok(json_ok(StatusCode::OK, resp))
+        }
+        Some(_) => Err(HubError::invalid_input(
+            "Unsupported refreshTransport (expected json | cookie)",
+        )),
+    }
+}
+
+async fn handle_oauth_unlink(
+    State(state): State<AppState>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    if !state.hub.config.oauth.enabled {
+        return Err(HubError::new(
+            "OAUTH_DISABLED",
+            "OAuth is disabled",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    let (_, ctx) = auth_device(&state.hub, &headers, "device:manage")?;
+    replay(&state.hub, &headers, &format!("oauth-unlink:{}", ctx.device_id))?;
+    let obj = parse_json_object(body)?;
+    assert_no_auth_payload_secrets(&obj, false)?;
+    let current_password = obj.get("currentPassword").and_then(Value::as_str);
+    Ok(json_ok(
+        StatusCode::OK,
+        state
+            .hub
+            .oauth_unlink_identity(&ctx, &provider, current_password)?,
+    ))
 }
 fn replay(hub: &HubEngine, headers: &HeaderMap, key: &str) -> HubResult<()> {
     hub.verify_auth_replay(

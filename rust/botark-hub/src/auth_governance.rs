@@ -392,8 +392,9 @@ impl HubEngine {
         let mut i = self.inner.write().unwrap();
         let idx = self.checked_invite(&mut i, &json!({"inviteToken":token}), true)?;
         let v = &i.users_state.invites[idx];
+        let oauth_providers = self.oauth_enabled_providers();
         Ok(
-            json!({"ok":true,"valid":true,"status":"valid","role":v.role,"uses":v.uses,"maxUses":v.max_uses,"expiresAtMs":v.expires_at_ms,"oauthProviders":[]}),
+            json!({"ok":true,"valid":true,"status":"valid","role":v.role,"uses":v.uses,"maxUses":v.max_uses,"expiresAtMs":v.expires_at_ms,"oauthProviders":oauth_providers}),
         )
     }
     pub fn register_governed(&self, b: &Value, bootstrap: bool) -> HubResult<HubUserView> {
@@ -912,7 +913,7 @@ impl HubEngine {
                 }
                 out["registrationPolicy"] = json!(i.users_state.registration_policy);
                 out["selfRegistrationEnabled"] = json!(false);
-                out["oauthProviders"] = json!([]);
+                out["oauthProviders"] = json!(self.oauth_enabled_providers());
                 if method == "GET" {
                     "admin.read"
                 } else {
