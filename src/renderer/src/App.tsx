@@ -247,6 +247,7 @@ export default function App() {
   }, [hubNotice, clearHubNotice])
 
   useEffect(() => {
+    void useHubConnectionStore.getState().hydrateDesktopVault()
     const stop = startAdapterBridge()
     const stopNotifications = startDesktopNotifications()
     const stopMobileSync = startMobileSyncBridge()

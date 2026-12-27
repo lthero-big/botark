@@ -1,7 +1,10 @@
 import { redactSecretsInText } from '@shared/hub/delegationGuard'
 import type { LocalNodeCollabJobLease } from '@shared/hub/botAvailability'
 import { formatBotRouteKey } from '@shared/hub/types'
+import { existsSync, realpathSync } from 'node:fs'
 import { hostname } from 'node:os'
+import { resolve } from 'node:path'
+import { assertPathWithinAuthorizedRoots } from '../ipcSecurityGuard'
 import {
   makeHubAccountNamespace,
   type ExecutionNodeOnlineStatus,
@@ -60,6 +63,7 @@ export class LocalExecutionNodeManager {
   private displayName: string
   private readonly platform: 'mac' | 'windows' | 'linux'
   private exposedBotKeys: string[] = []
+  private authorizedWorkspaceRoots: string[] = []
   private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS
   private status: ExecutionNodeOnlineStatus = 'offline'
   private lastHeartbeatAtMs: number | null = null
@@ -94,6 +98,8 @@ export class LocalExecutionNodeManager {
       platform: this.platform,
       status: this.status,
       exposedBotKeys: [...this.exposedBotKeys],
+      authorizedWorkspaceRoots: [...this.authorizedWorkspaceRoots],
+      relayActive: Boolean(this.relay?.isRunning()),
       lastHeartbeatAtMs: this.lastHeartbeatAtMs,
       ...(this.lastReportedNode ? { lastReportedNode: { ...this.lastReportedNode } } : {}),
       ...(this.offlineReason ? { offlineReason: this.offlineReason } : {}),
@@ -163,6 +169,20 @@ export class LocalExecutionNodeManager {
         new Set(input.exposedBotKeys.map((k) => k.trim()).filter(Boolean))
       )
     }
+    if (Array.isArray(input.authorizedWorkspaceRoots)) {
+      const canonicalRoots: string[] = []
+      for (const rawRoot of input.authorizedWorkspaceRoots) {
+        if (typeof rawRoot !== 'string' || !rawRoot.trim() || rawRoot.includes('\0')) continue
+        const resolvedRoot = resolve(rawRoot.trim())
+        if (!existsSync(resolvedRoot)) continue
+        try {
+          canonicalRoots.push(realpathSync(resolvedRoot))
+        } catch {
+          /* ignore unreadable roots (fail-closed) */
+        }
+      }
+      this.authorizedWorkspaceRoots = Array.from(new Set(canonicalRoots))
+    }
     if (typeof input.heartbeatIntervalMs === 'number' && Number.isFinite(input.heartbeatIntervalMs)) {
       this.heartbeatIntervalMs = Math.max(
         MIN_HEARTBEAT_INTERVAL_MS,
@@ -178,6 +198,20 @@ export class LocalExecutionNodeManager {
 
     this.scheduleTimer()
     return this.heartbeatNow()
+  }
+
+  /**
+   * Fail-closed workspace boundary check for local execution node operations.
+   * Rejects when node is offline/unconfigured, when no authorized roots exist,
+   * or when realpath/symlink resolution escapes authorized roots.
+   */
+  assertAuthorizedWorkspacePath(
+    candidatePath: string
+  ): { readonly resolvedPath: string; readonly matchedRoot: string } {
+    if (!this.enabled || this.status !== 'online') {
+      throw new Error('Local execution node is offline or disabled (fail-closed).')
+    }
+    return assertPathWithinAuthorizedRoots(candidatePath, this.authorizedWorkspaceRoots)
   }
 
   heartbeatNow(): Promise<DesktopExecutionNodeStatusView> {
@@ -326,6 +360,10 @@ export class LocalRelayWorker {
     private readonly adapters: ReadonlyMap<string, IsolatedExecutor>,
     private readonly post = postCollabJob
   ) {}
+
+  isRunning(): boolean {
+    return Boolean(this.timer)
+  }
 
   start(params: PostExecutionNodeStatusParams, hubId: string, accountId: string): void {
     this.params = params

@@ -50,6 +50,7 @@ import { todayCancelLogin } from './today/todayClient'
 import { applyAllStoredProxies } from './muse/accountProxy'
 import { closeAllLocalProxyBridges } from './localProxyBridge'
 import { hardenVaultFilePermissions, registerVaultIpc } from './securityVault'
+import { parseSafeExternalUrl } from './ipcSecurityGuard'
 import {
   getDesktopServerProfileStore,
   registerDesktopServerIpc,
@@ -249,9 +250,14 @@ function createMainWindow(): BrowserWindow {
     if (mainWindow === win) mainWindow = null
   })
 
-  // Never open new Electron windows from the renderer; hand http(s) links to the OS.
+  // Never open new Electron windows from the renderer; hand validated http(s) links to the OS.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//.test(url)) void shell.openExternal(url)
+    try {
+      const safeUrl = parseSafeExternalUrl(url, { allowedProtocols: ['https:', 'http:'] })
+      void shell.openExternal(safeUrl)
+    } catch {
+      /* fail-closed: block disallowed protocols, credentials, or malformed URLs */
+    }
     return { action: 'deny' }
   })
 
@@ -364,7 +370,7 @@ app.whenReady().then(async () => {
   if (shouldAutoStartLegacyLanSync()) {
     void autoStartMobileSyncServer()
   }
-  registerVaultIpc()
+  registerVaultIpc(() => mainWindow)
   registerWorkspaceIpc(() => mainWindow)
   registerWorkspacePortalIpc(() => mainWindow)
   registerDispatchMcpIpc(() => mainWindow)

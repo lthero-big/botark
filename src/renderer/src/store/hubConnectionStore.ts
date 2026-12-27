@@ -132,6 +132,20 @@ import {
   formatRichReceiptMessage,
   type HubRichActionReceipt
 } from '@/lib/hubMessageParser'
+import {
+  abortDesktopHubScope,
+  clearDesktopSessionFromMain,
+  DESKTOP_VAULT_TOKEN_SENTINEL,
+  getDesktopServerProfilesBridge,
+  isDesktopVaultTokenSentinel,
+  migrateAndHydrateDesktopVaultSessions,
+  registerDesktopProxyEndpoint,
+  removeDesktopProfileFromMain,
+  saveDesktopSessionToVault,
+  setDesktopActiveSelection,
+  stripTokensForDesktopLocalStorage,
+  syncDesktopProfileToMain
+} from '@/services/desktopHubVaultBridge'
 import { setPromptTemplatesHubAdapter, usePromptStore } from './promptStore'
 
 const STORAGE_KEY = 'botark.hub.client.v1'
@@ -467,9 +481,10 @@ function loadPersistedState(): Partial<PersistedHubStateV1> {
 function persistState(state: Pick<HubConnectionStoreState, 'profiles' | 'activeProfileId' | 'activeAccountId' | 'scopedData'>): void {
   if (typeof window === 'undefined' || !window.localStorage) return
   try {
+    const sanitizedProfiles = stripTokensForDesktopLocalStorage(state.profiles)
     const payload: PersistedHubStateV1 = {
       version: 1,
-      profiles: state.profiles,
+      profiles: sanitizedProfiles,
       activeProfileId: state.activeProfileId,
       activeAccountId: state.activeAccountId,
       scopedData: state.scopedData
@@ -742,6 +757,12 @@ export interface HubConnectionStoreState {
   readonly refreshActiveToken: () => Promise<boolean>
   readonly revokeCurrentDevice: () => Promise<boolean>
   readonly handleSessionRevoked: (hubId: string, accountId: string, reason: string) => void
+  readonly hydrateDesktopVault: () => Promise<{
+    readonly ok: boolean
+    readonly migratedCount: number
+    readonly hydratedCount: number
+    readonly error?: string
+  }>
 
   // Real data sync & messaging
   readonly syncActiveHub: () => Promise<void>
@@ -1061,6 +1082,58 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       let pending = refreshLocks.get(lockKey)
       if (!pending) {
         pending = (async () => {
+          const desktopBridge = getDesktopServerProfilesBridge()
+          if (
+            desktopBridge &&
+            profile.hubId &&
+            (isDesktopVaultTokenSentinel(session.accessToken) ||
+              isDesktopVaultTokenSentinel(session.refreshToken))
+          ) {
+            const refreshed = await desktopBridge.refreshSession({
+              hubId: profile.hubId,
+              accountId,
+              useUserAuthEndpoint:
+                session.authMode === 'user_password' || Boolean(profile.userAuthEnabled)
+            })
+            if (!refreshed.ok) {
+              throw new HubClientError(
+                refreshed.statusCode ?? 401,
+                refreshed.errorCode,
+                refreshed.errorMessage
+              )
+            }
+            const nextSession: PairedAccountSession = {
+              ...session,
+              deviceId: refreshed.session.deviceId ?? session.deviceId,
+              sessionId: refreshed.session.sessionId ?? session.sessionId,
+              deviceKeyFingerprint:
+                refreshed.session.deviceKeyFingerprint ?? session.deviceKeyFingerprint,
+              accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+              refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+              accessExpiresAtMs:
+                refreshed.session.accessExpiresAtMs ?? session.accessExpiresAtMs,
+              refreshExpiresAtMs:
+                refreshed.session.refreshExpiresAtMs ?? session.refreshExpiresAtMs,
+              scopes:
+                refreshed.session.scopes.length > 0 ? refreshed.session.scopes : session.scopes,
+              ...(refreshed.user ? { user: refreshed.user as unknown as HubUserProfile } : {})
+            }
+            updateAndPersist((st) => ({
+              profiles: st.profiles.map((p) =>
+                p.id !== profile.id
+                  ? p
+                  : {
+                      ...p,
+                      connectionState: p.connectionState === 'offline' ? 'connected' : p.connectionState,
+                      accounts: p.accounts.map((a) =>
+                        a.accountId === accountId ? nextSession : a
+                      )
+                    }
+              )
+            }))
+            return nextSession
+          }
+
           const refreshed = await refreshHubSession(
             profile.endpointUrl,
             profile.clockOffsetMs,
@@ -1125,13 +1198,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     }
 
+    if (profile.hubId) {
+      registerDesktopProxyEndpoint(profile.hubId, profile.endpointUrl, accountId)
+    }
+
     return {
       profile,
       session: currentSession,
       auth: {
         endpointUrl: profile.endpointUrl,
         accessToken: currentSession.accessToken,
-        clockOffsetMs: profile.clockOffsetMs
+        clockOffsetMs: profile.clockOffsetMs,
+        ...(profile.hubId ? { hubId: profile.hubId } : {}),
+        accountId
       }
     }
   }
@@ -1983,8 +2062,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     removeProfile: (profileId) => {
       const target = get().profiles.find((p) => p.id === profileId)
       if (!target) return
+      if (target.hubId) {
+        abortDesktopHubScope({ hubId: target.hubId })
+        removeDesktopProfileFromMain(target.hubId)
+      }
       if (get().activeProfileId === profileId) {
         teardownActiveWs(true)
+        for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+        activeRunAbortControllers.clear()
       }
       updateAndPersist((st) => {
         const nextProfiles = st.profiles.filter((p) => p.id !== profileId)
@@ -2056,6 +2141,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             activeProfileId: deduped.activeProfileId
           }
         })
+        void syncDesktopProfileToMain({
+          hubId: result.hubId,
+          displayName: profile.displayName,
+          endpointUrl: result.endpointUrl
+        })
         return { ok: true }
       } catch (err) {
         const msg =
@@ -2115,9 +2205,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           authMode: 'pairing_token'
         }
 
-        teardownActiveWs(true)
+        const desktopVaultRes = getDesktopServerProfilesBridge()
+          ? await saveDesktopSessionToVault(profile, session)
+          : null
+        const storedSession: PairedAccountSession =
+          desktopVaultRes?.ok
+            ? {
+                ...session,
+                accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+                refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL
+              }
+            : session
 
-        const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+        teardownActiveWs(true)
+        setDesktopActiveSelection({ hubId: profile.hubId, accountId: storedSession.accountId })
+
+        const scopeKey = makeHubScopeKey(profile.hubId, storedSession.accountId)
         updateAndPersist((st) => ({
           profiles: st.profiles.map((p) =>
             p.id !== profileId
@@ -2127,17 +2230,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   connectionState: 'connected',
                   lastError: null,
                   accounts: [
-                    ...p.accounts.filter((a) => a.accountId !== session.accountId),
-                    session
+                    ...p.accounts.filter((a) => a.accountId !== storedSession.accountId),
+                    storedSession
                   ]
                 }
           ),
           activeProfileId: profileId,
-          activeAccountId: session.accountId,
+          activeAccountId: storedSession.accountId,
           wsLastRevokeReason: null,
           scopedData: {
             ...st.scopedData,
-            [scopeKey]: st.scopedData[scopeKey] ?? createEmptyScopedHubData(profile.hubId!, session.accountId)
+            [scopeKey]: st.scopedData[scopeKey] ?? createEmptyScopedHubData(profile.hubId!, storedSession.accountId)
           }
         }))
 
@@ -2195,9 +2298,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           user: issued.user ?? null
         }
 
-        teardownActiveWs(true)
+        const desktopVaultRes = getDesktopServerProfilesBridge()
+          ? await saveDesktopSessionToVault(profile, session)
+          : null
+        const storedSession: PairedAccountSession =
+          desktopVaultRes?.ok
+            ? {
+                ...session,
+                accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+                refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL
+              }
+            : session
 
-        const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+        teardownActiveWs(true)
+        setDesktopActiveSelection({ hubId: profile.hubId, accountId: storedSession.accountId })
+
+        const scopeKey = makeHubScopeKey(profile.hubId, storedSession.accountId)
         updateAndPersist((st) => ({
           profiles: st.profiles.map((p) =>
             p.id !== profileId
@@ -2208,18 +2324,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   connectionState: 'connected',
                   lastError: null,
                   accounts: [
-                    ...p.accounts.filter((a) => a.accountId !== session.accountId),
-                    session
+                    ...p.accounts.filter((a) => a.accountId !== storedSession.accountId),
+                    storedSession
                   ]
                 }
           ),
           activeProfileId: profileId,
-          activeAccountId: session.accountId,
+          activeAccountId: storedSession.accountId,
           wsLastRevokeReason: null,
           scopedData: {
             ...st.scopedData,
             [scopeKey]:
-              st.scopedData[scopeKey] ?? createEmptyScopedHubData(profile.hubId!, session.accountId)
+              st.scopedData[scopeKey] ?? createEmptyScopedHubData(profile.hubId!, storedSession.accountId)
           }
         }))
 
@@ -2370,6 +2486,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
 
       teardownActiveWs(true)
+      abortDesktopHubScope({ hubId, accountId })
+      clearDesktopSessionFromMain({ hubId, accountId })
       for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
       activeRunAbortControllers.clear()
       const debounceTimer = configSyncDebounceTimers.get(key)
@@ -2442,7 +2560,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         return false
       }
 
+      const previousProfile = get().getActiveProfile()
+      const previousAccountId = get().activeAccountId
       teardownActiveWs(true)
+      if (previousProfile?.hubId) {
+        abortDesktopHubScope({
+          hubId: previousProfile.hubId,
+          ...(previousAccountId ? { accountId: previousAccountId } : {})
+        })
+      }
+      setDesktopActiveSelection({
+        hubId: targetProfile.hubId,
+        accountId: resolvedAccountId
+      })
       for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
       activeRunAbortControllers.clear()
       updateAndPersist(() => ({
@@ -2466,7 +2596,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     confirmPendingSwitch: async () => {
       const pending = get().pendingSwitch
       if (!pending) return
+      const previousProfile = get().getActiveProfile()
+      const previousAccountId = get().activeAccountId
+      const targetProfile = get().profiles.find((p) => p.id === pending.targetProfileId)
       teardownActiveWs(true)
+      if (previousProfile?.hubId) {
+        abortDesktopHubScope({
+          hubId: previousProfile.hubId,
+          ...(previousAccountId ? { accountId: previousAccountId } : {})
+        })
+      }
+      setDesktopActiveSelection({
+        hubId: targetProfile?.hubId ?? null,
+        accountId: pending.targetAccountId
+      })
       for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
       activeRunAbortControllers.clear()
       updateAndPersist(() => ({
@@ -2570,6 +2713,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
     handleSessionRevoked: (hubId, accountId, reason) => {
       const key = makeHubScopeKey(hubId, accountId)
+      abortDesktopHubScope({ hubId, accountId })
+      clearDesktopSessionFromMain({ hubId, accountId })
       if (activeWsScope === key || get().getActiveScopeKey() === key) {
         teardownActiveWs(true)
       }
@@ -2616,6 +2761,50 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         }
       })
       pushNotice('warning', `设备授权已撤销（${reason}）：实时流已断流，本地令牌与敏感消息缓存已安全清退。`)
+    },
+
+    hydrateDesktopVault: async () => {
+      const bridge = getDesktopServerProfilesBridge()
+      if (!bridge) {
+        return { ok: true, migratedCount: 0, hydratedCount: 0 }
+      }
+      const summary = await migrateAndHydrateDesktopVaultSessions(get().profiles, bridge)
+      if (!summary.storageAvailable) {
+        pushNotice(
+          'warning',
+          `系统钥匙串加密（safeStorage）当前不可用，已暂停明文迁移并保留现有登录态：${summary.error ?? '请解锁系统钥匙串后重试'}`
+        )
+        return {
+          ok: false,
+          migratedCount: 0,
+          hydratedCount: 0,
+          error: summary.error
+        }
+      }
+      if (summary.migratedScopes.length > 0 || summary.hydratedScopes.length > 0) {
+        updateAndPersist(() => ({
+          profiles: summary.updatedProfiles
+        }))
+        const active = get().getActiveProfile()
+        if (active?.hubId) {
+          setDesktopActiveSelection({
+            hubId: active.hubId,
+            accountId: get().activeAccountId
+          })
+        }
+      }
+      if (summary.failedScopes.length > 0) {
+        pushNotice(
+          'warning',
+          `部分旧版凭据加密迁移未完成（已安全保留原登录态，未丢失凭据）：${summary.error ?? '请稍后重试'}`
+        )
+      }
+      return {
+        ok: summary.ok,
+        migratedCount: summary.migratedScopes.length,
+        hydratedCount: summary.hydratedScopes.length,
+        ...(summary.error ? { error: summary.error } : {})
+      }
     },
 
     syncActiveHub: async () => {

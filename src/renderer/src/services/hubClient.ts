@@ -1,4 +1,15 @@
 import type { GeminiModel, GeminiUsage } from '@shared/gemini'
+import {
+  ALLOWED_HUB_PROXY_HEADERS,
+  type DesktopHubProxyMethod
+} from '@shared/desktopServerBridge'
+import {
+  DESKTOP_VAULT_TOKEN_SENTINEL,
+  getDesktopServerProfilesBridge,
+  isDesktopVaultTokenSentinel,
+  resolveDesktopActiveAccountId,
+  resolveDesktopProxyHubId
+} from './desktopHubVaultBridge'
 import type {
   CancelCollabRunRequest,
   CancelCollabRunResponse,
@@ -501,6 +512,8 @@ export interface HubAuthParams {
   readonly endpointUrl: string
   readonly accessToken: string
   readonly clockOffsetMs: number
+  readonly hubId?: string
+  readonly accountId?: string
 }
 
 export class HubClientError extends Error {
@@ -694,10 +707,92 @@ export function buildReplayHeaders(clockOffsetMs: number): Record<string, string
   }
 }
 
+function extractAllowlistedProxyHeaders(
+  headersInit: RequestInit['headers']
+): { readonly safeHeaders: Record<string, string>; readonly usesVaultSentinel: boolean } {
+  const safeHeaders: Record<string, string> = {}
+  let usesVaultSentinel = false
+  if (!headersInit) return { safeHeaders, usesVaultSentinel }
+  const entries: Array<[string, string | undefined]> =
+    headersInit instanceof Headers
+      ? Array.from(headersInit.entries())
+      : Array.isArray(headersInit)
+        ? headersInit
+        : Object.entries(headersInit)
+  for (const [rawKey, rawVal] of entries) {
+    if (typeof rawVal !== 'string') continue
+    const key = rawKey.trim().toLowerCase()
+    if (key === 'authorization') {
+      if (rawVal.trim() === `Bearer ${DESKTOP_VAULT_TOKEN_SENTINEL}`) {
+        usesVaultSentinel = true
+      }
+      continue
+    }
+    if (ALLOWED_HUB_PROXY_HEADERS.has(key)) {
+      safeHeaders[key] = rawVal
+    }
+  }
+  return { safeHeaders, usesVaultSentinel }
+}
+
+function decodeBase64Bytes(base64: string): Uint8Array {
+  if (typeof atob === 'function') {
+    const binary = atob(base64)
+    const out = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
+    return out
+  }
+  return new Uint8Array(Buffer.from(base64, 'base64'))
+}
+
 async function requestJson<T>(
   url: string,
-  init: RequestInit
+  init: RequestInit,
+  desktopCtx?: { readonly hubId?: string; readonly accountId?: string }
 ): Promise<T> {
+  const desktopBridge = getDesktopServerProfilesBridge()
+  const { safeHeaders, usesVaultSentinel } = extractAllowlistedProxyHeaders(init.headers)
+  if (desktopBridge && usesVaultSentinel) {
+    const parsedUrl = new URL(url)
+    const hubId = desktopCtx?.hubId?.trim() || resolveDesktopProxyHubId(url)
+    const accountId =
+      desktopCtx?.accountId?.trim() || (hubId ? resolveDesktopActiveAccountId(hubId) : null)
+    if (!hubId || !accountId) {
+      throw new HubClientError(401, 'UNAUTHORIZED', '桌面加密会话未绑定活跃服务器或账号')
+    }
+    let bodyObj: Record<string, unknown> | undefined
+    if (typeof init.body === 'string' && init.body.trim()) {
+      try {
+        const parsed = JSON.parse(init.body) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          bodyObj = parsed as Record<string, unknown>
+        }
+      } catch {
+        bodyObj = undefined
+      }
+    }
+    const method = ((init.method ?? 'GET').toUpperCase() || 'GET') as DesktopHubProxyMethod
+    const proxied = await desktopBridge.proxyRequest({
+      hubId,
+      accountId,
+      method,
+      path: `${parsedUrl.pathname}${parsedUrl.search}`,
+      headers: safeHeaders,
+      ...(bodyObj ? { body: bodyObj } : {}),
+      requireAuth: true,
+      responseType: 'json'
+    })
+    if (!proxied.ok) {
+      throw new HubClientError(
+        proxied.statusCode,
+        proxied.errorCode ?? `HTTP_${proxied.statusCode}`,
+        proxied.errorMessage ?? `Server returned HTTP ${proxied.statusCode}`,
+        proxied.errorDetails
+      )
+    }
+    return (proxied.data ?? {}) as T
+  }
+
   let response: Response
   try {
     response = await fetch(url, {
@@ -1164,6 +1259,28 @@ export async function revokeHubDevice(
 export async function issueHubWsTicket(
   auth: HubAuthParams
 ): Promise<{ ticketId: string; ticket: string; expiresAtMs: number; wsPath: string }> {
+  const desktopBridge = getDesktopServerProfilesBridge()
+  if (desktopBridge && isDesktopVaultTokenSentinel(auth.accessToken)) {
+    const hubId = auth.hubId?.trim() || resolveDesktopProxyHubId(auth.endpointUrl)
+    const accountId = auth.accountId?.trim() || (hubId ? resolveDesktopActiveAccountId(hubId) : null)
+    if (!hubId || !accountId) {
+      throw new HubClientError(401, 'UNAUTHORIZED', '桌面加密会话未绑定活跃服务器或账号')
+    }
+    const res = await desktopBridge.issueWsTicket({ hubId, accountId })
+    if (!res.ok) {
+      throw new HubClientError(
+        res.statusCode ?? 401,
+        res.errorCode,
+        res.errorMessage
+      )
+    }
+    return {
+      ticketId: res.ticketId,
+      ticket: res.ticket,
+      expiresAtMs: res.expiresAtMs,
+      wsPath: res.wsPath
+    }
+  }
   return requestJson(`${auth.endpointUrl}/api/hub/v1/ws/tickets`, {
     method: 'POST',
     headers: {
@@ -1444,6 +1561,35 @@ export async function fetchHubAttachmentBlob(
   conversationId: string,
   attachmentId: string
 ): Promise<{ blob: Blob; contentType: string }> {
+  const desktopBridge = getDesktopServerProfilesBridge()
+  if (desktopBridge && isDesktopVaultTokenSentinel(auth.accessToken)) {
+    const hubId = auth.hubId?.trim() || resolveDesktopProxyHubId(auth.endpointUrl)
+    const accountId = auth.accountId?.trim() || (hubId ? resolveDesktopActiveAccountId(hubId) : null)
+    if (!hubId || !accountId) {
+      throw new HubClientError(401, 'UNAUTHORIZED', '桌面加密会话未绑定活跃服务器或账号')
+    }
+    const proxied = await desktopBridge.proxyRequest({
+      hubId,
+      accountId,
+      method: 'GET',
+      path: `/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}?download=1`,
+      headers: { 'x-client-version': WEB_HUB_CLIENT_VERSION },
+      requireAuth: true,
+      responseType: 'binary'
+    })
+    if (!proxied.ok || !proxied.binaryBase64) {
+      throw new HubClientError(
+        proxied.statusCode,
+        proxied.errorCode ?? `HTTP_${proxied.statusCode}`,
+        proxied.errorMessage ?? 'Attachment download failed'
+      )
+    }
+    const contentType = proxied.contentType ?? 'application/octet-stream'
+    const bytes = decodeBase64Bytes(proxied.binaryBase64)
+    const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+    return { blob: new Blob([arrayBuffer], { type: contentType }), contentType }
+  }
+
   let response: Response
   try {
     response = await fetch(
@@ -2442,6 +2588,60 @@ export async function registerHubCloudConnector(
     configPayload['models'] = input.config.models
   }
 
+  const connectorPayload = {
+    providerId: input.providerId,
+    alias: (input.alias ?? input.displayName).trim(),
+    displayName: input.displayName.trim(),
+    ...(input.botId ? { botId: input.botId } : {}),
+    locality: input.locality,
+    binding: input.binding,
+    idempotencyKey,
+    secret: secretPayload,
+    config: configPayload
+  }
+  const desktopBridge = getDesktopServerProfilesBridge()
+  if (desktopBridge && isDesktopVaultTokenSentinel(auth.accessToken)) {
+    const hubId = auth.hubId?.trim() || resolveDesktopProxyHubId(base)
+    const accountId = auth.accountId?.trim() || (hubId ? resolveDesktopActiveAccountId(hubId) : null)
+    if (!hubId || !accountId) {
+      throw new HubClientError(401, 'UNAUTHORIZED', '桌面加密会话未绑定活跃服务器或账号')
+    }
+    const proxied = await desktopBridge.proxyRequest({
+      hubId,
+      accountId,
+      method: 'POST',
+      path: '/api/hub/v1/connectors',
+      headers: {
+        'content-type': 'application/json',
+        'idempotency-key': idempotencyKey,
+        ...Object.fromEntries(
+          Object.entries(buildReplayHeaders(auth.clockOffsetMs)).map(([k, v]) => [k.toLowerCase(), v])
+        )
+      },
+      body: connectorPayload,
+      requireAuth: true,
+      responseType: 'json'
+    })
+    if (!proxied.ok) {
+      throw new HubClientError(
+        proxied.statusCode,
+        proxied.errorCode ?? `HTTP_${proxied.statusCode}`,
+        proxied.errorMessage ?? `创建云端连接器失败（HTTP ${proxied.statusCode}）`,
+        proxied.errorDetails
+      )
+    }
+    const data = proxied.data ?? {}
+    const view = parseConnectorView(data, { providerId: input.providerId, locality: input.locality })
+    const conversationId =
+      typeof data['conversationId'] === 'string' && data['conversationId'].trim()
+        ? data['conversationId'].trim()
+        : undefined
+    return {
+      ...view,
+      ...(conversationId ? { conversationId } : {})
+    }
+  }
+
   const res = await fetch(`${base}/api/hub/v1/connectors`, {
     method: 'POST',
     mode: 'cors',
@@ -2453,17 +2653,7 @@ export async function registerHubCloudConnector(
       'Idempotency-Key': idempotencyKey,
       ...buildReplayHeaders(auth.clockOffsetMs)
     },
-    body: JSON.stringify({
-      providerId: input.providerId,
-      alias: (input.alias ?? input.displayName).trim(),
-      displayName: input.displayName.trim(),
-      ...(input.botId ? { botId: input.botId } : {}),
-      locality: input.locality,
-      binding: input.binding,
-      idempotencyKey,
-      secret: secretPayload,
-      config: configPayload
-    })
+    body: JSON.stringify(connectorPayload)
   })
   const text = await res.text()
   let data: Record<string, unknown> = {}
@@ -2545,6 +2735,47 @@ export async function testHubCloudConnector(
   if (!normalized.ok) {
     throw new HubClientError(400, 'INVALID_SERVER_URL', normalized.error)
   }
+  const desktopBridge = getDesktopServerProfilesBridge()
+  if (desktopBridge && isDesktopVaultTokenSentinel(auth.accessToken)) {
+    const hubId = auth.hubId?.trim() || resolveDesktopProxyHubId(normalized.endpointUrl)
+    const accountId = auth.accountId?.trim() || (hubId ? resolveDesktopActiveAccountId(hubId) : null)
+    if (!hubId || !accountId) {
+      throw new HubClientError(401, 'UNAUTHORIZED', '桌面加密会话未绑定活跃服务器或账号')
+    }
+    const proxied = await desktopBridge.proxyRequest({
+      hubId,
+      accountId,
+      method: 'POST',
+      path: `/api/hub/v1/connectors/${encodeURIComponent(connectorId)}/test`,
+      headers: {
+        'content-type': 'application/json',
+        ...Object.fromEntries(
+          Object.entries(buildReplayHeaders(auth.clockOffsetMs)).map(([k, v]) => [k.toLowerCase(), v])
+        )
+      },
+      body: {},
+      requireAuth: true,
+      responseType: 'json'
+    })
+    if (!proxied.ok) {
+      throw new HubClientError(
+        proxied.statusCode,
+        proxied.errorCode ?? `HTTP_${proxied.statusCode}`,
+        proxied.errorMessage ?? `连通测试失败（HTTP ${proxied.statusCode}）`,
+        proxied.errorDetails
+      )
+    }
+    const data = proxied.data ?? {}
+    return {
+      ok: data['ok'] === true,
+      connector: parseConnectorView(data),
+      latencyMs: typeof data['latencyMs'] === 'number' ? data['latencyMs'] : 0,
+      ...(typeof data['model'] === 'string' ? { model: data['model'] } : {}),
+      ...(typeof data['errorCode'] === 'string' ? { errorCode: data['errorCode'] } : {}),
+      ...(typeof data['errorMessage'] === 'string' ? { errorMessage: data['errorMessage'] } : {})
+    }
+  }
+
   const res = await fetch(
     `${normalized.endpointUrl}/api/hub/v1/connectors/${encodeURIComponent(connectorId)}/test`,
     {
@@ -2924,6 +3155,46 @@ export async function exportHubConversation(
   conversationId: string,
   format: 'md' | 'json'
 ): Promise<HubConversationExportResult> {
+  const desktopBridge = getDesktopServerProfilesBridge()
+  if (desktopBridge && isDesktopVaultTokenSentinel(auth.accessToken)) {
+    const hubId = auth.hubId?.trim() || resolveDesktopProxyHubId(auth.endpointUrl)
+    const accountId = auth.accountId?.trim() || (hubId ? resolveDesktopActiveAccountId(hubId) : null)
+    if (!hubId || !accountId) {
+      throw new HubClientError(401, 'UNAUTHORIZED', '桌面加密会话未绑定活跃服务器或账号')
+    }
+    const proxied = await desktopBridge.proxyRequest({
+      hubId,
+      accountId,
+      method: 'GET',
+      path: `/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/export?format=${format}`,
+      headers: {
+        'x-client-version': WEB_HUB_CLIENT_VERSION,
+        'x-hub-capabilities': WEB_HUB_CAPABILITIES.join(',')
+      },
+      requireAuth: true,
+      responseType: 'binary'
+    })
+    if (!proxied.ok || !proxied.binaryBase64) {
+      throw new HubClientError(
+        proxied.statusCode,
+        proxied.errorCode ?? 'HTTP_ERROR',
+        proxied.errorMessage ?? `HTTP ${proxied.statusCode}`
+      )
+    }
+    const bytes = decodeBase64Bytes(proxied.binaryBase64)
+    const content = new TextDecoder('utf-8').decode(bytes)
+    const contentType =
+      proxied.contentType ??
+      (format === 'json' ? 'application/json; charset=utf-8' : 'text/markdown; charset=utf-8')
+    return {
+      content,
+      filename: `conversation.${format}`,
+      contentType,
+      truncated: false,
+      limitBytes: 2 * 1024 * 1024
+    }
+  }
+
   let response: Response
   try {
     response = await fetch(

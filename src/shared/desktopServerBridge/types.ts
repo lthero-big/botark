@@ -142,6 +142,7 @@ export interface DesktopExecutionNodeConfigInput {
   readonly nodeId?: string
   readonly displayName?: string
   readonly exposedBotKeys?: readonly string[]
+  readonly authorizedWorkspaceRoots?: readonly string[]
   readonly heartbeatIntervalMs?: number
   readonly enabled?: boolean
 }
@@ -156,12 +157,88 @@ export interface DesktopExecutionNodeStatusView {
   readonly platform: 'mac' | 'windows' | 'linux'
   readonly status: ExecutionNodeOnlineStatus
   readonly exposedBotKeys: readonly string[]
+  readonly authorizedWorkspaceRoots: readonly string[]
+  readonly relayActive: boolean
   readonly lastHeartbeatAtMs: number | null
   readonly lastReportedNode?: HubExecutionNodeStatus
   readonly offlineReason?: string
   readonly lastErrorCode?: string
   readonly lastErrorMessage?: string
   readonly legacyLanIndependent: true
+}
+
+export type DesktopHubProxyMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE'
+
+export interface DesktopHubProxyRequestInput {
+  readonly hubId: string
+  readonly accountId?: string
+  readonly method: DesktopHubProxyMethod
+  readonly path: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly body?: Record<string, unknown>
+  /** Defaults to true for authenticated endpoints; false only for allowlisted pre-auth paths. */
+  readonly requireAuth?: boolean
+  readonly responseType?: 'json' | 'binary'
+  readonly timeoutMs?: number
+}
+
+export interface DesktopHubProxyResponse {
+  readonly ok: boolean
+  readonly statusCode: number
+  readonly contentType?: string
+  readonly data?: Record<string, unknown>
+  readonly binaryBase64?: string
+  readonly errorCode?: string
+  readonly errorMessage?: string
+  readonly errorDetails?: Record<string, unknown>
+  readonly sessionUpdated?: DesktopServerSessionStatusView
+}
+
+export interface DesktopHubRefreshSessionInput {
+  readonly hubId: string
+  readonly accountId: string
+  readonly useUserAuthEndpoint?: boolean
+  readonly timeoutMs?: number
+}
+
+export type DesktopHubRefreshSessionResult =
+  | {
+      readonly ok: true
+      readonly session: DesktopServerSessionStatusView
+      readonly user?: Record<string, unknown> | null
+    }
+  | {
+      readonly ok: false
+      readonly statusCode?: number
+      readonly errorCode: string
+      readonly errorMessage: string
+    }
+
+export type DesktopHubWsTicketResult =
+  | {
+      readonly ok: true
+      readonly ticketId: string
+      readonly ticket: string
+      readonly expiresAtMs: number
+      readonly wsPath: string
+      readonly wsOrigin: string
+    }
+  | {
+      readonly ok: false
+      readonly statusCode?: number
+      readonly errorCode: string
+      readonly errorMessage: string
+    }
+
+export interface DesktopSafeStorageHealthView {
+  readonly available: boolean
+  readonly isLinuxBasicTextFallback: boolean
+  readonly reason?: string
+}
+
+export interface DesktopServerAbortScopeInput {
+  readonly hubId?: string
+  readonly accountId?: string
 }
 
 export interface DesktopNetworkPolicySnapshot {
@@ -183,6 +260,11 @@ export interface DesktopServerProfilesBridge {
   saveSession(input: DesktopServerSessionCredentialInput): Promise<DesktopServerSessionStatusView>
   getSessionStatus(ref: DesktopServerNamespaceRef): Promise<DesktopServerSessionStatusView>
   clearSession(ref: DesktopServerNamespaceRef): Promise<{ ok: true; namespaceKey: HubAccountNamespaceKey }>
+  proxyRequest(input: DesktopHubProxyRequestInput): Promise<DesktopHubProxyResponse>
+  refreshSession(input: DesktopHubRefreshSessionInput): Promise<DesktopHubRefreshSessionResult>
+  issueWsTicket(ref: DesktopServerNamespaceRef): Promise<DesktopHubWsTicketResult>
+  abortScope(input?: DesktopServerAbortScopeInput): Promise<{ ok: true; abortedCount: number }>
+  getStorageHealth(): Promise<DesktopSafeStorageHealthView>
   getLegacyLanMigration(): Promise<LegacyLanMigrationStatus>
   dismissLegacyLanMigration(): Promise<LegacyLanMigrationStatus>
   disableLegacyLanSync(): Promise<LegacyLanMigrationStatus>

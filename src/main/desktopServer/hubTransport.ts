@@ -16,11 +16,14 @@ import {
 } from '@shared/desktopServerBridge'
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 8_000
-const MAX_RESPONSE_BYTES = 1024 * 1024
+const MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024
+const MAX_BINARY_RESPONSE_BYTES = 20 * 1024 * 1024
 
-interface LowLevelJsonResponse {
+export interface LowLevelHubResponse {
   readonly statusCode: number
+  readonly contentType?: string
   readonly body: Record<string, unknown>
+  readonly rawBuffer?: Buffer
   readonly latencyMs: number
   readonly tlsProtocol?: string
   readonly certPinVerified?: boolean
@@ -33,9 +36,11 @@ export interface SecureHubRequestOptions {
   readonly legacyLanOptInConfirmed?: boolean
   readonly trustedCertPinSha256?: string
   readonly path: string
-  readonly method: 'GET' | 'POST'
+  readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
   readonly headers?: Record<string, string>
   readonly jsonBody?: Record<string, unknown>
+  readonly responseType?: 'json' | 'binary'
+  readonly signal?: AbortSignal
   readonly timeoutMs?: number
 }
 
@@ -53,7 +58,11 @@ export class DesktopHubTransportError extends Error {
 
 export async function sendSecureHubJsonRequest(
   options: SecureHubRequestOptions
-): Promise<LowLevelJsonResponse> {
+): Promise<LowLevelHubResponse> {
+  if (options.signal?.aborted) {
+    throw new DesktopHubTransportError('aborted', 'Hub request was aborted before dispatch.')
+  }
+
   const endpointCheck = validateDesktopServerEndpoint({
     endpointUrl: options.endpointUrl,
     kind: options.kind,
@@ -79,29 +88,60 @@ export async function sendSecureHubJsonRequest(
   }
 
   const targetUrl = new URL(options.path, endpointCheck.normalizedOrigin)
+  // Strict origin lock: ensure path parsing could never redirect to another origin/host.
+  if (targetUrl.origin !== endpointCheck.normalizedOrigin) {
+    throw new DesktopHubTransportError(
+      'origin_mismatch',
+      'Resolved Hub request origin escaped the authorized profile origin.'
+    )
+  }
+
   const isHttps = targetUrl.protocol === 'https:'
   const payload = options.jsonBody ? Buffer.from(JSON.stringify(options.jsonBody), 'utf8') : undefined
   const timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, 30_000))
+  const responseType = options.responseType ?? 'json'
+  const maxBytes = responseType === 'binary' ? MAX_BINARY_RESPONSE_BYTES : MAX_JSON_RESPONSE_BYTES
   const startedAt = Date.now()
 
   const headers: Record<string, string> = {
-    Accept: 'application/json',
+    Accept: responseType === 'binary' ? '*/*' : 'application/json',
     ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(payload.byteLength) } : {}),
     ...(options.headers ?? {})
   }
 
-  return new Promise<LowLevelJsonResponse>((resolve, reject) => {
+  return new Promise<LowLevelHubResponse>((resolve, reject) => {
     let settled = false
     let tlsProtocol: string | undefined
     let certPinVerified: boolean | undefined
 
+    const cleanupSignal = () => {
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onAbort)
+      }
+    }
+
     const finishReject = (err: Error) => {
       if (settled) return
       settled = true
+      cleanupSignal()
       reject(err)
     }
 
     const onResponse = (res: http.IncomingMessage) => {
+      const statusCode = res.statusCode ?? 0
+      // Strictly forbid HTTP 3xx redirects to prevent cross-origin SSRF or credential leakage.
+      if (statusCode >= 300 && statusCode < 400) {
+        res.destroy()
+        finishReject(
+          new DesktopHubTransportError(
+            'redirect_forbidden',
+            `HTTP ${statusCode} redirect is forbidden on controlled Hub transport.`,
+            statusCode
+          )
+        )
+        return
+      }
+
       if (isHttps) {
         const tlsSocket = res.socket as TLSSocket | undefined
         tlsProtocol = tlsSocket?.getProtocol?.() ?? undefined
@@ -124,14 +164,18 @@ export async function sendSecureHubJsonRequest(
         }
       }
 
+      const contentType = typeof res.headers['content-type'] === 'string' ? res.headers['content-type'] : undefined
       const chunks: Buffer[] = []
       let totalBytes = 0
       res.on('data', (chunk: Buffer) => {
         totalBytes += chunk.byteLength
-        if (totalBytes > MAX_RESPONSE_BYTES) {
+        if (totalBytes > maxBytes) {
           res.destroy()
           finishReject(
-            new DesktopHubTransportError('response_too_large', 'Hub response exceeded 1 MiB limit.')
+            new DesktopHubTransportError(
+              'response_too_large',
+              `Hub response exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`
+            )
           )
           return
         }
@@ -140,8 +184,24 @@ export async function sendSecureHubJsonRequest(
       res.on('end', () => {
         if (settled) return
         settled = true
+        cleanupSignal()
         const latencyMs = Math.max(0, Date.now() - startedAt)
-        const rawText = Buffer.concat(chunks).toString('utf8').trim()
+        const rawBuffer = Buffer.concat(chunks)
+
+        if (responseType === 'binary' && statusCode >= 200 && statusCode < 300) {
+          resolve({
+            statusCode,
+            contentType,
+            body: {},
+            rawBuffer,
+            latencyMs,
+            tlsProtocol,
+            certPinVerified
+          })
+          return
+        }
+
+        const rawText = rawBuffer.toString('utf8').trim()
         let body: Record<string, unknown> = {}
         if (rawText) {
           try {
@@ -150,18 +210,23 @@ export async function sendSecureHubJsonRequest(
               body = parsed as Record<string, unknown>
             }
           } catch {
-            finishReject(
-              new DesktopHubTransportError(
-                'invalid_json_response',
-                `Hub returned malformed JSON (HTTP ${res.statusCode ?? 0}).`,
-                res.statusCode
+            if (responseType === 'binary') {
+              body = { message: rawText.slice(0, 300) }
+            } else {
+              finishReject(
+                new DesktopHubTransportError(
+                  'invalid_json_response',
+                  `Hub returned malformed JSON (HTTP ${statusCode}).`,
+                  statusCode
+                )
               )
-            )
-            return
+              return
+            }
           }
         }
         resolve({
-          statusCode: res.statusCode ?? 0,
+          statusCode,
+          contentType,
           body,
           latencyMs,
           tlsProtocol,
@@ -195,6 +260,14 @@ export async function sendSecureHubJsonRequest(
           },
           onResponse
         )
+
+    const onAbort = () => {
+      req.destroy()
+      finishReject(new DesktopHubTransportError('aborted', 'Hub request was aborted due to scope switch or cancellation.'))
+    }
+    if (options.signal) {
+      options.signal.addEventListener('abort', onAbort, { once: true })
+    }
 
     req.on('timeout', () => {
       req.destroy()

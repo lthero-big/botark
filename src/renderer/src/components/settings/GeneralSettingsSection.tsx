@@ -319,7 +319,7 @@ export function GeneralSettingsSection({
   const handleExportSanitizedConfig = () => {
     const payload = {
       exportedAt: new Date().toISOString(),
-      version: version || '0.2.8',
+      version: version || clientBuild.appVersion,
       sanitized: true,
       groups,
       bots: bots.map((b) => ({
@@ -476,7 +476,7 @@ export function GeneralSettingsSection({
             <div>
               <p className="text-[14px] font-medium text-ink">{tr('Current version')}</p>
               <p className="font-mono text-[12px] text-ink-muted" data-testid="settings-build-commit">
-                Web {version || clientBuild.appVersion} ({clientBuild.buildCommit})
+                {getBridge() ? 'Desktop' : 'Web'} {version || clientBuild.appVersion} ({clientBuild.buildCommit})
               </p>
             </div>
             <div className="flex items-center gap-1.5">

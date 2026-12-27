@@ -1,0 +1,586 @@
+import { randomBytes } from 'node:crypto'
+import { makeHubAccountNamespace } from '@shared/hub/types'
+import {
+  PRE_AUTH_HUB_PROXY_PATHS,
+  redactSensitiveHubResponse,
+  validateDesktopServerEndpoint,
+  validateHubProxyHeaders,
+  validateHubProxyMethod,
+  validateHubProxyPath,
+  type DesktopHubProxyRequestInput,
+  type DesktopHubProxyResponse,
+  type DesktopHubRefreshSessionInput,
+  type DesktopHubRefreshSessionResult,
+  type DesktopHubWsTicketResult,
+  type DesktopServerAbortScopeInput,
+  type DesktopServerNamespaceRef,
+  type DesktopServerSessionStatusView
+} from '@shared/desktopServerBridge'
+import { DesktopHubTransportError, sendSecureHubJsonRequest } from './hubTransport'
+import type { DesktopServerProfileStore } from './serverProfileStore'
+
+interface TrackedInFlightRequest {
+  readonly hubId: string
+  readonly accountId?: string
+  readonly controller: AbortController
+}
+
+function extractErrorEnvelope(
+  statusCode: number,
+  body: Record<string, unknown>
+): { code: string; message: string; details?: Record<string, unknown> } {
+  const nested =
+    body['error'] && typeof body['error'] === 'object' && !Array.isArray(body['error'])
+      ? (body['error'] as Record<string, unknown>)
+      : undefined
+  const code =
+    typeof body['code'] === 'string'
+      ? body['code']
+      : typeof nested?.['code'] === 'string'
+        ? nested['code']
+        : `HTTP_${statusCode}`
+  const message =
+    typeof body['message'] === 'string'
+      ? body['message']
+      : typeof nested?.['message'] === 'string'
+        ? nested['message']
+        : `Hub returned HTTP ${statusCode}`
+  const details =
+    body['details'] && typeof body['details'] === 'object' && !Array.isArray(body['details'])
+      ? (body['details'] as Record<string, unknown>)
+      : nested?.['details'] && typeof nested['details'] === 'object' && !Array.isArray(nested['details'])
+        ? (nested['details'] as Record<string, unknown>)
+        : undefined
+  return { code, message, details }
+}
+
+/**
+ * Controlled Main-Process Hub Proxy Service (`RHEA-645`).
+ *
+ * Security invariants:
+ * - Only dispatches to already-authorized Hub profiles in `DesktopServerProfileStore` (no arbitrary URLs).
+ * - Locks origin, protocol (HTTPS+TLS 1.3 for remote/private-net; HTTP only for explicit loopback/opt-in),
+ *   endpoint path (`/api/hub/v1/...`), HTTP method (`GET`/`POST`/`PATCH`/`DELETE`), and strict header allowlist.
+ * - Rejects HTTP 3xx redirects to prevent cross-origin SSRF.
+ * - Injects `Authorization: Bearer <accessToken>` & `refreshToken` strictly inside main process from `safeStorage`.
+ * - Intercepts auth responses (`/pairing/complete`, `/auth/login`, `/sessions/refresh`, `/auth/refresh`),
+ *   persists rotated tokens directly into `safeStorage`, and strips ALL raw tokens before returning across IPC.
+ * - Supports immediate abort of all in-flight requests when switching Hub/account or revoking a session.
+ */
+export class DesktopHubProxyService {
+  private readonly store: DesktopServerProfileStore
+  private readonly now: () => number
+  private readonly inFlight = new Set<TrackedInFlightRequest>()
+
+  constructor(options: {
+    readonly store: DesktopServerProfileStore
+    readonly now?: () => number
+  }) {
+    this.store = options.store
+    this.now = options.now ?? Date.now
+  }
+
+  abortScope(input: DesktopServerAbortScopeInput = {}): number {
+    const targetHub = input.hubId?.trim() || undefined
+    const targetAccount = input.accountId?.trim() || undefined
+    let aborted = 0
+    for (const entry of Array.from(this.inFlight)) {
+      const hubMatch = !targetHub || entry.hubId === targetHub
+      const accountMatch = !targetAccount || entry.accountId === targetAccount
+      if (hubMatch && accountMatch) {
+        entry.controller.abort()
+        this.inFlight.delete(entry)
+        aborted += 1
+      }
+    }
+    return aborted
+  }
+
+  private trackRequest(hubId: string, accountId?: string): {
+    readonly controller: AbortController
+    readonly release: () => void
+  } {
+    const controller = new AbortController()
+    const entry: TrackedInFlightRequest = { hubId, accountId, controller }
+    this.inFlight.add(entry)
+    return {
+      controller,
+      release: () => {
+        this.inFlight.delete(entry)
+      }
+    }
+  }
+
+  async executeProxyRequest(input: DesktopHubProxyRequestInput): Promise<DesktopHubProxyResponse> {
+    const hubId = typeof input.hubId === 'string' ? input.hubId.trim() : ''
+    const profile = hubId ? this.store.getProfile(hubId) : undefined
+    if (!profile) {
+      return {
+        ok: false,
+        statusCode: 403,
+        errorCode: 'hub_not_authorized',
+        errorMessage: `Hub profile "${hubId || '(empty)'}" is not registered in the authorized desktop store.`
+      }
+    }
+
+    const endpointCheck = validateDesktopServerEndpoint({
+      endpointUrl: profile.endpointUrl,
+      kind: profile.kind,
+      allowIsolatedLoopback: profile.allowIsolatedLoopback,
+      legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed
+    })
+    if (!endpointCheck.ok) {
+      return {
+        ok: false,
+        statusCode: 403,
+        errorCode: endpointCheck.detailCode ?? endpointCheck.code,
+        errorMessage: endpointCheck.message
+      }
+    }
+
+    const methodCheck = validateHubProxyMethod(input.method)
+    if (!methodCheck.ok) {
+      return {
+        ok: false,
+        statusCode: 400,
+        errorCode: methodCheck.code,
+        errorMessage: methodCheck.message
+      }
+    }
+
+    const pathCheck = validateHubProxyPath(input.path)
+    if (!pathCheck.ok) {
+      return {
+        ok: false,
+        statusCode: 400,
+        errorCode: pathCheck.code,
+        errorMessage: pathCheck.message
+      }
+    }
+
+    const headersCheck = validateHubProxyHeaders(input.headers)
+    if (!headersCheck.ok) {
+      return {
+        ok: false,
+        statusCode: 400,
+        errorCode: headersCheck.code,
+        errorMessage: headersCheck.message
+      }
+    }
+
+    const isPreAuthPath = PRE_AUTH_HUB_PROXY_PATHS.has(pathCheck.value.pathname)
+    const requireAuth = input.requireAuth === false ? !isPreAuthPath : true
+
+    const accountId = input.accountId?.trim() || undefined
+    const outboundHeaders: Record<string, string> = { ...headersCheck.value }
+
+    if (requireAuth) {
+      if (!accountId) {
+        return {
+          ok: false,
+          statusCode: 401,
+          errorCode: 'account_required',
+          errorMessage: 'Authenticated Hub proxy requests require an accountId.'
+        }
+      }
+      const secret = await this.store.readSessionSecretForMain({ hubId, accountId })
+      if (!secret) {
+        return {
+          ok: false,
+          statusCode: 401,
+          errorCode: 'session_not_authenticated',
+          errorMessage: `No encrypted desktop session found for (${hubId}, ${accountId}).`
+        }
+      }
+      outboundHeaders['Authorization'] = `Bearer ${secret.accessToken}`
+    }
+
+    const tracked = this.trackRequest(hubId, accountId)
+    try {
+      const response = await sendSecureHubJsonRequest({
+        endpointUrl: profile.endpointUrl,
+        kind: profile.kind,
+        allowIsolatedLoopback: profile.allowIsolatedLoopback,
+        legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed,
+        trustedCertPinSha256: profile.trustedCertPinSha256,
+        path: pathCheck.value.normalizedPathWithQuery,
+        method: methodCheck.value,
+        headers: outboundHeaders,
+        jsonBody: input.body,
+        responseType: input.responseType,
+        signal: tracked.controller.signal,
+        timeoutMs: input.timeoutMs
+      })
+
+      if (response.statusCode < 200 || response.statusCode >= 300 || response.body['ok'] === false) {
+        const err = extractErrorEnvelope(response.statusCode, response.body)
+        return {
+          ok: false,
+          statusCode: response.statusCode,
+          contentType: response.contentType,
+          errorCode: err.code,
+          errorMessage: err.message,
+          ...(err.details ? { errorDetails: redactSensitiveHubResponse(err.details) as Record<string, unknown> } : {})
+        }
+      }
+
+      if (input.responseType === 'binary' && response.rawBuffer) {
+        return {
+          ok: true,
+          statusCode: response.statusCode,
+          contentType: response.contentType ?? 'application/octet-stream',
+          binaryBase64: response.rawBuffer.toString('base64')
+        }
+      }
+
+      // Intercept auth responses (`/pairing/complete`, `/auth/login`): store raw tokens directly
+      // into `safeStorage` inside main process and NEVER forward raw tokens back across IPC.
+      let sessionUpdated: DesktopServerSessionStatusView | undefined
+      if (
+        (pathCheck.value.pathname === '/api/hub/v1/pairing/complete' ||
+          pathCheck.value.pathname === '/api/hub/v1/auth/login') &&
+        typeof response.body['accessToken'] === 'string' &&
+        response.body['device'] &&
+        typeof response.body['device'] === 'object'
+      ) {
+        const device = response.body['device'] as Record<string, unknown>
+        const resolvedAccountId =
+          typeof device['accountId'] === 'string' && device['accountId'].trim()
+            ? device['accountId'].trim()
+            : accountId
+        const resolvedDeviceId = typeof device['deviceId'] === 'string' ? device['deviceId'].trim() : ''
+        const resolvedSessionId = typeof device['sessionId'] === 'string' ? device['sessionId'].trim() : ''
+        const resolvedFingerprint =
+          typeof device['deviceKeyFingerprint'] === 'string' ? device['deviceKeyFingerprint'].trim() : ''
+
+        if (resolvedAccountId && resolvedDeviceId && resolvedSessionId && resolvedFingerprint) {
+          try {
+            sessionUpdated = await this.store.saveSessionCredential({
+              hubId,
+              accountId: resolvedAccountId,
+              deviceId: resolvedDeviceId,
+              deviceKeyFingerprint: resolvedFingerprint,
+              sessionId: resolvedSessionId,
+              accessToken: response.body['accessToken'],
+              refreshToken:
+                typeof response.body['refreshToken'] === 'string' ? response.body['refreshToken'] : undefined,
+              signingKeyBase64Url:
+                typeof response.body['signingKeyBase64Url'] === 'string'
+                  ? response.body['signingKeyBase64Url']
+                  : undefined,
+              accessExpiresAtMs:
+                typeof response.body['accessExpiresAtMs'] === 'number'
+                  ? response.body['accessExpiresAtMs']
+                  : typeof device['accessExpiresAtMs'] === 'number'
+                    ? device['accessExpiresAtMs']
+                    : this.now() + 900_000,
+              refreshExpiresAtMs:
+                typeof response.body['refreshExpiresAtMs'] === 'number'
+                  ? response.body['refreshExpiresAtMs']
+                  : typeof device['refreshExpiresAtMs'] === 'number'
+                    ? device['refreshExpiresAtMs']
+                    : undefined,
+              scopes: Array.isArray(device['scopes']) ? device['scopes'].map(String) : []
+            })
+          } catch (saveErr) {
+            // Fail closed: if safeStorage cannot persist encrypted credentials, report error clearly.
+            return {
+              ok: false,
+              statusCode: 500,
+              errorCode: 'safe_storage_unavailable',
+              errorMessage: saveErr instanceof Error ? saveErr.message : String(saveErr)
+            }
+          }
+        }
+      }
+
+      const sanitized = redactSensitiveHubResponse(response.body) as Record<string, unknown>
+      return {
+        ok: true,
+        statusCode: response.statusCode,
+        contentType: response.contentType,
+        data: sanitized,
+        ...(sessionUpdated ? { sessionUpdated } : {})
+      }
+    } catch (error) {
+      if (error instanceof DesktopHubTransportError) {
+        return {
+          ok: false,
+          statusCode: error.statusCode ?? 0,
+          errorCode: error.code,
+          errorMessage: error.message
+        }
+      }
+      return {
+        ok: false,
+        statusCode: 0,
+        errorCode: 'network_error',
+        errorMessage: error instanceof Error ? error.message : String(error)
+      }
+    } finally {
+      tracked.release()
+    }
+  }
+
+  async refreshSession(input: DesktopHubRefreshSessionInput): Promise<DesktopHubRefreshSessionResult> {
+    const hubId = input.hubId.trim()
+    const accountId = input.accountId.trim()
+    makeHubAccountNamespace(hubId, accountId)
+
+    const profile = this.store.getProfile(hubId)
+    if (!profile) {
+      return {
+        ok: false,
+        statusCode: 403,
+        errorCode: 'hub_not_authorized',
+        errorMessage: `Hub profile "${hubId}" is not registered.`
+      }
+    }
+
+    const secret = await this.store.readSessionSecretForMain({ hubId, accountId })
+    if (!secret || !secret.refreshToken) {
+      return {
+        ok: false,
+        statusCode: 401,
+        errorCode: 'refresh_token_unavailable',
+        errorMessage: `No encrypted refresh token found for (${hubId}, ${accountId}).`
+      }
+    }
+
+    const nowMs = this.now()
+    const nonce = `hubn_${randomBytes(16).toString('hex')}`
+    const path = input.useUserAuthEndpoint ? '/api/hub/v1/auth/refresh' : '/api/hub/v1/sessions/refresh'
+    const tracked = this.trackRequest(hubId, accountId)
+
+    try {
+      const response = await sendSecureHubJsonRequest({
+        endpointUrl: profile.endpointUrl,
+        kind: profile.kind,
+        allowIsolatedLoopback: profile.allowIsolatedLoopback,
+        legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed,
+        trustedCertPinSha256: profile.trustedCertPinSha256,
+        path,
+        method: 'POST',
+        headers: {
+          'X-Hub-Timestamp': String(nowMs),
+          'X-Hub-Nonce': nonce
+        },
+        jsonBody: {
+          refreshToken: secret.refreshToken,
+          deviceId: secret.deviceId,
+          publicKeyFingerprint: secret.deviceKeyFingerprint
+        },
+        signal: tracked.controller.signal,
+        timeoutMs: input.timeoutMs
+      })
+
+      if (response.statusCode < 200 || response.statusCode >= 300 || response.body['ok'] === false) {
+        const err = extractErrorEnvelope(response.statusCode, response.body)
+        if (response.statusCode === 401 || err.code === 'DEVICE_REVOKED') {
+          await this.store.clearSession({ hubId, accountId })
+        }
+        return {
+          ok: false,
+          statusCode: response.statusCode,
+          errorCode: err.code,
+          errorMessage: err.message
+        }
+      }
+
+      const nextAccessToken =
+        typeof response.body['accessToken'] === 'string' ? response.body['accessToken'].trim() : ''
+      const nextRefreshToken =
+        typeof response.body['refreshToken'] === 'string'
+          ? response.body['refreshToken'].trim()
+          : secret.refreshToken
+      const device =
+        response.body['device'] && typeof response.body['device'] === 'object'
+          ? (response.body['device'] as Record<string, unknown>)
+          : undefined
+
+      if (!nextAccessToken) {
+        return {
+          ok: false,
+          statusCode: 502,
+          errorCode: 'invalid_refresh_response',
+          errorMessage: 'Hub refresh response omitted accessToken.'
+        }
+      }
+
+      const updatedSession = await this.store.saveSessionCredential({
+        hubId,
+        accountId,
+        deviceId: typeof device?.['deviceId'] === 'string' ? device['deviceId'] : secret.deviceId,
+        deviceKeyFingerprint:
+          typeof device?.['deviceKeyFingerprint'] === 'string'
+            ? device['deviceKeyFingerprint']
+            : secret.deviceKeyFingerprint,
+        sessionId: typeof device?.['sessionId'] === 'string' ? device['sessionId'] : secret.sessionId,
+        accessToken: nextAccessToken,
+        refreshToken: nextRefreshToken,
+        signingKeyBase64Url: secret.signingKeyBase64Url,
+        accessExpiresAtMs:
+          typeof response.body['accessExpiresAtMs'] === 'number'
+            ? response.body['accessExpiresAtMs']
+            : typeof device?.['accessExpiresAtMs'] === 'number'
+              ? device['accessExpiresAtMs']
+              : nowMs + 900_000,
+        refreshExpiresAtMs:
+          typeof response.body['refreshExpiresAtMs'] === 'number'
+            ? response.body['refreshExpiresAtMs']
+            : typeof device?.['refreshExpiresAtMs'] === 'number'
+              ? device['refreshExpiresAtMs']
+              : secret.refreshExpiresAtMs,
+        scopes: Array.isArray(device?.['scopes']) ? device['scopes'].map(String) : secret.scopes
+      })
+
+      const user =
+        response.body['user'] && typeof response.body['user'] === 'object'
+          ? (redactSensitiveHubResponse(response.body['user']) as Record<string, unknown>)
+          : null
+
+      return {
+        ok: true,
+        session: updatedSession,
+        user
+      }
+    } catch (error) {
+      if (error instanceof DesktopHubTransportError) {
+        return {
+          ok: false,
+          statusCode: error.statusCode,
+          errorCode: error.code,
+          errorMessage: error.message
+        }
+      }
+      return {
+        ok: false,
+        errorCode: 'network_error',
+        errorMessage: error instanceof Error ? error.message : String(error)
+      }
+    } finally {
+      tracked.release()
+    }
+  }
+
+  /**
+   * Issues a short-lived one-time WebSocket ticket strictly inside main process,
+   * keeping long-lived Access/Refresh Tokens completely out of the renderer.
+   */
+  async issueWsTicket(ref: DesktopServerNamespaceRef): Promise<DesktopHubWsTicketResult> {
+    const hubId = ref.hubId.trim()
+    const accountId = ref.accountId.trim()
+    makeHubAccountNamespace(hubId, accountId)
+
+    const profile = this.store.getProfile(hubId)
+    if (!profile) {
+      return {
+        ok: false,
+        statusCode: 403,
+        errorCode: 'hub_not_authorized',
+        errorMessage: `Hub profile "${hubId}" is not registered.`
+      }
+    }
+
+    const endpointCheck = validateDesktopServerEndpoint({
+      endpointUrl: profile.endpointUrl,
+      kind: profile.kind,
+      allowIsolatedLoopback: profile.allowIsolatedLoopback,
+      legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed
+    })
+    if (!endpointCheck.ok) {
+      return {
+        ok: false,
+        statusCode: 403,
+        errorCode: endpointCheck.detailCode ?? endpointCheck.code,
+        errorMessage: endpointCheck.message
+      }
+    }
+
+    const secret = await this.store.readSessionSecretForMain({ hubId, accountId })
+    if (!secret) {
+      return {
+        ok: false,
+        statusCode: 401,
+        errorCode: 'session_not_authenticated',
+        errorMessage: `No encrypted desktop session found for (${hubId}, ${accountId}).`
+      }
+    }
+
+    const nowMs = this.now()
+    const nonce = `hubn_${randomBytes(16).toString('hex')}`
+    const tracked = this.trackRequest(hubId, accountId)
+
+    try {
+      const response = await sendSecureHubJsonRequest({
+        endpointUrl: profile.endpointUrl,
+        kind: profile.kind,
+        allowIsolatedLoopback: profile.allowIsolatedLoopback,
+        legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed,
+        trustedCertPinSha256: profile.trustedCertPinSha256,
+        path: '/api/hub/v1/ws/tickets',
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secret.accessToken}`,
+          'X-Hub-Timestamp': String(nowMs),
+          'X-Hub-Nonce': nonce
+        },
+        jsonBody: {},
+        signal: tracked.controller.signal
+      })
+
+      if (response.statusCode < 200 || response.statusCode >= 300 || response.body['ok'] === false) {
+        const err = extractErrorEnvelope(response.statusCode, response.body)
+        return {
+          ok: false,
+          statusCode: response.statusCode,
+          errorCode: err.code,
+          errorMessage: err.message
+        }
+      }
+
+      const ticketId = typeof response.body['ticketId'] === 'string' ? response.body['ticketId'] : ''
+      const ticket = typeof response.body['ticket'] === 'string' ? response.body['ticket'] : ''
+      const expiresAtMs =
+        typeof response.body['expiresAtMs'] === 'number' ? response.body['expiresAtMs'] : nowMs + 60_000
+      const wsPath =
+        typeof response.body['wsPath'] === 'string' && response.body['wsPath'].startsWith('/api/hub/v1/')
+          ? response.body['wsPath']
+          : '/api/hub/v1/ws'
+
+      if (!ticket) {
+        return {
+          ok: false,
+          statusCode: 502,
+          errorCode: 'invalid_ws_ticket_response',
+          errorMessage: 'Hub /api/hub/v1/ws/tickets omitted ticket.'
+        }
+      }
+
+      return {
+        ok: true,
+        ticketId,
+        ticket,
+        expiresAtMs,
+        wsPath,
+        wsOrigin: endpointCheck.wsOrigin
+      }
+    } catch (error) {
+      if (error instanceof DesktopHubTransportError) {
+        return {
+          ok: false,
+          statusCode: error.statusCode,
+          errorCode: error.code,
+          errorMessage: error.message
+        }
+      }
+      return {
+        ok: false,
+        errorCode: 'network_error',
+        errorMessage: error instanceof Error ? error.message : String(error)
+      }
+    } finally {
+      tracked.release()
+    }
+  }
+}
