@@ -1060,6 +1060,7 @@ async function uploadGeminiWebAttachmentsWithSession(
 }
 
 export interface SendGeminiWebMessageParams {
+  isolated?: AbortController
   accountId: string
   conversationId: string
   sessionId?: string
@@ -1086,9 +1087,10 @@ export async function sendAndStreamGeminiWebMessage(
     throw new GeminiWebRpcError(preflight.failure.status, preflight.failure.message, preflight.failure.code)
   }
   const messageId = params.clientMessageId || randomUUID()
-  cancelGeminiWebRun(accountId)
+  if (params.isolated && params.sessionId) throw new Error('Relay requires a fresh session')
+  if (!params.isolated) cancelGeminiWebRun(accountId)
 
-  const controller = new AbortController()
+  const controller = params.isolated ?? new AbortController()
   const sessionId = params.sessionId?.trim() ? normalizeGeminiWebConversationId(params.sessionId) : ''
 
   const run: ActiveRun = {
@@ -1099,14 +1101,14 @@ export async function sendAndStreamGeminiWebMessage(
       text: '', done: true, error: { status: 499, message: 'Gemini Web turn cancelled' }
     })
   }
-  activeRuns.set(accountId, run)
-  const ownsRun = () => activeRuns.get(accountId) === run && !controller.signal.aborted
+  if (!params.isolated) activeRuns.set(accountId, run)
+  const ownsRun = () => (params.isolated || activeRuns.get(accountId) === run) && !controller.signal.aborted
   const onEvent: SendGeminiWebMessageParams['onEvent'] = (event) => {
     if (ownsRun()) params.onEvent(event)
   }
 
   const prefs = getGeminiWebAccountPrefs(accountId)
-  const gemId = params.gemId ?? prefs.gemId
+  const gemId = params.isolated ? undefined : params.gemId ?? prefs.gemId
 
   try {
     let cursor: GeminiWebTurnCursor | undefined = sessionId ? sessionCursors.get(cursorKey(accountId, sessionId)) : undefined

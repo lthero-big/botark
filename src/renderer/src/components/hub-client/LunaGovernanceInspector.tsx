@@ -1,3 +1,6 @@
+import { WorkspaceBotSearch } from '@/components/hub/BotDirectoryPanel'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
 import { useMemo, useState } from 'react'
 import {
   Cpu,
@@ -64,6 +67,8 @@ export function LunaGovernanceInspector({
   const logoutCurrentUser = useHubConnectionStore((s) => s.logoutCurrentUser)
   const syncActiveHub = useHubConnectionStore((s) => s.syncActiveHub)
 
+  const [query, setQuery] = useState('')
+  const [workspace, setWorkspace] = useState('')
   const [modeBusy, setModeBusy] = useState(false)
 
   const discovery = useMemo(() => {
@@ -71,10 +76,10 @@ export function LunaGovernanceInspector({
     return resolveDiscoverableFriends({
       currentAccountId: session.accountId,
       policy: scoped.policy,
-      bots: scoped.bots,
+      bots: scoped.bots, query,
       workspaceContacts: scoped.workspaceContacts
     })
-  }, [session, scoped])
+  }, [session, scoped, query])
 
   if (!profile || !session || !scoped || !discovery) {
     return null
@@ -85,7 +90,7 @@ export function LunaGovernanceInspector({
   const handleToggleMode = async (nextMode: 'shared_workspace' | 'isolated_account') => {
     if (nextMode === currentMode) return
     setModeBusy(true)
-    await switchCollaborationMode(nextMode, scoped.policy?.workspaceId ?? 'ws-boardroom-alpha')
+    await switchCollaborationMode(nextMode, workspace.trim() || scoped.policy?.workspaceId)
     setModeBusy(false)
   }
 
@@ -162,10 +167,11 @@ export function LunaGovernanceInspector({
                 共享协作空间下，已授权 Bot 默认相互认识——私聊中自然提及或 @好友即可由当前 Bot 自主私信并回传摘要。切为隔离账号将立即撤权跨账号协作并断开实时流，私聊历史与凭据始终隔离。
               </p>
 
+              {currentMode === 'isolated_account' && <input aria-label="工作区 ID" placeholder="输入已授权的工作区 ID" value={workspace} onChange={e => setWorkspace(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-canvas p-2 text-xs" />}
               <div className="mt-2.5 grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
-                  disabled={modeBusy}
+                  disabled={modeBusy || (!workspace.trim() && !scoped.policy?.workspaceId)}
                   data-testid="mode-shared-workspace-btn"
                   onClick={() => void handleToggleMode('shared_workspace')}
                   className={cn(
@@ -247,6 +253,7 @@ export function LunaGovernanceInspector({
                 </button>
               </div>
 
+              <WorkspaceBotSearch value={query} onChange={setQuery} />
               {discovery.friends.map((friend) => {
                 const { bot, routeKey } = friend
                 const isDup = friend.isDuplicateName
@@ -279,13 +286,11 @@ export function LunaGovernanceInspector({
                     <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-muted">
                       <span>{friend.relationshipLabel}</span>
                       <span aria-hidden>·</span>
-                      <BotAvailabilityBadge resolution={availability} variant="compact" />
-                      {bot.capabilities.length > 0 && (
-                        <>
-                          <span aria-hidden>·</span>
-                          <span>{bot.capabilities.join(' / ')}</span>
-                        </>
-                      )}
+                      <span className="break-all">{directoryLabel(bot, scoped.nodes, wsStatus === 'connected' && profile.connectionState === 'connected')}</span>
+                      {relayReady(bot, scoped.nodes, wsStatus === 'connected' && profile.connectionState === 'connected') && <BotAvailabilityBadge resolution={availability} variant="compact" />}
+                      <button type="button" className="rounded-lg border border-line px-2 py-1 disabled:opacity-50"
+                        disabled={!friend.canMention || !relayReady(bot, scoped.nodes, wsStatus === 'connected' && profile.connectionState === 'connected')}
+                        onClick={() => useUnifiedSurfaceStore.getState().setNewHubConversationOpen(true, routeKey)}>选入新群</button>
                     </div>
                   </article>
                 )

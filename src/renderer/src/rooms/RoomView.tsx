@@ -1,3 +1,5 @@
+import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
+import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import {
   MAX_ATTACHMENT_FILE_BYTES,
@@ -66,7 +68,6 @@ import { DEFAULT_LOCAL_HUB_ID, useAccountIdentityStore } from '@/store/accountId
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
-import { buildBotRouteKey } from '@shared/richMessage'
 import { selectIsWatched, useWatchStore } from '@/store/watchStore'
 import { toggleRoomWatch } from '@/services/turnWatch'
 import {
@@ -167,68 +168,26 @@ function CreateRoom() {
   const createHubGroup = useHubConnectionStore((s) => s.createConversation)
   const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
 
-  const hubCloudBots = useMemo(() => {
-    if (!hubScoped) return []
-    const byKey = new Map<
-      string,
-      {
-        readonly routeKey: string
-        readonly route: NonNullable<(typeof hubScoped.bots)[number]['route']>
-        readonly displayName: string
-        readonly accountAlias: string
-        readonly providerId: NonNullable<(typeof hubScoped.bots)[number]['providerId']>
-        readonly onlineStatus: string
-      }
-    >()
-    for (const bot of hubScoped.bots) {
-      if (!bot.enabled) continue
-      const key = buildBotRouteKey(bot.route)
-      byKey.set(key, {
-        routeKey: key,
-        route: bot.route,
-        displayName: bot.displayName,
-        accountAlias: bot.accountAlias,
-        providerId: bot.providerId,
-        onlineStatus: bot.onlineStatus
-      })
-    }
-    const hubId = hubProfile?.hubId ?? hubScoped.hubId
-    for (const conn of hubScoped.connectors ?? []) {
-      if (conn.revoked || conn.hasCredential === false) continue
-      const accountId = conn.accountId ?? hubScoped.accountId
-      const botId = conn.botId ?? conn.connectorId
-      if (!accountId || !botId || !hubId) continue
-      const route = {
-        hubId,
-        providerId: conn.providerId as NonNullable<(typeof hubScoped.bots)[number]['providerId']>,
-        accountId,
-        botId
-      }
-      const key = buildBotRouteKey(route)
-      if (!byKey.has(key)) {
-        byKey.set(key, {
-          routeKey: key,
-          route,
-          displayName: conn.alias ?? botId,
-          accountAlias: accountId,
-          providerId: route.providerId,
-          onlineStatus: conn.state === 'ready' ? 'online' : 'offline'
-        })
-      }
-    }
-    return [...byKey.values()]
-  }, [hubProfile?.hubId, hubScoped])
+  const connected = useHubConnectionStore(s => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected')
+  const [privateRoom, setPrivateRoom] = useState(!hubScoped)
+  const [query, setQuery] = useState('')
+  const workspaceBots = hubScoped?.bots ?? []
 
-  const isReadyStatus = (status?: string) =>
-    status === 'online' || status === 'attention' || status === 'busy'
+  const isReadyStatus = (account?: (typeof accounts)[string]) =>
+    Boolean(account && resolveLocalAccountStatus(account).isReady)
   const onlineBots = useMemo(
-    () => bots.filter((b) => supportsCollabRooms(b.platformId) && isReadyStatus(accounts[b.activeAccountId]?.status)),
+    () => bots.filter((b) => supportsCollabRooms(b.platformId) && isReadyStatus(accounts[b.activeAccountId])),
     [bots, accounts]
   )
   const [ids, setIds] = useState<string[]>(() => onlineBots.slice(0, 3).map((b) => b.id))
   const [selectedHubRouteKeys, setSelectedHubRouteKeys] = useState<string[]>(() =>
-    onlineBots.length === 0 ? hubCloudBots.slice(0, 3).map((b) => b.routeKey) : []
+    onlineBots.length ? [] : workspaceBots
+      .filter(b => b.locality === 'cloud_bot' && relayReady(b, hubScoped?.nodes ?? [], connected))
+      .slice(0, 3).map(b => b.routeKey)
   )
+  useEffect(() => {
+    setSelectedHubRouteKeys(prev => prev.filter(key => hubScoped?.bots.some(b => b.routeKey === key)))
+  }, [hubScoped?.bots])
   const [title, setTitle] = useState('')
   const [mode, setMode] = useState<CollabRoom['mode']>('auto')
   const [limit, setLimit] = useState(8)
@@ -246,11 +205,11 @@ function CreateRoom() {
   const selectedHubBots = useMemo(
     () =>
       selectedHubRouteKeys
-        .map((rk) => hubCloudBots.find((b) => b.routeKey === rk))
+        .map((rk) => workspaceBots.find((b) => b.routeKey === rk))
         .filter((b): b is NonNullable<typeof b> => Boolean(b)),
-    [selectedHubRouteKeys, hubCloudBots]
+    [selectedHubRouteKeys, workspaceBots]
   )
-  const usingHubSelection = selectedHubBots.length > 0 || (bots.length === 0 && hubCloudBots.length > 0)
+  const usingHubSelection = !privateRoom && Boolean(hubScoped)
   const activeSelectionCount = usingHubSelection ? selectedHubBots.length : selectedBots.length
 
   const hasDuplicateNames = useMemo(() => {
@@ -262,7 +221,6 @@ function CreateRoom() {
 
   const toggleHubBot = (routeKey: string) => {
     setError('')
-    setIds([])
     setPokeMap((prev) => ({ ...prev, [routeKey]: (prev[routeKey] ?? 0) + 1 }))
     setSelectedHubRouteKeys((prev) => {
       if (prev.includes(routeKey)) return prev.filter((k) => k !== routeKey)
@@ -273,7 +231,6 @@ function CreateRoom() {
 
   const toggleBot = (botId: string) => {
     setError('')
-    setSelectedHubRouteKeys([])
     setPokeMap((prev) => ({ ...prev, [botId]: (prev[botId] ?? 0) + 1 }))
     setIds((prev) => {
       if (prev.includes(botId)) return prev.filter((id) => id !== botId)
@@ -308,7 +265,7 @@ function CreateRoom() {
 
     if (usingHubSelection) {
       if (selectedHubBots.length < 2) {
-        setError(desktopCopy('请至少选择 2 位云端 Bot 成员', 'Choose at least 2 cloud bots'))
+        setError(desktopCopy('请至少选择 2 位工作区 Bot 成员', 'Choose at least 2 workspace bots'))
         return
       }
       setSubmitting(true)
@@ -366,12 +323,12 @@ function CreateRoom() {
                       emoji=""
                       seed={b.routeKey}
                       platformId={b.providerId}
-                      status={b.onlineStatus === 'online' ? 'online' : 'offline'}
+                      status={relayReady(b, hubScoped?.nodes ?? [], connected) ? 'online' : 'offline'}
                       size="sm"
                     />
                   </span>
                 ))
-              ) : selectedBots.length > 0 ? (
+              ) : !usingHubSelection && selectedBots.length > 0 ? (
                 selectedBots.map((b) => (
                   <span
                     key={b.id}
@@ -411,27 +368,35 @@ function CreateRoom() {
               <span className="tabular-nums">{activeSelectionCount} / 6</span>
             </div>
 
-            {bots.length === 0 && hubCloudBots.length === 0 ? (
+            {hubScoped && <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button type="button" aria-pressed={!privateRoom} onClick={() => setPrivateRoom(false)}>工作区 · 云端与已授权本机</button>
+              <button type="button" aria-pressed={privateRoom} onClick={() => setPrivateRoom(true)}>仅本地群</button>
+              {usingHubSelection && <input aria-label="搜索群成员" placeholder="名称、平台或账号" value={query} onChange={e => setQuery(e.target.value)} className="rounded-lg border border-line bg-canvas p-2" />}
+            </div>}
+            {usingHubSelection && !workspaceBots.length ? <p>暂无已授权成员，请在 Bot 接入中共享到当前工作区。</p> : bots.length === 0 && workspaceBots.length === 0 ? (
               <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-line-strong py-8 text-center">
                 <Button size="sm" variant="primary" onClick={() => setAddBotOpen(true)}>
                   <Plus />{desktopCopy(" 添加 Bot", " Add Bot")}</Button>
               </div>
             ) : (
               <div className="space-y-3">
-                {hubCloudBots.length > 0 && (
+                {usingHubSelection && hubScoped && workspaceBots.length > 0 && (
                   <div className="space-y-1.5" data-testid="create-room-hub-bots">
                     <div className="flex items-center justify-between px-0.5 text-[11px] font-medium text-ink-muted">
                       <span>
-                        {desktopCopy('云端服务器 Bot', 'Cloud Hub Bots')}
+                        {desktopCopy('工作区 Bot', 'Workspace bots')}
                         {hubProfile?.displayName ? ` · ${hubProfile.displayName}` : ''}
                       </span>
-                      <span>{hubCloudBots.length}</span>
+                      <span>{workspaceBots.length}</span>
                     </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {hubCloudBots.map((hb) => {
+                      {workspaceBots.map((hb) => {
+                        const label = directoryLabel(hb, hubScoped.nodes, connected)
+                        if (!(hb.displayName + label).toLowerCase().includes(query.trim().toLowerCase())) return null
+                        const ready = relayReady(hb, hubScoped.nodes, connected)
                         const orderIndex = selectedHubRouteKeys.indexOf(hb.routeKey)
                         const checked = orderIndex >= 0
-                        const maxReached = !checked && selectedHubRouteKeys.length >= 6
+                        const maxReached = !checked && (!ready || selectedHubRouteKeys.length >= 6)
                         const platform = getPlatform(hb.providerId)
 
                         return (
@@ -441,6 +406,7 @@ function CreateRoom() {
                             data-route-key={hb.routeKey}
                             role="checkbox"
                             aria-checked={checked}
+                            aria-disabled={maxReached}
                             tabIndex={!maxReached ? 0 : -1}
                             onClick={() => {
                               if (!maxReached) toggleHubBot(hb.routeKey)
@@ -464,7 +430,7 @@ function CreateRoom() {
                               emoji=""
                               seed={hb.routeKey}
                               platformId={hb.providerId}
-                              status={hb.onlineStatus === 'online' ? 'online' : 'offline'}
+                              status={ready ? 'online' : 'offline'}
                               pokeSignal={pokeMap[hb.routeKey] ?? 0}
                               size="sm"
                             />
@@ -474,9 +440,9 @@ function CreateRoom() {
                               </span>
                               <span className="mt-0.5 flex items-center gap-1 text-[11px] text-ink-muted">
                                 <PlatformGlyph platform={platform} size="sm" className="size-3" />
-                                <span className="truncate">
+                                <span className="break-all">
                                   {platform.name}
-                                  {hb.accountAlias ? ` · ${hb.accountAlias}` : ''}
+                                   · {label}
                                 </span>
                               </span>
                             </div>
@@ -495,12 +461,12 @@ function CreateRoom() {
                   </div>
                 )}
 
-                {bots.length > 0 && (
+                {!usingHubSelection && bots.length > 0 && (
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     {bots.map((b) => {
                       const acc = accounts[b.activeAccountId]
                       const roomEligible = supportsCollabRooms(b.platformId)
-                      const isOnline = roomEligible && isReadyStatus(acc?.status)
+                      const isOnline = roomEligible && isReadyStatus(acc)
                       const orderIndex = ids.indexOf(b.id)
                       const checked = orderIndex >= 0
                       const maxReached = !roomEligible || (!checked && ids.length >= 6)
@@ -513,9 +479,8 @@ function CreateRoom() {
                       const connectAndSelect = async () => {
                         if (!roomEligible || !b.activeAccountId || acc?.pending) return
                         await connectAccount(b.activeAccountId)
-                        const nextStatus = useBotStore.getState().accounts[b.activeAccountId]?.status
+                        const nextStatus = useBotStore.getState().accounts[b.activeAccountId]
                         if (isReadyStatus(nextStatus)) {
-                          setSelectedHubRouteKeys([])
                           setIds((prev) =>
                             prev.includes(b.id) || prev.length >= 6 ? prev : [...prev, b.id]
                           )
