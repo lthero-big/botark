@@ -9,6 +9,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.qybaihe.botark.BuildConfig
 import com.qybaihe.botark.service.*
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import androidx.lifecycle.repeatOnLifecycle
@@ -225,6 +226,8 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                         // HTTP request must not cancel its own recovery loop.
                         while (isActive && current.state.grant != null) {
                             // Bursts need only one snapshot. Terminal signals always arrive last.
+                            // A later config hint can replace EVENT in the conflated channel.
+                            val roomDirty = AtomicBoolean()
                             val signals = Channel<StreamSignal>(Channel.CONFLATED)
                             var handle: HubStream? = null
                             try {
@@ -236,6 +239,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                                         current.sync(target)
                                         if (!current.state.blocked) {
                                             handle = current.listen(target) {
+                                                if (it == StreamSignal.EVENT) roomDirty.set(true)
                                                 if (it != StreamSignal.PONG) signals.trySend(it)
                                             }
                                         }
@@ -265,9 +269,17 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                                             else "成员授权已撤销，已移除会话并暂停协作。"
                                             return@repeatOnLifecycle
                                         }
-                                        StreamSignal.EVENT, null -> {
+                                        StreamSignal.CONFIG_CHANGED, StreamSignal.EVENT, null -> {
+                                            streaming = streaming || signal != null
                                             while (busy) delay(100)
-                                            if (online) sync()
+                                            if (!online) continue
+                                            if (roomDirty.getAndSet(false) || signal != StreamSignal.CONFIG_CHANGED) {
+                                                sync()
+                                            } else run(current) {
+                                                current.refreshPreviews()
+                                                if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
+                                                else "已刷新会话列表"
+                                            }
                                         }
                                     }
                                 }
