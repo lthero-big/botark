@@ -684,6 +684,8 @@ pub struct HubMessageRecord {
     pub audit: MessageAuditMeta,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_ref: Option<ExternalTaskLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<HubAttachmentSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -722,6 +724,73 @@ pub struct HubMessage {
     pub audit: MessageAuditMeta,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_ref: Option<ExternalTaskLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<HubAttachmentSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceOriginMetadata {
+    pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub access_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    pub trust_boundary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizedNodeWorkspace {
+    pub workspace_id: String,
+    pub label: String,
+    pub root_display_hint: String,
+    pub access_mode: String,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub bound_conversation_ids: Vec<String>,
+    pub authorized_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubAttachmentSummary {
+    pub attachment_id: String,
+    pub tenant_id: String,
+    pub account_id: String,
+    pub conversation_id: String,
+    pub parent_message_id: String,
+    pub name: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniffed_mime_type: Option<String>,
+    pub size_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<WorkspaceOriginMetadata>,
+    pub created_at_ms: i64,
+    pub created_by: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -734,10 +803,45 @@ pub struct HubAttachmentRecord {
     pub parent_message_id: String,
     pub name: String,
     pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniffed_mime_type: Option<String>,
     pub size_bytes: usize,
     pub content_slot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<WorkspaceOriginMetadata>,
     pub created_at_ms: i64,
     pub created_by: String,
+}
+
+impl From<&HubAttachmentRecord> for HubAttachmentSummary {
+    fn from(r: &HubAttachmentRecord) -> Self {
+        Self {
+            attachment_id: r.attachment_id.clone(),
+            tenant_id: r.tenant_id.clone(),
+            account_id: r.account_id.clone(),
+            conversation_id: r.conversation_id.clone(),
+            parent_message_id: r.parent_message_id.clone(),
+            name: r.name.clone(),
+            mime_type: r.mime_type.clone(),
+            sniffed_mime_type: r.sniffed_mime_type.clone(),
+            size_bytes: r.size_bytes,
+            sha256: r.sha256.clone(),
+            width: r.width,
+            height: r.height,
+            status: r.status.clone(),
+            origin: r.origin.clone(),
+            created_at_ms: r.created_at_ms,
+            created_by: r.created_by.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -750,10 +854,88 @@ pub struct HubAttachmentView {
     pub parent_message_id: String,
     pub name: String,
     pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniffed_mime_type: Option<String>,
     pub size_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<WorkspaceOriginMetadata>,
     pub data: String,
     pub created_at_ms: i64,
     pub created_by: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectorAttachmentInput {
+    pub attachment_id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub data_base64: String,
+    pub size_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalWorkspaceEntry {
+    pub workspace_id: String,
+    pub label: String,
+    pub root_display_hint: String,
+    pub node_id: String,
+    pub node_display_name: String,
+    pub node_platform: String,
+    pub node_online: bool,
+    pub node_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_offline_reason: Option<String>,
+    pub access_mode: String,
+    pub allowed_tools: Vec<String>,
+    pub authorized_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    pub origin: WorkspaceOriginMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkspaceEntry {
+    pub workspace_id: String,
+    pub label: String,
+    pub source_kind: String,
+    pub trust_boundary: String,
+    pub access_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_count: Option<usize>,
+    pub origin: WorkspaceOriginMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationWorkspacesView {
+    pub conversation_id: String,
+    pub hub_id: String,
+    pub local_workspaces: Vec<LocalWorkspaceEntry>,
+    pub remote_workspaces: Vec<RemoteWorkspaceEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceOpAuthorizationResult {
+    pub authorized: bool,
+    pub workspace_id: String,
+    pub conversation_id: String,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    pub origin: WorkspaceOriginMetadata,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -940,6 +1122,8 @@ pub struct HubExecutionNodeStatus {
     pub last_heartbeat_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offline_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_workspaces: Vec<AuthorizedNodeWorkspace>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

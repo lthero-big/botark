@@ -24,6 +24,7 @@ import {
   ackHubCursor,
   archiveHubAuthDevice,
   archiveRevokedHubAuthDevices,
+  cancelHubConnectorRun,
   completeHubPairing,
   connectHubWebSocket,
   createHubConversation,
@@ -38,6 +39,7 @@ import {
   fetchAccountPolicy,
   fetchConversationPreviews,
   fetchConversationSnapshot,
+  fetchConversationWorkspaces,
   fetchDirectoryBots,
   fetchExecutionNodes,
   fetchHubAuthDevices,
@@ -59,6 +61,9 @@ import {
   revokeHubDevice,
   updateHubCloudConnectorConfig,
   updateWorkspaceMembership,
+  uploadHubAttachment,
+  type ConversationWorkspacesView,
+  type HubAttachmentSummary,
   type HubAuthDevicesQuery,
   type HubAuthMeResult,
   type HubAuthParams,
@@ -73,6 +78,7 @@ import {
   type HubManagedDeviceCounts,
   type HubMessageView,
   type HubProjectedEvent,
+  type WorkspaceOriginMetadata,
   type HubUserProfile,
   type LiveHubWsHandle
 } from '@/services/hubClient'
@@ -472,7 +478,7 @@ export interface HubConnectionStoreState {
   // Active bot run lifecycle helpers
   readonly updateConversationActiveRun: (run: ActiveHubBotRun) => void
   readonly clearConversationActiveRun: (conversationId: string, requestId: string) => void
-  readonly cancelConversationRuns: (conversationId: string) => void
+  readonly cancelConversationRuns: (conversationId: string) => Promise<void>
 
   // Helpers
   readonly getActiveScopeKey: () => string | null
@@ -529,7 +535,26 @@ export interface HubConnectionStoreState {
     readonly text: string
     readonly replyToMessageId?: string
     readonly mentions?: readonly BotRouteTuple[]
+    readonly attachmentIds?: readonly string[]
   }) => Promise<{ ok: true; queued?: boolean } | { ok: false; error: string; code?: string }>
+  readonly uploadAttachment: (
+    conversationId: string,
+    input: {
+      readonly name: string
+      readonly mimeType: string
+      readonly dataBase64: string
+      readonly width?: number
+      readonly height?: number
+      readonly origin?: WorkspaceOriginMetadata
+      readonly idempotencyKey?: string
+    }
+  ) => Promise<
+    | { ok: true; attachment: HubAttachmentSummary; deduplicated: boolean }
+    | { ok: false; error: string; code?: string }
+  >
+  readonly loadConversationWorkspaces: (
+    conversationId: string
+  ) => Promise<{ ok: true; data: ConversationWorkspacesView } | { ok: false; error: string }>
   readonly enqueueOfflineMessage: (input: {
     readonly conversationId: string
     readonly text: string
@@ -1122,6 +1147,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ev.payload['metadata'] && typeof ev.payload['metadata'] === 'object'
             ? (ev.payload['metadata'] as Record<string, unknown>)
             : undefined
+        const attachments = Array.isArray(ev.payload['attachments'])
+          ? (ev.payload['attachments'] as HubAttachmentSummary[])
+          : undefined
         if (!existingMsgs.some((m) => m.messageId === messageId)) {
           nextMsgs = [
             ...existingMsgs,
@@ -1143,6 +1171,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               version: Number(ev.payload['version'] ?? 1),
               status: 'active',
               ...(metadata ? { metadata } : {}),
+              ...(attachments && attachments.length > 0 ? { attachments } : {}),
               createdAtMs: ev.occurredAtMs,
               updatedAtMs: ev.occurredAtMs
             }
@@ -1294,7 +1323,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       })
     },
 
-    cancelConversationRuns: (conversationId) => {
+    cancelConversationRuns: async (conversationId) => {
       const existing = get().activeBotRunsByConversationId[conversationId] ?? []
       for (const run of existing) {
         const ctrl = activeRunAbortControllers.get(run.requestId)
@@ -1309,6 +1338,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         delete nextMap[conversationId]
         return { activeBotRunsByConversationId: nextMap }
       })
+      if (existing.length > 0) {
+        await Promise.allSettled(
+          existing.map((run) =>
+            runAuthed((auth) => cancelHubConnectorRun(auth, run.requestId)).catch(() => undefined)
+          )
+        )
+      }
     },
 
     getActiveProfile: () => {
@@ -2368,9 +2404,46 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
-    sendMessage: async ({ conversationId, text, replyToMessageId, mentions }) => {
+    uploadAttachment: async (conversationId, input) => {
+      try {
+        const res = await runAuthed((auth) =>
+          uploadHubAttachment(auth, conversationId, input)
+        )
+        return { ok: true, attachment: res.attachment, deduplicated: res.deduplicated }
+      } catch (err) {
+        if (err instanceof HubClientError) {
+          return { ok: false, error: err.friendlyMessage, code: err.code }
+        }
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : '附件上传失败'
+        }
+      }
+    },
+
+    loadConversationWorkspaces: async (conversationId) => {
+      try {
+        const data = await runAuthed((auth) => fetchConversationWorkspaces(auth, conversationId))
+        return { ok: true, data }
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof HubClientError
+              ? err.friendlyMessage
+              : err instanceof Error
+                ? err.message
+                : '获取工作区列表失败'
+        }
+      }
+    },
+
+    sendMessage: async ({ conversationId, text, replyToMessageId, mentions, attachmentIds }) => {
       const cleanText = text.trim()
-      if (!cleanText) return { ok: false, error: '消息内容不能为空' }
+      const cleanAttachmentIds = (attachmentIds ?? []).filter((id) => typeof id === 'string' && id.trim().length > 0)
+      if (!cleanText && cleanAttachmentIds.length === 0) {
+        return { ok: false, error: '消息内容或附件不能为空' }
+      }
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       const scoped = get().getActiveScopedData()
@@ -2483,9 +2556,15 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             text: cleanText,
             replyToMessageId,
             mentions,
+            ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
             idempotencyKey: idem
           })
         )
+        const previewSnippet =
+          posted.data.text.trim() ||
+          (posted.data.attachments && posted.data.attachments.length > 0
+            ? `[附件 ${posted.data.attachments.map((a) => a.name).join(', ')}]`
+            : '')
         updateScopeData(hubId, accountId, (prev) => {
           const list = prev.messagesByConversationId[conversationId] ?? []
           const exists = list.some((m) => m.messageId === posted.data.messageId)
@@ -2501,7 +2580,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 ? {
                     ...p,
                     lastVisibleSeq: Math.max(p.lastVisibleSeq, posted.data.seq),
-                    lastMessagePreview: posted.data.text.slice(0, 120),
+                    lastMessagePreview: previewSnippet.slice(0, 120),
                     lastMessageAuthor: posted.data.authorId,
                     lastActivityAtMs: posted.data.createdAtMs
                   }
@@ -2534,7 +2613,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           waveRoutes: readonly BotRouteTuple[],
           wavePrompt: string,
           waveMessageId?: string,
-          waveReplyToId?: string
+          waveReplyToId?: string,
+          waveAttachmentIds?: readonly string[]
         ): Promise<Array<{ route: BotRouteTuple; finalText: string }>> => {
           const targets = waveRoutes
             .map((route) => ({ route, connector: findConnectorForRoute(route) }))
@@ -2570,7 +2650,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                     prompt: wavePrompt,
                     requestId: reqId,
                     ...(waveMessageId ? { messageId: waveMessageId } : {}),
-                    ...(waveReplyToId ? { replyToMessageId: waveReplyToId } : {})
+                    ...(waveReplyToId ? { replyToMessageId: waveReplyToId } : {}),
+                    ...(waveAttachmentIds && waveAttachmentIds.length > 0
+                      ? { attachmentIds: waveAttachmentIds }
+                      : {})
                   })
                 )
                 await get().selectConversation(conversationId)
@@ -2611,7 +2694,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               initialMatchingTargets,
               cleanText,
               posted.data.messageId,
-              replyToMessageId
+              replyToMessageId,
+              cleanAttachmentIds.length > 0 ? cleanAttachmentIds : undefined
             )
 
             // Bounded autonomous group relay (`auto` mode only, capped by `maxTurns` + `[FINAL]` + anti-self-loop)

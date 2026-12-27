@@ -8,14 +8,15 @@
 //! - `connectors-vault.json` (HKDF-SHA256 TZ2B derived key: `salt=hubId, info="botark-tz2b-vault-v1"`)
 
 use crate::crypto::{
-    decode_master_key, decrypt_at_rest, derive_tz2b_vault_key_base64url, encrypt_at_rest, random_hex,
+    decode_master_key, decrypt_at_rest, decrypt_attachment_blob, derive_attachment_key_base64url,
+    derive_tz2b_vault_key_base64url, encrypt_at_rest, encrypt_attachment_blob, random_hex,
 };
 use crate::error::{HubError, HubResult};
 use crate::models::{
     ContentSlotsSnapshot, EventLogSnapshot, SecurityStateSnapshot, UserAuthStateSnapshot,
     VaultSnapshotFile,
 };
-use crate::storage::StorageBackend;
+use crate::storage::{is_valid_attachment_id, validate_attachment_id, StorageBackend};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -31,11 +32,13 @@ pub const FILE_CONTENT_SLOTS: &str = "content-slots.json";
 pub const FILE_SECURITY_STATE: &str = "security-state.json";
 pub const FILE_USERS_STATE: &str = "users-state.json";
 pub const FILE_CONNECTORS_VAULT: &str = "connectors-vault.json";
+pub const DIR_ATTACHMENTS: &str = "attachments";
 
 pub struct EncryptedFileStorageBackend {
     dir_path: PathBuf,
     master_key: Zeroizing<String>,
     vault_key: Zeroizing<String>,
+    attachment_key: Zeroizing<String>,
 }
 
 impl EncryptedFileStorageBackend {
@@ -46,13 +49,21 @@ impl EncryptedFileStorageBackend {
     ) -> HubResult<Self> {
         let _ = decode_master_key(master_key_base64url)?;
         let vault_key = derive_tz2b_vault_key_base64url(master_key_base64url, hub_id)?;
+        let attachment_key = derive_attachment_key_base64url(master_key_base64url, hub_id)?;
         let dir = dir_path.as_ref().to_path_buf();
         ensure_dir_0700(&dir)?;
         Ok(Self {
             dir_path: dir,
             master_key: Zeroizing::new(master_key_base64url.trim().to_string()),
             vault_key: Zeroizing::new(vault_key),
+            attachment_key: Zeroizing::new(attachment_key),
         })
+    }
+
+    fn attachment_path(&self, attachment_id: &str) -> HubResult<PathBuf> {
+        validate_attachment_id(attachment_id)?;
+        let att_dir = self.dir_path.join(DIR_ATTACHMENTS);
+        Ok(att_dir.join(format!("{}.bin.enc", attachment_id)))
     }
 
     pub fn dir_path(&self) -> &Path {
@@ -199,5 +210,87 @@ impl StorageBackend for EncryptedFileStorageBackend {
 
     fn save_connectors_vault(&self, snapshot: &VaultSnapshotFile) -> HubResult<()> {
         self.save_encrypted(FILE_CONNECTORS_VAULT, snapshot, self.vault_key.as_str())
+    }
+
+    fn put_attachment_blob(&self, attachment_id: &str, aad: &str, bytes: &[u8]) -> HubResult<()> {
+        let path = self.attachment_path(attachment_id)?;
+        let att_dir = self.dir_path.join(DIR_ATTACHMENTS);
+        ensure_dir_0700(&att_dir)?;
+        let envelope = encrypt_attachment_blob(bytes, self.attachment_key.as_str(), aad)?;
+        write_atomic_0600(&path, envelope.as_bytes())
+    }
+
+    fn get_attachment_blob(&self, attachment_id: &str, aad: &str) -> HubResult<Option<Vec<u8>>> {
+        let path = self.attachment_path(attachment_id)?;
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(HubError::internal(format!(
+                    "Failed to read attachment blob {}: {}",
+                    attachment_id, e
+                )))
+            }
+        };
+        enforce_file_0600(&path);
+        let bytes = decrypt_attachment_blob(&raw, self.attachment_key.as_str(), aad)?;
+        Ok(Some(bytes))
+    }
+
+    fn delete_attachment_blob(&self, attachment_id: &str) -> HubResult<()> {
+        let path = self.attachment_path(attachment_id)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(HubError::internal(format!(
+                "Failed to shred attachment blob {}: {}",
+                attachment_id, e
+            ))),
+        }
+    }
+
+    fn list_attachment_blob_ids(&self) -> HubResult<Vec<String>> {
+        let att_dir = self.dir_path.join(DIR_ATTACHMENTS);
+        let rd = match fs::read_dir(&att_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(HubError::internal(format!(
+                    "Failed to list attachment dir: {}",
+                    e
+                )))
+            }
+        };
+        let mut ids = Vec::new();
+        for entry in rd.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(id) = name.strip_suffix(".bin.enc") {
+                    if is_valid_attachment_id(id) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    fn export_attachment_envelope(&self, attachment_id: &str) -> HubResult<Option<String>> {
+        let path = self.attachment_path(attachment_id)?;
+        match fs::read_to_string(&path) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(HubError::internal(format!(
+                "Failed to export attachment envelope {}: {}",
+                attachment_id, e
+            ))),
+        }
+    }
+
+    fn import_attachment_envelope(&self, attachment_id: &str, envelope_json: &str) -> HubResult<()> {
+        let path = self.attachment_path(attachment_id)?;
+        let att_dir = self.dir_path.join(DIR_ATTACHMENTS);
+        ensure_dir_0700(&att_dir)?;
+        write_atomic_0600(&path, envelope_json.as_bytes())
     }
 }

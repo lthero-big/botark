@@ -1010,7 +1010,25 @@ impl ContextGovernanceEngine {
             };
             let is_own_bot_reply = is_bot && (is_dm || resolved_bot_id == bot_route_key);
             let has_ref = m.reply_to_message_id.is_some() || m.parent_message_id.is_some();
-            let clean = strip_accumulated_quoted_text(&m.text, has_ref);
+            let mut clean = strip_accumulated_quoted_text(&m.text, has_ref);
+            if !m.attachments.is_empty() {
+                let att_summary = m
+                    .attachments
+                    .iter()
+                    .map(|att| {
+                        format!(
+                            "[Attachment {}: {} ({}, {} B)]",
+                            att.attachment_id, att.name, att.mime_type, att.size_bytes
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if clean.is_empty() {
+                    clean = att_summary;
+                } else {
+                    clean = format!("{} {}", clean, att_summary);
+                }
+            }
             let ref_tag = match (m.reply_to_message_id.as_deref(), m.parent_message_id.as_deref()) {
                 (Some(r), Some(p)) if r != p => format!(" (reply->{},{})", r, p),
                 (Some(r), _) | (_, Some(r)) => format!(" (reply->{})", r),

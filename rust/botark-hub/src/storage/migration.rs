@@ -168,6 +168,11 @@ pub fn migrate_ts_dir_to_backend(
     target.save_security_state(&sec)?;
     target.save_users_state(&users)?;
     target.save_connectors_vault(&vault)?;
+    for att_id in source.list_attachment_blob_ids()? {
+        if let Some(env_json) = source.export_attachment_envelope(&att_id)? {
+            target.import_attachment_envelope(&att_id, &env_json)?;
+        }
+    }
 
     // Reload from target and verify byte/schema/decryption integrity
     let (ev2, slots2, sec2, users2, vault2) = load_all_domains(target, hub_id)?;
@@ -212,6 +217,11 @@ pub fn export_backend_to_ts_dir(
     target.save_security_state(&sec)?;
     target.save_users_state(&users)?;
     target.save_connectors_vault(&vault)?;
+    for att_id in source.list_attachment_blob_ids()? {
+        if let Some(env_json) = source.export_attachment_envelope(&att_id)? {
+            target.import_attachment_envelope(&att_id, &env_json)?;
+        }
+    }
 
     let (ev2, slots2, sec2, users2, vault2) = load_all_domains(&target, hub_id)?;
     let target_summary =

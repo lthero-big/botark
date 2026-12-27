@@ -27,8 +27,10 @@ use zeroize::Zeroizing;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const ENVELOPE_FORMAT_V1: &str = "botark-hub-enc-v1";
+pub const ATTACHMENT_ENVELOPE_FORMAT_V1: &str = "botark-hub-att-v1";
 pub const ENVELOPE_CIPHER_AES_256_GCM: &str = "AES-256-GCM";
 pub const TZ2B_HKDF_INFO: &[u8] = b"botark-tz2b-vault-v1";
+pub const ATTACHMENT_HKDF_INFO: &[u8] = b"botark-hub-attachment-v1";
 
 const SCRYPT_N: u32 = 16384;
 const SCRYPT_LOG_N: u8 = 14; // 1 << 14 == 16384
@@ -145,6 +147,108 @@ pub fn derive_tz2b_vault_key_base64url(master_key_base64url: &str, hub_id: &str)
         HubError::internal("HKDF-SHA256 Trust Zone 2B key derivation failed")
     })?;
     Ok(BASE64_URL.encode(okm.as_slice()))
+}
+
+/// Derives the dedicated attachment blob encryption key using HKDF-SHA256
+/// (`salt = hubId`, `info = "botark-hub-attachment-v1"`).
+pub fn derive_attachment_key_base64url(master_key_base64url: &str, hub_id: &str) -> HubResult<String> {
+    let ikm = decode_master_key(master_key_base64url)?;
+    let hk = Hkdf::<Sha256>::new(Some(hub_id.as_bytes()), ikm.as_slice());
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(ATTACHMENT_HKDF_INFO, okm.as_mut_slice()).map_err(|_| {
+        HubError::internal("HKDF-SHA256 attachment key derivation failed")
+    })?;
+    Ok(BASE64_URL.encode(okm.as_slice()))
+}
+
+/// Builds the AAD binding attachment ciphertext to `(tenantId, conversationId, attachmentId)`
+/// to prevent cross-conversation or cross-tenant blob swapping at rest.
+pub fn build_attachment_aad(tenant_id: &str, conversation_id: &str, attachment_id: &str) -> String {
+    format!("{}|{}|{}", tenant_id, conversation_id, attachment_id)
+}
+
+/// Encrypts raw attachment bytes into a `botark-hub-att-v1` AES-256-GCM JSON envelope with AAD.
+pub fn encrypt_attachment_blob(bytes: &[u8], key_base64url: &str, aad: &str) -> HubResult<String> {
+    let key = decode_master_key(key_base64url)?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_slice())
+        .map_err(|_| HubError::internal("Failed to initialize AES-256-GCM attachment cipher"))?;
+    let mut iv = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut iv);
+    let nonce = Nonce::from_slice(&iv);
+    let ct_and_tag = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: bytes,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| HubError::internal("AES-256-GCM attachment encryption failed"))?;
+
+    let mut combined = Vec::with_capacity(12 + ct_and_tag.len());
+    combined.extend_from_slice(&iv);
+    combined.extend_from_slice(&ct_and_tag);
+
+    let envelope = EncryptedEnvelopeV1 {
+        format: ATTACHMENT_ENVELOPE_FORMAT_V1.to_string(),
+        cipher: ENVELOPE_CIPHER_AES_256_GCM.to_string(),
+        payload: BASE64_STD.encode(&combined),
+    };
+    serde_json::to_string(&envelope)
+        .map_err(|e| HubError::internal(format!("Attachment envelope serialization failed: {e}")))
+}
+
+/// Decrypts a `botark-hub-att-v1` AES-256-GCM JSON envelope verifying its bound AAD.
+pub fn decrypt_attachment_blob(raw_json: &str, key_base64url: &str, aad: &str) -> HubResult<Vec<u8>> {
+    let key = decode_master_key(key_base64url)?;
+    let parsed: EncryptedEnvelopeV1 = serde_json::from_str(raw_json).map_err(|_| {
+        HubError::new(
+            "INVALID_INPUT",
+            "Invalid encrypted attachment envelope",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+    })?;
+    if parsed.format != ATTACHMENT_ENVELOPE_FORMAT_V1
+        || parsed.cipher != ENVELOPE_CIPHER_AES_256_GCM
+    {
+        return Err(HubError::new(
+            "INVALID_INPUT",
+            "Invalid encrypted attachment envelope header",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ));
+    }
+    let combined = BASE64_STD.decode(parsed.payload.trim()).map_err(|_| {
+        HubError::new(
+            "INVALID_INPUT",
+            "Invalid base64 payload in encrypted attachment envelope",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+    })?;
+    if combined.len() < 28 {
+        return Err(HubError::new(
+            "INVALID_INPUT",
+            "Truncated encrypted attachment payload",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ));
+    }
+    let (iv, ct_and_tag) = combined.split_at(12);
+    let cipher = Aes256Gcm::new_from_slice(key.as_slice())
+        .map_err(|_| HubError::internal("Failed to initialize AES-256-GCM attachment decipher"))?;
+    cipher
+        .decrypt(
+            Nonce::from_slice(iv),
+            Payload {
+                msg: ct_and_tag,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| {
+            HubError::new(
+                "FORBIDDEN",
+                "Attachment ciphertext authentication failed (wrong key, AAD mismatch, or tampered payload)",
+                StatusCode::FORBIDDEN,
+            )
+        })
 }
 
 /// Encrypts plaintext into the exact TS-compatible `botark-hub-enc-v1` JSON envelope

@@ -5,9 +5,9 @@
 use crate::availability::resolve_hub_bot_availability;
 use crate::connectors::{
     fetch_t1_provider_models, get_catalog_entry, invoke_connector_upstream_full,
-    list_connector_catalog, probe_connector_upstream, sanitize_upstream_error,
-    CloudConnectorTestResult, ConnectorRunChunk, EnrollConnectorInput, FetchProviderModelsInput,
-    UpdateConnectorConfigInput,
+    invoke_connector_upstream_multimodal, list_connector_catalog, probe_connector_upstream,
+    sanitize_upstream_error, CloudConnectorTestResult, ConnectorRunChunk, EnrollConnectorInput,
+    FetchProviderModelsInput, UpdateConnectorConfigInput,
 };
 use crate::context_governance::{build_bidirectional_contracts_payload, CorrectRoomMemoryInput};
 use crate::crypto::{now_ms, random_hex, safe_equal_str};
@@ -19,8 +19,8 @@ use crate::delegation::{
 use crate::error::{HubError, HubResult};
 use crate::hub_state::{HubEngine, WsOutgoingSignal};
 use crate::models::{
-    BotRouteTuple, DeviceGrantView, InternalBotAuthor, MessageVisibility, OfflineQueueReplayItem,
-    RequestContext,
+    AuthorizedNodeWorkspace, BotRouteTuple, DeviceGrantView, InternalBotAuthor, MessageVisibility,
+    OfflineQueueReplayItem, RequestContext, WorkspaceOriginMetadata,
 };
 use crate::security::{
     assert_no_auth_payload_secrets, assert_no_local_credential_upload, assert_no_url_query_token,
@@ -28,13 +28,14 @@ use crate::security::{
 };
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -125,8 +126,21 @@ pub fn build_router(state: AppState) -> Router {
             patch(handle_edit_message).delete(handle_delete_message),
         )
         .route(
+            "/api/hub/v1/conversations/{conversation_id}/attachments",
+            post(handle_upload_attachment)
+                .layer(DefaultBodyLimit::max(28 * 1024 * 1024)),
+        )
+        .route(
             "/api/hub/v1/conversations/{conversation_id}/attachments/{attachment_id}",
             get(handle_fetch_attachment),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/workspaces",
+            get(handle_list_conversation_workspaces),
+        )
+        .route(
+            "/api/hub/v1/conversations/{conversation_id}/workspaces/{workspace_id}/authorize-op",
+            post(handle_authorize_workspace_op),
         )
         .route(
             "/api/hub/v1/conversations/{conversation_id}/{kind}/{resource_id}/authorize",
@@ -1434,7 +1448,14 @@ async fn handle_post_message(
     let mentions: Option<Vec<BotRouteTuple>> = obj
         .get("mentions")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let (msg, dup, receipts) = state.hub.post_message_with_id(
+    let attachment_ids: Option<Vec<String>> = match obj.get("attachmentIds") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value::<Vec<String>>(v.clone())
+                .map_err(|_| HubError::invalid_input("attachmentIds must be an array of strings"))?,
+        ),
+    };
+    let (msg, dup, receipts) = state.hub.post_message_with_attachments(
         &ctx,
         &conversation_id,
         obj.get("messageId").and_then(|v| v.as_str()),
@@ -1448,6 +1469,7 @@ async fn handle_post_message(
             .map(String::from),
         visibility,
         mentions,
+        attachment_ids,
         obj.get("metadata"),
         idem.as_deref(),
     )?;
@@ -1557,16 +1579,209 @@ async fn handle_global_search_messages(
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "messages": msgs })))
 }
 
+async fn handle_upload_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let _permit = state
+        .hub
+        .upload_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            HubError::new(
+                "UPLOAD_CONCURRENCY_LIMIT",
+                "Too many concurrent attachment uploads in flight; retry shortly",
+                StatusCode::TOO_MANY_REQUESTS,
+            )
+        })?;
+    let obj = parse_json_object(body)?;
+    let idem = idempotency_key_from(&headers, &obj);
+    let name = obj
+        .get("name")
+        .or_else(|| obj.get("filename"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("attachment");
+    let mime_type = obj
+        .get("mimeType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let data_base64 = obj
+        .get("dataBase64")
+        .or_else(|| obj.get("data"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let width = obj.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
+    let height = obj.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+    let origin: Option<WorkspaceOriginMetadata> = match obj.get("origin") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|_| HubError::invalid_input("Invalid workspace origin metadata"))?,
+        ),
+    };
+    let (att, dup) = state.hub.upload_attachment(
+        &ctx,
+        &conversation_id,
+        name,
+        mime_type,
+        data_base64,
+        width,
+        height,
+        origin,
+        idem.as_deref(),
+    )?;
+    Ok(json_ok(
+        if dup {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        },
+        json!({ "ok": true, "deduplicated": dup, "attachment": att }),
+    ))
+}
+
+fn build_safe_content_disposition(filename: &str) -> String {
+    let cleaned_utf8: String = filename
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | ';' | '\\' | '/'))
+        .collect();
+    let utf8_name = if cleaned_utf8.trim().is_empty() {
+        "attachment".to_string()
+    } else {
+        cleaned_utf8.trim().to_string()
+    };
+    let ascii_fallback: String = utf8_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && !matches!(c, '"' | ';' | '\\' | '/') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii = if ascii_fallback.trim_matches('_').is_empty() {
+        "attachment".to_string()
+    } else {
+        ascii_fallback
+    };
+    let encoded = utf8_percent_encode(&utf8_name, NON_ALPHANUMERIC).to_string();
+    format!("attachment; filename=\"{}\"; filename*=UTF-8''{}", ascii, encoded)
+}
+
 async fn handle_fetch_attachment(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((conversation_id, attachment_id)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "attachment:read")?;
+    let wants_binary = q
+        .get("download")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || header_str(&headers, "accept")
+            .is_some_and(|a| a.to_ascii_lowercase().contains("application/octet-stream"));
+    if wants_binary {
+        let (summary, bytes) =
+            state
+                .hub
+                .fetch_attachment_binary(&ctx, &conversation_id, &attachment_id)?;
+        let mime = summary
+            .sniffed_mime_type
+            .as_deref()
+            .unwrap_or(&summary.mime_type);
+        let disposition = build_safe_content_disposition(&summary.name);
+        let mut resp = Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::from(bytes))
+            .unwrap();
+        let h = resp.headers_mut();
+        if let Ok(ct) = HeaderValue::from_str(mime) {
+            h.insert(header::CONTENT_TYPE, ct);
+        }
+        if let Ok(cd) = HeaderValue::from_str(&disposition) {
+            h.insert(header::CONTENT_DISPOSITION, cd);
+        }
+        h.insert(
+            HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        );
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        h.insert(
+            HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+        return Ok(resp);
+    }
     let att = state
         .hub
         .fetch_attachment(&ctx, &conversation_id, &attachment_id)?;
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "attachment": att })))
+}
+
+async fn handle_list_conversation_workspaces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    let view = state
+        .hub
+        .list_conversation_workspaces(&ctx, &conversation_id)?;
+    let mut val = serde_json::to_value(&view).unwrap();
+    val["ok"] = json!(true);
+    Ok(json_ok(StatusCode::OK, val))
+}
+
+async fn handle_authorize_workspace_op(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((conversation_id, workspace_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "tool:invoke")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let op = obj.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    let relative_path = obj.get("relativePath").and_then(|v| v.as_str());
+    let origin: Option<WorkspaceOriginMetadata> = match obj.get("origin") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|_| HubError::invalid_input("Invalid workspace origin metadata"))?,
+        ),
+    };
+    let res = state.hub.authorize_workspace_op(
+        &ctx,
+        &conversation_id,
+        &workspace_id,
+        op,
+        relative_path,
+        origin,
+    )?;
+    let mut val = serde_json::to_value(&res).unwrap();
+    val["ok"] = json!(true);
+    Ok(json_ok(StatusCode::OK, val))
 }
 
 async fn handle_authorize_resource(
@@ -1893,7 +2108,16 @@ async fn handle_report_node(
                 .collect()
         })
         .unwrap_or_default();
-    let node = state.hub.report_execution_node_status(
+    let authorized_workspaces: Option<Vec<AuthorizedNodeWorkspace>> =
+        match obj.get("authorizedWorkspaces") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                serde_json::from_value(v.clone()).map_err(|_| {
+                    HubError::invalid_input("authorizedWorkspaces must be a valid array")
+                })?,
+            ),
+        };
+    let node = state.hub.report_execution_node_status_with_workspaces(
         &ctx,
         obj.get("nodeId").and_then(|v| v.as_str()).unwrap_or(""),
         obj.get("displayName")
@@ -1905,6 +2129,7 @@ async fn handle_report_node(
         obj.get("offlineReason")
             .and_then(|v| v.as_str())
             .map(String::from),
+        authorized_workspaces,
     )?;
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "node": node })))
 }
@@ -2335,10 +2560,24 @@ async fn handle_connector_run(
         .and_then(|v| v.as_str())
         .unwrap_or("execute");
     if action == "cancel" {
-        let req_id = obj.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
+        let req_id = obj
+            .get("requestId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if req_id.is_empty() {
+            return Err(HubError::invalid_input("requestId is required for cancel"));
+        }
+        let (cancelled, already_finished) = state.hub.cancel_active_run(&ctx, req_id)?;
         return Ok(json_ok(
             StatusCode::ACCEPTED,
-            json!({ "ok": true, "accepted": true, "requestId": req_id, "alreadyFinished": true }),
+            json!({
+                "ok": true,
+                "accepted": true,
+                "requestId": req_id,
+                "cancelled": cancelled,
+                "alreadyFinished": already_finished
+            }),
         ));
     }
     if action != "execute" {
@@ -2359,15 +2598,45 @@ async fn handle_connector_run(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
-    if conversation_id.is_empty() || prompt.is_empty() {
-        return Err(HubError::invalid_input(
-            "conversationId and prompt are required",
-        ));
+    let explicit_attachment_ids: Option<Vec<String>> = match obj.get("attachmentIds") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value::<Vec<String>>(v.clone())
+                .map_err(|_| HubError::invalid_input("attachmentIds must be an array of strings"))?,
+        ),
+    };
+    let trigger_msg_for_att = obj
+        .get("messageId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let isolated_run = obj.get("isolatedRun").and_then(|v| v.as_bool()) == Some(true);
+
+    if conversation_id.is_empty() {
+        return Err(HubError::invalid_input("conversationId is required"));
     }
     let conv_snap = state
         .hub
         .get_conversation_snapshot(&ctx, conversation_id)?;
-    let isolated_run = obj.get("isolatedRun").and_then(|v| v.as_bool()) == Some(true);
+
+    let run_attachments = state.hub.resolve_attachments_for_connector_run(
+        &ctx,
+        conversation_id,
+        explicit_attachment_ids.as_deref(),
+        trigger_msg_for_att,
+    )?;
+    if isolated_run && !run_attachments.is_empty() {
+        return Err(HubError::new(
+            "ISOLATED_RUN_ATTACHMENT_FORBIDDEN",
+            "Isolated connector runs cannot read conversation attachments",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+    if prompt.is_empty() && run_attachments.is_empty() {
+        return Err(HubError::invalid_input(
+            "conversationId and either prompt or attachmentIds are required",
+        ));
+    }
 
     let provider_id = obj
         .get("providerId")
@@ -2599,20 +2868,41 @@ async fn handle_connector_run(
         }
     }
 
-    let mut outcome = match invoke_connector_upstream_full(
-        &view.provider_id,
-        &cfg,
-        &secret,
-        &effective_prompt,
-        &history_pairs,
-        isolated_run,
-        state.hub.config.allow_loopback_connectors,
-        30_000,
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(err) => {
+    let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+    let invoke_provider = view.provider_id.clone();
+    let invoke_cfg = cfg.clone();
+    let invoke_secret = secret.clone();
+    let invoke_prompt = effective_prompt.clone();
+    let invoke_history = history_pairs.clone();
+    let invoke_attachments = run_attachments.clone();
+    let allow_loopback = state.hub.config.allow_loopback_connectors;
+    let join_handle = tokio::spawn(async move {
+        invoke_connector_upstream_multimodal(
+            &invoke_provider,
+            &invoke_cfg,
+            &invoke_secret,
+            &invoke_prompt,
+            &invoke_history,
+            &invoke_attachments,
+            isolated_run,
+            allow_loopback,
+            30_000,
+        )
+        .await
+    });
+    state.hub.register_active_run(
+        request_id.clone(),
+        &ctx,
+        conversation_id,
+        cancel_tx,
+        join_handle.abort_handle(),
+    );
+    let join_result = join_handle.await;
+    state.hub.unregister_active_run(&request_id);
+
+    let mut outcome = match join_result {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => {
             if let Some(ref pkg) = compiled_turn {
                 let _ = state.hub.context_governance.record_bot_turn_failure(
                     &state.hub,
@@ -2623,6 +2913,21 @@ async fn handle_connector_run(
                 );
             }
             return Err(err);
+        }
+        Err(join_err) if join_err.is_cancelled() => {
+            return Ok(json_ok(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "cancelled": true,
+                    "completed": false,
+                    "requestId": request_id,
+                    "conversationId": conversation_id
+                }),
+            ));
+        }
+        Err(_) => {
+            return Err(HubError::internal("Connector run task terminated unexpectedly"));
         }
     };
 
