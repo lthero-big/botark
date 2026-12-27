@@ -14132,7 +14132,7 @@ impl HubEngine {
             "synth-muse-offline",
             "Muse Desktop (Synthetic Offline)",
             Some("desktop_local_node"),
-            Some("node_synth_desktop"),
+            Some("node_synth_partner_desktop"),
             Some("offline"),
             Some(vec!["design".into(), "execution".into()]),
             Some(true),
