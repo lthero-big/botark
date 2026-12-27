@@ -8,7 +8,7 @@ use crate::connectors::{
     default_capabilities_for_provider, get_catalog_entry, parse_and_validate_bot_avatar,
     ConnectorRunChunk, ConnectorVaultState, EnrollConnectorInput, UpdateConnectorConfigInput,
 };
-use crate::context_governance::ContextGovernanceEngine;
+use crate::context_governance::{build_collab_memory_entry, ContextGovernanceEngine};
 use crate::crypto::{
     build_attachment_aad, compute_key_fingerprint, decode_base64url_tolerant, generate_uuid_v7,
     hash_password_scrypt, now_ms, random_base64url, random_hex, safe_equal_str, seal_bound_cursor,
@@ -19,8 +19,8 @@ use crate::error::{HubError, HubResult};
 use crate::models::*;
 use crate::security::{
     assert_no_secrets, create_initial_replay_window, is_valid_entity_id, is_valid_idempotency_key,
-    is_valid_username, verify_and_advance_replay_window, LoginFailureTracker, RateLimiter,
-    ReplayGuard, DEFAULT_HTTP_REPLAY_SKEW_MS,
+    is_valid_username, redact_secrets_in_text, verify_and_advance_replay_window,
+    LoginFailureTracker, RateLimiter, ReplayGuard, DEFAULT_HTTP_REPLAY_SKEW_MS,
 };
 use crate::storage::{validate_attachment_id, StorageBackend};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -131,6 +131,12 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "delegation.created",
     "delegation.denied",
     "delegation.revoked",
+    "collab.run_created",
+    "collab.run_cancelled",
+    "collab.run_revoked",
+    "collab.thread_created",
+    "collab.thread_archived",
+    "collab.thread_reopened",
     "node.status_updated",
     "dispatch.node_offline",
     "unknown",
@@ -160,7 +166,68 @@ const ALLOWED_AUDIT_REASONS: &[&str] = &[
     "WORKSPACE_READ_ONLY",
     "INVALID_WORKSPACE_ORIGIN",
     "ISOLATED_RUN_ATTACHMENT_FORBIDDEN",
+    "COLLAB_PERMISSION_REVOKED",
+    "FULL_HISTORY_FORBIDDEN",
+    "FRIEND_RELATIONSHIP_ISOLATED",
+    "DELEGATION_GUARD_BLOCKED",
+    "CONCURRENCY_LIMIT_EXCEEDED",
 ];
+
+pub const COLLAB_RUN_WS_ALLOWLIST_KEYS: &[&str] = &[
+    "runId",
+    "collabThreadId",
+    "collabScopeKey",
+    "batchId",
+    "sourceConversationId",
+    "sourceMessageId",
+    "callerRoute",
+    "callerDisplayName",
+    "targetRoute",
+    "targetDisplayName",
+    "targetAccountAlias",
+    "topicKey",
+    "turnIndex",
+    "state",
+    "stageLabel",
+    "isActive",
+    "retryable",
+    "errorCode",
+    "recoveryAction",
+    "startedAtMs",
+    "updatedAtMs",
+    "completedAtMs",
+];
+
+pub const COLLAB_THREAD_WS_ALLOWLIST_KEYS: &[&str] = &[
+    "collabThreadId",
+    "collabScopeKey",
+    "sourceConversationId",
+    "callerRoute",
+    "targetRoute",
+    "topicKey",
+    "topicLabel",
+    "status",
+    "turnCount",
+    "lastRunId",
+    "memoryVersion",
+    "updatedAtMs",
+    "archivedAtMs",
+    "revokedAtMs",
+];
+
+pub struct ActiveCollabRunHandle {
+    pub run_id: String,
+    pub tenant_id: String,
+    pub collab_thread_id: String,
+    pub source_conversation_id: String,
+    pub initiated_by_actor_id: String,
+    pub initiated_device_id: String,
+    pub caller_route: BotRouteTuple,
+    pub target_route: BotRouteTuple,
+    pub caller_connector_id: Option<String>,
+    pub target_connector_id: Option<String>,
+    pub cancel_tx: watch::Sender<bool>,
+}
 
 pub const DEFAULT_MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 pub const DEFAULT_MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
@@ -284,6 +351,7 @@ pub struct HubEngine {
     pub context_governance: Arc<ContextGovernanceEngine>,
     pub upload_semaphore: Arc<Semaphore>,
     pub active_runs: RwLock<HashMap<String, ActiveRunEntry>>,
+    pub collab_cancel_tokens: RwLock<HashMap<String, ActiveCollabRunHandle>>,
     pub inner: RwLock<HubInner>,
 }
 
@@ -336,7 +404,11 @@ fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
 
 impl HubEngine {
     pub fn new(config: HubConfig, storage: Arc<dyn StorageBackend>) -> HubResult<Arc<Self>> {
-        let event_log = storage.load_event_log()?.unwrap_or_default();
+        let mut event_log = storage.load_event_log()?.unwrap_or_default();
+        let reconciled = Self::reconcile_collab_runs_on_startup_locked(&mut event_log, now_ms());
+        if reconciled > 0 {
+            storage.save_event_log(&event_log)?;
+        }
         let content_slots = storage.load_content_slots()?.unwrap_or_default();
         let mut security_state = storage
             .load_security_state()?
@@ -374,6 +446,7 @@ impl HubEngine {
             context_governance: ContextGovernanceEngine::new(),
             upload_semaphore: Arc::new(Semaphore::new(upload_permits)),
             active_runs: RwLock::new(HashMap::new()),
+            collab_cancel_tokens: RwLock::new(HashMap::new()),
             inner: RwLock::new(HubInner {
                 event_log,
                 content_slots,
@@ -1886,6 +1959,18 @@ impl HubEngine {
         let view = DeviceGrantView::from(&inner.security_state.devices[idx]);
         drop(inner);
         self.abort_runs_for_device(tenant_id, target_device_id);
+        let _ = self.revoke_collab_runs_matching(
+            tenant_id,
+            "device_revoked",
+            |run, internal| {
+                internal
+                    .map(|m| m.initiated_device_id == target_device_id)
+                    .unwrap_or(false)
+                    || run.initiated_by_actor_id == owner_id
+                        && internal.is_none()
+            },
+            |_thread| false,
+        );
         Ok(view)
     }
 
@@ -2892,6 +2977,23 @@ impl HubEngine {
     }
 
     fn project_event(inner: &HubInner, event: &HubEvent, visible_seq: usize) -> ProjectedHubEvent {
+        if matches!(
+            event.event_type.as_str(),
+            "collab_run.updated" | "collab_thread.updated"
+        ) {
+            let safe_payload =
+                Self::project_collab_ws_payload(&event.event_type, &event.payload);
+            return ProjectedHubEvent {
+                event_id: event.event_id.clone(),
+                conversation_id: event.conversation_id.clone(),
+                visible_seq,
+                event_type: event.event_type.clone(),
+                actor_id: event.actor_id.clone(),
+                occurred_at_ms: event.occurred_at_ms,
+                payload: safe_payload,
+            };
+        }
+
         let allow_keys: &[&str] = match event.event_type.as_str() {
             "conversation.created" => &["kind", "title", "participantIds", "groupMode", "maxTurns"],
             "participant.added" => &["participant"],
@@ -3306,6 +3408,7 @@ impl HubEngine {
             account_id: ctx.account_id.clone(),
             conversation_id: conv_id.clone(),
             kind: kind.to_string(),
+            surface: Some(resolve_conversation_surface(kind, None).to_string()),
             title: clean_title.to_string(),
             title_customized: false,
             primary_bot_route: derived_primary_bot_route,
@@ -3620,6 +3723,19 @@ impl HubEngine {
             conv.config_version = cfg_seq;
         }
         self.persist_event_log(&inner)?;
+        drop(inner);
+        let _ = self.revoke_collab_runs_matching(
+            &ctx.tenant_id,
+            "participant_removed",
+            |run, _| {
+                run.source_conversation_id == conversation_id
+                    && run.initiated_by_actor_id == target_participant_id
+            },
+            |thread| {
+                thread.source_conversation_id == conversation_id
+                    && thread.created_by_actor_id == target_participant_id
+            },
+        );
         Ok(removed)
     }
 
@@ -3814,6 +3930,33 @@ impl HubEngine {
 
         let (caller_kind, caller_display_name, caller_route) = {
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+            if bot_author.is_none() {
+                if let Some(meta_kind) = metadata
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get("kind"))
+                    .and_then(|v| v.as_str())
+                {
+                    if matches!(
+                        meta_kind,
+                        "friend_collab_request"
+                            | "friend_collab_reply"
+                            | "friend_dm_request"
+                            | "friend_dm_reply"
+                    ) {
+                        return Err(HubError::forbidden(
+                            "External clients cannot forge reserved internal collaboration metadata",
+                        ));
+                    }
+                }
+                let is_collab_backing = inner.event_log.collab_threads.iter().any(|t| {
+                    t.tenant_id == ctx.tenant_id && t.backing_conversation_id == conversation_id
+                });
+                if is_collab_backing {
+                    return Err(HubError::forbidden(
+                        "Cannot directly write external messages into an internal collaboration backing conversation",
+                    ));
+                }
+            }
             let (_, caller) = Self::require_active_participant(
                 &inner,
                 &ctx.tenant_id,
@@ -5092,6 +5235,43 @@ impl HubEngine {
         &self,
         ctx: &RequestContext,
     ) -> HubResult<Vec<LightweightConversationPreview>> {
+        let (_, previews) = self.list_conversation_previews_filtered(ctx, None, None)?;
+        Ok(previews)
+    }
+
+    pub fn list_conversation_previews_filtered(
+        &self,
+        ctx: &RequestContext,
+        surface_param: Option<&str>,
+        include_internal_param: Option<&str>,
+    ) -> HubResult<(&'static str, Vec<LightweightConversationPreview>)> {
+        let surface_filter: &'static str = if let Some(raw) = surface_param.map(str::trim).filter(|s| !s.is_empty()) {
+            match raw {
+                "inbox" => "inbox",
+                "internal_collab" => "internal_collab",
+                "all" => "all",
+                other => {
+                    return Err(HubError::invalid_input(format!(
+                        "Unsupported surface filter: {}",
+                        other
+                    )));
+                }
+            }
+        } else if let Some(raw) = include_internal_param.map(str::trim).filter(|s| !s.is_empty()) {
+            match raw {
+                "true" => "all",
+                "false" => "inbox",
+                other => {
+                    return Err(HubError::invalid_input(format!(
+                        "Invalid includeInternal boolean query parameter: {}",
+                        other
+                    )));
+                }
+            }
+        } else {
+            "inbox"
+        };
+
         let inner = self.inner.read().unwrap();
         let mut previews = Vec::new();
         for conv in &inner.event_log.conversations {
@@ -5108,6 +5288,13 @@ impl HubEngine {
             .is_err()
             {
                 continue;
+            }
+            let resolved_surface =
+                resolve_conversation_surface(&conv.kind, conv.surface.as_deref());
+            match surface_filter {
+                "inbox" if resolved_surface != "inbox" => continue,
+                "internal_collab" if resolved_surface != "internal_collab" => continue,
+                _ => {}
             }
             let key = conv_composite_key(&ctx.tenant_id, &conv.conversation_id);
             let visible_msgs: Vec<&HubMessageRecord> = inner
@@ -5132,6 +5319,7 @@ impl HubEngine {
             previews.push(LightweightConversationPreview {
                 conversation_id: conv.conversation_id.clone(),
                 kind: conv.kind.clone(),
+                surface: Some(resolved_surface.to_string()),
                 title: conv.title.clone(),
                 title_customized: conv.title_customized,
                 primary_bot_route: Self::derive_primary_bot_route(conv),
@@ -5147,7 +5335,7 @@ impl HubEngine {
             });
         }
         previews.sort_by(|a, b| b.last_activity_at_ms.cmp(&a.last_activity_at_ms));
-        Ok(previews)
+        Ok((surface_filter, previews))
     }
 
     pub fn get_conversation_snapshot(
@@ -6791,6 +6979,36 @@ impl HubEngine {
         );
         self.persist_event_log(&inner)?;
         self.persist_security_state(&mut inner)?;
+        let prev_ws = prev.as_ref().and_then(|p| p.workspace_id.clone());
+        let workspace_changed = prev_ws != workspace_id;
+        let delegate_denied = policy.denied.iter().any(|d| d == "DELEGATE");
+        drop(inner);
+        if norm_mode == "isolated_account" || workspace_changed || delegate_denied {
+            let reason = if norm_mode == "isolated_account" {
+                "account_isolated"
+            } else if delegate_denied {
+                "delegate_action_denied"
+            } else {
+                "workspace_changed"
+            };
+            let target_acc = target.to_string();
+            let _ = self.revoke_collab_runs_matching(
+                &ctx.tenant_id,
+                reason,
+                |run, _| {
+                    let cross = run.caller_route.account_id != run.target_route.account_id;
+                    cross
+                        && (run.caller_route.account_id == target_acc
+                            || run.target_route.account_id == target_acc)
+                },
+                |thread| {
+                    let cross = thread.caller_route.account_id != thread.target_route.account_id;
+                    cross
+                        && (thread.caller_route.account_id == target_acc
+                            || thread.target_route.account_id == target_acc)
+                },
+            );
+        }
         Ok((policy, impact, false))
     }
 
@@ -7132,6 +7350,23 @@ impl HubEngine {
         );
         self.persist_event_log(&inner)?;
         self.persist_security_state(&mut inner)?;
+        drop(inner);
+        if isolated {
+            let ck = caller_key.clone();
+            let tk = target_key.clone();
+            let _ = self.revoke_collab_runs_matching(
+                &ctx.tenant_id,
+                "friend_relationship_isolated",
+                |run, _| {
+                    (run.caller_route_key == ck && run.target_route_key == tk)
+                        || (run.caller_route_key == tk && run.target_route_key == ck)
+                },
+                |thread| {
+                    (thread.caller_route_key == ck && thread.target_route_key == tk)
+                        || (thread.caller_route_key == tk && thread.target_route_key == ck)
+                },
+            );
+        }
         Ok(json!({
             "callerRouteKey": caller_key,
             "targetRouteKey": target_key,
@@ -9607,6 +9842,30 @@ impl HubEngine {
         };
         // P1-3: Immediately abort any in-flight upstream runs bound to this revoked connector
         self.abort_runs_for_connector(&ctx.tenant_id, connector_id);
+        let revoked_route_key = BotRouteTuple {
+            hub_id: view.hub_id.clone(),
+            provider_id: view.provider_id.clone(),
+            account_id: view.account_id.clone(),
+            bot_id: view.bot_id.clone(),
+        }
+        .route_key();
+        let cid_owned = connector_id.to_string();
+        let _ = self.revoke_collab_runs_matching(
+            &ctx.tenant_id,
+            "connector_revoked",
+            |run, internal| {
+                run.caller_route_key == revoked_route_key
+                    || run.target_route_key == revoked_route_key
+                    || internal.is_some_and(|m| {
+                        m.caller_connector_id.as_deref() == Some(cid_owned.as_str())
+                            || m.target_connector_id.as_deref() == Some(cid_owned.as_str())
+                    })
+            },
+            |thread| {
+                thread.caller_route_key == revoked_route_key
+                    || thread.target_route_key == revoked_route_key
+            },
+        );
         Ok(view)
     }
 
@@ -10293,4 +10552,2808 @@ fn validate_authorized_workspaces(
         out.push(ws);
     }
     Ok(out)
+}
+
+// ===========================================================================
+// RHEA-680 Background Friend Collaboration Engine State & Governance
+// ===========================================================================
+
+pub const COLLAB_DEDUP_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const LEGACY_THREAD_PREFIX: &str = "cth_legacy_";
+
+#[derive(Debug, Clone)]
+pub struct LiveCollabPermission {
+    pub caller_route: BotRouteTuple,
+    pub caller_route_key: String,
+    pub caller_display_name: String,
+    pub target_route: BotRouteTuple,
+    pub target_route_key: String,
+    pub target_display_name: String,
+    pub target_account_alias: Option<String>,
+    pub target_locality: String,
+    pub target_online_status: String,
+    pub caller_connector_id: Option<String>,
+    pub target_connector_id: Option<String>,
+    pub permission_boundary_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedCollabRun {
+    pub run: FriendCollabRun,
+    pub thread: FriendCollabThread,
+    pub deduplicated: bool,
+    pub permission: LiveCollabPermission,
+    pub prompt_for_friend: String,
+    pub excerpts: Vec<Value>,
+    pub authorized_excerpt_ids: Vec<String>,
+    pub authorized_artifact_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum PreflightCollabSubmission {
+    Deduplicated {
+        run: FriendCollabRun,
+        thread: FriendCollabThread,
+        permission: LiveCollabPermission,
+    },
+    New {
+        permission: LiveCollabPermission,
+        existing_active_thread_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CollabThreadContextInputs {
+    pub thread: FriendCollabThread,
+    pub memory: Option<CollabThreadMemory>,
+    pub backing_messages: Vec<HubMessage>,
+    pub completed_run_ids: HashSet<String>,
+}
+
+impl HubEngine {
+    fn sanitize_route_value(v: &Value) -> Value {
+        let Some(obj) = v.as_object() else {
+            return Value::Null;
+        };
+        let mut clean = serde_json::Map::new();
+        for key in ["hubId", "providerId", "accountId", "botId"] {
+            if let Some(val) = obj.get(key).and_then(|x| x.as_str()) {
+                clean.insert(key.to_string(), Value::String(val.to_string()));
+            }
+        }
+        Value::Object(clean)
+    }
+
+    /// Strict WS event projection whitelist (`rhea-680-collab-contract/v1` §5.4).
+    /// Strips all non-allowlisted keys (including prompts, replies, summaries, provider sessions,
+    /// API keys, tokens, cookies, stack traces, and extra nested route properties).
+    pub fn project_collab_ws_payload(
+        event_type: &str,
+        raw: &serde_json::Map<String, Value>,
+    ) -> serde_json::Map<String, Value> {
+        let allow_keys: &[&str] = match event_type {
+            "collab_run.updated" => COLLAB_RUN_WS_ALLOWLIST_KEYS,
+            "collab_thread.updated" => COLLAB_THREAD_WS_ALLOWLIST_KEYS,
+            _ => &[],
+        };
+        let mut out = serde_json::Map::new();
+        for &k in allow_keys {
+            let Some(v) = raw.get(k) else {
+                continue;
+            };
+            if v.is_null() {
+                continue;
+            }
+            let sanitized = match k {
+                "callerRoute" | "targetRoute" => Self::sanitize_route_value(v),
+                "stageLabel" | "topicLabel" | "callerDisplayName" | "targetDisplayName"
+                | "targetAccountAlias" => {
+                    if let Some(s) = v.as_str() {
+                        Value::String(redact_secrets_in_text(s).0)
+                    } else {
+                        v.clone()
+                    }
+                }
+                _ => v.clone(),
+            };
+            out.insert(k.to_string(), sanitized);
+        }
+        out
+    }
+
+    pub fn build_collab_run_ws_payload(run: &FriendCollabRun) -> serde_json::Map<String, Value> {
+        let mut raw = serde_json::Map::new();
+        raw.insert("runId".into(), json!(run.run_id));
+        raw.insert("collabThreadId".into(), json!(run.collab_thread_id));
+        raw.insert("collabScopeKey".into(), json!(run.collab_scope_key));
+        if let Some(ref b) = run.batch_id {
+            raw.insert("batchId".into(), json!(b));
+        }
+        raw.insert("sourceConversationId".into(), json!(run.source_conversation_id));
+        raw.insert("sourceMessageId".into(), json!(run.source_message_id));
+        raw.insert("callerRoute".into(), json!(run.caller_route));
+        raw.insert("callerDisplayName".into(), json!(run.caller_display_name));
+        raw.insert("targetRoute".into(), json!(run.target_route));
+        raw.insert("targetDisplayName".into(), json!(run.target_display_name));
+        if let Some(ref alias) = run.target_account_alias {
+            raw.insert("targetAccountAlias".into(), json!(alias));
+        }
+        raw.insert("topicKey".into(), json!(run.topic_key));
+        raw.insert("turnIndex".into(), json!(run.turn_index));
+        raw.insert("state".into(), json!(run.state.as_str()));
+        raw.insert("stageLabel".into(), json!(run.stage_label));
+        raw.insert("isActive".into(), json!(run.state.is_active()));
+        raw.insert("retryable".into(), json!(run.retryable));
+        if let Some(ref ec) = run.error_code {
+            raw.insert("errorCode".into(), json!(ec));
+        }
+        if let Some(ref ra) = run.recovery_action {
+            raw.insert("recoveryAction".into(), json!(ra));
+        }
+        if let Some(s) = run.started_at_ms {
+            raw.insert("startedAtMs".into(), json!(s));
+        }
+        raw.insert("updatedAtMs".into(), json!(run.updated_at_ms));
+        if let Some(c) = run.completed_at_ms {
+            raw.insert("completedAtMs".into(), json!(c));
+        }
+        Self::project_collab_ws_payload("collab_run.updated", &raw)
+    }
+
+    pub fn build_collab_thread_ws_payload(
+        thread: &FriendCollabThread,
+    ) -> serde_json::Map<String, Value> {
+        let mut raw = serde_json::Map::new();
+        raw.insert("collabThreadId".into(), json!(thread.collab_thread_id));
+        raw.insert("collabScopeKey".into(), json!(thread.collab_scope_key));
+        raw.insert(
+            "sourceConversationId".into(),
+            json!(thread.source_conversation_id),
+        );
+        raw.insert("callerRoute".into(), json!(thread.caller_route));
+        raw.insert("targetRoute".into(), json!(thread.target_route));
+        raw.insert("topicKey".into(), json!(thread.topic_key));
+        if let Some(ref tl) = thread.topic_label {
+            raw.insert("topicLabel".into(), json!(tl));
+        }
+        raw.insert("status".into(), json!(thread.status.as_str()));
+        raw.insert("turnCount".into(), json!(thread.turn_count));
+        if let Some(ref lr) = thread.last_run_id {
+            raw.insert("lastRunId".into(), json!(lr));
+        }
+        raw.insert("memoryVersion".into(), json!(thread.memory_version));
+        raw.insert("updatedAtMs".into(), json!(thread.updated_at_ms));
+        if let Some(a) = thread.archived_at_ms {
+            raw.insert("archivedAtMs".into(), json!(a));
+        }
+        if let Some(r) = thread.revoked_at_ms {
+            raw.insert("revokedAtMs".into(), json!(r));
+        }
+        Self::project_collab_ws_payload("collab_thread.updated", &raw)
+    }
+
+    /// Deterministic startup reconciliation (`rhea-680-collab-contract/v1` §5.5):
+    /// - All 6 active states converge to `failed` (`HUB_RESTART_INTERRUPTED`, `retryable: true`,
+    ///   `recoveryAction: "retry_turn"`, `completedAtMs = updatedAtMs = at_ms`).
+    /// - Zero upstream re-dispatch; `bot_cursors` are NEVER advanced.
+    /// - All 6 terminal states remain untouched.
+    /// - Appends exactly one `collab_run.updated` event per interrupted run.
+    pub fn reconcile_collab_runs_on_startup_locked(
+        event_log: &mut EventLogSnapshot,
+        at_ms: i64,
+    ) -> usize {
+        let mut interrupted_events: Vec<(String, String, String, serde_json::Map<String, Value>)> =
+            Vec::new();
+        for run in &mut event_log.collab_runs {
+            if run.state.is_active() {
+                run.state = FriendCollabRunState::Failed;
+                run.stage_label = "Hub 重启中断（可重试）".to_string();
+                run.error_code = Some("HUB_RESTART_INTERRUPTED".to_string());
+                run.error_message = Some(
+                    "Background collaboration interrupted by Hub restart; explicit retry required."
+                        .to_string(),
+                );
+                run.retryable = true;
+                run.recovery_action = Some("retry_turn".to_string());
+                run.completed_at_ms = Some(at_ms);
+                run.updated_at_ms = at_ms;
+                let payload = Self::build_collab_run_ws_payload(run);
+                interrupted_events.push((
+                    run.tenant_id.clone(),
+                    run.source_conversation_id.clone(),
+                    run.initiated_by_actor_id.clone(),
+                    payload,
+                ));
+            }
+        }
+        let count = interrupted_events.len();
+        for (tenant_id, source_conv_id, actor_id, payload) in interrupted_events {
+            event_log.latest_log_seq += 1;
+            let conv_seq = event_log
+                .conversations
+                .iter()
+                .find(|c| c.tenant_id == tenant_id && c.conversation_id == source_conv_id)
+                .map(|c| c.latest_seq)
+                .unwrap_or(0);
+            event_log.events.push(HubEvent {
+                event_id: format!("evt_{}", generate_uuid_v7(at_ms)),
+                tenant_id,
+                log_seq: event_log.latest_log_seq,
+                conversation_id: source_conv_id,
+                conversation_seq: conv_seq,
+                event_type: "collab_run.updated".to_string(),
+                actor_id,
+                device_id: "hub-startup-recovery".to_string(),
+                occurred_at_ms: at_ms,
+                idempotency_key: None,
+                visibility: MessageVisibility::All,
+                content_slot_id: None,
+                payload,
+            });
+        }
+        count
+    }
+
+    /// Runs startup reconciliation with an explicit clock timestamp (for deterministic tests).
+    pub fn reconcile_collab_runs_at(&self, at_ms: i64) -> HubResult<usize> {
+        let mut inner = self.inner.write().unwrap();
+        let count = Self::reconcile_collab_runs_on_startup_locked(&mut inner.event_log, at_ms);
+        if count > 0 {
+            self.persist_event_log(&inner)?;
+        }
+        Ok(count)
+    }
+
+    fn append_collab_run_event_locked(
+        inner: &mut HubInner,
+        run: &FriendCollabRun,
+        device_id: &str,
+        at_ms: i64,
+    ) -> HubEvent {
+        let conv_seq = inner
+            .event_log
+            .conversations
+            .iter()
+            .find(|c| {
+                c.tenant_id == run.tenant_id && c.conversation_id == run.source_conversation_id
+            })
+            .map(|c| c.latest_seq)
+            .unwrap_or(0);
+        let payload = Self::build_collab_run_ws_payload(run);
+        Self::append_event_locked(
+            inner,
+            &run.tenant_id,
+            &run.source_conversation_id,
+            conv_seq,
+            "collab_run.updated",
+            &run.initiated_by_actor_id,
+            device_id,
+            at_ms,
+            None,
+            MessageVisibility::All,
+            None,
+            payload,
+        )
+    }
+
+    fn append_collab_thread_event_locked(
+        inner: &mut HubInner,
+        thread: &FriendCollabThread,
+        actor_id: &str,
+        device_id: &str,
+        at_ms: i64,
+    ) -> HubEvent {
+        let conv_seq = inner
+            .event_log
+            .conversations
+            .iter()
+            .find(|c| {
+                c.tenant_id == thread.tenant_id
+                    && c.conversation_id == thread.source_conversation_id
+            })
+            .map(|c| c.latest_seq)
+            .unwrap_or(0);
+        let payload = Self::build_collab_thread_ws_payload(thread);
+        Self::append_event_locked(
+            inner,
+            &thread.tenant_id,
+            &thread.source_conversation_id,
+            conv_seq,
+            "collab_thread.updated",
+            actor_id,
+            device_id,
+            at_ms,
+            None,
+            MessageVisibility::All,
+            None,
+            payload,
+        )
+    }
+
+    pub fn register_collab_cancel_handle(&self, handle: ActiveCollabRunHandle) {
+        self.collab_cancel_tokens
+            .write()
+            .unwrap()
+            .insert(handle.run_id.clone(), handle);
+    }
+
+    pub fn unregister_collab_cancel_handle(&self, run_id: &str) {
+        self.collab_cancel_tokens.write().unwrap().remove(run_id);
+    }
+
+    /// Evaluates live authorization & computes canonical `permissionBoundaryHash` (`§2.3`, `§5.3`).
+    pub fn evaluate_collab_permission_locked(
+        &self,
+        inner: &HubInner,
+        ctx: &RequestContext,
+        caller_route_raw: &BotRouteTuple,
+        target_route_raw: &BotRouteTuple,
+        caller_display_override: Option<&str>,
+    ) -> HubResult<LiveCollabPermission> {
+        let (caller_route, caller_rk) = normalize_collab_route_tuple(caller_route_raw)?;
+        let (target_route, target_rk) = normalize_collab_route_tuple(target_route_raw)?;
+
+        if caller_route.account_id != ctx.account_id {
+            return Err(HubError::forbidden(
+                "callerRoute.accountId does not match authenticated account",
+            ));
+        }
+        if caller_route.hub_id != self.config.hub_id || target_route.hub_id != self.config.hub_id {
+            return Err(HubError::invalid_input(
+                "Bot route hubId does not match this Hub",
+            ));
+        }
+        if caller_rk == target_rk {
+            return Err(HubError::with_details(
+                "DELEGATION_GUARD_BLOCKED",
+                "Self-delegation is forbidden",
+                StatusCode::FORBIDDEN,
+                json!({ "denyCode": "self_delegation_forbidden" }),
+            ));
+        }
+
+        // Check per-relationship isolation (persisted in EventLogSnapshot)
+        let pair_key = Self::friend_pair_storage_key(&ctx.tenant_id, &caller_rk, &target_rk);
+        if inner
+            .event_log
+            .isolated_friend_pairs
+            .iter()
+            .any(|k| k == &pair_key)
+        {
+            return Err(HubError::new(
+                "FRIEND_RELATIONSHIP_ISOLATED",
+                "This friend relationship is isolated; background collaboration is blocked",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+
+        let same_account = caller_route.account_id == target_route.account_id;
+        let caller_pol = Self::find_account_policy(inner, &ctx.tenant_id, &caller_route.account_id);
+        let target_pol = Self::find_account_policy(inner, &ctx.tenant_id, &target_route.account_id);
+        let now = now_ms();
+
+        let (caller_mode, target_mode, workspace_id, grant_version) = if same_account {
+            let ws = caller_pol
+                .and_then(|p| p.workspace_id.as_deref())
+                .unwrap_or("");
+            ("shared_workspace", "shared_workspace", ws.to_string(), String::new())
+        } else {
+            let c_mode = caller_pol
+                .map(|p| p.collaboration_mode.as_str())
+                .unwrap_or("isolated_account");
+            let t_mode = target_pol
+                .map(|p| p.collaboration_mode.as_str())
+                .unwrap_or("isolated_account");
+            let c_ws = caller_pol
+                .and_then(|p| p.workspace_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let t_ws = target_pol
+                .and_then(|p| p.workspace_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if c_mode != "shared_workspace"
+                || t_mode != "shared_workspace"
+                || c_ws.is_none()
+                || c_ws != t_ws
+            {
+                return Err(HubError::new(
+                    "ISOLATED_ACCOUNT_DENIED",
+                    "Cross-account collaboration denied by account isolation policy",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            if caller_pol.is_some_and(|p| p.denied.iter().any(|d| d == "DELEGATE"))
+                || target_pol.is_some_and(|p| p.denied.iter().any(|d| d == "DELEGATE"))
+            {
+                return Err(HubError::new(
+                    "COLLAB_PERMISSION_REVOKED",
+                    "DELEGATE action is denied by workspace collaboration policy",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+
+            let ws_id = c_ws.unwrap().to_string();
+            let matching_grants: Vec<&WorkspaceContactGrant> = inner
+                .event_log
+                .workspace_grants
+                .iter()
+                .filter(|g| {
+                    g.tenant_id.as_deref().unwrap_or(&ctx.tenant_id) == ctx.tenant_id
+                        && g.workspace_id == ws_id
+                        && g.source.route_key() == caller_rk
+                        && g.target.route_key() == target_rk
+                        && g.actions.iter().any(|a| a == "DELEGATE")
+                })
+                .collect();
+            let active_grant = matching_grants
+                .iter()
+                .find(|g| g.revoked_at_ms.is_none() && g.expires_at_ms > now);
+            if !matching_grants.is_empty() && active_grant.is_none() {
+                return Err(HubError::new(
+                    "COLLAB_PERMISSION_REVOKED",
+                    "Workspace contact grant has been revoked or expired",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            let c_rev = caller_pol.map(|p| p.revision.as_str()).unwrap_or("");
+            let t_rev = target_pol.map(|p| p.revision.as_str()).unwrap_or("");
+            let gv = if let Some(g) = active_grant {
+                format!("{}:{}:{}", c_rev, t_rev, g.grant_id)
+            } else {
+                format!("{}:{}", c_rev, t_rev)
+            };
+            ("shared_workspace", "shared_workspace", ws_id, gv)
+        };
+
+        // Check caller connector not revoked (if enrolled in vault)
+        let caller_conn = inner
+            .vault
+            .records
+            .values()
+            .filter(|r| {
+                r.tenant_id == ctx.tenant_id
+                    && r.hub_id == caller_route.hub_id
+                    && r.provider_id == caller_route.provider_id
+                    && r.account_id == caller_route.account_id
+                    && r.bot_id == caller_route.bot_id
+            })
+            .max_by_key(|r| r.updated_at_ms);
+        if let Some(cc) = caller_conn {
+            if cc.revoked {
+                return Err(HubError::new(
+                    "COLLAB_PERMISSION_REVOKED",
+                    "Caller connector has been revoked",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+        }
+
+        // Check target bot directory & connector status
+        let target_bot = inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == target_rk);
+        let target_conn = inner
+            .vault
+            .records
+            .values()
+            .filter(|r| {
+                r.tenant_id == ctx.tenant_id
+                    && r.hub_id == target_route.hub_id
+                    && r.provider_id == target_route.provider_id
+                    && r.account_id == target_route.account_id
+                    && r.bot_id == target_route.bot_id
+            })
+            .max_by_key(|r| r.updated_at_ms);
+
+        if let Some(tc) = target_conn {
+            if tc.revoked {
+                return Err(HubError::new(
+                    "COLLAB_PERMISSION_REVOKED",
+                    "Target connector has been revoked",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+        }
+        if let Some(tb) = target_bot {
+            if !tb.enabled {
+                return Err(HubError::new(
+                    "COLLAB_PERMISSION_REVOKED",
+                    "Target bot is disabled or revoked",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+        } else if target_conn.is_none() {
+            return Err(HubError::new(
+                "FORBIDDEN",
+                "Target bot is not authorized or visible in directory",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+
+        let caller_bot = inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == caller_rk);
+        let caller_display_name = caller_display_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| caller_bot.map(|b| b.display_name.clone()))
+            .or_else(|| caller_conn.map(|c| c.alias.clone()))
+            .unwrap_or_else(|| caller_route.bot_id.clone());
+
+        let target_display_name = target_bot
+            .map(|b| b.display_name.clone())
+            .or_else(|| target_conn.map(|c| c.alias.clone()))
+            .unwrap_or_else(|| target_route.bot_id.clone());
+        let target_account_alias = target_bot
+            .map(|b| b.account_alias.clone())
+            .or_else(|| target_pol.map(|p| p.account_alias.clone()));
+        let target_locality = target_bot
+            .map(|b| b.locality.clone())
+            .or_else(|| target_conn.map(|c| c.locality.clone()))
+            .unwrap_or_else(|| "cloud_bot".to_string());
+        let target_online_status = target_bot
+            .map(|b| b.online_status.clone())
+            .unwrap_or_else(|| "online".to_string());
+
+        let (_, permission_boundary_hash) = compute_permission_boundary_hash(
+            caller_mode,
+            target_mode,
+            Some(workspace_id.as_str()),
+            "allowed",
+            Some(grant_version.as_str()),
+        )?;
+
+        Ok(LiveCollabPermission {
+            caller_route,
+            caller_route_key: caller_rk,
+            caller_display_name,
+            target_route,
+            target_route_key: target_rk,
+            target_display_name,
+            target_account_alias,
+            target_locality,
+            target_online_status,
+            caller_connector_id: caller_conn.map(|c| c.connector_id.clone()),
+            target_connector_id: target_conn.map(|c| c.connector_id.clone()),
+            permission_boundary_hash,
+        })
+    }
+
+    /// Immediately cancels matching active collab runs (`revoked_cancelled`) and closes matching
+    /// threads (`closed_revoked`), aborting in-flight upstream requests via `watch::Sender<bool>`.
+    pub fn revoke_collab_runs_matching<FR, FT>(
+        &self,
+        tenant_id: &str,
+        revoked_reason: &str,
+        run_pred: FR,
+        thread_pred: FT,
+    ) -> HubResult<(usize, usize)>
+    where
+        FR: Fn(&FriendCollabRun, Option<&PersistedCollabRunInternal>) -> bool,
+        FT: Fn(&FriendCollabThread) -> bool,
+    {
+        let now = now_ms();
+        let mut cancelled_run_ids: Vec<String> = Vec::new();
+        let mut revoked_runs_count = 0usize;
+        let mut revoked_threads_count = 0usize;
+
+        {
+            let mut inner = self.inner.write().unwrap();
+            let internals_snapshot = inner.event_log.collab_run_internals.clone();
+            let mut updated_runs: Vec<FriendCollabRun> = Vec::new();
+            let mut affected_thread_ids: HashSet<String> = HashSet::new();
+
+            for run in &mut inner.event_log.collab_runs {
+                if run.tenant_id != tenant_id || !run.state.is_active() {
+                    continue;
+                }
+                let internal = internals_snapshot.get(&run.run_id);
+                if run_pred(run, internal) {
+                    run.state = FriendCollabRunState::RevokedCancelled;
+                    run.stage_label = "权限变更已中止".to_string();
+                    run.retryable = false;
+                    run.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
+                    run.error_message = Some(format!(
+                        "Collaboration aborted due to permission revocation ({})",
+                        revoked_reason
+                    ));
+                    run.recovery_action = Some("reauthorize_connector".to_string());
+                    run.completed_at_ms = Some(now);
+                    run.updated_at_ms = now;
+                    cancelled_run_ids.push(run.run_id.clone());
+                    affected_thread_ids.insert(run.collab_thread_id.clone());
+                    updated_runs.push(run.clone());
+                    revoked_runs_count += 1;
+                }
+            }
+
+            let mut updated_threads: Vec<FriendCollabThread> = Vec::new();
+            for thread in &mut inner.event_log.collab_threads {
+                if thread.tenant_id != tenant_id
+                    || thread.status == FriendCollabThreadStatus::ClosedRevoked
+                {
+                    continue;
+                }
+                if thread_pred(thread) || affected_thread_ids.contains(&thread.collab_thread_id) {
+                    thread.status = FriendCollabThreadStatus::ClosedRevoked;
+                    thread.revoked_at_ms = Some(now);
+                    thread.revoked_reason = Some(revoked_reason.to_string());
+                    thread.updated_at_ms = now;
+                    updated_threads.push(thread.clone());
+                    revoked_threads_count += 1;
+                }
+            }
+
+            let mut pending_broadcasts: Vec<HubEvent> = Vec::new();
+            for run in &updated_runs {
+                pending_broadcasts.push(Self::append_collab_run_event_locked(
+                    &mut inner,
+                    run,
+                    "hub-revocation",
+                    now,
+                ));
+                Self::push_audit(
+                    &mut inner,
+                    "collab.run_revoked",
+                    "allow",
+                    Some(tenant_id),
+                    Some(&run.initiated_by_actor_id),
+                    None,
+                    Some(&run.source_conversation_id),
+                    Some("collab_run"),
+                    Some(&run.run_id),
+                    Some("COLLAB_PERMISSION_REVOKED"),
+                );
+            }
+            for thread in &updated_threads {
+                pending_broadcasts.push(Self::append_collab_thread_event_locked(
+                    &mut inner,
+                    thread,
+                    &thread.created_by_actor_id,
+                    "hub-revocation",
+                    now,
+                ));
+            }
+            if revoked_runs_count > 0 || revoked_threads_count > 0 {
+                self.persist_event_log(&inner)?;
+                self.persist_security_state(&mut inner)?;
+                for ev in &pending_broadcasts {
+                    self.broadcast_event_locked(&inner, ev);
+                }
+            }
+        }
+
+        // Signal in-flight tokio tasks immediately outside the write lock
+        if !cancelled_run_ids.is_empty() {
+            let handles = self.collab_cancel_tokens.read().unwrap();
+            for rid in &cancelled_run_ids {
+                if let Some(h) = handles.get(rid) {
+                    let _ = h.cancel_tx.send(true);
+                }
+            }
+        }
+
+        Ok((revoked_runs_count, revoked_threads_count))
+    }
+
+    /// Revokes a workspace contact grant by ID and immediately aborts affected collab runs/threads.
+    pub fn revoke_workspace_contact_grant(
+        &self,
+        ctx: &RequestContext,
+        grant_id: &str,
+    ) -> HubResult<WorkspaceContactGrant> {
+        let now = now_ms();
+        let grant = {
+            let mut inner = self.inner.write().unwrap();
+            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+            let g = inner
+                .event_log
+                .workspace_grants
+                .iter_mut()
+                .find(|g| {
+                    g.grant_id == grant_id
+                        && g.tenant_id.as_deref().unwrap_or(&ctx.tenant_id) == ctx.tenant_id
+                })
+                .ok_or_else(|| HubError::not_found(format!("Workspace grant not found: {}", grant_id)))?;
+            if g.source.account_id != ctx.account_id && g.target.account_id != ctx.account_id {
+                return Err(HubError::forbidden(
+                    "Only source or target account may revoke this workspace grant",
+                ));
+            }
+            if g.revoked_at_ms.is_none() {
+                g.revoked_at_ms = Some(now);
+            }
+            let cloned = g.clone();
+            self.persist_event_log(&inner)?;
+            cloned
+        };
+        let src_rk = grant.source.route_key();
+        let tgt_rk = grant.target.route_key();
+        let _ = self.revoke_collab_runs_matching(
+            &ctx.tenant_id,
+            "workspace_grant_revoked",
+            |run, _| run.caller_route_key == src_rk && run.target_route_key == tgt_rk,
+            |thread| thread.caller_route_key == src_rk && thread.target_route_key == tgt_rk,
+        );
+        Ok(grant)
+    }
+
+    /// Projects a legacy `kind == "delegation"` conversation (not owned by any `FriendCollabThread`)
+    /// into a read-only archived `FriendCollabThread` view (`rhea-680-collab-contract/v1` §1.3).
+    fn project_legacy_delegation_thread(
+        &self,
+        inner: &HubInner,
+        conv: &HubConversation,
+    ) -> FriendCollabThread {
+        let delg = inner.event_log.delegations.iter().find(|d| {
+            d.tenant_id == conv.tenant_id && d.delegation_conversation_id == conv.conversation_id
+        });
+        let target_route = delg
+            .map(|d| d.target_route.clone())
+            .or_else(|| {
+                conv.participants
+                    .iter()
+                    .find(|p| p.kind == "bot" && p.route.is_some())
+                    .and_then(|p| p.route.clone())
+            })
+            .unwrap_or_else(|| BotRouteTuple {
+                hub_id: self.config.hub_id.clone(),
+                provider_id: "unknown".to_string(),
+                account_id: conv.account_id.clone(),
+                bot_id: "legacy-target".to_string(),
+            });
+        let caller_route = delg
+            .and_then(|d| d.caller_route.clone())
+            .unwrap_or_else(|| BotRouteTuple {
+                hub_id: self.config.hub_id.clone(),
+                provider_id: "legacy".to_string(),
+                account_id: conv.account_id.clone(),
+                bot_id: conv.created_by.clone(),
+            });
+        let caller_rk = caller_route.route_key();
+        let target_rk = target_route.route_key();
+        let source_conv_id = delg
+            .map(|d| d.source_conversation_id.clone())
+            .or_else(|| conv.parent_conversation_id.clone())
+            .unwrap_or_else(|| conv.conversation_id.clone());
+        let perm_hash = sha256_hex(&format!("legacy:{}", conv.conversation_id));
+        let scope_key = sha256_hex(&format!("legacy_scope:{}", conv.conversation_id));
+        let msg_count = inner
+            .event_log
+            .messages_by_conversation
+            .get(&conv_composite_key(&conv.tenant_id, &conv.conversation_id))
+            .map(|v| v.len() as u64)
+            .unwrap_or(0);
+        FriendCollabThread {
+            collab_thread_id: format!("{}{}", LEGACY_THREAD_PREFIX, conv.conversation_id),
+            tenant_id: conv.tenant_id.clone(),
+            hub_id: self.config.hub_id.clone(),
+            collab_scope_key: scope_key,
+            source_conversation_id: source_conv_id,
+            backing_conversation_id: conv.conversation_id.clone(),
+            caller_route: caller_route.clone(),
+            caller_route_key: caller_rk,
+            caller_display_name: caller_route.bot_id.clone(),
+            target_route: target_route.clone(),
+            target_route_key: target_rk,
+            target_display_name: delg
+                .map(|d| d.target_display_name.clone())
+                .unwrap_or_else(|| conv.title.clone()),
+            target_account_alias: delg.map(|d| d.target_account_alias.clone()),
+            topic_key: "legacy".to_string(),
+            topic_label: Some(conv.title.clone()),
+            permission_boundary_hash: perm_hash,
+            status: FriendCollabThreadStatus::Archived,
+            turn_count: (msg_count + 1) / 2,
+            memory_version: 0,
+            last_run_id: None,
+            collab_provider_session_id: None,
+            legacy_delegation: Some(true),
+            created_by_actor_id: conv.created_by.clone(),
+            created_at_ms: conv.created_at_ms,
+            updated_at_ms: conv.updated_at_ms,
+            archived_at_ms: Some(conv.updated_at_ms),
+            revoked_at_ms: None,
+            revoked_reason: None,
+        }
+    }
+
+    /// Endpoint #2: `GET /api/hub/v1/collab/runs`
+    pub fn list_collab_runs(
+        &self,
+        ctx: &RequestContext,
+        active_only: bool,
+        source_conversation_id: Option<&str>,
+        collab_thread_id: Option<&str>,
+        limit_opt: Option<usize>,
+    ) -> HubResult<(usize, Vec<FriendCollabRun>)> {
+        let limit = limit_opt.unwrap_or(DEFAULT_PULL_LIMIT).clamp(1, MAX_PULL_LIMIT);
+        let inner = self.inner.read().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
+
+        if let Some(src_cid) = source_conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                src_cid,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+        }
+        if let Some(tid) = collab_thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let thread = inner
+                .event_log
+                .collab_threads
+                .iter()
+                .find(|t| t.tenant_id == ctx.tenant_id && t.collab_thread_id == tid)
+                .ok_or_else(|| HubError::forbidden("Collaboration thread not accessible"))?;
+            Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                &thread.source_conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+        }
+
+        let mut visible: Vec<FriendCollabRun> = Vec::new();
+        let mut active_count = 0usize;
+        for run in &inner.event_log.collab_runs {
+            if run.tenant_id != ctx.tenant_id {
+                continue;
+            }
+            if let Some(src_cid) = source_conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if run.source_conversation_id != src_cid {
+                    continue;
+                }
+            }
+            if let Some(tid) = collab_thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if run.collab_thread_id != tid {
+                    continue;
+                }
+            }
+            if Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                &run.source_conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if run.state.is_active() {
+                active_count += 1;
+            }
+            if active_only && !run.state.is_active() {
+                continue;
+            }
+            visible.push(run.clone());
+        }
+
+        visible.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| b.run_id.cmp(&a.run_id))
+        });
+        visible.truncate(limit);
+        Ok((active_count, visible))
+    }
+
+    /// Endpoint #3: `POST /api/hub/v1/collab/runs/:runId/cancel`
+    pub fn cancel_collab_run(
+        &self,
+        ctx: &RequestContext,
+        run_id: &str,
+        reason_opt: Option<&str>,
+    ) -> HubResult<(FriendCollabRun, bool, bool)> {
+        let now = now_ms();
+        let (run_out, already_terminal, need_abort) = {
+            let mut inner = self.inner.write().unwrap();
+            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+
+            let idx = inner
+                .event_log
+                .collab_runs
+                .iter()
+                .position(|r| r.tenant_id == ctx.tenant_id && r.run_id == run_id)
+                .ok_or_else(|| HubError::not_found(format!("Collab run not found: {}", run_id)))?;
+            let src_conv_id = inner.event_log.collab_runs[idx]
+                .source_conversation_id
+                .clone();
+            Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                &src_conv_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+
+            let current_state = inner.event_log.collab_runs[idx].state;
+            if current_state == FriendCollabRunState::Cancelled {
+                return Ok((inner.event_log.collab_runs[idx].clone(), true, false));
+            }
+            if current_state.is_terminal() {
+                return Err(HubError::conflict(
+                    "RUN_ALREADY_TERMINAL",
+                    format!(
+                        "Cannot cancel collab run in terminal state \"{}\"",
+                        current_state.as_str()
+                    ),
+                ));
+            }
+
+            {
+                let run = &mut inner.event_log.collab_runs[idx];
+                run.state = FriendCollabRunState::Cancelled;
+                run.stage_label = "已取消".to_string();
+                run.retryable = false;
+                run.error_code = None;
+                run.error_message = reason_opt
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| redact_secrets_in_text(s).0);
+                run.completed_at_ms = Some(now);
+                run.updated_at_ms = now;
+            }
+            let updated = inner.event_log.collab_runs[idx].clone();
+            let ev = Self::append_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
+            Self::push_audit(
+                &mut inner,
+                "collab.run_cancelled",
+                "allow",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                Some(&updated.source_conversation_id),
+                Some("collab_run"),
+                Some(&updated.run_id),
+                Some("OK"),
+            );
+            self.persist_event_log(&inner)?;
+            self.persist_security_state(&mut inner)?;
+            self.broadcast_event_locked(&inner, &ev);
+            (updated, false, true)
+        };
+
+        let mut aborted_upstream = false;
+        if need_abort {
+            let handles = self.collab_cancel_tokens.read().unwrap();
+            if let Some(h) = handles.get(run_id) {
+                let _ = h.cancel_tx.send(true);
+                aborted_upstream = true;
+            }
+        }
+        Ok((run_out, already_terminal, aborted_upstream))
+    }
+
+    /// Endpoint #5: `GET /api/hub/v1/collab/threads`
+    pub fn list_collab_threads(
+        &self,
+        ctx: &RequestContext,
+        source_conversation_id: Option<&str>,
+        status_filter: Option<&str>,
+        include_legacy: bool,
+        limit_opt: Option<usize>,
+    ) -> HubResult<Vec<FriendCollabThread>> {
+        let status = match status_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("all") => "all",
+            Some("active") => "active",
+            Some("archived") => "archived",
+            Some("closed_revoked") => "closed_revoked",
+            Some(other) => {
+                return Err(HubError::invalid_input(format!(
+                    "Unsupported collab thread status filter: {}",
+                    other
+                )));
+            }
+        };
+        let limit = limit_opt.unwrap_or(DEFAULT_PULL_LIMIT).clamp(1, MAX_PULL_LIMIT);
+        let inner = self.inner.read().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
+
+        if let Some(src_cid) = source_conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                src_cid,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+        }
+
+        let mut owned_backing_ids: HashSet<&str> = HashSet::new();
+        let mut out: Vec<FriendCollabThread> = Vec::new();
+        for t in &inner.event_log.collab_threads {
+            if t.tenant_id != ctx.tenant_id {
+                continue;
+            }
+            owned_backing_ids.insert(t.backing_conversation_id.as_str());
+            if let Some(src_cid) = source_conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if t.source_conversation_id != src_cid {
+                    continue;
+                }
+            }
+            if status != "all" && t.status.as_str() != status {
+                continue;
+            }
+            if Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                &t.source_conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            out.push(t.clone());
+        }
+
+        if include_legacy && matches!(status, "all" | "archived") {
+            for conv in &inner.event_log.conversations {
+                if conv.tenant_id != ctx.tenant_id || conv.kind != "delegation" {
+                    continue;
+                }
+                if owned_backing_ids.contains(conv.conversation_id.as_str()) {
+                    continue;
+                }
+                if Self::require_active_participant(
+                    &inner,
+                    &ctx.tenant_id,
+                    &conv.conversation_id,
+                    &ctx.actor_id,
+                    &ctx.account_id,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let projected = self.project_legacy_delegation_thread(&inner, conv);
+                if let Some(src_cid) =
+                    source_conversation_id.map(str::trim).filter(|s| !s.is_empty())
+                {
+                    if projected.source_conversation_id != src_cid {
+                        continue;
+                    }
+                }
+                out.push(projected);
+            }
+        }
+
+        out.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| b.collab_thread_id.cmp(&a.collab_thread_id))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Endpoint #6: `GET /api/hub/v1/collab/threads/:collabThreadId`
+    pub fn get_collab_thread_detail(
+        &self,
+        ctx: &RequestContext,
+        collab_thread_id: &str,
+        include_turns: bool,
+        runs_limit_opt: Option<usize>,
+    ) -> HubResult<(
+        FriendCollabThread,
+        Option<CollabThreadMemory>,
+        Vec<FriendCollabRun>,
+        Option<Vec<HubMessage>>,
+    )> {
+        let runs_limit = runs_limit_opt
+            .unwrap_or(DEFAULT_PULL_LIMIT)
+            .clamp(1, MAX_PULL_LIMIT);
+        let inner = self.inner.read().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
+
+        if let Some(legacy_conv_id) = collab_thread_id.strip_prefix(LEGACY_THREAD_PREFIX) {
+            let conv = inner
+                .event_log
+                .conversations
+                .iter()
+                .find(|c| {
+                    c.tenant_id == ctx.tenant_id
+                        && c.conversation_id == legacy_conv_id
+                        && c.kind == "delegation"
+                })
+                .ok_or_else(|| {
+                    HubError::not_found(format!(
+                        "Legacy collab thread not found: {}",
+                        collab_thread_id
+                    ))
+                })?;
+            Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                &conv.conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            let projected = self.project_legacy_delegation_thread(&inner, conv);
+            let msgs = if include_turns {
+                let key = conv_composite_key(&ctx.tenant_id, &conv.conversation_id);
+                Some(
+                    inner
+                        .event_log
+                        .messages_by_conversation
+                        .get(&key)
+                        .map(|list| {
+                            list.iter()
+                                .filter(|m| m.visibility.can_see(&ctx.actor_id))
+                                .map(|m| Self::hydrate_message(&inner, m))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
+            return Ok((projected, None, Vec::new(), msgs));
+        }
+
+        let thread = inner
+            .event_log
+            .collab_threads
+            .iter()
+            .find(|t| t.tenant_id == ctx.tenant_id && t.collab_thread_id == collab_thread_id)
+            .ok_or_else(|| {
+                HubError::not_found(format!("Collab thread not found: {}", collab_thread_id))
+            })?
+            .clone();
+
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            &thread.source_conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+
+        let mem_key = format!("{}::{}", ctx.tenant_id, thread.collab_thread_id);
+        let memory = inner.event_log.collab_thread_memories.get(&mem_key).cloned();
+
+        let mut runs: Vec<FriendCollabRun> = inner
+            .event_log
+            .collab_runs
+            .iter()
+            .filter(|r| {
+                r.tenant_id == ctx.tenant_id && r.collab_thread_id == thread.collab_thread_id
+            })
+            .cloned()
+            .collect();
+        runs.sort_by(|a, b| {
+            b.turn_index
+                .cmp(&a.turn_index)
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+        });
+        runs.truncate(runs_limit);
+
+        let messages = if include_turns {
+            let key = conv_composite_key(&ctx.tenant_id, &thread.backing_conversation_id);
+            Some(
+                inner
+                    .event_log
+                    .messages_by_conversation
+                    .get(&key)
+                    .map(|list| list.iter().map(|m| Self::hydrate_message(&inner, m)).collect())
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
+
+        Ok((thread, memory, runs, messages))
+    }
+
+    fn create_backing_conversation_locked(
+        &self,
+        inner: &mut HubInner,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        perm: &LiveCollabPermission,
+        topic_key: &str,
+        now: i64,
+    ) -> String {
+        let backing_id = format!("conv_{}", generate_uuid_v7(now));
+        let participants = vec![
+            HubParticipant {
+                participant_id: ctx.actor_id.clone(),
+                kind: "human".to_string(),
+                role: "owner".to_string(),
+                display_name: ctx.actor_id.clone(),
+                platform_id: None,
+                account_id: Some(ctx.account_id.clone()),
+                account_alias: None,
+                route: None,
+                muted: None,
+                joined_at_ms: now,
+                left_at_ms: None,
+            },
+            HubParticipant {
+                participant_id: perm.caller_route_key.clone(),
+                kind: "bot".to_string(),
+                role: "bot".to_string(),
+                display_name: perm.caller_display_name.clone(),
+                platform_id: Some(perm.caller_route.provider_id.clone()),
+                account_id: Some(perm.caller_route.account_id.clone()),
+                account_alias: None,
+                route: Some(perm.caller_route.clone()),
+                muted: None,
+                joined_at_ms: now,
+                left_at_ms: None,
+            },
+            HubParticipant {
+                participant_id: perm.target_route_key.clone(),
+                kind: "bot".to_string(),
+                role: "bot".to_string(),
+                display_name: perm.target_display_name.clone(),
+                platform_id: Some(perm.target_route.provider_id.clone()),
+                account_id: Some(perm.target_route.account_id.clone()),
+                account_alias: perm.target_account_alias.clone(),
+                route: Some(perm.target_route.clone()),
+                muted: None,
+                joined_at_ms: now,
+                left_at_ms: None,
+            },
+        ];
+        let conv = HubConversation {
+            tenant_id: ctx.tenant_id.clone(),
+            account_id: ctx.account_id.clone(),
+            conversation_id: backing_id.clone(),
+            kind: "delegation".to_string(),
+            surface: Some(COLLAB_SURFACE_INTERNAL.to_string()),
+            title: format!(
+                "Collab · {} → {} ({})",
+                perm.caller_display_name, perm.target_display_name, topic_key
+            ),
+            title_customized: false,
+            primary_bot_route: Some(perm.target_route.clone()),
+            config_version: inner.event_log.config_seq,
+            created_by: ctx.actor_id.clone(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            latest_seq: 0,
+            pinned: Some(false),
+            group_mode: None,
+            max_turns: None,
+            parent_conversation_id: Some(source_conversation_id.to_string()),
+            parent_message_id: None,
+            participants,
+        };
+        inner.event_log.conversations.push(conv);
+        backing_id
+    }
+
+    /// Endpoint #7: `POST /api/hub/v1/collab/threads`
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_collab_thread(
+        &self,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        caller_route: &BotRouteTuple,
+        target_route: &BotRouteTuple,
+        topic_key_opt: Option<&str>,
+        topic_label_opt: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> HubResult<(FriendCollabThread, bool)> {
+        if let Some(label) = topic_label_opt {
+            if label.chars().count() > 80 {
+                return Err(HubError::invalid_input(
+                    "topicLabel must be at most 80 characters",
+                ));
+            }
+            assert_no_secrets(label, None)?;
+        }
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            source_conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+
+        let perm = self.evaluate_collab_permission_locked(
+            &inner,
+            ctx,
+            caller_route,
+            target_route,
+            None,
+        )?;
+
+        let ledger_key = match idempotency_key {
+            Some(k) => {
+                if !is_valid_idempotency_key(k) {
+                    return Err(HubError::invalid_input("Invalid idempotencyKey format"));
+                }
+                Some(format!(
+                    "createCollabThread:{}:{}:{}:{}",
+                    ctx.tenant_id, ctx.actor_id, ctx.device_id, k
+                ))
+            }
+            None => None,
+        };
+        let payload_hash = sha256_hex(
+            &json!({
+                "sourceConversationId": source_conversation_id,
+                "callerRouteKey": perm.caller_route_key,
+                "targetRouteKey": perm.target_route_key,
+                "topicKey": topic_key_opt,
+                "topicLabel": topic_label_opt
+            })
+            .to_string(),
+        );
+        if let Some(cached) =
+            Self::lookup_idempotency(&inner, ledger_key.as_deref(), &payload_hash, now)?
+        {
+            if let Ok(t) = serde_json::from_value::<FriendCollabThread>(cached) {
+                return Ok((t, false));
+            }
+        }
+
+        let explicit_topic = topic_key_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut chosen_topic = normalize_collab_topic_key(explicit_topic)?;
+        let (_, mut scope_key, _, _, _) = compute_collab_scope_key(
+            &ctx.tenant_id,
+            &self.config.hub_id,
+            &perm.caller_route,
+            &perm.target_route,
+            source_conversation_id,
+            Some(&chosen_topic),
+            &perm.permission_boundary_hash,
+        )?;
+
+        // If caller explicitly called POST /collab/threads without topicKey and a default thread
+        // already exists, allocate a fresh `topic_<uuidv7>` per Contract §6.1 #7!
+        if explicit_topic.is_none() {
+            let default_exists = inner
+                .event_log
+                .collab_threads
+                .iter()
+                .any(|t| t.tenant_id == ctx.tenant_id && t.collab_scope_key == scope_key);
+            if default_exists {
+                chosen_topic = format!("topic_{}", generate_uuid_v7(now));
+                let (_, fresh_scope, _, _, _) = compute_collab_scope_key(
+                    &ctx.tenant_id,
+                    &self.config.hub_id,
+                    &perm.caller_route,
+                    &perm.target_route,
+                    source_conversation_id,
+                    Some(&chosen_topic),
+                    &perm.permission_boundary_hash,
+                )?;
+                scope_key = fresh_scope;
+            }
+        } else if let Some(existing_active) = inner.event_log.collab_threads.iter().find(|t| {
+            t.tenant_id == ctx.tenant_id
+                && t.collab_scope_key == scope_key
+                && t.status == FriendCollabThreadStatus::Active
+        }) {
+            return Ok((existing_active.clone(), false));
+        }
+
+        let backing_id = self.create_backing_conversation_locked(
+            &mut inner,
+            ctx,
+            source_conversation_id,
+            &perm,
+            &chosen_topic,
+            now,
+        );
+        let thread = FriendCollabThread {
+            collab_thread_id: format!("cth_{}", generate_uuid_v7(now)),
+            tenant_id: ctx.tenant_id.clone(),
+            hub_id: self.config.hub_id.clone(),
+            collab_scope_key: scope_key,
+            source_conversation_id: source_conversation_id.to_string(),
+            backing_conversation_id: backing_id,
+            caller_route: perm.caller_route.clone(),
+            caller_route_key: perm.caller_route_key.clone(),
+            caller_display_name: perm.caller_display_name.clone(),
+            target_route: perm.target_route.clone(),
+            target_route_key: perm.target_route_key.clone(),
+            target_display_name: perm.target_display_name.clone(),
+            target_account_alias: perm.target_account_alias.clone(),
+            topic_key: chosen_topic,
+            topic_label: topic_label_opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            permission_boundary_hash: perm.permission_boundary_hash.clone(),
+            status: FriendCollabThreadStatus::Active,
+            turn_count: 0,
+            memory_version: 0,
+            last_run_id: None,
+            collab_provider_session_id: None,
+            legacy_delegation: None,
+            created_by_actor_id: ctx.actor_id.clone(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            archived_at_ms: None,
+            revoked_at_ms: None,
+            revoked_reason: None,
+        };
+        inner.event_log.collab_threads.push(thread.clone());
+        let ev = Self::append_collab_thread_event_locked(
+            &mut inner,
+            &thread,
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+        );
+        if let Some(lk) = ledger_key {
+            Self::record_idempotency(
+                &mut inner,
+                Some(lk),
+                payload_hash,
+                thread.collab_thread_id.clone(),
+                serde_json::to_value(&thread).unwrap_or(Value::Null),
+                now,
+            );
+        }
+        Self::push_audit(
+            &mut inner,
+            "collab.thread_created",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(source_conversation_id),
+            Some("collab_thread"),
+            Some(&thread.collab_thread_id),
+            Some("OK"),
+        );
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        self.broadcast_event_locked(&inner, &ev);
+        Ok((thread, true))
+    }
+
+    /// Endpoint #8a: `POST /api/hub/v1/collab/threads/:collabThreadId/archive`
+    pub fn archive_collab_thread(
+        &self,
+        ctx: &RequestContext,
+        collab_thread_id: &str,
+        _reason_opt: Option<&str>,
+    ) -> HubResult<(FriendCollabThread, bool)> {
+        if collab_thread_id.starts_with(LEGACY_THREAD_PREFIX) {
+            return Err(HubError::conflict(
+                "LEGACY_THREAD_READ_ONLY",
+                "Legacy delegation threads are already archived and read-only",
+            ));
+        }
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+
+        let idx = inner
+            .event_log
+            .collab_threads
+            .iter()
+            .position(|t| t.tenant_id == ctx.tenant_id && t.collab_thread_id == collab_thread_id)
+            .ok_or_else(|| {
+                HubError::not_found(format!("Collab thread not found: {}", collab_thread_id))
+            })?;
+        let src_cid = inner.event_log.collab_threads[idx]
+            .source_conversation_id
+            .clone();
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            &src_cid,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+
+        if inner.event_log.collab_threads[idx].legacy_delegation == Some(true) {
+            return Err(HubError::conflict(
+                "LEGACY_THREAD_READ_ONLY",
+                "Legacy delegation threads are read-only",
+            ));
+        }
+        if inner.event_log.collab_threads[idx].status == FriendCollabThreadStatus::Archived {
+            return Ok((inner.event_log.collab_threads[idx].clone(), false));
+        }
+        if inner.event_log.collab_threads[idx].status == FriendCollabThreadStatus::ClosedRevoked {
+            return Err(HubError::new(
+                "COLLAB_PERMISSION_REVOKED",
+                "Revoked collaboration thread is permanently closed",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+
+        let has_active_runs = inner.event_log.collab_runs.iter().any(|r| {
+            r.tenant_id == ctx.tenant_id
+                && r.collab_thread_id == collab_thread_id
+                && r.state.is_active()
+        });
+        if has_active_runs {
+            return Err(HubError::conflict(
+                "THREAD_HAS_ACTIVE_RUNS",
+                "Cannot archive a collaboration thread while it has active runs",
+            ));
+        }
+
+        {
+            let thread = &mut inner.event_log.collab_threads[idx];
+            thread.status = FriendCollabThreadStatus::Archived;
+            thread.archived_at_ms = Some(now);
+            thread.updated_at_ms = now;
+        }
+        let updated = inner.event_log.collab_threads[idx].clone();
+        let ev = Self::append_collab_thread_event_locked(
+            &mut inner,
+            &updated,
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+        );
+        Self::push_audit(
+            &mut inner,
+            "collab.thread_archived",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(&updated.source_conversation_id),
+            Some("collab_thread"),
+            Some(&updated.collab_thread_id),
+            Some("OK"),
+        );
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        self.broadcast_event_locked(&inner, &ev);
+        Ok((updated, true))
+    }
+
+    /// Endpoint #8b: `POST /api/hub/v1/collab/threads/:collabThreadId/reopen`
+    pub fn reopen_collab_thread(
+        &self,
+        ctx: &RequestContext,
+        collab_thread_id: &str,
+    ) -> HubResult<(FriendCollabThread, bool)> {
+        if collab_thread_id.starts_with(LEGACY_THREAD_PREFIX) {
+            return Err(HubError::conflict(
+                "LEGACY_THREAD_READ_ONLY",
+                "Legacy delegation archive is read-only and cannot be reopened; start a new topic instead",
+            ));
+        }
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+
+        let idx = inner
+            .event_log
+            .collab_threads
+            .iter()
+            .position(|t| t.tenant_id == ctx.tenant_id && t.collab_thread_id == collab_thread_id)
+            .ok_or_else(|| {
+                HubError::not_found(format!("Collab thread not found: {}", collab_thread_id))
+            })?;
+        let thread_snap = inner.event_log.collab_threads[idx].clone();
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            &thread_snap.source_conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+
+        if thread_snap.legacy_delegation == Some(true) {
+            return Err(HubError::conflict(
+                "LEGACY_THREAD_READ_ONLY",
+                "Legacy delegation archive is read-only and cannot be reopened",
+            ));
+        }
+        if thread_snap.status == FriendCollabThreadStatus::ClosedRevoked {
+            return Err(HubError::new(
+                "COLLAB_PERMISSION_REVOKED",
+                "Revoked collaboration thread cannot be reopened",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        if thread_snap.status == FriendCollabThreadStatus::Active {
+            return Ok((thread_snap, false));
+        }
+
+        // Re-evaluate live permissionBoundaryHash before reopening!
+        let live_perm = self
+            .evaluate_collab_permission_locked(
+                &inner,
+                ctx,
+                &thread_snap.caller_route,
+                &thread_snap.target_route,
+                Some(&thread_snap.caller_display_name),
+            )
+            .map_err(|e| {
+                if matches!(
+                    e.code.as_str(),
+                    "ISOLATED_ACCOUNT_DENIED"
+                        | "FRIEND_RELATIONSHIP_ISOLATED"
+                        | "COLLAB_PERMISSION_REVOKED"
+                ) {
+                    HubError::new(
+                        "COLLAB_PERMISSION_REVOKED",
+                        e.message,
+                        StatusCode::FORBIDDEN,
+                    )
+                } else {
+                    e
+                }
+            })?;
+        if live_perm.permission_boundary_hash != thread_snap.permission_boundary_hash {
+            return Err(HubError::new(
+                "COLLAB_PERMISSION_REVOKED",
+                "Permission boundary changed since thread was archived; cannot reopen old thread",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+
+        {
+            let thread = &mut inner.event_log.collab_threads[idx];
+            thread.status = FriendCollabThreadStatus::Active;
+            thread.archived_at_ms = None;
+            thread.updated_at_ms = now;
+        }
+        let updated = inner.event_log.collab_threads[idx].clone();
+        let ev = Self::append_collab_thread_event_locked(
+            &mut inner,
+            &updated,
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+        );
+        Self::push_audit(
+            &mut inner,
+            "collab.thread_reopened",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(&updated.source_conversation_id),
+            Some("collab_thread"),
+            Some(&updated.collab_thread_id),
+            Some("OK"),
+        );
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        self.broadcast_event_locked(&inner, &ev);
+        Ok((updated, true))
+    }
+
+    /// Pure read-only preflight before chain-guard mutation or run submission:
+    /// validates device, source conversation membership, live collaboration permissions,
+    /// and checks persisted `collabDedupLedger` (`Deduplicated` or `409 IDEMPOTENCY_CONFLICT`)
+    /// with ZERO side effects on `event_log` or `delegation_guard_state`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preflight_collab_run_submission(
+        &self,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        source_message_id: &str,
+        caller_route: &BotRouteTuple,
+        caller_display_override: Option<&str>,
+        target_route: &BotRouteTuple,
+        topic_key_opt: Option<&str>,
+        idempotency_key: &str,
+        core_question: &str,
+        prompt_for_friend: &str,
+        authorized_excerpt_ids: &[String],
+        authorized_artifact_ids: &[String],
+    ) -> HubResult<PreflightCollabSubmission> {
+        let clean_q = core_question.trim();
+        if clean_q.is_empty() {
+            return Err(HubError::invalid_input("coreQuestion must not be empty"));
+        }
+        assert_no_secrets(clean_q, None)?;
+        assert_no_secrets(prompt_for_friend, None)?;
+
+        let now = now_ms();
+        let inner = self.inner.read().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            source_conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+
+        let perm = self.evaluate_collab_permission_locked(
+            &inner,
+            ctx,
+            caller_route,
+            target_route,
+            caller_display_override,
+        )?;
+
+        let requested_topic = normalize_collab_topic_key(topic_key_opt)?;
+        let (_, dedup_key) = compute_collab_dedup_key(
+            &ctx.tenant_id,
+            source_conversation_id,
+            source_message_id,
+            &perm.caller_route_key,
+            &perm.target_route_key,
+            Some(&requested_topic),
+            idempotency_key,
+        )?;
+        let (_, payload_hash) = compute_collab_payload_hash(
+            clean_q,
+            authorized_excerpt_ids,
+            authorized_artifact_ids,
+        )?;
+
+        if let Some(entry) = inner.event_log.collab_dedup_ledger.get(&dedup_key) {
+            let existing_run = inner
+                .event_log
+                .collab_runs
+                .iter()
+                .find(|r| r.tenant_id == ctx.tenant_id && r.run_id == entry.run_id)
+                .cloned();
+            let still_valid = entry.expires_at_ms > now
+                || existing_run.as_ref().is_some_and(|r| r.state.is_active());
+            if still_valid {
+                if !safe_equal_str(&entry.payload_hash, &payload_hash) {
+                    return Err(HubError::conflict(
+                        "IDEMPOTENCY_CONFLICT",
+                        "Idempotency key already used with a different collaboration payload",
+                    ));
+                }
+                if let Some(run) = existing_run {
+                    if let Some(thread) = inner
+                        .event_log
+                        .collab_threads
+                        .iter()
+                        .find(|t| {
+                            t.tenant_id == ctx.tenant_id
+                                && t.collab_thread_id == run.collab_thread_id
+                        })
+                        .cloned()
+                    {
+                        return Ok(PreflightCollabSubmission::Deduplicated {
+                            run,
+                            thread,
+                            permission: perm,
+                        });
+                    }
+                }
+            }
+        }
+
+        let (_, scope_key, _, _, _) = compute_collab_scope_key(
+            &ctx.tenant_id,
+            &self.config.hub_id,
+            &perm.caller_route,
+            &perm.target_route,
+            source_conversation_id,
+            Some(&requested_topic),
+            &perm.permission_boundary_hash,
+        )?;
+        let existing_active_thread_id = inner
+            .event_log
+            .collab_threads
+            .iter()
+            .find(|t| {
+                t.tenant_id == ctx.tenant_id
+                    && t.collab_scope_key == scope_key
+                    && t.status == FriendCollabThreadStatus::Active
+            })
+            .map(|t| t.collab_thread_id.clone());
+
+        Ok(PreflightCollabSubmission::New {
+            permission: perm,
+            existing_active_thread_id,
+        })
+    }
+
+    /// Single-write-lock submission of a `FriendCollabRun`:
+    /// verifies live auth/permissions, checks persisted `collabDedupLedger` (`200 deduplicated` or
+    /// `409 IDEMPOTENCY_CONFLICT`), resolves/creates the `FriendCollabThread` (never reviving
+    /// `archived` or `closed_revoked` threads), assigns monotonic `turnIndex`, persists `Queued`,
+    /// and emits WS events BEFORE returning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_collab_run_submission(
+        &self,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        source_message_id: &str,
+        caller_route: &BotRouteTuple,
+        caller_display_override: Option<&str>,
+        target_route: &BotRouteTuple,
+        topic_key_opt: Option<&str>,
+        topic_label_opt: Option<&str>,
+        batch_id: Option<String>,
+        correlation_id: &str,
+        idempotency_key: &str,
+        core_question: &str,
+        prompt_for_friend: &str,
+        excerpts: Vec<Value>,
+        authorized_excerpt_ids: Vec<String>,
+        authorized_artifact_ids: Vec<String>,
+        timeout_ms: Option<u64>,
+        retry_of_run_id: Option<String>,
+    ) -> HubResult<PreparedCollabRun> {
+        let clean_q = core_question.trim();
+        if clean_q.is_empty() {
+            return Err(HubError::invalid_input("coreQuestion must not be empty"));
+        }
+        assert_no_secrets(clean_q, None)?;
+        assert_no_secrets(prompt_for_friend, None)?;
+
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+        Self::require_active_participant(
+            &inner,
+            &ctx.tenant_id,
+            source_conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+
+        let perm = self.evaluate_collab_permission_locked(
+            &inner,
+            ctx,
+            caller_route,
+            target_route,
+            caller_display_override,
+        )?;
+
+        let requested_topic = normalize_collab_topic_key(topic_key_opt)?;
+        let (_, dedup_key) = compute_collab_dedup_key(
+            &ctx.tenant_id,
+            source_conversation_id,
+            source_message_id,
+            &perm.caller_route_key,
+            &perm.target_route_key,
+            Some(&requested_topic),
+            idempotency_key,
+        )?;
+        let (_, payload_hash) = compute_collab_payload_hash(
+            clean_q,
+            &authorized_excerpt_ids,
+            &authorized_artifact_ids,
+        )?;
+
+        // Check persisted dedup ledger AFTER live permission verification
+        if let Some(entry) = inner.event_log.collab_dedup_ledger.get(&dedup_key).cloned() {
+            let existing_run = inner
+                .event_log
+                .collab_runs
+                .iter()
+                .find(|r| r.tenant_id == ctx.tenant_id && r.run_id == entry.run_id)
+                .cloned();
+            let still_valid = entry.expires_at_ms > now
+                || existing_run.as_ref().is_some_and(|r| r.state.is_active());
+            if still_valid {
+                if !safe_equal_str(&entry.payload_hash, &payload_hash) {
+                    return Err(HubError::conflict(
+                        "IDEMPOTENCY_CONFLICT",
+                        "Idempotency key already used with a different collaboration payload",
+                    ));
+                }
+                if let Some(run) = existing_run {
+                    if let Some(thread) = inner
+                        .event_log
+                        .collab_threads
+                        .iter()
+                        .find(|t| {
+                            t.tenant_id == ctx.tenant_id && t.collab_thread_id == run.collab_thread_id
+                        })
+                        .cloned()
+                    {
+                        return Ok(PreparedCollabRun {
+                            run,
+                            thread,
+                            deduplicated: true,
+                            permission: perm,
+                            prompt_for_friend: prompt_for_friend.to_string(),
+                            excerpts,
+                            authorized_excerpt_ids,
+                            authorized_artifact_ids,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Resolve or create FriendCollabThread (`§2.1`: never silently revive `archived` or `closed_revoked`)
+        let mut effective_topic = requested_topic.clone();
+        let (_, mut scope_key, _, _, _) = compute_collab_scope_key(
+            &ctx.tenant_id,
+            &self.config.hub_id,
+            &perm.caller_route,
+            &perm.target_route,
+            source_conversation_id,
+            Some(&effective_topic),
+            &perm.permission_boundary_hash,
+        )?;
+
+        let active_idx = inner.event_log.collab_threads.iter().position(|t| {
+            t.tenant_id == ctx.tenant_id
+                && t.collab_scope_key == scope_key
+                && t.status == FriendCollabThreadStatus::Active
+        });
+
+        let thread_idx = if let Some(idx) = active_idx {
+            idx
+        } else {
+            // If an archived thread already owns this scopeKey, allocate a fresh topic_<uuidv7>
+            let has_archived_same_scope = inner.event_log.collab_threads.iter().any(|t| {
+                t.tenant_id == ctx.tenant_id
+                    && t.collab_scope_key == scope_key
+                    && t.status == FriendCollabThreadStatus::Archived
+            });
+            if has_archived_same_scope {
+                effective_topic = format!("topic_{}", generate_uuid_v7(now));
+                let (_, fresh_scope, _, _, _) = compute_collab_scope_key(
+                    &ctx.tenant_id,
+                    &self.config.hub_id,
+                    &perm.caller_route,
+                    &perm.target_route,
+                    source_conversation_id,
+                    Some(&effective_topic),
+                    &perm.permission_boundary_hash,
+                )?;
+                scope_key = fresh_scope;
+            }
+            let backing_id = self.create_backing_conversation_locked(
+                &mut inner,
+                ctx,
+                source_conversation_id,
+                &perm,
+                &effective_topic,
+                now,
+            );
+            let new_thread = FriendCollabThread {
+                collab_thread_id: format!("cth_{}", generate_uuid_v7(now)),
+                tenant_id: ctx.tenant_id.clone(),
+                hub_id: self.config.hub_id.clone(),
+                collab_scope_key: scope_key.clone(),
+                source_conversation_id: source_conversation_id.to_string(),
+                backing_conversation_id: backing_id,
+                caller_route: perm.caller_route.clone(),
+                caller_route_key: perm.caller_route_key.clone(),
+                caller_display_name: perm.caller_display_name.clone(),
+                target_route: perm.target_route.clone(),
+                target_route_key: perm.target_route_key.clone(),
+                target_display_name: perm.target_display_name.clone(),
+                target_account_alias: perm.target_account_alias.clone(),
+                topic_key: effective_topic.clone(),
+                topic_label: topic_label_opt
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(80).collect()),
+                permission_boundary_hash: perm.permission_boundary_hash.clone(),
+                status: FriendCollabThreadStatus::Active,
+                turn_count: 0,
+                memory_version: 0,
+                last_run_id: None,
+                collab_provider_session_id: None,
+                legacy_delegation: None,
+                created_by_actor_id: ctx.actor_id.clone(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                archived_at_ms: None,
+                revoked_at_ms: None,
+                revoked_reason: None,
+            };
+            inner.event_log.collab_threads.push(new_thread);
+            inner.event_log.collab_threads.len() - 1
+        };
+
+        let run_id = format!("fcr_{}", generate_uuid_v7(now));
+        let (collab_thread_id, collab_scope_key, thread_topic, turn_index) = {
+            let t = &mut inner.event_log.collab_threads[thread_idx];
+            t.turn_count += 1;
+            t.last_run_id = Some(run_id.clone());
+            t.updated_at_ms = now;
+            (
+                t.collab_thread_id.clone(),
+                t.collab_scope_key.clone(),
+                t.topic_key.clone(),
+                t.turn_count,
+            )
+        };
+        let thread_snap = inner.event_log.collab_threads[thread_idx].clone();
+
+        let run = FriendCollabRun {
+            run_id: run_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            hub_id: self.config.hub_id.clone(),
+            collab_thread_id: collab_thread_id.clone(),
+            collab_scope_key,
+            batch_id,
+            correlation_id: correlation_id.to_string(),
+            source_conversation_id: source_conversation_id.to_string(),
+            source_message_id: source_message_id.to_string(),
+            caller_route: perm.caller_route.clone(),
+            caller_route_key: perm.caller_route_key.clone(),
+            caller_display_name: perm.caller_display_name.clone(),
+            target_route: perm.target_route.clone(),
+            target_route_key: perm.target_route_key.clone(),
+            target_display_name: perm.target_display_name.clone(),
+            target_account_alias: perm.target_account_alias.clone(),
+            initiated_by_actor_id: ctx.actor_id.clone(),
+            topic_key: thread_topic,
+            turn_index,
+            state: FriendCollabRunState::Queued,
+            stage_label: format!("排队等待咨询 {}", perm.target_display_name),
+            idempotency_key: idempotency_key.to_string(),
+            dedup_key: dedup_key.clone(),
+            retry_of_run_id,
+            retryable: false,
+            error_code: None,
+            error_message: None,
+            recovery_action: None,
+            native_web_url: None,
+            core_question: clean_q.to_string(),
+            reply_summary: None,
+            outbound_message_id: None,
+            inbound_message_id: None,
+            context_audit: None,
+            created_at_ms: now,
+            started_at_ms: None,
+            updated_at_ms: now,
+            completed_at_ms: None,
+        };
+
+        inner.event_log.collab_runs.push(run.clone());
+        inner.event_log.collab_dedup_ledger.insert(
+            dedup_key.clone(),
+            PersistedCollabDedupEntry {
+                dedup_key,
+                payload_hash,
+                run_id: run.run_id.clone(),
+                collab_thread_id: collab_thread_id.clone(),
+                expires_at_ms: now + COLLAB_DEDUP_TTL_MS,
+            },
+        );
+        inner.event_log.collab_run_internals.insert(
+            run.run_id.clone(),
+            PersistedCollabRunInternal {
+                initiated_device_id: ctx.device_id.clone(),
+                caller_connector_id: perm.caller_connector_id.clone(),
+                target_connector_id: perm.target_connector_id.clone(),
+                permission_boundary_hash: Some(perm.permission_boundary_hash.clone()),
+                authorized_excerpt_ids: authorized_excerpt_ids.clone(),
+                authorized_artifact_ids: authorized_artifact_ids.clone(),
+                excerpts: excerpts.clone(),
+                timeout_ms,
+                prompt_for_friend: Some(prompt_for_friend.to_string()),
+            },
+        );
+
+        let thread_ev = Self::append_collab_thread_event_locked(
+            &mut inner,
+            &thread_snap,
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+        );
+        let run_ev = Self::append_collab_run_event_locked(&mut inner, &run, &ctx.device_id, now);
+        Self::push_audit(
+            &mut inner,
+            "collab.run_created",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(source_conversation_id),
+            Some("collab_run"),
+            Some(&run.run_id),
+            Some("OK"),
+        );
+        self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
+        self.broadcast_event_locked(&inner, &thread_ev);
+        self.broadcast_event_locked(&inner, &run_ev);
+
+        Ok(PreparedCollabRun {
+            run,
+            thread: thread_snap,
+            deduplicated: false,
+            permission: perm,
+            prompt_for_friend: prompt_for_friend.to_string(),
+            excerpts,
+            authorized_excerpt_ids,
+            authorized_artifact_ids,
+        })
+    }
+
+    /// Prepares an explicit retry run from a terminal retryable `FriendCollabRun` (`POST /collab/runs/:runId/retry`).
+    /// Never mutates the original terminal run; spawns a new `fcr_<uuidv7>` with `retryOfRunId`.
+    pub fn prepare_collab_run_retry(
+        &self,
+        ctx: &RequestContext,
+        orig_run_id: &str,
+        retry_idempotency_key: &str,
+        topic_key_override: Option<&str>,
+    ) -> HubResult<PreparedCollabRun> {
+        let clean_idem = retry_idempotency_key.trim();
+        if clean_idem.is_empty() || !is_valid_idempotency_key(clean_idem) {
+            return Err(HubError::invalid_input(
+                "Valid retryIdempotencyKey is required",
+            ));
+        }
+        let (orig_run, internal_meta) = {
+            let inner = self.inner.read().unwrap();
+            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
+            let run = inner
+                .event_log
+                .collab_runs
+                .iter()
+                .find(|r| r.tenant_id == ctx.tenant_id && r.run_id == orig_run_id)
+                .ok_or_else(|| {
+                    HubError::not_found(format!("Collab run not found: {}", orig_run_id))
+                })?
+                .clone();
+            Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                &run.source_conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            let internal = inner
+                .event_log
+                .collab_run_internals
+                .get(orig_run_id)
+                .cloned()
+                .unwrap_or_default();
+            (run, internal)
+        };
+
+        if orig_run.state == FriendCollabRunState::RevokedCancelled {
+            return Err(HubError::new(
+                "COLLAB_PERMISSION_REVOKED",
+                "Revoked collaboration runs cannot be retried",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        if orig_run.state.is_active() || !orig_run.retryable {
+            return Err(HubError::conflict(
+                "RUN_NOT_RETRYABLE",
+                format!(
+                    "Collab run in state \"{}\" is not retryable",
+                    orig_run.state.as_str()
+                ),
+            ));
+        }
+
+        let effective_topic = topic_key_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&orig_run.topic_key);
+
+        let prompt = internal_meta
+            .prompt_for_friend
+            .clone()
+            .unwrap_or_else(|| orig_run.core_question.clone());
+
+        self.prepare_collab_run_submission(
+            ctx,
+            &orig_run.source_conversation_id,
+            &orig_run.source_message_id,
+            &orig_run.caller_route,
+            Some(&orig_run.caller_display_name),
+            &orig_run.target_route,
+            Some(effective_topic),
+            None,
+            orig_run.batch_id.clone(),
+            &orig_run.correlation_id,
+            clean_idem,
+            &orig_run.core_question,
+            &prompt,
+            internal_meta.excerpts,
+            internal_meta.authorized_excerpt_ids,
+            internal_meta.authorized_artifact_ids,
+            internal_meta.timeout_ms,
+            Some(orig_run.run_id.clone()),
+        )
+    }
+
+    pub fn get_collab_thread_context_inputs(
+        &self,
+        tenant_id: &str,
+        collab_thread_id: &str,
+    ) -> HubResult<CollabThreadContextInputs> {
+        let inner = self.inner.read().unwrap();
+        let thread = inner
+            .event_log
+            .collab_threads
+            .iter()
+            .find(|t| t.tenant_id == tenant_id && t.collab_thread_id == collab_thread_id)
+            .ok_or_else(|| {
+                HubError::not_found(format!("Collab thread not found: {}", collab_thread_id))
+            })?
+            .clone();
+        let mem_key = format!("{}::{}", tenant_id, collab_thread_id);
+        let memory = inner.event_log.collab_thread_memories.get(&mem_key).cloned();
+        let backing_key = conv_composite_key(tenant_id, &thread.backing_conversation_id);
+        let backing_messages = inner
+            .event_log
+            .messages_by_conversation
+            .get(&backing_key)
+            .map(|list| list.iter().map(|m| Self::hydrate_message(&inner, m)).collect())
+            .unwrap_or_default();
+        let completed_run_ids: HashSet<String> = inner
+            .event_log
+            .collab_runs
+            .iter()
+            .filter(|r| {
+                r.tenant_id == tenant_id
+                    && r.collab_thread_id == collab_thread_id
+                    && r.state == FriendCollabRunState::Completed
+            })
+            .map(|r| r.run_id.clone())
+            .collect();
+        Ok(CollabThreadContextInputs {
+            thread,
+            memory,
+            backing_messages,
+            completed_run_ids,
+        })
+    }
+
+    /// Transitions a `FriendCollabRun` strictly along §3.2 valid transitions, persists, and emits WS.
+    /// Returns `Ok(None)` if the run was already cancelled/revoked concurrently (never overwrites terminal!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_collab_run_state(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        device_id: &str,
+        next_state: FriendCollabRunState,
+        stage_label: &str,
+        error_code: Option<String>,
+        error_message: Option<String>,
+        retryable: Option<bool>,
+        recovery_action: Option<String>,
+        native_web_url: Option<String>,
+        context_audit: Option<CollabContextAudit>,
+    ) -> HubResult<Option<FriendCollabRun>> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+        let idx = inner
+            .event_log
+            .collab_runs
+            .iter()
+            .position(|r| r.tenant_id == tenant_id && r.run_id == run_id)
+            .ok_or_else(|| HubError::not_found(format!("Collab run not found: {}", run_id)))?;
+        let cur = inner.event_log.collab_runs[idx].state;
+        if cur.is_terminal() {
+            return Ok(None);
+        }
+        if !cur.can_transition_to(next_state) {
+            return Err(HubError::conflict(
+                "INVALID_STATE_TRANSITION",
+                format!(
+                    "Illegal collab run transition: {} -> {}",
+                    cur.as_str(),
+                    next_state.as_str()
+                ),
+            ));
+        }
+        {
+            let run = &mut inner.event_log.collab_runs[idx];
+            run.state = next_state;
+            run.stage_label = stage_label.to_string();
+            if run.started_at_ms.is_none() && next_state != FriendCollabRunState::Queued {
+                run.started_at_ms = Some(now);
+            }
+            if let Some(ec) = error_code {
+                run.error_code = Some(ec);
+            }
+            if let Some(em) = error_message {
+                run.error_message = Some(redact_secrets_in_text(&em).0);
+            }
+            if let Some(rt) = retryable {
+                run.retryable = rt;
+            }
+            if let Some(ra) = recovery_action {
+                run.recovery_action = Some(ra);
+            }
+            if let Some(url) = native_web_url {
+                run.native_web_url = Some(url);
+            }
+            if let Some(ca) = context_audit {
+                run.context_audit = Some(ca);
+            }
+            if next_state.is_terminal() {
+                run.completed_at_ms = Some(now);
+            }
+            run.updated_at_ms = now;
+        }
+        let updated = inner.event_log.collab_runs[idx].clone();
+        let ev = Self::append_collab_run_event_locked(&mut inner, &updated, device_id, now);
+        self.persist_event_log(&inner)?;
+        self.broadcast_event_locked(&inner, &ev);
+        Ok(Some(updated))
+    }
+
+    fn append_internal_backing_bot_message_locked(
+        inner: &mut HubInner,
+        tenant_id: &str,
+        backing_conversation_id: &str,
+        bot_author: &InternalBotAuthor,
+        text: &str,
+        reply_to_message_id: Option<String>,
+        metadata: Value,
+        now: i64,
+    ) -> (String, u64) {
+        let conv_seq = {
+            let conv = inner
+                .event_log
+                .conversations
+                .iter_mut()
+                .find(|c| c.tenant_id == tenant_id && c.conversation_id == backing_conversation_id)
+                .unwrap();
+            conv.latest_seq += 1;
+            conv.updated_at_ms = now;
+            conv.latest_seq
+        };
+        let msg_id = format!("msg_{}", generate_uuid_v7(now));
+        let slot_id = format!("slot_{}", generate_uuid_v7(now));
+        let event_id = format!("evt_{}", generate_uuid_v7(now));
+        inner.content_slots.slots.insert(slot_id.clone(), text.to_string());
+        let bot_device_id = format!(
+            "hub-bot:{}:{}",
+            bot_author.author_route.provider_id, bot_author.author_route.bot_id
+        );
+        let rec = HubMessageRecord {
+            tenant_id: tenant_id.to_string(),
+            message_id: msg_id.clone(),
+            conversation_id: backing_conversation_id.to_string(),
+            seq: conv_seq,
+            thread_id: None,
+            parent_message_id: None,
+            reply_to_message_id,
+            author_id: bot_author.author_id.clone(),
+            author_kind: "bot".to_string(),
+            author_display_name: Some(bot_author.author_display_name.clone()),
+            author_route: Some(bot_author.author_route.clone()),
+            author_device_id: bot_device_id.clone(),
+            current_content_slot_id: slot_id.clone(),
+            version: 1,
+            status: "active".to_string(),
+            visibility: MessageVisibility::All,
+            metadata: Some(metadata),
+            created_at_ms: now,
+            updated_at_ms: now,
+            deleted_at_ms: None,
+            deleted_by: None,
+            revisions: vec![MessageRevisionMeta {
+                version: 1,
+                content_slot_id: slot_id,
+                edited_by: bot_author.author_id.clone(),
+                edited_at_ms: now,
+                device_id: bot_device_id,
+            }],
+            audit: MessageAuditMeta {
+                created_event_id: event_id.clone(),
+                created_by: bot_author.author_id.clone(),
+                created_device_id: "hub-collab-engine".to_string(),
+                idempotency_key: None,
+                last_event_id: event_id,
+                content_sha256: sha256_hex(text),
+                deleted_audit_reason: None,
+            },
+            external_ref: None,
+            attachments: Vec::new(),
+        };
+        let key = conv_composite_key(tenant_id, backing_conversation_id);
+        inner
+            .event_log
+            .messages_by_conversation
+            .entry(key)
+            .or_default()
+            .push(rec);
+        (msg_id, conv_seq)
+    }
+
+    /// Re-verifies live authorization, writes the `friend_collab_request` message using real Bot A
+    /// four-tuple (`authorKind: "bot"`), and persists `Dispatching` BEFORE any upstream HTTP call.
+    /// If persistence fails, returns `Err` and zero upstream request is made.
+    pub fn commit_collab_run_dispatch(
+        &self,
+        ctx: &RequestContext,
+        run_id: &str,
+        outbound_text: &str,
+    ) -> HubResult<Option<(FriendCollabRun, String, u64)>> {
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
+
+        let idx = inner
+            .event_log
+            .collab_runs
+            .iter()
+            .position(|r| r.tenant_id == ctx.tenant_id && r.run_id == run_id)
+            .ok_or_else(|| HubError::not_found(format!("Collab run not found: {}", run_id)))?;
+        let run_snap = inner.event_log.collab_runs[idx].clone();
+        if run_snap.state.is_terminal() {
+            return Ok(None);
+        }
+
+        let thread_snap = inner
+            .event_log
+            .collab_threads
+            .iter()
+            .find(|t| {
+                t.tenant_id == ctx.tenant_id && t.collab_thread_id == run_snap.collab_thread_id
+            })
+            .ok_or_else(|| HubError::not_found("Collab thread not found"))?
+            .clone();
+
+        // Live pre-dispatch re-verification
+        let perm_ok = Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)
+            .and_then(|_| {
+                Self::require_active_participant(
+                    &inner,
+                    &ctx.tenant_id,
+                    &run_snap.source_conversation_id,
+                    &ctx.actor_id,
+                    &ctx.account_id,
+                )
+            })
+            .and_then(|_| {
+                self.evaluate_collab_permission_locked(
+                    &inner,
+                    ctx,
+                    &run_snap.caller_route,
+                    &run_snap.target_route,
+                    Some(&run_snap.caller_display_name),
+                )
+            });
+
+        let valid_boundary = perm_ok
+            .as_ref()
+            .is_ok_and(|p| p.permission_boundary_hash == thread_snap.permission_boundary_hash)
+            && thread_snap.status == FriendCollabThreadStatus::Active;
+
+        if !valid_boundary {
+            let run = &mut inner.event_log.collab_runs[idx];
+            run.state = FriendCollabRunState::RevokedCancelled;
+            run.stage_label = "权限变更已中止".to_string();
+            run.retryable = false;
+            run.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
+            run.error_message = Some(
+                "Collaboration aborted before dispatch: permission boundary revoked or changed"
+                    .to_string(),
+            );
+            run.recovery_action = Some("reauthorize_connector".to_string());
+            run.completed_at_ms = Some(now);
+            run.updated_at_ms = now;
+            let updated = run.clone();
+            let ev = Self::append_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
+            if self.persist_event_log(&inner).is_ok() {
+                self.broadcast_event_locked(&inner, &ev);
+            }
+            return Ok(None);
+        }
+
+        if !run_snap.state.can_transition_to(FriendCollabRunState::Dispatching) {
+            return Err(HubError::conflict(
+                "INVALID_STATE_TRANSITION",
+                format!(
+                    "Cannot transition {} -> dispatching",
+                    run_snap.state.as_str()
+                ),
+            ));
+        }
+
+        let bot_a = InternalBotAuthor {
+            author_id: run_snap.caller_route_key.clone(),
+            author_display_name: run_snap.caller_display_name.clone(),
+            author_route: run_snap.caller_route.clone(),
+        };
+        let req_meta = json!({
+            "kind": "friend_collab_request",
+            "runId": run_snap.run_id,
+            "collabThreadId": run_snap.collab_thread_id,
+            "collabScopeKey": run_snap.collab_scope_key,
+            "topicKey": run_snap.topic_key,
+            "turnIndex": run_snap.turn_index,
+            "sourceConversationId": run_snap.source_conversation_id,
+            "sourceMessageId": run_snap.source_message_id,
+            "initiatedByActorId": run_snap.initiated_by_actor_id
+        });
+        let (out_msg_id, out_seq) = Self::append_internal_backing_bot_message_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            &thread_snap.backing_conversation_id,
+            &bot_a,
+            outbound_text,
+            None,
+            req_meta,
+            now,
+        );
+
+        {
+            let run = &mut inner.event_log.collab_runs[idx];
+            run.state = FriendCollabRunState::Dispatching;
+            run.stage_label = format!("正在发送至 {}", run.target_display_name);
+            if run.started_at_ms.is_none() {
+                run.started_at_ms = Some(now);
+            }
+            run.outbound_message_id = Some(out_msg_id.clone());
+            run.updated_at_ms = now;
+        }
+        let updated = inner.event_log.collab_runs[idx].clone();
+        let run_ev = Self::append_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
+
+        // Persist content slots FIRST, then event log (including collab_run.updated),
+        // and broadcast WS ONLY AFTER durable persistence succeeds!
+        self.persist_content_slots(&inner)?;
+        self.persist_event_log(&inner)?;
+        self.broadcast_event_locked(&inner, &run_ev);
+        Ok(Some((updated, out_msg_id, out_seq)))
+    }
+
+    /// Atomically commits a completed `FriendCollabRun`:
+    /// 1. Re-verifies run is still non-terminal AND live permission boundary / device / membership
+    ///    are still valid (late replies after cancel/revocation are discarded with ZERO side effects!).
+    /// 2. Appends `friend_collab_reply` (Bot B four-tuple, `replyToMessageId = outboundMessageId`).
+    /// 3. Updates `CollabThreadMemory` (traceable entry with `runId`, `constraints`, `decisions`).
+    /// 4. Updates `thread.collab_provider_session_id` (for stateful providers).
+    /// 5. Advances `botCursors["${tenantId}::${collabThreadId}::${targetRouteKey}"]` ONLY here.
+    /// 6. Transitions `Synthesizing -> Completed`, refreshes dedup TTL, persists slots then event log,
+    ///    and broadcasts `collab_run.updated` + `collab_thread.updated`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_collab_run_completion(
+        &self,
+        ctx: &RequestContext,
+        run_id: &str,
+        raw_reply: &str,
+        outbound_msg_id: &str,
+        outbound_seq: u64,
+        provider_session_id: Option<String>,
+        mode_used: &str,
+    ) -> HubResult<Option<(FriendCollabRun, FriendCollabThread, String)>> {
+        let now = now_ms();
+        let (safe_reply, extra_redacted) = redact_secrets_in_text(raw_reply.trim());
+        let mut inner = self.inner.write().unwrap();
+
+        let idx = inner
+            .event_log
+            .collab_runs
+            .iter()
+            .position(|r| r.tenant_id == ctx.tenant_id && r.run_id == run_id)
+            .ok_or_else(|| HubError::not_found(format!("Collab run not found: {}", run_id)))?;
+        let run_snap = inner.event_log.collab_runs[idx].clone();
+        if run_snap.state.is_terminal() {
+            // Late reply arrived after cancel or revocation -> drop with zero mutation!
+            return Ok(None);
+        }
+
+        let thread_idx = inner
+            .event_log
+            .collab_threads
+            .iter()
+            .position(|t| {
+                t.tenant_id == ctx.tenant_id && t.collab_thread_id == run_snap.collab_thread_id
+            })
+            .ok_or_else(|| HubError::not_found("Collab thread not found"))?;
+        let thread_snap = inner.event_log.collab_threads[thread_idx].clone();
+
+        // Pre-commit live permission re-check
+        let perm_ok = Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)
+            .and_then(|_| {
+                Self::require_active_participant(
+                    &inner,
+                    &ctx.tenant_id,
+                    &run_snap.source_conversation_id,
+                    &ctx.actor_id,
+                    &ctx.account_id,
+                )
+            })
+            .and_then(|_| {
+                self.evaluate_collab_permission_locked(
+                    &inner,
+                    ctx,
+                    &run_snap.caller_route,
+                    &run_snap.target_route,
+                    Some(&run_snap.caller_display_name),
+                )
+            });
+
+        let valid_boundary = perm_ok
+            .as_ref()
+            .is_ok_and(|p| p.permission_boundary_hash == thread_snap.permission_boundary_hash)
+            && thread_snap.status == FriendCollabThreadStatus::Active;
+
+        if !valid_boundary {
+            let run = &mut inner.event_log.collab_runs[idx];
+            run.state = FriendCollabRunState::RevokedCancelled;
+            run.stage_label = "权限变更已中止".to_string();
+            run.retryable = false;
+            run.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
+            run.error_message = Some(
+                "Late collaboration reply discarded: permission boundary revoked before commit"
+                    .to_string(),
+            );
+            run.recovery_action = Some("reauthorize_connector".to_string());
+            run.completed_at_ms = Some(now);
+            run.updated_at_ms = now;
+            let updated = run.clone();
+            let ev = Self::append_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
+            if self.persist_event_log(&inner).is_ok() {
+                self.broadcast_event_locked(&inner, &ev);
+            }
+            return Ok(None);
+        }
+
+        // Write `friend_collab_reply` as real Bot B four-tuple
+        let bot_b = InternalBotAuthor {
+            author_id: run_snap.target_route_key.clone(),
+            author_display_name: run_snap.target_display_name.clone(),
+            author_route: run_snap.target_route.clone(),
+        };
+        let reply_meta = json!({
+            "kind": "friend_collab_reply",
+            "runId": run_snap.run_id,
+            "collabThreadId": run_snap.collab_thread_id,
+            "topicKey": run_snap.topic_key,
+            "turnIndex": run_snap.turn_index,
+            "sourceConversationId": run_snap.source_conversation_id,
+            "sourceMessageId": run_snap.source_message_id,
+            "replyToRunRequestMessageId": outbound_msg_id
+        });
+        let (in_msg_id, in_seq) = Self::append_internal_backing_bot_message_locked(
+            &mut inner,
+            &ctx.tenant_id,
+            &thread_snap.backing_conversation_id,
+            &bot_b,
+            &safe_reply,
+            Some(outbound_msg_id.to_string()),
+            reply_meta,
+            now,
+        );
+
+        // Update CollabThreadMemory (`tenantId::collabThreadId`)
+        let mem_key = format!("{}::{}", ctx.tenant_id, run_snap.collab_thread_id);
+        let next_mem_ver = inner
+            .event_log
+            .collab_thread_memories
+            .get(&mem_key)
+            .map(|m| m.version + 1)
+            .unwrap_or(1);
+        let entry = build_collab_memory_entry(
+            &run_snap.collab_thread_id,
+            &run_snap.run_id,
+            run_snap.turn_index,
+            &run_snap.core_question,
+            &safe_reply,
+            Some(outbound_msg_id),
+            Some(&in_msg_id),
+            [outbound_seq, in_seq],
+            next_mem_ver,
+            now,
+        );
+        let mem = inner
+            .event_log
+            .collab_thread_memories
+            .entry(mem_key)
+            .or_insert_with(|| CollabThreadMemory {
+                version: 0,
+                collab_thread_id: run_snap.collab_thread_id.clone(),
+                collab_scope_key: run_snap.collab_scope_key.clone(),
+                covered_turn_count: 0,
+                covered_seq: 0,
+                entries: Vec::new(),
+                artifact_refs: Vec::new(),
+                updated_at_ms: now,
+            });
+        mem.version = next_mem_ver;
+        mem.covered_turn_count += 1;
+        mem.covered_seq = in_seq;
+        mem.entries.push(entry);
+        mem.updated_at_ms = now;
+
+        // Update FriendCollabThread metadata + stateful session binding
+        let next_session_id = provider_session_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        {
+            let thread = &mut inner.event_log.collab_threads[thread_idx];
+            thread.memory_version = next_mem_ver;
+            thread.last_run_id = Some(run_snap.run_id.clone());
+            if let Some(ref sid) = next_session_id {
+                thread.collab_provider_session_id = Some(sid.clone());
+            }
+            thread.updated_at_ms = now;
+        }
+        let updated_thread = inner.event_log.collab_threads[thread_idx].clone();
+
+        // Advance per-thread bot cursor ONLY on verified completion (`tenantId::collabThreadId::targetRouteKey`)
+        let cursor_key = format!(
+            "{}::{}::{}",
+            ctx.tenant_id, run_snap.collab_thread_id, run_snap.target_route_key
+        );
+        let existing_gen = inner
+            .event_log
+            .bot_cursors
+            .get(&cursor_key)
+            .map(|c| c.provider_session_generation)
+            .unwrap_or(1);
+        let session_mode = if mode_used == "stateful_collab_delta" || next_session_id.is_some() {
+            "stateful"
+        } else {
+            "stateless"
+        };
+        inner.event_log.bot_cursors.insert(
+            cursor_key,
+            BotConversationCursor {
+                conversation_id: run_snap.collab_thread_id.clone(),
+                bot_id: run_snap.target_route_key.clone(),
+                last_processed_seq: in_seq,
+                last_processed_message_id: Some(in_msg_id.clone()),
+                thread_cursors: None,
+                provider_session_id: updated_thread.collab_provider_session_id.clone(),
+                provider_session_generation: existing_gen,
+                session_mode: session_mode.to_string(),
+                brief_version_seen: None,
+                last_compiled_at_ms: Some(now),
+                delivered_versions: None,
+                delivered_memory_ids: None,
+            },
+        );
+
+        // Transition run to Completed
+        let summary: String = safe_reply.chars().take(400).collect();
+        {
+            let run = &mut inner.event_log.collab_runs[idx];
+            run.state = FriendCollabRunState::Completed;
+            run.stage_label = "已完成".to_string();
+            run.retryable = false;
+            run.reply_summary = Some(summary);
+            run.inbound_message_id = Some(in_msg_id.clone());
+            if let Some(ref mut audit) = run.context_audit {
+                audit.redacted_secret_count += extra_redacted;
+            }
+            run.completed_at_ms = Some(now);
+            run.updated_at_ms = now;
+        }
+        if let Some(dedup_entry) = inner
+            .event_log
+            .collab_dedup_ledger
+            .get_mut(&run_snap.dedup_key)
+        {
+            dedup_entry.expires_at_ms = now + COLLAB_DEDUP_TTL_MS;
+        }
+        let updated_run = inner.event_log.collab_runs[idx].clone();
+        let thread_ev = Self::append_collab_thread_event_locked(
+            &mut inner,
+            &updated_thread,
+            &ctx.actor_id,
+            &ctx.device_id,
+            now,
+        );
+        let run_ev =
+            Self::append_collab_run_event_locked(&mut inner, &updated_run, &ctx.device_id, now);
+
+        // Persist content slots FIRST, then event log (including completed collab_run.updated &
+        // collab_thread.updated), and broadcast WS ONLY AFTER durable persistence succeeds!
+        self.persist_content_slots(&inner)?;
+        self.persist_event_log(&inner)?;
+        self.broadcast_event_locked(&inner, &thread_ev);
+        self.broadcast_event_locked(&inner, &run_ev);
+        Ok(Some((updated_run, updated_thread, in_msg_id)))
+    }
 }

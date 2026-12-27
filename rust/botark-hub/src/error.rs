@@ -79,9 +79,20 @@ impl HubError {
                 json!({
                     "ok": false,
                     "code": "UNAUTHORIZED",
-                    "message": "Authentication failed"
+                    "message": "Authentication failed",
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "Authentication failed"
+                    }
                 }),
             );
+        }
+
+        let mut err_obj = serde_json::Map::new();
+        err_obj.insert("code".to_string(), Value::String(self.code.clone()));
+        err_obj.insert("message".to_string(), Value::String(self.message.clone()));
+        if let Some(ref d) = self.details {
+            err_obj.insert("details".to_string(), d.clone());
         }
 
         let mut obj = serde_json::Map::new();
@@ -91,6 +102,7 @@ impl HubError {
         if let Some(ref d) = self.details {
             obj.insert("details".to_string(), d.clone());
         }
+        obj.insert("error".to_string(), Value::Object(err_obj));
         (self.status, Value::Object(obj))
     }
 }

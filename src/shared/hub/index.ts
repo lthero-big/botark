@@ -1,5 +1,6 @@
 export * from './crypto'
 export * from './types'
+export * from './friendCollab'
 export * from './contextCompiler'
 export * from './delegationGuard'
 export * from './syncSecurityGuard'
