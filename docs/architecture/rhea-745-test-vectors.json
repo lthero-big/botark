@@ -34,7 +34,7 @@
       "cue",
       "ds-bot"
     ],
-    "allowedAuthorizationScopes": [
+    "allowedVisibilityScopes": [
       "owner_only",
       "shared_workspace"
     ],
@@ -165,7 +165,7 @@
           "displayName": "Local Muse",
           "locality": "desktop_local_node",
           "executionNodeId": "node-mac-owner-1",
-          "authorizationScope": "shared_workspace"
+          "visibilityScope": "shared_workspace"
         }
       },
       "expected": {
@@ -253,7 +253,7 @@
     },
     {
       "id": "pos_06_owner_only_local_bot_zero_leakage",
-      "description": "Local bot registered with authorizationScope='owner_only' is visible to owner in personal directory view, excluded from ?scope=shared, and completely invisible to shared-workspace peer across all 4 endpoints, nodes/status, and WS broadcasts.",
+      "description": "Local bot registered with visibilityScope='owner_only' is visible to owner in personal directory view, excluded from ?scope=shared, and completely invisible to shared-workspace peer across all 4 endpoints, nodes/status, and WS broadcasts.",
       "expected": {
         "ownerSeesPrivateBot": true,
         "ownerSharedScopeExcludesPrivateBot": true,

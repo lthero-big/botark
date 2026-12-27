@@ -9480,7 +9480,7 @@ impl HubEngine {
                 b.tenant_id == ctx.tenant_id
                     && b.route.account_id == target
                     && b.enabled
-                    && b.authorization_scope.as_deref() != Some("owner_only")
+                    && b.visibility_scope.as_deref() != Some("owner_only")
             })
             .map(|b| b.route_key.clone())
             .collect();
@@ -9534,7 +9534,7 @@ impl HubEngine {
         for bot in &mut inner.event_log.bots {
             if bot.tenant_id == ctx.tenant_id && bot.route.account_id == target {
                 bot.collaboration_mode = norm_mode.to_string();
-                let is_owner_only = bot.authorization_scope.as_deref() == Some("owner_only");
+                let is_owner_only = bot.visibility_scope.as_deref() == Some("owner_only");
                 bot.workspace_id = if is_owner_only {
                     None
                 } else {
@@ -9979,7 +9979,7 @@ impl HubEngine {
             ));
         }
         if bot.route.account_id != ctx.account_id {
-            if bot.authorization_scope.as_deref() == Some("owner_only") {
+            if bot.visibility_scope.as_deref() == Some("owner_only") {
                 return Err(HubError::new(
                     "ISOLATED_ACCOUNT_DENIED",
                     "Target local bot is owner-only and not authorized for shared workspace collaboration",
@@ -10066,7 +10066,7 @@ impl HubEngine {
         capabilities: Option<Vec<String>>,
         accepts_delegation: Option<bool>,
         enabled: Option<bool>,
-        authorization_scope_opt: Option<&str>,
+        visibility_scope_opt: Option<&str>,
         requested_workspace_id_opt: Option<&str>,
     ) -> HubResult<(HubBotDirectoryItem, u64)> {
         let dname = display_name.trim();
@@ -10114,7 +10114,7 @@ impl HubEngine {
                 assert_no_secrets(c, None)?;
             }
         }
-        let norm_auth_scope: Option<String> = match authorization_scope_opt
+        let norm_auth_scope: Option<String> = match visibility_scope_opt
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -10123,7 +10123,7 @@ impl HubEngine {
             Some("shared_workspace") => Some("shared_workspace".to_string()),
             Some(other) => {
                 return Err(HubError::invalid_input(format!(
-                    "Unsupported authorizationScope: {}",
+                    "Unsupported visibilityScope: {}",
                     other
                 )));
             }
@@ -10215,7 +10215,7 @@ impl HubEngine {
                     b.group_id.clone(),
                     b.config_version,
                     b.display_name.clone(),
-                    b.authorization_scope.clone(),
+                    b.visibility_scope.clone(),
                 )
             });
         let (prev_avatar, prev_role, prev_group_id, prev_cfg_ver, prev_name, prev_scope) =
@@ -10261,7 +10261,7 @@ impl HubEngine {
             effective_locality: Some(eff_loc.to_string()),
             execution_node_id: clean_node_id,
             node_display_name: ndn.clone(),
-            authorization_scope: final_scope,
+            visibility_scope: final_scope,
             online_status: online_status_opt.unwrap_or("online").to_string(),
             capabilities: capabilities.unwrap_or_else(|| vec!["reasoning".to_string()]),
             accepts_delegation: accepts_delegation.unwrap_or(true),
@@ -10314,8 +10314,8 @@ impl HubEngine {
     }
 
     /// Updates a registered Bot's shared metadata (displayName, avatar, role, groupId, enabled,
-    /// acceptsDelegation, capabilities, onlineStatus, authorizationScope, workspaceId) atomically,
-    /// triggering atomic revocation cascades when `enabled` becomes `false` or `authorizationScope`
+    /// acceptsDelegation, capabilities, onlineStatus, visibilityScope, workspaceId) atomically,
+    /// triggering atomic revocation cascades when `enabled` becomes `false` or `visibilityScope`
     /// narrows to `owner_only`, and broadcasting `bot.updated` / `bot.revoked` + `conversation.updated`.
     pub fn update_bot_directory_metadata(
         &self,
@@ -10348,7 +10348,7 @@ impl HubEngine {
 
         let mut next = inner.event_log.bots[pos].clone();
         let prev_name = next.display_name.clone();
-        let prev_scope = next.authorization_scope.clone();
+        let prev_scope = next.visibility_scope.clone();
         let mut narrowed_to_owner_only = false;
 
         if let Some(dn) = body.get("displayName").and_then(|v| v.as_str()) {
@@ -10392,14 +10392,14 @@ impl HubEngine {
                 return Err(HubError::invalid_input("groupId must be a string or null"));
             }
         }
-        if let Some(sc) = body.get("authorizationScope").and_then(|v| v.as_str()) {
+        if let Some(sc) = body.get("visibilityScope").and_then(|v| v.as_str()) {
             let clean = sc.trim();
             match clean {
                 "owner_only" => {
                     if prev_scope.as_deref() != Some("owner_only") {
                         narrowed_to_owner_only = true;
                     }
-                    next.authorization_scope = Some("owner_only".to_string());
+                    next.visibility_scope = Some("owner_only".to_string());
                     next.workspace_id = None;
                 }
                 "shared_workspace" => {
@@ -10428,12 +10428,12 @@ impl HubEngine {
                             ));
                         }
                     }
-                    next.authorization_scope = Some("shared_workspace".to_string());
+                    next.visibility_scope = Some("shared_workspace".to_string());
                     next.workspace_id = pol_ws;
                 }
                 _ => {
                     return Err(HubError::invalid_input(format!(
-                        "Unsupported authorizationScope: {}",
+                        "Unsupported visibilityScope: {}",
                         clean
                     )));
                 }
@@ -10612,7 +10612,7 @@ impl HubEngine {
                 bot.enabled = false;
                 bot.accepts_delegation = false;
                 bot.online_status = "offline".to_string();
-                bot.authorization_scope = Some("owner_only".to_string());
+                bot.visibility_scope = Some("owner_only".to_string());
                 bot.workspace_id = None;
                 bot.revoked_at_ms = bot.revoked_at_ms.or(Some(now));
             }
@@ -11078,7 +11078,7 @@ impl HubEngine {
                         && b.route.account_id == owner_account_id
                         && b.route_key == **k
                         && b.enabled
-                        && b.authorization_scope.as_deref() != Some("owner_only")
+                        && b.visibility_scope.as_deref() != Some("owner_only")
                 })
             })
             .cloned()
@@ -11151,7 +11151,7 @@ impl HubEngine {
             if !seen_route_keys.insert(bot.route_key.clone()) {
                 continue;
             }
-            let is_owner_only = bot.authorization_scope.as_deref() == Some("owner_only");
+            let is_owner_only = bot.visibility_scope.as_deref() == Some("owner_only");
             let is_self = bot.route.account_id == ctx.account_id;
             if shared_only
                 && (is_owner_only
@@ -12433,7 +12433,7 @@ impl HubEngine {
                 b.tenant_id == ctx.tenant_id
                     && b.enabled
                     && b.route.account_id == ctx.account_id
-                    && b.authorization_scope.as_deref() != Some("owner_only")
+                    && b.visibility_scope.as_deref() != Some("owner_only")
             })
             .collect();
         let peer_bots: Vec<&HubBotDirectoryItem> = inner
@@ -12444,7 +12444,7 @@ impl HubEngine {
                 b.tenant_id == ctx.tenant_id
                     && b.enabled
                     && b.route.account_id != ctx.account_id
-                    && b.authorization_scope.as_deref() != Some("owner_only")
+                    && b.visibility_scope.as_deref() != Some("owner_only")
                     && Self::can_accounts_collaborate_locked(
                         &inner,
                         &ctx.tenant_id,
@@ -12824,7 +12824,7 @@ impl HubEngine {
             effective_locality: Some(eff_loc.to_string()),
             execution_node_id: None,
             node_display_name: None,
-            authorization_scope: None,
+            visibility_scope: None,
             online_status: online_status.to_string(),
             capabilities,
             accepts_delegation,
@@ -12894,8 +12894,8 @@ impl HubEngine {
         if let Some(ref ndn) = bot.node_display_name {
             owner_payload.insert("nodeDisplayName".into(), json!(ndn));
         }
-        if let Some(ref sc) = bot.authorization_scope {
-            owner_payload.insert("authorizationScope".into(), json!(sc));
+        if let Some(ref sc) = bot.visibility_scope {
+            owner_payload.insert("visibilityScope".into(), json!(sc));
         }
         owner_payload.insert("disambiguationLabel".into(), json!(bot.disambiguation_label));
         owner_payload.insert("capabilities".into(), json!(bot.capabilities));
@@ -12941,7 +12941,7 @@ impl HubEngine {
             );
         }
 
-        let audience_scope = if bot.authorization_scope.as_deref() == Some("owner_only") {
+        let audience_scope = if bot.visibility_scope.as_deref() == Some("owner_only") {
             "account_only"
         } else {
             "collaborators"

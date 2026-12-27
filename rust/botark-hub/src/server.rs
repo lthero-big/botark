@@ -4267,7 +4267,7 @@ async fn handle_register_bot(
         caps,
         obj.get("acceptsDelegation").and_then(|v| v.as_bool()),
         obj.get("enabled").and_then(|v| v.as_bool()),
-        obj.get("authorizationScope").and_then(|v| v.as_str()),
+        obj.get("visibilityScope").and_then(|v| v.as_str()),
         obj.get("workspaceId").and_then(|v| v.as_str()),
     )?;
     Ok(json_ok(

@@ -1622,7 +1622,7 @@ impl HubEngine {
             return Err("COLLAB_PERMISSION_REVOKED");
         }
         if job.source_account_id != job.target_route.account_id {
-            if bot.authorization_scope.as_deref() == Some("owner_only") {
+            if bot.visibility_scope.as_deref() == Some("owner_only") {
                 return Err("COLLAB_PERMISSION_REVOKED");
             }
             if !Self::can_accounts_collaborate_locked(

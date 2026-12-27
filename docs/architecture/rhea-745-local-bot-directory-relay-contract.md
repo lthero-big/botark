@@ -42,8 +42,8 @@ Returned consistently across:
 | `nodeDisplayName` | `string?` | Dynamically hydrated from the matching `execution_nodes` record. |
 | `onlineStatus` | `"online" \| "offline" \| "busy" \| "error"` | For `desktop_local_node`, computed strictly from live node `status`, fresh heartbeat (`<= 90_000 ms`), active device, and `node.exposedBotKeys.contains(routeKey)`. Unknown/stale/unexposed ALWAYS resolves to `"offline"`. |
 | `collaborationMode` | `"isolated_account" \| "shared_workspace"` | Account collaboration policy state. |
-| `workspaceId` | `string?` | Bound shared workspace ID (cleared when `isolated_account` or `authorizationScope == "owner_only"`). |
-| `authorizationScope` | `"owner_only" \| "shared_workspace"` | Per-bot visibility scope. `"owner_only"` bots are strictly private to the owner account and NEVER appear to collaborators, even if the owner account is in `shared_workspace`. |
+| `workspaceId` | `string?` | Bound shared workspace ID (cleared when `isolated_account` or `visibilityScope == "owner_only"`). |
+| `visibilityScope` | `"owner_only" \| "shared_workspace"` | Per-bot visibility scope. `"owner_only"` bots are strictly private to the owner account and NEVER appear to collaborators, even if the owner account is in `shared_workspace`. |
 | `capabilities` | `string[]` | Secret-scanned capability tags. |
 | `acceptsDelegation` | `boolean` | Whether bot accepts cross-bot delegation. |
 | `enabled` | `boolean` | `false` after revocation; disabled bots never appear in any shared or active directory view. |
@@ -63,14 +63,14 @@ Returned consistently across:
 ### 1.3 Unauthorized Local Bot Zero-Leakage Guarantee
 
 1. An unregistered local Bot never exists in Hub storage.
-2. A local Bot registered with `authorizationScope: "owner_only"` (or under an `isolated_account`) is **never** returned to other accounts in:
+2. A local Bot registered with `visibilityScope: "owner_only"` (or under an `isolated_account`) is **never** returned to other accounts in:
    - `GET /api/hub/v1/directory/bots`
    - `GET /api/hub/v1/directory/bots/availability`
    - `GET /api/hub/v1/workspace/contacts`
    - `GET /api/hub/v1/friends/discover`
    - `GET /api/hub/v1/nodes/status` (`exposedBotKeys` is filtered for non-owner accounts to exclude `owner_only` / disabled route keys)
    - WebSocket `bot.updated` / `config.changed` broadcasts (`owner_only` bot updates use `audience_scope = "account_only"`; collaborator node events strip `owner_only` keys from `exposedBotKeys`).
-3. Registering a bot with `authorizationScope: "shared_workspace"` while the account is in `isolated_account` fails closed with `403 ISOLATED_ACCOUNT_DENIED`. Passing a mismatched `workspaceId` fails closed with `403 WORKSPACE_MISMATCH`.
+3. Registering a bot with `visibilityScope: "shared_workspace"` while the account is in `isolated_account` fails closed with `403 ISOLATED_ACCOUNT_DENIED`. Passing a mismatched `workspaceId` fails closed with `403 WORKSPACE_MISMATCH`.
 4. Binding a `desktop_local_node` bot to an `executionNodeId` owned by another account fails closed with `403 FORBIDDEN`.
 
 ---
@@ -84,7 +84,7 @@ stateDiagram-v2
     [*] --> UnregisteredLocal: Exists only on Desktop
     UnregisteredLocal --> RegisteredOwnerOnly: POST /directory/bots (owner_only)
     UnregisteredLocal --> RegisteredSharedOffline: POST /directory/bots (shared_workspace)
-    RegisteredOwnerOnly --> RegisteredSharedOffline: PATCH authorizationScope=shared_workspace
+    RegisteredOwnerOnly --> RegisteredSharedOffline: PATCH visibilityScope=shared_workspace
     RegisteredSharedOffline --> LocalOnline: POST /nodes/status (online + exposedBotKeys includes routeKey)
     LocalOnline --> WaitingLocalNode: Node offline OR heartbeat > 90s
     WaitingLocalNode --> LocalOnline: Fresh online heartbeat
@@ -108,7 +108,7 @@ stateDiagram-v2
 
 ### 2.3 Atomic 5-Point Revocation Guarantee
 
-Triggered atomically on: (a) explicit bot revoke (`DELETE` / `POST .../revoke` / `PATCH enabled=false`), (b) account switching to `isolated_account`, (c) `PATCH authorizationScope="owner_only"` (for cross-account access), and (d) node removing `routeKey` from `exposedBotKeys` via `POST /nodes/status`:
+Triggered atomically on: (a) explicit bot revoke (`DELETE` / `POST .../revoke` / `PATCH enabled=false`), (b) account switching to `isolated_account`, (c) `PATCH visibilityScope="owner_only"` (for cross-account access), and (d) node removing `routeKey` from `exposedBotKeys` via `POST /nodes/status`:
 
 1. **Immediate Shared Visibility Removal**: Bot is disabled (`enabled=false`, `acceptsDelegation=false`, `onlineStatus="offline"`, `revokedAtMs=now`) or scoped `owner_only`, immediately disappearing from `list_visible_bots`, `workspace/contacts`, `friends/discover`, and `directory/bots/availability` shared views. Persisted workspace contact grants & cross-account delegations referencing `routeKey` are revoked immediately.
 2. **Synchronous Execution Node Pruning**: On explicit bot revoke, `routeKey` is atomically removed from `exposed_bot_keys` of every `execution_nodes` record owned by `(tenantId, accountId)`, returning `prunedNodeIds`.
@@ -240,7 +240,7 @@ Reuses the existing pull-only Local Relay endpoints — Hub **never** opens inbo
 | Node heartbeat stale (`> 90_000 ms`) | `onlineStatus: "offline"`, `heartbeatFresh: false`, `availability.state: "waiting_local_node"` | Zero relay jobs enqueued; claim/heartbeat/complete fail closed | `NODE_HEARTBEAT_TIMEOUT` |
 | Closed platform without isolated session (`dot`, `orca`, `today`, `cue`, `ds-bot`) | `closedPlatformCollabCapability.uiBadgeMode: "manual_bridge_or_deeplink"`, `targetSupport.isolatedSessionMode: "none"` | Zero relay jobs enqueued; receipt `deliveryStatus: "capability_restricted"`; main thread untouched; honest MCP/manual bridge guidance | `TARGET_NO_ISOLATED_SESSION` |
 | Bot revoked (`DELETE` / `/revoke` / `PATCH enabled=false`) or removed from `exposedBotKeys` | Removed from all 4 shared views | Active leases immediately `revoked_cancelled`; complete returns `403` | `COLLAB_PERMISSION_REVOKED` |
-| Cross-account `isolated_account` or `authorizationScope: "owner_only"` | Zero visibility to non-owner across all 4 views + `nodes/status` + WS | Dispatch fails closed with `403`; active cross-account leases immediately `revoked_cancelled` | `ISOLATED_ACCOUNT_DENIED` / `COLLAB_PERMISSION_REVOKED` |
+| Cross-account `isolated_account` or `visibilityScope: "owner_only"` | Zero visibility to non-owner across all 4 views + `nodes/status` + WS | Dispatch fails closed with `403`; active cross-account leases immediately `revoked_cancelled` | `ISOLATED_ACCOUNT_DENIED` / `COLLAB_PERMISSION_REVOKED` |
 | Cross-tenant access | Zero visibility | `404 NOT_FOUND` (anti-enumeration) | `NOT_FOUND` |
 | Hub restart while jobs active | Startup reconciliation marks interrupted active `group_relay_jobs` as `failed` (`HUB_RESTART_INTERRUPTED`) | Never silently replays interrupted leases | `HUB_RESTART_INTERRUPTED` |
 

@@ -335,7 +335,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
         200
     );
 
-    // neg_02: isolated_account cannot register a bot with authorizationScope="shared_workspace"
+    // neg_02: isolated_account cannot register a bot with visibilityScope="shared_workspace"
     let (st, body) = post_json(
         &client,
         &format!("{}/directory/bots", api),
@@ -346,7 +346,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
             "displayName": "IsoSharedAttempt",
             "locality": "desktop_local_node",
             "executionNodeId": "node-mac-iso-1",
-            "authorizationScope": "shared_workspace",
+            "visibilityScope": "shared_workspace",
             "workspaceId": ws_shared
         }),
     )
@@ -365,7 +365,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
             "displayName": "SpoofWs",
             "locality": "desktop_local_node",
             "executionNodeId": "node-mac-owner-1",
-            "authorizationScope": "shared_workspace",
+            "visibilityScope": "shared_workspace",
             "workspaceId": ws_other
         }),
     )
@@ -387,7 +387,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
                 "botId": "arch-cloud-1",
                 "displayName": "Architect",
                 "locality": "cloud_bot",
-                "authorizationScope": "shared_workspace",
+                "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared,
                 "capabilities": ["reasoning", "coding"]
             }),
@@ -400,7 +400,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
                 "displayName": "Architect",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
-                "authorizationScope": "shared_workspace",
+                "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared,
                 "capabilities": ["design", "reasoning"]
             }),
@@ -413,7 +413,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
                 "displayName": "OwnerSecretLocalBot",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
-                "authorizationScope": "owner_only",
+                "visibilityScope": "owner_only",
                 "capabilities": ["private_notes"]
             }),
         ),
@@ -425,7 +425,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
                 "displayName": "Architect",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-peer-1",
-                "authorizationScope": "shared_workspace",
+                "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared,
                 "capabilities": ["analysis"]
             }),
@@ -447,7 +447,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
             "displayName": "Architect",
             "locality": "desktop_local_node",
             "executionNodeId": "node-mac-owner-1",
-            "authorizationScope": "shared_workspace",
+            "visibilityScope": "shared_workspace",
             "workspaceId": ws_shared
         }),
     )
@@ -678,12 +678,12 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
         );
     }
 
-    // Also verify PATCH authorizationScope="owner_only" and PATCH enabled=false atomic revocation
+    // Also verify PATCH visibilityScope="owner_only" and PATCH enabled=false atomic revocation
     let (st, patched_owner_only) = patch_json(
         &client,
         &format!("{}/directory/bots/{}", api, encode_route_key(&rk_local_owner)),
         &tok_owner,
-        json!({ "authorizationScope": "owner_only" }),
+        json!({ "visibilityScope": "owner_only" }),
     )
     .await;
     assert_eq!(st, 200, "{patched_owner_only}");
@@ -694,7 +694,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
             .unwrap()
             .iter()
             .any(|b| b["routeKey"] == rk_local_owner),
-        "PATCH authorizationScope=owner_only must immediately hide bot from peer"
+        "PATCH visibilityScope=owner_only must immediately hide bot from peer"
     );
     let (st, patched_disabled) = patch_json(
         &client,
@@ -792,7 +792,7 @@ async fn test_atomic_revocation_prunes_node_aborts_leases_broadcasts_ws_and_pres
                 "displayName": "Local Muse Rev",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
-                "authorizationScope": "shared_workspace",
+                "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared
             }),
         )
@@ -987,7 +987,7 @@ async fn test_atomic_revocation_prunes_node_aborts_leases_broadcasts_ws_and_pres
                 "displayName": "Local Muse Rev",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
-                "authorizationScope": "shared_workspace",
+                "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared
             }),
         )
@@ -1225,7 +1225,7 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
                 "botId": "cloud-gemini-a",
                 "displayName": "Cloud Gemini A",
                 "locality": "cloud_bot",
-                "authorizationScope": "shared_workspace",
+                "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared
             }),
         ),
@@ -1236,7 +1236,7 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
                 "botId": "cloud-qwen-b",
                 "displayName": "Cloud Qwen B",
                 "locality": "cloud_bot",
-                "authorizationScope": "shared_workspace",
+                "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared
             }),
         ),
@@ -1248,7 +1248,7 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
                 "displayName": "Local Muse",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
-                "authorizationScope": "shared_workspace",
+                "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared
             }),
         ),
@@ -1260,7 +1260,7 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
                 "displayName": "Local Dot Calpico",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
-                "authorizationScope": "shared_workspace",
+                "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared
             }),
         ),

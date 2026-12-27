@@ -1411,7 +1411,7 @@ impl DelegationEngine {
                 "effectiveLocality": av.effective_locality,
                 "executionNodeId": bot.execution_node_id,
                 "nodeDisplayName": bot.node_display_name.clone().or_else(|| av.node_display_name.clone()),
-                "authorizationScope": bot.authorization_scope,
+                "visibilityScope": bot.visibility_scope,
                 "collaborationMode": bot.collaboration_mode,
                 "workspaceId": bot.workspace_id,
                 "acceptsDelegation": bot.accepts_delegation,

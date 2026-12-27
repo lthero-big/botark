@@ -1563,7 +1563,7 @@ pub struct HubBotDirectoryItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authorization_scope: Option<String>,
+    pub visibility_scope: Option<String>,
     pub online_status: String,
     #[serde(default)]
     pub capabilities: Vec<String>,

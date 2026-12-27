@@ -1155,7 +1155,12 @@ pub fn assert_directory_minimal_metadata(payload: &Value) -> HubResult<()> {
     }
 
     visit_keys(payload, 0)?;
-    assert_no_secrets("", Some(payload))?;
+    assert_no_secrets("", Some(payload)).map_err(|err| HubError {
+        code: "SECRET_REJECTED".to_string(),
+        message: err.message,
+        status: StatusCode::FORBIDDEN,
+        details: err.details,
+    })?;
     Ok(())
 }
 
