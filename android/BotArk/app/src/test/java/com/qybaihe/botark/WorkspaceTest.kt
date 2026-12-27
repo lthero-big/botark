@@ -18,6 +18,9 @@ class WorkspaceTest {
     private var supported = true
     private var unavailable = false
     private var wrongRecipient = false
+    private var overridePolicy: JsonObject? = null
+    private var rejectPolicy = false
+    private var serverRevision: String? = null
     private var reads = 0
 
     private fun grant(from: BotRoute, to: BotRoute) =
@@ -38,9 +41,17 @@ class WorkspaceTest {
                     if (supported) putJsonArray("capabilities") { add(WORKSPACE_CAPABILITY) }
                 }
                 "workspace/membership" -> {
-                    assertEquals(id, body!!.field("revision"))
+                    assertFalse(id.isNullOrBlank())
+                    val request = checkNotNull(body)
+                    assertFalse("revision" in request)
+                    if (rejectPolicy) throw HubRejected(403)
+                    put("ok", true)
                     put("accountId", profile.accountId)
-                    put("revision", id)
+                    put("workspaceMode", request.getValue("workspaceMode"))
+                    put("workspaceId", request["workspaceId"] ?: JsonNull)
+                    put("denied", request.getValue("denied"))
+                    put("revision", serverRevision ?: "rev_${java.util.UUID.randomUUID()}")
+                    overridePolicy?.forEach { (key, value) -> put(key, value) }
                 }
                 "workspace/contacts" -> {
                     reads++
@@ -77,6 +88,40 @@ class WorkspaceTest {
     private val one = client("a")
     private val two = client("b")
     private val peers = listOf(one, two)
+
+    @Test fun rustPolicyConfirmationAndRetry() {
+        val original = one.state.grant
+        val limits = setOf(ContactAction.GROUP)
+        serverRevision = "rev_01900000-0000-7000-8000-000000000001"
+        two.setWorkspace("team")
+        for (invalid in listOf(
+            "accountId" to JsonPrimitive("b"), "workspaceMode" to JsonPrimitive("isolated_account"),
+            "workspaceId" to JsonPrimitive("other"), "denied" to JsonArray(emptyList()),
+            "revision" to JsonPrimitive(" "), "revision" to JsonNull, "ok" to JsonPrimitive(false)
+        )) {
+            overridePolicy = null
+            assertTrue(one.setWorkspace("team", limits))
+            val saved = client("a").state
+            assertEquals(serverRevision, saved.profile.revision)
+            assertEquals(serverRevision, saved.appliedRevision)
+            assertTrue(one.contacts(peers).isNotEmpty())
+            overridePolicy = JsonObject(mapOf(invalid))
+            assertThrows(IllegalArgumentException::class.java) { one.setWorkspace("team", limits) }
+            val restored = client("a")
+            assertNull(restored.state.appliedRevision)
+            assertEquals(original, restored.state.grant)
+            assertTrue(restored.contacts(listOf(restored, two)).isEmpty())
+        }
+        overridePolicy = null
+        rejectPolicy = true
+        assertThrows(HubRejected::class.java) { one.setWorkspace(null) }
+        assertNull(client("a").state.appliedRevision)
+        assertEquals(original, client("a").state.grant)
+        rejectPolicy = false
+        serverRevision = "legacy-version"
+        assertTrue(one.setWorkspace(null))
+        assertEquals(serverRevision, client("a").state.appliedRevision)
+    }
 
     @Test fun explicitMembershipAndSameNameBidirectionalRouting() {
         assertTrue(one.contacts(peers).isEmpty())
