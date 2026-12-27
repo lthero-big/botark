@@ -55,10 +55,12 @@ private fun thumbnail(bytes: ByteArray): android.graphics.Bitmap {
 
 @Composable
 internal fun HubMessages(client: HubClient, state: HubState, room: String, busy: Boolean,
-    limit: Int, autoFold: Boolean, quote: (String) -> Unit, changed: () -> Unit,
+    limit: Int, autoFold: Boolean, runs: List<Collaboration>, writable: Boolean,
+    change: ChangeCollab, open: (Topic) -> Unit, quote: (String) -> Unit, changed: () -> Unit,
     failure: (Exception) -> Unit) {
     val rows = remember(state.history[room]) { state.messages(room) }
     if (rows.isEmpty()) return
+    val cards = remember(runs) { runs.groupBy { it.data.string("sourceMessageId") } }
     val start = rows.indexOfFirst { it.string("messageId") == state.anchors[room] }.coerceAtLeast(0)
     val list = rememberLazyListState(start)
     val scope = rememberCoroutineScope()
@@ -95,7 +97,7 @@ internal fun HubMessages(client: HubClient, state: HubState, room: String, busy:
     LazyColumn(Modifier.fillMaxWidth().height(320.dp),state = list) {
         itemsIndexed(rows,key = { index,row -> row.string("messageId") ?: index }) { _,row ->
             val id = row.string("messageId")
-            val body = row.field("text")
+            val body = row.displayBody()
             val full = expandedByDefault(body.length,limit,autoFold,id?.let { state.expanded[room]?.get(it) })
             if (id != null) DisposableEffect(id) { onDispose { shown.remove(id) } }
             row.string("replyToMessageId")?.let { original ->
@@ -104,7 +106,7 @@ internal fun HubMessages(client: HubClient, state: HubState, room: String, busy:
                 else TextButton(onClick = {
                     back = list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset
                     scope.launch { list.scrollToItem(index) }
-                }) { Text("↪ " + rows[index].field("text").take(64),maxLines = 2) }
+                }) { Text("↪ " + rows[index].displayBody().take(64),maxLines = 2) }
             }
             Text(row.field("authorId") + " · " + if (full || id == null) body else body.take(limit) + "…",
                 Modifier.onGloballyPositioned {
@@ -112,7 +114,7 @@ internal fun HubMessages(client: HubClient, state: HubState, room: String, busy:
                     if (id != null) shown[id] = bounds.width > 0 && bounds.height >= minOf(it.size.height * .5f,48f)
                 })
             if ("richMessage" in row || "interactiveAction" in row) RichFallback(null)
-            if (id != null) Row {
+            if (id != null && !row.protocolRow()) Row {
                 TextButton(enabled = !busy,onClick = { quote(id) }) { Text("引用") }
                 if (body.length > limit) TextButton(enabled = !busy,onClick = {
                     scope.launch {
@@ -136,6 +138,7 @@ internal fun HubMessages(client: HubClient, state: HubState, room: String, busy:
                     }
                 }) { Text("预览图片 · " + file.string("name").orEmpty().take(40)) }
             }
+            cards[id].orEmpty().forEach { run -> RunCard(run,writable,change,open) }
             HorizontalDivider()
         }
     }

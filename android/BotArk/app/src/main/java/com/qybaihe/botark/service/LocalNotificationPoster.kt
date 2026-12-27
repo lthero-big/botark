@@ -44,6 +44,26 @@ class LocalNotificationPoster(private val context: Context) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
 
+    @android.annotation.SuppressLint("MissingPermission")
+    internal fun collaboration() {
+        if (!hasPermission() || !manager.areNotificationsEnabled()) return
+        val channel = "hub_collab"
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        nm.createNotificationChannel(NotificationChannel(channel,"后台协作",NotificationManager.IMPORTANCE_DEFAULT))
+        val intent = PendingIntent.getActivity(context, 703, Intent(context,MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val notification = NotificationCompat.Builder(context,channel)
+            .setSmallIcon(R.drawable.ic_stat_botark)
+            .setContentTitle("BotArk").setContentText(COLLAB_NOTICE)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setAutoCancel(true).setContentIntent(intent).build()
+        try {
+            manager.notify(channel,1,notification)
+        } catch (_: SecurityException) {
+            // Permission may have changed between the check and notify.
+        }
+    }
+
     fun apply(plan: NotificationPlan) {
         if (plan.toCancelIds.isNotEmpty()) {
             for (id in plan.toCancelIds) {

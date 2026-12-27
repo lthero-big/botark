@@ -222,8 +222,15 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                     }
                 }) { Text("验证并配对") }
             } else {
+                var sheet by remember(room) { mutableStateOf(false) }
+                var topic by remember(room) { mutableStateOf<Topic?>(null) }
+                val poster = remember(context) { LocalNotificationPoster(context) }
+                fun reconcile(target: String?) {
+                    current.refreshCollab(target,topic,poster::collaboration)
+                }
                 fun sync() = run(current) {
                     current.sync(room)
+                    reconcile(room)
                     if (current.state.blocked) "版本或身份不兼容，已停止收发并保留队列" else "已同步"
                 }
                 val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
@@ -247,6 +254,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                                 try {
                                     withContext(Dispatchers.IO) {
                                         current.sync(target)
+                                        reconcile(target)
                                         if (!current.state.blocked) {
                                             handle = current.listen(target) {
                                                 if (it == StreamSignal.EVENT) roomDirty.set(true)
@@ -287,6 +295,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                                                 sync()
                                             } else run(current) {
                                                 current.refreshPreviews()
+                                                reconcile(target)
                                                 if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
                                                 else "已刷新会话列表"
                                             }
@@ -306,8 +315,40 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                     }
                 }
                 Button(enabled = !busy, onClick = { sync() }) { Text("重连并重试 · 待发 ${state.queue.size}") }
+                val feed = current.collab?.takeIf { online && !state.blocked }?.let { snapshot ->
+                    snapshot.copy(threads = snapshot.threads.filter { it.topic.room == room },
+                        detail = snapshot.detail?.takeIf { it.thread.topic.room == room })
+                }
+                val writable = !busy && state.grant.syncWrite
+                fun showSheet(open: Boolean, selection: Topic?) {
+                    sheet = open
+                    topic = selection
+                    if (selection != null) run(current) {
+                        reconcile(room)
+                        "已刷新协作历史"
+                    }
+                }
+                val change: ChangeCollab = { item, action, label ->
+                    run(current) {
+                        try {
+                            current.changeCollab(item,action,label)
+                            reconcile(room)
+                            "已提交协作操作"
+                        } catch (e: HubRejected) {
+                            reconcile(room)
+                            "操作未获批准或状态已变化（${e.status}）"
+                        }
+                    }
+                }
+                if (feed != null) CollabPanel(feed,room,state.collabMuted,writable,sheet,topic,
+                    notice,::showSheet,{
+                        run(current) {
+                            current.muteCollab(!state.collabMuted)
+                            "已更新通知设置"
+                        }
+                    },change)
                 if (state.previews.isEmpty()) Text("暂无会话，重连后仅显示获授权的会话。")
-                state.previews.forEach { entry ->
+                state.previews.filter { it.jsonObject.ordinaryPreview() }.forEach { entry ->
                     val preview = entry.jsonObject
                     val target = preview.field("conversationId")
                     TextButton(enabled = !busy, onClick = { if (room == target) sync() else room = target }) {
@@ -327,7 +368,9 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                         }
                     }
                     key(target) {
-                        HubMessages(current,state,target,busy,limit,autoFold,{ reply = it },{ revision++ }) {
+                        HubMessages(current,state,target,busy,limit,autoFold,
+                            feed?.runs.orEmpty().filter { it.topic.room == target },writable,change,
+                            { showSheet(true,it) },{ reply = it },{ revision++ }) {
                             notice = hubFailure(it,current)
                             revision++
                         }
@@ -359,7 +402,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                     reply?.let { id ->
                         val original = state.messages(target).getOrNull(state.indexOfMessage(target,id))
                         TextButton(onClick = { reply = null }, enabled = !busy) {
-                            Text("取消引用 · " + (original?.field("text")?.take(64) ?: "原文未加载"))
+                            Text("取消引用 · " + (original?.displayBody()?.take(64) ?: "原文未加载"))
                         }
                     }
                     if (state.grant.attachmentRead) {
@@ -401,6 +444,7 @@ internal fun HubPanel(initiallyExpanded: Boolean) {
                                 selectionError = ""
                             }
                             current.sync(target)
+                            reconcile(target)
                             if (current.state.blocked) "需升级，保留待发" else "已同步"
                         }
                     }) { Text(if (online) "发送" else "加入待发并重试") }
