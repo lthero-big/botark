@@ -122,7 +122,7 @@ export class DesktopHubProxyService {
     }, false, profile.endpointUrl, signal)
     const providers = methods.data?.oauthProviders
     if (signal.aborted) return authFailure('OAUTH_CANCELLED')
-    if (!methods.ok || !Array.isArray(providers) || !providers.some(item =>
+    if (!methods.ok || methods.data?.oauthEnabled === false || !Array.isArray(providers) || !providers.some(item =>
       item === provider || (item && typeof item === 'object' && item.enabled === true &&
         (item.id ?? item.provider) === provider)
     )) return authFailure('OAUTH_DISABLED')
@@ -436,6 +436,9 @@ export class DesktopHubProxyService {
       }
 
       const sanitized = redactSensitiveHubResponse(response.body) as Record<string, unknown>
+      if (methods && sanitized.oauthEnabled === false) {
+        sanitized.oauthProviders = []
+      }
       if (issuesSession) {
         delete sanitized.credential
         delete sanitized.signingKey
