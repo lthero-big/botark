@@ -78,17 +78,18 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-async function begin() {
+async function begin(invite?: string) {
   send.mockClear()
   send.mockResolvedValueOnce({
     latencyMs: 1, statusCode: 200, contentType: 'application/json',
     body: { ok: true, oauthProviders: ['github'] }
   })
-  const result = proxy.startDesktopOAuth(hubId, 'github', controller.signal)
+  const result = proxy.startDesktopOAuth(hubId, 'github', controller.signal, invite)
   await vi.waitFor(() => expect(open).toHaveBeenCalledOnce())
   expect(send.mock.calls[0][0]).toMatchObject({ method: 'GET', path: '/api/hub/v1/auth/methods' })
   send.mockClear()
   const start = new URL(open.mock.calls[0][0])
+  expect(start.searchParams.get('invite')).toBe(invite ?? null)
   expect(start.origin + start.pathname).toBe('https://hub.example.invalid/api/hub/v1/auth/oauth/github/start')
   const callback = new URL(start.searchParams.get('redirect_uri')!)
   expect(callback.hostname).toBe('127.0.0.1')
@@ -98,6 +99,14 @@ async function begin() {
   callback.searchParams.set('exchange_code', 'mock-code')
   return { callback, start, result }
 }
+
+it.each(['INVITATION_REQUIRED', 'INVITE_INVALID', 'INVITE_EXPIRED'])('passes invite and preserves %s', async code => {
+  const { callback, result } = await begin('hubinv_test')
+  callback.searchParams.delete('exchange_code')
+  callback.searchParams.set('auth_error', code)
+  await fetch(callback)
+  expect(await result).toEqual({ ok: false, errorCode: code })
+})
 
 it('rejects invalid callbacks then exchanges once with the S256 proof and stores secrets only in main', async () => {
   const { callback, start, result } = await begin()

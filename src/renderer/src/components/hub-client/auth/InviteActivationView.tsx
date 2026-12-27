@@ -25,7 +25,7 @@ export interface InviteActivationViewProps {
   readonly defaultDeviceName?: string
   readonly client?: Pick<HubAdminApiClient, 'previewInvite' | 'activateInvite'>
   readonly onActivated?: (result: HubLoginCredentialsResult) => void
-  readonly onOAuthActivate?: (provider: HubOAuthProvider, startUrl: string) => void
+  readonly onOAuthActivate?: (provider: HubOAuthProvider, invite: string) => void | Promise<void>
   readonly onBackToLogin?: () => void
   readonly className?: string
 }
@@ -172,15 +172,23 @@ export function InviteActivationView({
 
   const desktopOAuthUnsupported = isElectronDesktopBridge() && !onOAuthActivate
 
-  const handleOAuthClick = (provider: HubOAuthProvider) => {
+  const handleOAuthClick = async (provider: HubOAuthProvider) => {
+    if (onOAuthActivate) {
+      setBusy(true)
+      setFormError(null)
+      try {
+        await onOAuthActivate(provider, token)
+      } catch (caught) {
+        setFormError(extractAuthErrorFromUnknown(caught))
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
     const startUrl = buildOAuthStartUrl(endpointUrl, provider, {
       mode: 'invite',
       inviteToken: token
     })
-    if (onOAuthActivate) {
-      onOAuthActivate(provider, startUrl)
-      return
-    }
     if (isElectronDesktopBridge()) {
       return
     }

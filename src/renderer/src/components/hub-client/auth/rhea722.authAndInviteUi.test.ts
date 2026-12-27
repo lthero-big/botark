@@ -574,7 +574,7 @@ describe('RHEA-722 DynamicHubLoginForm, ForceChangePasswordGate, InviteActivatio
       act(() => clickNode(desktopGithubBtn))
       expect(onOAuthActivate).toHaveBeenCalledWith(
         'github',
-        'https://hub.example.test/api/hub/v1/auth/oauth/github/start?mode=invite&invite=inv_oauth_bridge'
+        'inv_oauth_bridge'
       )
       expect(assignSpy).not.toHaveBeenCalled()
 

@@ -585,6 +585,26 @@ jobs:
       - name: Build botark-hub binary (--locked)
         working-directory: rust/botark-hub
         run: cargo build --locked --bin botark-hub
+      - name: Install OAuth wire test dependencies
+        run: npm ci --ignore-scripts --no-audit
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v4
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Electron and Android OAuth against real Rust Hub and loopback IdP
+        env:
+          BOTARK_RUST_HUB_BIN: ${{ github.workspace }}/rust/botark-hub/target/debug/botark-hub
+        run: |
+          test -x "$BOTARK_RUST_HUB_BIN"
+          result=0
+          npm test -- desktopOAuthWire.test.ts -t 'real Rust botark-hub binary' --reporter=verbose || result=1
+          cd android/BotArk
+          bash gradlew :app:testDebugUnitTest --tests '*OAuthWireRegressionTest' --no-daemon || result=1
+          report=app/build/test-results/testDebugUnitTest/TEST-com.qybaihe.botark.OAuthWireRegressionTest.xml
+          grep -F 'OAuthWireRegression[rust_hub_bin]' "$report" || result=1
+          exit "$result"
       - name: Dual-stack Hub parity verification (ephemeral loopback)
         run: node --experimental-strip-types tests/rust-hub-compat/run-rust-parity.mjs --bin-path rust/botark-hub/target/debug/botark-hub
 

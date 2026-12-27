@@ -1221,17 +1221,18 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
 }
 
 interface DesktopHubOAuthBridge {
-  start(hubId: string, provider: 'google' | 'github'): Promise<
+  start(hubId: string, provider: 'google' | 'github', invite?: string): Promise<
     { ok: true; session: DesktopServerSessionStatusView; device: HubDeviceGrant } | { ok: false; errorCode: string }
   >
   cancel(hubId: string): Promise<void>
 }
 
-// Only the registered Hub ID and provider cross into main. No renderer-supplied redirect URL.
+// Only the registered Hub ID, provider and optional invite cross into main. No renderer-supplied redirect URL.
 export async function loginWithDesktopOAuth(
   hubId: string,
   provider: 'google' | 'github',
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  invite?: string
 ): Promise<HubUserLoginResult> {
   const bridge = (globalThis as { window?: { desktopHubOAuth?: DesktopHubOAuthBridge } }).window?.desktopHubOAuth
   if (!bridge || !getDesktopServerProfilesBridge()) {
@@ -1241,7 +1242,7 @@ export async function loginWithDesktopOAuth(
   const cancel = (): void => { void bridge.cancel(hubId).catch(() => undefined) }
   signal?.addEventListener('abort', cancel, { once: true })
   try {
-    const result = await bridge.start(hubId, provider)
+    const result = await bridge.start(hubId, provider, invite)
     if (signal?.aborted) throw new HubClientError(400, 'OAUTH_CANCELLED', '登录已取消。')
     if (!result.ok) throw new HubClientError(403, result.errorCode, '桌面 OAuth 登录失败。')
     const { session, device } = result

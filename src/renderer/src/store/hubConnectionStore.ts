@@ -917,7 +917,7 @@ function teardownActiveWs(manual = true): void {
 
 type HubSignInInput =
   | { username: string; password: string; deviceName: string }
-  | { provider: 'google' | 'github'; signal: AbortSignal; hubId: string; endpointUrl: string }
+  | { provider: 'google' | 'github'; invite?: string; signal: AbortSignal; hubId: string; endpointUrl: string }
 
 export interface HubConnectionStoreState {
   readonly profiles: readonly HubServerProfile[]
@@ -3740,7 +3740,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           profile.capabilities
         )
         const issued = 'provider' in input
-          ? await loginWithDesktopOAuth(profile.hubId, input.provider, input.signal)
+          ? await loginWithDesktopOAuth(profile.hubId, input.provider, input.signal, input.invite)
           : await loginWithHubUser(
               profile.endpointUrl,
               profile.clockOffsetMs,
@@ -4605,7 +4605,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       set({ syncing: true })
       try {
         const shouldFetchUserAuth =
-          Boolean(profile.userAuthEnabled) || session.authMode === 'user_password'
+          Boolean(profile.userAuthEnabled) || session.authMode === 'user_password' || session.authMode === 'oauth'
         const [
           previews,
           bots,

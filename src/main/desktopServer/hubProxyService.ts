@@ -217,7 +217,7 @@ export class DesktopHubProxyService {
   }
 
   // Main-only entry points. Never accept an exchange payload through generic IPC.
-  async startDesktopOAuth(hubId: string, provider: 'google' | 'github', signal: AbortSignal): Promise<AuthResult> {
+  async startDesktopOAuth(hubId: string, provider: 'google' | 'github', signal: AbortSignal, invite?: string): Promise<AuthResult> {
     const profile = this.store.getProfile(hubId)
     if (!profile) return authFailure()
     if (!(await this.store.getStorageHealth()).available) return authFailure('safe_storage_unavailable')
@@ -236,7 +236,7 @@ export class DesktopHubProxyService {
       signal,
       (exchange_code, app_code_verifier) =>
         this.submitDesktopAuth(hubId, { kind: 'oauth/exchange', exchange_code, app_code_verifier }, profile.endpointUrl, signal),
-      { allowIsolatedLoopback: profile.allowIsolatedLoopback === true }
+      { invite, allowIsolatedLoopback: profile.allowIsolatedLoopback === true }
     )
   }
 

@@ -12,7 +12,9 @@ it('returns only vault sentinels and rejects mismatched Hub sessions', async () 
   expect(await loginWithDesktopOAuth('alpha', 'google')).toEqual({
     device, accessToken: DESKTOP_VAULT_TOKEN_SENTINEL, refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL
   })
-  expect(start).toHaveBeenCalledWith('alpha', 'google')
+  expect(start).toHaveBeenCalledWith('alpha', 'google', undefined)
+  await loginWithDesktopOAuth('alpha', 'github', undefined, 'hubinv_test')
+  expect(start).toHaveBeenLastCalledWith('alpha', 'github', 'hubinv_test')
   await expect(loginWithDesktopOAuth('beta', 'google')).rejects.toMatchObject({ code: 'INVALID_AUTH_RESPONSE' })
   start.mockResolvedValue({ ok: false, errorCode: 'INVITATION_REQUIRED' })
   await expect(loginWithDesktopOAuth('alpha', 'github')).rejects.toMatchObject({ code: 'INVITATION_REQUIRED' })
