@@ -9,7 +9,7 @@ internal fun stableId(id: String) = ".." !in id && id.matches(Regex("[A-Za-z0-9]
 
 internal fun trustedOrigin(value: String?): String? = runCatching {
     val uri = URI(requireNotNull(value))
-    require(uri.scheme == "https" && uri.host != null && uri.rawUserInfo == null)
+    require(uri.scheme.equals("https", ignoreCase = true) && uri.host != null && uri.rawUserInfo == null)
     require(uri.rawPath in listOf("", "/") && uri.rawQuery == null && uri.rawFragment == null)
     require(uri.port == -1 || uri.port in 1..65535)
     require(!uri.rawAuthority.endsWith(':'))
@@ -30,7 +30,7 @@ internal data class MessageLink(val room: String, val message: String, val hub: 
             require(raw.length <= 2048)
             val uri = URI(raw)
             require(uri.rawFragment == null)
-            val custom = uri.scheme == "botark" && uri.rawAuthority == "c"
+            val custom = uri.scheme.equals("botark", ignoreCase = true) && uri.rawAuthority == "c"
             require(uri.rawAuthority != null)
             val path = (if (custom) "/c" else "") + uri.rawPath
             val parts = path.split('/')
@@ -49,12 +49,19 @@ internal data class MessageLink(val room: String, val message: String, val hub: 
     }
 }
 
+private val temporaryPrefixes = listOf("local_", "tmp_", "outbox_", "opt_", "pending_")
+private val unavailableStates = setOf("optimistic", "pending", "queued", "failed", "deleted")
+
 internal fun HubState.permalink(room: String, row: JsonObject): String? = runCatching {
-    require(!blocked && grant != null && !mustChangePassword && row.string("status") != "deleted")
+    require(!blocked && grant != null && !mustChangePassword)
+    val messageId = row.id("messageId")
+    require(temporaryPrefixes.none { messageId.startsWith(it, ignoreCase = true) })
+    require(row.string("status")?.lowercase() !in unavailableStates)
+    require(row.string("deliveryState")?.lowercase() !in unavailableStates)
     require(row.id("conversationId") == room)
     require(row["fromHubEvent"] == JsonPrimitive(true) || row.getValue("seq").jsonPrimitive.long > 0)
     val origin = requireNotNull(trustedOrigin(publicOrigin))
-    val link = MessageLink(room,row.id("messageId"),profile.hubId,origin)
+    val link = MessageLink(room,messageId,profile.hubId,origin)
     "$origin/c/$room/m/${link.message}?hub=${link.hub}"
 }.getOrNull()
 
@@ -94,7 +101,9 @@ internal fun JsonObject.readWindow(profile: HubProfile, link: MessageLink, previ
 }
 
 internal const val UNAVAILABLE_MESSAGE = "原消息不可用"
-internal data class ReferencePreview(val link: MessageLink, val text: String, val files: List<JsonObject>)
+internal data class ReferencePreview(
+    val link: MessageLink, val text: String, val files: List<JsonObject>, val conversationKind: String?
+)
 
 internal fun JsonObject.readReference(profile: HubProfile, link: MessageLink, files: List<String>): ReferencePreview {
     require(this["ok"] == JsonPrimitive(true) && id("hubId") == profile.hubId)
@@ -106,5 +115,5 @@ internal fun JsonObject.readReference(profile: HubProfile, link: MessageLink, fi
     val attachments = preview.getValue("attachments").jsonArray.map {
         it.jsonObject.apply { require(stableId(id("attachmentId")) && (files.isEmpty() || id("attachmentId") in files) && id("status") == "bound") }
     }
-    return ReferencePreview(link,preview.field("textPreview").take(300),attachments)
+    return ReferencePreview(link,preview.field("textPreview").take(300),attachments,preview.string("conversationKind"))
 }

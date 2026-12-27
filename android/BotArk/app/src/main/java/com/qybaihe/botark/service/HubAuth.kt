@@ -187,7 +187,8 @@ internal data class HubDiscoveryResult(
     val compatible: Boolean,
     val build: HubBuild,
     val methods: HubAuthMethods,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val publicOrigin: String? = null
 )
 
 @Serializable
@@ -595,7 +596,8 @@ internal object HubAuthCoordinator {
             compatible = compatible,
             build = build,
             methods = methods,
-            latencyMs = (now() - start).coerceAtLeast(0L)
+            latencyMs = (now() - start).coerceAtLeast(0L),
+            publicOrigin = if (compatible) trustedOrigin(hello.string("publicOrigin")) else null
         )
     }
 
@@ -852,7 +854,8 @@ internal object HubAuthCoordinator {
             profile = profile,
             grant = grant,
             user = user,
-            mustChangePassword = mustChangePassword
+            mustChangePassword = mustChangePassword,
+            publicOrigin = discovery.publicOrigin
         )
         return bindClient(profile, state)
     }

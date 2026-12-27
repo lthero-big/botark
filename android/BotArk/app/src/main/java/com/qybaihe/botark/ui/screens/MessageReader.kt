@@ -23,7 +23,7 @@ import com.qybaihe.botark.service.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 
-private val linkToken = Regex("""(?:https://[^/\s]+/c/|botark://c/)[^\s<>"，。]+""")
+private val linkToken = Regex("""(?i:https://[^/\s]+/c/|botark://c/)[^\s<>"，。]+""")
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable

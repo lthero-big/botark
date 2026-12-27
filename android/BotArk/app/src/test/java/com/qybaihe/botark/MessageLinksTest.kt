@@ -30,6 +30,72 @@ class MessageLinksTest {
         assertNull(state.copy(publicOrigin = null).permalink("room.1",row(1)))
         assertNull(state.copy(publicOrigin = "$origin/path").permalink("room.1",row(1)))
         assertNull(state.permalink("other",row(1)))
+        // NEG-13: neither a sequence number nor a projected event overrides local state.
+        val projected = JsonObject((row(1) - "seq") + ("fromHubEvent" to JsonPrimitive(true)))
+        for (base in listOf(row(1), projected)) {
+            for (prefix in listOf("local_", "tmp_", "outbox_", "opt_", "pending_")) {
+                val local = JsonObject(base + ("messageId" to JsonPrimitive(prefix + "1")))
+                assertNull(state.permalink("room.1", local))
+            }
+            for (key in listOf("status", "deliveryState")) {
+                for (value in listOf("optimistic", "pending", "queued", "failed", "deleted")) {
+                    assertNull(state.permalink("room.1", JsonObject(base + (key to JsonPrimitive(value)))))
+                }
+            }
+        }
+    }
+
+    @Test fun urlFirstLoginUsesPublicOriginImmediately() {
+        val port = HubPort { _, path, _, _, _ ->
+            when (path) {
+                "health" -> obj("""{"hubId":"alpha","protocolVersion":"$PROTOCOL","serverTimeMs":1000,
+                    "minClientVersion":"0.1.0","publicOrigin":"HtTpS://HUB.example:443/"}""")
+                "auth/methods" -> obj("{}")
+                "auth/login" -> obj("""{"hubId":"alpha","accessToken":"token","refreshToken":"refresh",
+                    "device":{"accountId":"me","deviceId":"device","deviceKeyFingerprint":"fp",
+                    "createdAtMs":1000,"accessExpiresAtMs":101000}}""")
+                else -> error("unexpected request: $path")
+            }
+        }
+        val client = HubAuthCoordinator.loginWithPasswordUrlFirst(
+            profile.endpointUrl, "me", "test", "1.0.0", port, now = { 1000 }
+        ) { _, session -> HubClient(session, port, "1.0.0", { 1000 }) {} }
+        assertEquals(profile.endpointUrl, client.state.profile.endpointUrl)
+        assertEquals(origin, client.state.publicOrigin)
+        assertTrue(link.matches(client.state))
+        assertEquals("$origin/c/room.1/m/m:999?hub=alpha", client.state.permalink("room.1",row(999)))
+        assertEquals(link, MessageLink.parse("HTTPS://hub.example/c/room.1/m/m:999?hub=alpha"))
+        assertEquals(link, MessageLink.parse("BotArk://c/room.1/m/m:999?hub=alpha&origin=HTTPS%3A%2F%2Fhub.example"))
+        for (bad in listOf("HTTP://hub.example", "HTTPS://a@hub.example", "$origin/path", "$origin?x", "$origin#x")) {
+            assertNull(bad, trustedOrigin(bad))
+        }
+    }
+
+    @Test fun crossAccountReferenceImageRequiresAppliedSharedGroup() {
+        val ref = obj("""{"sourceHubId":"alpha","sourceConversationId":"room.1","sourceMessageId":"m:999",
+            "sourceAttachmentIds":["att.v1.01"]}""")
+        val shared = profile.copy(workspace = "team", revision = "r1")
+        fun read(kind: String, owner: HubProfile = shared, applied: String? = "r1"): ByteArray {
+            val port = HubPort { _, path, _, _, _ ->
+                when (path) {
+                    "messages/references/resolve" -> obj("""{"ok":true,"hubId":"alpha",
+                        "results":[{"status":"resolved","reasonCode":"OK","preview":{"hubId":"alpha",
+                        "conversationKind":"$kind","conversationId":"room.1","messageId":"m:999","textPreview":"",
+                        "attachments":[{"attachmentId":"att.v1.01","mimeType":"image/png","status":"bound"}]}}]}""")
+                    "conversations/room.1/attachments/att.v1.01" -> obj("""{"ok":true,"hubId":"alpha",
+                        "attachment":{"accountId":"uploader","conversationId":"room.1","attachmentId":"att.v1.01",
+                        "mimeType":"image/png","data":"AQID","sizeBytes":3}}""")
+                    else -> error("unexpected request: $path")
+                }
+            }
+            val session = state.copy(profile = owner, appliedRevision = applied,
+                grant = state.grant!!.copy(attachmentRead = true))
+            return HubClient(session,port,"1.0.0",{ 1000 }) {}.referenceImage(ref,"att.v1.01")
+        }
+        assertArrayEquals(byteArrayOf(1,2,3), read("group"))
+        assertThrows(IllegalArgumentException::class.java) { read("dm") }
+        assertThrows(IllegalArgumentException::class.java) { read("group", profile.copy(revision = "r1")) }
+        assertThrows(IllegalArgumentException::class.java) { read("group", applied = "old") }
     }
 
     @Test fun malformedLinksRejectedBeforeRouting() {

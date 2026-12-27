@@ -196,7 +196,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         private set(value) { snapshotFeed = value }
     private fun sharedRoom(room: String): Boolean {
         val conversation = state.history[room]?.get("conversation") as? JsonObject ?: return false
-        return conversation.string("conversationId") == room && isSharedGroup(conversation)
+        return conversation.string("conversationId") == room && isSharedGroup(conversation.string("kind"))
     }
 
     private val collaborationApi get() = CollabApi(profile,::sharedRoom) { path, body, key ->
@@ -730,7 +730,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     private fun pull(room: String, base: JsonObject): JsonObject {
         val conversation = base.getValue("conversation").jsonObject
-        checkResource(conversation, room, isSharedGroup(conversation))
+        checkResource(conversation, room, isSharedGroup(conversation.string("kind")))
         var view = base
         repeat(50) {
             val cursor = view.id("resumeCursor")
@@ -745,8 +745,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     // Rust returns the creator/uploader account on these resources, not the reader.
     // The response envelope and all writes remain bound to the authenticated account.
-    private fun isSharedGroup(conversation: JsonObject): Boolean =
-        conversation.string("kind") == "group" && profile.workspace != null &&
+    private fun isSharedGroup(kind: String?): Boolean =
+        kind == "group" && profile.workspace != null &&
             profile.revision.isNotBlank() && state.appliedRevision == profile.revision
 
     private fun checkResource(resource: JsonObject, room: String, sharedRead: Boolean) {
@@ -761,7 +761,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         if (build.runtime == "rust") {
             require(snap["ok"] == JsonPrimitive(true))
             val conversation = snap.getValue("conversation").jsonObject
-            checkResource(conversation, room, isSharedGroup(conversation))
+            checkResource(conversation, room, isSharedGroup(conversation.string("kind")))
             snap.id("resumeCursor")
         }
         val ids = mutableSetOf<String>()
@@ -806,7 +806,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         require(response["ok"] == JsonPrimitive(true))
         val attachment = response.getValue("attachment").jsonObject
         checkResource(attachment, room, sharedRead)
-        require(attachment.id("attachmentId").matches(Regex("[A-Za-z0-9_:-]+")))
+        require(stableId(attachment.id("attachmentId")))
         return attachment
     }
 
@@ -846,18 +846,18 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         require(state.grant?.attachmentRead == true)
         val resolved = resolveReference(ref)
         require(resolved.files.any { it.id("attachmentId") == attachment && it.string("mimeType") in imageTypes })
-        return fetchImage(resolved.link.room,attachment,false)
+        return fetchImage(resolved.link.room,attachment,isSharedGroup(resolved.conversationKind))
     }
 
     @Synchronized fun preview(room: String, id: String): ByteArray {
         ensurePasswordReady()
         check(!state.blocked && state.previews.any { it.jsonObject.field("conversationId") == room })
         if (state.grant?.attachmentRead != true) throw HubRejected(403)
-        require(id.matches(Regex("[A-Za-z0-9_:-]+")) && state.messages(room).any { row ->
+        require(stableId(id) && state.messages(room).any { row ->
             (row["attachments"] as? JsonArray).orEmpty().any { (it as? JsonObject)?.string("attachmentId") == id }
         })
         val conversation = state.history[room]?.get("conversation") as? JsonObject
-        val shared = conversation != null && isSharedGroup(conversation)
+        val shared = conversation != null && isSharedGroup(conversation.string("kind"))
         if (conversation != null && build.runtime == "rust") checkResource(conversation, room, shared)
         return fetchImage(room,id,shared)
     }

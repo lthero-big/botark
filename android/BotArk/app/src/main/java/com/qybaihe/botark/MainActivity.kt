@@ -214,8 +214,15 @@ class MainActivity : ComponentActivity() {
         navReducer.reduce(tab, botId, roomId)?.let { navEventState.value = it }
     }
 
-    private fun isMessageIntent(intent: Intent) = intent.action == Intent.ACTION_VIEW &&
-        (intent.data?.scheme == "https" || (intent.data?.scheme == "botark" && intent.data?.host == "c"))
+    private fun isMessageIntent(intent: Intent): Boolean {
+        if (intent.action != Intent.ACTION_VIEW) return false
+        val data = intent.data ?: return false
+        return when (data.scheme?.lowercase()) {
+            "https" -> true
+            "botark" -> data.host == "c"
+            else -> false
+        }
+    }
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
