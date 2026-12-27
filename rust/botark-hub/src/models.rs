@@ -55,6 +55,8 @@ pub struct HubHandshakeInfo {
     pub supported_transports: Vec<String>,
     pub ws_path: String,
     pub server_time_ms: i64,
+    #[serde(default)]
+    pub public_origin: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +616,8 @@ pub struct SecurityAuditEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
     pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -854,6 +858,143 @@ pub struct ExternalTaskLink {
     pub status: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageReference {
+    pub source_hub_id: String,
+    pub source_conversation_id: String,
+    pub source_message_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_attachment_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedReferenceAttachment {
+    pub attachment_id: String,
+    pub name: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniffed_mime_type: Option<String>,
+    pub size_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    pub status: String,
+    pub fetch_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedMessageReferencePreview {
+    pub hub_id: String,
+    pub conversation_id: String,
+    pub conversation_title: String,
+    pub conversation_kind: String,
+    pub message_id: String,
+    pub seq: u64,
+    pub author_id: String,
+    pub author_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_display_name: Option<String>,
+    pub created_at_ms: i64,
+    pub text_preview: String,
+    pub has_more_text: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permalink: Option<String>,
+    pub attachments: Vec<ResolvedReferenceAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ResolvedMessageReferenceItem {
+    Resolved {
+        #[serde(rename = "ref")]
+        reference: MessageReference,
+        #[serde(rename = "reasonCode")]
+        reason_code: String,
+        preview: ResolvedMessageReferencePreview,
+    },
+    Deleted {
+        #[serde(rename = "ref")]
+        reference: MessageReference,
+        #[serde(rename = "reasonCode")]
+        reason_code: String,
+        #[serde(rename = "deletedAtMs")]
+        deleted_at_ms: Option<i64>,
+        #[serde(rename = "textPreview")]
+        text_preview: Option<String>,
+        attachments: Vec<ResolvedReferenceAttachment>,
+    },
+    Unavailable {
+        #[serde(rename = "ref")]
+        reference: MessageReference,
+        #[serde(rename = "reasonCode")]
+        reason_code: String,
+    },
+    CrossHub {
+        #[serde(rename = "ref")]
+        reference: MessageReference,
+        #[serde(rename = "reasonCode")]
+        reason_code: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageContextWindow {
+    pub before_requested: usize,
+    pub after_requested: usize,
+    pub first_seq: Option<u64>,
+    pub last_seq: Option<u64>,
+    pub has_before: bool,
+    pub has_after: bool,
+    pub before_cursor: Option<String>,
+    pub after_cursor: Option<String>,
+    pub latest_visible_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageContextResponse {
+    pub ok: bool,
+    pub hub_id: String,
+    pub conversation_id: String,
+    pub conversation_title: String,
+    pub conversation_kind: String,
+    pub target_message_id: String,
+    pub target_seq: u64,
+    pub target_deleted: bool,
+    pub messages: Vec<HubMessage>,
+    pub window: MessageContextWindow,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationMessagesPagination {
+    pub limit: usize,
+    pub first_seq: Option<u64>,
+    pub last_seq: Option<u64>,
+    pub has_before: bool,
+    pub has_after: bool,
+    pub before_cursor: Option<String>,
+    pub after_cursor: Option<String>,
+    pub latest_visible_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationMessagesPageResponse {
+    pub ok: bool,
+    pub hub_id: String,
+    pub conversation_id: String,
+    pub messages: Vec<HubMessage>,
+    pub pagination: ConversationMessagesPagination,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubMessageRecord {
@@ -894,6 +1035,8 @@ pub struct HubMessageRecord {
     pub external_ref: Option<ExternalTaskLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<HubAttachmentSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<MessageReference>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -934,6 +1077,8 @@ pub struct HubMessage {
     pub external_ref: Option<ExternalTaskLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<HubAttachmentSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<MessageReference>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
