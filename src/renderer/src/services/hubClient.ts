@@ -15,6 +15,7 @@ import {
 import type {
   CancelCollabRunRequest,
   CancelCollabRunResponse,
+  CollabMediaDeliveryStatus,
   CollabThreadMemory,
   ConversationSurface,
   ConversationSurfaceFilter,
@@ -23,6 +24,7 @@ import type {
   FriendCollabRun,
   FriendCollabThread,
   FriendCollabThreadStatus,
+  FriendDmExchangeRecord,
   GetCollabThreadDetailResponse,
   ListCollabRunsResponse,
   ListCollabThreadsResponse,
@@ -2304,6 +2306,8 @@ export async function createHubDelegation(
     readonly sourceConversationId: string
     readonly targetRoute: BotRouteTuple
     readonly instruction: string
+    readonly authorizedAttachmentIds?: readonly string[]
+    readonly authorizedArtifactIds?: readonly string[]
     readonly idempotencyKey?: string
     readonly requestId?: string
     readonly correlationId?: string
@@ -2323,6 +2327,10 @@ export async function createHubDelegation(
   droppedExcerptCount?: number
   redactedSecretCount?: number
   auditId?: string
+  forwardedAttachmentCount?: number
+  outputArtifactCount?: number
+  mediaDeliveryStatus?: CollabMediaDeliveryStatus
+  unsupportedMediaReason?: string
 }> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('delg')
   return requestAuthedJson(auth, `${auth.endpointUrl}/api/hub/v1/delegations`, {
@@ -2910,6 +2918,20 @@ export interface HubConnectorRunResult {
   readonly collabRunId?: string
   readonly topicKey?: string
   readonly turnIndex?: number
+  readonly autonomousFriendCollaboration?: {
+    readonly batchId?: string
+    readonly triggerMode?: string
+    readonly compactSummaryLine?: string
+    readonly collabThreadId?: string
+    readonly collabRunId?: string
+    readonly topicKey?: string
+    readonly turnIndex?: number
+    readonly deduplicated?: boolean
+    readonly forwardedAttachmentCount?: number
+    readonly outputArtifactCount?: number
+    readonly mediaDeliveryStatus?: CollabMediaDeliveryStatus
+    readonly friendDmExchanges?: readonly FriendDmExchangeRecord[]
+  }
 }
 
 export interface HubConnectorCatalogItem {

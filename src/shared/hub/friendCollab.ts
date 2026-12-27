@@ -281,16 +281,27 @@ export interface FriendCollabRun {
 }
 
 /**
- * Single-turn friend DM exchange summary aligned with Rust `FriendDmExchangeRecord`
- * (`rhea-731-multimodal-collab-contract/v1` §6.2). All multimodal fields are optional.
+ * Single-turn friend DM exchange summary aligned 1:1 with Rust `FriendDmExchangeRecord`
+ * (`rust/botark-hub/src/delegation.rs:235-272`, `rhea-731-multimodal-collab-contract/v1` §6.2).
+ * All multimodal fields are optional for backward compatibility.
  */
 export interface FriendDmExchangeRecord {
+  taskId?: string
   runId?: string
+  collabRunId?: string
   collabThreadId?: string
+  friendDmConversationId?: string
+  topicKey?: string
+  turnIndex?: number
+  deduplicated?: boolean
+  outboundMessageId?: string
+  inboundMessageId?: string
   targetRoute: BotRouteTuple
+  targetRouteKey?: string
   targetDisplayName: string
   targetAccountAlias?: string
   status: string
+  statusCode?: number
   rawResponse?: string
   errorCode?: string
   errorMessage?: string

@@ -22,8 +22,18 @@ import {
   ActiveCollabRunsStrip,
   FriendCollabRunCard
 } from '@/components/hub-client/FriendCollabUI'
+import {
+  clearHubComposerDraftsForTests,
+  setHubComposerDraft
+} from '@/components/hub-client/hubAttachmentDraft'
+import {
+  clearLunaChatDraftsForTests,
+  clearLunaReadingPositionsForTests,
+  LunaChatPane
+} from '@/components/hub-client/LunaChatPane'
 import { clearCollapsibleStateForTests } from '@/components/ui/CollapsibleSection'
 import { LiveRunsOverviewPanel } from '@/components/workspace/LiveRunsOverviewPanel'
+import { parseCollaborationProtocolMessage } from '@/lib/hubMessageParser'
 import {
   createEmptyScopedHubData,
   makeHubScopeKey,
@@ -43,6 +53,7 @@ import {
   RHEA734_ROUTE_GEMINI_A,
   RHEA734_ROUTE_GEMINI_B,
   RHEA734_ROUTE_MUSE_RELAY,
+  RHEA734_ROUTE_QWEN_B,
   SYNTHETIC_MEDIA_REFS,
   SYNTHETIC_RUN_SCENARIOS,
   SYNTHETIC_SELECTOR_CANDIDATES
@@ -54,6 +65,15 @@ vi.mock('@/components/ui/GrokBotMark', async (importOriginal) => ({
 }))
 
 let roots: Array<{ root: Root; container: ReturnType<typeof testDoc.createElement> }> = []
+
+function invokeReactProp(node: unknown, propName: string, ...args: unknown[]) {
+  const rec = node as Record<string, unknown>
+  const propsKey = Object.keys(rec).find((k) => k.startsWith('__reactProps$'))
+  if (!propsKey) throw new Error(`No __reactProps$ found on node for ${propName}`)
+  const fn = (rec[propsKey] as Record<string, unknown>)[propName]
+  if (typeof fn !== 'function') throw new Error(`Prop ${propName} is not a function`)
+  return (fn as (...a: unknown[]) => unknown)(...args)
+}
 
 function mount(el: ReturnType<typeof createElement>) {
   const container = testDoc.createElement('div')
@@ -126,6 +146,9 @@ function seedHubScopeWithRuns(collabRuns: FriendCollabRun[]) {
 describe('RHEA-734 Stage 3 Mock UI & Contract Parity (rhea-731-multimodal-collab-contract/v1)', () => {
   beforeEach(() => {
     clearCollapsibleStateForTests()
+    clearHubComposerDraftsForTests()
+    clearLunaChatDraftsForTests()
+    clearLunaReadingPositionsForTests()
   })
 
   afterEach(() => {
@@ -763,6 +786,379 @@ describe('RHEA-734 Stage 3 Mock UI & Contract Parity (rhea-731-multimodal-collab
         `live-run-collab-media-badge-${relayActiveRun.runId}`
       )!
       expect(relayBadge.textContent).toContain('含 1 个附件 · 受控按需读取')
+    })
+  })
+
+  describe('5. LunaChatPane real wiring (authenticated artifact fetch, CollabAttachmentSelector & parser)', () => {
+    it('parses RHEA-735 multimodal collaboration metadata safely in hubMessageParser', () => {
+      const parsed = parseCollaborationProtocolMessage('已向 Gemini B 咨询图片。', {
+        kind: 'delegation_result',
+        targetDisplayName: 'Gemini B',
+        status: 'completed',
+        forwardedAttachmentCount: 2,
+        outputArtifactCount: 1,
+        mediaDeliveryStatus: 'forwarded'
+      })
+      expect(parsed).toMatchObject({
+        forwardedAttachmentCount: 2,
+        outputArtifactCount: 1,
+        mediaDeliveryStatus: 'forwarded'
+      })
+
+      const invalidStatus = parseCollaborationProtocolMessage('已拒绝。', {
+        kind: 'delegation_result',
+        targetDisplayName: 'Qwen B',
+        status: 'failed',
+        mediaDeliveryStatus: 'unknown_bogus_status',
+        unsupportedMediaReason: '不支持 PDF'
+      })
+      expect(invalidStatus?.mediaDeliveryStatus).toBeUndefined()
+      expect(invalidStatus?.unsupportedMediaReason).toBe('不支持 PDF')
+    })
+
+    it('wires authenticated fetchHubAttachmentBlob (Authorization header, zero query token) into FriendCollabRunCard inside LunaChatPane', async () => {
+      const artifactRun = SYNTHETIC_RUN_SCENARIOS.localRelayScopedReadWithArtifact
+      const scopeKey = makeHubScopeKey(RHEA734_HUB_ID, RHEA734_ACCOUNT_ID)
+      seedHubScopeWithRuns([
+        SYNTHETIC_RUN_SCENARIOS.activeInFlightWithAttachments,
+        artifactRun
+      ])
+      useHubConnectionStore.setState((state) => ({
+        scopedData: {
+          ...state.scopedData,
+          [scopeKey]: {
+            ...state.scopedData[scopeKey]!,
+            activeConversationId: RHEA734_CONV_DM,
+            previews: [
+              {
+                conversationId: RHEA734_CONV_DM,
+                kind: 'dm',
+                surface: 'inbox',
+                title: 'Gemini A',
+                primaryBotRoute: RHEA734_ROUTE_GEMINI_A,
+                lastVisibleSeq: 1,
+                lastMessagePreview: '请分析这张图',
+                lastActivityAtMs: 1_766_845_001_500,
+                unreadCount: 0,
+                pinned: false
+              }
+            ],
+            conversationsById: {
+              [RHEA734_CONV_DM]: {
+                tenantId: 'tenant_qa',
+                accountId: RHEA734_ACCOUNT_ID,
+                conversationId: RHEA734_CONV_DM,
+                kind: 'dm',
+                surface: 'inbox',
+                title: 'Gemini A',
+                primaryBotRoute: RHEA734_ROUTE_GEMINI_A,
+                createdBy: 'usr_qa_synthetic',
+                createdAtMs: 1_766_845_000_000,
+                updatedAtMs: 1_766_845_001_500,
+                latestSeq: 1,
+                participants: [
+                  {
+                    participantId: 'usr_qa_synthetic',
+                    kind: 'human',
+                    role: 'owner',
+                    displayName: 'QA Synthetic',
+                    joinedAtMs: 1_766_845_000_000
+                  },
+                  {
+                    participantId: 'bot_gemini_a',
+                    kind: 'bot',
+                    role: 'bot',
+                    displayName: 'Gemini A',
+                    platformId: 'gemini',
+                    accountId: RHEA734_ACCOUNT_ID,
+                    route: RHEA734_ROUTE_GEMINI_A,
+                    joinedAtMs: 1_766_845_000_000
+                  }
+                ]
+              }
+            },
+            messagesByConversationId: {
+              [RHEA734_CONV_DM]: [
+                {
+                  tenantId: 'tenant_qa',
+                  messageId: 'msg_dm_img_1',
+                  conversationId: RHEA734_CONV_DM,
+                  seq: 1,
+                  authorId: 'usr_qa_synthetic',
+                  authorKind: 'human',
+                  authorDeviceId: 'dev_rhea734_mock',
+                  text: '让 Meta Muse 帮我看这张图并回传产物',
+                  version: 1,
+                  status: 'active',
+                  createdAtMs: 1_766_845_000_000,
+                  updatedAtMs: 1_766_845_000_000
+                }
+              ]
+            },
+            bots: [
+              {
+                tenantId: 'tenant_qa',
+                route: RHEA734_ROUTE_GEMINI_A,
+                routeKey: `${RHEA734_HUB_ID}::gemini::${RHEA734_ACCOUNT_ID}::bot_gemini_a`,
+                displayName: 'Gemini A',
+                providerId: 'gemini',
+                accountAlias: 'QA',
+                disambiguationLabel: 'Gemini A · QA',
+                collaborationMode: 'shared_workspace',
+                enabled: true,
+                locality: 'cloud_bot',
+                onlineStatus: 'online',
+                capabilities: ['analysis'],
+                acceptsDelegation: true
+              },
+              {
+                tenantId: 'tenant_qa',
+                route: RHEA734_ROUTE_QWEN_B,
+                routeKey: `${RHEA734_HUB_ID}::qwen::${RHEA734_ACCOUNT_ID}::bot_qwen_b`,
+                displayName: 'Qwen B',
+                providerId: 'qwen',
+                accountAlias: 'QA',
+                disambiguationLabel: 'Qwen B · QA',
+                collaborationMode: 'shared_workspace',
+                enabled: true,
+                locality: 'cloud_bot',
+                onlineStatus: 'online',
+                capabilities: ['analysis'],
+                acceptsDelegation: true
+              }
+            ]
+          }
+        }
+      }))
+
+      const fakeObjectUrl = 'blob:http://127.0.0.1/luna-pane-artifact-preview'
+      vi.spyOn(URL, 'createObjectURL').mockReturnValue(fakeObjectUrl)
+      vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(new Blob(['synthetic-png'], { type: 'image/png' }), {
+          status: 200,
+          headers: { 'content-type': 'image/png' }
+        })
+      )
+
+      const { container } = mount(createElement(LunaChatPane, { viewport: 'mobile' }))
+
+      // ActiveCollabRunsStrip inside LunaChatPane shows honest forwarded count
+      const stripBadge = findByTestId(
+        container,
+        `active-collab-media-badge-${SYNTHETIC_RUN_SCENARIOS.activeInFlightWithAttachments.runId}`
+      )!
+      expect(stripBadge.textContent).toContain('含 2 个附件 · 已直传')
+
+      // Expand the terminal FriendCollabRunCard and click authenticated artifact preview
+      const cardToggle = findByTestId(
+        container,
+        `collab-run-card-toggle-${artifactRun.runId}`
+      )!
+      act(() => clickNode(cardToggle))
+
+      const previewBtn = findByTestId(
+        container,
+        'collab-run-card-media-artifact-preview-art_aaaa1111aaaa1111'
+      )!
+      await act(async () => {
+        clickNode(previewBtn)
+      })
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+      const [fetchedUrl, fetchedInit] = fetchSpy.mock.calls[0]!
+      expect(String(fetchedUrl)).toContain(
+        `/api/hub/v1/conversations/${encodeURIComponent(RHEA734_CONV_DM)}/attachments/att_aaaa1111aaaa1111?download=1`
+      )
+      // Security redline: NEVER leak token in URL query string; MUST pass via Authorization header
+      expect(String(fetchedUrl)).not.toContain('token=')
+      expect(String(fetchedUrl)).not.toContain('tok_synthetic_rhea734')
+      expect((fetchedInit?.headers as Record<string, string>)?.Authorization).toBe(
+        'Bearer tok_synthetic_rhea734'
+      )
+    })
+
+    it('wires CollabAttachmentSelector in LunaChatPane composer and forwards explicit authorizedAttachmentIds subset on send', async () => {
+      const scopeKey = makeHubScopeKey(RHEA734_HUB_ID, RHEA734_ACCOUNT_ID)
+      seedHubScopeWithRuns([])
+      const sendMessageSpy = vi.fn().mockResolvedValue({ ok: true })
+      useHubConnectionStore.setState((state) => ({
+        sendMessage: sendMessageSpy,
+        scopedData: {
+          ...state.scopedData,
+          [scopeKey]: {
+            ...state.scopedData[scopeKey]!,
+            activeConversationId: RHEA734_CONV_DM,
+            previews: [
+              {
+                conversationId: RHEA734_CONV_DM,
+                kind: 'dm',
+                surface: 'inbox',
+                title: 'Gemini A',
+                primaryBotRoute: RHEA734_ROUTE_GEMINI_A,
+                lastVisibleSeq: 1,
+                lastMessagePreview: 'ready',
+                lastActivityAtMs: 1_766_845_001_500,
+                unreadCount: 0,
+                pinned: false
+              }
+            ],
+            conversationsById: {
+              [RHEA734_CONV_DM]: {
+                tenantId: 'tenant_qa',
+                accountId: RHEA734_ACCOUNT_ID,
+                conversationId: RHEA734_CONV_DM,
+                kind: 'dm',
+                surface: 'inbox',
+                title: 'Gemini A',
+                primaryBotRoute: RHEA734_ROUTE_GEMINI_A,
+                createdBy: 'usr_qa_synthetic',
+                createdAtMs: 1_766_845_000_000,
+                updatedAtMs: 1_766_845_001_500,
+                latestSeq: 1,
+                participants: [
+                  {
+                    participantId: 'usr_qa_synthetic',
+                    kind: 'human',
+                    role: 'owner',
+                    displayName: 'QA Synthetic',
+                    joinedAtMs: 1_766_845_000_000
+                  },
+                  {
+                    participantId: 'bot_gemini_a',
+                    kind: 'bot',
+                    role: 'bot',
+                    displayName: 'Gemini A',
+                    platformId: 'gemini',
+                    accountId: RHEA734_ACCOUNT_ID,
+                    route: RHEA734_ROUTE_GEMINI_A,
+                    joinedAtMs: 1_766_845_000_000
+                  }
+                ]
+              }
+            },
+            messagesByConversationId: { [RHEA734_CONV_DM]: [] },
+            bots: [
+              {
+                tenantId: 'tenant_qa',
+                route: RHEA734_ROUTE_GEMINI_A,
+                routeKey: `${RHEA734_HUB_ID}::gemini::${RHEA734_ACCOUNT_ID}::bot_gemini_a`,
+                displayName: 'Gemini A',
+                providerId: 'gemini',
+                accountAlias: 'QA',
+                disambiguationLabel: 'Gemini A · QA',
+                collaborationMode: 'shared_workspace',
+                enabled: true,
+                locality: 'cloud_bot',
+                onlineStatus: 'online',
+                capabilities: ['analysis'],
+                acceptsDelegation: true
+              },
+              {
+                tenantId: 'tenant_qa',
+                route: RHEA734_ROUTE_QWEN_B,
+                routeKey: `${RHEA734_HUB_ID}::qwen::${RHEA734_ACCOUNT_ID}::bot_qwen_b`,
+                displayName: 'Qwen B',
+                providerId: 'qwen',
+                accountAlias: 'QA',
+                disambiguationLabel: 'Qwen B · QA',
+                collaborationMode: 'shared_workspace',
+                enabled: true,
+                locality: 'cloud_bot',
+                onlineStatus: 'online',
+                capabilities: ['analysis'],
+                acceptsDelegation: true
+              }
+            ]
+          }
+        }
+      }))
+
+      // Seed composer draft with 2 ready attachments (PNG + PDF) for this conversation scope
+      const draftKey = `${RHEA734_HUB_ID}::${RHEA734_ACCOUNT_ID}::${RHEA734_CONV_DM}`
+      setHubComposerDraft(draftKey, {
+        text: '请只把第一张图转给好友分析',
+        attachments: [
+          {
+            localId: 'draft_png',
+            idempotencyKey: 'idem_png',
+            name: 'bicolor-red-blue-64x32.png',
+            mimeType: 'image/png',
+            sizeBytes: 112,
+            width: 64,
+            height: 32,
+            status: 'ready',
+            uploaded: {
+              attachmentId: 'att_1111111111111111',
+              tenantId: 'tenant_qa',
+              accountId: RHEA734_ACCOUNT_ID,
+              conversationId: RHEA734_CONV_DM,
+              parentMessageId: '',
+              name: 'bicolor-red-blue-64x32.png',
+              mimeType: 'image/png',
+              sniffedMimeType: 'image/png',
+              sizeBytes: 112,
+              sha256: SYNTHETIC_MEDIA_REFS.bicolorPng.sha256,
+              status: 'staged',
+              createdAtMs: 1_766_845_000_000,
+              createdBy: 'usr_qa_synthetic'
+            }
+          },
+          {
+            localId: 'draft_pdf',
+            idempotencyKey: 'idem_pdf',
+            name: 'synthetic-doc-rhea-731.pdf',
+            mimeType: 'application/pdf',
+            sizeBytes: 726,
+            status: 'ready',
+            uploaded: {
+              attachmentId: 'att_3333333333333333',
+              tenantId: 'tenant_qa',
+              accountId: RHEA734_ACCOUNT_ID,
+              conversationId: RHEA734_CONV_DM,
+              parentMessageId: '',
+              name: 'synthetic-doc-rhea-731.pdf',
+              mimeType: 'application/pdf',
+              sniffedMimeType: 'application/pdf',
+              sizeBytes: 726,
+              sha256: SYNTHETIC_MEDIA_REFS.syntheticPdf.sha256,
+              status: 'staged',
+              createdAtMs: 1_766_845_000_000,
+              createdBy: 'usr_qa_synthetic'
+            }
+          }
+        ]
+      })
+
+      const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+
+      const toggleBtn = findByTestId(container, 'composer-collab-att-toggle')!
+      expect(toggleBtn.textContent).toContain('本轮协作附件授权：已选 2/2')
+      act(() => clickNode(toggleBtn))
+
+      // Uncheck the PDF attachment so only PNG is authorized for collaboration
+      const pdfItem = findByTestId(
+        container,
+        'collab-selector-item-att_3333333333333333'
+      )!
+      act(() => clickNode(pdfItem))
+      expect(toggleBtn.textContent).toContain('本轮协作附件授权：已选 1/2')
+
+      // Submit the draft -> message carries both attachments, while authorizedAttachmentIds carries only the explicitly authorized PNG
+      const form = findByTestId(container, 'chat-composer-form')!
+      await act(async () => {
+        invokeReactProp(form, 'onSubmit', { preventDefault: vi.fn() })
+        await new Promise((r) => setTimeout(r, 10))
+      })
+
+      expect(sendMessageSpy).toHaveBeenCalledTimes(1)
+      expect(sendMessageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          conversationId: RHEA734_CONV_DM,
+          attachmentIds: ['att_1111111111111111', 'att_3333333333333333'],
+          authorizedAttachmentIds: ['att_1111111111111111']
+        })
+      )
     })
   })
 })
