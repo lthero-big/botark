@@ -14,7 +14,6 @@ import {
 } from 'react'
 import {
   AlertCircle,
-  ArrowDown,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -22,27 +21,22 @@ import {
   ChevronRight,
   ChevronUp,
   Copy,
-  CornerUpLeft,
-  Edit3,
   ExternalLink,
   Eye,
   FileText,
   Globe,
   History,
-  Info,
   Layers,
   Loader2,
   Maximize2,
   Minimize2,
   MonitorOff,
-  MoreHorizontal,
   Paperclip,
   RefreshCw,
   RotateCcw,
   Search,
   Send,
   Square,
-  Trash2,
   Users,
   WifiOff,
   X
@@ -68,6 +62,16 @@ import type { BotContextInspection } from '@/components/hub/types'
 import { MarkdownText } from '@/components/chat/MarkdownText'
 import { usePromptSlashMenu } from '@/components/chat/PromptSlashMenu'
 import { TranscriptExportMenu } from '@/components/chat/TranscriptExportMenu'
+import {
+  MessageActionBar,
+  MessageContextMenu,
+  MessageDetailModal,
+  ScrollToBottomBar,
+  UnifiedMessageBubbleFrame,
+  UnifiedQuoteBlock,
+  type MessageActionCapabilities,
+  type MessageDetailPayload
+} from '@/components/chat/unified'
 import { formatSafeGroupDisambiguationTag } from '@/components/rich/BotIdentityHeader'
 import { LongMessageInlineView } from '@/components/rich/LongMessageInlineView'
 import { RichMessageCard } from '@/components/rich/RichMessageCard'
@@ -78,6 +82,7 @@ import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { IconButton } from '@/components/ui/IconButton'
 import { resolveDiscoverableFriends } from '@/lib/botFriendNetwork'
 import { cn } from '@/lib/cn'
+import { useDesktopLocale } from '@/lib/desktopCopy'
 import {
   resolveLiveBotDisplayName,
   resolveLiveConversationTitle
@@ -90,7 +95,10 @@ import {
   type HubCollaborationEventData,
   type HubRichActionReceipt
 } from '@/lib/hubMessageParser'
-import { resolveLongMessageAlignment } from '@/lib/longMessageReading'
+import {
+  resolveLongMessageAlignment,
+  resolveLongMessageDisplayState
+} from '@/lib/longMessageReading'
 import { getOfficialHttpsUrl, isKnownPlatformId } from '@/lib/platformCapabilities'
 import { platformIcon } from '@/lib/platformIcons'
 import { shortcutLabel } from '@/lib/shortcuts'
@@ -108,7 +116,10 @@ import {
   useHubConnectionStore,
   type ActiveHubBotRun
 } from '@/store/hubConnectionStore'
-import { useReadingPrefsStore } from '@/store/readingPrefsStore'
+import {
+  readingMessageKey,
+  useReadingPrefsStore
+} from '@/store/readingPrefsStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import {
   getLocalHubConversationRenamedTitle,
@@ -224,14 +235,6 @@ function formatTime(ms: number): string {
   return `${hh}:${mm}`
 }
 
-function formatFullDateTime(ms: number): string {
-  const d = new Date(ms)
-  const yyyy = d.getFullYear()
-  const mo = String(d.getMonth() + 1).padStart(2, '0')
-  const dd = String(d.getDate()).padStart(2, '0')
-  return `${yyyy}-${mo}-${dd} ${formatTime(ms)}`
-}
-
 function collabStatusLabel(status: HubCollaborationEventData['status']): string {
   switch (status) {
     case 'running':
@@ -305,6 +308,7 @@ export function LunaChatPane({
   onToggleInspector,
   onBackMobile
 }: LunaChatPaneProps) {
+  useDesktopLocale()
   const profile = useHubConnectionStore((s) => s.getActiveProfile())
   const session = useHubConnectionStore((s) => s.getActiveSession())
   const scoped = useHubConnectionStore((s) => s.getActiveScopedData())
@@ -331,8 +335,11 @@ export function LunaChatPane({
   const retryFriendCollabRun = useHubConnectionStore((s) => s.retryFriendCollabRun)
   const setConversationCollabTopic = useHubConnectionStore((s) => s.setConversationCollabTopic)
   const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
-  const longMessageAlignment = useReadingPrefsStore((s) =>
-    resolveLongMessageAlignment(s.global.longMessageAlignment)
+  const globalReadingPrefs = useReadingPrefsStore((s) => s.global)
+  const readingMessageOverrides = useReadingPrefsStore((s) => s.messageOverrides)
+  const setReadingMessageOverride = useReadingPrefsStore((s) => s.setMessageOverride)
+  const longMessageAlignment = resolveLongMessageAlignment(
+    globalReadingPrefs.longMessageAlignment
   )
   const hubConvPrefsVersion = useHubConversationPrefsVersion()
   const hubAppearanceVersion = useHubBotAppearanceVersion()
@@ -2584,6 +2591,21 @@ export function LunaChatPane({
                 const isHighlightedLongTarget =
                   highlightedMsgId === msg.messageId || searchMatchSet.has(msg.messageId)
 
+                const longDisplayState = resolveLongMessageDisplayState({
+                  text: parsed.markdown,
+                  globalPrefs: globalReadingPrefs,
+                  messageOverride: readingMessageOverrides[readingMessageKey(activeConvId, msg.messageId)]
+                })
+                const longActionCapabilities: MessageActionCapabilities = {
+                  canCopy: parsed.markdown.trim().length > 0,
+                  canQuote: canWriteMessages,
+                  canEdit: isOwn && canWriteMessages && msg.status === 'active',
+                  canDelete: isOwn && canWriteMessages && msg.status === 'active',
+                  deleteLabel: '撤回消息',
+                  canOpenCanvas: true,
+                  canInspect: true
+                }
+
                 return (
                   <div
                     key={msg.messageId}
@@ -2595,7 +2617,7 @@ export function LunaChatPane({
                     onPointerUp={clearLongPressTimer}
                     onPointerCancel={clearLongPressTimer}
                     className={cn(
-                      'flex w-full items-start gap-2.5 rounded-2xl transition-colors motion-reduce:transition-none',
+                      'group flex w-full items-start gap-2.5 rounded-2xl transition-colors motion-reduce:transition-none',
                       isOwn
                         ? cn(
                             'ml-auto justify-end',
@@ -2639,8 +2661,19 @@ export function LunaChatPane({
                         botIdentity={identity}
                         conversationKind={convKind}
                         viewport={viewport}
+                        readingDisplayState={longDisplayState}
+                        syncGlobalReadingPrefs
+                        showInlineToc={globalReadingPrefs.showInlineToc}
+                        onToggleExpand={(nextExpanded) =>
+                          setReadingMessageOverride(
+                            activeConvId,
+                            msg.messageId,
+                            nextExpanded ? 'expanded' : 'collapsed'
+                          )
+                        }
                         externalAttachments={parsed.externalAttachments}
                         initialSearchQuery={searchQuery || undefined}
+                        hideFooterActions
                         onInspectRoute={onToggleInspector}
                         onCopy={(text) => handleCopy(msg.messageId, text)}
                         onQuote={(snippet) =>
@@ -2651,6 +2684,23 @@ export function LunaChatPane({
                         onContentWidthChange={(nextWidth) =>
                           handleLongContentWidthChange(msg.messageId, nextWidth)
                         }
+                      />
+                      <MessageActionBar
+                        messageId={msg.messageId}
+                        mine={isOwn}
+                        timestampLabel={formatTime(msg.createdAtMs)}
+                        timestampIso={new Date(msg.createdAtMs).toISOString()}
+                        edited={msg.version > 1}
+                        copied={copiedId === msg.messageId}
+                        capabilities={longActionCapabilities}
+                        onQuote={() =>
+                          setReplyTarget({
+                            messageId: msg.messageId,
+                            preview: parsed.markdown.slice(0, 72)
+                          })
+                        }
+                        onCopy={() => handleCopy(msg.messageId, parsed.markdown)}
+                        onOpenMoreMenu={(x, y) => openMessageContextMenu(contextPayload, x, y)}
                       />
                       <ParallelDelegationInlineSlot
                         conversationId={activeConvId}
@@ -2743,34 +2793,22 @@ export function LunaChatPane({
                       </div>
                     )}
 
-                    <div
-                      data-testid={isOwn ? 'msg-bubble-user' : 'msg-bubble-bot'}
+                    <UnifiedMessageBubbleFrame
+                      mine={isOwn}
+                      fontSize={globalReadingPrefs.fontSize}
                       onContextMenu={(e) => handleBubbleContextMenu(e, contextPayload)}
                       onPointerDown={(e) => handleBubblePointerDown(e, contextPayload)}
                       onPointerMove={handleBubblePointerMove}
                       onPointerUp={clearLongPressTimer}
                       onPointerCancel={clearLongPressTimer}
-                      className={cn(
-                        'max-w-[85%] rounded-2xl px-3.5 py-2.5 text-[13.5px] leading-relaxed shadow-soft sm:max-w-[74%]',
-                        isOwn
-                          ? 'rounded-tr-sm border border-line/60 bg-[#f2f3f5] text-ink dark:border-white/10 dark:bg-[#2a2d35]'
-                          : 'rounded-tl-sm border border-line bg-surface text-ink'
-                      )}
                     >
                       {quotedMsg && (
-                        <button
-                          type="button"
-                          data-testid={`msg-quote-jump-${msg.messageId}`}
-                          onClick={() => handleJumpToMessage(quotedMsg.messageId)}
-                          className={cn(
-                            'mb-2 block w-full rounded-lg px-2.5 py-1 text-left text-[11.5px] transition-colors hover:opacity-85',
-                            isOwn
-                              ? 'bg-black/[0.05] text-ink-secondary dark:bg-white/[0.08]'
-                              : 'bg-sunken text-ink-secondary'
-                          )}
-                        >
-                          引用：{quotedMsg.text.slice(0, 72)}
-                        </button>
+                        <UnifiedQuoteBlock
+                          preview={quotedMsg.text.slice(0, 72)}
+                          mine={isOwn}
+                          testId={`msg-quote-jump-${msg.messageId}`}
+                          onJump={() => handleJumpToMessage(quotedMsg.messageId)}
+                        />
                       )}
                       {msg.text.trim().length > 0 &&
                         (isBotMessage ? (
@@ -2785,58 +2823,30 @@ export function LunaChatPane({
                           attachments={msg.attachments}
                         />
                       )}
-                    </div>
+                    </UnifiedMessageBubbleFrame>
 
-                    {/* Item 5: Desktop hover / keyboard focus-within restrained timestamp + lightweight actions */}
-                    <div
-                      data-testid={`msg-hover-bar-${msg.messageId}`}
-                      className="flex items-center gap-1 px-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 motion-reduce:transition-none"
-                    >
-                      <span
-                        data-testid="msg-timestamp"
-                        className="pr-1 text-[10.5px] tabular-nums text-ink-faint"
-                      >
-                        {formatTime(msg.createdAtMs)}
-                        {msg.version > 1 ? ' · 已编辑' : ''}
-                      </span>
-                      {canWriteMessages && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setReplyTarget({ messageId: msg.messageId, preview: msg.text.slice(0, 72) })
-                          }
-                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
-                        >
-                          <CornerUpLeft className="size-3" aria-hidden />
-                          引用
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleCopy(msg.messageId, msg.text)}
-                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
-                      >
-                        {copiedId === msg.messageId ? (
-                          <Check className="size-3 text-ink" aria-hidden />
-                        ) : (
-                          <Copy className="size-3" aria-hidden />
-                        )}
-                        {copiedId === msg.messageId ? '已复制' : '复制'}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="更多消息操作"
-                        data-testid={`msg-more-btn-${msg.messageId}`}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          const rect = e.currentTarget.getBoundingClientRect()
-                          openMessageContextMenu(contextPayload, rect.left, rect.bottom + 4)
-                        }}
-                        className="inline-flex items-center rounded p-1 text-ink-muted hover:bg-hover hover:text-ink"
-                      >
-                        <MoreHorizontal className="size-3.5" aria-hidden />
-                      </button>
-                    </div>
+                    {/* Canonical hover / keyboard focus-within restrained timestamp + lightweight actions */}
+                    <MessageActionBar
+                      messageId={msg.messageId}
+                      mine={isOwn}
+                      timestampLabel={formatTime(msg.createdAtMs)}
+                      timestampIso={new Date(msg.createdAtMs).toISOString()}
+                      edited={msg.version > 1}
+                      copied={copiedId === msg.messageId}
+                      capabilities={{
+                        canCopy: msg.text.trim().length > 0,
+                        canQuote: canWriteMessages,
+                        canEdit: isOwn && canWriteMessages && msg.status === 'active',
+                        canDelete: isOwn && canWriteMessages && msg.status === 'active',
+                        deleteLabel: '撤回消息',
+                        canInspect: true
+                      }}
+                      onQuote={() =>
+                        setReplyTarget({ messageId: msg.messageId, preview: msg.text.slice(0, 72) })
+                      }
+                      onCopy={() => handleCopy(msg.messageId, msg.text)}
+                      onOpenMoreMenu={(x, y) => openMessageContextMenu(contextPayload, x, y)}
+                    />
 
                     <ParallelDelegationInlineSlot
                       conversationId={activeConvId}
@@ -2928,44 +2938,14 @@ export function LunaChatPane({
           )}
         </div>
 
-        {/* Item 4: Restrained Floating Jump Controls (Return to Origin after Quote Jump + Direct Jump-to-Present) */}
-        <div className="pointer-events-none absolute right-4 bottom-3 z-20 flex items-center gap-2">
-          {returnOriginScrollTop !== null && (
-            <button
-              type="button"
-              data-testid="return-origin-scroll-btn"
-              onClick={handleReturnToOriginScroll}
-              className="pointer-events-auto press inline-flex h-9 items-center gap-1.5 rounded-full border border-line-strong bg-main/95 px-3 text-[12px] font-medium text-ink shadow-float backdrop-blur-sm transition-colors hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-500 motion-reduce:transition-none"
-            >
-              <CornerUpLeft className="size-3.5 text-ink-secondary" aria-hidden />
-              <span>返回原位置</span>
-            </button>
-          )}
-          {!isAtBottom && (
-            <button
-              type="button"
-              data-testid="scroll-to-bottom-btn"
-              aria-label={
-                unreadWhileScrolledUp > 0
-                  ? `返回底部（${unreadWhileScrolledUp} 条新消息）`
-                  : '返回底部'
-              }
-              onClick={() => scrollTimelineToBottom(false)}
-              className="pointer-events-auto press inline-flex h-9 items-center gap-1.5 rounded-full border border-line-strong bg-main/95 px-3 text-[12px] font-medium text-ink shadow-float backdrop-blur-sm transition-colors hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-500 motion-reduce:transition-none"
-            >
-              <ArrowDown className="size-3.5 text-ink-secondary" aria-hidden />
-              <span>返回底部</span>
-              {unreadWhileScrolledUp > 0 && (
-                <span
-                  data-testid="scroll-to-bottom-unread"
-                  className="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent-600 px-1.5 text-[10.5px] font-semibold text-white tabular-nums"
-                >
-                  {unreadWhileScrolledUp > 99 ? '99+' : unreadWhileScrolledUp}
-                </span>
-              )}
-            </button>
-          )}
-        </div>
+        {/* Item 4: Shared Floating Jump Controls (Return to Origin after Quote Jump + Direct Jump-to-Present) */}
+        <ScrollToBottomBar
+          showScrollToBottom={!isAtBottom}
+          unreadCount={unreadWhileScrolledUp}
+          onScrollToBottom={() => scrollTimelineToBottom(false)}
+          showReturnToOrigin={returnOriginScrollTop !== null}
+          onReturnToOrigin={handleReturnToOriginScroll}
+        />
       </div>
 
       {/* Composer: Group @ mention popover + auto-growing multiline textarea + IME-safe Enter */}
@@ -3416,198 +3396,107 @@ export function LunaChatPane({
         />
       )}
 
-      {/* Item 5: Dedicated Message Context Menu (strictly separated from sidebar list menu & capability-gated) */}
-      {msgContextMenu && (
-        <div
-          role="menu"
-          aria-label="消息操作菜单"
-          data-testid="message-context-menu"
-          onPointerDown={(e) => e.stopPropagation()}
-          style={{ left: msgContextMenu.x, top: msgContextMenu.y }}
-          className="fixed z-50 min-w-[180px] rounded-xl border border-line-strong bg-main p-1 text-[13px] shadow-float"
-        >
-          {msgContextMenu.msg.text.trim().length > 0 && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="msg-ctx-copy"
-              onClick={() => {
-                handleCopy(msgContextMenu.msg.messageId, msgContextMenu.msg.text)
-                setMsgContextMenu(null)
-              }}
-              className="flex min-h-[36px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-            >
-              <Copy className="size-3.5 text-ink-muted" aria-hidden />
-              复制消息
-            </button>
-          )}
-          {canWriteMessages && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="msg-ctx-reply"
-              onClick={() => {
-                setReplyTarget({
-                  messageId: msgContextMenu.msg.messageId,
-                  preview: msgContextMenu.msg.text.slice(0, 72)
-                })
-                setMsgContextMenu(null)
-                textareaRef.current?.focus()
-              }}
-              className="flex min-h-[36px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-            >
-              <CornerUpLeft className="size-3.5 text-ink-muted" aria-hidden />
-              引用回复
-            </button>
-          )}
-          {msgContextMenu.isOwn && canWriteMessages && msgContextMenu.msg.status === 'active' && (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="msg-ctx-edit"
-                onClick={() => {
-                  setEditingMsg({
-                    messageId: msgContextMenu.msg.messageId,
-                    version: msgContextMenu.msg.version
+      {/* Item 5: Canonical Shared Message Context Menu (strictly separated from sidebar list menu & capability-gated) */}
+      <MessageContextMenu
+        open={Boolean(msgContextMenu)}
+        x={msgContextMenu?.x ?? 0}
+        y={msgContextMenu?.y ?? 0}
+        capabilities={{
+          canCopy: Boolean(msgContextMenu?.msg.text.trim().length),
+          canQuote: canWriteMessages,
+          canEdit: Boolean(
+            msgContextMenu?.isOwn && canWriteMessages && msgContextMenu.msg.status === 'active'
+          ),
+          canDelete: Boolean(
+            msgContextMenu?.isOwn && canWriteMessages && msgContextMenu.msg.status === 'active'
+          ),
+          deleteLabel: '撤回消息',
+          canOpenCanvas: Boolean(
+            msgContextMenu?.isBotMessage && msgContextMenu.msg.text.trim().length > 0
+          ),
+          canInspect: Boolean(msgContextMenu)
+        }}
+        onClose={() => setMsgContextMenu(null)}
+        onCopy={() => {
+          if (msgContextMenu) handleCopy(msgContextMenu.msg.messageId, msgContextMenu.msg.text)
+        }}
+        onQuote={() => {
+          if (!msgContextMenu) return
+          setReplyTarget({
+            messageId: msgContextMenu.msg.messageId,
+            preview: msgContextMenu.msg.text.slice(0, 72)
+          })
+          textareaRef.current?.focus()
+        }}
+        onEdit={() => {
+          if (!msgContextMenu) return
+          setEditingMsg({
+            messageId: msgContextMenu.msg.messageId,
+            version: msgContextMenu.msg.version
+          })
+          setDraftState(msgContextMenu.msg.text)
+          textareaRef.current?.focus()
+        }}
+        onDelete={() => {
+          if (!msgContextMenu) return
+          void deleteMessage(activeConvId, msgContextMenu.msg.messageId)
+        }}
+        onOpenCanvas={() => {
+          if (!msgContextMenu) return
+          const titleMatch = /^(?:---[\s\S]*?---\s*)?#+\s+(.+)$/m.exec(msgContextMenu.msg.text)
+          setCanvasDoc({
+            title: titleMatch?.[1]?.replace(/[*`]/g, '').trim() || convTitle,
+            markdown: msgContextMenu.msg.text
+          })
+        }}
+        onInspect={() => {
+          if (!msgContextMenu) return
+          const target = msgContextMenu
+          const resolvedRoute: BotRouteTuple | null = target.isBotMessage
+            ? target.msg.authorRoute ??
+              (primaryBotParticipant?.route && convKind === 'dm'
+                ? primaryBotParticipant.route
+                : {
+                    hubId: profile.hubId ?? 'hub',
+                    providerId: target.resolvedBotPlatform as BotRouteTuple['providerId'],
+                    accountId: target.accountAlias ?? session.accountId,
+                    botId:
+                      (typeof target.msg.metadata?.['botId'] === 'string'
+                        ? target.msg.metadata['botId']
+                        : target.msg.authorId)
                   })
-                  setDraftState(msgContextMenu.msg.text)
-                  setMsgContextMenu(null)
-                  textareaRef.current?.focus()
-                }}
-                className="flex min-h-[36px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-              >
-                <Edit3 className="size-3.5 text-ink-muted" aria-hidden />
-                编辑消息
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="msg-ctx-delete"
-                onClick={() => {
-                  const targetId = msgContextMenu.msg.messageId
-                  setMsgContextMenu(null)
-                  void deleteMessage(activeConvId, targetId)
-                }}
-                className="flex min-h-[36px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-status-error-ink hover:bg-status-error/10"
-              >
-                <Trash2 className="size-3.5" aria-hidden />
-                撤回消息
-              </button>
-            </>
-          )}
-          <div className="my-1 h-px bg-line" role="separator" />
-          <button
-            type="button"
-            role="menuitem"
-            data-testid="msg-ctx-inspect"
-            onClick={() => {
-              const target = msgContextMenu
-              const resolvedRoute: BotRouteTuple | null = target.isBotMessage
-                ? target.msg.authorRoute ??
-                  (primaryBotParticipant?.route && convKind === 'dm'
-                    ? primaryBotParticipant.route
-                    : {
-                        hubId: profile.hubId ?? 'hub',
-                        providerId: target.resolvedBotPlatform as BotRouteTuple['providerId'],
-                        accountId: target.accountAlias ?? session.accountId,
-                        botId:
-                          (typeof target.msg.metadata?.['botId'] === 'string'
-                            ? target.msg.metadata['botId']
-                            : target.msg.authorId)
-                      })
-                : null
-              setInspectedMessage({
-                msg: target.msg,
-                authorLabel: target.authorLabel,
-                isBotMessage: target.isBotMessage,
-                platformId: target.resolvedBotPlatform,
-                accountAlias: target.accountAlias,
-                route: resolvedRoute
-              })
-              setMsgContextMenu(null)
-            }}
-            className="flex min-h-[36px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ink hover:bg-hover"
-          >
-            <Info className="size-3.5 text-ink-muted" aria-hidden />
-            查看详情与四元组
-          </button>
-        </div>
-      )}
+            : null
+          setInspectedMessage({
+            msg: target.msg,
+            authorLabel: target.authorLabel,
+            isBotMessage: target.isBotMessage,
+            platformId: target.resolvedBotPlatform,
+            accountAlias: target.accountAlias,
+            route: resolvedRoute
+          })
+        }}
+      />
 
-      {/* Item 2 & 5: Message Details & 4-Tuple Audit Drawer */}
-      {inspectedMessage && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="消息详情与身份审计"
-          data-testid="message-detail-drawer"
-          className="absolute inset-0 z-40 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[1px]"
-          onClick={() => setInspectedMessage(null)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border border-line-strong bg-main p-4 shadow-float"
-          >
-            <div className="flex items-center justify-between gap-2 border-b border-line pb-2.5">
-              <h3 className="text-[14px] font-semibold text-ink">消息详情与身份审计</h3>
-              <button
-                type="button"
-                aria-label="关闭消息详情"
-                onClick={() => setInspectedMessage(null)}
-                className="grid size-7 place-items-center rounded-full text-ink-muted hover:bg-hover hover:text-ink"
-              >
-                <X className="size-4" aria-hidden />
-              </button>
-            </div>
-            <dl className="mt-3 space-y-2 text-[12px]">
-              <div className="flex justify-between gap-2">
-                <dt className="text-ink-muted">发送方</dt>
-                <dd className="font-medium text-ink">{inspectedMessage.authorLabel}</dd>
-              </div>
-              <div className="flex justify-between gap-2">
-                <dt className="text-ink-muted">消息 ID / Seq</dt>
-                <dd className="font-mono text-ink">
-                  {inspectedMessage.msg.messageId} (#{inspectedMessage.msg.seq})
-                </dd>
-              </div>
-              <div className="flex justify-between gap-2">
-                <dt className="text-ink-muted">版本 / 时间</dt>
-                <dd className="tabular-nums text-ink">
-                  v{inspectedMessage.msg.version} · {formatFullDateTime(inspectedMessage.msg.createdAtMs)}
-                </dd>
-              </div>
-              {inspectedMessage.isBotMessage && (
-                <>
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-ink-muted">真实平台 / 账号</dt>
-                    <dd className="text-ink">
-                      {platformDisplayName(inspectedMessage.platformId)}
-                      {inspectedMessage.accountAlias ? ` · ${inspectedMessage.accountAlias}` : ''}
-                    </dd>
-                  </div>
-                  {inspectedMessage.route && (
-                    <div className="rounded-xl bg-sunken p-2.5">
-                      <span className="block text-[11px] font-medium text-ink-secondary">
-                        身份四元组 (hubId, providerId, accountId, botId)
-                      </span>
-                      <div
-                        data-testid="message-detail-route-tuple"
-                        className="mt-1.5 grid grid-cols-2 gap-1.5 font-mono text-[11px] text-ink"
-                      >
-                        <div>hubId: {inspectedMessage.route.hubId}</div>
-                        <div>providerId: {inspectedMessage.route.providerId}</div>
-                        <div>accountId: {inspectedMessage.route.accountId}</div>
-                        <div>botId: {inspectedMessage.route.botId}</div>
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
-            </dl>
-          </div>
-        </div>
-      )}
+      {/* Item 2 & 5: Canonical Shared Message Details & 4-Tuple Audit Modal */}
+      <MessageDetailModal
+        detail={
+          inspectedMessage
+            ? ({
+                messageId: inspectedMessage.msg.messageId,
+                authorLabel: inspectedMessage.authorLabel,
+                isBotMessage: inspectedMessage.isBotMessage,
+                createdAtMs: inspectedMessage.msg.createdAtMs,
+                seq: inspectedMessage.msg.seq,
+                version: inspectedMessage.msg.version,
+                platformLabel: platformDisplayName(inspectedMessage.platformId),
+                accountAlias: inspectedMessage.accountAlias,
+                sourceLabel: `服务器会话 · ${profile.displayName}`,
+                route: inspectedMessage.route
+              } satisfies MessageDetailPayload)
+            : null
+        }
+        onClose={() => setInspectedMessage(null)}
+      />
 
       {/* Optional Canvas Reader for Long Messages */}
       {canvasDoc && (

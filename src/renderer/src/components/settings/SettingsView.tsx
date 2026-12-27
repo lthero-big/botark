@@ -1,16 +1,30 @@
-import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useMemo, useRef, useState } from 'react'
-import { Activity, ArrowLeft, Cable, CalendarClock, KeyRound, LayoutDashboard, Server, Settings, Users, type LucideIcon } from 'lucide-react'
+import {
+  Activity,
+  ArrowLeft,
+  BookOpen,
+  Blocks,
+  Bot as BotIcon,
+  Server,
+  Shield,
+  Users,
+  Wifi,
+  WifiOff,
+  type LucideIcon
+} from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { MobileSyncSettingsPanel } from '@/components/mobile-sync/MobileSyncSettingsPanel'
+import { AdminGovernancePanel } from '@/components/hub-client/admin'
+import { AccountAuthMethodsPanel } from '@/components/hub-client/auth'
 import { LunaGovernanceInspector } from '@/components/hub-client/LunaGovernanceInspector'
 import { ServerConnectionPanel } from '@/components/hub-client/ServerConnectionPanel'
 import { PeerSyncSettingsPanel } from '@/components/peers/PeerSyncSettingsPanel'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
 import { useT } from '@/lib/i18n'
-import { platformIcon } from '@/lib/platformIcons'
+import { isAdminRole } from '@/services/hubAdminClient'
 import { useBotStore, type BotHubState } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import type { BotAccount } from '@/types'
@@ -23,7 +37,14 @@ import { OverviewSection } from './OverviewSection'
 import { SchedulesSettingsSection } from './SchedulesSettingsSection'
 import { indexBotsByAccount, useDotStoredMeta } from './PlatformAccountsSection'
 import { ProxyPoolSection, useProxyPool } from './ProxyPoolSection'
-import { isBotConnectionsTab } from './settingsTabs'
+import {
+  SETTINGS_CATEGORIES,
+  getSettingsCategoryMeta,
+  isBotConnectionsTab,
+  isPlatformSettingsTab,
+  resolveSettingsCategory,
+  type SettingsCategoryId
+} from './settingsTabs'
 
 export type SettingsTab = BotHubState['settingsTab']
 
@@ -34,12 +55,12 @@ export interface SettingsActivity {
   setError: (error: string | undefined) => void
 }
 
-interface SettingsNavItem {
-  id: SettingsTab
-  label: string
-  icon: LucideIcon
-  platformId?: PlatformId
-  count?: number
+const CATEGORY_ICONS: Record<SettingsCategoryId, LucideIcon> = {
+  'server-sync': Server,
+  'bots-accounts': BotIcon,
+  'directory-collab': Users,
+  'workspace-mcp': Blocks,
+  'reading-security': BookOpen
 }
 
 export function SettingsView() {
@@ -56,15 +77,26 @@ export function SettingsView() {
   const [error, setError] = useState<string>()
   const [navigationRevision, setNavigationRevision] = useState(0)
   const [credentialRevision, setCredentialRevision] = useState(0)
-  const [legacyMobileSyncOpen, setLegacyMobileSyncOpen] = useState(false)
-  const [legacyPeerSyncOpen, setLegacyPeerSyncOpen] = useState(false)
-  const [hubSubTab, setHubSubTab] = useState<'server' | 'directory' | 'security'>('server')
+  const [directorySubTab, setDirectorySubTab] = useState<'contacts' | 'admin'>('contacts')
+  const [legacySyncExpanded, setLegacySyncExpanded] = useState(false)
   const cleaning = useRef(false)
   const activity = { busy, setBusy, setHint, setError }
   const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
   const hubSession = useHubConnectionStore((s) => s.getActiveSession())
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
   const hasHubSession = Boolean(hubProfile?.hubId && hubSession && hubScope)
+  const currentHubUser = hubScope?.authMe?.user ?? hubSession?.user ?? null
+  const canViewAdmin = hasHubSession && isAdminRole(currentHubUser?.role)
+  const activeAuthParams =
+    hubProfile && hubSession
+      ? {
+          endpointUrl: hubProfile.endpointUrl,
+          accessToken: hubSession.accessToken,
+          clockOffsetMs: hubProfile.clockOffsetMs,
+          hubId: hubProfile.hubId ?? undefined,
+          accountId: hubSession.accountId
+        }
+      : null
 
   const allAccounts = useMemo(() => Object.values(accounts), [accounts])
   const accountsByPlatform = useMemo(() => {
@@ -81,6 +113,9 @@ export function SettingsView() {
   const museAccountCount = accountCount('meta-muse')
   const proxyPool = useProxyPool(settingsTab, museAccountCount, cleaning, activity)
   const dot = useDotStoredMeta(settingsTab, accountCount('dot'), cleaning)
+
+  const activeCategoryId = resolveSettingsCategory(settingsTab)
+  const activeCategoryMeta = getSettingsCategoryMeta(activeCategoryId)
 
   const openTab = (tab: SettingsTab) => {
     setSettingsOpen(true, tab)
@@ -103,20 +138,20 @@ export function SettingsView() {
     }
   }
 
-  const nav: SettingsNavItem[] = [
-    { id: 'server-connection', label: '服务器与同步', icon: Server },
-    { id: 'overview', label: tr('Overview'), icon: LayoutDashboard, count: bots.length },
-    { id: 'bot-connections', label: tr('Bot Connections'), icon: Users, count: allAccounts.length },
-    { id: 'mcp-hub', label: tr('MCP & Workspace'), icon: Server },
-    { id: 'dispatch-mcp', label: tr('Dot MCP Connector'), icon: Cable },
-    { id: 'credential-vault', label: tr('Password Vault'), icon: KeyRound },
-    { id: 'schedules', label: tr('Schedules'), icon: CalendarClock },
-    { id: 'proxy-pool', label: tr('Proxy pool'), icon: Server, count: proxyPool.pool.length },
-    { id: 'general', label: tr('General & Security'), icon: Settings }
-  ]
+  const categoryCounts: Partial<Record<SettingsCategoryId, number>> = {
+    'bots-accounts': bots.length + (hubScope?.bots.length ?? 0),
+    'directory-collab': hubScope?.bots.length ?? 0
+  }
+
+  const hubRuntimeTag =
+    hubProfile?.hubRuntime === 'rust'
+      ? 'Rust Hub'
+      : hubProfile?.hubRuntime === 'ts'
+        ? 'TS Hub'
+        : null
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-main">
+    <div className="flex min-h-0 flex-1 flex-col bg-main" data-testid="unified-settings-view">
       <PaneHeader className="justify-between px-4">
         <div className="flex items-center gap-2.5">
           <button
@@ -142,38 +177,35 @@ export function SettingsView() {
       </PaneHeader>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-        {/* Settings Sub-navigation: horizontal strip on mobile (< md), 228px rail on desktop */}
-        <aside className="flex shrink-0 gap-1 overflow-x-auto border-b border-line px-3 py-2 md:w-[228px] md:flex-col md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:px-2.5 md:py-3">
-          {nav.map((item) => {
-            const Icon = item.icon
-            const pIcon = platformIcon(item.platformId)
-            const active = settingsTab === item.id || (item.id === 'bot-connections' && isBotConnectionsTab(settingsTab))
+        {/* Canonical 5-category functional navigation (horizontal strip on mobile, 228px rail on desktop) */}
+        <aside
+          aria-label={desktopCopy('设置导航', 'Settings navigation')}
+          data-testid="settings-functional-nav"
+          className="flex shrink-0 gap-1 overflow-x-auto border-b border-line px-3 py-2 md:w-[228px] md:flex-col md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:px-2.5 md:py-3"
+        >
+          {SETTINGS_CATEGORIES.map((category) => {
+            const Icon = CATEGORY_ICONS[category.id]
+            const active = activeCategoryId === category.id
+            const label = desktopCopy(category.labelZh, category.labelEn)
+            const count = categoryCounts[category.id]
             return (
               <button
-                key={item.id}
+                key={category.id}
                 type="button"
-                title={item.label}
-                onClick={() => openTab(item.id)}
+                data-testid={`settings-nav-${category.id}`}
+                aria-current={active ? 'page' : undefined}
+                title={label}
+                onClick={() => openTab(category.defaultTab)}
                 className={cn(
                   'press flex h-9 shrink-0 items-center gap-2 rounded-xl px-3 text-left text-[13px] font-medium transition-colors md:w-full md:gap-2.5',
                   active ? 'bg-active text-ink' : 'text-ink-secondary hover:bg-hover hover:text-ink'
                 )}
               >
-                {pIcon ? (
-                  <img
-                    src={pIcon}
-                    alt=""
-                    aria-hidden
-                    draggable={false}
-                    className="size-4 shrink-0 rounded-[4px] object-cover ring-1 ring-line"
-                  />
-                ) : (
-                  <Icon className="size-4 shrink-0" aria-hidden />
-                )}
-                <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                {item.count !== undefined && item.count > 0 && (
+                <Icon className="size-4 shrink-0" aria-hidden />
+                <span className="min-w-0 flex-1 truncate">{label}</span>
+                {count !== undefined && count > 0 && (
                   <span className="rounded-full bg-sunken px-1.5 py-0.2 text-[11px] text-ink-muted tabular-nums">
-                    {item.count}
+                    {count}
                   </span>
                 )}
               </button>
@@ -181,9 +213,51 @@ export function SettingsView() {
           })}
         </aside>
 
-        {/* Right Content Area (safe break-all wrapping prevents long MCP URLs from overflowing) */}
+        {/* Right Content Area */}
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6 md:px-8 md:py-6">
           <div className="mx-auto min-w-0 max-w-[820px] [&_a]:break-all [&_code]:break-all">
+            {/* Explicit Current Hub & Scope Strip */}
+            <div
+              data-testid="settings-scope-banner"
+              data-active-category={activeCategoryId}
+              className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-line bg-surface/80 px-3.5 py-2.5 text-[12px]"
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium text-ink">
+                  {hasHubSession ? (
+                    <Wifi className="size-3.5 text-status-online-ink" aria-hidden />
+                  ) : (
+                    <WifiOff className="size-3.5 text-ink-muted" aria-hidden />
+                  )}
+                  <span>
+                    {hasHubSession && hubProfile
+                      ? desktopCopy('当前服务器：{0}', 'Active server: {0}', [hubProfile.displayName])
+                      : desktopCopy('当前仅本机模式', 'Local-only mode')}
+                  </span>
+                </span>
+                {hubRuntimeTag && (
+                  <span className="rounded-md bg-sunken px-1.5 py-0.5 text-[10.5px] text-ink-secondary">
+                    {hubRuntimeTag}
+                  </span>
+                )}
+                <span className="text-ink-faint" aria-hidden>·</span>
+                <span data-testid="settings-scope-label" className="text-ink-muted">
+                  {desktopCopy('作用范围：{0}', 'Scope: {0}', [
+                    desktopCopy(activeCategoryMeta.scopeZh, activeCategoryMeta.scopeEn)
+                  ])}
+                </span>
+              </div>
+              {activeCategoryId !== 'server-sync' && (
+                <button
+                  type="button"
+                  onClick={() => openTab('server-connection')}
+                  className="shrink-0 rounded-lg px-2 py-1 text-[11.5px] font-medium text-accent-600 hover:bg-hover"
+                >
+                  {hasHubSession ? desktopCopy('切换服务器', 'Switch server') : desktopCopy('连接服务器', 'Connect server')}
+                </button>
+              )}
+            </div>
+
             {error && (
               <div role="alert" className="mb-4 whitespace-pre-line rounded-xl border border-status-error/25 bg-status-error/8 px-3.5 py-2.5 text-[13px] text-status-error">
                 {desktopNotice(error)}
@@ -195,171 +269,330 @@ export function SettingsView() {
               </div>
             )}
 
-            {settingsTab === 'server-connection' && (
-              <div className="space-y-4" data-testid="settings-server-sync-panel">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-[15px] font-semibold text-ink">统一中央服务器同步（唯一跨端同步机制）</h2>
-                  <div className="inline-flex rounded-xl border border-line bg-canvas p-0.5" role="tablist">
-                    {(
-                      [
-                        { id: 'server', label: '服务器与设备' },
-                        { id: 'directory', label: 'Bot 通讯录' },
-                        { id: 'security', label: '节点与安全' }
-                      ] as const
-                    ).map((sub) => (
+            {/* 1. 服务器与同步 */}
+            {activeCategoryId === 'server-sync' && (
+              <div className="space-y-4 animate-veil-in" data-testid="settings-server-sync-panel">
+                <ServerConnectionPanel onConnected={() => setSettingsOpen(false)} />
+
+                {hasHubSession && activeAuthParams && (
+                  <AccountAuthMethodsPanel auth={activeAuthParams} />
+                )}
+
+                {hasHubSession && (
+                  <div className="overflow-hidden rounded-2xl border border-line bg-canvas">
+                    <LunaGovernanceInspector
+                      activeTab="security"
+                      hideHeaderTabs
+                      onTabChange={(next) => openTab(next === 'contacts' ? 'directory-collab' : 'server-connection')}
+                      onOpenServerManager={() => openTab('server-connection')}
+                      viewport="desktop"
+                    />
+                  </div>
+                )}
+
+                <div className="rounded-2xl border border-line bg-surface p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-[13px] font-semibold text-ink">
+                        {desktopCopy('历史局域网配对兼容工具', 'Legacy local-network sync tools')}
+                      </h3>
+                      <p className="mt-0.5 text-[12px] text-ink-muted">
+                        {desktopCopy(
+                          '跨端同步已由上方统一服务器承载，原有历史数据完整保留。',
+                          'Cross-device sync runs through the server above; existing legacy data stays intact.'
+                        )}
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="toggle-legacy-sync-compat-btn"
+                      onClick={() => setLegacySyncExpanded((v) => !v)}
+                    >
+                      {legacySyncExpanded || settingsTab === 'mobile-sync' || settingsTab === 'peer-sync'
+                        ? desktopCopy('收起兼容工具', 'Hide legacy tools')
+                        : desktopCopy('展开兼容工具', 'Show legacy tools')}
+                    </Button>
+                  </div>
+                  {(legacySyncExpanded || settingsTab === 'mobile-sync' || settingsTab === 'peer-sync') && (
+                    <div className="mt-4 space-y-4 border-t border-line pt-4">
+                      <MobileSyncSettingsPanel />
+                      <PeerSyncSettingsPanel />
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* 2. Bot 与账号 */}
+            {activeCategoryId === 'bots-accounts' && (
+              <div className="space-y-4 animate-veil-in" data-testid="settings-bots-accounts-panel">
+                {!isPlatformSettingsTab(settingsTab) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-xl border border-line bg-canvas p-0.5" role="tablist">
                       <button
-                        key={sub.id}
                         type="button"
                         role="tab"
-                        aria-selected={hubSubTab === sub.id}
-                        onClick={() => setHubSubTab(sub.id)}
+                        aria-selected={settingsTab === 'bot-connections'}
+                        onClick={() => openTab('bot-connections')}
                         className={cn(
                           'press h-8 rounded-lg px-3 text-[12px] font-medium transition-colors',
-                          hubSubTab === sub.id
+                          settingsTab === 'bot-connections'
                             ? 'bg-ink text-main'
                             : 'text-ink-secondary hover:bg-hover hover:text-ink'
                         )}
                       >
-                        {sub.label}
+                        {desktopCopy('全部 Bot 与平台', 'All Bots & Platforms')}
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={settingsTab === 'overview'}
+                        onClick={() => openTab('overview')}
+                        className={cn(
+                          'press h-8 rounded-lg px-3 text-[12px] font-medium transition-colors',
+                          settingsTab === 'overview'
+                            ? 'bg-ink text-main'
+                            : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                        )}
+                      >
+                        {desktopCopy('连接总览', 'Overview')}
+                      </button>
+                    </div>
                   </div>
+                )}
+
+                <OverviewSection
+                  active={settingsTab === 'overview'}
+                  accountsByPlatform={accountsByPlatform}
+                  poolCount={proxyPool.pool.length}
+                  busy={busy}
+                  onReconnectOffline={() => void handleReconnectAll(true)}
+                />
+                <BotConnectionsSection
+                  active={isBotConnectionsTab(settingsTab)}
+                  tab={settingsTab}
+                  accountsByPlatform={accountsByPlatform}
+                  botsByAccountId={botsByAccountId}
+                  activity={activity}
+                  credentialRevision={credentialRevision}
+                  proxyPool={proxyPool}
+                  dot={dot}
+                  onSelectTab={openTab}
+                />
+              </div>
+            )}
+
+            {/* 3. 通讯录与协作授权 */}
+            {activeCategoryId === 'directory-collab' && (
+              <div className="space-y-4 animate-veil-in" data-testid="settings-directory-collab-panel">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-[17px] font-semibold tracking-tight text-ink">
+                      {desktopCopy('通讯录与协作授权', 'Directory & Collaboration')}
+                    </h2>
+                    <p className="mt-0.5 text-[12.5px] text-ink-secondary">
+                      {desktopCopy(
+                        '统一管理可发现 Bot 好友、协作空间权限边界与服务器治理。',
+                        'Manage discoverable bot friends, collaboration space isolation, and server governance.'
+                      )}
+                    </p>
+                  </div>
+                  {canViewAdmin && (
+                    <div className="inline-flex rounded-xl border border-line bg-canvas p-0.5" role="tablist">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={directorySubTab === 'contacts'}
+                        onClick={() => setDirectorySubTab('contacts')}
+                        className={cn(
+                          'press h-8 rounded-lg px-3 text-[12px] font-medium transition-colors',
+                          directorySubTab === 'contacts'
+                            ? 'bg-ink text-main'
+                            : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                        )}
+                      >
+                        {desktopCopy('通讯录与协作空间', 'Directory & Spaces')}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={directorySubTab === 'admin'}
+                        onClick={() => setDirectorySubTab('admin')}
+                        className={cn(
+                          'press inline-flex h-8 items-center gap-1 rounded-lg px-3 text-[12px] font-medium transition-colors',
+                          directorySubTab === 'admin'
+                            ? 'bg-ink text-main'
+                            : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                        )}
+                      >
+                        <Shield className="size-3.5" aria-hidden />
+                        {desktopCopy('管理员治理', 'Admin Governance')}
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                {hubSubTab === 'server' && (
-                  <ServerConnectionPanel onConnected={() => setSettingsOpen(false)} />
-                )}
-                {hubSubTab === 'directory' &&
-                  (hasHubSession ? (
+                {hasHubSession ? (
+                  directorySubTab === 'admin' && canViewAdmin && activeAuthParams ? (
+                    <AdminGovernancePanel currentUser={currentHubUser} auth={activeAuthParams} />
+                  ) : (
                     <div className="overflow-hidden rounded-2xl border border-line bg-canvas">
                       <LunaGovernanceInspector
                         activeTab="contacts"
                         hideHeaderTabs
-                        onTabChange={(next) => setHubSubTab(next === 'contacts' ? 'directory' : 'security')}
-                        onOpenServerManager={() => setHubSubTab('server')}
+                        onTabChange={(next) => openTab(next === 'contacts' ? 'directory-collab' : 'server-connection')}
+                        onOpenServerManager={() => openTab('server-connection')}
                         viewport="desktop"
                       />
                     </div>
-                  ) : (
-                    <div className="rounded-2xl border border-dashed border-line bg-surface p-6 text-center text-[12.5px] text-ink-muted">
-                      连接服务器后可查看授权 Bot 通讯录
-                    </div>
-                  ))}
-                {hubSubTab === 'security' &&
-                  (hasHubSession ? (
-                    <div className="overflow-hidden rounded-2xl border border-line bg-canvas">
-                      <LunaGovernanceInspector
-                        activeTab="security"
-                        hideHeaderTabs
-                        onTabChange={(next) => setHubSubTab(next === 'contacts' ? 'directory' : 'security')}
-                        onOpenServerManager={() => setHubSubTab('server')}
-                        viewport="desktop"
-                      />
-                    </div>
-                  ) : (
-                    <div className="rounded-2xl border border-dashed border-line bg-surface p-6 text-center text-[12.5px] text-ink-muted">
-                      连接服务器后可查看节点状态与设备安全
-                    </div>
-                  ))}
-              </div>
-            )}
-            <OverviewSection
-              active={settingsTab === 'overview'}
-              accountsByPlatform={accountsByPlatform}
-              poolCount={proxyPool.pool.length}
-              busy={busy}
-              onReconnectOffline={() => void handleReconnectAll(true)}
-            />
-            <BotConnectionsSection
-              active={isBotConnectionsTab(settingsTab)}
-              tab={settingsTab}
-              accountsByPlatform={accountsByPlatform}
-              botsByAccountId={botsByAccountId}
-              activity={activity}
-              credentialRevision={credentialRevision}
-              proxyPool={proxyPool}
-              dot={dot}
-              onSelectTab={openTab}
-            />
-            {settingsTab === 'dispatch-mcp' && <DispatchMcpSettingsPanel />}
-            {settingsTab === 'credential-vault' && <CredentialVaultSettingsPanel />}
-            {settingsTab === 'mobile-sync' && (
-              <div className="space-y-4">
-                <div className="rounded-2xl border border-line bg-surface p-4">
-                  <h2 className="text-[14px] font-semibold text-ink">已收敛至统一中央服务器同步</h2>
-                  <p className="mt-1 text-[12.5px] leading-relaxed text-ink-secondary">
-                    跨设备同步现已统一由「服务器与同步」承载（支持服务器地址 + HTTPS / 账号登录 + 设备管理），不再需要旧版局域网桌面扫码中继。原有历史数据不受影响。
-                  </p>
-                  <div className="mt-3 flex flex-wrap gap-2">
+                  )
+                ) : (
+                  <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-line bg-surface p-8 text-center">
+                    <Users className="size-7 text-ink-faint" aria-hidden />
+                    <p className="text-[13.5px] font-medium text-ink">
+                      {desktopCopy('连接服务器后可管理跨端通讯录与协作空间权限', 'Connect a server to manage the shared directory & collaboration permissions')}
+                    </p>
                     <Button size="sm" variant="primary" onClick={() => openTab('server-connection')}>
-                      前往「服务器与同步」
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => setLegacyMobileSyncOpen((v) => !v)}
-                    >
-                      {legacyMobileSyncOpen ? '收起历史兼容面板' : '展开历史局域网配对兼容工具'}
+                      <Server className="size-3.5" aria-hidden />
+                      {desktopCopy('前往连接服务器', 'Connect server')}
                     </Button>
                   </div>
-                </div>
-                {legacyMobileSyncOpen && <MobileSyncSettingsPanel />}
+                )}
               </div>
             )}
-            {settingsTab === 'peer-sync' && (
-              <div className="space-y-4">
-                <div className="rounded-2xl border border-line bg-surface p-4">
-                  <h2 className="text-[14px] font-semibold text-ink">跨设备同步已统一收敛至中央服务器</h2>
-                  <p className="mt-1 text-[12.5px] leading-relaxed text-ink-secondary">
-                    日常跨端同步与多设备协作统一通过「服务器与同步」完成（任意网络可达的 HTTPS / 私网 Hub 地址 + 账号登录 + 设备管理），无需配置专用组网或旧版局域网对等中继。原有已配对桌面数据完整保留。
-                  </p>
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    <Button size="sm" variant="primary" onClick={() => openTab('server-connection')}>
-                      前往「服务器与同步」
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => setLegacyPeerSyncOpen((v) => !v)}
-                    >
-                      {legacyPeerSyncOpen ? '收起历史兼容面板' : '展开历史局域网对等同步兼容工具'}
-                    </Button>
+
+            {/* 4. 工作区与 MCP（含本机工具与平台能力标签） */}
+            {activeCategoryId === 'workspace-mcp' && (
+              <div className="space-y-4 animate-veil-in" data-testid="settings-workspace-mcp-panel">
+                <div className="inline-flex flex-wrap gap-1 rounded-xl border border-line bg-canvas p-0.5" role="tablist">
+                  {(
+                    [
+                      { id: 'mcp-hub', label: desktopCopy('工作区与 MCP', 'Workspace & MCP'), badge: undefined },
+                      { id: 'dispatch-mcp', label: desktopCopy('Dot MCP 连接器', 'Dot MCP'), badge: desktopCopy('本机', 'Local') },
+                      { id: 'schedules', label: tr('Schedules'), badge: desktopCopy('本机', 'Local') },
+                      {
+                        id: 'proxy-pool',
+                        label: tr('Proxy pool'),
+                        badge:
+                          proxyPool.pool.length > 0
+                            ? `Muse · ${proxyPool.pool.length}`
+                            : desktopCopy('Muse 专用', 'Muse')
+                      }
+                    ] as const
+                  ).map((sub) => {
+                    const selected = settingsTab === sub.id
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        data-testid={`settings-subtab-${sub.id}`}
+                        onClick={() => openTab(sub.id)}
+                        className={cn(
+                          'press inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium transition-colors',
+                          selected
+                            ? 'bg-ink text-main'
+                            : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                        )}
+                      >
+                        <span>{sub.label}</span>
+                        {sub.badge && (
+                          <span
+                            className={cn(
+                              'rounded px-1.5 py-0.2 text-[10px]',
+                              selected ? 'bg-white/15 text-main' : 'bg-sunken text-ink-muted'
+                            )}
+                          >
+                            {sub.badge}
+                          </span>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+
+                {settingsTab === 'mcp-hub' && (
+                  <div className="flex flex-col gap-5">
+                    <McpSettingsSection />
                   </div>
-                </div>
-                {legacyPeerSyncOpen && <PeerSyncSettingsPanel />}
+                )}
+                {settingsTab === 'dispatch-mcp' && <DispatchMcpSettingsPanel />}
+                {settingsTab === 'schedules' && <SchedulesSettingsSection />}
+                <ProxyPoolSection
+                  active={settingsTab === 'proxy-pool'}
+                  credentialRevision={credentialRevision}
+                  museAccountCount={museAccountCount}
+                  botsByAccountId={botsByAccountId}
+                  activity={activity}
+                  proxyPool={proxyPool}
+                />
               </div>
             )}
-            {settingsTab === 'schedules' && <SchedulesSettingsSection />}
-            <ProxyPoolSection
-              active={settingsTab === 'proxy-pool'}
-              credentialRevision={credentialRevision}
-              museAccountCount={museAccountCount}
-              botsByAccountId={botsByAccountId}
-              activity={activity}
-              proxyPool={proxyPool}
-            />
-            <GeneralSettingsSection
-              active={settingsTab === 'general'}
-              navigationRevision={navigationRevision}
-              activity={activity}
-              cleaning={cleaning}
-              onCleanupStart={() => {
-                proxyPool.invalidate()
-                dot.invalidate()
-              }}
-              onCleanupSuccess={() => {
-                proxyPool.clear()
-                dot.clear()
-                setCredentialRevision((revision) => revision + 1)
-              }}
-              onCleanupFinish={() => {
-                void proxyPool.refresh()
-                void dot.refresh()
-              }}
-            />
-            {settingsTab === 'mcp-hub' && (
-              <div className="flex flex-col gap-5 animate-veil-in">
-                <McpSettingsSection />
+
+            {/* 5. 阅读、消息与安全 */}
+            {activeCategoryId === 'reading-security' && (
+              <div className="space-y-4 animate-veil-in" data-testid="settings-reading-security-panel">
+                <div className="inline-flex rounded-xl border border-line bg-canvas p-0.5" role="tablist">
+                  {(
+                    [
+                      { id: 'general', label: desktopCopy('阅读、外观与安全', 'Reading, Appearance & Security'), badge: undefined },
+                      { id: 'credential-vault', label: tr('Password Vault'), badge: desktopCopy('本机', 'Local') }
+                    ] as const
+                  ).map((sub) => {
+                    const selected = settingsTab === sub.id
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        data-testid={`settings-subtab-${sub.id}`}
+                        onClick={() => openTab(sub.id)}
+                        className={cn(
+                          'press inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[12px] font-medium transition-colors',
+                          selected
+                            ? 'bg-ink text-main'
+                            : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                        )}
+                      >
+                        <span>{sub.label}</span>
+                        {sub.badge && (
+                          <span
+                            className={cn(
+                              'rounded px-1.5 py-0.2 text-[10px]',
+                              selected ? 'bg-white/15 text-main' : 'bg-sunken text-ink-muted'
+                            )}
+                          >
+                            {sub.badge}
+                          </span>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <GeneralSettingsSection
+                  active={settingsTab === 'general'}
+                  navigationRevision={navigationRevision}
+                  activity={activity}
+                  cleaning={cleaning}
+                  onCleanupStart={() => {
+                    proxyPool.invalidate()
+                    dot.invalidate()
+                  }}
+                  onCleanupSuccess={() => {
+                    proxyPool.clear()
+                    dot.clear()
+                    setCredentialRevision((revision) => revision + 1)
+                  }}
+                  onCleanupFinish={() => {
+                    void proxyPool.refresh()
+                    void dot.refresh()
+                  }}
+                />
+                {settingsTab === 'credential-vault' && <CredentialVaultSettingsPanel />}
               </div>
             )}
           </div>
