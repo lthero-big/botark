@@ -438,6 +438,12 @@ public struct HubCollabRun: Codable, Equatable, Identifiable, Sendable {
         callerRoute.accountId == accountId
     }
 
+    /// Strict shared-group read/write UI predicate: only the initiating account with `sync:write`
+    /// may trigger retry (Rust Hub `prepare_collab_run_retry` enforces `callerRoute.accountId == ctx.accountId`).
+    public func canShowRetryAction(forAccountId accountId: String, canMutateCollab: Bool) -> Bool {
+        canRetry && ownsRun(accountId: accountId) && canMutateCollab
+    }
+
     public func formattedDuration(nowMs: Int64? = nil) -> String? {
         guard let start = startedAtMs ?? (createdAtMs > 0 ? createdAtMs : nil) else { return nil }
         guard let end = completedAtMs ?? (isActive ? nowMs : nil), end >= start else { return nil }

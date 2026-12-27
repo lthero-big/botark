@@ -311,6 +311,7 @@ public final class InMemoryHubNotificationPoster: HubNotificationPosting, @unche
     private var status: HubNotificationAuthorizationStatus
     private var statusAfterRequest: HubNotificationAuthorizationStatus
     private var forcedDeliveryError: String?
+    private var postDelayNanoseconds: UInt64 = 0
     private var delivered: [HubNotificationRequest] = []
     private var removedPrefixes: [String] = []
     private var requestAuthorizationCalls = 0
@@ -329,6 +330,10 @@ public final class InMemoryHubNotificationPoster: HubNotificationPosting, @unche
 
     public func setForcedDeliveryError(_ errorMessage: String?) {
         lock.withLock { forcedDeliveryError = errorMessage }
+    }
+
+    public func setPostDelayNanoseconds(_ delayNs: UInt64) {
+        lock.withLock { postDelayNanoseconds = delayNs }
     }
 
     public func deliveredRequests() -> [HubNotificationRequest] {
@@ -360,6 +365,10 @@ public final class InMemoryHubNotificationPoster: HubNotificationPosting, @unche
               !HubNotificationPrivacySanitizer.containsSensitiveMaterial(request.body)
         else {
             return .failed(reason: "redaction_guard_blocked")
+        }
+        let delay = lock.withLock { postDelayNanoseconds }
+        if delay > 0 {
+            try? await Task.sleep(nanoseconds: delay)
         }
         return lock.withLock {
             guard status.canDeliver else {

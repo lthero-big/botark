@@ -32,7 +32,7 @@ private struct CollabAvatarBadge: View {
 struct HubActiveCollabRunsStrip: View {
     @Bindable var hubStore: HubStore
     let conversationFilterId: String?
-    let onOpenHistory: (String?) -> Void
+    let onOpenHistory: (String, String?) -> Void
 
     @State private var showAllActive = false
     @State private var pendingCancelRun: HubCollabRun?
@@ -61,14 +61,16 @@ struct HubActiveCollabRunsStrip: View {
                         .padding(.vertical, 1.5)
                         .background(ArkTheme.subtleFill, in: Capsule())
                     Spacer()
-                    Button {
-                        onOpenHistory(activeRuns.first?.collabThreadId)
-                    } label: {
-                        Label("协作历史", systemImage: "clock.arrow.circlepath")
-                            .font(ArkFont.medium(11))
-                            .foregroundStyle(ArkTheme.accent)
+                    if let firstRun = activeRuns.first {
+                        Button {
+                            onOpenHistory(firstRun.sourceConversationId, firstRun.collabThreadId)
+                        } label: {
+                            Label("协作历史", systemImage: "clock.arrow.circlepath")
+                                .font(ArkFont.medium(11))
+                                .foregroundStyle(ArkTheme.accent)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
 
                 TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -443,7 +445,7 @@ struct HubCollabHistorySheet: View {
                 if let selectedId = hubStore.selectedCollabThreadId {
                     Section {
                         Button {
-                            Task { await hubStore.selectCollabThread(nil) }
+                            Task { await hubStore.selectCollabThread(nil, conversationId: conversationId) }
                         } label: {
                             Label("返回全部主题（\(threads.count)）", systemImage: "chevron.left")
                                 .font(ArkFont.semibold(12.5))
@@ -468,7 +470,12 @@ struct HubCollabHistorySheet: View {
                         } else {
                             ForEach(threads) { thread in
                                 Button {
-                                    Task { await hubStore.selectCollabThread(thread.collabThreadId) }
+                                    Task {
+                                        await hubStore.selectCollabThread(
+                                            thread.collabThreadId,
+                                            conversationId: conversationId
+                                        )
+                                    }
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack {
@@ -506,6 +513,7 @@ struct HubCollabHistorySheet: View {
                     Button {
                         Task {
                             await hubStore.reconcileCollab(
+                                conversationId: conversationId,
                                 selectedThreadId: hubStore.selectedCollabThreadId,
                                 eventId: nil
                             )
@@ -519,6 +527,7 @@ struct HubCollabHistorySheet: View {
             .task {
                 await hubStore.refreshNotificationAuthorizationStatus()
                 await hubStore.reconcileCollab(
+                    conversationId: conversationId,
                     selectedThreadId: hubStore.selectedCollabThreadId,
                     eventId: nil
                 )
@@ -649,13 +658,17 @@ struct HubCollabHistorySheet: View {
 
         Section("协作轮次记录（\(detail.runs.count)）") {
             ForEach(detail.runs) { run in
+                let allowRetry = run.canShowRetryAction(
+                    forAccountId: activeAccountId,
+                    canMutateCollab: hubStore.canMutateCollab
+                )
                 HubCollabInlineCard(
                     run: run,
                     rawAnswer: run.inboundMessageId.flatMap { detail.targetAnswersByMessageId[$0] },
                     canMutate: hubStore.canMutateCollab,
                     defaultExpanded: true,
                     onCancel: run.isActive ? { _ = Task { _ = await hubStore.cancelCollabRun(run) } } : nil,
-                    onRetry: run.canRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
+                    onRetry: allowRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
                     onOpenHistory: nil
                 )
             }

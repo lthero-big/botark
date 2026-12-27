@@ -66,6 +66,19 @@ public final class HubStore {
     /// Set when an established stream disconnects so the next `.ready` runs full reconnect catch-up without double-fetching initial connects.
     private var needsReconnectReconcile = false
 
+    /// Single-flight coalescing state for `reconcileCollab` so overlapping WS frames (`collab_run.updated` + `collab_thread.updated`)
+    /// never race or double-deliver notifications.
+    private struct PendingCollabReconcile {
+        var conversationId: String?
+        var selectedThreadId: String?
+        var eventId: String?
+    }
+    private var isCollabReconcileRunning = false
+    private var pendingCollabReconcile: PendingCollabReconcile?
+    private var collabReconcileWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Per-domain `(domainKey::runId)` reservation set held across async `notificationPoster` calls.
+    private var inFlightNotificationKeys: Set<String> = []
+
     public init(
         domainStore: HubDomainStore = HubDomainStore(),
         session: URLSession? = nil,
@@ -210,6 +223,9 @@ public final class HubStore {
         selectedConversationId = nil
         selectedCollabThreadId = nil
         clearCollabCache()
+        collabCapability = .unknown
+        pendingCollabReconcile = nil
+        inFlightNotificationKeys.removeAll()
         needsReconnectReconcile = false
         lastError = nil
         nodeNotice = nil
@@ -224,6 +240,7 @@ public final class HubStore {
         storeGeneration &+= 1
         let key = "\(hubId)::\(accountId)"
         purgeAttachmentCache(domainKey: key)
+        inFlightNotificationKeys = inFlightNotificationKeys.filter { !$0.hasPrefix("\(key)::") }
         let prefix = HubNotificationPrivacySanitizer.domainIdentifierPrefix(hubId: hubId, accountId: accountId)
         await notificationPoster.removeNotifications(forDomainPrefix: prefix)
         if activeDomainKey == key {
@@ -231,6 +248,8 @@ public final class HubStore {
             selectedConversationId = nil
             selectedCollabThreadId = nil
             clearCollabCache()
+            collabCapability = .unknown
+            pendingCollabReconcile = nil
             needsReconnectReconcile = false
             connectionStatus = .disconnected
             attachmentNotice = nil
@@ -408,8 +427,9 @@ public final class HubStore {
     }
 
     /// Reconciles config/previews, open room cursor/snapshot, and collaboration runs/threads
-    /// after WebSocket reconnect or cold app restart. Ensures active runs converge to 0 when
-    /// terminal, unread/read anchors stay consistent, and notifications never duplicate.
+    /// after WebSocket reconnect or cold app restart. Immediately reloads domain previews before
+    /// deciding whether `selectedConversationId` is still authorized, ensures active runs converge
+    /// to 0 when terminal, unread/read anchors stay consistent, and notifications never duplicate.
     public func reconcileAfterReconnect(selectedThreadId: String? = nil) async {
         guard let domain = activeDomain, domain.grant != nil, !domain.blocked else { return }
         let startGen = storeGeneration
@@ -417,15 +437,23 @@ public final class HubStore {
             let client = try clientFor(profile: domain.profile)
             _ = try await client.pullConfigEventsAndRefreshPreviews()
             guard storeGeneration == startGen, activeDomainKey == domain.profile.domainKey else { return }
-            if let openRoom = selectedConversationId,
-               activeDomain?.ordinaryPreviews.contains(where: { $0.conversationId == openRoom }) == true
-            {
-                _ = try? await client.syncConversation(conversationId: openRoom)
+            reloadDomains()
+
+            if let openRoom = selectedConversationId {
+                if activeDomain?.ordinaryPreviews.contains(where: { $0.conversationId == openRoom }) == true {
+                    _ = try? await client.syncConversation(conversationId: openRoom)
+                } else {
+                    // Room was removed or revoked while disconnected: clear selection and skip sync.
+                    selectedConversationId = nil
+                    selectedCollabThreadId = nil
+                    purgeRevokedRoomFromCollabCache(openRoom)
+                }
             }
             guard storeGeneration == startGen, activeDomainKey == domain.profile.domainKey else { return }
             reloadDomains()
             await reconcileCollab(
-                selectedThreadId: selectedThreadId ?? selectedCollabThreadId,
+                conversationId: selectedConversationId,
+                selectedThreadId: selectedConversationId == nil ? nil : (selectedThreadId ?? selectedCollabThreadId),
                 eventId: nil
             )
         } catch {
@@ -434,8 +462,62 @@ public final class HubStore {
     }
 
     /// Reconciles authoritative `/api/hub/v1/collab/runs` and `/threads` state for the active domain,
-    /// evaluating privacy-redacted notifications with durable deduplication and strict revocation guards.
-    public func reconcileCollab(selectedThreadId: String? = nil, eventId: String? = nil) async {
+    /// serialized via single-flight coalescing so overlapping WS frames (`collab_run.updated` +
+    /// `collab_thread.updated`) or reconnect reconciles never race or double-deliver notifications.
+    public func reconcileCollab(
+        conversationId: String? = nil,
+        selectedThreadId: String? = nil,
+        eventId: String? = nil
+    ) async {
+        if isCollabReconcileRunning {
+            var next = pendingCollabReconcile ?? PendingCollabReconcile(
+                conversationId: nil,
+                selectedThreadId: nil,
+                eventId: nil
+            )
+            if let conversationId { next.conversationId = conversationId }
+            if let selectedThreadId { next.selectedThreadId = selectedThreadId }
+            if let eventId { next.eventId = eventId }
+            pendingCollabReconcile = next
+            await withCheckedContinuation { continuation in
+                collabReconcileWaiters.append(continuation)
+            }
+            return
+        }
+
+        isCollabReconcileRunning = true
+        defer {
+            isCollabReconcileRunning = false
+            let waiters = collabReconcileWaiters
+            collabReconcileWaiters.removeAll(keepingCapacity: false)
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+
+        var currentRequest = PendingCollabReconcile(
+            conversationId: conversationId,
+            selectedThreadId: selectedThreadId,
+            eventId: eventId
+        )
+
+        while true {
+            await executeSingleCollabReconcile(
+                conversationId: currentRequest.conversationId,
+                selectedThreadId: currentRequest.selectedThreadId,
+                eventId: currentRequest.eventId
+            )
+            guard let queued = pendingCollabReconcile else { break }
+            pendingCollabReconcile = nil
+            currentRequest = queued
+        }
+    }
+
+    private func executeSingleCollabReconcile(
+        conversationId: String?,
+        selectedThreadId: String?,
+        eventId: String?
+    ) async {
         guard let domain = activeDomain,
               let grant = domain.grant,
               !domain.blocked
@@ -446,7 +528,7 @@ public final class HubStore {
         _ = grant
         let boundDomainKey = domain.profile.domainKey
         let startGen = storeGeneration
-        let targetRoom = selectedConversationId
+        let targetRoom = conversationId ?? selectedConversationId
         let targetRoomKey = targetRoom.map { Self.roomScopeKey(domainKey: boundDomainKey, conversationId: $0) }
         let startRoomGen = targetRoomKey.map { revokedRoomGenerations[$0] ?? 0 }
         let resolvedThreadId = selectedThreadId ?? selectedCollabThreadId
@@ -513,9 +595,13 @@ public final class HubStore {
         }
     }
 
-    public func selectCollabThread(_ threadId: String?) async {
+    public func selectCollabThread(_ threadId: String?, conversationId: String? = nil) async {
         selectedCollabThreadId = threadId
-        await reconcileCollab(selectedThreadId: threadId, eventId: nil)
+        await reconcileCollab(
+            conversationId: conversationId ?? selectedConversationId,
+            selectedThreadId: threadId,
+            eventId: nil
+        )
     }
 
     // MARK: - Server-Authorized Collaboration Write Actions (No Optimistic Local Mutation)
@@ -530,10 +616,18 @@ public final class HubStore {
 
         do {
             let client = try clientFor(profile: domain.profile)
-            _ = try await client.cancelCollabRun(run: run, reason: reason)
+            let cancelledRun = try await client.cancelCollabRun(run: run, reason: reason)
             guard storeGeneration == startGen, activeDomainKey == domain.profile.domainKey else { return false }
-            await reconcileCollab(selectedThreadId: selectedCollabThreadId, eventId: nil)
-            collabNotice = "已取消该后台协作任务"
+            await reconcileCollab(
+                conversationId: run.sourceConversationId,
+                selectedThreadId: selectedCollabThreadId,
+                eventId: nil
+            )
+            if cancelledRun.isActive {
+                collabNotice = "已提交取消请求，等待执行节点中止"
+            } else {
+                collabNotice = "已取消该后台协作任务"
+            }
             return true
         } catch {
             handleCollabActionError(error, domainKey: domain.profile.domainKey, generation: startGen)
@@ -561,7 +655,11 @@ public final class HubStore {
                 topicKey: topicKey
             )
             guard storeGeneration == startGen, activeDomainKey == domain.profile.domainKey else { return false }
-            await reconcileCollab(selectedThreadId: selectedCollabThreadId, eventId: nil)
+            await reconcileCollab(
+                conversationId: run.sourceConversationId,
+                selectedThreadId: selectedCollabThreadId,
+                eventId: nil
+            )
             collabNotice = "已提交服务端授权重试"
             return true
         } catch {
@@ -582,7 +680,11 @@ public final class HubStore {
             let client = try clientFor(profile: domain.profile)
             _ = try await client.archiveCollabThread(thread: thread, reason: reason)
             guard storeGeneration == startGen, activeDomainKey == domain.profile.domainKey else { return false }
-            await reconcileCollab(selectedThreadId: thread.collabThreadId, eventId: nil)
+            await reconcileCollab(
+                conversationId: thread.sourceConversationId,
+                selectedThreadId: thread.collabThreadId,
+                eventId: nil
+            )
             collabNotice = "协作主题已归档"
             return true
         } catch {
@@ -603,7 +705,11 @@ public final class HubStore {
             let client = try clientFor(profile: domain.profile)
             _ = try await client.reopenCollabThread(thread: thread)
             guard storeGeneration == startGen, activeDomainKey == domain.profile.domainKey else { return false }
-            await reconcileCollab(selectedThreadId: thread.collabThreadId, eventId: nil)
+            await reconcileCollab(
+                conversationId: thread.sourceConversationId,
+                selectedThreadId: thread.collabThreadId,
+                eventId: nil
+            )
             collabNotice = "协作主题已重开"
             return true
         } catch {
@@ -633,7 +739,11 @@ public final class HubStore {
             )
             guard storeGeneration == startGen, activeDomainKey == domain.profile.domainKey else { return false }
             selectedCollabThreadId = created.collabThreadId
-            await reconcileCollab(selectedThreadId: created.collabThreadId, eventId: nil)
+            await reconcileCollab(
+                conversationId: thread.sourceConversationId,
+                selectedThreadId: created.collabThreadId,
+                eventId: nil
+            )
             collabNotice = "已创建新协作主题"
             return true
         } catch {
@@ -999,6 +1109,8 @@ public final class HubStore {
             storeGeneration &+= 1
             purgeAttachmentCache(domainKey: boundDomainKey)
             clearCollabCache()
+            pendingCollabReconcile = nil
+            inFlightNotificationKeys = inFlightNotificationKeys.filter { !$0.hasPrefix("\(boundDomainKey)::") }
             let prefix = HubNotificationPrivacySanitizer.domainIdentifierPrefix(
                 hubId: profile.hubId,
                 accountId: profile.accountId
@@ -1077,6 +1189,26 @@ public final class HubStore {
             return
         }
 
+        // Reserve `(domainKey, runId)` BEFORE awaiting `authorizationStatus()` / `post(_:)`
+        // so concurrent passes can never double-post the same runId.
+        var reservedKeys: [String] = []
+        var runIdsToDeliver: [String] = []
+        for runId in evaluation.pendingRunIds {
+            let key = "\(domain.profile.domainKey)::\(runId)"
+            if inFlightNotificationKeys.insert(key).inserted {
+                reservedKeys.append(key)
+                runIdsToDeliver.append(runId)
+            }
+        }
+        guard !runIdsToDeliver.isEmpty else {
+            return
+        }
+        defer {
+            for key in reservedKeys {
+                inFlightNotificationKeys.remove(key)
+            }
+        }
+
         // Verify authorization & non-revocation BEFORE posting; never claim delivery on failure/denial.
         let currentStatus = await notificationPoster.authorizationStatus()
         notificationAuthStatus = currentStatus
@@ -1088,7 +1220,7 @@ public final class HubStore {
         var deliveredRunIds: [String] = []
         var latestResult: HubNotificationDeliveryResult = .suppressedDuplicate
 
-        for runId in evaluation.pendingRunIds {
+        for runId in runIdsToDeliver {
             guard storeGeneration == startGen, activeDomainKey == domain.profile.domainKey else { return }
             let request = HubNotificationPrivacySanitizer.makeCollabTerminalRequest(
                 hubId: domain.profile.hubId,
@@ -1148,6 +1280,8 @@ public final class HubStore {
                 storeGeneration &+= 1
                 purgeAttachmentCache(domainKey: domainKey)
                 clearCollabCache()
+                pendingCollabReconcile = nil
+                inFlightNotificationKeys = inFlightNotificationKeys.filter { !$0.hasPrefix("\(domainKey)::") }
                 connectionStatus = .revoked(code)
                 lastError = hubError.localizedDescription
                 if let profile = domains.first(where: { $0.profile.domainKey == domainKey })?.profile {

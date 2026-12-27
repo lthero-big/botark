@@ -31,7 +31,7 @@ struct HubConnectionSheet: View {
 
     @State private var showAddHubSheet = false
     @State private var showPairSheet = false
-    @State private var showCollabHistorySheet = false
+    @State private var collabHistoryTarget: HubCollabHistoryTarget?
     @State private var draftMessage = ""
     @State private var replyTarget: HubMessageRecord?
     @State private var stagedAttachments: [HubAttachmentUploadInput] = []
@@ -60,11 +60,14 @@ struct HubConnectionSheet: View {
                             HubActiveCollabRunsStrip(
                                 hubStore: hubStore,
                                 conversationFilterId: hubStore.selectedConversationId
-                            ) { threadId in
-                                if let threadId {
-                                    Task { await hubStore.selectCollabThread(threadId) }
+                            ) { sourceConvId, threadId in
+                                collabHistoryTarget = HubCollabHistoryTarget(
+                                    conversationId: sourceConvId,
+                                    initialThreadId: threadId
+                                )
+                                Task {
+                                    await hubStore.selectCollabThread(threadId, conversationId: sourceConvId)
                                 }
-                                showCollabHistorySheet = true
                             }
                         }
                         conversationsCard(domain: active)
@@ -113,10 +116,8 @@ struct HubConnectionSheet: View {
             .sheet(item: previewSheetBinding) { wrapper in
                 HubAttachmentPreviewSheet(attachment: wrapper.attachment)
             }
-            .sheet(isPresented: $showCollabHistorySheet) {
-                if let convId = hubStore.selectedConversationId {
-                    HubCollabHistorySheet(hubStore: hubStore, conversationId: convId)
-                }
+            .sheet(item: $collabHistoryTarget) { target in
+                HubCollabHistorySheet(hubStore: hubStore, conversationId: target.conversationId)
             }
             .task {
                 await hubStore.refreshNotificationAuthorizationStatus()
@@ -128,6 +129,7 @@ struct HubConnectionSheet: View {
                 resetRoomTransientState()
             }
             .onChange(of: hubStore.activeDomainKey) { _, _ in
+                collabHistoryTarget = nil
                 resetRoomTransientState()
             }
             .onChange(of: selectedPhotoItems) { _, newItems in
@@ -164,7 +166,6 @@ struct HubConnectionSheet: View {
         isJumpingToQuote = false
         messageFrames = [:]
         previewAttachment = nil
-        showCollabHistorySheet = false
         stagedAttachments = []
         localAttachmentError = nil
     }
@@ -429,6 +430,7 @@ struct HubConnectionSheet: View {
         let runsBySourceMessageId = Dictionary(grouping: roomCollabRuns, by: \.sourceMessageId)
         let visibleMessageIdSet = Set(messages.map(\.messageId))
         let unanchoredRuns = roomCollabRuns.filter { $0.sourceMessageId.isEmpty || !visibleMessageIdSet.contains($0.sourceMessageId) }
+        let activeAccountId = domain.profile.accountId
         let roomThreadsCount = (hubStore.collabFeed?.threads ?? []).filter { $0.sourceConversationId == conversationId }.count
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -439,7 +441,11 @@ struct HubConnectionSheet: View {
                 Spacer()
                 if hubStore.collabCapability != .unsupported {
                     Button {
-                        showCollabHistorySheet = true
+                        collabHistoryTarget = HubCollabHistoryTarget(
+                            conversationId: conversationId,
+                            initialThreadId: nil
+                        )
+                        Task { await hubStore.selectCollabThread(nil, conversationId: conversationId) }
                     } label: {
                         Label("协作历史 (\(roomThreadsCount))", systemImage: "clock.arrow.circlepath")
                             .font(ArkFont.medium(10.5))
@@ -498,15 +504,27 @@ struct HubConnectionSheet: View {
                                         )
                                         if let attachedRuns = runsBySourceMessageId[msg.messageId], !attachedRuns.isEmpty {
                                             ForEach(attachedRuns) { run in
+                                                let allowRetry = run.canShowRetryAction(
+                                                    forAccountId: activeAccountId,
+                                                    canMutateCollab: hubStore.canMutateCollab
+                                                )
                                                 HubCollabInlineCard(
                                                     run: run,
                                                     canMutate: hubStore.canMutateCollab,
                                                     defaultExpanded: false,
                                                     onCancel: run.isActive ? { _ = Task { _ = await hubStore.cancelCollabRun(run) } } : nil,
-                                                    onRetry: run.canRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
+                                                    onRetry: allowRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
                                                     onOpenHistory: {
-                                                        Task { await hubStore.selectCollabThread(run.collabThreadId) }
-                                                        showCollabHistorySheet = true
+                                                        collabHistoryTarget = HubCollabHistoryTarget(
+                                                            conversationId: run.sourceConversationId,
+                                                            initialThreadId: run.collabThreadId
+                                                        )
+                                                        Task {
+                                                            await hubStore.selectCollabThread(
+                                                                run.collabThreadId,
+                                                                conversationId: run.sourceConversationId
+                                                            )
+                                                        }
                                                     }
                                                 )
                                             }
@@ -524,15 +542,27 @@ struct HubConnectionSheet: View {
                                 }
                                 if !unanchoredRuns.isEmpty {
                                     ForEach(unanchoredRuns) { run in
+                                        let allowRetry = run.canShowRetryAction(
+                                            forAccountId: activeAccountId,
+                                            canMutateCollab: hubStore.canMutateCollab
+                                        )
                                         HubCollabInlineCard(
                                             run: run,
                                             canMutate: hubStore.canMutateCollab,
                                             defaultExpanded: false,
                                             onCancel: run.isActive ? { _ = Task { _ = await hubStore.cancelCollabRun(run) } } : nil,
-                                            onRetry: run.canRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
+                                            onRetry: allowRetry ? { _ = Task { _ = await hubStore.retryCollabRun(run) } } : nil,
                                             onOpenHistory: {
-                                                Task { await hubStore.selectCollabThread(run.collabThreadId) }
-                                                showCollabHistorySheet = true
+                                                collabHistoryTarget = HubCollabHistoryTarget(
+                                                    conversationId: run.sourceConversationId,
+                                                    initialThreadId: run.collabThreadId
+                                                )
+                                                Task {
+                                                    await hubStore.selectCollabThread(
+                                                        run.collabThreadId,
+                                                        conversationId: run.sourceConversationId
+                                                    )
+                                                }
                                             }
                                         )
                                     }
@@ -869,7 +899,7 @@ struct HubConnectionSheet: View {
         let frames = messageFrames.mapValues {
             HubViewportRect(minX: $0.minX, minY: $0.minY, width: $0.width, height: $0.height)
         }
-        let isModalPresented = previewAttachment != nil || showCollabHistorySheet
+        let isModalPresented = previewAttachment != nil || collabHistoryTarget != nil
         return HubMessageVisibilityPolicy.visibleMessageIds(
             orderedMessageIds: messages.map(\.messageId),
             viewport: viewport,
@@ -888,7 +918,7 @@ struct HubConnectionSheet: View {
               hubStore.selectedConversationId == conversationId,
               !isJumpingToQuote,
               previewAttachment == nil,
-              !showCollabHistorySheet
+              collabHistoryTarget == nil
         else {
             return
         }
@@ -909,7 +939,7 @@ struct HubConnectionSheet: View {
                 itemFrames: frames,
                 isForegroundActive: scenePhase == .active,
                 isScrolling: isJumpingToQuote,
-                isModalOverlayPresented: previewAttachment != nil || showCollabHistorySheet
+                isModalOverlayPresented: previewAttachment != nil || collabHistoryTarget != nil
             )
         }
     }
@@ -972,6 +1002,12 @@ struct HubConnectionSheet: View {
         case .disconnected: return Color.white.opacity(0.55)
         }
     }
+}
+
+private struct HubCollabHistoryTarget: Identifiable, Equatable {
+    let conversationId: String
+    let initialThreadId: String?
+    var id: String { conversationId }
 }
 
 private struct HubAttachmentPreviewWrapper: Identifiable {

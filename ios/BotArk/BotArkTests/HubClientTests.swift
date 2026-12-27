@@ -3134,4 +3134,351 @@ final class HubClientTests: XCTestCase {
         XCTAssertFalse(enqueued, "Failed enqueue must return false so UI does not clear user draft")
         XCTAssertTrue(hubStore.activeDomain?.queue.isEmpty ?? false)
     }
+
+    // MARK: - 21. Rework: Concurrent Dual-Frame Notification Dedup, Explicit History Room, Shared Retry Gate & Remote-Lease Cancel Notice
+
+    @MainActor
+    func testReworkSingleFlightNotificationsExplicitHistoryRoomAndRemoteCancelNotice() async throws {
+        let host = "hub-i3-rework1.example.test"
+        defer { HubMockURLProtocol.unregister(host: host) }
+
+        let now: Int64 = 1_760_000_000_000
+        struct Rw1Fixture {
+            var runState = "waiting_reply"
+            var cancelReturnsStillActive = true
+        }
+        let fixture = LockedBox(Rw1Fixture())
+
+        @Sendable func makeCaller() -> [String: Any] {
+            ["hubId": "hub-rw1", "providerId": "dot", "accountId": "acc-a", "botId": "bot-dot"]
+        }
+        @Sendable func makeTarget() -> [String: Any] {
+            ["hubId": "hub-rw1", "providerId": "gemini", "accountId": "acc-a", "botId": "bot-gem"]
+        }
+        @Sendable func makeRun(state: String) -> [String: Any] {
+            [
+                "runId": "fcr_rw_1", "hubId": "hub-rw1", "collabThreadId": "cth_rw_1",
+                "collabScopeKey": String(repeating: "9", count: 64),
+                "sourceConversationId": "room-top", "sourceMessageId": "m-1",
+                "callerRoute": makeCaller(), "callerDisplayName": "Dot",
+                "targetRoute": makeTarget(), "targetDisplayName": "Gem",
+                "topicKey": "top-topic", "topicLabel": "顶层活跃主题", "turnIndex": 1,
+                "state": state, "stageLabel": state, "retryable": false,
+                "coreQuestion": "Check status", "inboundMessageId": "bmsg-rw",
+                "updatedAtMs": now
+            ]
+        }
+        @Sendable func makeThread() -> [String: Any] {
+            [
+                "collabThreadId": "cth_rw_1", "hubId": "hub-rw1",
+                "collabScopeKey": String(repeating: "9", count: 64),
+                "sourceConversationId": "room-top", "backingConversationId": "conv_backing_rw",
+                "callerRoute": makeCaller(), "callerDisplayName": "Dot",
+                "targetRoute": makeTarget(), "targetDisplayName": "Gem",
+                "topicKey": "top-topic", "topicLabel": "顶层活跃主题",
+                "status": "active", "turnCount": 1, "memoryVersion": 1, "updatedAtMs": now
+            ]
+        }
+
+        HubMockURLProtocol.register(host: host) { request in
+            let url = request.url!
+            let path = url.path
+            let snap = fixture.withLock { $0 }
+
+            if path.hasSuffix("/health") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "runtime": "rust", "hubId": "hub-rw1", "hubVersion": "0.27.0",
+                    "protocolVersion": HubProtocolConstants.protocolVersion, "minClientVersion": "0.27.0",
+                    "capabilities": [], "wsPath": "/api/hub/v1/ws", "serverTimeMs": now
+                ])
+            }
+            if path.hasSuffix("/pairing/complete") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "accessToken": "tok-rw1", "refreshToken": "ref-rw1",
+                    "device": [
+                        "deviceId": "dev-rw1", "accountId": "acc-a", "deviceKeyFingerprint": "fp-rw1",
+                        "createdAtMs": now, "accessExpiresAtMs": now + 600_000, "scopes": ["sync:read", "sync:write"]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/config/events") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "latestConfigSeq": 1, "minRetainedConfigSeq": 1,
+                    "requiresFullRefresh": false, "hasMore": false, "events": []
+                ])
+            }
+            if path.hasSuffix("/conversations/previews") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true,
+                    "previews": [["conversationId": "room-top", "title": "Top Room", "kind": "group", "surface": "inbox", "unreadCount": 0]]
+                ])
+            }
+            if path.hasSuffix("/collab/runs") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "activeCount": snap.runState == "waiting_reply" ? 1 : 0,
+                    "serverTimeMs": now, "runs": [makeRun(state: snap.runState)]
+                ])
+            }
+            if path.hasSuffix("/collab/threads") {
+                return try hubTestJSONResponse(url: url, body: ["ok": true, "threads": [makeThread()]])
+            }
+            if path.hasSuffix("/collab/threads/cth_rw_1") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "thread": makeThread(), "runs": [makeRun(state: snap.runState)],
+                    "messages": [[
+                        "messageId": "bmsg-rw", "conversationId": "conv_backing_rw",
+                        "status": "active", "authorRoute": makeTarget(), "text": "Direct top-bar answer"
+                    ]]
+                ])
+            }
+            if path.hasSuffix("/collab/runs/fcr_rw_1/cancel") {
+                let returnedState = snap.cancelReturnsStillActive ? "waiting_reply" : "cancelled"
+                if !snap.cancelReturnsStillActive {
+                    fixture.withLock { $0.runState = "cancelled" }
+                }
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "alreadyTerminal": false, "abortedUpstream": !snap.cancelReturnsStillActive,
+                    "run": makeRun(state: returnedState)
+                ])
+            }
+            if path.hasSuffix("/ws/tickets") {
+                return try hubTestJSONResponse(url: url, body: ["ok": true, "ticket": "ws-rw1"])
+            }
+            return try hubTestJSONResponse(url: url, status: 404, body: ["ok": false])
+        }
+
+        let store = HubDomainStore(backend: InMemoryHubSecretStore())
+        let poster = InMemoryHubNotificationPoster(initialStatus: .authorized)
+        poster.setPostDelayNanoseconds(25_000_000)
+        let hubStore = HubStore(domainStore: store, session: makeMockSession(), notificationPoster: poster, nowMs: { now })
+        let profile = HubProfile(hubId: "hub-rw1", accountId: "acc-a", displayName: "RW1 Hub", endpointUrl: "https://\(host)")
+        try hubStore.addProfile(profile)
+        await hubStore.pairActiveHub(pairingToken: "pair-rw1")
+
+        // 1. With selectedConversationId == nil, opening history from top-level Active Runs loads threads & detail via explicit conversationId!
+        XCTAssertNil(hubStore.selectedConversationId)
+        await hubStore.selectCollabThread("cth_rw_1", conversationId: "room-top")
+        XCTAssertEqual(hubStore.collabFeed?.threads.map(\.collabThreadId), ["cth_rw_1"])
+        XCTAssertEqual(hubStore.collabFeed?.detail?.targetAnswersByMessageId["bmsg-rw"], "Direct top-bar answer")
+
+        // 2. Remote-lease cancel returning an active run reports honest pending-abort notice; terminal cancel reports cancelled notice
+        let activeRun = try XCTUnwrap(hubStore.activeCollabRuns.first)
+        let pendingCancelOk = await hubStore.cancelCollabRun(activeRun)
+        XCTAssertTrue(pendingCancelOk)
+        XCTAssertEqual(hubStore.collabNotice, "已提交取消请求，等待执行节点中止")
+
+        fixture.withLock { $0.cancelReturnsStillActive = false }
+        let terminalCancelOk = await hubStore.cancelCollabRun(activeRun)
+        XCTAssertTrue(terminalCancelOk)
+        XCTAssertEqual(hubStore.collabNotice, "已取消该后台协作任务")
+
+        // 3. Concurrent dual-frame WS events (collab_run.updated + collab_thread.updated with distinct eventIds)
+        //    + async yielding notification poster must deliver EXACTLY ONE notification!
+        fixture.withLock { $0.runState = "completed" }
+        // Use a fresh runId transition by simulating another run completion via dual concurrent calls
+        let runForConcurrent = HubCollabRun(
+            runId: "fcr_rw_peer",
+            hubId: "hub-rw1",
+            collabThreadId: "cth_rw_1",
+            collabScopeKey: String(repeating: "9", count: 64),
+            sourceConversationId: "room-top",
+            sourceMessageId: "m-1",
+            callerRoute: HubBotRoute(hubId: "hub-rw1", providerId: "dot", accountId: "acc-peer", botId: "bot-peer"),
+            callerDisplayName: "Peer",
+            targetRoute: HubBotRoute(hubId: "hub-rw1", providerId: "gemini", accountId: "acc-a", botId: "bot-gem"),
+            targetDisplayName: "Gem",
+            topicKey: "top-topic",
+            turnIndex: 2,
+            state: .failed,
+            stageLabel: "failed",
+            retryable: true
+        )
+        let ownRetryableRun = HubCollabRun(
+            runId: "fcr_rw_own",
+            hubId: "hub-rw1",
+            collabThreadId: "cth_rw_1",
+            collabScopeKey: String(repeating: "9", count: 64),
+            sourceConversationId: "room-top",
+            sourceMessageId: "m-1",
+            callerRoute: HubBotRoute(hubId: "hub-rw1", providerId: "dot", accountId: "acc-a", botId: "bot-dot"),
+            callerDisplayName: "Dot",
+            targetRoute: HubBotRoute(hubId: "hub-rw1", providerId: "gemini", accountId: "acc-a", botId: "bot-gem"),
+            targetDisplayName: "Gem",
+            topicKey: "top-topic",
+            turnIndex: 2,
+            state: .failed,
+            stageLabel: "failed",
+            retryable: true
+        )
+        // Shared-group retry UI gate: non-owner acc-a cannot retry acc-peer's run; owner can retry only when sync:write is granted.
+        XCTAssertFalse(runForConcurrent.canShowRetryAction(forAccountId: "acc-a", canMutateCollab: true))
+        XCTAssertTrue(ownRetryableRun.canShowRetryAction(forAccountId: "acc-a", canMutateCollab: true))
+        XCTAssertFalse(ownRetryableRun.canShowRetryAction(forAccountId: "acc-a", canMutateCollab: false))
+
+        // Concurrent dual-event reconcile test on a fresh store so poster starts at 0 deliveries
+        let concStore = HubDomainStore(backend: InMemoryHubSecretStore())
+        let concPoster = InMemoryHubNotificationPoster(initialStatus: .authorized)
+        concPoster.setPostDelayNanoseconds(30_000_000)
+        fixture.withLock { $0.runState = "waiting_reply" }
+        let concHubStore = HubStore(domainStore: concStore, session: makeMockSession(), notificationPoster: concPoster, nowMs: { now })
+        try concHubStore.addProfile(profile)
+        await concHubStore.pairActiveHub(pairingToken: "pair-rw1")
+        XCTAssertEqual(concPoster.deliveredRequests().count, 0)
+
+        fixture.withLock { $0.runState = "completed" }
+        async let pass1: Void = concHubStore.reconcileCollab(conversationId: "room-top", selectedThreadId: nil, eventId: "ev-run-updated-1")
+        async let pass2: Void = concHubStore.reconcileCollab(conversationId: "room-top", selectedThreadId: nil, eventId: "ev-thread-updated-2")
+        _ = await (pass1, pass2)
+        XCTAssertEqual(concPoster.deliveredRequests().count, 1, "Concurrent collab_run.updated + collab_thread.updated must deliver strictly 1 notification")
+    }
+
+    // MARK: - 22. Rework: Multi-Hub collabCapability Reset on Switch & Reconnect Skips Revoked/Removed Room
+
+    @MainActor
+    func testReworkMultiHubCapabilityResetAndReconnectSkipsRemovedRoom() async throws {
+        let hostLegacy = "hub-i3-legacy-a.example.test"
+        let hostRust = "hub-i3-rust-b.example.test"
+        defer {
+            HubMockURLProtocol.unregister(host: hostLegacy)
+            HubMockURLProtocol.unregister(host: hostRust)
+        }
+
+        let now: Int64 = 1_760_000_000_000
+        struct Rw2Fixture {
+            var rustRoomStillPresent = true
+            var rustRoomSyncCalls = 0
+        }
+        let fixture = LockedBox(Rw2Fixture())
+
+        HubMockURLProtocol.register(host: hostLegacy) { request in
+            let url = request.url!
+            let path = url.path
+            if path.hasSuffix("/health") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "runtime": "rust", "hubId": "hub-leg", "hubVersion": "0.27.0",
+                    "protocolVersion": HubProtocolConstants.protocolVersion, "minClientVersion": "0.27.0",
+                    "capabilities": [], "wsPath": "/api/hub/v1/ws", "serverTimeMs": now
+                ])
+            }
+            if path.hasSuffix("/pairing/complete") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "accessToken": "tok-leg", "refreshToken": "ref-leg",
+                    "device": [
+                        "deviceId": "dev-leg", "accountId": "acc-1", "deviceKeyFingerprint": "fp-leg",
+                        "createdAtMs": now, "accessExpiresAtMs": now + 600_000, "scopes": ["sync:read", "sync:write"]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/config/events") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "latestConfigSeq": 1, "minRetainedConfigSeq": 1,
+                    "requiresFullRefresh": false, "hasMore": false, "events": []
+                ])
+            }
+            if path.hasSuffix("/conversations/previews") {
+                return try hubTestJSONResponse(url: url, body: ["ok": true, "previews": []])
+            }
+            if path.contains("/collab/") {
+                return try hubTestJSONResponse(url: url, status: 404, body: ["ok": false, "code": "NOT_FOUND"])
+            }
+            return try hubTestJSONResponse(url: url, status: 404, body: ["ok": false])
+        }
+
+        HubMockURLProtocol.register(host: hostRust) { request in
+            let url = request.url!
+            let path = url.path
+            let snap = fixture.withLock { $0 }
+
+            if path.hasSuffix("/health") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "runtime": "rust", "hubId": "hub-rust", "hubVersion": "0.27.0",
+                    "protocolVersion": HubProtocolConstants.protocolVersion, "minClientVersion": "0.27.0",
+                    "capabilities": [], "wsPath": "/api/hub/v1/ws", "serverTimeMs": now
+                ])
+            }
+            if path.hasSuffix("/pairing/complete") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "accessToken": "tok-rust", "refreshToken": "ref-rust",
+                    "device": [
+                        "deviceId": "dev-rust", "accountId": "acc-2", "deviceKeyFingerprint": "fp-rust",
+                        "createdAtMs": now, "accessExpiresAtMs": now + 600_000, "scopes": ["sync:read", "sync:write"]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/config/events") {
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "latestConfigSeq": 2, "minRetainedConfigSeq": 1,
+                    "requiresFullRefresh": false, "hasMore": false, "events": []
+                ])
+            }
+            if path.hasSuffix("/conversations/previews") {
+                let previews: [[String: Any]] = snap.rustRoomStillPresent
+                    ? [["conversationId": "room-rust", "title": "Rust Room", "kind": "group", "surface": "inbox", "unreadCount": 0]]
+                    : []
+                return try hubTestJSONResponse(url: url, body: ["ok": true, "previews": previews])
+            }
+            if path.hasSuffix("/conversations/room-rust/snapshot") || path.hasSuffix("/conversations/room-rust/events") {
+                fixture.withLock { $0.rustRoomSyncCalls += 1 }
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "conversationId": "room-rust", "resumeCursor": "cur-r1",
+                    "conversation": ["conversationId": "room-rust", "kind": "group", "accountId": "acc-2"],
+                    "messages": []
+                ])
+            }
+            if path.hasSuffix("/collab/runs") {
+                let runs: [[String: Any]] = snap.rustRoomStillPresent ? [[
+                    "runId": "fcr_rust_1", "hubId": "hub-rust", "collabThreadId": "cth_rust_1",
+                    "collabScopeKey": String(repeating: "8", count: 64),
+                    "sourceConversationId": "room-rust", "sourceMessageId": "m-1",
+                    "callerRoute": ["hubId": "hub-rust", "providerId": "dot", "accountId": "acc-2", "botId": "bot-dot"],
+                    "callerDisplayName": "Dot",
+                    "targetRoute": ["hubId": "hub-rust", "providerId": "gemini", "accountId": "acc-2", "botId": "bot-gem"],
+                    "targetDisplayName": "Gem",
+                    "topicKey": "t1", "turnIndex": 1, "state": "waiting_reply",
+                    "stageLabel": "waiting_reply", "retryable": false, "updatedAtMs": now
+                ]] : []
+                return try hubTestJSONResponse(url: url, body: [
+                    "ok": true, "activeCount": runs.count, "serverTimeMs": now, "runs": runs
+                ])
+            }
+            if path.hasSuffix("/collab/threads") {
+                return try hubTestJSONResponse(url: url, body: ["ok": true, "threads": []])
+            }
+            if path.hasSuffix("/ws/tickets") {
+                return try hubTestJSONResponse(url: url, body: ["ok": true, "ticket": "ws-rust"])
+            }
+            return try hubTestJSONResponse(url: url, status: 404, body: ["ok": false])
+        }
+
+        let store = HubDomainStore(backend: InMemoryHubSecretStore())
+        let hubStore = HubStore(domainStore: store, session: makeMockSession(), notificationPoster: InMemoryHubNotificationPoster(), nowMs: { now })
+        let legacyProfile = HubProfile(hubId: "hub-leg", accountId: "acc-1", displayName: "Legacy", endpointUrl: "https://\(hostLegacy)")
+        let rustProfile = HubProfile(hubId: "hub-rust", accountId: "acc-2", displayName: "Rust", endpointUrl: "https://\(hostRust)")
+
+        try hubStore.addProfile(legacyProfile)
+        await hubStore.pairActiveHub(pairingToken: "pair-leg")
+        XCTAssertEqual(hubStore.collabCapability, .unsupported)
+
+        // 1. Switching from unsupported Hub A to Rust Hub B MUST reset collabCapability to .unknown (never leak .unsupported)
+        try hubStore.addProfile(rustProfile)
+        await hubStore.switchDomain(to: rustProfile.domainKey)
+        XCTAssertEqual(hubStore.collabCapability, .unknown, "Switching Hub domain must reset collabCapability")
+
+        await hubStore.pairActiveHub(pairingToken: "pair-rust")
+        await hubStore.openConversation("room-rust")
+        XCTAssertEqual(hubStore.collabCapability, .supported)
+        XCTAssertEqual(hubStore.activeCollabRuns.count, 1)
+        let syncCallsAfterOpen = fixture.withLock { $0.rustRoomSyncCalls }
+
+        // 2. Room removed/revoked while disconnected -> reconcileAfterReconnect reloads previews first, clears selection, and SKIPS syncing removed room!
+        fixture.withLock { $0.rustRoomStillPresent = false }
+        await hubStore.reconcileAfterReconnect()
+        XCTAssertNil(hubStore.selectedConversationId, "Removed room must be cleared after reconnect preview reload")
+        XCTAssertEqual(
+            fixture.withLock { $0.rustRoomSyncCalls },
+            syncCallsAfterOpen,
+            "reconcileAfterReconnect must NOT call syncConversation on a room removed in refreshed previews"
+        )
+        XCTAssertEqual(hubStore.activeCollabRuns.count, 0)
+    }
 }
