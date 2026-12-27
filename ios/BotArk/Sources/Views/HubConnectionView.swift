@@ -31,6 +31,8 @@ struct HubConnectionSheet: View {
 
     @State private var showAddHubSheet = false
     @State private var showPairSheet = false
+    @State private var showAuthSignInSheet = false
+    @State private var showSelfPairingSheet = false
     @State private var collabHistoryTarget: HubCollabHistoryTarget?
     @State private var draftMessage = ""
     @State private var replyTarget: HubMessageRecord?
@@ -54,25 +56,35 @@ struct HubConnectionSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     versionIdentityCard
+                    if let restriction = hubStore.authRestriction ?? hubStore.activeDomain?.authRestriction {
+                        HubAuthRestrictionBanner(descriptor: restriction)
+                    }
+                    if let deepLinkNotice = hubStore.lastDeepLinkNotice {
+                        bannerLabel(deepLinkNotice, color: ArkTheme.accent, icon: "link.circle.fill")
+                    }
                     domainsCard
                     if let active = hubStore.activeDomain, active.grant != nil {
-                        if hubStore.collabCapability != .unsupported {
-                            HubActiveCollabRunsStrip(
-                                hubStore: hubStore,
-                                conversationFilterId: hubStore.selectedConversationId
-                            ) { sourceConvId, threadId in
-                                collabHistoryTarget = HubCollabHistoryTarget(
-                                    conversationId: sourceConvId,
-                                    initialThreadId: threadId
-                                )
-                                Task {
-                                    await hubStore.selectCollabThread(threadId, conversationId: sourceConvId)
+                        if active.isLockedForPasswordChange, let user = active.currentUser {
+                            HubForceChangePasswordCard(hubStore: hubStore, user: user)
+                        } else {
+                            if hubStore.collabCapability != .unsupported {
+                                HubActiveCollabRunsStrip(
+                                    hubStore: hubStore,
+                                    conversationFilterId: hubStore.selectedConversationId
+                                ) { sourceConvId, threadId in
+                                    collabHistoryTarget = HubCollabHistoryTarget(
+                                        conversationId: sourceConvId,
+                                        initialThreadId: threadId
+                                    )
+                                    Task {
+                                        await hubStore.selectCollabThread(threadId, conversationId: sourceConvId)
+                                    }
                                 }
                             }
-                        }
-                        conversationsCard(domain: active)
-                        if let convId = hubStore.selectedConversationId {
-                            activeRoomCard(conversationId: convId, domain: active)
+                            conversationsCard(domain: active)
+                            if let convId = hubStore.selectedConversationId {
+                                activeRoomCard(conversationId: convId, domain: active)
+                            }
                         }
                     }
                     if let notice = hubStore.nodeNotice {
@@ -112,6 +124,12 @@ struct HubConnectionSheet: View {
             }
             .sheet(isPresented: $showPairSheet) {
                 PairRustHubSheet(hubStore: hubStore)
+            }
+            .sheet(isPresented: $showAuthSignInSheet) {
+                HubAuthSignInSheet(hubStore: hubStore)
+            }
+            .sheet(isPresented: $showSelfPairingSheet) {
+                HubSelfPairingSheet(hubStore: hubStore)
             }
             .sheet(item: previewSheetBinding) { wrapper in
                 HubAttachmentPreviewSheet(attachment: wrapper.attachment)
@@ -229,14 +247,26 @@ struct HubConnectionSheet: View {
 
                     if active.grant == nil {
                         Button {
-                            showPairSheet = true
+                            showAuthSignInSheet = true
                         } label: {
-                            Text("一次性配对")
+                            Text("账号登录")
                                 .font(ArkFont.semibold(12))
                                 .foregroundStyle(ArkTheme.obsidian)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 34)
                                 .background(Color(red: 0.985, green: 0.980, blue: 0.972), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            showPairSheet = true
+                        } label: {
+                            Text("配对码")
+                                .font(ArkFont.semibold(12))
+                                .foregroundStyle(.white)
+                                .frame(height: 34)
+                                .padding(.horizontal, 12)
+                                .background(Color.white.opacity(0.14), in: Capsule())
                         }
                         .buttonStyle(.plain)
                     } else {
@@ -254,26 +284,64 @@ struct HubConnectionSheet: View {
                                 .background(Color(red: 0.985, green: 0.980, blue: 0.972), in: Capsule())
                         }
                         .buttonStyle(.plain)
+
+                        Button {
+                            showSelfPairingSheet = true
+                        } label: {
+                            Image(systemName: "qrcode")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                                .background(Color.white.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("签发设备配对码")
+
+                        Button {
+                            Task { await hubStore.logoutActiveDomain() }
+                        } label: {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(ArkTheme.rose)
+                                .frame(width: 34, height: 34)
+                                .background(Color.white.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("退出当前账号域")
                     }
                 }
             } else {
                 Text("尚未配置 Rust Hub 服务器")
                     .font(ArkFont.bold(16))
                     .foregroundStyle(.white)
-                Text("支持多 Hub 与多账号 Keychain 严格分域隔离，不影响旧桌面配对。")
+                Text("支持邮箱密码 / 邀请码 / 动态可选 OAuth 登录与多 Hub Keychain 严格分域隔离，不影响旧桌面配对。")
                     .font(ArkFont.regular(12))
                     .foregroundStyle(Color.white.opacity(0.65))
-                Button {
-                    showAddHubSheet = true
-                } label: {
-                    Text("添加 Rust Hub")
-                        .font(ArkFont.semibold(12.5))
-                        .foregroundStyle(ArkTheme.obsidian)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color(red: 0.985, green: 0.980, blue: 0.972), in: Capsule())
+                HStack(spacing: 8) {
+                    Button {
+                        showAuthSignInSheet = true
+                    } label: {
+                        Text("账号登录 / 邀请激活")
+                            .font(ArkFont.semibold(12.5))
+                            .foregroundStyle(ArkTheme.obsidian)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color(red: 0.985, green: 0.980, blue: 0.972), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        showAddHubSheet = true
+                    } label: {
+                        Text("手动添加域")
+                            .font(ArkFont.semibold(12.5))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(16)

@@ -137,6 +137,18 @@ public actor HubApiClient {
         clockOffsetMs = offsetFromStart
 
         let capabilities = (json["capabilities"] as? [Any])?.compactMap { $0 as? String } ?? []
+        let authObj = json["auth"] as? [String: Any]
+        let selfReg = (authObj?["selfRegistrationEnabled"] as? Bool)
+            ?? (json["selfRegistrationEnabled"] as? Bool)
+            ?? false
+        let regPolicy = HubRegistrationPolicy(
+            wireValue: (authObj?["registrationPolicy"] as? String)
+                ?? (json["registrationPolicy"] as? String)
+        )
+        let oauthProviders = HubOAuthProvider.normalizeList(
+            authObj?["oauthProviders"] ?? json["oauthProviders"]
+        )
+        let publicOrigin = (json["publicOrigin"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let info = HubServerInfo(
             runtime: json["runtime"] as? String,
             hubId: state.profile.hubId,
@@ -147,7 +159,11 @@ public actor HubApiClient {
             minClientVersion: minVerString,
             capabilities: capabilities,
             wsPath: (json["wsPath"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/api/hub/v1/ws",
-            serverTimeMs: serverTimeMs
+            serverTimeMs: serverTimeMs,
+            publicOrigin: publicOrigin,
+            selfRegistrationEnabled: selfReg,
+            registrationPolicy: regPolicy == .unknown ? .inviteOnly : regPolicy,
+            oauthProviders: oauthProviders
         )
 
         var next = state
@@ -156,6 +172,876 @@ public actor HubApiClient {
         next.blockReason = nil
         try persist(next)
         return info
+    }
+
+    // MARK: - 2A. Account Auth Discovery, Password/Invite Login, Forced Password Change & OAuth Exchange
+
+    /// Discovers Hub identity, protocol compatibility, clock offset, and auth methods (`/health` + `/auth/methods`)
+    /// BEFORE a local `(hubId, accountId)` domain exists so users can sign in with only Hub URL + credentials.
+    public static func discoverServer(
+        endpointUrl: String,
+        allowLoopbackHttp: Bool = false,
+        session: URLSession? = nil,
+        clientVersion: String = HubProtocolConstants.clientVersion,
+        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    ) async throws -> HubDiscoveredServer {
+        let baseURL = try HubTransportSecurity.validateEndpointURL(endpointUrl, allowLoopback: allowLoopbackHttp)
+        let activeSession = session ?? HubTransportSecurity.makeSecureSession()
+
+        let startMs = nowMs()
+        let healthJson = try await unauthenticatedRequest(
+            baseURL: baseURL,
+            allowLoopbackHttp: allowLoopbackHttp,
+            path: "health",
+            method: "GET",
+            queryItems: [URLQueryItem(name: "clientVersion", value: clientVersion)],
+            body: nil,
+            extraHeaders: ["X-Client-Version": clientVersion],
+            session: activeSession,
+            serverNowMs: startMs
+        )
+        let endMs = nowMs()
+
+        let protocolVersion = healthJson["protocolVersion"] as? String
+        guard protocolVersion == HubProtocolConstants.protocolVersion else {
+            throw HubClientError.incompatibleProtocol(
+                actual: protocolVersion,
+                expected: HubProtocolConstants.protocolVersion
+            )
+        }
+        guard let serverHubId = healthJson["hubId"] as? String,
+              HubProfile.isValidIdentifier(serverHubId)
+        else {
+            throw HubClientError.malformedResponse("Missing or invalid hubId in /health")
+        }
+        let minVerString = (healthJson["minClientVersion"] as? String) ?? "unknown"
+        guard let minVer = HubSemVer(parsing: minVerString),
+              let myVer = HubSemVer(parsing: clientVersion),
+              minVer <= myVer
+        else {
+            throw HubClientError.clientVersionUnsupported(client: clientVersion, minimum: minVerString)
+        }
+        guard let serverTimeMs = staticInt64Value(healthJson["serverTimeMs"]) else {
+            throw HubClientError.malformedResponse("Missing serverTimeMs in /health")
+        }
+        let offsetFromStart = serverTimeMs - startMs
+        let offsetFromEnd = serverTimeMs - endMs
+        let limit = HubProtocolConstants.maxClockSkewMs
+        guard (-limit...limit).contains(offsetFromStart), (-limit...limit).contains(offsetFromEnd) else {
+            throw HubClientError.clockSkewExceeded(offsetMs: offsetFromStart)
+        }
+
+        let healthAuthObj = healthJson["auth"] as? [String: Any]
+        let healthSelfReg = (healthAuthObj?["selfRegistrationEnabled"] as? Bool)
+            ?? (healthJson["selfRegistrationEnabled"] as? Bool)
+            ?? false
+        let healthPolicyRaw = HubRegistrationPolicy(
+            wireValue: (healthAuthObj?["registrationPolicy"] as? String)
+                ?? (healthJson["registrationPolicy"] as? String)
+        )
+        let healthPolicy: HubRegistrationPolicy = healthPolicyRaw == .unknown ? .inviteOnly : healthPolicyRaw
+        let healthOAuth = HubOAuthProvider.normalizeList(
+            healthAuthObj?["oauthProviders"] ?? healthJson["oauthProviders"]
+        )
+
+        var resolvedMethods = HubAuthMethodsInfo(
+            passwordEnabled: true,
+            selfRegistrationEnabled: healthSelfReg,
+            registrationPolicy: healthPolicy,
+            oauthProviders: healthOAuth,
+            source: "health_fallback"
+        )
+
+        do {
+            let methodsJson = try await unauthenticatedRequest(
+                baseURL: baseURL,
+                allowLoopbackHttp: allowLoopbackHttp,
+                path: "auth/methods",
+                method: "GET",
+                queryItems: [],
+                body: nil,
+                extraHeaders: ["X-Client-Version": clientVersion],
+                session: activeSession,
+                serverNowMs: serverTimeMs
+            )
+            resolvedMethods = parseAuthMethods(from: methodsJson, fallback: resolvedMethods)
+        } catch let error as HubClientError {
+            // Older Hub baselines without `/auth/methods` fall back safely to `/health` auth block.
+            if case .httpRejected(let status, _, _) = error, status == 404 || status == 405 || status == 501 {
+                // Keep health fallback.
+            } else {
+                throw error
+            }
+        }
+
+        let capabilities = (healthJson["capabilities"] as? [Any])?.compactMap { $0 as? String } ?? []
+        let publicOrigin = (healthJson["publicOrigin"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let serverInfo = HubServerInfo(
+            runtime: healthJson["runtime"] as? String,
+            hubId: serverHubId,
+            hubVersion: healthJson["hubVersion"] as? String,
+            buildCommit: healthJson["buildCommit"] as? String,
+            builtAt: healthJson["builtAt"] as? String,
+            protocolVersion: HubProtocolConstants.protocolVersion,
+            minClientVersion: minVerString,
+            capabilities: capabilities,
+            wsPath: (healthJson["wsPath"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/api/hub/v1/ws",
+            serverTimeMs: serverTimeMs,
+            publicOrigin: publicOrigin,
+            selfRegistrationEnabled: resolvedMethods.selfRegistrationEnabled,
+            registrationPolicy: resolvedMethods.registrationPolicy,
+            oauthProviders: resolvedMethods.oauthProviders
+        )
+
+        return HubDiscoveredServer(
+            endpointUrl: endpointUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            allowLoopbackHttp: allowLoopbackHttp,
+            serverInfo: serverInfo,
+            authMethods: resolvedMethods
+        )
+    }
+
+    /// Signs in with email or legacy username + password against a discovered Hub and automatically
+    /// creates/binds the server-authoritative `(hubId, accountId)` Keychain domain.
+    @discardableResult
+    public static func loginWithPassword(
+        discovered: HubDiscoveredServer,
+        identifier: String,
+        password: String,
+        deviceName: String = "BotArk iOS",
+        displayName: String? = nil,
+        tenantId: String? = nil,
+        includeAttachmentRead: Bool = false,
+        store: HubDomainStore,
+        session: URLSession? = nil,
+        clientVersion: String = HubProtocolConstants.clientVersion,
+        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    ) async throws -> HubLoginResult {
+        let cleanId = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, !password.isEmpty else {
+            throw HubClientError.authRestricted(
+                HubAuthErrorDescriptor.describe(rawCode: "INVALID_CREDENTIALS")
+            )
+        }
+        let baseURL = try HubTransportSecurity.validateEndpointURL(
+            discovered.endpointUrl,
+            allowLoopback: discovered.allowLoopbackHttp
+        )
+        let activeSession = session ?? HubTransportSecurity.makeSecureSession()
+        var requestedScopes = HubProtocolConstants.interactiveAuthScopes
+        if includeAttachmentRead {
+            requestedScopes.append(HubProtocolConstants.attachmentReadScope)
+        }
+
+        var payload: [String: Any] = [
+            "username": cleanId,
+            "identifier": cleanId,
+            "password": password,
+            "deviceName": deviceName,
+            "platform": "ios",
+            "requestedScopes": requestedScopes
+        ]
+        if let tenantId, !tenantId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["tenantId"] = tenantId.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let response = try await unauthenticatedRequest(
+            baseURL: baseURL,
+            allowLoopbackHttp: discovered.allowLoopbackHttp,
+            path: "auth/login",
+            method: "POST",
+            queryItems: [],
+            body: payload,
+            extraHeaders: ["X-Client-Version": clientVersion],
+            session: activeSession,
+            serverNowMs: discovered.serverInfo.serverTimeMs
+        )
+
+        return try persistAuthenticatedLogin(
+            response: response,
+            expectedHubId: discovered.serverInfo.hubId,
+            endpointUrl: discovered.endpointUrl,
+            allowLoopbackHttp: discovered.allowLoopbackHttp,
+            serverInfo: discovered.serverInfo,
+            displayNameOverride: displayName,
+            fallbackScopes: requestedScopes,
+            store: store,
+            serverNowMs: discovered.serverInfo.serverTimeMs
+        )
+    }
+
+    /// Activates a new account using a mandatory admin `inviteToken`.
+    /// Security invariant: NEVER transmits client-supplied `accountId`, `userId`, `tenantId`, or `role`.
+    @discardableResult
+    public static func registerWithInvite(
+        discovered: HubDiscoveredServer,
+        inviteToken: String,
+        email: String?,
+        username: String?,
+        password: String,
+        displayName: String? = nil,
+        deviceName: String = "BotArk iOS",
+        includeAttachmentRead: Bool = false,
+        store: HubDomainStore,
+        session: URLSession? = nil,
+        clientVersion: String = HubProtocolConstants.clientVersion
+    ) async throws -> HubInviteRegisterResult {
+        let cleanInvite = inviteToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanInvite.isEmpty else {
+            throw HubClientError.authRestricted(
+                HubAuthErrorDescriptor.describe(rawCode: "INVITATION_REQUIRED")
+            )
+        }
+        let baseURL = try HubTransportSecurity.validateEndpointURL(
+            discovered.endpointUrl,
+            allowLoopback: discovered.allowLoopbackHttp
+        )
+        let activeSession = session ?? HubTransportSecurity.makeSecureSession()
+        var requestedScopes = HubProtocolConstants.interactiveAuthScopes
+        if includeAttachmentRead {
+            requestedScopes.append(HubProtocolConstants.attachmentReadScope)
+        }
+
+        var payload: [String: Any] = [
+            "inviteToken": cleanInvite,
+            "password": password,
+            "deviceName": deviceName,
+            "platform": "ios",
+            "requestedScopes": requestedScopes
+        ]
+        if let email = email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+            payload["email"] = email
+        }
+        if let username = username?.trimmingCharacters(in: .whitespacesAndNewlines), !username.isEmpty {
+            payload["username"] = username
+        }
+        if let displayName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !displayName.isEmpty {
+            payload["displayName"] = displayName
+        }
+
+        let response = try await unauthenticatedRequest(
+            baseURL: baseURL,
+            allowLoopbackHttp: discovered.allowLoopbackHttp,
+            path: "auth/register",
+            method: "POST",
+            queryItems: [],
+            body: payload,
+            extraHeaders: ["X-Client-Version": clientVersion],
+            session: activeSession,
+            serverNowMs: discovered.serverInfo.serverTimeMs
+        )
+
+        // If backend issued device session directly in register response, bind domain immediately.
+        if response["device"] is [String: Any],
+           response["accessToken"] is String,
+           response["refreshToken"] is String
+        {
+            let loginResult = try persistAuthenticatedLogin(
+                response: response,
+                expectedHubId: discovered.serverInfo.hubId,
+                endpointUrl: discovered.endpointUrl,
+                allowLoopbackHttp: discovered.allowLoopbackHttp,
+                serverInfo: discovered.serverInfo,
+                displayNameOverride: nil,
+                fallbackScopes: requestedScopes,
+                store: store,
+                serverNowMs: discovered.serverInfo.serverTimeMs
+            )
+            return HubInviteRegisterResult(
+                user: loginResult.user,
+                grant: loginResult.grant,
+                profile: loginResult.profile
+            )
+        }
+
+        guard let userObj = response["user"] as? [String: Any],
+              let user = HubUserView.parse(from: userObj)
+        else {
+            throw HubClientError.malformedResponse("Missing user object in /auth/register response")
+        }
+        return HubInviteRegisterResult(user: user, grant: nil, profile: nil)
+    }
+
+    /// Exchanges a 60-second single-use `exchange_code` + PKCE `app_code_verifier` for a device session
+    /// via `POST /api/hub/v1/auth/oauth/exchange` and auto-binds the server `(hubId, accountId)` domain.
+    @discardableResult
+    public static func exchangeOAuthCode(
+        verification: HubOAuthCallbackVerification,
+        serverInfo: HubServerInfo? = nil,
+        deviceName: String = "BotArk iOS",
+        displayName: String? = nil,
+        includeAttachmentRead: Bool = false,
+        store: HubDomainStore,
+        session: URLSession? = nil,
+        clientVersion: String = HubProtocolConstants.clientVersion,
+        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    ) async throws -> HubLoginResult {
+        let pending = verification.pendingSession
+        let baseURL = try HubTransportSecurity.validateEndpointURL(
+            pending.endpointUrl,
+            allowLoopback: pending.allowLoopbackHttp
+        )
+        let activeSession = session ?? HubTransportSecurity.makeSecureSession()
+        var requestedScopes = HubProtocolConstants.interactiveAuthScopes
+        if includeAttachmentRead {
+            requestedScopes.append(HubProtocolConstants.attachmentReadScope)
+        }
+
+        let serverNow = serverInfo?.serverTimeMs ?? nowMs()
+        let payload: [String: Any] = [
+            "provider": pending.provider.rawValue,
+            "exchangeCode": verification.exchangeCode,
+            "appCodeVerifier": pending.appCodeVerifier,
+            "appState": pending.appState,
+            "deviceName": deviceName,
+            "platform": "ios",
+            "requestedScopes": requestedScopes
+        ]
+
+        let response = try await unauthenticatedRequest(
+            baseURL: baseURL,
+            allowLoopbackHttp: pending.allowLoopbackHttp,
+            path: "auth/oauth/exchange",
+            method: "POST",
+            queryItems: [],
+            body: payload,
+            extraHeaders: ["X-Client-Version": clientVersion],
+            session: activeSession,
+            serverNowMs: serverNow
+        )
+
+        return try persistAuthenticatedLogin(
+            response: response,
+            expectedHubId: pending.hubId,
+            endpointUrl: pending.endpointUrl,
+            allowLoopbackHttp: pending.allowLoopbackHttp,
+            serverInfo: serverInfo,
+            displayNameOverride: displayName,
+            fallbackScopes: requestedScopes,
+            store: store,
+            serverNowMs: serverNow
+        )
+    }
+
+    @discardableResult
+    public func fetchAuthMethods() async throws -> HubAuthMethodsInfo {
+        let info = try await probe()
+        let fallback = HubAuthMethodsInfo(
+            passwordEnabled: true,
+            selfRegistrationEnabled: info.selfRegistrationEnabled,
+            registrationPolicy: info.registrationPolicy,
+            oauthProviders: info.oauthProviders,
+            source: "health_fallback"
+        )
+        do {
+            let json = try await rawRequest(
+                path: "auth/methods",
+                method: "GET",
+                queryItems: [],
+                bearer: nil,
+                body: nil,
+                idempotencyKey: nil,
+                extraHeaders: ["X-Client-Version": clientVersion],
+                isRefreshEndpoint: false,
+                isPairingEndpoint: false,
+                isAttachmentEndpoint: false,
+                maxResponseBytes: HubProtocolConstants.maxPayloadBytes,
+                scopedConversationId: nil
+            )
+            return Self.parseAuthMethods(from: json, fallback: fallback)
+        } catch let error as HubClientError {
+            if case .httpRejected(let status, _, _) = error, status == 404 || status == 405 || status == 501 {
+                return fallback
+            }
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func loginWithPassword(
+        identifier: String,
+        password: String,
+        deviceName: String = "BotArk iOS",
+        tenantId: String? = nil,
+        includeAttachmentRead: Bool = false
+    ) async throws -> HubLoginResult {
+        let cleanId = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, !password.isEmpty else {
+            throw HubClientError.authRestricted(
+                HubAuthErrorDescriptor.describe(rawCode: "INVALID_CREDENTIALS")
+            )
+        }
+        _ = try await probe()
+        if state.blocked {
+            throw HubClientError.hubBlocked(state.blockReason ?? "Incompatible Hub")
+        }
+
+        var requestedScopes = HubProtocolConstants.interactiveAuthScopes
+        if includeAttachmentRead {
+            requestedScopes.append(HubProtocolConstants.attachmentReadScope)
+        }
+        var payload: [String: Any] = [
+            "username": cleanId,
+            "identifier": cleanId,
+            "password": password,
+            "deviceName": deviceName,
+            "platform": "ios",
+            "requestedScopes": requestedScopes
+        ]
+        if let tenantId, !tenantId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["tenantId"] = tenantId.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let response = try await rawRequest(
+            path: "auth/login",
+            method: "POST",
+            queryItems: [],
+            bearer: nil,
+            body: payload,
+            idempotencyKey: nil,
+            extraHeaders: [:],
+            isRefreshEndpoint: false,
+            isPairingEndpoint: false,
+            isAttachmentEndpoint: false,
+            maxResponseBytes: HubProtocolConstants.maxPayloadBytes,
+            scopedConversationId: nil
+        )
+        let grant = try acceptGrant(from: response, previous: nil, fallbackScopes: requestedScopes)
+        let userObj = response["user"] as? [String: Any]
+        let parsedUser = userObj.flatMap { HubUserView.parse(from: $0, fallbackAccountId: state.profile.accountId) }
+        let topMustChange = (response["mustChangePassword"] as? Bool) ?? false
+        var user = parsedUser ?? HubUserView(
+            userId: cleanId,
+            username: cleanId,
+            displayName: cleanId,
+            tenantId: "default",
+            accountId: state.profile.accountId,
+            role: .member,
+            status: .active,
+            mustChangePassword: topMustChange
+        )
+        if topMustChange {
+            user.mustChangePassword = true
+        }
+        var next = state
+        next.currentUser = user
+        next.authRestriction = nil
+        try persist(next)
+        return HubLoginResult(
+            profile: next.profile,
+            user: user,
+            grant: grant,
+            mustChangePassword: user.mustChangePassword
+        )
+    }
+
+    @discardableResult
+    public func fetchAuthMe() async throws -> HubUserView {
+        let startDomainEpoch = domainEpoch
+        let response = try await authorizedRequest(
+            path: "auth/me",
+            method: "GET",
+            queryItems: [],
+            body: nil,
+            idempotencyKey: nil,
+            scopedConversationId: nil
+        )
+        try ensureNotRevoked(domainEpoch: startDomainEpoch)
+        try checkResponseOwnership(response)
+
+        guard let userObj = response["user"] as? [String: Any],
+              var user = HubUserView.parse(from: userObj, fallbackAccountId: state.profile.accountId)
+        else {
+            throw HubClientError.malformedResponse("Missing user object in /auth/me response")
+        }
+        if (response["mustChangePassword"] as? Bool) == true {
+            user.mustChangePassword = true
+        }
+        if user.isDisabled {
+            let descriptor = HubAuthErrorDescriptor.describe(rawCode: "USER_DISABLED")
+            invalidateCurrentDomainCredentials(restriction: descriptor)
+            throw HubClientError.authRestricted(descriptor)
+        }
+        var next = state
+        next.currentUser = user
+        next.authRestriction = nil
+        try persist(next)
+        return user
+    }
+
+    public func logout() async {
+        if state.grant != nil {
+            _ = try? await authorizedRequest(
+                path: "auth/logout",
+                method: "POST",
+                queryItems: [],
+                body: [:],
+                idempotencyKey: nil,
+                scopedConversationId: nil
+            )
+        }
+        invalidateCurrentDomainCredentials(restriction: nil)
+    }
+
+    @discardableResult
+    public func changePassword(
+        currentPassword: String,
+        newPassword: String
+    ) async throws -> HubPasswordChangeResult {
+        guard !currentPassword.isEmpty, !newPassword.isEmpty else {
+            throw HubClientError.authRestricted(
+                HubAuthErrorDescriptor.describe(rawCode: "INVALID_CREDENTIALS", rawMessage: "当前密码和新密码均不能为空")
+            )
+        }
+        guard var grant = state.grant else {
+            throw HubClientError.notAuthenticated
+        }
+
+        // Only refresh preemptively when NOT in MUST_CHANGE_PASSWORD gate and the access token is near expiry.
+        // Rust Hub's `/sessions/refresh` rejects `must_change_password` sessions with 403 MUST_CHANGE_PASSWORD,
+        // and wrong `currentPassword` returns 401 UNAUTHORIZED — NEVER enter an automatic 401 -> refresh -> retry loop.
+        if !state.isLockedForPasswordChange,
+           grant.accessExpiresAtMs <= currentServerNowMs() + HubProtocolConstants.refreshLeewayMs
+        {
+            grant = try await refreshSession()
+        }
+
+        let response: [String: Any]
+        do {
+            response = try await rawRequest(
+                path: "auth/password/change",
+                method: "POST",
+                queryItems: [],
+                bearer: grant.accessToken,
+                body: [
+                    "currentPassword": currentPassword,
+                    "newPassword": newPassword
+                ],
+                idempotencyKey: nil,
+                extraHeaders: [:],
+                isRefreshEndpoint: false,
+                isPairingEndpoint: false,
+                isAttachmentEndpoint: false,
+                maxResponseBytes: HubProtocolConstants.maxPayloadBytes,
+                scopedConversationId: nil
+            )
+        } catch HubClientError.unauthorized {
+            // Preserve the active session grant so the user can retry immediately with the correct current password.
+            throw HubClientError.authRestricted(
+                HubAuthErrorDescriptor.describe(
+                    rawCode: "INVALID_CREDENTIALS",
+                    rawMessage: "当前密码不正确，请核对后重试"
+                )
+            )
+        }
+
+        var newGrant: HubGrant?
+        if response["device"] is [String: Any],
+           response["accessToken"] is String,
+           response["refreshToken"] is String
+        {
+            newGrant = try acceptGrant(
+                from: response,
+                previous: state.grant,
+                fallbackScopes: state.grant?.grantedScopes ?? HubProtocolConstants.interactiveAuthScopes
+            )
+        }
+
+        let requiresRelogin = (response["requiresRelogin"] as? Bool)
+            ?? (response["reloginRequired"] as? Bool)
+            ?? (newGrant == nil && (response["sessionRevoked"] as? Bool == true))
+
+        var next = state
+        if var user = next.currentUser {
+            user.mustChangePassword = false
+            next.currentUser = user
+        }
+        next.authRestriction = nil
+        try persist(next)
+
+        if requiresRelogin {
+            invalidateCurrentDomainCredentials(restriction: nil)
+        }
+
+        return HubPasswordChangeResult(ok: true, requiresRelogin: requiresRelogin, grant: newGrant)
+    }
+
+    @discardableResult
+    public func issueSelfPairingChallenge(
+        allowedScopes: [String]? = nil
+    ) async throws -> HubSelfPairingChallenge {
+        var body: [String: Any] = [:]
+        if let allowedScopes, !allowedScopes.isEmpty {
+            body["allowedScopes"] = allowedScopes
+        }
+        let response = try await authorizedRequest(
+            path: "auth/pairing/challenges",
+            method: "POST",
+            queryItems: [],
+            body: body,
+            idempotencyKey: nil,
+            scopedConversationId: nil
+        )
+        // Rust Hub (`server.rs`) returns `{ "ok": true, "challenge": { "pairingToken", "expiresAtMs", "allowedScopes" } }`.
+        // Prefer the nested `challenge` object and fall back to top-level fields for backward compatibility.
+        let challengeObj = response["challenge"] as? [String: Any]
+        let token = (challengeObj?["pairingToken"] as? String)
+            ?? (challengeObj?["token"] as? String)
+            ?? (response["pairingToken"] as? String)
+            ?? (response["token"] as? String)
+        guard let token, !token.isEmpty else {
+            throw HubClientError.malformedResponse("Missing pairingToken in /auth/pairing/challenges response")
+        }
+        let scopes = (challengeObj?["allowedScopes"] as? [Any])?.compactMap { $0 as? String }
+            ?? (response["allowedScopes"] as? [Any])?.compactMap { $0 as? String }
+            ?? allowedScopes
+            ?? HubProtocolConstants.minimalPairingScopes
+        let expiresAtMs = int64Value(challengeObj?["expiresAtMs"])
+            ?? int64Value(response["expiresAtMs"])
+        let pairingUri = (challengeObj?["pairingUri"] as? String)
+            ?? (response["pairingUri"] as? String)
+        return HubSelfPairingChallenge(
+            pairingToken: token,
+            expiresAtMs: expiresAtMs,
+            allowedScopes: scopes,
+            pairingUri: pairingUri
+        )
+    }
+
+    private static func parseAuthMethods(
+        from json: [String: Any],
+        fallback: HubAuthMethodsInfo
+    ) -> HubAuthMethodsInfo {
+        let authObj = (json["auth"] as? [String: Any]) ?? json
+        let passwordEnabled = (authObj["passwordEnabled"] as? Bool) ?? fallback.passwordEnabled
+        let selfReg = (authObj["selfRegistrationEnabled"] as? Bool) ?? fallback.selfRegistrationEnabled
+        let parsedPolicy = HubRegistrationPolicy(wireValue: authObj["registrationPolicy"] as? String)
+        let policy = parsedPolicy == .unknown ? fallback.registrationPolicy : parsedPolicy
+        let providers = authObj["oauthProviders"] != nil
+            ? HubOAuthProvider.normalizeList(authObj["oauthProviders"])
+            : fallback.oauthProviders
+        return HubAuthMethodsInfo(
+            passwordEnabled: passwordEnabled,
+            selfRegistrationEnabled: selfReg,
+            registrationPolicy: policy,
+            oauthProviders: providers,
+            source: "auth_methods"
+        )
+    }
+
+    private static func unauthenticatedRequest(
+        baseURL: URL,
+        allowLoopbackHttp: Bool,
+        path: String,
+        method: String,
+        queryItems: [URLQueryItem],
+        body: [String: Any]?,
+        extraHeaders: [String: String],
+        session: URLSession,
+        serverNowMs: Int64
+    ) async throws -> [String: Any] {
+        var url = baseURL.appendingPathComponent("api/hub/v1")
+        for segment in path.split(separator: "/") {
+            url.appendPathComponent(String(segment))
+        }
+        if !queryItems.isEmpty {
+            guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                throw HubClientError.unsafeEndpoint("Failed to construct URL components")
+            }
+            comps.queryItems = queryItems
+            guard let built = comps.url else {
+                throw HubClientError.unsafeEndpoint("Failed to construct query URL")
+            }
+            url = built
+        }
+        _ = try HubTransportSecurity.validateRequestURL(url, allowLoopback: allowLoopbackHttp)
+
+        var request = URLRequest(url: url)
+        let upperMethod = method.uppercased()
+        request.httpMethod = upperMethod
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        for (k, v) in extraHeaders {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
+        if upperMethod != "GET" && upperMethod != "HEAD" {
+            request.setValue(String(serverNowMs), forHTTPHeaderField: "X-Hub-Timestamp")
+            request.setValue(UUID().uuidString, forHTTPHeaderField: "X-Hub-Nonce")
+        }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
+        }
+
+        let (data, response) = try await session.data(for: request)
+        guard data.count <= HubProtocolConstants.maxPayloadBytes else {
+            throw HubClientError.payloadTooLarge
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw HubClientError.malformedResponse("Non-HTTP response")
+        }
+        let parsed = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any]
+        let nestedError = parsed?["error"] as? [String: Any]
+        let code = (parsed?["code"] as? String) ?? (nestedError?["code"] as? String)
+        let message = (parsed?["message"] as? String)
+            ?? (nestedError?["message"] as? String)
+            ?? (parsed?["error"] as? String)
+
+        if let mapped = mapStructuredAuthError(status: http.statusCode, rawCode: code, rawMessage: message) {
+            throw HubClientError.authRestricted(mapped)
+        }
+
+        guard let parsed else {
+            throw HubClientError.httpRejected(status: http.statusCode, code: nil, message: "Non-JSON response")
+        }
+        guard (200...299).contains(http.statusCode), (parsed["ok"] as? Bool) == true else {
+            throw HubClientError.httpRejected(status: http.statusCode, code: code, message: message)
+        }
+        return parsed
+    }
+
+    private static func persistAuthenticatedLogin(
+        response: [String: Any],
+        expectedHubId: String,
+        endpointUrl: String,
+        allowLoopbackHttp: Bool,
+        serverInfo: HubServerInfo?,
+        displayNameOverride: String?,
+        fallbackScopes: [String],
+        store: HubDomainStore,
+        serverNowMs: Int64
+    ) throws -> HubLoginResult {
+        if let rawHubId = response["hubId"] as? String, rawHubId != expectedHubId {
+            throw HubClientError.hubIdentityMismatch(expected: expectedHubId, actual: rawHubId)
+        }
+        guard let device = response["device"] as? [String: Any],
+              let accountId = device["accountId"] as? String,
+              HubProfile.isValidIdentifier(accountId),
+              let deviceId = device["deviceId"] as? String, !deviceId.isEmpty,
+              let fingerprint = device["deviceKeyFingerprint"] as? String, !fingerprint.isEmpty,
+              let accessToken = response["accessToken"] as? String, !accessToken.isEmpty,
+              let refreshToken = response["refreshToken"] as? String, !refreshToken.isEmpty,
+              let expiresAtMs = staticInt64Value(device["accessExpiresAtMs"]),
+              let issuedAtMs = staticInt64Value(device["createdAtMs"]) ?? staticInt64Value(device["lastSeenAtMs"])
+        else {
+            throw HubClientError.invalidGrant(reason: "Missing required credential fields in auth response")
+        }
+
+        let maxTtl = HubProtocolConstants.maxAccessTokenTtlMs
+        let ttlFromIssued = expiresAtMs - issuedAtMs
+        let ttlFromNow = expiresAtMs - serverNowMs
+        guard (1...maxTtl).contains(ttlFromIssued), (1...maxTtl).contains(ttlFromNow) else {
+            throw HubClientError.invalidGrant(reason: "Token TTL outside allowed 1...\(maxTtl)ms window")
+        }
+
+        let scopes = (device["scopes"] as? [Any])?.compactMap { $0 as? String } ?? fallbackScopes
+        let grant = HubGrant(
+            deviceId: deviceId,
+            fingerprint: fingerprint,
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            accessExpiresAtMs: expiresAtMs,
+            grantedScopes: scopes
+        )
+
+        let userObj = response["user"] as? [String: Any]
+        let topMustChange = (response["mustChangePassword"] as? Bool) ?? false
+        var user = userObj.flatMap { HubUserView.parse(from: $0, fallbackAccountId: accountId) } ?? HubUserView(
+            userId: accountId,
+            username: accountId,
+            displayName: displayNameOverride ?? accountId,
+            tenantId: "default",
+            accountId: accountId,
+            role: .member,
+            status: .active,
+            mustChangePassword: topMustChange
+        )
+        if topMustChange {
+            user.mustChangePassword = true
+        }
+        if user.isDisabled {
+            throw HubClientError.authRestricted(HubAuthErrorDescriptor.describe(rawCode: "USER_DISABLED"))
+        }
+
+        let resolvedDisplayName: String = {
+            if let override = displayNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+                return override
+            }
+            if let host = URLComponents(string: endpointUrl)?.host, !host.isEmpty {
+                return "\(user.displayName) · \(host)"
+            }
+            return user.displayName
+        }()
+
+        let existing = store.loadDomain(hubId: expectedHubId, accountId: accountId)
+        let profile = existing?.profile ?? HubProfile(
+            hubId: expectedHubId,
+            accountId: accountId,
+            displayName: resolvedDisplayName,
+            endpointUrl: endpointUrl,
+            allowLoopbackHttp: allowLoopbackHttp
+        )
+        try profile.validate()
+
+        var next = existing ?? HubDomainState(profile: profile)
+        next.grant = grant
+        if let serverInfo {
+            next.serverInfo = serverInfo
+        }
+        next.currentUser = user
+        next.authRestriction = nil
+        next.blocked = false
+        next.blockReason = nil
+        try store.saveDomain(next)
+        store.setActiveDomainKey(profile.domainKey)
+
+        return HubLoginResult(
+            profile: profile,
+            user: user,
+            grant: grant,
+            mustChangePassword: user.mustChangePassword
+        )
+    }
+
+    private static func mapStructuredAuthError(
+        status: Int,
+        rawCode: String?,
+        rawMessage: String?
+    ) -> HubAuthErrorDescriptor? {
+        guard status >= 400 else { return nil }
+        let canonical = HubAuthErrorCode.canonicalize(rawCode: rawCode, status: status)
+        switch canonical {
+        case .userDisabled,
+             .accountPending,
+             .mustChangePassword,
+             .invitationRequired,
+             .accountExistsExplicitLinkRequired,
+             .inviteInvalid,
+             .inviteExpired,
+             .inviteExhausted,
+             .inviteRevoked,
+             .oauthDisabled,
+             .oauthStateInvalid,
+             .oauthPkceMismatch,
+             .oauthRedirectInvalid,
+             .verifiedEmailRequired,
+             .registrationClosed,
+             .adminRequired,
+             .lastAdmin,
+             .lastLoginMethod,
+             .invalidCredentials,
+             .rateLimited:
+            return HubAuthErrorDescriptor.describe(rawCode: rawCode, rawMessage: rawMessage, status: status)
+        case .deviceRevoked, .unauthorized, .unknown:
+            return nil
+        }
+    }
+
+    private static func staticInt64Value(_ raw: Any?) -> Int64? {
+        if let n = raw as? Int64 { return n }
+        if let n = raw as? Int { return Int64(n) }
+        if let n = raw as? NSNumber { return n.int64Value }
+        if let s = raw as? String, let n = Int64(s) { return n }
+        return nil
     }
 
     // MARK: - 2. Pairing (Minimal Scopes + On-Demand attachment:read) & Refresh Rotation
@@ -2057,8 +2943,14 @@ public actor HubApiClient {
     /// Does NOT prematurely advance `lastConfigSeq` before authenticated previews refresh succeeds.
     public func handleWebSocketSignal(_ signal: HubWsSignal, subscribedConversationId: String?) {
         switch signal {
-        case .deviceRevoked:
-            invalidateCurrentDomainCredentials()
+        case .userDisabled(let reason):
+            invalidateCurrentDomainCredentials(
+                restriction: HubAuthErrorDescriptor.describe(rawCode: reason)
+            )
+        case .deviceRevoked(let reason):
+            invalidateCurrentDomainCredentials(
+                restriction: HubAuthErrorDescriptor.describe(rawCode: reason)
+            )
         case .membershipRevoked:
             if let convId = subscribedConversationId {
                 invalidateRevokedRoom(convId)
@@ -2068,16 +2960,20 @@ public actor HubApiClient {
         }
     }
 
-    public func invalidateCurrentDomainCredentials() {
+    public func invalidateCurrentDomainCredentials(restriction: HubAuthErrorDescriptor? = nil) {
         domainEpoch &+= 1
         lastNodeNotice = nil
-        store.clearCredentials(hubId: state.profile.hubId, accountId: state.profile.accountId)
+        store.clearCredentials(
+            hubId: state.profile.hubId,
+            accountId: state.profile.accountId,
+            restriction: restriction
+        )
         if let reloaded = store.loadDomain(hubId: state.profile.hubId, accountId: state.profile.accountId) {
             state = reloaded
         } else {
             var cleanProfile = state.profile
             cleanProfile.revision = ""
-            state = HubDomainState(profile: cleanProfile)
+            state = HubDomainState(profile: cleanProfile, authRestriction: restriction)
         }
     }
 
@@ -2369,12 +3265,51 @@ public actor HubApiClient {
             ?? (nestedError?["message"] as? String)
             ?? (parsed?["error"] as? String)
 
+        // Explicit account disablement always clears ONLY current (hubId, accountId) domain.
+        if lowerCode == "user_disabled" || lowerCode == "account_disabled" {
+            let descriptor = HubAuthErrorDescriptor.describe(
+                rawCode: code ?? "USER_DISABLED",
+                rawMessage: message,
+                status: http.statusCode
+            )
+            if state.grant != nil {
+                invalidateCurrentDomainCredentials(restriction: descriptor)
+            }
+            throw HubClientError.authRestricted(descriptor)
+        }
+
+        // Forced password change gate locks workspace access without wiping the session needed for /auth/password/change.
+        if lowerCode == "must_change_password" || lowerCode == "password_change_required" {
+            let descriptor = HubAuthErrorDescriptor.describe(
+                rawCode: code ?? "MUST_CHANGE_PASSWORD",
+                rawMessage: message,
+                status: http.statusCode
+            )
+            if var user = state.currentUser {
+                user.mustChangePassword = true
+                var next = state
+                next.currentUser = user
+                try? persist(next)
+            }
+            throw HubClientError.authRestricted(descriptor)
+        }
+
         // Explicit device/credential revocation always clears ONLY current (hubId, accountId) domain.
         if lowerCode == "device_revoked" || lowerCode == "credential_revoked" {
             if state.grant != nil {
-                invalidateCurrentDomainCredentials()
+                invalidateCurrentDomainCredentials(
+                    restriction: HubAuthErrorDescriptor.describe(rawCode: code ?? "DEVICE_REVOKED")
+                )
             }
             throw HubClientError.deviceRevoked(code: code ?? "device_revoked")
+        }
+
+        if let structuredAuth = Self.mapStructuredAuthError(
+            status: http.statusCode,
+            rawCode: code,
+            rawMessage: message
+        ) {
+            throw HubClientError.authRestricted(structuredAuth)
         }
 
         // 401 / 4401 handling differs strictly by endpoint.
@@ -2492,6 +3427,7 @@ public actor HubApiClient {
         )
         var next = state
         next.grant = grant
+        next.authRestriction = nil
         try persist(next)
         return grant
     }
