@@ -1394,7 +1394,7 @@ async function main() {
           const secPlain = decryptEnvelope(secRaw, Buffer.from(cfg.masterKey, 'base64url'))
           const allowedActions = new Set([
             ...ALLOWED_AUDIT_ACTIONS,
-            // Rust-First Stage 2/3 strictly allowlisted audit actions (RHEA-678 / RHEA-679)
+            // Rust-First Stage 2/3 strictly allowlisted audit actions (RHEA-678 / RHEA-679 / RHEA-685 / RHEA-700)
             'attachment.uploaded',
             'attachment.read',
             'workspace.op_authorized',
@@ -1406,7 +1406,13 @@ async function main() {
             'conversation.updated',
             'conversation.deleted',
             'friends.updated',
-            'bot_group.updated'
+            'bot_group.updated',
+            'collab.run_created',
+            'collab.run_cancelled',
+            'collab.run_revoked',
+            'collab.thread_created',
+            'collab.thread_archived',
+            'collab.thread_reopened'
           ])
           const allowedReasons = new Set(ALLOWED_AUDIT_REASONS)
           const auditJson = JSON.stringify(secPlain.auditLog)

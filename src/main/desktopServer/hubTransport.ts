@@ -16,11 +16,14 @@ import {
 } from '@shared/desktopServerBridge'
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 8_000
-const MAX_RESPONSE_BYTES = 1024 * 1024
+const MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024
+const MAX_BINARY_RESPONSE_BYTES = 20 * 1024 * 1024
 
-interface LowLevelJsonResponse {
+export interface LowLevelHubResponse {
   readonly statusCode: number
+  readonly contentType?: string
   readonly body: Record<string, unknown>
+  readonly rawBuffer?: Buffer
   readonly latencyMs: number
   readonly tlsProtocol?: string
   readonly certPinVerified?: boolean
@@ -33,9 +36,11 @@ export interface SecureHubRequestOptions {
   readonly legacyLanOptInConfirmed?: boolean
   readonly trustedCertPinSha256?: string
   readonly path: string
-  readonly method: 'GET' | 'POST'
+  readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
   readonly headers?: Record<string, string>
   readonly jsonBody?: Record<string, unknown>
+  readonly responseType?: 'json' | 'binary'
+  readonly signal?: AbortSignal
   readonly timeoutMs?: number
 }
 
@@ -53,7 +58,11 @@ export class DesktopHubTransportError extends Error {
 
 export async function sendSecureHubJsonRequest(
   options: SecureHubRequestOptions
-): Promise<LowLevelJsonResponse> {
+): Promise<LowLevelHubResponse> {
+  if (options.signal?.aborted) {
+    throw new DesktopHubTransportError('aborted', 'Hub request was aborted before dispatch.')
+  }
+
   const endpointCheck = validateDesktopServerEndpoint({
     endpointUrl: options.endpointUrl,
     kind: options.kind,
@@ -79,29 +88,73 @@ export async function sendSecureHubJsonRequest(
   }
 
   const targetUrl = new URL(options.path, endpointCheck.normalizedOrigin)
+  // Strict origin lock: ensure path parsing could never redirect to another origin/host.
+  if (targetUrl.origin !== endpointCheck.normalizedOrigin) {
+    throw new DesktopHubTransportError(
+      'origin_mismatch',
+      'Resolved Hub request origin escaped the authorized profile origin.'
+    )
+  }
+
   const isHttps = targetUrl.protocol === 'https:'
   const payload = options.jsonBody ? Buffer.from(JSON.stringify(options.jsonBody), 'utf8') : undefined
   const timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, 30_000))
+  const responseType = options.responseType ?? 'json'
+  const maxBytes = responseType === 'binary' ? MAX_BINARY_RESPONSE_BYTES : MAX_JSON_RESPONSE_BYTES
   const startedAt = Date.now()
 
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(payload.byteLength) } : {}),
-    ...(options.headers ?? {})
+  const headerEntries = new Map<string, [string, string]>()
+  headerEntries.set('accept', ['Accept', responseType === 'binary' ? '*/*' : 'application/json'])
+  if (options.headers) {
+    for (const [rawKey, rawVal] of Object.entries(options.headers)) {
+      const lower = rawKey.trim().toLowerCase()
+      if (!lower) continue
+      headerEntries.set(lower, [rawKey.trim(), rawVal])
+    }
+  }
+  if (payload) {
+    // Lock single canonical Content-Type & Content-Length when sending JSON payload.
+    headerEntries.set('content-type', ['Content-Type', 'application/json'])
+    headerEntries.set('content-length', ['Content-Length', String(payload.byteLength)])
+  }
+  const headers: Record<string, string> = {}
+  for (const [canonicalKey, value] of headerEntries.values()) {
+    headers[canonicalKey] = value
   }
 
-  return new Promise<LowLevelJsonResponse>((resolve, reject) => {
+  return new Promise<LowLevelHubResponse>((resolve, reject) => {
     let settled = false
     let tlsProtocol: string | undefined
     let certPinVerified: boolean | undefined
 
+    const cleanupSignal = () => {
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onAbort)
+      }
+    }
+
     const finishReject = (err: Error) => {
       if (settled) return
       settled = true
+      cleanupSignal()
       reject(err)
     }
 
     const onResponse = (res: http.IncomingMessage) => {
+      const statusCode = res.statusCode ?? 0
+      // Strictly forbid HTTP 3xx redirects to prevent cross-origin SSRF or credential leakage.
+      if (statusCode >= 300 && statusCode < 400) {
+        res.destroy()
+        finishReject(
+          new DesktopHubTransportError(
+            'redirect_forbidden',
+            `HTTP ${statusCode} redirect is forbidden on controlled Hub transport.`,
+            statusCode
+          )
+        )
+        return
+      }
+
       if (isHttps) {
         const tlsSocket = res.socket as TLSSocket | undefined
         tlsProtocol = tlsSocket?.getProtocol?.() ?? undefined
@@ -124,14 +177,18 @@ export async function sendSecureHubJsonRequest(
         }
       }
 
+      const contentType = typeof res.headers['content-type'] === 'string' ? res.headers['content-type'] : undefined
       const chunks: Buffer[] = []
       let totalBytes = 0
       res.on('data', (chunk: Buffer) => {
         totalBytes += chunk.byteLength
-        if (totalBytes > MAX_RESPONSE_BYTES) {
+        if (totalBytes > maxBytes) {
           res.destroy()
           finishReject(
-            new DesktopHubTransportError('response_too_large', 'Hub response exceeded 1 MiB limit.')
+            new DesktopHubTransportError(
+              'response_too_large',
+              `Hub response exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`
+            )
           )
           return
         }
@@ -140,8 +197,24 @@ export async function sendSecureHubJsonRequest(
       res.on('end', () => {
         if (settled) return
         settled = true
+        cleanupSignal()
         const latencyMs = Math.max(0, Date.now() - startedAt)
-        const rawText = Buffer.concat(chunks).toString('utf8').trim()
+        const rawBuffer = Buffer.concat(chunks)
+
+        if (responseType === 'binary' && statusCode >= 200 && statusCode < 300) {
+          resolve({
+            statusCode,
+            contentType,
+            body: {},
+            rawBuffer,
+            latencyMs,
+            tlsProtocol,
+            certPinVerified
+          })
+          return
+        }
+
+        const rawText = rawBuffer.toString('utf8').trim()
         let body: Record<string, unknown> = {}
         if (rawText) {
           try {
@@ -150,18 +223,23 @@ export async function sendSecureHubJsonRequest(
               body = parsed as Record<string, unknown>
             }
           } catch {
-            finishReject(
-              new DesktopHubTransportError(
-                'invalid_json_response',
-                `Hub returned malformed JSON (HTTP ${res.statusCode ?? 0}).`,
-                res.statusCode
+            if (responseType === 'binary') {
+              body = { message: rawText.slice(0, 300) }
+            } else {
+              finishReject(
+                new DesktopHubTransportError(
+                  'invalid_json_response',
+                  `Hub returned malformed JSON (HTTP ${statusCode}).`,
+                  statusCode
+                )
               )
-            )
-            return
+              return
+            }
           }
         }
         resolve({
-          statusCode: res.statusCode ?? 0,
+          statusCode,
+          contentType,
           body,
           latencyMs,
           tlsProtocol,
@@ -195,6 +273,14 @@ export async function sendSecureHubJsonRequest(
           },
           onResponse
         )
+
+    const onAbort = () => {
+      req.destroy()
+      finishReject(new DesktopHubTransportError('aborted', 'Hub request was aborted due to scope switch or cancellation.'))
+    }
+    if (options.signal) {
+      options.signal.addEventListener('abort', onAbort, { once: true })
+    }
 
     req.on('timeout', () => {
       req.destroy()
@@ -267,6 +353,7 @@ export interface ProbeHubHealthParams {
   readonly legacyLanOptInConfirmed?: boolean
   readonly trustedCertPinSha256?: string
   readonly clientVersion?: string
+  readonly capabilities?: readonly string[]
   readonly timeoutMs?: number
   readonly now?: () => number
 }
@@ -290,15 +377,23 @@ export async function probeHubHealth(
   }
 
   try {
+    const query = params.clientVersion
+      ? `?clientVersion=${encodeURIComponent(params.clientVersion)}`
+      : ''
+    const probeHeaders: Record<string, string> = {}
+    if (params.clientVersion) probeHeaders['X-Client-Version'] = params.clientVersion
+    if (params.capabilities && params.capabilities.length > 0) {
+      probeHeaders['X-Hub-Capabilities'] = params.capabilities.join(',')
+    }
     const response = await sendSecureHubJsonRequest({
       endpointUrl: endpointCheck.normalizedOrigin,
       kind: params.kind,
       allowIsolatedLoopback: params.allowIsolatedLoopback,
       legacyLanOptInConfirmed: params.legacyLanOptInConfirmed,
       trustedCertPinSha256: params.trustedCertPinSha256,
-      path: '/api/hub/v1/health',
+      path: `/api/hub/v1/health${query}`,
       method: 'GET',
-      headers: params.clientVersion ? { 'X-Client-Version': params.clientVersion } : undefined,
+      headers: Object.keys(probeHeaders).length > 0 ? probeHeaders : undefined,
       timeoutMs: params.timeoutMs
     })
 
@@ -349,15 +444,54 @@ export async function probeHubHealth(
     const serverTimeMs = handshake.serverTimeMs
     const clockSkewMs = typeof serverTimeMs === 'number' ? serverTimeMs - nowMs : undefined
     const compatibility = parseCompatibility(response.body)
+    const wsPath = handshake.wsPath || '/api/hub/v1/ws'
+    const wsUrl = `${endpointCheck.wsOrigin}${wsPath.startsWith('/') ? wsPath : `/${wsPath}`}`
+
+    const authMeta =
+      response.body['auth'] && typeof response.body['auth'] === 'object' && !Array.isArray(response.body['auth'])
+        ? (response.body['auth'] as Record<string, unknown>)
+        : undefined
+    const hubUpdatedAt =
+      typeof response.body['hubUpdatedAt'] === 'string'
+        ? response.body['hubUpdatedAt']
+        : typeof response.body['updatedAt'] === 'string'
+          ? response.body['updatedAt']
+          : typeof response.body['builtAt'] === 'string'
+            ? response.body['builtAt']
+            : undefined
 
     return {
       ok: true,
       hubId: handshake.hubId,
+      hubVersion: handshake.hubVersion,
+      ...(typeof response.body['hubRuntime'] === 'string'
+        ? { hubRuntime: response.body['hubRuntime'] }
+        : typeof response.body['runtime'] === 'string'
+          ? { hubRuntime: response.body['runtime'] }
+          : {}),
+      ...(typeof response.body['buildCommit'] === 'string'
+        ? { buildCommit: response.body['buildCommit'] }
+        : {}),
+      ...(hubUpdatedAt ? { hubUpdatedAt } : {}),
       domain: endpointCheck.domain,
+      wsUrl,
       protocolVersion: handshake.protocolVersion,
       minClientVersion: handshake.minClientVersion,
       latencyMs: response.latencyMs,
       enforcedMinTlsVersion: endpointCheck.enforcedMinTlsVersion,
+      tlsEnabled:
+        typeof response.body['tlsEnabled'] === 'boolean'
+          ? response.body['tlsEnabled']
+          : endpointCheck.normalizedOrigin.startsWith('https://'),
+      userAuthEnabled: Boolean(response.body['userAuthEnabled'] || authMeta?.['enabled']),
+      replayProtection:
+        typeof response.body['replayProtection'] === 'boolean'
+          ? response.body['replayProtection']
+          : true,
+      ...(handshake.capabilities ? { capabilities: handshake.capabilities } : {}),
+      ...(Array.isArray(response.body['negotiatedCapabilities'])
+        ? { negotiatedCapabilities: response.body['negotiatedCapabilities'].map(String) }
+        : {}),
       handshake,
       serverTimeMs,
       clockSkewMs,

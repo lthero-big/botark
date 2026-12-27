@@ -1,0 +1,1293 @@
+/**
+ * Cross-Tab Scoped Auth Refresh & Revocation/Logout Coordinator (RHEA-706 / Phase 0A).
+ *
+ * Responsibilities:
+ *   1. Serialize same-origin multi-tab token refreshes strictly per `(hubId, accountId)`
+ *      via `navigator.locks` (with safe in-memory mutex fallback when Web Locks are
+ *      unavailable), preventing concurrent 401s from triggering Rust Hub Refresh
+ *      Token Reuse Detection device revocation.
+ *   2. Synchronize non-sensitive auth coordination events over `BroadcastChannel('botark.auth.v1')`
+ *      strictly partitioned by `(hubId, accountId)`:
+ *        - `auth.refreshed`: short-lived in-memory `accessToken` + `accessExpiresAtMs` + `scopeKey`
+ *        - `auth.revoked` / `auth.logout`: immediate memory wipe + exact-scope local cache purge
+ *   3. Hard fail-closed security guard (compile-time & runtime): NEVER allow long-lived
+ *      or high-sensitivity credentials (`refreshToken`, `signingKeyBase64Url`, `masterKey`,
+ *      `password`, `apiKey`, `cookie`, etc.) in cross-tab broadcast payloads.
+ *   4. Unified exact-scope local cleanup helper for logout, revocation, and profile removal
+ *      across `botark.hub.composerDrafts.v1`, `botark.hub.readingPositions.v1`,
+ *      `botark.hub.convPrefs.v1`, and `botark.hub.botAppearance.v1`.
+ */
+
+import { clearHubBotAppearanceForScope } from './hubBotAppearance'
+import { clearHubConversationPrefsForScope } from './hubConversationPrefs'
+
+export const WEB_AUTH_BROADCAST_CHANNEL_NAME = 'botark.auth.v1' as const
+export const WEB_AUTH_REFRESH_LOCK_PREFIX = 'botark.auth.refresh.v1:' as const
+export const WEB_AUTH_PROTOCOL_VERSION = 1 as const
+export const DEFAULT_ACCESS_REFRESH_LEAD_MS = 60_000
+
+export const WEB_AUTH_SCOPED_STORAGE_KEYS = {
+  composerDrafts: 'botark.hub.composerDrafts.v1',
+  readingPositions: 'botark.hub.readingPositions.v1',
+  convPrefs: 'botark.hub.convPrefs.v1',
+  botAppearance: 'botark.hub.botAppearance.v1'
+} as const
+
+export interface WebAuthScope {
+  readonly hubId: string
+  readonly accountId: string
+}
+
+export interface WebAuthAccessState {
+  readonly accessToken: string
+  readonly accessExpiresAtMs: number
+}
+
+/**
+ * Type-level guard preventing long-lived or high-sensitivity credentials from
+ * ever appearing in cross-tab broadcast payloads.
+ */
+export interface ForbiddenBroadcastCredentialFields {
+  readonly refreshToken?: never
+  readonly refresh_token?: never
+  readonly signingKey?: never
+  readonly signingKeyBase64Url?: never
+  readonly signing_key?: never
+  readonly signing_key_base64_url?: never
+  readonly masterKey?: never
+  readonly master_key?: never
+  readonly privateKey?: never
+  readonly private_key?: never
+  readonly password?: never
+  readonly passwd?: never
+  readonly apiKey?: never
+  readonly api_key?: never
+  readonly cookie?: never
+  readonly cookies?: never
+  readonly setCookie?: never
+  readonly set_cookie?: never
+  readonly authorization?: never
+  readonly secret?: never
+  readonly clientSecret?: never
+  readonly client_secret?: never
+}
+
+interface WebAuthBroadcastBase extends ForbiddenBroadcastCredentialFields {
+  readonly version: typeof WEB_AUTH_PROTOCOL_VERSION
+  readonly senderTabId: string
+  readonly hubId: string
+  readonly accountId: string
+  readonly scopeKey: string
+  readonly sentAtMs: number
+}
+
+export interface WebAuthRefreshedEvent extends WebAuthBroadcastBase {
+  readonly type: 'auth.refreshed'
+  readonly accessToken: string
+  readonly accessExpiresAtMs: number
+}
+
+export interface WebAuthRevokedEvent extends WebAuthBroadcastBase {
+  readonly type: 'auth.revoked'
+  readonly reason: string
+}
+
+export interface WebAuthLogoutEvent extends WebAuthBroadcastBase {
+  readonly type: 'auth.logout'
+  readonly reason?: string
+}
+
+export type WebAuthBroadcastEvent =
+  | WebAuthRefreshedEvent
+  | WebAuthRevokedEvent
+  | WebAuthLogoutEvent
+
+export interface WebAuthRefreshedInput extends WebAuthScope, ForbiddenBroadcastCredentialFields {
+  readonly accessToken: string
+  readonly accessExpiresAtMs: number
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem(key: string): void
+}
+
+export interface BroadcastMessageEventLike {
+  readonly data: unknown
+}
+
+export interface BroadcastChannelLike {
+  postMessage(message: unknown): void
+  close(): void
+  addEventListener(type: 'message', listener: (event: BroadcastMessageEventLike) => void): void
+  removeEventListener(type: 'message', listener: (event: BroadcastMessageEventLike) => void): void
+}
+
+export interface WebLockManagerLike {
+  request<T>(
+    name: string,
+    options: { mode?: 'exclusive' | 'shared' },
+    callback: () => Promise<T> | T
+  ): Promise<T>
+}
+
+export interface ScopedLocalPurgeOptions {
+  readonly storage?: StorageLike | null
+  /**
+   * When using the browser's default `window.localStorage`, also invoke
+   * `clearHubConversationPrefsForScope` and `clearHubBotAppearanceForScope`
+   * so module-level in-memory caches stay synchronized. Defaults to `true`
+   * when no custom `storage` override is supplied.
+   */
+  readonly syncModuleCaches?: boolean
+  /**
+   * Optional hook for Phase 0B callers to also clear in-memory draft / reading
+   * position maps for the exact purged scopeKey.
+   */
+  readonly onScopePurged?: (scopeKey: string) => void
+}
+
+export interface ScopedLocalPurgeResult {
+  readonly hubId: string
+  readonly accountId?: string
+  readonly scopeKey?: string
+  readonly purgedScopeKeys: readonly string[]
+  readonly removedComposerDraftKeys: readonly string[]
+  readonly removedReadingPositionKeys: readonly string[]
+  readonly removedConvPrefScopes: readonly string[]
+  readonly removedBotAppearanceScopes: readonly string[]
+  readonly totalRemovedEntries: number
+}
+
+export interface WebAuthRefreshExecutionResult<TLocal = undefined> extends WebAuthAccessState {
+  /**
+   * Optional tab-local payload (e.g., full session object) returned to the
+   * calling tab ONLY. NEVER serialized or sent over BroadcastChannel.
+   */
+  readonly localResult?: TLocal
+}
+
+export interface RunSerializedRefreshOptions<TLocal = undefined> extends WebAuthScope {
+  /**
+   * The access token that failed (e.g., triggered a 401) or is expiring.
+   * When another tab completes a refresh producing a different, still-fresh
+   * token while this tab waited for the lock, upstream refresh is skipped.
+   */
+  readonly staleAccessToken?: string | null
+  /**
+   * Set `true` when triggered by an HTTP 401 / forced refresh. Even when
+   * `true`, if a peer tab refreshed this exact scope while we waited and
+   * produced a newer token distinct from `staleAccessToken`, we reuse it
+   * instead of issuing a duplicate upstream refresh.
+   */
+  readonly forceRefresh?: boolean
+  /**
+   * Minimum remaining TTL (ms) required to consider a token fresh enough to
+   * reuse without refreshing. Defaults to `60_000`.
+   */
+  readonly minRemainingTtlMs?: number
+  /**
+   * Optional reader for the caller's current in-memory access state for this
+   * scope (e.g., Zustand store selector).
+   */
+  readonly getCurrentAccessState?: () => WebAuthAccessState | null | undefined
+  /**
+   * Executes the actual upstream Hub refresh call when this tab holds the
+   * exclusive per-scope lock and no fresh peer token is available.
+   */
+  readonly performRefresh: () => Promise<WebAuthRefreshExecutionResult<TLocal>>
+}
+
+export interface RunSerializedRefreshResult<TLocal = undefined> extends WebAuthAccessState {
+  readonly scopeKey: string
+  readonly reusedFromPeer: boolean
+  readonly lockMode: 'web-locks' | 'in-memory-fallback'
+  readonly localResult?: TLocal
+}
+
+export interface WebAuthScopeHandlers {
+  readonly onRefreshed?: (event: WebAuthRefreshedEvent) => void
+  readonly onRevoked?: (event: WebAuthRevokedEvent) => void
+  readonly onLogout?: (event: WebAuthLogoutEvent) => void
+}
+
+export interface CreateWebAuthTabCoordinatorOptions extends WebAuthScopeHandlers {
+  readonly tabId?: string
+  readonly channelName?: string
+  readonly createChannel?: (name: string) => BroadcastChannelLike | null
+  readonly lockManager?: WebLockManagerLike | null
+  readonly storage?: StorageLike | null
+  readonly syncModuleCaches?: boolean
+  readonly autoPurgeLocalDataOnRevokeOrLogout?: boolean
+  readonly onScopePurged?: (scopeKey: string) => void
+  readonly onRejectedMessage?: (reason: string, raw: unknown) => void
+  readonly now?: () => number
+}
+
+export interface WebAuthCoordinatorCapabilities {
+  readonly tabId: string
+  readonly channelName: string
+  readonly broadcastAvailable: boolean
+  readonly lockMode: 'web-locks' | 'in-memory-fallback'
+}
+
+export interface WebAuthTabCoordinator {
+  readonly tabId: string
+  getCapabilities(): WebAuthCoordinatorCapabilities
+  getCachedAccessState(scope: WebAuthScope): WebAuthAccessState | null
+  runSerializedRefresh<TLocal = undefined>(
+    options: RunSerializedRefreshOptions<TLocal>
+  ): Promise<RunSerializedRefreshResult<TLocal>>
+  broadcastRefreshed(input: WebAuthRefreshedInput): WebAuthRefreshedEvent
+  broadcastEvent(event: WebAuthBroadcastEvent): WebAuthBroadcastEvent
+  notifyRevoked(scope: WebAuthScope, reason: string): {
+    readonly event: WebAuthRevokedEvent
+    readonly purgeResult: ScopedLocalPurgeResult | null
+  }
+  notifyLogout(scope: WebAuthScope, reason?: string): {
+    readonly event: WebAuthLogoutEvent
+    readonly purgeResult: ScopedLocalPurgeResult | null
+  }
+  notifyProfileRemoved(
+    hubId: string,
+    accountIds?: readonly string[],
+    reason?: string
+  ): {
+    readonly events: readonly WebAuthLogoutEvent[]
+    readonly purgeResult: ScopedLocalPurgeResult
+  }
+  subscribeScope(scope: WebAuthScope, handlers: WebAuthScopeHandlers): () => void
+  dispose(): void
+}
+
+export class ForbiddenAuthBroadcastCredentialError extends Error {
+  readonly code = 'FORBIDDEN_BROADCAST_CREDENTIAL' as const
+  readonly forbiddenKey: string
+  readonly forbiddenPath: string
+
+  constructor(forbiddenKey: string, forbiddenPath: string) {
+    super(
+      `Refusing to broadcast forbidden credential field "${forbiddenKey}" at "${forbiddenPath}" over ${WEB_AUTH_BROADCAST_CHANNEL_NAME}`
+    )
+    this.name = 'ForbiddenAuthBroadcastCredentialError'
+    this.forbiddenKey = forbiddenKey
+    this.forbiddenPath = forbiddenPath
+  }
+}
+
+export class InvalidAuthBroadcastPayloadError extends Error {
+  readonly code = 'INVALID_BROADCAST_PAYLOAD' as const
+
+  constructor(message: string) {
+    super(message)
+    this.name = 'InvalidAuthBroadcastPayloadError'
+  }
+}
+
+export class WebAuthScopeRevokedError extends Error {
+  readonly code = 'WEB_AUTH_SCOPE_REVOKED' as const
+  readonly scopeKey: string
+  readonly reason: string
+
+  constructor(scopeKey: string, reason: string) {
+    super(`Auth scope "${scopeKey}" was revoked by another tab (${reason})`)
+    this.name = 'WebAuthScopeRevokedError'
+    this.scopeKey = scopeKey
+    this.reason = reason
+  }
+}
+
+const FORBIDDEN_CREDENTIAL_KEY_NORMALIZED = new Set<string>([
+  'refreshtoken',
+  'signingkey',
+  'signingkeybase64url',
+  'masterkey',
+  'privatekey',
+  'password',
+  'passwd',
+  'apikey',
+  'cookie',
+  'cookies',
+  'setcookie',
+  'authorization',
+  'secret',
+  'clientsecret',
+  'sessioncookie',
+  'authcookie'
+])
+
+const FORBIDDEN_CREDENTIAL_KEY_PATTERN =
+  /(refresh.?token|signing.?key|master.?key|private.?key|password|passwd|api.?key|cookie|client.?secret)/i
+
+const ALLOWED_REFRESHED_KEYS = new Set<string>([
+  'version',
+  'type',
+  'senderTabId',
+  'hubId',
+  'accountId',
+  'scopeKey',
+  'accessToken',
+  'accessExpiresAtMs',
+  'sentAtMs'
+])
+
+const ALLOWED_REVOKED_KEYS = new Set<string>([
+  'version',
+  'type',
+  'senderTabId',
+  'hubId',
+  'accountId',
+  'scopeKey',
+  'reason',
+  'sentAtMs'
+])
+
+const ALLOWED_LOGOUT_KEYS = new Set<string>([
+  'version',
+  'type',
+  'senderTabId',
+  'hubId',
+  'accountId',
+  'scopeKey',
+  'reason',
+  'sentAtMs'
+])
+
+function normalizeScopeSegment(value: string, fieldName: 'hubId' | 'accountId'): string {
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid ${fieldName}: expected non-empty string`)
+  }
+  const trimmed = value.trim()
+  if (!trimmed) {
+    throw new Error(`Invalid ${fieldName}: must not be empty`)
+  }
+  if (trimmed.includes('::')) {
+    throw new Error(`Invalid ${fieldName}: must not contain scope delimiter "::"`)
+  }
+  return trimmed
+}
+
+/**
+ * Builds the canonical `(hubId, accountId)` scope key (`hubId::accountId`)
+ * matching `makeHubScopeKey` in `hubConnectionStore.ts`.
+ */
+export function makeWebAuthScopeKey(hubId: string, accountId: string): string {
+  return `${normalizeScopeSegment(hubId, 'hubId')}::${normalizeScopeSegment(accountId, 'accountId')}`
+}
+
+/**
+ * Builds a collision-free Web Locks resource name strictly scoped to `(hubId, accountId)`.
+ */
+export function makeWebAuthRefreshLockName(scope: WebAuthScope): string {
+  const hubId = normalizeScopeSegment(scope.hubId, 'hubId')
+  const accountId = normalizeScopeSegment(scope.accountId, 'accountId')
+  return `${WEB_AUTH_REFRESH_LOCK_PREFIX}${encodeURIComponent(hubId)}::${encodeURIComponent(accountId)}`
+}
+
+function isForbiddenCredentialKey(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[_-]/g, '')
+  if (FORBIDDEN_CREDENTIAL_KEY_NORMALIZED.has(normalized)) return true
+  return FORBIDDEN_CREDENTIAL_KEY_PATTERN.test(key)
+}
+
+/**
+ * Deeply inspects an object/array graph and throws `ForbiddenAuthBroadcastCredentialError`
+ * immediately if ANY long-lived or high-sensitivity credential key is present.
+ *
+ * Fail-closed: rejects keys even if nested or carrying an empty/null value.
+ */
+export function assertNoForbiddenBroadcastCredentials(
+  value: unknown,
+  path = 'payload',
+  seen: WeakSet<object> = new WeakSet<object>()
+): void {
+  if (value === null || typeof value !== 'object') return
+  if (seen.has(value)) return
+  seen.add(value)
+
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertNoForbiddenBroadcastCredentials(value[i], `${path}[${i}]`, seen)
+    }
+    return
+  }
+
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    const child = (value as Record<string, unknown>)[key]
+    const childPath = `${path}.${key}`
+    if (isForbiddenCredentialKey(key)) {
+      throw new ForbiddenAuthBroadcastCredentialError(key, childPath)
+    }
+    assertNoForbiddenBroadcastCredentials(child, childPath, seen)
+  }
+}
+
+function assertNonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new InvalidAuthBroadcastPayloadError(`Field "${field}" must be a non-empty string`)
+  }
+  return value
+}
+
+function assertFiniteNumber(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new InvalidAuthBroadcastPayloadError(`Field "${field}" must be a finite number`)
+  }
+  return value
+}
+
+function assertAllowedKeysOnly(
+  obj: Record<string, unknown>,
+  allowedKeys: ReadonlySet<string>,
+  eventType: string
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowedKeys.has(key) && obj[key] !== undefined) {
+      throw new InvalidAuthBroadcastPayloadError(
+        `Unexpected field "${key}" in "${eventType}" broadcast payload`
+      )
+    }
+  }
+}
+
+/**
+ * Fail-closed runtime validator for both outbound and inbound cross-tab auth
+ * broadcast messages. Rejects forbidden credential fields first, then enforces
+ * strict per-event allowlists and exact `(hubId, accountId) <-> scopeKey` binding.
+ */
+export function assertSafeAuthBroadcastPayload(payload: unknown): WebAuthBroadcastEvent {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new InvalidAuthBroadcastPayloadError('Broadcast payload must be a plain object')
+  }
+
+  // Layer 1: Hard security guard against credential leakage (deep inspection).
+  assertNoForbiddenBroadcastCredentials(payload)
+
+  const record = payload as Record<string, unknown>
+  if (record.version !== WEB_AUTH_PROTOCOL_VERSION) {
+    throw new InvalidAuthBroadcastPayloadError(
+      `Unsupported auth broadcast protocol version: ${String(record.version)}`
+    )
+  }
+
+  const senderTabId = assertNonEmptyString(record.senderTabId, 'senderTabId')
+  const hubId = assertNonEmptyString(record.hubId, 'hubId')
+  const accountId = assertNonEmptyString(record.accountId, 'accountId')
+  const scopeKey = assertNonEmptyString(record.scopeKey, 'scopeKey')
+  const expectedScopeKey = makeWebAuthScopeKey(hubId, accountId)
+  if (scopeKey !== expectedScopeKey) {
+    throw new InvalidAuthBroadcastPayloadError(
+      `Mismatched scopeKey "${scopeKey}" for (${hubId}, ${accountId})`
+    )
+  }
+  const sentAtMs = assertFiniteNumber(record.sentAtMs, 'sentAtMs')
+
+  const type = record.type
+  if (type === 'auth.refreshed') {
+    assertAllowedKeysOnly(record, ALLOWED_REFRESHED_KEYS, type)
+    const accessToken = assertNonEmptyString(record.accessToken, 'accessToken')
+    const accessExpiresAtMs = assertFiniteNumber(record.accessExpiresAtMs, 'accessExpiresAtMs')
+    return {
+      version: WEB_AUTH_PROTOCOL_VERSION,
+      type: 'auth.refreshed',
+      senderTabId,
+      hubId: hubId.trim(),
+      accountId: accountId.trim(),
+      scopeKey,
+      accessToken,
+      accessExpiresAtMs,
+      sentAtMs
+    }
+  }
+
+  if (type === 'auth.revoked') {
+    assertAllowedKeysOnly(record, ALLOWED_REVOKED_KEYS, type)
+    const reason = assertNonEmptyString(record.reason, 'reason')
+    return {
+      version: WEB_AUTH_PROTOCOL_VERSION,
+      type: 'auth.revoked',
+      senderTabId,
+      hubId: hubId.trim(),
+      accountId: accountId.trim(),
+      scopeKey,
+      reason,
+      sentAtMs
+    }
+  }
+
+  if (type === 'auth.logout') {
+    assertAllowedKeysOnly(record, ALLOWED_LOGOUT_KEYS, type)
+    let reason: string | undefined
+    if (record.reason !== undefined) {
+      reason = assertNonEmptyString(record.reason, 'reason')
+    }
+    return {
+      version: WEB_AUTH_PROTOCOL_VERSION,
+      type: 'auth.logout',
+      senderTabId,
+      hubId: hubId.trim(),
+      accountId: accountId.trim(),
+      scopeKey,
+      ...(reason !== undefined ? { reason } : {}),
+      sentAtMs
+    }
+  }
+
+  throw new InvalidAuthBroadcastPayloadError(`Unsupported auth broadcast event type: ${String(type)}`)
+}
+
+function resolveDefaultStorage(): StorageLike | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null
+  return window.localStorage
+}
+
+function isFlatScopedEntryForScope(entryKey: string, scopeKey: string): boolean {
+  return entryKey === scopeKey || entryKey.startsWith(`${scopeKey}::`)
+}
+
+function isFlatScopedEntryForHub(entryKey: string, hubId: string): boolean {
+  return entryKey === hubId || entryKey.startsWith(`${hubId}::`)
+}
+
+function extractScopeKeyFromFlatEntry(entryKey: string, hubId: string): string | null {
+  if (!entryKey.startsWith(`${hubId}::`)) return null
+  const rest = entryKey.slice(hubId.length + 2)
+  const sep = rest.indexOf('::')
+  const accountId = (sep === -1 ? rest : rest.slice(0, sep)).trim()
+  if (!accountId) return null
+  return `${hubId}::${accountId}`
+}
+
+function purgeJsonRecordStorageKey(
+  storage: StorageLike | null,
+  storageKey: string,
+  shouldRemove: (key: string) => boolean
+): string[] {
+  if (!storage) return []
+  let raw: string | null = null
+  try {
+    raw = storage.getItem(storageKey)
+  } catch {
+    return []
+  }
+  if (!raw) return []
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return []
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return []
+  }
+
+  const record = parsed as Record<string, unknown>
+  const remaining: Record<string, unknown> = {}
+  const removed: string[] = []
+
+  for (const [k, v] of Object.entries(record)) {
+    if (shouldRemove(k)) {
+      removed.push(k)
+    } else {
+      remaining[k] = v
+    }
+  }
+
+  if (removed.length === 0) return []
+
+  try {
+    if (Object.keys(remaining).length === 0) {
+      storage.removeItem(storageKey)
+    } else {
+      storage.setItem(storageKey, JSON.stringify(remaining))
+    }
+  } catch {
+    /* ignore storage quota / restricted storage errors */
+  }
+  return removed
+}
+
+/**
+ * Purges local Web UI state for ONE exact `(hubId, accountId)` scope across:
+ *   - `botark.hub.composerDrafts.v1`
+ *   - `botark.hub.readingPositions.v1`
+ *   - `botark.hub.convPrefs.v1`
+ *   - `botark.hub.botAppearance.v1`
+ *
+ * Strictly boundary-checked (`scopeKey` or `scopeKey::...`) so sibling accounts
+ * (e.g., `hub::acc` vs `hub::acc2`) and other Hubs are never affected.
+ */
+export function purgeScopedLocalWebState(
+  scope: WebAuthScope,
+  options?: ScopedLocalPurgeOptions
+): ScopedLocalPurgeResult {
+  const hubId = normalizeScopeSegment(scope.hubId, 'hubId')
+  const accountId = normalizeScopeSegment(scope.accountId, 'accountId')
+  const scopeKey = `${hubId}::${accountId}`
+
+  const usesDefaultStorage = options?.storage === undefined
+  const storage = usesDefaultStorage ? resolveDefaultStorage() : options.storage
+  const shouldSyncModuleCaches = options?.syncModuleCaches ?? usesDefaultStorage
+
+  const removedComposerDraftKeys = purgeJsonRecordStorageKey(
+    storage,
+    WEB_AUTH_SCOPED_STORAGE_KEYS.composerDrafts,
+    (key) => isFlatScopedEntryForScope(key, scopeKey)
+  )
+  const removedReadingPositionKeys = purgeJsonRecordStorageKey(
+    storage,
+    WEB_AUTH_SCOPED_STORAGE_KEYS.readingPositions,
+    (key) => isFlatScopedEntryForScope(key, scopeKey)
+  )
+
+  const removedConvPrefScopes = purgeJsonRecordStorageKey(
+    storage,
+    WEB_AUTH_SCOPED_STORAGE_KEYS.convPrefs,
+    (key) => key === scopeKey
+  )
+  const removedBotAppearanceScopes = purgeJsonRecordStorageKey(
+    storage,
+    WEB_AUTH_SCOPED_STORAGE_KEYS.botAppearance,
+    (key) => key === scopeKey
+  )
+
+  if (shouldSyncModuleCaches) {
+    try {
+      clearHubConversationPrefsForScope(scopeKey)
+    } catch {
+      /* ignore */
+    }
+    try {
+      clearHubBotAppearanceForScope(scopeKey)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  options?.onScopePurged?.(scopeKey)
+
+  const totalRemovedEntries =
+    removedComposerDraftKeys.length +
+    removedReadingPositionKeys.length +
+    removedConvPrefScopes.length +
+    removedBotAppearanceScopes.length
+
+  return {
+    hubId,
+    accountId,
+    scopeKey,
+    purgedScopeKeys: [scopeKey],
+    removedComposerDraftKeys,
+    removedReadingPositionKeys,
+    removedConvPrefScopes,
+    removedBotAppearanceScopes,
+    totalRemovedEntries
+  }
+}
+
+/**
+ * Purges local Web UI state for ALL accounts belonging to a removed Hub profile
+ * (`hubId::*`), strictly respecting the `::` boundary so `hub-a` never touches
+ * `hub-a2` or `hub-b`.
+ */
+export function purgeHubProfileLocalWebState(
+  hubIdInput: string,
+  accountIds: readonly string[] = [],
+  options?: ScopedLocalPurgeOptions
+): ScopedLocalPurgeResult {
+  const hubId = normalizeScopeSegment(hubIdInput, 'hubId')
+  const usesDefaultStorage = options?.storage === undefined
+  const storage = usesDefaultStorage ? resolveDefaultStorage() : options.storage
+  const shouldSyncModuleCaches = options?.syncModuleCaches ?? usesDefaultStorage
+
+  const removedComposerDraftKeys = purgeJsonRecordStorageKey(
+    storage,
+    WEB_AUTH_SCOPED_STORAGE_KEYS.composerDrafts,
+    (key) => isFlatScopedEntryForHub(key, hubId)
+  )
+  const removedReadingPositionKeys = purgeJsonRecordStorageKey(
+    storage,
+    WEB_AUTH_SCOPED_STORAGE_KEYS.readingPositions,
+    (key) => isFlatScopedEntryForHub(key, hubId)
+  )
+  const removedConvPrefScopes = purgeJsonRecordStorageKey(
+    storage,
+    WEB_AUTH_SCOPED_STORAGE_KEYS.convPrefs,
+    (key) => key.startsWith(`${hubId}::`)
+  )
+  const removedBotAppearanceScopes = purgeJsonRecordStorageKey(
+    storage,
+    WEB_AUTH_SCOPED_STORAGE_KEYS.botAppearance,
+    (key) => key.startsWith(`${hubId}::`)
+  )
+
+  const discoveredScopes = new Set<string>()
+  for (const acct of accountIds) {
+    if (typeof acct === 'string' && acct.trim() && !acct.includes('::')) {
+      discoveredScopes.add(`${hubId}::${acct.trim()}`)
+    }
+  }
+  for (const key of removedConvPrefScopes) discoveredScopes.add(key)
+  for (const key of removedBotAppearanceScopes) discoveredScopes.add(key)
+  for (const key of removedComposerDraftKeys) {
+    const scope = extractScopeKeyFromFlatEntry(key, hubId)
+    if (scope) discoveredScopes.add(scope)
+  }
+  for (const key of removedReadingPositionKeys) {
+    const scope = extractScopeKeyFromFlatEntry(key, hubId)
+    if (scope) discoveredScopes.add(scope)
+  }
+
+  for (const scopeKey of discoveredScopes) {
+    if (shouldSyncModuleCaches) {
+      try {
+        clearHubConversationPrefsForScope(scopeKey)
+      } catch {
+        /* ignore */
+      }
+      try {
+        clearHubBotAppearanceForScope(scopeKey)
+      } catch {
+        /* ignore */
+      }
+    }
+    options?.onScopePurged?.(scopeKey)
+  }
+
+  const totalRemovedEntries =
+    removedComposerDraftKeys.length +
+    removedReadingPositionKeys.length +
+    removedConvPrefScopes.length +
+    removedBotAppearanceScopes.length
+
+  return {
+    hubId,
+    purgedScopeKeys: Array.from(discoveredScopes),
+    removedComposerDraftKeys,
+    removedReadingPositionKeys,
+    removedConvPrefScopes,
+    removedBotAppearanceScopes,
+    totalRemovedEntries
+  }
+}
+
+function generateTabId(): string {
+  const cryptoObj = globalThis.crypto as { randomUUID?: () => string } | undefined
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return `tab_${cryptoObj.randomUUID()}`
+  }
+  return `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+}
+
+function resolveDefaultLockManager(): WebLockManagerLike | null {
+  const nav = globalThis.navigator as { locks?: WebLockManagerLike } | undefined
+  if (nav?.locks && typeof nav.locks.request === 'function') {
+    return nav.locks
+  }
+  return null
+}
+
+function createDefaultBroadcastChannel(name: string): BroadcastChannelLike | null {
+  const BC = (globalThis as { BroadcastChannel?: new (channelName: string) => BroadcastChannelLike })
+    .BroadcastChannel
+  if (typeof BC !== 'function') return null
+  try {
+    return new BC(name)
+  } catch {
+    return null
+  }
+}
+
+interface CachedPeerAccessEntry extends WebAuthAccessState {
+  readonly refreshedAtMs: number
+}
+
+interface RevocationRecord {
+  readonly revokedAtMs: number
+  readonly reason: string
+}
+
+/**
+ * Creates a per-tab Web Auth Coordinator that serializes token refreshes per
+ * `(hubId, accountId)` across browser tabs, propagates non-sensitive auth state
+ * transitions via `BroadcastChannel('botark.auth.v1')`, enforces fail-closed
+ * zero-credential broadcasting, and cleans up scoped local storage on
+ * revocation/logout/profile removal.
+ */
+export function createWebAuthTabCoordinator(
+  options: CreateWebAuthTabCoordinatorOptions = {}
+): WebAuthTabCoordinator {
+  const tabId = options.tabId?.trim() || generateTabId()
+  const channelName = options.channelName?.trim() || WEB_AUTH_BROADCAST_CHANNEL_NAME
+  const now = options.now ?? Date.now
+  const autoPurge = options.autoPurgeLocalDataOnRevokeOrLogout ?? true
+
+  const lockManager: WebLockManagerLike | null =
+    options.lockManager !== undefined ? options.lockManager : resolveDefaultLockManager()
+  const lockMode: 'web-locks' | 'in-memory-fallback' =
+    lockManager && typeof lockManager.request === 'function' ? 'web-locks' : 'in-memory-fallback'
+
+  const channel: BroadcastChannelLike | null =
+    options.createChannel !== undefined
+      ? options.createChannel(channelName)
+      : createDefaultBroadcastChannel(channelName)
+
+  const cachedAccessByScope = new Map<string, CachedPeerAccessEntry>()
+  const revocationByScope = new Map<string, RevocationRecord>()
+  const inTabRefreshPromises = new Map<string, Promise<RunSerializedRefreshResult<unknown>>>()
+  const fallbackLockTails = new Map<string, Promise<void>>()
+  const scopeListeners = new Map<string, Set<WebAuthScopeHandlers>>()
+  let disposed = false
+
+  function purgeOptions(): ScopedLocalPurgeOptions {
+    return {
+      ...(options.storage !== undefined ? { storage: options.storage } : {}),
+      ...(options.syncModuleCaches !== undefined
+        ? { syncModuleCaches: options.syncModuleCaches }
+        : {}),
+      ...(options.onScopePurged ? { onScopePurged: options.onScopePurged } : {})
+    }
+  }
+
+  function dispatchInboundEvent(event: WebAuthBroadcastEvent): void {
+    if (disposed) return
+    if (event.senderTabId === tabId) return
+
+    const scopedSet = scopeListeners.get(event.scopeKey)
+
+    if (event.type === 'auth.refreshed') {
+      revocationByScope.delete(event.scopeKey)
+      cachedAccessByScope.set(event.scopeKey, {
+        accessToken: event.accessToken,
+        accessExpiresAtMs: event.accessExpiresAtMs,
+        refreshedAtMs: Math.max(now(), event.sentAtMs)
+      })
+      options.onRefreshed?.(event)
+      if (scopedSet) {
+        for (const handler of scopedSet) handler.onRefreshed?.(event)
+      }
+      return
+    }
+
+    // auth.revoked or auth.logout: immediately drop memory state and purge exact scope local data
+    cachedAccessByScope.delete(event.scopeKey)
+    revocationByScope.set(event.scopeKey, {
+      revokedAtMs: Math.max(now(), event.sentAtMs),
+      reason: event.type === 'auth.revoked' ? event.reason : (event.reason ?? 'logout')
+    })
+
+    if (autoPurge) {
+      purgeScopedLocalWebState(
+        { hubId: event.hubId, accountId: event.accountId },
+        purgeOptions()
+      )
+    }
+
+    if (event.type === 'auth.revoked') {
+      options.onRevoked?.(event)
+      if (scopedSet) {
+        for (const handler of scopedSet) handler.onRevoked?.(event)
+      }
+    } else {
+      options.onLogout?.(event)
+      if (scopedSet) {
+        for (const handler of scopedSet) handler.onLogout?.(event)
+      }
+    }
+  }
+
+  const handleChannelMessage = (msgEvent: BroadcastMessageEventLike): void => {
+    if (disposed) return
+    try {
+      const validated = assertSafeAuthBroadcastPayload(msgEvent.data)
+      dispatchInboundEvent(validated)
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Invalid broadcast payload'
+      options.onRejectedMessage?.(reason, msgEvent.data)
+    }
+  }
+
+  if (channel) {
+    channel.addEventListener('message', handleChannelMessage)
+  }
+
+  async function withExclusiveScopeLock<T>(
+    scope: WebAuthScope,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const lockName = makeWebAuthRefreshLockName(scope)
+    if (lockMode === 'web-locks' && lockManager) {
+      return lockManager.request(lockName, { mode: 'exclusive' }, fn)
+    }
+
+    // Safe lockless fallback: serialize per-scope via FIFO promise chain.
+    const previous = fallbackLockTails.get(lockName) ?? Promise.resolve()
+    let releaseCurrent!: () => void
+    const current = new Promise<void>((resolve) => {
+      releaseCurrent = resolve
+    })
+    const tail = previous.then(() => current)
+    fallbackLockTails.set(lockName, tail)
+
+    await previous
+    try {
+      return await fn()
+    } finally {
+      releaseCurrent()
+      if (fallbackLockTails.get(lockName) === tail) {
+        fallbackLockTails.delete(lockName)
+      }
+    }
+  }
+
+  function postValidatedEvent(rawEvent: WebAuthBroadcastEvent): WebAuthBroadcastEvent {
+    const safeEvent = assertSafeAuthBroadcastPayload(rawEvent)
+    if (channel && !disposed) {
+      channel.postMessage(safeEvent)
+    }
+    return safeEvent
+  }
+
+  function broadcastRefreshed(input: WebAuthRefreshedInput): WebAuthRefreshedEvent {
+    // Hard fail-closed guard on the raw caller object BEFORE field selection so
+    // any accidental `refreshToken` / `signingKeyBase64Url` / `password` / etc.
+    // is rejected loudly instead of silently stripped.
+    assertNoForbiddenBroadcastCredentials(input, 'broadcastRefreshed')
+
+    const hubId = normalizeScopeSegment(input.hubId, 'hubId')
+    const accountId = normalizeScopeSegment(input.accountId, 'accountId')
+    const scopeKey = `${hubId}::${accountId}`
+    const sentAtMs = now()
+
+    const event: WebAuthRefreshedEvent = {
+      version: WEB_AUTH_PROTOCOL_VERSION,
+      type: 'auth.refreshed',
+      senderTabId: tabId,
+      hubId,
+      accountId,
+      scopeKey,
+      accessToken: input.accessToken,
+      accessExpiresAtMs: input.accessExpiresAtMs,
+      sentAtMs
+    }
+
+    const validated = postValidatedEvent(event) as WebAuthRefreshedEvent
+    revocationByScope.delete(scopeKey)
+    cachedAccessByScope.set(scopeKey, {
+      accessToken: validated.accessToken,
+      accessExpiresAtMs: validated.accessExpiresAtMs,
+      refreshedAtMs: sentAtMs
+    })
+    return validated
+  }
+
+  function broadcastEvent(event: WebAuthBroadcastEvent): WebAuthBroadcastEvent {
+    return postValidatedEvent(event)
+  }
+
+  function findReusablePeerToken(
+    scopeKey: string,
+    staleAccessToken: string | null | undefined,
+    forceRefresh: boolean,
+    minRemainingTtlMs: number,
+    waitStartedAtMs: number,
+    getCurrentAccessState?: () => WebAuthAccessState | null | undefined
+  ): WebAuthAccessState | null {
+    const currentNow = now()
+    const candidates: Array<{ state: WebAuthAccessState; refreshedDuringWait: boolean }> = []
+
+    const cached = cachedAccessByScope.get(scopeKey)
+    if (cached) {
+      candidates.push({
+        state: {
+          accessToken: cached.accessToken,
+          accessExpiresAtMs: cached.accessExpiresAtMs
+        },
+        refreshedDuringWait: cached.refreshedAtMs >= waitStartedAtMs
+      })
+    }
+
+    const external = getCurrentAccessState?.()
+    if (
+      external &&
+      typeof external.accessToken === 'string' &&
+      external.accessToken.trim() &&
+      typeof external.accessExpiresAtMs === 'number' &&
+      Number.isFinite(external.accessExpiresAtMs)
+    ) {
+      candidates.push({
+        state: external,
+        refreshedDuringWait: false
+      })
+    }
+
+    // Prefer the candidate with the latest expiration timestamp.
+    candidates.sort((a, b) => b.state.accessExpiresAtMs - a.state.accessExpiresAtMs)
+
+    for (const { state, refreshedDuringWait } of candidates) {
+      const hasSufficientTtl = state.accessExpiresAtMs - currentNow > minRemainingTtlMs
+      if (!hasSufficientTtl) continue
+
+      const isSameAsStale = Boolean(staleAccessToken && state.accessToken === staleAccessToken)
+      if (isSameAsStale) continue
+
+      if (!forceRefresh) {
+        return state
+      }
+
+      // Under forceRefresh (e.g. concurrent 401), reuse only if we have proof
+      // the token changed from the failed one OR was refreshed while waiting.
+      if (refreshedDuringWait || (staleAccessToken && state.accessToken !== staleAccessToken)) {
+        return state
+      }
+    }
+
+    return null
+  }
+
+  async function runSerializedRefresh<TLocal = undefined>(
+    runOptions: RunSerializedRefreshOptions<TLocal>
+  ): Promise<RunSerializedRefreshResult<TLocal>> {
+    const hubId = normalizeScopeSegment(runOptions.hubId, 'hubId')
+    const accountId = normalizeScopeSegment(runOptions.accountId, 'accountId')
+    const scopeKey = `${hubId}::${accountId}`
+
+    // Coalesce concurrent callers inside the SAME tab first.
+    const existing = inTabRefreshPromises.get(scopeKey)
+    if (existing) {
+      return existing as Promise<RunSerializedRefreshResult<TLocal>>
+    }
+
+    const waitStartedAtMs = now()
+    const forceRefresh = Boolean(runOptions.forceRefresh)
+    const minRemainingTtlMs = runOptions.minRemainingTtlMs ?? DEFAULT_ACCESS_REFRESH_LEAD_MS
+
+    const execution = withExclusiveScopeLock({ hubId, accountId }, async () => {
+      // Allow any already-queued microtask BroadcastChannel events from the
+      // previous lock holder to land before inspecting cached state.
+      await Promise.resolve()
+
+      const rev = revocationByScope.get(scopeKey)
+      if (rev && rev.revokedAtMs >= waitStartedAtMs) {
+        throw new WebAuthScopeRevokedError(scopeKey, rev.reason)
+      }
+
+      const reusable = findReusablePeerToken(
+        scopeKey,
+        runOptions.staleAccessToken,
+        forceRefresh,
+        minRemainingTtlMs,
+        waitStartedAtMs,
+        runOptions.getCurrentAccessState
+      )
+      if (reusable) {
+        return {
+          scopeKey,
+          accessToken: reusable.accessToken,
+          accessExpiresAtMs: reusable.accessExpiresAtMs,
+          reusedFromPeer: true,
+          lockMode
+        } satisfies RunSerializedRefreshResult<TLocal>
+      }
+
+      const refreshed = await runOptions.performRefresh()
+      if (
+        !refreshed ||
+        typeof refreshed.accessToken !== 'string' ||
+        !refreshed.accessToken.trim() ||
+        typeof refreshed.accessExpiresAtMs !== 'number' ||
+        !Number.isFinite(refreshed.accessExpiresAtMs)
+      ) {
+        throw new InvalidAuthBroadcastPayloadError(
+          'performRefresh must return a valid short-lived accessToken and finite accessExpiresAtMs'
+        )
+      }
+
+      // Broadcast ONLY non-sensitive short-lived access token metadata (never localResult).
+      broadcastRefreshed({
+        hubId,
+        accountId,
+        accessToken: refreshed.accessToken,
+        accessExpiresAtMs: refreshed.accessExpiresAtMs
+      })
+
+      // Flush one microtask so peer tabs listening on async BroadcastChannel
+      // observe the refreshed token before we release the exclusive Web Lock.
+      await Promise.resolve()
+
+      return {
+        scopeKey,
+        accessToken: refreshed.accessToken,
+        accessExpiresAtMs: refreshed.accessExpiresAtMs,
+        reusedFromPeer: false,
+        lockMode,
+        ...(refreshed.localResult !== undefined ? { localResult: refreshed.localResult } : {})
+      } satisfies RunSerializedRefreshResult<TLocal>
+    })
+
+    inTabRefreshPromises.set(scopeKey, execution as Promise<RunSerializedRefreshResult<unknown>>)
+    void execution
+      .finally(() => {
+        if (inTabRefreshPromises.get(scopeKey) === execution) {
+          inTabRefreshPromises.delete(scopeKey)
+        }
+      })
+      .catch(() => undefined)
+
+    return execution
+  }
+
+  function notifyRevoked(scope: WebAuthScope, reason: string) {
+    const hubId = normalizeScopeSegment(scope.hubId, 'hubId')
+    const accountId = normalizeScopeSegment(scope.accountId, 'accountId')
+    const scopeKey = `${hubId}::${accountId}`
+    const safeReason = assertNonEmptyString(reason, 'reason')
+    const sentAtMs = now()
+
+    cachedAccessByScope.delete(scopeKey)
+    revocationByScope.set(scopeKey, { revokedAtMs: sentAtMs, reason: safeReason })
+
+    const purgeResult = autoPurge
+      ? purgeScopedLocalWebState({ hubId, accountId }, purgeOptions())
+      : null
+
+    const event = postValidatedEvent({
+      version: WEB_AUTH_PROTOCOL_VERSION,
+      type: 'auth.revoked',
+      senderTabId: tabId,
+      hubId,
+      accountId,
+      scopeKey,
+      reason: safeReason,
+      sentAtMs
+    }) as WebAuthRevokedEvent
+
+    return { event, purgeResult }
+  }
+
+  function notifyLogout(scope: WebAuthScope, reason?: string) {
+    const hubId = normalizeScopeSegment(scope.hubId, 'hubId')
+    const accountId = normalizeScopeSegment(scope.accountId, 'accountId')
+    const scopeKey = `${hubId}::${accountId}`
+    const sentAtMs = now()
+
+    cachedAccessByScope.delete(scopeKey)
+    revocationByScope.set(scopeKey, {
+      revokedAtMs: sentAtMs,
+      reason: reason?.trim() || 'logout'
+    })
+
+    const purgeResult = autoPurge
+      ? purgeScopedLocalWebState({ hubId, accountId }, purgeOptions())
+      : null
+
+    const event = postValidatedEvent({
+      version: WEB_AUTH_PROTOCOL_VERSION,
+      type: 'auth.logout',
+      senderTabId: tabId,
+      hubId,
+      accountId,
+      scopeKey,
+      ...(reason !== undefined ? { reason } : {}),
+      sentAtMs
+    }) as WebAuthLogoutEvent
+
+    return { event, purgeResult }
+  }
+
+  function notifyProfileRemoved(
+    hubIdInput: string,
+    accountIds: readonly string[] = [],
+    reason = 'profile_removed'
+  ) {
+    const hubId = normalizeScopeSegment(hubIdInput, 'hubId')
+    const sentAtMs = now()
+    const purgeResult = purgeHubProfileLocalWebState(hubId, accountIds, purgeOptions())
+
+    const events: WebAuthLogoutEvent[] = []
+    for (const scopeKey of purgeResult.purgedScopeKeys) {
+      const accountId = scopeKey.slice(hubId.length + 2)
+      if (!accountId) continue
+      cachedAccessByScope.delete(scopeKey)
+      revocationByScope.set(scopeKey, { revokedAtMs: sentAtMs, reason })
+      const event = postValidatedEvent({
+        version: WEB_AUTH_PROTOCOL_VERSION,
+        type: 'auth.logout',
+        senderTabId: tabId,
+        hubId,
+        accountId,
+        scopeKey,
+        reason,
+        sentAtMs
+      }) as WebAuthLogoutEvent
+      events.push(event)
+    }
+
+    return { events, purgeResult }
+  }
+
+  function subscribeScope(scope: WebAuthScope, handlers: WebAuthScopeHandlers): () => void {
+    const scopeKey = makeWebAuthScopeKey(scope.hubId, scope.accountId)
+    let set = scopeListeners.get(scopeKey)
+    if (!set) {
+      set = new Set<WebAuthScopeHandlers>()
+      scopeListeners.set(scopeKey, set)
+    }
+    set.add(handlers)
+    return () => {
+      const existingSet = scopeListeners.get(scopeKey)
+      if (!existingSet) return
+      existingSet.delete(handlers)
+      if (existingSet.size === 0) {
+        scopeListeners.delete(scopeKey)
+      }
+    }
+  }
+
+  function getCachedAccessState(scope: WebAuthScope): WebAuthAccessState | null {
+    const scopeKey = makeWebAuthScopeKey(scope.hubId, scope.accountId)
+    const entry = cachedAccessByScope.get(scopeKey)
+    if (!entry) return null
+    return {
+      accessToken: entry.accessToken,
+      accessExpiresAtMs: entry.accessExpiresAtMs
+    }
+  }
+
+  function getCapabilities(): WebAuthCoordinatorCapabilities {
+    return {
+      tabId,
+      channelName,
+      broadcastAvailable: Boolean(channel),
+      lockMode
+    }
+  }
+
+  function dispose(): void {
+    if (disposed) return
+    disposed = true
+    if (channel) {
+      channel.removeEventListener('message', handleChannelMessage)
+      channel.close()
+    }
+    scopeListeners.clear()
+    cachedAccessByScope.clear()
+    revocationByScope.clear()
+  }
+
+  return {
+    tabId,
+    getCapabilities,
+    getCachedAccessState,
+    runSerializedRefresh,
+    broadcastRefreshed,
+    broadcastEvent,
+    notifyRevoked,
+    notifyLogout,
+    notifyProfileRemoved,
+    subscribeScope,
+    dispose
+  }
+}

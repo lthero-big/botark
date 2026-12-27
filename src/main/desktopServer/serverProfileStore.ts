@@ -12,6 +12,7 @@ import {
   isValidDesktopHubId,
   normalizeCertFingerprintSha256,
   validateDesktopServerEndpoint,
+  type DesktopSafeStorageHealthView,
   type DesktopServerActiveSelection,
   type DesktopServerNamespaceRef,
   type DesktopServerProfileMutationResult,
@@ -191,6 +192,29 @@ export class DesktopServerProfileStore {
       return this.ss.decryptString(buf)
     }
     throw new Error(keychainUnavailableMessage())
+  }
+
+  async getStorageHealth(): Promise<DesktopSafeStorageHealthView> {
+    const basicText = isLinuxBasicTextBackend(this.ss)
+    if (basicText) {
+      return {
+        available: false,
+        isLinuxBasicTextFallback: true,
+        reason: linuxBasicTextUnavailableMessage()
+      }
+    }
+    const available = await isSafeStorageEncryptionAvailable(this.ss)
+    if (!available) {
+      return {
+        available: false,
+        isLinuxBasicTextFallback: false,
+        reason: keychainUnavailableMessage()
+      }
+    }
+    return {
+      available: true,
+      isLinuxBasicTextFallback: false
+    }
   }
 
   listProfiles(): readonly HubProfile[] {
