@@ -28,7 +28,9 @@ import {
   Eye,
   FileText,
   Globe,
+  History,
   Info,
+  Layers,
   Loader2,
   Maximize2,
   Minimize2,
@@ -47,6 +49,11 @@ import {
 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
+import {
+  isFriendCollabRunActive,
+  type FriendCollabRun,
+  type FriendCollabThread
+} from '@shared/hub/friendCollab'
 import type { BotRouteTuple } from '@shared/hub/types'
 import {
   buildBotRouteKey,
@@ -106,6 +113,11 @@ import {
   useHubConversationPrefsVersion
 } from '@/components/sidebar/BotList'
 import { BotAvailabilityBadge } from './BotAvailabilityBadge'
+import {
+  ActiveCollabRunsStrip,
+  CollabHistoryDrawer,
+  FriendCollabRunCard
+} from './FriendCollabUI'
 import { FriendDelegationBar } from './FriendDelegationBar'
 import {
   buildGroupMentionCandidates,
@@ -311,6 +323,9 @@ export function LunaChatPane({
   const reconnectActive = useHubConnectionStore((s) => s.reconnectActive)
   const selectConversation = useHubConnectionStore((s) => s.selectConversation)
   const dismissOfflineNodeAlert = useHubConnectionStore((s) => s.dismissOfflineNodeAlert)
+  const cancelFriendCollabRun = useHubConnectionStore((s) => s.cancelFriendCollabRun)
+  const retryFriendCollabRun = useHubConnectionStore((s) => s.retryFriendCollabRun)
+  const setConversationCollabTopic = useHubConnectionStore((s) => s.setConversationCollabTopic)
   const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
   const hubConvPrefsVersion = useHubConversationPrefsVersion()
   const hubAppearanceVersion = useHubBotAppearanceVersion()
@@ -340,6 +355,8 @@ export function LunaChatPane({
   const [editingOutboxKey, setEditingOutboxKey] = useState<string | null>(null)
   const [editingOutboxText, setEditingOutboxText] = useState('')
   const [collabDetailsOpen, setCollabDetailsOpen] = useState(false)
+  const [collabHistoryOpen, setCollabHistoryOpen] = useState(false)
+  const [collabHistoryThreadId, setCollabHistoryThreadId] = useState<string | null>(null)
 
   // Item 3: Group @ mention popover state
   const [activeMentionSpan, setActiveMentionSpan] = useState<ActiveMentionSpan | null>(null)
@@ -474,6 +491,8 @@ export function LunaChatPane({
     setMentionCursor(0)
     setCanvasDoc(null)
     setCollabDetailsOpen(false)
+    setCollabHistoryOpen(false)
+    setCollabHistoryThreadId(null)
     setMsgContextMenu(null)
     setInspectedMessage(null)
     setUnreadWhileScrolledUp(0)
@@ -734,6 +753,108 @@ export function LunaChatPane({
         !renderedDelegationIds.has(d.delegationId)
     )
   }, [scoped, activeConvId, renderedDelegationIds])
+
+  // RHEA-680 / RHEA-686 Rust Hub FriendCollabRun & FriendCollabThread projections for this conversation
+  const collabEnabled = scoped?.collabSupported !== false
+  const conversationCollabThreads = useMemo<readonly FriendCollabThread[]>(() => {
+    if (!activeConvId || !scoped || !collabEnabled) return []
+    return (scoped.collabThreads ?? []).filter((t) => t.sourceConversationId === activeConvId)
+  }, [activeConvId, scoped, collabEnabled])
+
+  const collabThreadsById = useMemo(
+    () => new Map(conversationCollabThreads.map((t) => [t.collabThreadId, t])),
+    [conversationCollabThreads]
+  )
+
+  const conversationCollabRuns = useMemo<readonly FriendCollabRun[]>(() => {
+    if (!activeConvId || !scoped || !collabEnabled) return []
+    return (scoped.collabRuns ?? []).filter((r) => r.sourceConversationId === activeConvId)
+  }, [activeConvId, scoped, collabEnabled])
+
+  const activeCollabRunsForConv = useMemo(
+    () => conversationCollabRuns.filter((r) => isFriendCollabRunActive(r.state)),
+    [conversationCollabRuns]
+  )
+
+  // Match timeline `collaboration_event` messages to Rust Hub `FriendCollabRun` records (zero duplicate cards)
+  const {
+    collabRunByMessageId,
+    terminalCollabRunsByAnchorMsgId,
+    unanchoredTerminalCollabRuns
+  } = useMemo(() => {
+    const byMsg = new Map<string, FriendCollabRun>()
+    const matchedRunIds = new Set<string>()
+    const runsById = new Map(conversationCollabRuns.map((r) => [r.runId, r]))
+    const visibleMsgIds = new Set(visibleTimeline.map((e) => e.msg.messageId))
+
+    for (const entry of visibleTimeline) {
+      if (entry.parsed?.kind !== 'collaboration_event') continue
+      const ev = entry.parsed.event
+      const matched =
+        (ev.collabRunId ? runsById.get(ev.collabRunId) : undefined) ??
+        (ev.requestId ? runsById.get(ev.requestId) : undefined) ??
+        conversationCollabRuns.find(
+          (r) =>
+            !matchedRunIds.has(r.runId) &&
+            ((ev.correlationId && r.correlationId === ev.correlationId) ||
+              (ev.collabThreadId &&
+                r.collabThreadId === ev.collabThreadId &&
+                ev.turnIndex !== undefined &&
+                r.turnIndex === ev.turnIndex))
+        )
+      if (matched) {
+        byMsg.set(entry.msg.messageId, matched)
+        matchedRunIds.add(matched.runId)
+      }
+    }
+
+    const byAnchor = new Map<string, FriendCollabRun[]>()
+    const unanchored: FriendCollabRun[] = []
+    // Render terminal runs chronologically (oldest -> newest) anchored to their triggering message
+    const remainingTerminal = [...conversationCollabRuns]
+      .filter((r) => !isFriendCollabRunActive(r.state) && !matchedRunIds.has(r.runId))
+      .sort((a, b) => (a.createdAtMs - b.createdAtMs) || a.runId.localeCompare(b.runId))
+
+    for (const run of remainingTerminal) {
+      if (run.sourceMessageId && visibleMsgIds.has(run.sourceMessageId)) {
+        const bucket = byAnchor.get(run.sourceMessageId) ?? []
+        bucket.push(run)
+        byAnchor.set(run.sourceMessageId, bucket)
+      } else {
+        unanchored.push(run)
+      }
+    }
+
+    return {
+      collabRunByMessageId: byMsg,
+      terminalCollabRunsByAnchorMsgId: byAnchor,
+      unanchoredTerminalCollabRuns: unanchored
+    }
+  }, [conversationCollabRuns, visibleTimeline])
+
+  const activeTopicForConv =
+    activeConvId && collabEnabled
+      ? (scoped?.activeTopicByConversationId?.[activeConvId] ?? null)
+      : null
+
+  const openCollabHistory = useCallback((threadId?: string | null) => {
+    setCollabHistoryThreadId(threadId ?? null)
+    setCollabHistoryOpen(true)
+  }, [])
+
+  const handleCancelCollabRun = useCallback(
+    async (runId: string) => {
+      await cancelFriendCollabRun(runId, 'user_cancelled_from_chat')
+    },
+    [cancelFriendCollabRun]
+  )
+
+  const handleRetryCollabRun = useCallback(
+    async (runId: string) => {
+      await retryFriendCollabRun(runId)
+    },
+    [retryFriendCollabRun]
+  )
 
   // B6: ONLY truly active states stay visible in the inline progress bar.
   // Terminal states (`completed`, `failed`, `cancelled`, `timed_out`, `partial`, `revoked`)
@@ -1453,6 +1574,25 @@ export function LunaChatPane({
     scoped.offlineNodeAlert?.conversationId === activeConvId ? scoped.offlineNodeAlert : null
 
   const renderCollaborationEventCard = (msg: HubMessageView, ev: HubCollaborationEventData) => {
+    // RHEA-686: If this timeline event binds to a Rust Hub FriendCollabRun, upgrade the
+    // existing RHEA-677 collapsible card in-place (zero duplicate cards!).
+    const boundCollabRun = collabRunByMessageId.get(msg.messageId)
+    if (boundCollabRun) {
+      return (
+        <FriendCollabRunCard
+          key={msg.messageId}
+          run={boundCollabRun}
+          thread={collabThreadsById.get(boundCollabRun.collabThreadId)}
+          fallbackQuestion={ev.question}
+          fallbackReply={ev.rawReply}
+          onCancelRun={handleCancelCollabRun}
+          onRetryRun={handleRetryCollabRun}
+          onOpenHistory={(threadId) => openCollabHistory(threadId)}
+          testIdPrefix="collab-run-card"
+        />
+      )
+    }
+
     const linkedDelegation = ev.delegationId
       ? scoped.delegations.find((d) => d.delegationId === ev.delegationId)
       : undefined
@@ -1862,6 +2002,16 @@ export function LunaChatPane({
         </div>
 
         <div className="flex shrink-0 items-center justify-end gap-1">
+          {collabEnabled && (
+            <IconButton
+              label="协作历史与归档"
+              data-testid="chat-open-collab-history-btn"
+              active={collabHistoryOpen}
+              onClick={() => openCollabHistory(conversationCollabThreads[0]?.collabThreadId ?? null)}
+            >
+              <History />
+            </IconButton>
+          )}
           <IconButton
             label="上下文透视"
             active={contextInspectorOpen}
@@ -1990,6 +2140,16 @@ export function LunaChatPane({
             </button>
           </div>
         </div>
+      )}
+
+      {/* RHEA-686: Restrained Active Runs Strip (ONLY shown while background friend collab runs are active; disappears immediately on terminal state) */}
+      {collabEnabled && activeCollabRunsForConv.length > 0 && (
+        <ActiveCollabRunsStrip
+          runs={activeCollabRunsForConv}
+          threadsById={collabThreadsById}
+          onCancelRun={handleCancelCollabRun}
+          onOpenHistory={(threadId) => openCollabHistory(threadId)}
+        />
       )}
 
       {/* Explicit 503 EXECUTION_NODE_OFFLINE Alert Banner */}
@@ -2592,9 +2752,35 @@ export function LunaChatPane({
                     {showInlineCollabAfterThis && renderInlineCollabLine()}
                   </div>
                 </div>
+                {(terminalCollabRunsByAnchorMsgId.get(msg.messageId) ?? []).map((collabRun) => (
+                  <FriendCollabRunCard
+                    key={collabRun.runId}
+                    run={collabRun}
+                    thread={collabThreadsById.get(collabRun.collabThreadId)}
+                    onCancelRun={handleCancelCollabRun}
+                    onRetryRun={handleRetryCollabRun}
+                    onOpenHistory={(threadId) => openCollabHistory(threadId)}
+                    testIdPrefix="collab-run-card"
+                  />
+                ))}
                 </div>
               )
             })
+          )}
+          {unanchoredTerminalCollabRuns.length > 0 && (
+            <div className="space-y-2" data-testid="timeline-terminal-collab-runs">
+              {unanchoredTerminalCollabRuns.map((collabRun) => (
+                <FriendCollabRunCard
+                  key={collabRun.runId}
+                  run={collabRun}
+                  thread={collabThreadsById.get(collabRun.collabThreadId)}
+                  onCancelRun={handleCancelCollabRun}
+                  onRetryRun={handleRetryCollabRun}
+                  onOpenHistory={(threadId) => openCollabHistory(threadId)}
+                  testIdPrefix="collab-run-card"
+                />
+              ))}
+            </div>
           )}
           {activeRuns.length > 0 && (
             <div
@@ -2700,6 +2886,33 @@ export function LunaChatPane({
           }
           quotedSnippet={replyTarget?.preview ?? null}
         />
+
+        {/* RHEA-686: Active custom collab topic pill (only visible when user switched/created a topic) */}
+        {activeTopicForConv && (
+          <div
+            data-testid="active-collab-topic-pill"
+            className="mb-1.5 flex items-center justify-between gap-2 rounded-xl border border-line bg-main px-2.5 py-1 text-[11.5px] text-ink-secondary"
+          >
+            <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+              <Layers className="size-3.5 shrink-0 text-accent-600" aria-hidden />
+              <span className="truncate">
+                当前协作主题：
+                <strong className="font-medium text-ink">
+                  {activeTopicForConv.topicLabel || activeTopicForConv.topicKey}
+                </strong>
+              </span>
+            </span>
+            <button
+              type="button"
+              aria-label="切回默认协作主题"
+              data-testid="clear-active-collab-topic-btn"
+              onClick={() => setConversationCollabTopic(activeConvId, null)}
+              className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-hover hover:text-ink"
+            >
+              恢复默认
+            </button>
+          </div>
+        )}
 
         {/* Item 3: Group @ / ＠ Authorized Member Candidate Popover */}
         {convKind !== 'dm' && activeMentionSpan && (
@@ -3094,6 +3307,17 @@ export function LunaChatPane({
           </div>
         </form>
       </div>
+
+      {/* RHEA-686: Collaboration History & Archive Drawer */}
+      {collabEnabled && (
+        <CollabHistoryDrawer
+          open={collabHistoryOpen}
+          sourceConversationId={activeConvId}
+          initialThreadId={collabHistoryThreadId}
+          defaultCallerRoute={primaryBotParticipant?.route ?? null}
+          onClose={() => setCollabHistoryOpen(false)}
+        />
+      )}
 
       {/* Item 5: Dedicated Message Context Menu (strictly separated from sidebar list menu & capability-gated) */}
       {msgContextMenu && (

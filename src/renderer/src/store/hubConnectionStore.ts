@@ -1,5 +1,14 @@
 import { create } from 'zustand'
 import type {
+  CollabRunUpdatedPayload,
+  CollabThreadUpdatedPayload,
+  CreateCollabThreadRequest,
+  FriendCollabRun,
+  FriendCollabThread,
+  GetCollabThreadDetailResponse
+} from '@shared/hub/friendCollab'
+import { isFriendCollabRunActive } from '@shared/hub/friendCollab'
+import type {
   AccountCollaborationMode,
   BotRouteTuple,
   ConversationKind,
@@ -22,11 +31,14 @@ import {
 } from '@shared/richMessage'
 import {
   ackHubCursor,
+  archiveCollabThread,
   archiveHubAuthDevice,
   archiveRevokedHubAuthDevices,
+  cancelCollabRun,
   cancelHubConnectorRun,
   completeHubPairing,
   connectHubWebSocket,
+  createCollabThread,
   createHubConversation,
   createHubDelegation,
   createIdempotencyKey,
@@ -37,6 +49,9 @@ import {
   editHubMessage,
   executeHubConnectorRun,
   fetchAccountPolicy,
+  fetchCollabRuns,
+  fetchCollabThreadDetail,
+  fetchCollabThreads,
   fetchConversationPreviews,
   fetchConversationSnapshot,
   fetchConversationWorkspaces,
@@ -57,6 +72,8 @@ import {
   postHubMessage,
   probeHubHealth,
   refreshHubSession,
+  reopenCollabThread,
+  retryCollabRun,
   revokeHubAuthDevice,
   revokeHubDevice,
   updateHubCloudConnectorConfig,
@@ -195,6 +212,17 @@ export interface ScopedHubData {
   readonly policy: HubAccountCollaborationPolicy | null
   readonly workspaceContacts: readonly WorkspaceContactGrant[]
   readonly delegations: readonly HubDelegationView[]
+  /** Rust Hub RHEA-680 `/api/hub/v1/collab/*` capability flag (`false` on legacy TS 18842 Hub). */
+  readonly collabSupported?: boolean
+  /** Active + recent terminal `FriendCollabRun` records from Rust Hub (RHEA-680/686). */
+  readonly collabRuns?: readonly FriendCollabRun[]
+  /** Persistent `FriendCollabThread` archive records (including legacy read-only projections). */
+  readonly collabThreads?: readonly FriendCollabThread[]
+  /** Optional active collab topic override selected per origin conversation (for "开启新主题"). */
+  readonly activeTopicByConversationId?: Record<
+    string,
+    { readonly topicKey: string; readonly topicLabel?: string }
+  >
   /** Monotonic config sequence cursor for Rust Hub `config.changed` / `config.invalidated` sync (P0-FE-4). */
   readonly configSeq?: number
   /** Per-entity monotonic version guard (`bot:<routeKey>`, `conv:<convId>`) to drop out-of-order WS frames. */
@@ -256,6 +284,10 @@ export function createEmptyScopedHubData(hubId: string, accountId: string): Scop
     policy: null,
     workspaceContacts: [],
     delegations: [],
+    collabSupported: undefined,
+    collabRuns: [],
+    collabThreads: [],
+    activeTopicByConversationId: {},
     offlineOutbox: [],
     activeConversationId: null,
     lastCollaborationImpact: null,
@@ -443,7 +475,185 @@ let wsManualClosed = false
 let wsHealthListenersBound = false
 const activeRunAbortControllers = new Map<string, AbortController>()
 const refreshLocks = new Map<string, Promise<PairedAccountSession>>()
+const collabCancelInFlight = new Set<string>()
+const collabRetryInFlight = new Set<string>()
+const collabThreadMutateInFlight = new Set<string>()
+const collabRefreshDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
 let noticeSeq = 1
+
+export function mergeCollabRunUpdate(
+  existing: readonly FriendCollabRun[] | undefined,
+  payload: CollabRunUpdatedPayload,
+  expectedHubId: string
+): FriendCollabRun[] {
+  const list = existing ?? []
+  if (
+    (payload.callerRoute?.hubId && payload.callerRoute.hubId !== expectedHubId) ||
+    (payload.targetRoute?.hubId && payload.targetRoute.hubId !== expectedHubId)
+  ) {
+    return [...list]
+  }
+  const prev = list.find((r) => r.runId === payload.runId)
+  if (prev) {
+    // Terminal states are strictly irreversible; also ignore stale out-of-order frames.
+    if (!isFriendCollabRunActive(prev.state) && isFriendCollabRunActive(payload.state)) {
+      return [...list]
+    }
+    if (payload.updatedAtMs < prev.updatedAtMs) {
+      return [...list]
+    }
+  }
+  const callerRouteKey = payload.callerRoute
+    ? buildBotRouteKey(payload.callerRoute)
+    : (prev?.callerRouteKey ?? '')
+  const targetRouteKey = payload.targetRoute
+    ? buildBotRouteKey(payload.targetRoute)
+    : (prev?.targetRouteKey ?? '')
+  const merged: FriendCollabRun = {
+    runId: payload.runId,
+    tenantId: prev?.tenantId ?? '',
+    hubId: prev?.hubId ?? expectedHubId,
+    collabThreadId: payload.collabThreadId,
+    collabScopeKey: payload.collabScopeKey,
+    ...(payload.batchId !== undefined
+      ? { batchId: payload.batchId }
+      : prev?.batchId !== undefined
+        ? { batchId: prev.batchId }
+        : {}),
+    correlationId: prev?.correlationId ?? '',
+    sourceConversationId: payload.sourceConversationId,
+    sourceMessageId: payload.sourceMessageId,
+    callerRoute: payload.callerRoute ?? prev?.callerRoute!,
+    callerRouteKey,
+    callerDisplayName: payload.callerDisplayName || prev?.callerDisplayName || '',
+    targetRoute: payload.targetRoute ?? prev?.targetRoute!,
+    targetRouteKey,
+    targetDisplayName: payload.targetDisplayName || prev?.targetDisplayName || '',
+    ...(payload.targetAccountAlias !== undefined
+      ? { targetAccountAlias: payload.targetAccountAlias }
+      : prev?.targetAccountAlias !== undefined
+        ? { targetAccountAlias: prev.targetAccountAlias }
+        : {}),
+    initiatedByActorId: prev?.initiatedByActorId ?? '',
+    topicKey: payload.topicKey || prev?.topicKey || 'default',
+    turnIndex: payload.turnIndex ?? prev?.turnIndex ?? 1,
+    state: payload.state,
+    stageLabel: payload.stageLabel ?? prev?.stageLabel ?? payload.state,
+    idempotencyKey: prev?.idempotencyKey ?? '',
+    dedupKey: prev?.dedupKey ?? '',
+    ...(prev?.retryOfRunId ? { retryOfRunId: prev.retryOfRunId } : {}),
+    retryable: payload.retryable,
+    ...(payload.errorCode !== undefined
+      ? { errorCode: payload.errorCode }
+      : prev?.errorCode !== undefined
+        ? { errorCode: prev.errorCode }
+        : {}),
+    ...(prev?.errorMessage ? { errorMessage: prev.errorMessage } : {}),
+    ...(payload.recoveryAction !== undefined
+      ? { recoveryAction: payload.recoveryAction }
+      : prev?.recoveryAction !== undefined
+        ? { recoveryAction: prev.recoveryAction }
+        : {}),
+    ...(prev?.nativeWebUrl ? { nativeWebUrl: prev.nativeWebUrl } : {}),
+    coreQuestion: prev?.coreQuestion ?? '',
+    ...(prev?.replySummary !== undefined ? { replySummary: prev.replySummary } : {}),
+    ...(prev?.outboundMessageId ? { outboundMessageId: prev.outboundMessageId } : {}),
+    ...(prev?.inboundMessageId ? { inboundMessageId: prev.inboundMessageId } : {}),
+    ...(prev?.contextAudit ? { contextAudit: prev.contextAudit } : {}),
+    createdAtMs: prev?.createdAtMs ?? payload.startedAtMs ?? payload.updatedAtMs,
+    ...(payload.startedAtMs !== undefined
+      ? { startedAtMs: payload.startedAtMs }
+      : prev?.startedAtMs !== undefined
+        ? { startedAtMs: prev.startedAtMs }
+        : {}),
+    updatedAtMs: payload.updatedAtMs,
+    ...(payload.completedAtMs !== undefined
+      ? { completedAtMs: payload.completedAtMs }
+      : prev?.completedAtMs !== undefined
+        ? { completedAtMs: prev.completedAtMs }
+        : {})
+  }
+  const next = prev
+    ? list.map((r) => (r.runId === payload.runId ? merged : r))
+    : [merged, ...list]
+  next.sort((a, b) => (b.updatedAtMs - a.updatedAtMs) || b.runId.localeCompare(a.runId))
+  return next.slice(0, 200)
+}
+
+export function mergeCollabThreadUpdate(
+  existing: readonly FriendCollabThread[] | undefined,
+  payload: CollabThreadUpdatedPayload,
+  expectedHubId: string
+): FriendCollabThread[] {
+  const list = existing ?? []
+  if (
+    (payload.callerRoute?.hubId && payload.callerRoute.hubId !== expectedHubId) ||
+    (payload.targetRoute?.hubId && payload.targetRoute.hubId !== expectedHubId)
+  ) {
+    return [...list]
+  }
+  const prev = list.find((t) => t.collabThreadId === payload.collabThreadId)
+  if (prev && payload.updatedAtMs < prev.updatedAtMs) {
+    return [...list]
+  }
+  const callerRouteKey = payload.callerRoute
+    ? buildBotRouteKey(payload.callerRoute)
+    : (prev?.callerRouteKey ?? '')
+  const targetRouteKey = payload.targetRoute
+    ? buildBotRouteKey(payload.targetRoute)
+    : (prev?.targetRouteKey ?? '')
+  const merged: FriendCollabThread = {
+    collabThreadId: payload.collabThreadId,
+    tenantId: prev?.tenantId ?? '',
+    hubId: prev?.hubId ?? expectedHubId,
+    collabScopeKey: payload.collabScopeKey,
+    sourceConversationId: payload.sourceConversationId,
+    backingConversationId: prev?.backingConversationId ?? '',
+    callerRoute: payload.callerRoute ?? prev?.callerRoute!,
+    callerRouteKey,
+    callerDisplayName: prev?.callerDisplayName ?? payload.callerRoute?.botId ?? '',
+    targetRoute: payload.targetRoute ?? prev?.targetRoute!,
+    targetRouteKey,
+    targetDisplayName: prev?.targetDisplayName ?? payload.targetRoute?.botId ?? '',
+    ...(prev?.targetAccountAlias ? { targetAccountAlias: prev.targetAccountAlias } : {}),
+    topicKey: payload.topicKey || prev?.topicKey || 'default',
+    ...(payload.topicLabel !== undefined
+      ? { topicLabel: payload.topicLabel }
+      : prev?.topicLabel !== undefined
+        ? { topicLabel: prev.topicLabel }
+        : {}),
+    permissionBoundaryHash: prev?.permissionBoundaryHash ?? '',
+    status: payload.status,
+    turnCount: payload.turnCount,
+    memoryVersion: payload.memoryVersion,
+    ...(payload.lastRunId !== undefined
+      ? { lastRunId: payload.lastRunId }
+      : prev?.lastRunId !== undefined
+        ? { lastRunId: prev.lastRunId }
+        : {}),
+    ...(prev?.collabProviderSessionId ? { collabProviderSessionId: prev.collabProviderSessionId } : {}),
+    ...(prev?.legacyDelegation ? { legacyDelegation: prev.legacyDelegation } : {}),
+    createdByActorId: prev?.createdByActorId ?? '',
+    createdAtMs: prev?.createdAtMs ?? payload.updatedAtMs,
+    updatedAtMs: payload.updatedAtMs,
+    ...(payload.archivedAtMs !== undefined
+      ? { archivedAtMs: payload.archivedAtMs }
+      : prev?.archivedAtMs !== undefined
+        ? { archivedAtMs: prev.archivedAtMs }
+        : {}),
+    ...(payload.revokedAtMs !== undefined
+      ? { revokedAtMs: payload.revokedAtMs }
+      : prev?.revokedAtMs !== undefined
+        ? { revokedAtMs: prev.revokedAtMs }
+        : {}),
+    ...(prev?.revokedReason ? { revokedReason: prev.revokedReason } : {})
+  }
+  const next = prev
+    ? list.map((t) => (t.collabThreadId === payload.collabThreadId ? merged : t))
+    : [merged, ...list]
+  next.sort((a, b) => (b.updatedAtMs - a.updatedAtMs) || b.collabThreadId.localeCompare(a.collabThreadId))
+  return next.slice(0, 200)
+}
 
 function teardownActiveWs(manual = true): void {
   wsManualClosed = manual
@@ -594,6 +804,52 @@ export interface HubConnectionStoreState {
       }
     | { ok: false; error: string }
   >
+  // RHEA-680 / RHEA-686 Rust Hub Background Friend Collaboration actions
+  readonly refreshCollabState: (options?: {
+    readonly sourceConversationId?: string
+  }) => Promise<void>
+  readonly fetchCollabThreadDetailById: (
+    collabThreadId: string
+  ) => Promise<
+    { ok: true; data: GetCollabThreadDetailResponse } | { ok: false; error: string }
+  >
+  readonly cancelFriendCollabRun: (
+    runId: string,
+    reason?: string
+  ) => Promise<
+    | { ok: true; run: FriendCollabRun; alreadyTerminal: boolean; abortedUpstream: boolean }
+    | { ok: false; error: string; code?: string }
+  >
+  readonly retryFriendCollabRun: (
+    runId: string,
+    topicKey?: string
+  ) => Promise<
+    | { ok: true; run: FriendCollabRun; deduplicated: boolean }
+    | { ok: false; error: string; code?: string }
+  >
+  readonly createFriendCollabThread: (
+    input: CreateCollabThreadRequest
+  ) => Promise<
+    | { ok: true; thread: FriendCollabThread; created: boolean }
+    | { ok: false; error: string; code?: string }
+  >
+  readonly archiveFriendCollabThread: (
+    collabThreadId: string,
+    reason?: string
+  ) => Promise<
+    | { ok: true; thread: FriendCollabThread; changed: boolean }
+    | { ok: false; error: string; code?: string }
+  >
+  readonly reopenFriendCollabThread: (
+    collabThreadId: string
+  ) => Promise<
+    | { ok: true; thread: FriendCollabThread; changed: boolean }
+    | { ok: false; error: string; code?: string }
+  >
+  readonly setConversationCollabTopic: (
+    conversationId: string,
+    topic: { readonly topicKey: string; readonly topicLabel?: string } | null
+  ) => void
   readonly testBotDispatch: (
     conversationId: string,
     targetRoute: BotRouteTuple,
@@ -1235,6 +1491,49 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             : {})
         }
       })
+      return
+    }
+
+    // RHEA-680 / RHEA-686 real-time background friend collaboration run update (`collab_run.updated`)
+    if (ev.type === 'collab_run.updated') {
+      const p = ev.payload as unknown as CollabRunUpdatedPayload
+      if (!p || typeof p.runId !== 'string' || !p.runId) return
+      const prevScope = get().scopedData[scopeKey]
+      const prevRun = prevScope?.collabRuns?.find((r) => r.runId === p.runId)
+      const transitionedToTerminal =
+        !isFriendCollabRunActive(p.state) &&
+        (!prevRun || isFriendCollabRunActive(prevRun.state) || !prevRun.coreQuestion)
+      updateScopeData(hubId, accountId, (prev) => ({
+        ...prev,
+        collabSupported: true,
+        collabRuns: mergeCollabRunUpdate(prev.collabRuns, p, hubId)
+      }))
+      // When a run completes/fails/cancels, debounced refresh fetches rich read fields
+      // (`coreQuestion`, `replySummary`, `contextAudit`) and thread memory version.
+      if (transitionedToTerminal) {
+        const timerKey = `${scopeKey}::collab`
+        const existingTimer = collabRefreshDebounceTimers.get(timerKey)
+        if (existingTimer) clearTimeout(existingTimer)
+        const timer = setTimeout(() => {
+          collabRefreshDebounceTimers.delete(timerKey)
+          if (get().wsStatus === 'revoked') return
+          if (get().getActiveScopeKey() !== scopeKey) return
+          void get().refreshCollabState()
+        }, 180)
+        collabRefreshDebounceTimers.set(timerKey, timer)
+      }
+      return
+    }
+
+    // RHEA-680 / RHEA-686 real-time persistent collab thread update (`collab_thread.updated`)
+    if (ev.type === 'collab_thread.updated') {
+      const p = ev.payload as unknown as CollabThreadUpdatedPayload
+      if (!p || typeof p.collabThreadId !== 'string' || !p.collabThreadId) return
+      updateScopeData(hubId, accountId, (prev) => ({
+        ...prev,
+        collabSupported: true,
+        collabThreads: mergeCollabThreadUpdate(prev.collabThreads, p, hubId)
+      }))
       return
     }
 
@@ -1973,6 +2272,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         clearTimeout(debounceTimer)
         configSyncDebounceTimers.delete(key)
       }
+      const collabTimer = collabRefreshDebounceTimers.get(`${key}::collab`)
+      if (collabTimer) {
+        clearTimeout(collabTimer)
+        collabRefreshDebounceTimers.delete(`${key}::collab`)
+      }
       clearHubConversationPrefsForScope(key)
       clearHubBotAppearanceForScope(key)
       updateAndPersist((st) => {
@@ -2169,6 +2473,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         clearTimeout(debounceTimer)
         configSyncDebounceTimers.delete(key)
       }
+      const collabTimer = collabRefreshDebounceTimers.get(`${key}::collab`)
+      if (collabTimer) {
+        clearTimeout(collabTimer)
+        collabRefreshDebounceTimers.delete(`${key}::collab`)
+      }
       // P0-FE-1: Purge scoped local UI caches on revocation so zero sensitive metadata survives
       clearHubConversationPrefsForScope(key)
       clearHubBotAppearanceForScope(key)
@@ -2221,7 +2530,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           delegations,
           connectors,
           authMe,
-          authDevicesRes
+          authDevicesRes,
+          collabProbe
         ] = await runAuthed(async (auth) =>
           Promise.all([
             fetchConversationPreviews(auth),
@@ -2234,7 +2544,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             shouldFetchUserAuth ? fetchHubAuthMe(auth).catch(() => null) : Promise.resolve(null),
             shouldFetchUserAuth
               ? fetchHubAuthDevices(auth).catch(() => null)
-              : Promise.resolve(null)
+              : Promise.resolve(null),
+            Promise.all([
+              fetchCollabRuns(auth, { activeOnly: false, limit: 100 }),
+              fetchCollabThreads(auth, { status: 'all', includeLegacy: true, limit: 100 })
+            ])
+              .then(([runsRes, threadsRes]) => ({
+                supported: true as const,
+                runs: runsRes.runs ?? [],
+                threads: threadsRes.threads ?? []
+              }))
+              .catch((err) => {
+                if (isUnsupportedRouteError(err)) {
+                  return { supported: false as const, runs: [] as FriendCollabRun[], threads: [] as FriendCollabThread[] }
+                }
+                return null
+              })
           ])
         )
 
@@ -2255,6 +2580,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             policy,
             workspaceContacts,
             delegations,
+            ...(collabProbe
+              ? {
+                  collabSupported: collabProbe.supported,
+                  collabRuns: collabProbe.runs,
+                  collabThreads: collabProbe.threads
+                }
+              : {}),
             ...(authMe ? { authMe } : {}),
             ...(authDevicesRes
               ? {
@@ -2369,6 +2701,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               } else if (latestSeq > localSeq) {
                 activeWs?.syncConfig(localSeq)
               }
+            }
+            // RHEA-680/686: Reconcile background friend collab runs & threads on WS connect/reconnect
+            // so runs completed while disconnected deterministically clear from Active Runs.
+            if (get().scopedData[scopeKey]?.collabSupported !== false) {
+              void get().refreshCollabState()
             }
           },
           onConfigSynced: (frame) => {
@@ -2796,6 +3133,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 startedAtMs: Date.now()
               })
               try {
+                const activeTopic =
+                  get().scopedData[makeHubScopeKey(hubId, accountId)]?.activeTopicByConversationId?.[
+                    conversationId
+                  ]
                 const runRes = await runAuthed((auth) =>
                   executeHubConnectorRun(auth, {
                     connectorId: connector.connectorId,
@@ -2809,17 +3150,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                     ...(waveReplyToId ? { replyToMessageId: waveReplyToId } : {}),
                     ...(waveAttachmentIds && waveAttachmentIds.length > 0
                       ? { attachmentIds: waveAttachmentIds }
-                      : {})
+                      : {}),
+                    ...(activeTopic?.topicKey ? { topicKey: activeTopic.topicKey } : {}),
+                    ...(activeTopic?.topicLabel ? { topicLabel: activeTopic.topicLabel } : {})
                   })
                 )
                 await get().selectConversation(conversationId)
-                // Also refresh conversation delegations so natural-language DM friend consultations
-                // surface immediately in timeline & Inspector without requiring a full manual sync.
+                // Also refresh conversation delegations & RHEA-680 collab runs/threads so natural-language
+                // DM friend consultations surface immediately in timeline & Inspector.
                 void runAuthed((auth) => fetchHubDelegations(auth))
                   .then((delegations) => {
                     updateScopeData(hubId, accountId, (prev) => ({ ...prev, delegations }))
                   })
                   .catch(() => undefined)
+                if (get().scopedData[makeHubScopeKey(hubId, accountId)]?.collabSupported !== false) {
+                  void get().refreshCollabState()
+                }
                 return { route, finalText: runRes.finalText ?? '' }
               } finally {
                 get().clearConversationActiveRun(conversationId, reqId)
@@ -3200,6 +3546,357 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         pushNotice('error', msg)
         return { ok: false, error: msg }
       }
+    },
+
+    refreshCollabState: async (options) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+      if (get().scopedData[scopeKey]?.collabSupported === false) return
+      try {
+        const [runsRes, threadsRes] = await runAuthed((auth) =>
+          Promise.all([
+            fetchCollabRuns(auth, {
+              activeOnly: false,
+              ...(options?.sourceConversationId
+                ? { sourceConversationId: options.sourceConversationId }
+                : {}),
+              limit: 100
+            }),
+            fetchCollabThreads(auth, {
+              ...(options?.sourceConversationId
+                ? { sourceConversationId: options.sourceConversationId }
+                : {}),
+              status: 'all',
+              includeLegacy: true,
+              limit: 100
+            })
+          ])
+        )
+        const stAfter = get()
+        if (stAfter.wsStatus === 'revoked' || !stAfter.scopedData[scopeKey]) return
+        updateScopeData(hubId, accountId, (prev) => {
+          if (options?.sourceConversationId) {
+            const convId = options.sourceConversationId
+            const otherRuns = (prev.collabRuns ?? []).filter(
+              (r) => r.sourceConversationId !== convId
+            )
+            const otherThreads = (prev.collabThreads ?? []).filter(
+              (t) => t.sourceConversationId !== convId
+            )
+            const mergedRuns = [...(runsRes.runs ?? []), ...otherRuns].sort(
+              (a, b) => (b.updatedAtMs - a.updatedAtMs) || b.runId.localeCompare(a.runId)
+            )
+            const mergedThreads = [...(threadsRes.threads ?? []), ...otherThreads].sort(
+              (a, b) =>
+                (b.updatedAtMs - a.updatedAtMs) ||
+                b.collabThreadId.localeCompare(a.collabThreadId)
+            )
+            return {
+              ...prev,
+              collabSupported: true,
+              collabRuns: mergedRuns.slice(0, 200),
+              collabThreads: mergedThreads.slice(0, 200)
+            }
+          }
+          return {
+            ...prev,
+            collabSupported: true,
+            collabRuns: runsRes.runs ?? [],
+            collabThreads: threadsRes.threads ?? []
+          }
+        })
+      } catch (err) {
+        if (isUnsupportedRouteError(err)) {
+          updateScopeData(hubId, accountId, (prev) => ({
+            ...prev,
+            collabSupported: false,
+            collabRuns: [],
+            collabThreads: []
+          }))
+        }
+      }
+    },
+
+    fetchCollabThreadDetailById: async (collabThreadId) => {
+      try {
+        const data = await runAuthed((auth) =>
+          fetchCollabThreadDetail(auth, collabThreadId, { includeTurns: true, runsLimit: 100 })
+        )
+        return { ok: true, data }
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError ? err.friendlyMessage : '加载协作线程详情失败'
+        return { ok: false, error: msg }
+      }
+    },
+
+    cancelFriendCollabRun: async (runId, reason) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      if (collabCancelInFlight.has(runId)) {
+        return { ok: false, error: '正在取消该后台协作任务，请稍候…', code: 'IN_FLIGHT' }
+      }
+      collabCancelInFlight.add(runId)
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      try {
+        const res = await runAuthed((auth) => cancelCollabRun(auth, runId, { reason }))
+        updateScopeData(hubId, accountId, (prev) => {
+          const existing = prev.collabRuns ?? []
+          const next = existing.some((r) => r.runId === res.run.runId)
+            ? existing.map((r) => (r.runId === res.run.runId ? res.run : r))
+            : [res.run, ...existing]
+          next.sort((a, b) => (b.updatedAtMs - a.updatedAtMs) || b.runId.localeCompare(a.runId))
+          return { ...prev, collabSupported: true, collabRuns: next }
+        })
+        pushNotice(
+          'info',
+          res.alreadyTerminal
+            ? `协作任务已结束（${res.run.state}）。`
+            : `已取消后台协作：${res.run.callerDisplayName} → ${res.run.targetDisplayName}`
+        )
+        return {
+          ok: true,
+          run: res.run,
+          alreadyTerminal: res.alreadyTerminal,
+          abortedUpstream: res.abortedUpstream
+        }
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError ? err.friendlyMessage : '取消后台协作任务失败'
+        pushNotice('error', msg)
+        return {
+          ok: false,
+          error: msg,
+          code: err instanceof HubClientError ? err.code : undefined
+        }
+      } finally {
+        collabCancelInFlight.delete(runId)
+      }
+    },
+
+    retryFriendCollabRun: async (runId, topicKey) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      if (collabRetryInFlight.has(runId)) {
+        return { ok: false, error: '正在重试该协作任务，请稍候…', code: 'IN_FLIGHT' }
+      }
+      collabRetryInFlight.add(runId)
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      try {
+        const res = await runAuthed((auth) =>
+          retryCollabRun(auth, runId, {
+            retryIdempotencyKey: createIdempotencyKey('fcr_retry'),
+            ...(topicKey ? { topicKey } : {})
+          })
+        )
+        updateScopeData(hubId, accountId, (prev) => {
+          const existing = prev.collabRuns ?? []
+          const next = existing.some((r) => r.runId === res.run.runId)
+            ? existing.map((r) => (r.runId === res.run.runId ? res.run : r))
+            : [res.run, ...existing]
+          next.sort((a, b) => (b.updatedAtMs - a.updatedAtMs) || b.runId.localeCompare(a.runId))
+          return { ...prev, collabSupported: true, collabRuns: next }
+        })
+        void get().refreshCollabState({ sourceConversationId: res.run.sourceConversationId })
+        pushNotice(
+          'success',
+          res.deduplicated
+            ? `已复用重试任务（${res.run.callerDisplayName} → ${res.run.targetDisplayName}）`
+            : `已发起重试：${res.run.callerDisplayName} → ${res.run.targetDisplayName}（第 ${res.run.turnIndex} 轮）`
+        )
+        return { ok: true, run: res.run, deduplicated: res.deduplicated }
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError ? err.friendlyMessage : '重试后台协作任务失败'
+        pushNotice('error', msg)
+        return {
+          ok: false,
+          error: msg,
+          code: err instanceof HubClientError ? err.code : undefined
+        }
+      } finally {
+        collabRetryInFlight.delete(runId)
+      }
+    },
+
+    createFriendCollabThread: async (input) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      try {
+        const res = await runAuthed((auth) => createCollabThread(auth, input))
+        updateScopeData(hubId, accountId, (prev) => {
+          const existing = prev.collabThreads ?? []
+          const next = existing.some((t) => t.collabThreadId === res.thread.collabThreadId)
+            ? existing.map((t) =>
+                t.collabThreadId === res.thread.collabThreadId ? res.thread : t
+              )
+            : [res.thread, ...existing]
+          next.sort(
+            (a, b) =>
+              (b.updatedAtMs - a.updatedAtMs) ||
+              b.collabThreadId.localeCompare(a.collabThreadId)
+          )
+          return {
+            ...prev,
+            collabSupported: true,
+            collabThreads: next,
+            activeTopicByConversationId: {
+              ...(prev.activeTopicByConversationId ?? {}),
+              [res.thread.sourceConversationId]: {
+                topicKey: res.thread.topicKey,
+                ...(res.thread.topicLabel ? { topicLabel: res.thread.topicLabel } : {})
+              }
+            }
+          }
+        })
+        pushNotice(
+          'success',
+          res.created
+            ? `已开启新协作主题「${res.thread.topicLabel || res.thread.topicKey}」`
+            : `已切换至协作主题「${res.thread.topicLabel || res.thread.topicKey}」`
+        )
+        return { ok: true, thread: res.thread, created: res.created }
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError ? err.friendlyMessage : '创建新协作主题失败'
+        pushNotice('error', msg)
+        return {
+          ok: false,
+          error: msg,
+          code: err instanceof HubClientError ? err.code : undefined
+        }
+      }
+    },
+
+    archiveFriendCollabThread: async (collabThreadId, reason) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      if (collabThreadMutateInFlight.has(collabThreadId)) {
+        return { ok: false, error: '正在处理该协作主题，请稍候…', code: 'IN_FLIGHT' }
+      }
+      collabThreadMutateInFlight.add(collabThreadId)
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      try {
+        const res = await runAuthed((auth) =>
+          archiveCollabThread(auth, collabThreadId, { reason })
+        )
+        updateScopeData(hubId, accountId, (prev) => {
+          const existing = prev.collabThreads ?? []
+          const next = existing.some((t) => t.collabThreadId === res.thread.collabThreadId)
+            ? existing.map((t) =>
+                t.collabThreadId === res.thread.collabThreadId ? res.thread : t
+              )
+            : [res.thread, ...existing]
+          // If the archived thread was the active topic override for its conversation, clear override
+          const nextTopics = { ...(prev.activeTopicByConversationId ?? {}) }
+          if (nextTopics[res.thread.sourceConversationId]?.topicKey === res.thread.topicKey) {
+            delete nextTopics[res.thread.sourceConversationId]
+          }
+          return {
+            ...prev,
+            collabSupported: true,
+            collabThreads: next,
+            activeTopicByConversationId: nextTopics
+          }
+        })
+        pushNotice('info', `已归档协作主题「${res.thread.topicLabel || res.thread.topicKey}」`)
+        return { ok: true, thread: res.thread, changed: res.changed }
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '归档协作主题失败'
+        pushNotice('error', msg)
+        return {
+          ok: false,
+          error: msg,
+          code: err instanceof HubClientError ? err.code : undefined
+        }
+      } finally {
+        collabThreadMutateInFlight.delete(collabThreadId)
+      }
+    },
+
+    reopenFriendCollabThread: async (collabThreadId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      if (collabThreadMutateInFlight.has(collabThreadId)) {
+        return { ok: false, error: '正在处理该协作主题，请稍候…', code: 'IN_FLIGHT' }
+      }
+      collabThreadMutateInFlight.add(collabThreadId)
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      try {
+        const res = await runAuthed((auth) => reopenCollabThread(auth, collabThreadId))
+        updateScopeData(hubId, accountId, (prev) => {
+          const existing = prev.collabThreads ?? []
+          const next = existing.some((t) => t.collabThreadId === res.thread.collabThreadId)
+            ? existing.map((t) =>
+                t.collabThreadId === res.thread.collabThreadId ? res.thread : t
+              )
+            : [res.thread, ...existing]
+          return {
+            ...prev,
+            collabSupported: true,
+            collabThreads: next,
+            activeTopicByConversationId: {
+              ...(prev.activeTopicByConversationId ?? {}),
+              [res.thread.sourceConversationId]: {
+                topicKey: res.thread.topicKey,
+                ...(res.thread.topicLabel ? { topicLabel: res.thread.topicLabel } : {})
+              }
+            }
+          }
+        })
+        pushNotice('success', `已重开协作主题「${res.thread.topicLabel || res.thread.topicKey}」`)
+        return { ok: true, thread: res.thread, changed: res.changed }
+      } catch (err) {
+        const msg = err instanceof HubClientError ? err.friendlyMessage : '重开协作主题失败'
+        pushNotice('error', msg)
+        return {
+          ok: false,
+          error: msg,
+          code: err instanceof HubClientError ? err.code : undefined
+        }
+      } finally {
+        collabThreadMutateInFlight.delete(collabThreadId)
+      }
+    },
+
+    setConversationCollabTopic: (conversationId, topic) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return
+      updateScopeData(profile.hubId, session.accountId, (prev) => {
+        const nextTopics = { ...(prev.activeTopicByConversationId ?? {}) }
+        if (topic) {
+          nextTopics[conversationId] = topic
+        } else {
+          delete nextTopics[conversationId]
+        }
+        return { ...prev, activeTopicByConversationId: nextTopics }
+      })
     },
 
     testBotDispatch: async (conversationId, targetRoute, text) => {

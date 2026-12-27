@@ -1,5 +1,24 @@
 import type { GeminiModel, GeminiUsage } from '@shared/gemini'
 import type {
+  CancelCollabRunRequest,
+  CancelCollabRunResponse,
+  CollabThreadMemory,
+  ConversationSurface,
+  ConversationSurfaceFilter,
+  CreateCollabThreadRequest,
+  CreateCollabThreadResponse,
+  FriendCollabRun,
+  FriendCollabThread,
+  FriendCollabThreadStatus,
+  GetCollabThreadDetailResponse,
+  ListCollabRunsResponse,
+  ListCollabThreadsResponse,
+  MutateCollabThreadStatusRequest,
+  MutateCollabThreadStatusResponse,
+  RetryCollabRunRequest,
+  RetryCollabRunResponse
+} from '@shared/hub/friendCollab'
+import type {
   AccountCollaborationMode,
   BotRouteTuple,
   ConversationKind,
@@ -10,6 +29,26 @@ import type {
   HubPlatformId,
   WorkspaceContactGrant
 } from '@shared/hub/types'
+
+export type {
+  CancelCollabRunRequest,
+  CancelCollabRunResponse,
+  CollabThreadMemory,
+  ConversationSurface,
+  ConversationSurfaceFilter,
+  CreateCollabThreadRequest,
+  CreateCollabThreadResponse,
+  FriendCollabRun,
+  FriendCollabThread,
+  FriendCollabThreadStatus,
+  GetCollabThreadDetailResponse,
+  ListCollabRunsResponse,
+  ListCollabThreadsResponse,
+  MutateCollabThreadStatusRequest,
+  MutateCollabThreadStatusResponse,
+  RetryCollabRunRequest,
+  RetryCollabRunResponse
+}
 
 export const WEB_HUB_CLIENT_VERSION = '0.27.0'
 
@@ -167,6 +206,7 @@ export interface HubIssuedSession {
 export interface HubConversationPreview {
   readonly conversationId: string
   readonly kind: ConversationKind
+  readonly surface?: ConversationSurface
   readonly title: string
   readonly titleCustomized?: boolean
   readonly primaryBotRoute?: BotRouteTuple
@@ -197,6 +237,7 @@ export interface HubConversationView {
   readonly accountId: string
   readonly conversationId: string
   readonly kind: ConversationKind
+  readonly surface?: ConversationSurface
   readonly title: string
   readonly titleCustomized?: boolean
   readonly primaryBotRoute?: BotRouteTuple
@@ -514,6 +555,30 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
       return '该消息已撤回删除，无法继续编辑。'
     case 'RATE_LIMITED':
       return '请求过于频繁，请稍候几秒后再试。'
+    case 'FULL_HISTORY_FORBIDDEN':
+      return '安全边界禁止向好友转发完整人类私聊历史，请仅授权必要摘要或摘录。'
+    case 'ISOLATED_ACCOUNT_DENIED':
+      return '目标或发起账号处于隔离模式，无法发起跨账号协作。'
+    case 'FRIEND_RELATIONSHIP_ISOLATED':
+      return '该好友关系当前处于隔离状态，协作已拦截。'
+    case 'DELEGATION_GUARD_BLOCKED':
+      return rawMessage || '触发协作防环或跳数上限保护，本次委派已安全拦截。'
+    case 'COLLAB_PERMISSION_REVOKED':
+      return '该协作线程权限已变更或已被撤销，无法继续重开或重试。'
+    case 'RUN_ALREADY_TERMINAL':
+      return '该后台协作任务已结束，无需重复取消。'
+    case 'RUN_NOT_RETRYABLE':
+      return '当前任务状态不支持重试。'
+    case 'THREAD_HAS_ACTIVE_RUNS':
+      return '该协作主题仍有运行中的后台任务，请等待完成或先取消后再归档。'
+    case 'LEGACY_THREAD_READ_ONLY':
+      return '旧版委派记录为只读归档，不能直接重开；请基于当前会话开启新主题。'
+    case 'IDEMPOTENCY_CONFLICT':
+      return '检测到重复请求的载荷冲突（409），请刷新后重试。'
+    case 'CONCURRENCY_LIMIT_EXCEEDED':
+      return '当前后台协作并发数已达上限（4），请等待部分任务完成后再试。'
+    case 'HUB_RESTART_INTERRUPTED':
+      return '服务器重启中断了该后台协作任务（未重复发送上游），可点击重试继续。'
     default:
       if (status === 503) {
         return rawMessage || '目标服务或本地执行节点当前不可用（503）。'
@@ -617,15 +682,28 @@ async function requestJson<T>(
   }
 
   if (!response.ok || data['ok'] === false) {
-    const code = typeof data['code'] === 'string' ? data['code'] : `HTTP_${response.status}`
+    const nestedErr =
+      data['error'] && typeof data['error'] === 'object' && !Array.isArray(data['error'])
+        ? (data['error'] as Record<string, unknown>)
+        : undefined
+    const code =
+      typeof data['code'] === 'string'
+        ? data['code']
+        : typeof nestedErr?.['code'] === 'string'
+          ? nestedErr['code']
+          : `HTTP_${response.status}`
     const message =
       typeof data['message'] === 'string'
         ? data['message']
-        : `Server returned HTTP ${response.status}`
+        : typeof nestedErr?.['message'] === 'string'
+          ? nestedErr['message']
+          : `Server returned HTTP ${response.status}`
     const details =
       data['details'] && typeof data['details'] === 'object'
         ? (data['details'] as Record<string, unknown>)
-        : undefined
+        : nestedErr?.['details'] && typeof nestedErr['details'] === 'object'
+          ? (nestedErr['details'] as Record<string, unknown>)
+          : undefined
     throw new HubClientError(response.status, code, message, details)
   }
 
@@ -1055,10 +1133,22 @@ export async function issueHubWsTicket(
 }
 
 export async function fetchConversationPreviews(
-  auth: HubAuthParams
+  auth: HubAuthParams,
+  options?: {
+    readonly surface?: ConversationSurfaceFilter
+    readonly includeInternal?: boolean
+  }
 ): Promise<HubConversationPreview[]> {
+  const params = new URLSearchParams()
+  if (options?.surface) {
+    params.set('surface', options.surface)
+  }
+  if (typeof options?.includeInternal === 'boolean') {
+    params.set('includeInternal', options.includeInternal ? 'true' : 'false')
+  }
+  const qs = params.toString()
   const res = await requestJson<{ previews: HubConversationPreview[] }>(
-    `${auth.endpointUrl}/api/hub/v1/conversations/previews`,
+    `${auth.endpointUrl}/api/hub/v1/conversations/previews${qs ? `?${qs}` : ''}`,
     {
       method: 'GET',
       headers: {
@@ -1654,6 +1744,239 @@ export async function fetchHubDelegations(auth: HubAuthParams): Promise<HubDeleg
   return res.delegations ?? []
 }
 
+/* -------------------------------------------------------------------------- */
+/* RHEA-680 / RHEA-686 Rust Hub Background Friend Collaboration Client API    */
+/* -------------------------------------------------------------------------- */
+
+export async function fetchCollabRuns(
+  auth: HubAuthParams,
+  query: {
+    readonly activeOnly?: boolean
+    readonly sourceConversationId?: string
+    readonly collabThreadId?: string
+    readonly limit?: number
+  } = {}
+): Promise<ListCollabRunsResponse> {
+  const params = new URLSearchParams()
+  if (typeof query.activeOnly === 'boolean') {
+    params.set('activeOnly', query.activeOnly ? 'true' : 'false')
+  }
+  if (query.sourceConversationId) {
+    params.set('sourceConversationId', query.sourceConversationId)
+  }
+  if (query.collabThreadId) {
+    params.set('collabThreadId', query.collabThreadId)
+  }
+  if (typeof query.limit === 'number' && Number.isFinite(query.limit) && query.limit > 0) {
+    params.set('limit', String(Math.min(200, Math.floor(query.limit))))
+  }
+  const qs = params.toString()
+  return requestJson<ListCollabRunsResponse>(
+    `${auth.endpointUrl}/api/hub/v1/collab/runs${qs ? `?${qs}` : ''}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+}
+
+export async function cancelCollabRun(
+  auth: HubAuthParams,
+  runId: string,
+  input: CancelCollabRunRequest = {}
+): Promise<CancelCollabRunResponse> {
+  const idem = input.idempotencyKey ?? createIdempotencyKey('fcr_cancel')
+  return requestJson<CancelCollabRunResponse>(
+    `${auth.endpointUrl}/api/hub/v1/collab/runs/${encodeURIComponent(runId)}/cancel`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': idem,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({
+        ...(input.reason ? { reason: input.reason } : {}),
+        idempotencyKey: idem
+      })
+    }
+  )
+}
+
+export async function retryCollabRun(
+  auth: HubAuthParams,
+  runId: string,
+  input: {
+    readonly retryIdempotencyKey?: string
+    readonly topicKey?: string
+  } = {}
+): Promise<RetryCollabRunResponse> {
+  const retryIdempotencyKey = input.retryIdempotencyKey ?? createIdempotencyKey('fcr_retry')
+  return requestJson<RetryCollabRunResponse>(
+    `${auth.endpointUrl}/api/hub/v1/collab/runs/${encodeURIComponent(runId)}/retry`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': retryIdempotencyKey,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({
+        retryIdempotencyKey,
+        ...(input.topicKey ? { topicKey: input.topicKey } : {})
+      })
+    }
+  )
+}
+
+export async function fetchCollabThreads(
+  auth: HubAuthParams,
+  query: {
+    readonly sourceConversationId?: string
+    readonly status?: FriendCollabThreadStatus | 'all'
+    readonly includeLegacy?: boolean
+    readonly limit?: number
+  } = {}
+): Promise<ListCollabThreadsResponse> {
+  const params = new URLSearchParams()
+  if (query.sourceConversationId) {
+    params.set('sourceConversationId', query.sourceConversationId)
+  }
+  if (query.status) {
+    params.set('status', query.status)
+  }
+  if (typeof query.includeLegacy === 'boolean') {
+    params.set('includeLegacy', query.includeLegacy ? 'true' : 'false')
+  }
+  if (typeof query.limit === 'number' && Number.isFinite(query.limit) && query.limit > 0) {
+    params.set('limit', String(Math.min(200, Math.floor(query.limit))))
+  }
+  const qs = params.toString()
+  return requestJson<ListCollabThreadsResponse>(
+    `${auth.endpointUrl}/api/hub/v1/collab/threads${qs ? `?${qs}` : ''}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+}
+
+export async function fetchCollabThreadDetail(
+  auth: HubAuthParams,
+  collabThreadId: string,
+  query: {
+    readonly includeTurns?: boolean
+    readonly runsLimit?: number
+  } = {}
+): Promise<GetCollabThreadDetailResponse> {
+  const params = new URLSearchParams()
+  if (typeof query.includeTurns === 'boolean') {
+    params.set('includeTurns', query.includeTurns ? 'true' : 'false')
+  }
+  if (typeof query.runsLimit === 'number' && Number.isFinite(query.runsLimit) && query.runsLimit > 0) {
+    params.set('runsLimit', String(Math.min(200, Math.floor(query.runsLimit))))
+  }
+  const qs = params.toString()
+  return requestJson<GetCollabThreadDetailResponse>(
+    `${auth.endpointUrl}/api/hub/v1/collab/threads/${encodeURIComponent(collabThreadId)}${qs ? `?${qs}` : ''}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+}
+
+export async function createCollabThread(
+  auth: HubAuthParams,
+  input: CreateCollabThreadRequest
+): Promise<CreateCollabThreadResponse> {
+  const idem = input.idempotencyKey ?? createIdempotencyKey('cth_new')
+  return requestJson<CreateCollabThreadResponse>(
+    `${auth.endpointUrl}/api/hub/v1/collab/threads`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': idem,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({
+        sourceConversationId: input.sourceConversationId,
+        callerRoute: input.callerRoute,
+        targetRoute: input.targetRoute,
+        ...(input.topicKey ? { topicKey: input.topicKey } : {}),
+        ...(input.topicLabel ? { topicLabel: input.topicLabel } : {}),
+        idempotencyKey: idem
+      })
+    }
+  )
+}
+
+export async function archiveCollabThread(
+  auth: HubAuthParams,
+  collabThreadId: string,
+  input: MutateCollabThreadStatusRequest = {}
+): Promise<MutateCollabThreadStatusResponse> {
+  const idem = input.idempotencyKey ?? createIdempotencyKey('cth_arch')
+  return requestJson<MutateCollabThreadStatusResponse>(
+    `${auth.endpointUrl}/api/hub/v1/collab/threads/${encodeURIComponent(collabThreadId)}/archive`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': idem,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({
+        ...(input.reason ? { reason: input.reason } : {}),
+        idempotencyKey: idem
+      })
+    }
+  )
+}
+
+export async function reopenCollabThread(
+  auth: HubAuthParams,
+  collabThreadId: string,
+  input: MutateCollabThreadStatusRequest = {}
+): Promise<MutateCollabThreadStatusResponse> {
+  const idem = input.idempotencyKey ?? createIdempotencyKey('cth_reopen')
+  return requestJson<MutateCollabThreadStatusResponse>(
+    `${auth.endpointUrl}/api/hub/v1/collab/threads/${encodeURIComponent(collabThreadId)}/reopen`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': idem,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({
+        ...(input.reason ? { reason: input.reason } : {}),
+        idempotencyKey: idem
+      })
+    }
+  )
+}
+
 export interface HubConfigEventsPullResult {
   readonly ok: boolean
   readonly latestConfigSeq: number
@@ -1944,6 +2267,10 @@ export interface HubConnectorRunResult {
   readonly model?: string
   readonly thought?: string
   readonly usage?: GeminiUsage
+  readonly collabThreadId?: string
+  readonly collabRunId?: string
+  readonly topicKey?: string
+  readonly turnIndex?: number
 }
 
 export interface HubConnectorCatalogItem {
@@ -2306,6 +2633,8 @@ export async function executeHubConnectorRun(
     readonly replyToMessageId?: string
     readonly attachmentIds?: readonly string[]
     readonly isolatedRun?: boolean
+    readonly topicKey?: string
+    readonly topicLabel?: string
   }
 ): Promise<HubConnectorRunResult> {
   const normalized = normalizeServerUrl(auth.endpointUrl)
