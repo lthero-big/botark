@@ -1,0 +1,365 @@
+import Foundation
+
+/// Signals emitted by the Rust Hub v1 WebSocket stream.
+public enum HubWsSignal: Equatable, Sendable {
+    case ready(hubId: String, accountId: String, deviceId: String, latestConfigSeq: UInt64?)
+    case pong
+    case pingReceived
+    case roomEvent(conversationId: String, eventType: String, eventId: String?, cursor: String?)
+    /// Global (`__hub__`) or cross-room configuration change event (`bot.updated` / `conversation.updated` / `config.changed`).
+    /// Never disconnects the WebSocket; triggers an authenticated incremental config/preview refresh.
+    case configRefreshRequired(conversationId: String, eventType: String, configSeq: UInt64?)
+    case ignored
+    case deviceRevoked(reason: String)
+    case membershipRevoked(reason: String)
+    case disconnected(reason: String)
+
+    public var isTerminal: Bool {
+        switch self {
+        case .deviceRevoked, .membershipRevoked, .disconnected:
+            return true
+        case .ready, .pong, .pingReceived, .roomEvent, .configRefreshRequired, .ignored:
+            return false
+        }
+    }
+}
+
+/// Deterministic, side-effect-free frame parser for `/api/hub/v1/ws` frames.
+public enum HubWsFrameParser {
+    public static let configEventTypes: Set<String> = [
+        "bot.updated",
+        "conversation.updated",
+        "config.changed"
+    ]
+
+    public static let roomEventTypes: Set<String> = [
+        "message.created",
+        "message.edited",
+        "message.deleted",
+        "attachment.attached",
+        "conversation.created",
+        "participant.added",
+        "participant.updated",
+        "participant.removed",
+        "cursor.acked",
+        "delegation.created",
+        "delegation.revoked",
+        "node.status_updated",
+        "account.collaboration_updated",
+        "device.registered",
+        "device.revoked"
+    ]
+
+    public static func parse(
+        text: String,
+        expectedHubId: String,
+        expectedAccountId: String,
+        expectedDeviceId: String,
+        subscribedConversationId: String?
+    ) -> HubWsSignal {
+        guard text.utf8.count <= HubProtocolConstants.maxPayloadBytes,
+              let data = text.data(using: .utf8),
+              let frame = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
+              let frameType = frame["type"] as? String
+        else {
+            return .disconnected(reason: "malformed_frame")
+        }
+
+        // Reject immediately if top-level hubId is present and does not match the bound Hub domain.
+        if let rawHubId = frame["hubId"] {
+            guard let hubId = rawHubId as? String, hubId == expectedHubId else {
+                return .disconnected(reason: "hub_id_mismatch")
+            }
+        }
+
+        switch frameType {
+        case "ws.ready":
+            guard let hubId = frame["hubId"] as? String, hubId == expectedHubId,
+                  let accountId = frame["accountId"] as? String, accountId == expectedAccountId,
+                  let deviceId = frame["deviceId"] as? String, deviceId == expectedDeviceId,
+                  let proto = frame["protocolVersion"] as? String, proto == HubProtocolConstants.protocolVersion
+            else {
+                return .disconnected(reason: "invalid_ws_ready")
+            }
+            let seq = uint64Value(frame["latestConfigSeq"])
+            return .ready(hubId: hubId, accountId: accountId, deviceId: deviceId, latestConfigSeq: seq)
+
+        case "pong":
+            return .pong
+
+        case "ping":
+            return .pingReceived
+
+        case "event":
+            // Every event frame MUST explicitly carry a matching hubId.
+            guard let hubId = frame["hubId"] as? String, hubId == expectedHubId else {
+                return .disconnected(reason: "hub_id_mismatch")
+            }
+            if let frameAccountId = frame["accountId"] as? String, frameAccountId != expectedAccountId {
+                return .ignored
+            }
+            guard let convId = frame["conversationId"] as? String, !convId.isEmpty else {
+                return .ignored
+            }
+            guard let eventObj = frame["event"] as? [String: Any] else {
+                return .ignored
+            }
+            if let eventConvId = eventObj["conversationId"] as? String, eventConvId != convId {
+                return .ignored
+            }
+
+            // Rust ProjectedHubEvent serializes `event_type` as `"type"`, while some adapters emit `"eventType"`.
+            let typeA = eventObj["type"] as? String
+            let typeB = eventObj["eventType"] as? String
+            if let typeA, let typeB, typeA != typeB {
+                return .ignored
+            }
+            guard let eventType = typeA ?? typeB, !eventType.isEmpty else {
+                return .ignored
+            }
+
+            if configEventTypes.contains(eventType) {
+                let configSeq = uint64Value(frame["configSeq"]) ?? uint64Value(eventObj["visibleSeq"])
+                return .configRefreshRequired(
+                    conversationId: convId,
+                    eventType: eventType,
+                    configSeq: configSeq
+                )
+            }
+
+            if roomEventTypes.contains(eventType) {
+                guard let subscribed = subscribedConversationId,
+                      subscribed != HubProtocolConstants.globalConfigConversationId,
+                      convId == subscribed
+                else {
+                    return .ignored
+                }
+                return .roomEvent(
+                    conversationId: convId,
+                    eventType: eventType,
+                    eventId: eventObj["eventId"] as? String,
+                    cursor: frame["opaqueCursor"] as? String
+                )
+            }
+
+            return .ignored
+
+        case "session.revoked":
+            guard (frame["terminateStreams"] as? Bool) == true else {
+                return .disconnected(reason: "invalid_revocation_frame")
+            }
+            let reason = (frame["reason"] as? String)?.lowercased() ?? ""
+            switch reason {
+            case "device_revoked":
+                return .deviceRevoked(reason: reason)
+            case "membership_revoked":
+                return .membershipRevoked(reason: reason)
+            default:
+                return .disconnected(reason: reason.isEmpty ? "session_revoked" : reason)
+            }
+
+        case "error":
+            let code = (frame["code"] as? String)?.uppercased() ?? ""
+            switch code {
+            case "DEVICE_REVOKED":
+                return .deviceRevoked(reason: "device_revoked")
+            case "FORBIDDEN", "MEMBERSHIP_REVOKED":
+                return .membershipRevoked(reason: code.lowercased())
+            default:
+                return .disconnected(reason: code.isEmpty ? "ws_error" : code.lowercased())
+            }
+
+        default:
+            return .ignored
+        }
+    }
+
+    public static func classifyCloseCode(_ closeCode: Int, reason: String?) -> HubWsSignal {
+        let lowerReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch closeCode {
+        case 4401:
+            if lowerReason == "device_revoked" || lowerReason == "credential_revoked" {
+                return .deviceRevoked(reason: lowerReason)
+            }
+            return .disconnected(reason: "ws_4401_\(lowerReason.isEmpty ? "unauthorized" : lowerReason)")
+        case 4403:
+            return .membershipRevoked(reason: lowerReason.isEmpty ? "membership_revoked" : lowerReason)
+        default:
+            return .disconnected(reason: "ws_close_\(closeCode)")
+        }
+    }
+
+    private static func uint64Value(_ raw: Any?) -> UInt64? {
+        if let n = raw as? UInt64 { return n }
+        if let n = raw as? Int, n >= 0 { return UInt64(n) }
+        if let n = raw as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
+        return nil
+    }
+}
+
+/// Real-time Rust Hub v1 WebSocket client powered by `URLSessionWebSocketTask`.
+public actor HubWebSocketClient {
+    private let session: URLSession
+    private var activeTask: URLSessionWebSocketTask?
+    private var receiveLoopTask: Task<Void, Never>?
+    private var hasTerminated = false
+
+    public init(session: URLSession? = nil) {
+        self.session = session ?? HubTransportSecurity.makeSecureSession()
+    }
+
+    /// Builds a validated WebSocket URLRequest carrying `X-Hub-Ws-Ticket` in headers (never in query).
+    public static func makeWebSocketRequest(
+        profile: HubProfile,
+        wsPath: String = "/api/hub/v1/ws",
+        ticket: String,
+        conversationId: String?,
+        afterCursor: String?
+    ) throws -> URLRequest {
+        let httpBase = try HubTransportSecurity.validateEndpointURL(
+            profile.endpointUrl,
+            allowLoopback: profile.allowLoopbackHttp
+        )
+        guard var components = URLComponents(url: httpBase, resolvingAgainstBaseURL: false) else {
+            throw HubClientError.unsafeEndpoint("Unable to construct WebSocket components")
+        }
+        components.scheme = (components.scheme?.lowercased() == "https") ? "wss" : "ws"
+        components.path = wsPath.hasPrefix("/") ? wsPath : "/\(wsPath)"
+
+        var queryItems: [URLQueryItem] = []
+        if let conversationId, !conversationId.isEmpty {
+            queryItems.append(URLQueryItem(name: "conversationId", value: conversationId))
+            if let afterCursor, !afterCursor.isEmpty {
+                queryItems.append(URLQueryItem(name: "afterCursor", value: afterCursor))
+            }
+        }
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
+        }
+
+        guard let wsURL = components.url else {
+            throw HubClientError.unsafeEndpoint("Invalid WebSocket URL")
+        }
+        _ = try HubTransportSecurity.validateWebSocketURL(wsURL, allowLoopback: profile.allowLoopbackHttp)
+
+        var request = URLRequest(url: wsURL)
+        request.setValue(ticket, forHTTPHeaderField: "X-Hub-Ws-Ticket")
+        return request
+    }
+
+    public func connect(
+        profile: HubProfile,
+        wsPath: String = "/api/hub/v1/ws",
+        deviceId: String,
+        ticket: String,
+        conversationId: String?,
+        afterCursor: String?,
+        onSignal: @escaping @Sendable (HubWsSignal) -> Void
+    ) throws {
+        disconnect()
+        let request = try Self.makeWebSocketRequest(
+            profile: profile,
+            wsPath: wsPath,
+            ticket: ticket,
+            conversationId: conversationId,
+            afterCursor: afterCursor
+        )
+        let wsTask = session.webSocketTask(with: request)
+        activeTask = wsTask
+        hasTerminated = false
+        wsTask.resume()
+
+        receiveLoopTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runReceiveLoop(
+                task: wsTask,
+                expectedHubId: profile.hubId,
+                expectedAccountId: profile.accountId,
+                expectedDeviceId: deviceId,
+                subscribedConversationId: conversationId,
+                onSignal: onSignal
+            )
+        }
+    }
+
+    public func disconnect() {
+        hasTerminated = true
+        receiveLoopTask?.cancel()
+        receiveLoopTask = nil
+        activeTask?.cancel(with: .normalClosure, reason: nil)
+        activeTask = nil
+    }
+
+    private func runReceiveLoop(
+        task: URLSessionWebSocketTask,
+        expectedHubId: String,
+        expectedAccountId: String,
+        expectedDeviceId: String,
+        subscribedConversationId: String?,
+        onSignal: @escaping @Sendable (HubWsSignal) -> Void
+    ) async {
+        while !Task.isCancelled && !hasTerminated {
+            do {
+                let message = try await task.receive()
+                let text: String
+                switch message {
+                case .string(let s):
+                    text = s
+                case .data(let d):
+                    guard let s = String(data: d, encoding: .utf8) else {
+                        finish(task: task, signal: .disconnected(reason: "binary_frame"), onSignal: onSignal)
+                        return
+                    }
+                    text = s
+                @unknown default:
+                    continue
+                }
+
+                let signal = HubWsFrameParser.parse(
+                    text: text,
+                    expectedHubId: expectedHubId,
+                    expectedAccountId: expectedAccountId,
+                    expectedDeviceId: expectedDeviceId,
+                    subscribedConversationId: subscribedConversationId
+                )
+
+                switch signal {
+                case .ready:
+                    try? await task.send(.string(#"{"type":"ping"}"#))
+                    onSignal(signal)
+                case .pingReceived:
+                    try? await task.send(.string(#"{"type":"pong"}"#))
+                case .pong, .roomEvent, .configRefreshRequired:
+                    onSignal(signal)
+                case .ignored:
+                    break
+                case .deviceRevoked, .membershipRevoked, .disconnected:
+                    finish(task: task, signal: signal, onSignal: onSignal)
+                    return
+                }
+            } catch {
+                let closeCode = task.closeCode.rawValue
+                let closeReason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                let signal: HubWsSignal = (closeCode == 4401 || closeCode == 4403)
+                    ? HubWsFrameParser.classifyCloseCode(closeCode, reason: closeReason)
+                    : .disconnected(reason: error.localizedDescription)
+                finish(task: task, signal: signal, onSignal: onSignal)
+                return
+            }
+        }
+    }
+
+    private func finish(
+        task: URLSessionWebSocketTask,
+        signal: HubWsSignal,
+        onSignal: @escaping @Sendable (HubWsSignal) -> Void
+    ) {
+        guard !hasTerminated else { return }
+        hasTerminated = true
+        task.cancel(with: .normalClosure, reason: nil)
+        if activeTask === task {
+            activeTask = nil
+        }
+        onSignal(signal)
+    }
+}

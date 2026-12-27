@@ -14,6 +14,8 @@ struct SyncSettingsView: View {
     @State private var importNotice: String?
     @State private var importError: String?
     @State private var showWipeConfirm = false
+    @State private var hubStore = HubStore.shared
+    @State private var showHubSheet = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -36,6 +38,7 @@ struct SyncSettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    rustHubEntryCard
                     obsidianBridgeHeroCard
                     offlineBundleCard
                     directHermesCard
@@ -69,6 +72,9 @@ struct SyncSettingsView: View {
             Button(String(localized: "Clear All Data"), role: .destructive) { store.wipeAllLocalData() }
             Button(String(localized: "Cancel"), role: .cancel) {}
         }
+        .sheet(isPresented: $showHubSheet) {
+            HubConnectionSheet(hubStore: hubStore)
+        }
     }
 
     private var bridgeStatusLabel: String {
@@ -77,6 +83,66 @@ struct SyncSettingsView: View {
         case .syncing: return "SYNCING · WS RECONNECTING"
         case .connecting: return "CONNECTING"
         case .offline, .unpaired: return "OFFLINE"
+        }
+    }
+
+    private var rustHubEntryCard: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            sectionLabel("Rust Hub · 多设备同步 (v1)")
+
+            Button {
+                showHubSheet = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "server.rack")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(ArkTheme.accent)
+                        .frame(width: 34, height: 34)
+                        .background(ArkTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(hubStore.activeDomain?.profile.displayName ?? "连接 Rust Hub")
+                                .font(ArkFont.semibold(14))
+                                .foregroundStyle(.primary)
+                            Text("v\(hubStore.clientVersionDisplay)")
+                                .font(ArkFont.mono(10))
+                                .foregroundStyle(.secondary)
+                        }
+                        if let active = hubStore.activeDomain {
+                            let hubVer = active.serverInfo?.versionSummary ?? "待探测"
+                            Text("\(active.profile.hubId) · \(active.profile.accountId) · \(hubVer)")
+                                .font(ArkFont.mono(10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text("HTTPS/WSS · Keychain 分域隔离 · 与旧桌面入口并行")
+                                .font(ArkFont.regular(11.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer()
+
+                    Text("\(hubStore.domains.count) 域")
+                        .font(ArkFont.mono(10))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(ArkTheme.subtleFill, in: Capsule())
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 12)
+            }
+            .buttonStyle(.plain)
+            .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 17, style: .continuous).strokeBorder(ArkTheme.hairline, lineWidth: 0.8))
+            .shadow(color: ArkTheme.cardShadow, radius: 10, y: 4)
         }
     }
 

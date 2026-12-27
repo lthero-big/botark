@@ -51,7 +51,7 @@ targets:
         NSLocalNetworkUsageDescription: "BotArk uses your local network to connect to your paired computer."
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
-          NSAllowsArbitraryLoads: true
+          NSAllowsArbitraryLoads: false
         CFBundleURLTypes:
           - CFBundleTypeRole: Editor
             CFBundleURLName: com.qybaihe.botark.pair
