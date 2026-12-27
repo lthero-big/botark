@@ -15,6 +15,7 @@ import {
 } from '@shared/desktopServerBridge'
 import { assertMainWindowMainFrameSender } from '../ipcSecurityGuard'
 import { stopMobileSyncServer } from '../mobileSync/mobileSyncIpc'
+import { authFailure } from './desktopAuth'
 import { DesktopHubProxyService } from './hubProxyService'
 import { probeHubHealth } from './hubTransport'
 import { LocalExecutionNodeManager } from './localExecutionNode'
@@ -27,6 +28,11 @@ let nodeManagerSingleton: LocalExecutionNodeManager | null = null
 let proxyServiceSingleton: DesktopHubProxyService | null = null
 const nativeSocket = new NativeHubSocket()
 let registered = false
+let pendingOAuth: { hubId: string; controller: AbortController } | undefined
+
+function cancelOAuth(hubId?: string): void {
+  if (!hubId || pendingOAuth?.hubId === hubId) pendingOAuth?.controller.abort()
+}
 
 export function getDesktopServerProfileStore(): DesktopServerProfileStore {
   if (!storeSingleton) {
@@ -61,6 +67,7 @@ export function shouldAutoStartLegacyLanSync(): boolean {
 }
 
 export async function stopDesktopExecutionNode(): Promise<void> {
+  cancelOAuth()
   proxyServiceSingleton?.abortScope()
   nativeSocket.reset()
   if (nodeManagerSingleton) {
@@ -131,6 +138,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     assertMainWindowSender(event)
     if (typeof hubId !== 'string') throw new TypeError('hubId must be a string.')
     const cleanHubId = hubId.trim()
+    cancelOAuth(cleanHubId)
     proxyService.abortScope({ hubId: cleanHubId })
     nativeSocket.reset({ hubId: cleanHubId })
     const activeNode = nodeManager.getStatus()
@@ -155,6 +163,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
         (nextInput.accountId !== undefined && prev.accountId !== nextInput.accountId))
 
     if (switching) {
+      cancelOAuth(prev.hubId ?? undefined)
       proxyService.abortScope({
         hubId: prev.hubId,
         ...(prev.accountId ? { accountId: prev.accountId } : {})
@@ -235,6 +244,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       throw new TypeError('Invalid namespace reference.')
     }
     const ref = rawRef as DesktopServerNamespaceRef
+    cancelOAuth(ref.hubId.trim())
     proxyService.abortScope({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
     nativeSocket.reset({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
     const activeNode = nodeManager.getStatus()
@@ -244,6 +254,39 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     const result = await store.clearSession(ref)
     broadcastProfilesChanged(getMainWindow)
     return result
+  })
+
+  ipcMain.handle('desktop-hub:oauth-start', async (event, hubId: unknown, provider: unknown) => {
+    assertMainWindowSender(event)
+    if (typeof hubId !== 'string' || !hubId.trim() || (provider !== 'google' && provider !== 'github')) {
+      return authFailure()
+    }
+    if (pendingOAuth) return { ok: false, errorCode: 'OAUTH_IN_PROGRESS' }
+    const controller = new AbortController()
+    pendingOAuth = { hubId, controller }
+    const cancel = (): void => controller.abort()
+    event.sender.once('destroyed', cancel)
+    event.sender.once('did-start-loading', cancel)
+    try {
+      const result = await proxyService.startDesktopOAuth(hubId, provider, controller.signal)
+      if (result.ok) {
+        if (!result.session || result.session.hubId !== hubId) return authFailure()
+        nativeSocket.reset(result.session)
+        broadcastProfilesChanged(getMainWindow)
+      }
+      return result
+    } catch {
+      return authFailure()
+    } finally {
+      event.sender.removeListener('destroyed', cancel)
+      event.sender.removeListener('did-start-loading', cancel)
+      pendingOAuth = undefined
+    }
+  })
+
+  ipcMain.handle('desktop-hub:oauth-cancel', (event, hubId: unknown) => {
+    assertMainWindowSender(event)
+    if (typeof hubId === 'string' && hubId) cancelOAuth(hubId)
   })
 
   ipcMain.handle(DESKTOP_SERVER_PROFILE_CHANNELS.proxyRequest, async (event, rawInput: unknown) => {
@@ -317,6 +360,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
         ? (rawInput as DesktopServerAbortScopeInput)
         : {}
+    cancelOAuth(input.hubId)
     const abortedCount = proxyService.abortScope(input)
     nativeSocket.reset(input)
     return { ok: true as const, abortedCount }

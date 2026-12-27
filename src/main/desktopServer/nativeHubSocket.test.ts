@@ -40,7 +40,7 @@ test('desktop WS uses a scoped single-use handle, validates ready and reconnects
     assert(typeof address === 'object' && address)
     const endpointUrl = 'http://127.0.0.1:' + address.port
     const ref = { hubId: 'qa-hub', accountId: 'qa-account' }
-    const identity = { ...ref, deviceId: 'qa-device' }
+    const identity = { ...ref, deviceId: 'qa-device', sessionId: 'qa-session' }
     let authenticated = true
     let loopback = true
     const store = {
@@ -49,7 +49,9 @@ test('desktop WS uses a scoped single-use handle, validates ready and reconnects
       getSessionStatus: async () => ({ hasSession: authenticated, ...identity })
     } as unknown as Parameters<typeof client.prepare>[1]
     let issued = 0
+    const revocations: unknown[] = []
     const proxy = {
+      handleDesktopRevocation: async (...args: unknown[]) => { revocations.push(args) },
       issueWsTicket: async () => ({
         ok: true as const, ticket: 'qa_' + ++issued, ticketId: 'fake',
         expiresAtMs: Date.now() + 30000, wsOrigin: endpointUrl.replace('http:', 'ws:'),
@@ -104,6 +106,7 @@ test('desktop WS uses a scoped single-use handle, validates ready and reconnects
     peer.send('{"type":"session.revoked"}')
     await waitFor(4)
     assert.deepEqual(events[3], { id, code: 4401 })
+    assert.deepEqual(revocations, [[ref, identity.sessionId, 4401]])
     assert(!client.command({ action: 'send', id, data: '{"type":"ping"}' }))
     const next = await open()
     client.sessionRefreshed(identity)

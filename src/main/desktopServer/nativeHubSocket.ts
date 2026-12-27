@@ -73,7 +73,7 @@ export class NativeHubSocket {
   async prepare(
     ref: DesktopServerNamespaceRef,
     store: Pick<DesktopServerProfileStore, 'getActiveSelection' | 'getProfile' | 'getSessionStatus'>,
-    proxy: Pick<DesktopHubProxyService, 'issueWsTicket'>,
+    proxy: Pick<DesktopHubProxyService, 'issueWsTicket' | 'handleDesktopRevocation'>,
     emit: (event: DesktopSocketEvent) => void
   ) {
     const current = () => {
@@ -137,6 +137,10 @@ export class NativeHubSocket {
         clearInterval(timer)
         socket.terminate()
         agent?.destroy()
+        // A remote close can arrive without a session.revoked frame or a live renderer.
+        if (code === 4401 && session.sessionId && generation === this.generation) {
+          void proxy.handleDesktopRevocation(ref, session.sessionId, code).catch(() => undefined)
+        }
         emit({ id, code })
       }
       this.live = { id, ready: false, socket, stop }
