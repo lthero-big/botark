@@ -82,6 +82,7 @@ import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { IconButton } from '@/components/ui/IconButton'
 import { resolveDiscoverableFriends } from '@/lib/botFriendNetwork'
 import { cn } from '@/lib/cn'
+import { useDesktopLocale } from '@/lib/desktopCopy'
 import {
   resolveLiveBotDisplayName,
   resolveLiveConversationTitle
@@ -307,6 +308,7 @@ export function LunaChatPane({
   onToggleInspector,
   onBackMobile
 }: LunaChatPaneProps) {
+  useDesktopLocale()
   const profile = useHubConnectionStore((s) => s.getActiveProfile())
   const session = useHubConnectionStore((s) => s.getActiveSession())
   const scoped = useHubConnectionStore((s) => s.getActiveScopedData())

@@ -22,7 +22,7 @@ import {
 } from 'lucide-react'
 import type { BotRouteTuple } from '@shared/richMessage'
 import { cn } from '@/lib/cn'
-import { desktopCopy } from '@/lib/desktopCopy'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { readingFontSizeClass, type ReadingFontSize } from '@/lib/longMessageReading'
 
 export interface MessageActionCapabilities {
@@ -148,6 +148,7 @@ export function UnifiedQuoteBlock({
   readonly testId?: string
   readonly className?: string
 }) {
+  useDesktopLocale()
   const content = (
     <>
       <CornerDownRight className="size-3 shrink-0 text-accent-600" aria-hidden />
@@ -282,6 +283,7 @@ export function MessageActionBar({
   onOpenMoreMenu,
   className
 }: MessageActionBarProps) {
+  useDesktopLocale()
   const showMore = Boolean(
     onOpenMoreMenu &&
       (capabilities.canEdit ||
@@ -439,6 +441,7 @@ export function MessageContextMenu({
   onShare,
   onInspect
 }: MessageContextMenuProps) {
+  useDesktopLocale()
   useEffect(() => {
     if (!open) return
     const closeOnPointer = () => onClose()
@@ -604,6 +607,7 @@ export function MessageDetailModal({
   readonly detail: MessageDetailPayload | null
   readonly onClose: () => void
 }) {
+  useDesktopLocale()
   useEffect(() => {
     if (!detail) return
     const onKey = (e: globalThis.KeyboardEvent) => {
@@ -720,6 +724,7 @@ export function ScrollToBottomBar({
   readonly onReturnToOrigin?: () => void
   readonly className?: string
 }) {
+  useDesktopLocale()
   if (!showScrollToBottom && !showReturnToOrigin) return null
 
   return (

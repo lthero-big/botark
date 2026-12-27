@@ -672,4 +672,48 @@ describe('RHEA-746: Unified Local + Hub Chat Experience & Functional Settings IA
       existsSync(resolve(__dirname, '../../../../../main/hubPrototype/httpServer.ts'))
     ).toBe(true)
   })
+
+  it('reactively switches live between zh and en across Local chat, Hub chat, long cards, action bars, and 5-category Settings', () => {
+    const { localBot } = seedSyntheticLocalAndHub()
+    const longMsg = useBotStore.getState().messages[localBot.id]![2]!
+    useBotStore.setState({ settingsOpen: true, settingsTab: 'bot-connections' })
+
+    const localView = mount(
+      createElement(MessageBubble, {
+        bot: localBot,
+        message: longMsg,
+        isFirstInRun: true,
+        isLastInRun: true
+      })
+    )
+    const hubView = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const settingsView = mount(createElement(SettingsView))
+
+    // Initial zh locale: both Local & Hub long cards, hover bars, and Settings render Chinese copy
+    expect(localView.container.textContent).toContain('目录 (3)')
+    expect(localView.container.textContent).toContain('引用')
+    expect(hubView.container.textContent).toContain('目录 (3)')
+    expect(hubView.container.textContent).toContain('引用')
+    expect(settingsView.container.textContent).toContain('服务器与同步')
+    expect(settingsView.container.textContent).toContain('默认分组')
+
+    // Live switch to English without remounting: Local, Hub, and Settings ALL update reactively
+    act(() => {
+      usePrefsStore.getState().setLocale('en')
+    })
+    expect(localView.container.textContent).toContain('Contents (3)')
+    expect(localView.container.textContent).toContain('Quote')
+    expect(hubView.container.textContent).toContain('Contents (3)')
+    expect(hubView.container.textContent).toContain('Quote')
+    expect(settingsView.container.textContent).toContain('Servers & Sync')
+    expect(settingsView.container.textContent).toContain('Default group')
+
+    // Switch back to zh: both surfaces revert cleanly
+    act(() => {
+      usePrefsStore.getState().setLocale('zh')
+    })
+    expect(localView.container.textContent).toContain('目录 (3)')
+    expect(hubView.container.textContent).toContain('目录 (3)')
+    expect(settingsView.container.textContent).toContain('默认分组')
+  })
 })

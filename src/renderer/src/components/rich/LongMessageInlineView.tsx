@@ -45,7 +45,7 @@ import {
 } from '@/components/chat/MarkdownText'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
-import { desktopCopy } from '@/lib/desktopCopy'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import {
   estimateReadingMetrics,
   readingFontSizeClass,
@@ -221,6 +221,7 @@ function LongMessageInlineViewInner({
   onPointerCancel,
   className
 }: LongMessageInlineViewProps) {
+  useDesktopLocale()
   const isMobile = viewport === 'mobile'
   const globalReadingPrefs = useReadingPrefsStore((s) => s.global)
   const effectivePolicy =
