@@ -61,6 +61,7 @@ import {
   DESKTOP_NETWORK_POLICY_CHANNELS,
   DESKTOP_SERVER_PROFILE_CHANNELS,
   type DesktopExecutionNodeStatusView,
+  type DesktopSocketEvent,
   type DesktopServerApiSurface,
   type DesktopServerProfilesChangedEvent
 } from '@shared/desktopServerBridge'
@@ -682,6 +683,12 @@ const bridge: BotHubBridge = {
     clearSession: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.clearSession, ref),
     proxyRequest: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.proxyRequest, input),
     refreshSession: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.refreshSession, input),
+    socket: (command) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.socket, command),
+    onSocketEvent: (listener) => {
+      const handler = (_event: unknown, payload: DesktopSocketEvent) => listener(payload)
+      ipcRenderer.on(DESKTOP_SERVER_PROFILE_CHANNELS.socketEvent, handler)
+      return () => { ipcRenderer.removeListener(DESKTOP_SERVER_PROFILE_CHANNELS.socketEvent, handler) }
+    },
     issueWsTicket: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.issueWsTicket, ref),
     abortScope: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.abortScope, input),
     getStorageHealth: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.getStorageHealth),

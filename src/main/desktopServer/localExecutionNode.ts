@@ -225,6 +225,10 @@ export class LocalExecutionNodeManager {
 
   async setOffline(reason = 'desktop_offline'): Promise<DesktopExecutionNodeStatusView> {
     this.clearTimer()
+    this.status = 'offline'
+    this.offlineReason = reason
+    this.inFlight = null
+    this.emit()
     return this.reportStatus('offline', reason)
   }
 
