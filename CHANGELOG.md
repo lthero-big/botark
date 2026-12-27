@@ -2,6 +2,29 @@
 
 All notable changes to **BotArk** (formerly BotHub) are documented in this file.
 
+## [0.27.1] - 2026-12-27 (Isolated Trial Baseline)
+
+### Added & Improved
+- **Web Experience Recovery & Composer/Attachment Parity (`RHEA-676`, `RHEA-712`)**:
+  - `RHEA-677` (`65d7126`, PR #31): fast-lane Web UX regression fixes (presence dot, message header, `@` mention popover, scrolling, context menu, collab card, deployed build update banner, and `RHEA-681` rename sync).
+  - `RHEA-678` (`351ea3c`, PR #33): Rust-First attachments, multimodal image forwarding, workspace boundary enforcement, and Composer parity.
+  - `RHEA-679` (`3cb7860`, PR #34): Rust Hub global config live sync, `/api/hub/v1/health` trimming, and `Cache-Control: no-store` on `build-info.json`.
+  - `RHEA-712` (`ef5ec43`, PR #56): real-browser Web and 390px narrow-screen acceptance fixes preventing header capsule overlap and mobile collab/placeholder clipping.
+  - Supporting: `RHEA-698` (`a8bfc96`, PR #44: group relay caps, Hermes early session, prompt templates sync, whitelisted export, capability negotiation), `RHEA-706` (`ba45917`, PR #49: Web E2E harness gate & scoped auth tab coordinator).
+- **Background Friend Collaboration & Protocol Convergence (`RHEA-680`)**:
+  - `RHEA-685` (`8ce4457`, PR #35): Rust-First background friend collaboration engine (`FriendCollabRun` / persistent `FriendCollabThread` / incremental context).
+  - `RHEA-686` (`154e78f`, PR #42): shared Web/Desktop Active Runs bar, ordinary chat list decluttering, inline collapsible collab cards, and history archive drawer.
+  - `RHEA-700` (`f844580`, PR #47, building on `RHEA-693` `a5b1bff`): Rust-native external friend MCP (`botark.friends.*`) & Grok Official Routine Webhook integration.
+  - `RHEA-709` (`9d90991`, PR #52): group natural-language friend collaboration triggers, event-level deduplication across random `requestId`s, and multi-bot `@` speaker role boundaries.
+- **Security Hardening (Phase 0B)**:
+  - `RHEA-707` (`f0e1c73`, PR #51, building on `RHEA-697` `2476d66`): Rust Hub response headers, exact Origin / single-header loopback proxy trust, lean capability negotiation, and Web cross-tab session rotation & purge.
+  - **Optional / Default-Off (`RHEA-710`, `e986621`, PR #55)**: Web HttpOnly Cookie dual-track refresh merged as opt-in, remains **disabled by default**, and does **not** block the `0.27.1` isolated trial baseline.
+- **Desktop, Android & iOS Native Parity + Isolated Trial Delivery (`RHEA-713`, `RHEA-717`, `RHEA-718`, `RHEA-719`)**:
+  - Desktop `RHEA-645` (`13da2ad`, PR #48) + `RHEA-717` (`36464e8`, PR #59): Electron IPC security guard, `safeStorage` Hub proxy, bottom-up macOS ARM64 ad-hoc signing (`scripts/mac-adhoc-sign.mjs`), mounted DMG strict codesign & isolated launch gate (`scripts/verify-mac-dmg.mjs`), fork updater cutover to `lthero-big/botark` with isolated-trial auto-update disabled by default, and per-architecture CI artifact splitting with `.sha256` verification.
+  - Android `RHEA-702` (`1c94efb`, PR #45, building on `RHEA-699` `7af9ceb` / `RHEA-694` `0a0cd8a`) + `RHEA-718` (`0ffe964`, PR #58): native Active Runs, inline collab cards, history drawer, redacted notifications, reconnect recovery, fork update guard (`Updates.kt`), and APK version/signer/SHA-256 verifier (`scripts/verify-android-apk.mjs`, wired into CI with explicit `debug-test-only` labeling when release keystore secrets are absent).
+  - iOS `RHEA-703` (`8ac8afa`, PR #50, building on `RHEA-701` `c87718d` / `RHEA-695` `8653665`) + `RHEA-711` (`e33d1ee` PR #53 / `4cc5aa3` PR #54): native Active Runs, collab cards/history drawer, redacted notifications, and unsigned iOS Simulator XCTest verification (83/83 PASS); **iOS real-device upgrade is deferred and non-blocking for this `0.27.1` isolated trial** (metadata aligned to `0.27.1` / build `25`).
+  - Release readiness `RHEA-713` (`512c834`, PR #57) + `RHEA-719`: single-source dynamic version alignment (`0.27.1` / Android `27001` / iOS build `25`) verified by `scripts/verify-version-alignment.mjs`, delivered strictly via isolated CI `--publish never` artifacts (zero public tags or releases).
+
 ## [0.27.0] - 2026-12-24
 
 ### Added

@@ -41,7 +41,7 @@ pub(crate) mod grok_collab;
 pub(crate) mod relay;
 
 pub const DEFAULT_TENANT_ID: &str = "default";
-pub const DEFAULT_HUB_VERSION: &str = "0.27.0";
+pub const DEFAULT_HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PROTOCOL_VERSION: &str = "hub-protocol/1.0";
 pub const DEFAULT_MIN_CLIENT_VERSION: &str = "0.27.0";
 pub const WS_PATH: &str = "/api/hub/v1/ws";

@@ -24,7 +24,7 @@ import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
 import { formatBuildTimestamp, getClientWebBuildInfo } from '@/lib/webBuildUpdate'
 import { extractAuthErrorFromUnknown } from '@/services/hubAdminClient'
-import { detectSameOriginServerUrl, normalizeServerUrl } from '@/services/hubClient'
+import { detectSameOriginServerUrl, normalizeServerUrl, WEB_HUB_CLIENT_VERSION } from '@/services/hubClient'
 import {
   makeHubScopeKey,
   useHubConnectionStore,
@@ -173,7 +173,7 @@ export function ServerConnectionPanel({
     if (useHubConnectionStore.getState().profiles.length > 0) return
 
     let cancelled = false
-    void fetch(`${sameOriginUrl}/api/hub/v1/health?clientVersion=0.27.0`, {
+    void fetch(`${sameOriginUrl}/api/hub/v1/health?clientVersion=${encodeURIComponent(WEB_HUB_CLIENT_VERSION)}`, {
       method: 'GET',
       cache: 'no-store'
     })

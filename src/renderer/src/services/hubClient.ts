@@ -63,7 +63,9 @@ export type {
   RetryCollabRunResponse
 }
 
-export const WEB_HUB_CLIENT_VERSION = '0.27.0'
+declare const __BOTARK_APP_VERSION__: string | undefined
+
+export const WEB_HUB_CLIENT_VERSION = typeof __BOTARK_APP_VERSION__ === 'string' && __BOTARK_APP_VERSION__.trim() ? __BOTARK_APP_VERSION__.trim() : '0.27.1'
 export const AUTH_COOKIE_REFRESH_CAPABILITY = 'auth-cookie-refresh-v1' as const
 
 export type HubRefreshTransport = 'json' | 'cookie'
