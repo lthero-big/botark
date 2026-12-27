@@ -1755,7 +1755,11 @@ async function runScenario6RecoverabilityAndOfflineRevoke(browser) {
       const stAfterClear = await readBrowserStorage(pageEvict)
       assert.equal(stAfterClear.localStorageAll.includes(evictDraft), false, 'Account switch MUST purge Alice draft')
       assert.equal(stAfterClear.localStorageAll.includes('idem_evict_must_purge'), false, 'Account switch MUST purge Alice outbox')
-      assert.equal(stAfterClear.localStorageAll.includes('555'), false, 'Account switch MUST purge Alice readingPosition')
+      assert.equal(
+        (stAfterClear.localStorage['botark.hub.readingPositions.v1'] ?? '').includes('555'),
+        false,
+        'Account switch MUST purge Alice readingPosition'
+      )
 
       // Log in as bob_e2e to complete account switch
       await uiLoginPassword(pageEvict, BOB_USER, BOB_PASS, 'S6 Bob Switched Web')
@@ -1781,6 +1785,11 @@ async function runScenario6RecoverabilityAndOfflineRevoke(browser) {
         return raw.profiles?.[0]?.accounts?.[0]?.deviceId ?? null
       }, hubId)
       assert.ok(offWebDeviceId)
+
+      // Let post-login sync settle cleanly before navigating away so aborted in-flight fetches
+      // cannot flip persisted connectionState to `offline` during page unload.
+      await pageOffRev.waitForLoadState('networkidle')
+      await pageOffRev.waitForTimeout(300)
 
       // Navigate away so Web tab is offline (cannot receive live WS 4401)
       await pageOffRev.goto('about:blank')

@@ -1891,3 +1891,268 @@ async fn nv_roll_iso_compat_and_audit_allowlist() {
     );
     assert_ne!(normalize_audit_reason_for_outcome(None, "deny"), "OK");
 }
+
+// ---------------------------------------------------------------------------
+// 7. Phase B Hardening: Sub-branch 5b Evicted-Cookie + Foreign Cookie Precedence
+//    & Mandatory `publicKeyFingerprint` Binding on Idempotent Recovery Receipts
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn phase_b_evicted_cookie_other_port_priority_and_receipt_fp_required() {
+    let origin_18852 = "http://127.0.0.1:18852";
+    let origin_18851 = "http://127.0.0.1:18851";
+    let (app_enabled, hub_enabled, storage) = build_fixture(
+        "hub-phase-b",
+        CookieRefreshMode::Enabled,
+        false,
+        BindPolicy::Loopback,
+        vec![origin_18852.into(), origin_18851.into()],
+        18852,
+    );
+    let app_18851 = build_router_for_port(
+        AppState {
+            hub: Arc::clone(&hub_enabled),
+            delegation: DelegationEngine::new(),
+        },
+        18851,
+    );
+
+    let active_sess = cookie_login(
+        &app_enabled,
+        "127.0.0.1",
+        origin_18852,
+        "127.0.0.1:18852",
+        None,
+        "alice_lab",
+        MASTER_KEY_SEED_USER_PASS,
+        "PhaseB-Active",
+    )
+    .await;
+    let revoked_sess = cookie_login(
+        &app_enabled,
+        "127.0.0.1",
+        origin_18852,
+        "127.0.0.1:18852",
+        None,
+        "alice_lab",
+        MASTER_KEY_SEED_USER_PASS,
+        "PhaseB-Revoked",
+    )
+    .await;
+    let revoker_sess = cookie_login(
+        &app_enabled,
+        "127.0.0.1",
+        origin_18852,
+        "127.0.0.1:18852",
+        None,
+        "alice_lab",
+        MASTER_KEY_SEED_USER_PASS,
+        "PhaseB-Revoker",
+    )
+    .await;
+
+    // Seed a pending receipt on `revoked_sess` before revoking to ensure cleanup too, then revoke offline
+    let foreign_port_cookie = "botark_rt_deadbeef_p18851=rt1.AAAAAAAAAAAAAAAAAAAAAA.hubref_otherport1234567890";
+    hub_enabled
+        .revoke_device("usr_alice", &revoked_sess.device_id, &revoker_sess.device_id, "default", true)
+        .unwrap();
+
+    // 1. NV-ROLL-05b-ENABLED: `enabled` + offline-revoked device + evicted cookie + foreign-port `botark_rt_*` + valid CSRF
+    //    -> opaque 401 UNAUTHORIZED + Set-Cookie: Max-Age=0 + audit auth.revoked / DEVICE_REVOKED
+    let req_5b_en = req_builder(Method::POST, "/api/hub/v1/auth/refresh", "127.0.0.1", "127.0.0.1:18852")
+        .header(header::ORIGIN, origin_18852)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, foreign_port_cookie)
+        .header("x-hub-csrf-token", &revoked_sess.csrf_token)
+        .header("x-hub-account-id", &revoked_sess.account_id)
+        .header("x-hub-device-id", &revoked_sess.device_id)
+        .body(Body::from(json!({ "refreshTransport": "cookie" }).to_string()))
+        .unwrap();
+    let (st, hdrs, val) = send_oneshot(&app_enabled, req_5b_en).await;
+    assert_eq!(st, 401, "NV-ROLL-05b-ENABLED failed: {:?}", val);
+    assert_eq!(val["code"], "UNAUTHORIZED", "Must return opaque UNAUTHORIZED, got {:?}", val);
+    assert_eq!(all_set_cookies(&hdrs).len(), 1);
+    assert!(all_set_cookies(&hdrs)[0].contains("Max-Age=0"));
+    assert!(all_set_cookies(&hdrs)[0].contains(&format!("Path={}", REFRESH_COOKIE_PATH)));
+    assert!(has_audit(&hub_enabled, "auth.revoked", "DEVICE_REVOKED"));
+
+    // 2. NV-PORT-02b & NV-PORT-03 regression confirmation:
+    //    - Cross-port invalid CSRF (`18852` cookie + `18852` CSRF on `18851`) -> 401 REFRESH_COOKIE_MISSING + COOKIE_INSTANCE_MISMATCH + NO Max-Age=0
+    let req_port_02b = req_builder(Method::POST, "/api/hub/v1/auth/refresh", "127.0.0.1", "127.0.0.1:18851")
+        .header(header::ORIGIN, origin_18851)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, format!("{}={}", active_sess.cookie_name, active_sess.cookie_value))
+        .header("x-hub-csrf-token", &active_sess.csrf_token)
+        .header("x-hub-account-id", &active_sess.account_id)
+        .header("x-hub-device-id", &active_sess.device_id)
+        .body(Body::from(json!({ "refreshTransport": "cookie" }).to_string()))
+        .unwrap();
+    let (st, hdrs, val) = send_oneshot(&app_18851, req_port_02b).await;
+    assert_eq!(st, 401);
+    assert_eq!(val["code"], "REFRESH_COOKIE_MISSING");
+    assert!(all_set_cookies(&hdrs).is_empty(), "NV-PORT-02b MUST NOT emit Max-Age=0");
+    assert!(has_audit(&hub_enabled, "auth.failed", "COOKIE_INSTANCE_MISMATCH"));
+
+    //    - Active device under `enabled` + foreign instance `botark_rt_*` + own valid CSRF -> 401 REFRESH_COOKIE_MISSING + COOKIE_INSTANCE_MISMATCH + NO Max-Age=0
+    let req_port_03 = req_builder(Method::POST, "/api/hub/v1/auth/refresh", "127.0.0.1", "127.0.0.1:18852")
+        .header(header::ORIGIN, origin_18852)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, foreign_port_cookie)
+        .header("x-hub-csrf-token", &active_sess.csrf_token)
+        .header("x-hub-account-id", &active_sess.account_id)
+        .header("x-hub-device-id", &active_sess.device_id)
+        .body(Body::from(json!({ "refreshTransport": "cookie" }).to_string()))
+        .unwrap();
+    let (st, hdrs, val) = send_oneshot(&app_enabled, req_port_03).await;
+    assert_eq!(st, 401);
+    assert_eq!(val["code"], "REFRESH_COOKIE_MISSING");
+    assert!(all_set_cookies(&hdrs).is_empty(), "NV-PORT-03 MUST NOT emit Max-Age=0");
+    assert!(has_audit(&hub_enabled, "auth.failed", "COOKIE_INSTANCE_MISMATCH"));
+
+    // Rebuild Hub in `disabled` mode sharing the exact persisted storage
+    let (app_disabled, hub_disabled) =
+        rebuild_router_with_mode(Arc::clone(&storage), &hub_enabled, CookieRefreshMode::Disabled, 18852);
+
+    // 3. NV-ROLL-05b-DISABLED: `disabled` + offline-revoked device + evicted cookie + foreign-port `botark_rt_*` + valid CSRF
+    //    -> MUST still return opaque 401 UNAUTHORIZED + Max-Age=0 + audit DEVICE_REVOKED (NEVER 409 or REFRESH_COOKIE_MISSING!)
+    let req_5b_dis = req_builder(Method::POST, "/api/hub/v1/auth/refresh", "127.0.0.1", "127.0.0.1:18852")
+        .header(header::ORIGIN, origin_18852)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, foreign_port_cookie)
+        .header("x-hub-csrf-token", &revoked_sess.csrf_token)
+        .header("x-hub-account-id", &revoked_sess.account_id)
+        .header("x-hub-device-id", &revoked_sess.device_id)
+        .body(Body::from(json!({ "refreshTransport": "cookie" }).to_string()))
+        .unwrap();
+    let (st, hdrs, val) = send_oneshot(&app_disabled, req_5b_dis).await;
+    assert_eq!(st, 401, "NV-ROLL-05b-DISABLED failed: {:?}", val);
+    assert_eq!(val["code"], "UNAUTHORIZED");
+    assert_eq!(all_set_cookies(&hdrs).len(), 1);
+    assert!(all_set_cookies(&hdrs)[0].contains("Max-Age=0"));
+    assert!(has_audit(&hub_disabled, "auth.revoked", "DEVICE_REVOKED"));
+
+    // 4. NV-ROLL-01b-DISABLED-OTHER: `disabled` + active unrevoked device + evicted cookie + foreign-port `botark_rt_*` + valid CSRF
+    //    -> 409 COOKIE_REFRESH_DISABLED + Set-Cookie: Max-Age=0 + audit COOKIE_REFRESH_DISABLED
+    let req_01b_dis = req_builder(Method::POST, "/api/hub/v1/auth/refresh", "127.0.0.1", "127.0.0.1:18852")
+        .header(header::ORIGIN, origin_18852)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, foreign_port_cookie)
+        .header("x-hub-csrf-token", &active_sess.csrf_token)
+        .header("x-hub-account-id", &active_sess.account_id)
+        .header("x-hub-device-id", &active_sess.device_id)
+        .body(Body::from(json!({ "refreshTransport": "cookie" }).to_string()))
+        .unwrap();
+    let (st, hdrs, val) = send_oneshot(&app_disabled, req_01b_dis).await;
+    assert_eq!(st, 409, "NV-ROLL-01b-DISABLED-OTHER failed: {:?}", val);
+    assert_eq!(val["code"], "COOKIE_REFRESH_DISABLED");
+    assert_eq!(all_set_cookies(&hdrs).len(), 1);
+    assert!(all_set_cookies(&hdrs)[0].contains("Max-Age=0"));
+    assert!(has_audit(&hub_disabled, "auth.cookie_disabled_reauth", "COOKIE_REFRESH_DISABLED"));
+
+    // 5. NV-REC-FP-OMIT (dual path): Omitting `publicKeyFingerprint` during <=15s idempotent receipt retry
+    //    MUST burn receipt, trigger 401 REPLAY_DETECTED + Max-Age=0, and revoke the device!
+    // 5a. Step 5a (`UpgradeJsonToCookie` path)
+    let legacy_up = json_login(
+        &app_enabled,
+        "127.0.0.1",
+        "127.0.0.1:18852",
+        "alice_lab",
+        MASTER_KEY_SEED_USER_PASS,
+        "PhaseB-FpOmit-Upgrade",
+    )
+    .await;
+    let up_rt0 = legacy_up["refreshToken"].as_str().unwrap().to_string();
+    let up_dev_id = legacy_up["device"]["deviceId"].as_str().unwrap().to_string();
+    let up_fp = legacy_up["device"]["deviceKeyFingerprint"].as_str().unwrap().to_string();
+    let att_up = random_base64url(16);
+
+    let up_first = req_builder(Method::POST, "/api/hub/v1/auth/refresh", "127.0.0.1", "127.0.0.1:18852")
+        .header(header::ORIGIN, origin_18852)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-hub-account-id", "acct_alice")
+        .header("x-hub-device-id", &up_dev_id)
+        .header("idempotency-key", &att_up)
+        .body(Body::from(
+            json!({
+                "refreshTransport": "cookie",
+                "refreshToken": up_rt0,
+                "deviceId": up_dev_id,
+                "publicKeyFingerprint": up_fp
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(send_oneshot(&app_enabled, up_first).await.0, 200);
+    assert!(hub_enabled.inner.read().unwrap().pending_cookie_receipts.contains_key(&up_dev_id));
+
+    // Retry within <=15s OMITTING `publicKeyFingerprint` -> MUST fail binding, burn receipt, return 401 REPLAY_DETECTED + Max-Age=0 & revoke!
+    let up_omit_fp = req_builder(Method::POST, "/api/hub/v1/auth/refresh", "127.0.0.1", "127.0.0.1:18852")
+        .header(header::ORIGIN, origin_18852)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-hub-account-id", "acct_alice")
+        .header("x-hub-device-id", &up_dev_id)
+        .header("idempotency-key", &att_up)
+        .body(Body::from(
+            json!({
+                "refreshTransport": "cookie",
+                "refreshToken": up_rt0,
+                "deviceId": up_dev_id
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let (st, hdrs, val) = send_oneshot(&app_enabled, up_omit_fp).await;
+    assert_eq!(st, 401, "Step 5a NV-REC-FP-OMIT failed: {:?}", val);
+    assert_eq!(val["code"], "REPLAY_DETECTED");
+    assert_eq!(all_set_cookies(&hdrs).len(), 1);
+    assert!(all_set_cookies(&hdrs)[0].contains("Max-Age=0"));
+    assert!(!hub_enabled.inner.read().unwrap().pending_cookie_receipts.contains_key(&up_dev_id));
+    assert!(hub_enabled.check_device_active("default", &up_dev_id, true).is_err());
+
+    // 5b. Step 10 (`CookieToCookie` path)
+    let cookie_fp_sess = cookie_login(
+        &app_enabled,
+        "127.0.0.1",
+        origin_18852,
+        "127.0.0.1:18852",
+        None,
+        "alice_lab",
+        MASTER_KEY_SEED_USER_PASS,
+        "PhaseB-FpOmit-Cookie",
+    )
+    .await;
+    let att_ck = random_base64url(16);
+    let ck_first = req_builder(Method::POST, "/api/hub/v1/auth/refresh", "127.0.0.1", "127.0.0.1:18852")
+        .header(header::ORIGIN, origin_18852)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, format!("{}={}", cookie_fp_sess.cookie_name, cookie_fp_sess.cookie_value))
+        .header("x-hub-csrf-token", &cookie_fp_sess.csrf_token)
+        .header("x-hub-account-id", &cookie_fp_sess.account_id)
+        .header("x-hub-device-id", &cookie_fp_sess.device_id)
+        .header("idempotency-key", &att_ck)
+        .body(Body::from(
+            json!({ "refreshTransport": "cookie", "publicKeyFingerprint": cookie_fp_sess.device_fp }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(send_oneshot(&app_enabled, ck_first).await.0, 200);
+    assert!(hub_enabled.inner.read().unwrap().pending_cookie_receipts.contains_key(&cookie_fp_sess.device_id));
+
+    // Retry within <=15s OMITTING `publicKeyFingerprint` -> MUST burn receipt, return 401 REPLAY_DETECTED + Max-Age=0 & revoke!
+    let ck_omit_fp = req_builder(Method::POST, "/api/hub/v1/auth/refresh", "127.0.0.1", "127.0.0.1:18852")
+        .header(header::ORIGIN, origin_18852)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, format!("{}={}", cookie_fp_sess.cookie_name, cookie_fp_sess.cookie_value))
+        .header("x-hub-csrf-token", &cookie_fp_sess.csrf_token)
+        .header("x-hub-account-id", &cookie_fp_sess.account_id)
+        .header("x-hub-device-id", &cookie_fp_sess.device_id)
+        .header("idempotency-key", &att_ck)
+        .body(Body::from(json!({ "refreshTransport": "cookie" }).to_string()))
+        .unwrap();
+    let (st, hdrs, val) = send_oneshot(&app_enabled, ck_omit_fp).await;
+    assert_eq!(st, 401, "Step 10 NV-REC-FP-OMIT failed: {:?}", val);
+    assert_eq!(val["code"], "REPLAY_DETECTED");
+    assert_eq!(all_set_cookies(&hdrs).len(), 1);
+    assert!(all_set_cookies(&hdrs)[0].contains("Max-Age=0"));
+    assert!(!hub_enabled.inner.read().unwrap().pending_cookie_receipts.contains_key(&cookie_fp_sess.device_id));
+    assert!(hub_enabled.check_device_active("default", &cookie_fp_sess.device_id, true).is_err());
+}

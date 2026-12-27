@@ -3258,7 +3258,7 @@ impl HubEngine {
                             let binding_ok = receipt.expected_device_id == device_id
                                 && receipt.expected_account_id == account_id
                                 && receipt.expected_origin == spec.canonical_origin
-                                && expected_fp.is_none_or(|efp| {
+                                && expected_fp.is_some_and(|efp| {
                                     safe_equal_str(&receipt.expected_device_key_fp, efp)
                                 });
                             let fresh_ok = !receipt.consumed && now <= receipt.expires_at_ms;
@@ -3531,131 +3531,70 @@ impl HubEngine {
             }
 
             // Sub-branch 5b: count == 0 AND no body.refreshToken
-            if cookie_scan.has_other_botark_rt {
-                self.record_security_audit(
-                    "auth.failed",
-                    "deny",
-                    None,
-                    None,
-                    claimed_device_id,
-                    Some("device"),
-                    claimed_device_id,
-                    Some("COOKIE_INSTANCE_MISMATCH"),
-                );
-                return Err(err_no_clear(HubError::new(
-                    "REFRESH_COOKIE_MISSING",
-                    "Refresh cookie belongs to another Hub instance or port",
-                    StatusCode::UNAUTHORIZED,
-                )));
-            }
-
-            let raw_csrf = match csrf_header {
-                Ok(Some(c)) => c,
-                _ => {
-                    self.record_security_audit(
-                        "auth.failed",
-                        "deny",
-                        None,
-                        None,
-                        claimed_device_id,
-                        Some("device"),
-                        claimed_device_id,
-                        Some("CSRF_INVALID"),
-                    );
-                    return Err(err_no_clear(HubError::new(
-                        "CSRF_INVALID",
-                        "Missing or duplicate CSRF token",
-                        StatusCode::FORBIDDEN,
-                    )));
-                }
-            };
-
-            let (Some(account_id), Some(device_id)) = (hdr_account_id, claimed_device_id) else {
-                self.record_security_audit(
-                    "auth.failed",
-                    "deny",
-                    None,
-                    None,
-                    claimed_device_id,
-                    Some("device"),
-                    claimed_device_id,
-                    Some("CSRF_INVALID"),
-                );
-                return Err(err_no_clear(HubError::new(
-                    "CSRF_INVALID",
-                    "Missing account or device binding header",
-                    StatusCode::FORBIDDEN,
-                )));
-            };
-
+            // Deterministic 6-step precedence (RHEA-710 Phase B):
+            //   1. Parse & verify X-Hub-Csrf-Token against (account_id, device_id, canonical_origin)
+            //      without short-circuiting on missing/invalid CSRF or foreign `botark_rt_*`.
+            //   2. Valid CSRF + revoked device -> opaque 401 UNAUTHORIZED (DEVICE_REVOKED) + Max-Age=0
+            //      even when `cookie_scan.has_other_botark_rt == true` (revocation absolute priority).
+            //   3. Valid CSRF + active device + `disabled` -> 409 COOKIE_REFRESH_DISABLED + Max-Age=0
+            //      even when `cookie_scan.has_other_botark_rt == true`.
+            //   4. `cookie_scan.has_other_botark_rt` -> 401 REFRESH_COOKIE_MISSING + COOKIE_INSTANCE_MISMATCH
+            //      (NO Max-Age=0; preserves NV-PORT-02b and NV-PORT-03).
+            //   5. Missing/invalid CSRF -> 403 CSRF_INVALID (NO Max-Age=0).
+            //   6. Active device + `enabled`/`drain` + valid CSRF + no cookie -> 401 REFRESH_COOKIE_MISSING
+            //      (NO Max-Age=0).
             let mut inner = self.inner.write().unwrap();
-            let device_meta = inner
-                .security_state
-                .devices
-                .iter()
-                .find(|d| d.device_id == device_id)
-                .and_then(|d| {
-                    let valid_csrf = d.refresh_transport == RefreshTransport::Cookie
-                        && d.account_id == account_id
-                        && d.cookie_origin.as_deref() == Some(spec.canonical_origin)
-                        && d.csrf_binding_id.as_deref().is_some_and(|bid| {
-                            verify_web_csrf_token(
-                                &self.csrf_key,
-                                raw_csrf,
-                                &self.config.hub_id,
-                                &d.tenant_id,
-                                &d.account_id,
-                                &d.device_id,
-                                spec.canonical_origin,
-                                bid,
-                            )
-                        });
-                    if valid_csrf {
-                        Some((
-                            d.tenant_id.clone(),
-                            d.owner_id.clone(),
-                            d.device_id.clone(),
-                            d.revoked_at_ms.is_some(),
-                        ))
-                    } else {
-                        None
-                    }
-                });
 
-            let Some((tenant_id, owner_id, dev_id, is_revoked)) = device_meta else {
-                Self::push_audit(
-                    &mut inner,
-                    "auth.failed",
-                    "deny",
-                    None,
-                    None,
-                    Some(device_id),
-                    None,
-                    Some("device"),
-                    Some(device_id),
-                    Some("CSRF_INVALID"),
-                );
-                let _ = self.persist_security_state(&mut inner);
-                return Err(err_no_clear(HubError::new(
-                    "CSRF_INVALID",
-                    "Invalid CSRF token",
-                    StatusCode::FORBIDDEN,
-                )));
+            // Step 1: Parse & verify CSRF without early return
+            let device_meta = match (csrf_header, hdr_account_id, claimed_device_id) {
+                (Ok(Some(raw_csrf)), Some(account_id), Some(device_id)) => inner
+                    .security_state
+                    .devices
+                    .iter()
+                    .find(|d| d.device_id == device_id)
+                    .and_then(|d| {
+                        let valid_csrf = d.refresh_transport == RefreshTransport::Cookie
+                            && d.account_id == account_id
+                            && d.cookie_origin.as_deref() == Some(spec.canonical_origin)
+                            && d.csrf_binding_id.as_deref().is_some_and(|bid| {
+                                verify_web_csrf_token(
+                                    &self.csrf_key,
+                                    raw_csrf,
+                                    &self.config.hub_id,
+                                    &d.tenant_id,
+                                    &d.account_id,
+                                    &d.device_id,
+                                    spec.canonical_origin,
+                                    bid,
+                                )
+                            });
+                        if valid_csrf {
+                            Some((
+                                d.tenant_id.clone(),
+                                d.owner_id.clone(),
+                                d.device_id.clone(),
+                                d.revoked_at_ms.is_some(),
+                            ))
+                        } else {
+                            None
+                        }
+                    }),
+                _ => None,
             };
 
-            // Revocation strictly BEFORE `disabled` (NV-ROLL-05 evicted-cookie path)
-            if is_revoked {
-                inner.pending_cookie_receipts.remove(&dev_id);
+            // Step 2: Valid CSRF + revoked device (strictly BEFORE `disabled` and foreign `botark_rt_*`)
+            if let Some((ref tenant_id, ref owner_id, ref dev_id, true)) = device_meta {
+                inner.pending_cookie_receipts.remove(dev_id);
                 Self::push_audit(
                     &mut inner,
                     "auth.revoked",
                     "deny",
-                    Some(&tenant_id),
-                    Some(&owner_id),
-                    Some(&dev_id),
+                    Some(tenant_id),
+                    Some(owner_id),
+                    Some(dev_id),
                     None,
                     Some("device"),
-                    Some(&dev_id),
+                    Some(dev_id),
                     Some("DEVICE_REVOKED"),
                 );
                 let _ = self.persist_security_state(&mut inner);
@@ -3666,27 +3605,75 @@ impl HubEngine {
                 )));
             }
 
-            if self.config.cookie_refresh_mode == CookieRefreshMode::Disabled {
-                inner.pending_cookie_receipts.remove(&dev_id);
+            // Step 3: Valid CSRF + active device + `disabled` (strictly BEFORE foreign `botark_rt_*`)
+            if let Some((ref tenant_id, ref owner_id, ref dev_id, false)) = device_meta {
+                if self.config.cookie_refresh_mode == CookieRefreshMode::Disabled {
+                    inner.pending_cookie_receipts.remove(dev_id);
+                    Self::push_audit(
+                        &mut inner,
+                        "auth.cookie_disabled_reauth",
+                        "deny",
+                        Some(tenant_id),
+                        Some(owner_id),
+                        Some(dev_id),
+                        None,
+                        Some("device"),
+                        Some(dev_id),
+                        Some("COOKIE_REFRESH_DISABLED"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                    return Err(err_with_clear(HubError::conflict(
+                        "COOKIE_REFRESH_DISABLED",
+                        "Cookie refresh mode is disabled",
+                    )));
+                }
+            }
+
+            // Step 4: Foreign-port / foreign-instance `botark_rt_*` cookie (preserves NV-PORT-02b & NV-PORT-03)
+            if cookie_scan.has_other_botark_rt {
                 Self::push_audit(
                     &mut inner,
-                    "auth.cookie_disabled_reauth",
+                    "auth.failed",
                     "deny",
-                    Some(&tenant_id),
-                    Some(&owner_id),
-                    Some(&dev_id),
+                    device_meta.as_ref().map(|m| m.0.as_str()),
+                    device_meta.as_ref().map(|m| m.1.as_str()),
+                    claimed_device_id,
                     None,
                     Some("device"),
-                    Some(&dev_id),
-                    Some("COOKIE_REFRESH_DISABLED"),
+                    claimed_device_id,
+                    Some("COOKIE_INSTANCE_MISMATCH"),
                 );
                 let _ = self.persist_security_state(&mut inner);
-                return Err(err_with_clear(HubError::conflict(
-                    "COOKIE_REFRESH_DISABLED",
-                    "Cookie refresh mode is disabled",
+                return Err(err_no_clear(HubError::new(
+                    "REFRESH_COOKIE_MISSING",
+                    "Refresh cookie belongs to another Hub instance or port",
+                    StatusCode::UNAUTHORIZED,
                 )));
             }
 
+            // Step 5: Missing or invalid CSRF (NO Max-Age=0)
+            let Some((tenant_id, owner_id, dev_id, _)) = device_meta else {
+                Self::push_audit(
+                    &mut inner,
+                    "auth.failed",
+                    "deny",
+                    None,
+                    None,
+                    claimed_device_id,
+                    None,
+                    Some("device"),
+                    claimed_device_id,
+                    Some("CSRF_INVALID"),
+                );
+                let _ = self.persist_security_state(&mut inner);
+                return Err(err_no_clear(HubError::new(
+                    "CSRF_INVALID",
+                    "Invalid or missing CSRF token",
+                    StatusCode::FORBIDDEN,
+                )));
+            };
+
+            // Step 6: Active device + `enabled`/`drain` + valid CSRF + no Cookie (NO Max-Age=0)
             Self::push_audit(
                 &mut inner,
                 "auth.failed",
@@ -3929,7 +3916,7 @@ impl HubEngine {
                     && receipt.expected_account_id == dev_account_id
                     && receipt.expected_origin == spec.canonical_origin
                     && expected_fp
-                        .is_none_or(|efp| safe_equal_str(&receipt.expected_device_key_fp, efp));
+                        .is_some_and(|efp| safe_equal_str(&receipt.expected_device_key_fp, efp));
                 let fresh_ok = !receipt.consumed && now <= receipt.expires_at_ms;
 
                 if kind_ok && key_ok && binding_ok && fresh_ok {
