@@ -110,12 +110,14 @@ export function useMessageLongPress<T>(
     (e: ReactPointerEvent, payload: T) => {
       if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return
       clearLongPress()
+      if (typeof Element !== "undefined" && e.target instanceof Element && e.target.closest("[data-quote-source-message-id]")) return
       const startX = e.clientX
       const startY = e.clientY
       originRef.current = { x: startX, y: startY }
       timerRef.current = setTimeout(() => {
         timerRef.current = null
         originRef.current = null
+        if (window.getSelection?.()?.isCollapsed === false) return
         onTriggerRef.current(payload, startX, startY)
       }, delayMs)
     },
@@ -156,8 +158,7 @@ export function UnifiedQuoteBlock({
   const content = (
     <>
       <CornerDownRight className="size-3 shrink-0 text-accent-600" aria-hidden />
-      <span className="truncate">
-        {desktopCopy('引用：', 'Quote: ')}
+      <span className="max-h-24 min-w-0 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
         {preview}
       </span>
     </>

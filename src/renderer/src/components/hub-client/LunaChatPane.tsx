@@ -1,3 +1,7 @@
+import { isSelection, withSelection } from '@/lib/quotePreview'
+import { revealQuote } from '@/lib/selectionAnchor'
+import type { MessageTextQuoteSelector } from '@shared/hub/quoteSelection'
+import { MessageSelectionToolbar, QuoteDraft } from '../chat/unified/MessageSelectionToolbar'
 import { relayReady } from '@/lib/workspaceDirectory'
 import { buildLocalRouteMapping, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
 import { useBotStore } from '@/store/botStore'
@@ -407,7 +411,7 @@ export function LunaChatPane({
   const [sending, setSending] = useState(false)
   const [selectedMentions, setSelectedMentions] = useState<BotRouteTuple[]>([])
   const [draftReferences, setDraftReferences] = useState<readonly HubMessageReference[]>([])
-  const [replyTarget, setReplyTarget] = useState<{ messageId: string; preview: string } | null>(null)
+  const [replyTarget, setReplyTarget] = useState<{ messageId: string; preview: string; selection?: MessageTextQuoteSelector } | null>(null)
   const [editingMsg, setEditingMsg] = useState<{ messageId: string; version: number } | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
@@ -670,6 +674,15 @@ export function LunaChatPane({
   const activeConv = activeConvId ? scoped?.conversationsById[activeConvId] : undefined
   const activePreview = scoped?.previews.find((p) => p.conversationId === activeConvId)
   const rawMessages = activeConvId ? (scoped?.messagesByConversationId[activeConvId] ?? []) : []
+
+  useLayoutEffect(() => {
+    if (!replyTarget?.selection) return
+    const source = rawMessages.find(m => m.messageId === replyTarget.messageId)
+    if (!canWriteMessages || source?.status !== 'active' || source.version !== replyTarget.selection.sourceVersion) {
+      setReplyTarget(null)
+      showNotice('warning', '原消息已更改或不可访问，请重新选择')
+    }
+  }, [replyTarget, rawMessages, canWriteMessages, showNotice])
 
   // Collect persisted rich-card receipts + offline-pending rich drafts + parsed collaboration events
   const {
@@ -1104,17 +1117,24 @@ export function LunaChatPane({
   }, [navigationReturnStack, profile?.hubId])
 
   const focusAndHighlightMessage = useCallback(
-    (targetMessageId: string) => {
+    (targetMessageId: string, selection?: MessageTextQuoteSelector) => {
       if (highlightTimerRef.current !== null) {
         clearTimeout(highlightTimerRef.current)
         highlightTimerRef.current = null
       }
-      setHighlightedMsgId(targetMessageId)
+      setHighlightedMsgId(selection ? null : targetMessageId)
       const tryScroll = (attemptsLeft: number) => {
         const targetEl = timelineRef.current?.querySelector(
           `[data-testid="msg-${targetMessageId}"], [data-testid="long-msg-${targetMessageId}"]`
         ) as HTMLElement | null
         if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+          if (selection && timelineRef.current) {
+            revealQuote(targetEl, timelineRef.current, selection, () => {
+              targetEl.scrollIntoView({ block: 'center' })
+              showNotice('warning', '无法定位原选区')
+            })
+            return
+          }
           targetEl.scrollIntoView({
             block: 'center',
             behavior: prefersReducedMotion() ? 'auto' : 'smooth'
@@ -1131,7 +1151,7 @@ export function LunaChatPane({
         setHighlightedMsgId((cur) => (cur === targetMessageId ? null : cur))
       }, HIGHLIGHT_DURATION_MS)
     },
-    []
+    [showNotice]
   )
 
   useEffect(() => {
@@ -1171,6 +1191,7 @@ export function LunaChatPane({
     const missing: HubMessageReference[] = []
     const seen = new Set<string>()
     const collect = (ref: HubMessageReference) => {
+      if (isSelection(ref)) return
       const key = buildMessageReferenceKey(ref)
       if (seen.has(key) || resolvedRefsForScope[key]) return
       seen.add(key)
@@ -1224,7 +1245,7 @@ export function LunaChatPane({
   ])
 
   const handleJumpToMessage = useCallback(
-    (targetMessageId: string, targetConversationId?: string) => {
+    (targetMessageId: string, targetConversationId?: string, selection?: MessageTextQuoteSelector) => {
       const destConvId = targetConversationId ?? activeConvId
       if (!destConvId || !profile?.hubId) return
       const el = timelineRef.current
@@ -1257,7 +1278,7 @@ export function LunaChatPane({
           if (neededWindow > renderWindowSize) {
             setRenderWindowSize(neededWindow)
           }
-          focusAndHighlightMessage(targetMessageId)
+          focusAndHighlightMessage(targetMessageId, selection)
           return
         }
       }
@@ -1266,7 +1287,7 @@ export function LunaChatPane({
       pushOrigin()
       void loadMessageContext(destConvId, targetMessageId).then((res) => {
         if (res.ok) {
-          focusAndHighlightMessage(res.targetMessageId)
+          focusAndHighlightMessage(res.targetMessageId, selection)
           if (typeof window !== 'undefined' && window.history?.replaceState) {
             const includeHub = shouldIncludeHubDisambiguationParam(profile, allProfiles)
             const nextPath = includeHub
@@ -1995,7 +2016,7 @@ export function LunaChatPane({
           msg.authorDisplayName ??
           (activeConv?.participants ?? []).find((p) => p.participantId === msg.authorId)?.displayName ??
           (isBot ? convTitle : '我')
-        const quoted = msg.replyToMessageId
+        const quoted = !msg.references?.some(isSelection) && msg.replyToMessageId
           ? rawMessages.find((m) => m.messageId === msg.replyToMessageId)
           : undefined
         return {
@@ -2060,7 +2081,19 @@ export function LunaChatPane({
         const mergedRefMap = new Map<string, HubMessageReference>()
         for (const r of draftReferences) mergedRefMap.set(buildMessageReferenceKey(r), r)
         for (const r of inlineRefs) mergedRefMap.set(buildMessageReferenceKey(r), r)
-        const outgoingReferences = [...mergedRefMap.values()].slice(0, MAX_REFERENCES_PER_MESSAGE)
+        let outgoingReferences = [...mergedRefMap.values()]
+        if (replyTarget?.selection) {
+          if (!profile?.hubId) return
+          outgoingReferences = withSelection(outgoingReferences, {
+            sourceHubId: profile.hubId, sourceConversationId: activeConvId,
+            sourceMessageId: replyTarget.messageId, selection: replyTarget.selection
+          })
+          if (outgoingReferences.length > MAX_REFERENCES_PER_MESSAGE) {
+            showNotice('warning', '引用过多，请移除一条后重试')
+            return
+          }
+        }
+        outgoingReferences = outgoingReferences.slice(0, MAX_REFERENCES_PER_MESSAGE)
 
         const res = await sendMessage({
           conversationId: activeConvId,
@@ -2201,6 +2234,7 @@ export function LunaChatPane({
     e: ReactMouseEvent<HTMLElement>,
     payload: Omit<MessageContextMenuState, 'x' | 'y'>
   ) => {
+    if (window.getSelection?.()?.isCollapsed === false) return
     e.preventDefault()
     e.stopPropagation()
     openMessageContextMenu(payload, e.clientX, e.clientY)
@@ -2220,6 +2254,7 @@ export function LunaChatPane({
   ) => {
     if (e.pointerType !== 'touch') return
     clearLongPressTimer()
+    if (typeof Element !== "undefined" && e.target instanceof Element && e.target.closest("[data-quote-source-message-id]")) return
     const x = e.clientX
     const y = e.clientY
     longPressOriginRef.current = { x, y }
@@ -2227,7 +2262,7 @@ export function LunaChatPane({
       longPressTimerRef.current = null
       // Respect active OS text selection so long-press never fights copy selection
       const sel = typeof window !== 'undefined' ? window.getSelection?.()?.toString() : ''
-      if (sel && sel.trim().length > 0) return
+      if (sel || window.getSelection?.()?.isCollapsed === false) return
       openMessageContextMenu(payload, x, y)
     }, 450)
   }
@@ -3052,6 +3087,12 @@ export function LunaChatPane({
 
       {/* Main Message Timeline with Windowed On-Demand Rendering, Anchor Stability & Jump-to-Present */}
       <div className="relative min-h-0 flex-1">
+        {canWriteMessages && !editingMsg && (
+          <MessageSelectionToolbar key={draftKey} scope={timelineRef} onQuote={(messageId, selection) => {
+            setReplyTarget({ messageId, preview: selection.exact, selection })
+            textareaRef.current?.focus({ preventScroll: true })
+          }} />
+        )}
         <div
           ref={timelineRef}
           onScroll={handleTimelineScroll}
@@ -3133,6 +3174,7 @@ export function LunaChatPane({
           ) : (
             renderedTimeline.map(({ msg, parsed }) => {
               const isBotMessage = isLegacyOrAuthorBotMessage(msg)
+              const selectable = msg.status === 'active' && !isOfflineOrTemporaryMessage(msg)
               const isOwn = !isBotMessage && msg.authorId === session.ownerId && msg.authorKind === 'human'
               const metaBotId =
                 typeof msg.metadata?.['botId'] === 'string'
@@ -3418,7 +3460,7 @@ export function LunaChatPane({
                           mine={isOwn}
                           pairedHubIds={pairedHubIds}
                           onJumpToReference={(ref) =>
-                            handleJumpToMessage(ref.sourceMessageId, ref.sourceConversationId)
+                            handleJumpToMessage(ref.sourceMessageId, ref.sourceConversationId, ref.resolvedSelection ?? undefined)
                           }
                           onSwitchToHub={handleSwitchHubFromCrossRef}
                         />
@@ -3428,6 +3470,7 @@ export function LunaChatPane({
                         conversationId={activeConvId}
                         messageId={msg.messageId}
                         markdown={parsed.markdown}
+                        quoteVersion={msg.version}
                         botIdentity={identity}
                         conversationKind={convKind}
                         viewport={viewport}
@@ -3455,7 +3498,7 @@ export function LunaChatPane({
                             : undefined
                         }
                         onQuote={(snippet) =>
-                          setReplyTarget({ messageId: msg.messageId, preview: snippet.slice(0, 80) })
+                          setReplyTarget({ messageId: msg.messageId, preview: snippet })
                         }
                         onOpenCanvas={({ title, markdown }) => setCanvasDoc({ title, markdown })}
                         onOpenNativeSession={(fb) => handleOpenNativeSession(fb)}
@@ -3474,7 +3517,7 @@ export function LunaChatPane({
                         onQuote={() =>
                           setReplyTarget({
                             messageId: msg.messageId,
-                            preview: parsed.markdown.slice(0, 72)
+                            preview: parsed.markdown
                           })
                         }
                         onCopy={() => handleCopy(msg.messageId, parsed.markdown)}
@@ -3491,7 +3534,7 @@ export function LunaChatPane({
               }
 
               // 3. Standard Message Bubble (Item 2: DM denoised; Group keeps avatar + name + tiny platform icon + duplicate-only tag)
-              const quotedMsg = msg.replyToMessageId
+              const quotedMsg = !msg.references?.some(isSelection) && msg.replyToMessageId
                 ? rawMessages.find((m) => m.messageId === msg.replyToMessageId)
                 : undefined
 
@@ -3600,11 +3643,14 @@ export function LunaChatPane({
                           mine={isOwn}
                           pairedHubIds={pairedHubIds}
                           onJumpToReference={(ref) =>
-                            handleJumpToMessage(ref.sourceMessageId, ref.sourceConversationId)
+                            handleJumpToMessage(ref.sourceMessageId, ref.sourceConversationId, ref.resolvedSelection ?? undefined)
                           }
                           onSwitchToHub={handleSwitchHubFromCrossRef}
                         />
                       )}
+                      <div tabIndex={selectable ? 0 : undefined}
+                        data-quote-source-message-id={selectable ? msg.messageId : undefined}
+                        data-quote-version={msg.version}>
                       {msg.text.trim().length > 0 &&
                         (isBotMessage ? (
                           <MarkdownText
@@ -3614,6 +3660,7 @@ export function LunaChatPane({
                         ) : (
                           <p className="whitespace-pre-wrap break-words">{msg.text}</p>
                         ))}
+                      </div>
                       {msg.attachments && msg.attachments.length > 0 && (
                         <HubMessageAttachments
                           auth={activeAuth}
@@ -3645,7 +3692,7 @@ export function LunaChatPane({
                         canInspect: true
                       }}
                       onQuote={() =>
-                        setReplyTarget({ messageId: msg.messageId, preview: msg.text.slice(0, 72) })
+                        setReplyTarget({ messageId: msg.messageId, preview: msg.text })
                       }
                       onCopy={() => handleCopy(msg.messageId, msg.text)}
                       onOpenMoreMenu={(x, y) => openMessageContextMenu(contextPayload, x, y)}
@@ -4080,10 +4127,13 @@ export function LunaChatPane({
             />
           )}
 
-          {(replyTarget || editingMsg) && (
+          {replyTarget && !editingMsg && (
+            <QuoteDraft text={replyTarget.preview} cancel={() => setReplyTarget(null)} />
+          )}
+          {editingMsg && (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-line bg-main px-3 py-1.5 text-[11.5px] text-ink-secondary">
               <span className="truncate">
-                {editingMsg ? `编辑消息` : `引用：${replyTarget?.preview}`}
+                编辑消息
               </span>
               <button
                 type="button"
@@ -4456,7 +4506,7 @@ export function LunaChatPane({
           if (!msgContextMenu) return
           setReplyTarget({
             messageId: msgContextMenu.msg.messageId,
-            preview: msgContextMenu.msg.text.slice(0, 72)
+            preview: msgContextMenu.msg.text
           })
           textareaRef.current?.focus()
         }}

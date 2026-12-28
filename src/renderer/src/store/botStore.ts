@@ -1,3 +1,4 @@
+import { localRevision, localSource } from '@/lib/localQuote'
 import { thoughtTools } from '@adapters/gemini/adapter'
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
@@ -1334,6 +1335,12 @@ export const useBotStore = create<BotHubState>()(
     }
 
     try {
+      if (message.replySelection) {
+        const source = localSource(get().messages[botId], message)
+        if (!source?.text || localRevision(source.text) !== message.replySelection.sourceVersion) {
+          throw new Error('原消息已更改或不可访问，请重新选择')
+        }
+      }
       const outboundText =
         message.replyQuote && bot.platformId !== 'grok'
           ? `> ${message.replyQuote.replace(/\n/g, '\n> ')}\n\n${message.text}`
@@ -1412,7 +1419,10 @@ export const useBotStore = create<BotHubState>()(
       text,
       createdAt: Date.now(),
       delivery: 'sending',
-      ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {}),
+      ...(replyTarget ? {
+        replyToId: replyTarget.entryId, replyQuote: replyTarget.quote,
+        ...(replyTarget.selection ? { replySelection: replyTarget.selection, quoteSourceId: replyTarget.messageId } : {})
+      } : {}),
       attachments: attachments?.length ? attachments : undefined,
       ...(scheduleId ? { scheduleId } : {})
     }
@@ -1951,7 +1961,7 @@ export const useBotStore = create<BotHubState>()(
       const replyTarget = get().replyingTo[botId]
       const messageId = enqueueUserMessage(bot, trimmed, attachments)
       const outcome = await deliver(botId, messageId)
-      if (outcome.ok || outcome.accepted || outcome.failureKind !== 'busy-offline') return
+      if (replyTarget?.selection || outcome.ok || outcome.accepted || outcome.failureKind !== 'busy-offline') return
       const current = get().messages[botId]?.find((m) => m.id === messageId)
       if (!current || current.delivery !== 'failed') return
       const latestBot = get().bots.find((b) => b.id === botId) ?? bot

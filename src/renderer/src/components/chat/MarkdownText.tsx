@@ -210,7 +210,7 @@ function CodeBlock({
 
   return (
     <div className="my-2 overflow-hidden rounded-xl border border-line bg-sunken/80">
-      <div className="flex items-center justify-between border-b border-line/60 px-3 py-1 text-[11px] text-ink-muted">
+      <div data-quote-exclude="true" className="flex items-center justify-between border-b border-line/60 px-3 py-1 text-[11px] text-ink-muted">
         <span className="font-mono lowercase">{lang || 'code'}</span>
         <button
           type="button"
@@ -403,7 +403,7 @@ function renderMathNode(tex: string, rawSource: string, displayMode: boolean, ke
       <span
         key={key}
         className="inline-block max-w-full align-middle text-ink"
-        dangerouslySetInnerHTML={{ __html: html }}
+        data-markdown-math="true" data-markdown-copy={tex} dangerouslySetInnerHTML={{ __html: html }}
       />
     )
   }
@@ -412,7 +412,7 @@ function renderMathNode(tex: string, rawSource: string, displayMode: boolean, ke
       <span
         key={key}
         className="my-2 block overflow-x-auto py-1 text-ink"
-        dangerouslySetInnerHTML={{ __html: html }}
+        data-markdown-math="true" data-markdown-copy={tex} dangerouslySetInnerHTML={{ __html: html }}
       />
     )
   }
@@ -420,7 +420,7 @@ function renderMathNode(tex: string, rawSource: string, displayMode: boolean, ke
     <div
       key={key}
       className="my-2.5 overflow-x-auto py-1 text-ink"
-      dangerouslySetInnerHTML={{ __html: html }}
+      data-markdown-math="true" data-markdown-copy={tex} dangerouslySetInnerHTML={{ __html: html }}
     />
   )
 }

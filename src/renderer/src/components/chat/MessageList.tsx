@@ -1,3 +1,6 @@
+import { MessageSelectionToolbar } from './unified/MessageSelectionToolbar'
+import { revealQuote } from '@/lib/selectionAnchor'
+import type { MessageTextQuoteSelector } from '@shared/hub/quoteSelection'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ChevronUp } from 'lucide-react'
 import type { DsBotSecretRequestView } from '@shared/ipc'
@@ -39,14 +42,15 @@ const STICKY_THRESHOLD_PX = 120
 
 const FOCUS_MESSAGE_EVENT = 'bothub:focus-message'
 interface MessageFocus {
+  selection?: MessageTextQuoteSelector
   botId: string
   messageId: string
 }
 let pendingMessageFocus: MessageFocus | undefined
 
-export function focusChatMessage(botId: string, messageId: string): void {
+export function focusChatMessage(botId: string, messageId: string, selection?: MessageTextQuoteSelector): void {
   // Selecting a different bot or closing its web session can mount the list after this event.
-  pendingMessageFocus = { botId, messageId }
+  pendingMessageFocus = { botId, messageId, selection }
   window.dispatchEvent(new Event(FOCUS_MESSAGE_EVENT))
 }
 
@@ -184,6 +188,8 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
   const [away, setAway] = useState(false)
   const [unseen, setUnseen] = useState(0)
   const [visibleCount, setVisibleCount] = useState(WINDOW_SIZE)
+  const quoteFocus = useRef<MessageTextQuoteSelector | undefined>(undefined)
+  const [quoteError, setQuoteError] = useState(false)
   const [focusMessageId, setFocusMessageId] = useState<string>()
   const focusIndex = useMemo(
     () => focusMessageId ? messages.findIndex((message) => message.id === focusMessageId) : -1,
@@ -288,6 +294,8 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
   useLayoutEffect(() => {
     const receiveFocus = () => {
       if (pendingMessageFocus?.botId === bot.id) {
+        quoteFocus.current = pendingMessageFocus.selection
+        setQuoteError(false)
         setFocusMessageId(pendingMessageFocus.messageId)
         pendingMessageFocus = undefined
       }
@@ -304,7 +312,12 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
     if (row && view) {
       stickToBottom.current = false
       setVisibleCount((count) => Math.max(count, focusCount))
-      revealTranscriptRow(row)
+      if (quoteFocus.current) {
+        revealQuote(row, view, quoteFocus.current, () => {
+          revealTranscriptRow(row)
+          setQuoteError(true)
+        })
+      } else revealTranscriptRow(row)
     }
     setFocusMessageId(undefined)
   }, [focusMessageId, focusCount])
@@ -365,6 +378,15 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      <MessageSelectionToolbar key={bot.id} scope={scrollRef} onQuote={(id, selection) => {
+        const m = messages.find(item => item.id === id)
+        if (!m || m.accountId !== bot.activeAccountId) return
+        useBotStore.getState().setReplyTarget(bot.id, {
+          messageId: id, entryId: id.replace(/^grok_(u_)?/, ''), quote: selection.exact, selection, role: m.role
+        })
+        window.dispatchEvent(new CustomEvent('bothub:focus-composer'))
+      }} />
+      {quoteError && <button type="button" onClick={() => setQuoteError(false)}>无法定位原选区 ×</button>}
       <div
         ref={scrollRef}
         onScroll={(event) => updateScrollState(event.currentTarget)}
