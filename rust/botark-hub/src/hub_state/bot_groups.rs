@@ -102,6 +102,17 @@ pub struct BotGroupDeletion {
     pub moved_route_keys: Vec<String>,
 }
 
+impl BotGroupRecord {
+    /// The one order used for listing groups and for choosing the first remaining one.
+    pub(crate) fn display_order(&self, other: &Self) -> std::cmp::Ordering {
+        (self.sort_order, &self.name, &self.group_id).cmp(&(
+            other.sort_order,
+            &other.name,
+            &other.group_id,
+        ))
+    }
+}
+
 fn parse_group_name(raw: &str) -> HubResult<String> {
     let clean = raw.trim();
     if clean.is_empty() || clean.len() > 80 {
@@ -392,9 +403,7 @@ impl HubEngine {
                     && g.account_id == ctx.account_id
                     && g.group_id != group_id
             })
-            .min_by(|a, b| {
-                (a.sort_order, &a.name, &a.group_id).cmp(&(b.sort_order, &b.name, &b.group_id))
-            })
+            .min_by(|a, b| a.display_order(b))
             .map(|g| g.group_id.clone())
             .ok_or_else(|| {
                 HubError::conflict("LAST_BOT_GROUP", "The last bot group cannot be deleted")

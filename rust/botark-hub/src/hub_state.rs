@@ -12641,7 +12641,7 @@ impl HubEngine {
             .filter(|g| g.tenant_id == ctx.tenant_id && g.account_id == ctx.account_id)
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
+        out.sort_by(BotGroupRecord::display_order);
         out
     }
 
@@ -12740,7 +12740,7 @@ impl HubEngine {
             .filter(|g| g.tenant_id == ctx.tenant_id && g.account_id == ctx.account_id)
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
+        out.sort_by(BotGroupRecord::display_order);
         Ok((out, cfg_seq))
     }
 

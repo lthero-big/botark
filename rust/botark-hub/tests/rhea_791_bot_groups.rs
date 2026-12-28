@@ -617,6 +617,30 @@ async fn deleting_a_group_moves_all_its_bots() {
 }
 
 #[tokio::test]
+async fn bots_move_to_the_first_listed_group_even_when_names_and_order_tie() {
+    let lab = Lab::start().await;
+    for _ in 0..6 {
+        let body = json!({ "name": "Workspace", "sortOrder": 0 });
+        let (status, body) = lab.post(&lab.web, NEW, "/bot-groups", body).await;
+        assert_eq!(status, 201, "{body}");
+    }
+    loop {
+        let (status, body) = lab
+            .send(Method::GET, "/bot-groups", &lab.web.token, NEW, None)
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let groups = body["groups"].as_array().unwrap();
+        if groups.len() == 1 {
+            break;
+        }
+        let first = groups[0]["groupId"].as_str().unwrap();
+        let (status, body) = lab.change_group(Method::DELETE, first, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["movedToGroupId"], groups[1]["groupId"]);
+    }
+}
+
+#[tokio::test]
 async fn moving_into_a_group_while_it_is_deleted_loses_nothing() {
     let lab = Lab::start().await;
     let first = lab.new_group("First").await;
