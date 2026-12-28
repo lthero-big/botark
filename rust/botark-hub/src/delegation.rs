@@ -1398,12 +1398,98 @@ impl DelegationEngine {
                 .max_by_key(|c| (!c.revoked, c.updated_at_ms));
             let av = crate::availability::resolve_hub_bot_availability(&bot, &nodes, matched_conn, now);
             let ready = if av.effective_locality == "desktop_local_node" {
-                av.is_available
+                av.auto_collab_available
+                    && av.is_available
                     && av.state == "local_online"
                     && hub.relay_online(ctx, &bot.route, bot.execution_node_id.as_deref())
             } else {
-                av.state == "cloud_ready"
+                av.state == "cloud_ready" && bot.accepts_delegation
             };
+            let direct_dm_cap = av.direct_dm_execution_capability.as_str();
+            let auto_collab_cap = av.auto_collab_execution_capability.as_str();
+            let direct_dm_capable = direct_dm_cap != "catalog_only_manual_bridge";
+            let auto_collab_capable = bot.accepts_delegation
+                && auto_collab_cap != "catalog_only_manual_bridge"
+                && !crate::availability::no_isolated_session(&bot.provider_id);
+            let owner_catalog_only = !direct_dm_capable && !auto_collab_capable;
+            let capability_layer = if auto_collab_capable {
+                "auto_collab_capable"
+            } else if direct_dm_capable {
+                "direct_dm_capable"
+            } else {
+                "owner_catalog_only"
+            };
+            let direct_dm_available = direct_dm_capable && av.direct_dm_available;
+            let auto_collab_ready = auto_collab_capable && ready;
+            let bot_online = if av.effective_locality == "desktop_local_node" {
+                bot.online_status == "online" || direct_dm_available || auto_collab_ready
+            } else {
+                av.state == "cloud_ready" || bot.online_status == "online"
+            };
+            let (unavailable_code, unavailable_reason): (Option<&str>, Option<&str>) =
+                if auto_collab_ready {
+                    (None, None)
+                } else if !bot.enabled || av.provider_auth_state == "revoked" {
+                    (Some("BOT_REVOKED"), Some("已停用或已撤权"))
+                } else if crate::availability::no_isolated_session(&bot.provider_id) {
+                    (
+                        Some("TARGET_NO_ISOLATED_SESSION"),
+                        Some("暂不支持自动协作（无隔离会话）"),
+                    )
+                } else if auto_collab_cap == "catalog_only_manual_bridge" {
+                    if direct_dm_capable {
+                        (Some("DIRECT_DM_ONLY"), Some("仅支持本人直聊（暂不支持自动协作）"))
+                    } else {
+                        (
+                            Some("CATALOG_ONLY_MANUAL_BRIDGE"),
+                            Some("仅本人目录可见（暂不支持自动协作）"),
+                        )
+                    }
+                } else if !bot.accepts_delegation {
+                    if direct_dm_capable {
+                        (
+                            Some("DIRECT_DM_ONLY_DELEGATION_DISABLED"),
+                            Some("仅支持本人直聊（未开启自动协作权限）"),
+                        )
+                    } else {
+                        (Some("DELEGATION_DISABLED"), Some("未开启自动协作权限"))
+                    }
+                } else if av.effective_locality == "desktop_local_node" {
+                    let conn_state = crate::availability::effective_connector_state_for_bot(&bot);
+                    match conn_state.as_str() {
+                        "auth_expired" => (Some("PROVIDER_AUTH_EXPIRED"), Some("连接器授权已过期")),
+                        "login_required" => (
+                            Some("CONNECTOR_LOGIN_REQUIRED"),
+                            Some("连接器未授权（需在桌面端登录）"),
+                        ),
+                        "error" => (Some("CONNECTOR_ERROR"), Some("连接器异常")),
+                        "unknown" => (
+                            Some("CONNECTOR_STATE_UNKNOWN"),
+                            Some("连接器状态未知（请检查桌面端登录态）"),
+                        ),
+                        _ => match av.error_code.as_deref() {
+                            Some("REMOTE_RELAY_NOT_ENABLED") => {
+                                (Some("REMOTE_RELAY_NOT_ENABLED"), Some("未开启自动协作中继"))
+                            }
+                            Some("NODE_HEARTBEAT_TIMEOUT") => {
+                                (Some("NODE_HEARTBEAT_TIMEOUT"), Some("节点心跳超时"))
+                            }
+                            Some("EXECUTION_NODE_DEGRADED") => {
+                                (Some("EXECUTION_NODE_DEGRADED"), Some("节点异常降级"))
+                            }
+                            _ => (Some("EXECUTION_NODE_OFFLINE"), Some("节点离线")),
+                        },
+                    }
+                } else {
+                    match av.provider_auth_state.as_str() {
+                        "expired" => (Some("PROVIDER_AUTH_EXPIRED"), Some("云端凭据已过期")),
+                        "unauthenticated" => {
+                            (Some("CONNECTOR_NOT_CONFIGURED"), Some("云端连接器未配置"))
+                        }
+                        "error" => (Some("CONNECTOR_ERROR"), Some("云端连接器异常")),
+                        _ => (Some("CLOUD_CONNECTOR_UNAVAILABLE"), Some("云端连接器暂不可用")),
+                    }
+                };
             let is_isolated_cap = av.provider_auth_state == "revoked"
                 || !bot.enabled
                 || !bot.accepts_delegation
@@ -1441,6 +1527,7 @@ impl DelegationEngine {
                 "providerId": bot.provider_id,
                 "capabilities": bot.capabilities,
                 "onlineStatus": bot.online_status,
+                "online": bot_online,
                 "locality": bot.locality,
                 "effectiveLocality": av.effective_locality,
                 "executionNodeId": bot.execution_node_id,
@@ -1448,6 +1535,16 @@ impl DelegationEngine {
                 "visibilityScope": bot.visibility_scope,
                 "connectorState": bot.connector_state,
                 "executionCapability": bot.execution_capability,
+                "directDmCapability": direct_dm_cap,
+                "capabilityLayer": capability_layer,
+                "ownerCatalogOnly": owner_catalog_only,
+                "directDmCapable": direct_dm_capable,
+                "directDmAvailable": direct_dm_available,
+                "autoCollabCapable": auto_collab_capable,
+                "autoCollabAvailable": auto_collab_ready,
+                "autoCollabReady": auto_collab_ready,
+                "autoCollabUnavailableCode": unavailable_code,
+                "autoCollabUnavailableReason": unavailable_reason,
                 "collaborationMode": bot.collaboration_mode,
                 "workspaceId": bot.workspace_id,
                 "acceptsDelegation": bot.accepts_delegation,
@@ -1466,10 +1563,36 @@ impl DelegationEngine {
             na.cmp(nb)
         });
 
+        let auto_collab_online = friends
+            .iter()
+            .filter(|f| f["autoCollabCapable"].as_bool() == Some(true) && f["autoCollabReady"].as_bool() == Some(true))
+            .count();
+        let auto_collab_offline = friends
+            .iter()
+            .filter(|f| f["autoCollabCapable"].as_bool() == Some(true) && f["autoCollabReady"].as_bool() != Some(true))
+            .count();
+        let direct_dm_only = friends
+            .iter()
+            .filter(|f| f["capabilityLayer"].as_str() == Some("direct_dm_capable"))
+            .count();
+        let owner_catalog_only_count = friends
+            .iter()
+            .filter(|f| f["capabilityLayer"].as_str() == Some("owner_catalog_only"))
+            .count();
+        let delegatable_count = auto_collab_online + auto_collab_offline;
+
         let mut resp = json!({
             "ok": true,
             "workspaceMode": ws_mode,
             "totalVisible": friends.len(),
+            "summary": {
+                "totalVisible": friends.len(),
+                "autoCollabOnline": auto_collab_online,
+                "autoCollabOffline": auto_collab_offline,
+                "directDmOnly": direct_dm_only,
+                "ownerCatalogOnly": owner_catalog_only_count,
+                "delegatableCount": delegatable_count
+            },
             "friends": friends
         });
         if let Some(wid) = ws_id {
@@ -5313,18 +5436,59 @@ pub fn build_controlled_friend_directory_prompt_for_kind(
     if discovered_friends.is_empty() {
         return String::new();
     }
-    let mut lines = Vec::with_capacity(discovered_friends.len() + 12);
-    lines.push("[已授权好友协作目录与私信能力]".to_string());
-    lines.push(
-        "你可以直接通过 Hub 向以下已授权好友发起真实、隔离的私信咨询（不会泄露当前私聊或群聊的未授权历史与密钥）："
-            .to_string(),
-    );
+
+    let mut collab_online: Vec<&Value> = Vec::new();
+    let mut collab_offline: Vec<&Value> = Vec::new();
+    let mut visible_non_collab: Vec<&Value> = Vec::new();
+
     for f in discovered_friends {
+        // Backwards-compatible default for legacy test fixtures without orthogonal fields:
+        let auto_collab_capable = f
+            .get("autoCollabCapable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                f.get("acceptsDelegation")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+            });
+        let auto_collab_ready = f
+            .get("autoCollabReady")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                auto_collab_capable
+                    && f.get("onlineStatus")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("online")
+                        == "online"
+            });
+        if auto_collab_capable && auto_collab_ready {
+            collab_online.push(f);
+        } else if auto_collab_capable {
+            collab_offline.push(f);
+        } else {
+            visible_non_collab.push(f);
+        }
+    }
+
+    let format_entry = |f: &Value, include_reason: bool| -> String {
         let display_name = f["displayName"].as_str().unwrap_or("Bot");
         let bot_id = f["route"]["botId"].as_str().unwrap_or("");
         let account = f["accountAlias"].as_str().unwrap_or("");
         let provider = f["providerId"].as_str().unwrap_or("");
         let status = f["onlineStatus"].as_str().unwrap_or("unknown");
+        let online_flag = f["online"]
+            .as_bool()
+            .unwrap_or_else(|| status == "online");
+        let rel = f["relationship"].as_str().unwrap_or("same_account");
+        let layer = f["capabilityLayer"].as_str().unwrap_or_else(|| {
+            if f["autoCollabCapable"].as_bool() == Some(true) {
+                "auto_collab_capable"
+            } else if f["directDmCapable"].as_bool() == Some(true) {
+                "direct_dm_capable"
+            } else {
+                "owner_catalog_only"
+            }
+        });
         let caps: Vec<&str> = f["capabilities"]
             .as_array()
             .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
@@ -5334,27 +5498,72 @@ pub fn build_controlled_friend_directory_prompt_for_kind(
         } else {
             caps.join(", ")
         };
-        lines.push(format!(
-            "- {} (botId={}, account={}, provider={}, capabilities={}, status={})",
-            display_name, bot_id, account, provider, caps_str, status
-        ));
+        let reason = f["autoCollabUnavailableReason"].as_str();
+        if include_reason {
+            format!(
+                "- {} (botId={}, account={}, provider={}, relationship={}, layer={}, online={}, status={}, capabilities={}, reason={})",
+                display_name,
+                bot_id,
+                account,
+                provider,
+                rel,
+                layer,
+                online_flag,
+                status,
+                caps_str,
+                reason.unwrap_or("当前不可自动协作")
+            )
+        } else {
+            format!(
+                "- {} (botId={}, account={}, provider={}, relationship={}, layer={}, online={}, status={}, capabilities={})",
+                display_name, bot_id, account, provider, rel, layer, online_flag, status, caps_str
+            )
+        }
+    };
+
+    let mut lines = Vec::with_capacity(discovered_friends.len() + 20);
+    lines.push("[已授权好友协作目录与私信能力]".to_string());
+    lines.push(
+        "以下为当前会话已授权可见的完整好友目录（严格按四层能力区分：仅本人目录 owner_catalog_only / 本人隔离直聊 direct_dm_capable / 好友自动协作 auto_collab_capable，以及真实在线状态与 ACL 关系；绝不含未授权跨账号 Bot、密钥或原私聊历史）："
+            .to_string(),
+    );
+
+    if !collab_online.is_empty() {
+        lines.push("【可自动协作 · 当前在线】（可通过 Hub 发起真实、隔离的私信咨询）：".to_string());
+        for f in &collab_online {
+            lines.push(format_entry(f, false));
+        }
     }
+    if !collab_offline.is_empty() {
+        lines.push("【可自动协作 · 当前离线或未就绪】（请如实告知离线/未就绪原因，严禁虚构回复）：".to_string());
+        for f in &collab_offline {
+            lines.push(format_entry(f, true));
+        }
+    }
+    if !visible_non_collab.is_empty() {
+        lines.push("【可见但当前不可自动协作】（严禁对其输出 [[BOTARK_FRIEND_DM]]，请如实向用户说明其能力边界与原因）：".to_string());
+        for f in &visible_non_collab {
+            lines.push(format_entry(f, true));
+        }
+    }
+
     lines.push(String::new());
     lines.push("重要规则：".to_string());
+    lines.push("0. 当用户询问“你有哪些好友 / 列出好友 / 查看好友状态”时，必须如实完整列出上述所有已授权可见 Bot，明确区分「可自动协作且在线」「可自动协作但离线/未就绪」「仅支持本人直聊 / 仅本人目录（不可自动协作）」及各自简短原因；严禁静默遗漏可见 Bot，严禁虚构未在目录中的 Bot 或虚构协作结果。".to_string());
     if is_group {
-        lines.push("1. 仅当用户在群聊中明确要求你去向上述某位/多位已授权好友发起协作、咨询、求证或核实，且当前消息尚未附带他们的回传结果时，才允许触发后台好友协作；严禁回答“无法直接联系好友”或假装他们已回复。".to_string());
+        lines.push("1. 仅当用户在群聊中明确要求你去向【可自动协作】分组中的某位/多位已授权好友发起协作、咨询、求证或核实，且当前消息尚未附带他们的回传结果时，才允许触发后台好友协作；严禁回答“无法直接联系好友”或假装他们已回复。".to_string());
         lines.push("2. 符合明确委派条件时，请直接输出且仅输出以下结构化好友私信指令块，Hub 会拦截该块、真实执行独立隔离的好友协作并将归属结果回传给你做最终汇总：".to_string());
         lines.push("[[BOTARK_FRIEND_DM]]".to_string());
         lines.push(r#"{"targets":["<好友botId或名称>"],"question":"<提炼后的独立核心问题，不含自指外壳>"}"#.to_string());
         lines.push("[[/BOTARK_FRIEND_DM]]".to_string());
         lines.push("3. 群聊防误触发硬约束：如果用户只是普通群聊讨论、单纯提及某位好友或角色、同时 @ 多位成员要求各自作答，或引用某位成员已有发言让你复核，严禁输出该指令块，请直接以你本人身份正常作答。".to_string());
     } else {
-        lines.push("1. 当用户明确或隐含希望你向上述某位/多位好友求证、咨询、对比或协作，且当前消息尚未附带他们的回传结果时，严禁回答“我没有私信工具权限”或假装他们已回复。".to_string());
-        lines.push("2. 请直接输出且仅输出以下结构化好友私信指令块，Hub 会拦截该块、真实执行独立好友私信并将归属结果回传给你做最终汇总：".to_string());
+        lines.push("1. 当用户明确或隐含希望你向【可自动协作】分组中的某位/多位好友求证、咨询、对比或协作，且当前消息尚未附带他们的回传结果时，严禁回答“我没有私信工具权限”或假装他们已回复。若用户点名的目标位于【可见但当前不可自动协作】分组，请直接如实说明其不可自动协作的原因，不要输出指令块，也不要虚构其回复。".to_string());
+        lines.push("2. 需要向【可自动协作】好友发起真实隔离私信时，请直接输出且仅输出以下结构化好友私信指令块，Hub 会拦截该块、真实执行独立好友私信并将归属结果回传给你做最终汇总：".to_string());
         lines.push("[[BOTARK_FRIEND_DM]]".to_string());
         lines.push(r#"{"targets":["<好友botId或名称>"],"question":"<提炼后的独立核心问题，不含自指外壳>"}"#.to_string());
         lines.push("[[/BOTARK_FRIEND_DM]]".to_string());
-        lines.push("3. 如果用户的普通对话不需要联系好友，正常直接回答即可，不要输出该指令块。".to_string());
+        lines.push("3. 如果用户的普通对话不需要联系好友（包括仅询问好友列表与状态），正常直接回答即可，不要输出该指令块。".to_string());
     }
     lines.join("\n")
 }

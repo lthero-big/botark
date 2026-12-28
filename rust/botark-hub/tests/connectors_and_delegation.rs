@@ -386,7 +386,7 @@ async fn cloud_connectors_vault_controlled_delegation_and_parallel_friends_flow(
         .contains("Rust Loopback Gemini Verified"));
     assert!(del_res["replyMessageId"].as_str().is_some());
 
-    // 7a. Honest 403 CAPABILITY_RESTRICTED_MANUAL_BRIDGE for unverified local T4 meta-muse
+    // 7a. Honest 409 CONNECTOR_NOT_READY for seeded offline T4 meta-muse with unknown connectorState (RHEA-789)
     let mut muse_req = client
         .post(format!("{}/api/hub/v1/delegations", base))
         .bearer_auth(&tok_main);
@@ -402,14 +402,64 @@ async fn cloud_connectors_vault_controlled_delegation_and_parallel_friends_flow(
                 "accountId": "acct_lab_partner",
                 "botId": "synth-muse-offline"
             },
+            "instruction": "Verified isolated local provider without ready connector fails closed 409"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(muse_resp.status(), 409);
+    assert_eq!(
+        muse_resp.json::<Value>().await.unwrap()["code"],
+        "CONNECTOR_NOT_READY"
+    );
+
+    // 7a2. Honest 403 CAPABILITY_RESTRICTED_MANUAL_BRIDGE for unverified local T4 hark
+    let mut reg_hark = client
+        .post(format!("{}/api/hub/v1/directory/bots", base))
+        .bearer_auth(&tok_partner);
+    for (k, v) in replay_headers() {
+        reg_hark = reg_hark.header(k, v);
+    }
+    assert_eq!(
+        reg_hark
+            .json(&json!({
+                "providerId": "hark",
+                "botId": "synth-hark-catalog-only",
+                "displayName": "Synth Hark Local",
+                "locality": "desktop_local_node",
+                "executionNodeId": "node-partner-mac",
+                "connectorState": "ready",
+                "acceptsDelegation": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    let mut hark_req = client
+        .post(format!("{}/api/hub/v1/delegations", base))
+        .bearer_auth(&tok_main);
+    for (k, v) in replay_headers() {
+        hark_req = hark_req.header(k, v);
+    }
+    let hark_resp = hark_req
+        .json(&json!({
+            "sourceConversationId": "conv_lab_welcome_dm",
+            "targetRoute": {
+                "hubId": hub_id,
+                "providerId": "hark",
+                "accountId": "acct_lab_partner",
+                "botId": "synth-hark-catalog-only"
+            },
             "instruction": "Catalog-only local provider must fail closed"
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(muse_resp.status(), 403);
+    assert_eq!(hark_resp.status(), 403);
     assert_eq!(
-        muse_resp.json::<Value>().await.unwrap()["code"],
+        hark_resp.json::<Value>().await.unwrap()["code"],
         "CAPABILITY_RESTRICTED_MANUAL_BRIDGE"
     );
 

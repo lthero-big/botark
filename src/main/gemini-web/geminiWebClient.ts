@@ -445,10 +445,16 @@ export async function fetchGeminiWebBootstrap(
       void logBootstrapFailureDiagnostic(accountId, error, prepared.authUser, lastRedirectKind, lastRedirectHops, sawCookieRotation)
       throw error
     }
-    const msg = error instanceof Error && error.name === 'TimeoutError'
+    const isTimeout = error instanceof Error && error.name === 'TimeoutError'
+    const msg = isTimeout
       ? 'Gemini Web bootstrap timed out'
       : error instanceof Error ? error.message : String(error)
-    const wrapped = new GeminiWebRpcError(504, msg, 'NETWORK')
+    const isProxyErr = !isTimeout && /proxy|err_proxy|socks|tunnel/i.test(msg)
+    const wrapped = new GeminiWebRpcError(
+      504,
+      msg,
+      isTimeout ? 'TIMEOUT' : isProxyErr ? 'PROXY_ERROR' : 'NETWORK'
+    )
     void logBootstrapFailureDiagnostic(accountId, wrapped, prepared.authUser, lastRedirectKind, lastRedirectHops, sawCookieRotation)
     throw wrapped
   }
@@ -572,8 +578,25 @@ async function callGeminiWebRpc(
 }
 
 export type GeminiWebSessionProbe =
-  | { signedIn: true; profile: GeminiWebUserProfile; bootstrap: GeminiWebBootstrap }
-  | { signedIn: false; reason: 'no-cookies' | 'unauthorized' | 'network' | 'rate-limited'; message: string }
+  | {
+      signedIn: true
+      profile: GeminiWebUserProfile
+      bootstrap: GeminiWebBootstrap
+      gatewayState: 'ready'
+      connectorState: 'ready'
+      diagnosticCode: 'OK'
+      httpStatus: 200
+    }
+  | {
+      signedIn: false
+      reason: 'no-cookies' | 'unauthorized' | 'network' | 'rate-limited'
+      gatewayState: 'awaiting_auth' | 'error'
+      connectorState: 'login_required' | 'auth_expired' | 'error'
+      diagnosticCode: string
+      httpStatus?: number
+      redirectKind?: GeminiWebRedirectKind
+      message: string
+    }
 
 export async function probeGeminiWebSession(
   accountId: string,
@@ -587,9 +610,17 @@ export async function probeGeminiWebSession(
     logGeminiWebAuthDiagnostic({
       stage,
       outcome: 'network',
+      errorCode: 'PARTITION_READ_FAILED',
       cookiePresence: summarizeGeminiWebCookies([])
     })
-    return { signedIn: false, reason: 'network', message: '无法读取 Gemini 网页版的 Google 会话。请重试。' }
+    return {
+      signedIn: false,
+      reason: 'network',
+      gatewayState: 'error',
+      connectorState: 'error',
+      diagnosticCode: 'PARTITION_READ_FAILED',
+      message: '无法读取 Gemini 网页版的 Google 会话分区。请重试。'
+    }
   }
   const cookiePresence = summarizeGeminiWebCookies(cookies)
   const { hasSigningCookie: hasSigning, hasSessionCookie: hasSession } = cookiePresence
@@ -616,8 +647,15 @@ export async function probeGeminiWebSession(
   }
 
   if (!hasSigning) {
-    await logProbeDiagnostic('no-cookies')
-    return { signedIn: false, reason: 'no-cookies', message: '未找到 Google 登录 Cookie（SAPISID）。' }
+    await logProbeDiagnostic('no-cookies', { errorCode: 'NO_SIGNING_COOKIES' })
+    return {
+      signedIn: false,
+      reason: 'no-cookies',
+      gatewayState: 'awaiting_auth',
+      connectorState: 'login_required',
+      diagnosticCode: 'NO_SIGNING_COOKIES',
+      message: '未找到 Google 登录 Cookie（SAPISID），请先登录 Gemini 网页版。'
+    }
   }
   let savedAuthUser: string | undefined
   try {
@@ -637,52 +675,98 @@ export async function probeGeminiWebSession(
           await setGeminiWebAuthUser(accountId, authUser)
         } catch {
           await logProbeDiagnostic('network', { errorCode: 'AUTH_USER_SAVE_FAILED', authUser, attemptedAuthUsers })
-          return { signedIn: false, reason: 'network', message: '无法保存 Gemini 网页版的 Google 账号索引。请重试。' }
+          return {
+            signedIn: false,
+            reason: 'network',
+            gatewayState: 'error',
+            connectorState: 'error',
+            diagnosticCode: 'AUTH_USER_SAVE_FAILED',
+            message: '无法保存 Gemini 网页版的 Google 账号索引。请重试。'
+          }
         }
       }
       knownAccounts.add(accountId)
       await logProbeDiagnostic('ok', { httpStatus: 200, authUser, attemptedAuthUsers })
-      return { signedIn: true, profile: bootstrap.profile, bootstrap }
+      return {
+        signedIn: true,
+        profile: bootstrap.profile,
+        bootstrap,
+        gatewayState: 'ready',
+        connectorState: 'ready',
+        diagnosticCode: 'OK',
+        httpStatus: 200
+      }
     } catch (error) {
       // 404 on /u/N/app means that secondary Google account slot does not exist; keep probing.
       if (error instanceof GeminiWebRpcError && (error.status === 401 || error.status === 403 || error.status === 404)) {
         lastError = error
         invalidateGeminiWebBootstrap(accountId)
+        if (error.code === 'COOKIE_MISMATCH') {
+          break
+        }
         continue
       }
       if (error instanceof GeminiWebRpcError && error.status === 429) {
         const captcha = error.code === 'CAPTCHA_BLOCKED'
+        const diagnosticCode = captcha ? 'CAPTCHA_BLOCKED' : 'RATE_LIMITED'
         await logProbeDiagnostic(captcha ? 'captcha-blocked' : 'rate-limited', {
           httpStatus: 429,
-          errorCode: error.code,
+          errorCode: diagnosticCode,
+          redirectKind: error.redirectKind,
           authUser,
           attemptedAuthUsers
         })
         return {
           signedIn: false,
           reason: 'rate-limited',
+          gatewayState: 'error',
+          connectorState: 'error',
+          diagnosticCode,
+          httpStatus: 429,
+          redirectKind: error.redirectKind,
           message: captcha
             ? 'Google 触发了人机验证或安全拦截（/sorry）。请检查账号代理 IP 是否被限流，或稍后再试。'
             : 'Gemini 网页版请求过于频繁（HTTP 429），请稍后再试。'
         }
       }
+      const errCode = error instanceof GeminiWebRpcError && error.code
+        ? error.code
+        : 'FETCH_FAILED'
+      const httpStatus = error instanceof GeminiWebRpcError ? error.status : undefined
       await logProbeDiagnostic('network', {
-        httpStatus: error instanceof GeminiWebRpcError ? error.status : undefined,
-        errorCode: error instanceof GeminiWebRpcError ? error.code : 'FETCH_FAILED',
+        httpStatus,
+        errorCode: errCode,
         authUser,
         attemptedAuthUsers
       })
-      return { signedIn: false, reason: 'network', message: '无法连接 Gemini 网页版验证 Google 会话。请检查网络或账号代理后重试。' }
+      const networkMessage = errCode === 'TIMEOUT'
+        ? '连接 Gemini 网页版验证 Google 会话超时。请检查网络或账号代理后重试。'
+        : errCode === 'PROXY_ERROR'
+          ? 'Gemini 网页版账号代理连接异常。请检查代理配置后重试。'
+          : '无法连接 Gemini 网页版验证 Google 会话。请检查网络或账号代理后重试。'
+      return {
+        signedIn: false,
+        reason: 'network',
+        gatewayState: 'error',
+        connectorState: 'error',
+        diagnosticCode: errCode,
+        httpStatus,
+        message: networkMessage
+      }
     }
   }
 
   const status = lastError?.status === 403 ? 403 : 401
+  let diagnosticCode = lastError?.code || (status === 403 ? 'FORBIDDEN' : 'UNAUTHORIZED')
   let message = `Gemini 网页版拒绝验证 Google 会话（HTTP ${status}）。`
   if (lastError?.code === 'COOKIE_MISMATCH') {
+    diagnosticCode = 'COOKIE_MISMATCH'
     message += ' Google 提示 Cookie 域名不匹配（CookieMismatch）：请在已登录的 gemini.google.com/app 页面打开开发者工具 Network 面板，复制发往 gemini.google.com 请求的完整 Cookie 标头或「Copy as cURL」。'
   } else if (status === 401 && hasSigning && !hasSession) {
+    diagnosticCode = 'MISSING_SESSION_COOKIE'
     message += ' 当前缺少 SID / __Secure-1PSID 会话 Cookie：如果使用粘贴导入，请在浏览器开发者工具 Network 面板复制请求的 Cookie 标头或「Copy as cURL」（不要只复制 document.cookie）。'
   } else if (status === 401 && !cookiePresence.hasOsidCookie && !cookiePresence.hasAccountsCookie) {
+    diagnosticCode = 'MISSING_OSID_COOKIE'
     message += ' 当前缺少 gemini.google.com 的 OSID 会话 Cookie：请确认从 gemini.google.com/app 的请求复制完整 Cookie（不要只复制 google.com 域）。若从 Chrome 复制后很快失效，可在无痕窗口登录并复制后立即关闭该无痕窗口。'
   }
   await logProbeDiagnostic(
@@ -691,12 +775,21 @@ export async function probeGeminiWebSession(
         : status === 403 ? 'forbidden' : 'unauthorized',
     {
       httpStatus: status,
-      errorCode: lastError?.code,
+      errorCode: diagnosticCode,
       redirectKind: lastError?.redirectKind,
       attemptedAuthUsers
     }
   )
-  return { signedIn: false, reason: 'unauthorized', message }
+  return {
+    signedIn: false,
+    reason: 'unauthorized',
+    gatewayState: 'awaiting_auth',
+    connectorState: 'auth_expired',
+    diagnosticCode,
+    httpStatus: status,
+    redirectKind: lastError?.redirectKind,
+    message
+  }
 }
 
 export async function fetchGeminiWebProfile(accountId: string): Promise<GeminiWebUserProfile | null> {

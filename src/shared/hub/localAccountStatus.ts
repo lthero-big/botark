@@ -92,6 +92,9 @@ const AUTH_MISSING_RE =
 const NO_AGENT_RE =
   /暂无可用\s*agent|no available agent|remote agents are not available/i
 
+const NETWORK_OR_RATE_LIMIT_RE =
+  /无法连接|人机验证|安全拦截|请求过于频繁|HTTP\s*429\b|\b429\b|captcha|rate[- ]limit|无法读取.*会话分区/i
+
 export function isWaitingGatewayDetail(detail?: string | null): boolean {
   if (!detail) return false
   return WAITING_GATEWAY_RE.test(detail)
@@ -184,7 +187,14 @@ export function classifyGatewayFailure(input: {
     }
   }
 
-  if (input.status === 'error' || code === 'handshake_failed' || code === 'http' || code === 'closed' || code === 'reset') {
+  if (
+    input.status === 'error' ||
+    code === 'handshake_failed' ||
+    code === 'http' ||
+    code === 'closed' ||
+    code === 'reset' ||
+    NETWORK_OR_RATE_LIMIT_RE.test(detail)
+  ) {
     return {
       kind: 'network',
       gatewayState: 'error',
@@ -450,6 +460,9 @@ export function resolveLocalAccountStatus(input: LocalAccountStatusInput): Local
       } else if (classified.gatewayState === 'awaiting_auth') {
         gatewayState = 'awaiting_auth'
         authExpired = classified.authExpired
+        failureKind = classified.kind
+      } else if (classified.gatewayState === 'error') {
+        gatewayState = 'error'
         failureKind = classified.kind
       } else {
         gatewayState = 'offline'

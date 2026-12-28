@@ -24,10 +24,29 @@ pub const VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS: &[&str] = &[
 ];
 
 /// Providers with a server-verified isolated remote Local Relay execution channel for autonomous
-/// background collaboration / delegation / hybrid group relay (`RHEA-760`).
-/// Kept strictly decoupled from `VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS` so enabling Direct DM
-/// never widens `acceptsDelegation` or autonomous background collaboration permissions.
-pub const VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS: &[&str] = &["gemini-web"];
+/// background collaboration / delegation / hybrid group relay (`RHEA-760` / `RHEA-789`).
+///
+/// Audited isolated-session providers:
+/// - `gemini-web`: isolated `AbortController` + 5-tuple `RelaySessionStore` + `includesFullHistory=false`.
+/// - `grok`: `StartFreshGrokBotConversation` + `suppressBroadcast: true` + `InterruptGrokBotAgentRun`
+///   + 5-tuple `RelaySessionStore` (blocks `grok-default:*` and foreign sessions) + `includesFullHistory=false`.
+/// - `meta-muse`: native Noise gateway `session.start` + `strictSessionIsolation: true` + `chat.cancel`
+///   + `egress.approvals` + 5-tuple `RelaySessionStore` + `includesFullHistory=false`.
+///
+/// Strictly excluded (fail-closed `catalog_only_manual_bridge`):
+/// - `dot` (Calpico single `messagingRoomId` -> `TARGET_NO_ISOLATED_SESSION`; future `dot` `native`
+///   `thread/start` requires runtime-mode verification, explicit user opt-in, and L3 live verification).
+/// - `cue`, `today`, `orca`, `ds-bot` (`TARGET_NO_ISOLATED_SESSION`).
+/// - `hark`, `antigravity` (`CAPABILITY_RESTRICTED_MANUAL_BRIDGE`).
+///
+/// Direct DM and Auto-Collab remain strictly orthogonal per bot: enabling Direct DM (`directDmBotKeys`)
+/// NEVER grants Auto-Collab unless BOTH `bot.accepts_delegation == true` AND `node.exposed_bot_keys`
+/// explicitly authorize that route key.
+pub const VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS: &[&str] = &[
+    "gemini-web",
+    "grok",
+    "meta-muse",
+];
 
 /// Backwards-compatible alias for autonomous background collaboration Local Relay verification.
 pub const VERIFIED_LOCAL_RELAY_PROVIDERS: &[&str] = VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS;
@@ -820,6 +839,31 @@ pub fn resolve_hub_bot_availability(
                 "此本地 Bot 仅支持跨端查看目录与在线状态，不支持远程自动派发或 Local Relay 认领。"
                     .to_string(),
             );
+        } else if exec_cap == "remote_isolated_relay" && !bot.accepts_delegation {
+            // Orthogonal per-bot opt-in gate (`RHEA-789`): Direct DM stays independently available
+            // when `direct_dm_available == true`, while auto-collab stays strictly disabled!
+            res.is_available = false;
+            res.is_healthy_normal = false;
+            res.state = if res.direct_dm_available {
+                "direct_dm_only".to_string()
+            } else {
+                "waiting_local_node".to_string()
+            };
+            res.label = if res.direct_dm_available {
+                "仅支持本人直聊（未开启自动协作）".to_string()
+            } else {
+                "未开启自动协作权限".to_string()
+            };
+            res.compact_label = if res.direct_dm_available {
+                "仅直聊".to_string()
+            } else {
+                "未开协作".to_string()
+            };
+            res.detail = "该本地 Bot 当前未开启自动协作权限（acceptsDelegation=false），仅允许授权范围内的本人直聊或目录查看。".to_string();
+            res.error_code = Some("DELEGATION_DISABLED".to_string());
+            res.recovery_action = "none".to_string();
+            res.recovery_label = None;
+            res.recovery_hint = None;
         } else if exec_cap == "remote_isolated_relay" && res.is_available {
             // Strict 5-condition gate: MUST be in `node.exposed_bot_keys` and `connector_state == "ready"`!
             let exposed_on_online_node = relay_node.is_some();
@@ -857,7 +901,7 @@ pub fn resolve_hub_bot_availability(
         res.direct_dm_available = res.is_available;
         res.direct_dm_state = res.state.clone();
     }
-    res.auto_collab_available = res.is_available;
+    res.auto_collab_available = res.is_available && bot.accepts_delegation;
 
     res
 }

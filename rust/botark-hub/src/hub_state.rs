@@ -12602,17 +12602,10 @@ impl HubEngine {
             return bot.online_status.clone();
         }
         let now = now_ms();
-        let exec_cap = crate::availability::resolve_execution_capability(
-            &bot.provider_id,
-            Some(&bot.locality),
-            false,
-        );
         let conn_state = crate::availability::effective_connector_state_for_bot(bot);
-        let node = if exec_cap == "remote_isolated_relay" {
-            Self::find_matching_node_for_bot_locked(inner, tenant_id, bot)
-        } else {
-            Self::find_catalog_node_for_bot_locked(inner, tenant_id, bot)
-        };
+        let node = Self::find_matching_node_for_bot_locked(inner, tenant_id, bot)
+            .or_else(|| Self::find_matching_node_for_direct_dm_bot_locked(inner, tenant_id, bot))
+            .or_else(|| Self::find_catalog_node_for_bot_locked(inner, tenant_id, bot));
         match node {
             None => "offline".to_string(),
             Some(n) if n.status == "offline" => "offline".to_string(),
