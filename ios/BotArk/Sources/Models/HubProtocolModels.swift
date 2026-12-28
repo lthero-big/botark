@@ -1113,6 +1113,8 @@ public enum HubClientError: Error, LocalizedError, Equatable, Sendable {
     case clockSkewExceeded(offsetMs: Int64)
     case invalidPairing
     case unauthorized
+    case replayDetected(message: String?)
+    case tokenExpired(message: String?)
     case deviceRevoked(code: String)
     case membershipRevoked(conversationId: String?)
     case policyConfirmationMismatch(reason: String)
@@ -1157,6 +1159,16 @@ public enum HubClientError: Error, LocalizedError, Equatable, Sendable {
             return "Pairing ticket is invalid, expired, or already used"
         case .unauthorized:
             return "Hub authentication failed"
+        case .replayDetected(let message):
+            let detail = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return detail.isEmpty
+                ? "请求时间窗口校验未通过（REPLAY_DETECTED），请校准设备时钟后重试"
+                : "请求时间窗口校验未通过（REPLAY_DETECTED）：\(detail)"
+        case .tokenExpired(let message):
+            let detail = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return detail.isEmpty
+                ? "当前会话令牌已过期（TOKEN_EXPIRED），请重新登录后重试"
+                : "当前会话令牌已过期（TOKEN_EXPIRED）：\(detail)"
         case .deviceRevoked(let code):
             return "Device session revoked (\(code))"
         case .membershipRevoked(let conversationId):

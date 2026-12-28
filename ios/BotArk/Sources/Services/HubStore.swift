@@ -48,6 +48,7 @@ public final class HubStore {
     public private(set) var notificationAuthStatus: HubNotificationAuthorizationStatus = .notDetermined
     public private(set) var lastNotificationDeliveryResult: HubNotificationDeliveryResult?
     public private(set) var discoveredServer: HubDiscoveredServer?
+    public private(set) var invitePreview: HubInvitePreview?
     public private(set) var authRestriction: HubAuthErrorDescriptor?
     public private(set) var pendingPermalinkTarget: HubMessagePermalinkTarget?
     public private(set) var lastDeepLinkNotice: String?
@@ -145,6 +146,10 @@ public final class HubStore {
         return activeDomain?.accountAuthState ?? .unauthenticated
     }
 
+    public func clearInvitePreview() {
+        invitePreview = nil
+    }
+
     /// Discovers Hub capabilities (`/health` + `/auth/methods`) for the auto-discover login flow.
     @discardableResult
     public func discoverServer(
@@ -154,6 +159,7 @@ public final class HubStore {
         isBusy = true
         lastError = nil
         authRestriction = nil
+        invitePreview = nil
         defer { isBusy = false }
         do {
             let discovered = try await HubApiClient.discoverServer(
@@ -164,6 +170,39 @@ public final class HubStore {
             )
             discoveredServer = discovered
             return discovered
+        } catch let error as HubClientError {
+            if case .authRestricted(let descriptor) = error {
+                authRestriction = descriptor
+            }
+            lastError = error.localizedDescription
+            return nil
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Previews and validates an admin invite token (`GET /api/hub/v1/auth/invites/:token`)
+    /// so invalid/expired/exhausted/revoked/rate-limited invites surface in-app banners directly.
+    @discardableResult
+    public func previewInvite(
+        discovered: HubDiscoveredServer,
+        inviteToken: String
+    ) async -> HubInvitePreview? {
+        isBusy = true
+        lastError = nil
+        authRestriction = nil
+        invitePreview = nil
+        defer { isBusy = false }
+        do {
+            let preview = try await HubApiClient.previewInvite(
+                discovered: discovered,
+                inviteToken: inviteToken,
+                session: session,
+                nowMs: nowMs
+            )
+            invitePreview = preview
+            return preview
         } catch let error as HubClientError {
             if case .authRestricted(let descriptor) = error {
                 authRestriction = descriptor
@@ -261,7 +300,8 @@ public final class HubStore {
                 deviceName: deviceName,
                 includeAttachmentRead: includeAttachmentRead,
                 store: domainStore,
-                session: session
+                session: session,
+                nowMs: nowMs
             )
             if let grant = reg.grant, let profile = reg.profile {
                 apiClients.removeValue(forKey: profile.domainKey)
@@ -337,10 +377,26 @@ public final class HubStore {
         authRestriction = nil
         defer { isBusy = false }
         do {
+            let cleanInvite = inviteToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let cleanInvite, !cleanInvite.isEmpty {
+                invitePreview = nil
+                let preview = try await HubApiClient.previewInvite(
+                    discovered: discovered,
+                    inviteToken: cleanInvite,
+                    session: session,
+                    nowMs: nowMs
+                )
+                invitePreview = preview
+                guard preview.valid else {
+                    throw HubClientError.authRestricted(
+                        HubAuthErrorDescriptor.describe(rawCode: "INVITE_INVALID")
+                    )
+                }
+            }
             let verification = try await oauthCoordinator.runAuthorizationSession(
                 discovered: discovered,
                 provider: provider,
-                inviteToken: inviteToken
+                inviteToken: cleanInvite
             )
             let result = try await HubApiClient.exchangeOAuthCode(
                 verification: verification,

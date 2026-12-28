@@ -1186,4 +1186,934 @@ final class HubAuthAndOAuthTests: XCTestCase {
         XCTAssertFalse(hubStore.isActiveDomainLockedForPasswordChange)
         XCTAssertNil(hubStore.authRestriction)
     }
+
+    // MARK: - 10. Regression (RHEA-772 Blocker #1): Advancing Clock + Real 900_000ms TTL Across Login, Invite Register & OAuth
+
+    @MainActor
+    func testAdvancingClockReal900sTtlLoginRegisterAndOAuthInteractive() async throws {
+        let host = "auth-clock-772.example.test"
+        defer { HubAuthMockURLProtocol.unregister(host: host) }
+
+        let clientClock = AuthLockedBox<Int64>(1_760_000_000_000)
+        let serverClockOffsetMs: Int64 = 12_500 // Server is 12.5s ahead of client
+        let replayWindowMs: Int64 = HubProtocolConstants.maxClockSkewMs // 60_000ms
+        let realRustAccessTtlMs: Int64 = HubProtocolConstants.maxAccessTokenTtlMs // 900_000ms
+        let seenHeaders = AuthLockedBox<[(String, Int64, Int64)]>([]) // (path, headerTs, serverNowAtArrival)
+
+        let liveServerNow: @Sendable () -> Int64 = {
+            clientClock.withLock { $0 } + serverClockOffsetMs
+        }
+
+        HubAuthMockURLProtocol.register(host: host) { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/health") {
+                clientClock.withLock { $0 += 20 }
+                let sNow = liveServerNow()
+                clientClock.withLock { $0 += 20 }
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "runtime": "rust",
+                    "hubId": "hub-clock-772",
+                    "hubVersion": "0.27.1",
+                    "protocolVersion": HubProtocolConstants.protocolVersion,
+                    "minClientVersion": "0.27.0",
+                    "capabilities": [],
+                    "wsPath": "/api/hub/v1/ws",
+                    "serverTimeMs": sNow,
+                    "auth": [
+                        "selfRegistrationEnabled": false,
+                        "registrationPolicy": "invite_only",
+                        "oauthProviders": ["google"]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/auth/methods") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "selfRegistrationEnabled": false,
+                    "registrationPolicy": "invite_only",
+                    "oauthProviders": ["google"]
+                ])
+            }
+
+            // Enforce Rust Hub ±60s replay window on mutating auth endpoints.
+            let rawTs = request.value(forHTTPHeaderField: "X-Hub-Timestamp")
+            let headerTs = rawTs.flatMap(Int64.init)
+            let arrivalServerNow = liveServerNow()
+            guard let headerTs, abs(arrivalServerNow - headerTs) <= replayWindowMs else {
+                return try authMockJSON(url: request.url!, status: 401, body: [
+                    "ok": false,
+                    "code": "REPLAY_DETECTED",
+                    "message": "Timestamp outside replay window"
+                ])
+            }
+            seenHeaders.withLock { $0.append((path, headerTs, arrivalServerNow)) }
+
+            if path.hasSuffix("/auth/login") {
+                clientClock.withLock { $0 += 120 }
+                let mintServerNow = liveServerNow()
+                clientClock.withLock { $0 += 130 } // Total +250ms RTT
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "hubId": "hub-clock-772",
+                    "accessToken": "clock-login-access",
+                    "refreshToken": "clock-login-refresh",
+                    "user": [
+                        "userId": "usr_clock_1",
+                        "username": "clock_user",
+                        "email": "clock@example.test",
+                        "displayName": "Clock User",
+                        "tenantId": "tenant_a",
+                        "accountId": "acct_clock_1",
+                        "role": "member",
+                        "status": "active",
+                        "mustChangePassword": false
+                    ],
+                    "device": [
+                        "deviceId": "dev_clock_1",
+                        "accountId": "acct_clock_1",
+                        "deviceKeyFingerprint": "fp_clock_1",
+                        "createdAtMs": mintServerNow,
+                        "accessExpiresAtMs": mintServerNow + realRustAccessTtlMs,
+                        "scopes": ["sync:read", "sync:write", "device:manage"]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/auth/register") {
+                clientClock.withLock { $0 += 200 }
+                let mintServerNow = liveServerNow()
+                clientClock.withLock { $0 += 300 } // Total +500ms RTT
+                return try authMockJSON(url: request.url!, status: 201, body: [
+                    "ok": true,
+                    "hubId": "hub-clock-772",
+                    "accessToken": "clock-reg-access",
+                    "refreshToken": "clock-reg-refresh",
+                    "user": [
+                        "userId": "usr_clock_reg",
+                        "username": "clock_reg",
+                        "email": "clock.reg@example.test",
+                        "displayName": "Clock Reg",
+                        "tenantId": "tenant_a",
+                        "accountId": "acct_clock_reg",
+                        "role": "member",
+                        "status": "active",
+                        "mustChangePassword": false
+                    ],
+                    "device": [
+                        "deviceId": "dev_clock_reg",
+                        "accountId": "acct_clock_reg",
+                        "deviceKeyFingerprint": "fp_clock_reg",
+                        "createdAtMs": mintServerNow,
+                        "accessExpiresAtMs": mintServerNow + realRustAccessTtlMs,
+                        "scopes": ["sync:read", "sync:write", "device:manage"]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/auth/oauth/exchange") {
+                clientClock.withLock { $0 += 30 }
+                let mintServerNow = liveServerNow()
+                clientClock.withLock { $0 += 50 } // Total +80ms RTT
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "hubId": "hub-clock-772",
+                    "accessToken": "clock-oauth-access",
+                    "refreshToken": "clock-oauth-refresh",
+                    "user": [
+                        "userId": "usr_clock_oauth",
+                        "username": "clock_oauth",
+                        "email": "clock.oauth@example.test",
+                        "emailVerified": true,
+                        "displayName": "Clock OAuth",
+                        "tenantId": "tenant_a",
+                        "accountId": "acct_clock_oauth",
+                        "role": "member",
+                        "status": "active",
+                        "mustChangePassword": false
+                    ],
+                    "device": [
+                        "deviceId": "dev_clock_oauth",
+                        "accountId": "acct_clock_oauth",
+                        "deviceKeyFingerprint": "fp_clock_oauth",
+                        "createdAtMs": mintServerNow,
+                        "accessExpiresAtMs": mintServerNow + realRustAccessTtlMs,
+                        "scopes": ["sync:read", "sync:write", "device:manage"]
+                    ]
+                ])
+            }
+            return try authMockJSON(url: request.url!, status: 404, body: ["ok": false])
+        }
+
+        let secretStore = InMemoryHubSecretStore()
+        let domainStore = HubDomainStore(backend: secretStore)
+        let clockFn: @Sendable () -> Int64 = { clientClock.withLock { $0 } }
+
+        let discovered = try await HubApiClient.discoverServer(
+            endpointUrl: "https://\(host)",
+            session: makeMockSession(),
+            nowMs: clockFn
+        )
+        XCTAssertTrue(abs(discovered.clockOffsetMs - serverClockOffsetMs) <= 100)
+
+        // 10a. Wait 80s (>60s replay window) then login with real 900_000ms TTL + 250ms RTT.
+        clientClock.withLock { $0 += 80_000 }
+        let loginRes = try await HubApiClient.loginWithPassword(
+            discovered: discovered,
+            identifier: "clock@example.test",
+            password: "SyntheticPassword!2026",
+            store: domainStore,
+            session: makeMockSession(),
+            nowMs: clockFn
+        )
+        XCTAssertEqual(loginRes.grant.accessToken, "clock-login-access")
+
+        // 10b. Wait 90s then invite-register with direct session issuance (real 900_000ms TTL + 500ms RTT).
+        clientClock.withLock { $0 += 90_000 }
+        let regRes = try await HubApiClient.registerWithInvite(
+            discovered: discovered,
+            inviteToken: "hubinv_clock_valid",
+            email: "clock.reg@example.test",
+            username: "clock_reg",
+            password: "SyntheticPassword!2026",
+            store: domainStore,
+            session: makeMockSession(),
+            nowMs: clockFn
+        )
+        XCTAssertEqual(regRes.grant?.accessToken, "clock-reg-access")
+
+        // 10c. PKCE OAuth: persist clockOffsetMs in Keychain, wait 75s in browser, then exchange with 900_000ms TTL + 80ms RTT.
+        let oauthStarter = MockWebAuthSessionStarter { startURL, _ in
+            clientClock.withLock { $0 += 75_000 }
+            let comps = URLComponents(url: startURL, resolvingAgainstBaseURL: false)
+            let state = comps?.queryItems?.first(where: { $0.name == "appState" })?.value ?? ""
+            return URL(string: "botark://auth/callback?exchange_code=exch_clock_01&state=\(state)&provider=google")!
+        }
+        let coordinator = HubOAuthCoordinator(
+            secretStore: secretStore,
+            sessionStarter: oauthStarter,
+            nowMs: clockFn
+        )
+        let verification = try await coordinator.runAuthorizationSession(
+            discovered: discovered,
+            provider: .google
+        )
+        XCTAssertEqual(verification.pendingSession.clockOffsetMs, discovered.clockOffsetMs)
+
+        let oauthLogin = try await HubApiClient.exchangeOAuthCode(
+            verification: verification,
+            serverInfo: discovered.serverInfo,
+            store: domainStore,
+            session: makeMockSession(),
+            nowMs: clockFn
+        )
+        XCTAssertEqual(oauthLogin.grant.accessToken, "clock-oauth-access")
+
+        // Every auth POST carried a calibrated X-Hub-Timestamp strictly inside ±60s of live server time.
+        let headers = seenHeaders.withLock { $0 }
+        XCTAssertEqual(headers.count, 3)
+        for (path, headerTs, arrivalServerNow) in headers {
+            XCTAssertLessThanOrEqual(
+                abs(arrivalServerNow - headerTs),
+                replayWindowMs,
+                "X-Hub-Timestamp on \(path) must stay within ±60s of live server time"
+            )
+        }
+    }
+
+    // MARK: - 11. Regression (RHEA-772 Blocker #1 Cold-Start onOpenURL): Probes /health When Pending Offset Missing
+
+    @MainActor
+    func testColdStartOAuthOnOpenURLProbesHealthWhenClockOffsetMissingAndAcceptsReal900sTtl() async throws {
+        let host = "auth-coldstart-772.example.test"
+        defer { HubAuthMockURLProtocol.unregister(host: host) }
+
+        let clientClock = AuthLockedBox<Int64>(1_760_100_000_000)
+        let serverClockOffsetMs: Int64 = -42_000 // Server is 42s behind client
+        let realRustAccessTtlMs: Int64 = HubProtocolConstants.maxAccessTokenTtlMs // 900_000ms
+        let healthCallCount = AuthLockedBox(0)
+        let exchangeHeaderDiffMs = AuthLockedBox<Int64?>(nil)
+
+        let liveServerNow: @Sendable () -> Int64 = {
+            clientClock.withLock { $0 } + serverClockOffsetMs
+        }
+
+        HubAuthMockURLProtocol.register(host: host) { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/health") {
+                healthCallCount.withLock { $0 += 1 }
+                clientClock.withLock { $0 += 25 }
+                let sNow = liveServerNow()
+                clientClock.withLock { $0 += 25 }
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "runtime": "rust",
+                    "hubId": "hub-cold-772",
+                    "hubVersion": "0.27.1",
+                    "protocolVersion": HubProtocolConstants.protocolVersion,
+                    "minClientVersion": "0.27.0",
+                    "capabilities": [],
+                    "wsPath": "/api/hub/v1/ws",
+                    "serverTimeMs": sNow
+                ])
+            }
+            if path.hasSuffix("/auth/oauth/exchange") {
+                let headerTs = request.value(forHTTPHeaderField: "X-Hub-Timestamp").flatMap(Int64.init)
+                let arrivalServerNow = liveServerNow()
+                if let headerTs {
+                    exchangeHeaderDiffMs.withLock { $0 = abs(arrivalServerNow - headerTs) }
+                }
+                guard let headerTs, abs(arrivalServerNow - headerTs) <= HubProtocolConstants.maxClockSkewMs else {
+                    return try authMockJSON(url: request.url!, status: 401, body: [
+                        "ok": false,
+                        "code": "REPLAY_DETECTED",
+                        "message": "Uncalibrated cold-start timestamp"
+                    ])
+                }
+                clientClock.withLock { $0 += 150 }
+                let mintServerNow = liveServerNow()
+                clientClock.withLock { $0 += 150 } // +300ms RTT
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "hubId": "hub-cold-772",
+                    "accessToken": "cold-oauth-access",
+                    "refreshToken": "cold-oauth-refresh",
+                    "user": [
+                        "userId": "usr_cold_1",
+                        "username": "cold_oauth",
+                        "email": "cold@example.test",
+                        "emailVerified": true,
+                        "displayName": "Cold OAuth",
+                        "tenantId": "tenant_a",
+                        "accountId": "acct_cold_1",
+                        "role": "member",
+                        "status": "active",
+                        "mustChangePassword": false
+                    ],
+                    "device": [
+                        "deviceId": "dev_cold_1",
+                        "accountId": "acct_cold_1",
+                        "deviceKeyFingerprint": "fp_cold_1",
+                        "createdAtMs": mintServerNow,
+                        "accessExpiresAtMs": mintServerNow + realRustAccessTtlMs,
+                        "scopes": ["sync:read", "sync:write", "device:manage"]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/conversations/previews") {
+                return try authMockJSON(url: request.url!, body: ["ok": true, "hubId": "hub-cold-772", "previews": []])
+            }
+            if path.hasSuffix("/config/events") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "hubId": "hub-cold-772",
+                    "latestConfigSeq": 0,
+                    "requiresFullRefresh": false,
+                    "hasMore": false,
+                    "events": []
+                ])
+            }
+            return try authMockJSON(url: request.url!, status: 404, body: ["ok": false])
+        }
+
+        // Seed a legacy/cold-start Keychain pending OAuth session that has NO `clockOffsetMs` field.
+        let secretStore = InMemoryHubSecretStore()
+        let verifier = HubOAuthCoordinator.generateRandomBase64URL(byteCount: 48)
+        let challenge = HubOAuthCoordinator.codeChallengeS256(for: verifier)
+        let stateToken = "cold_state_no_offset_772"
+        let createdAt = clientClock.withLock { $0 }
+        let legacyJSON: [String: Any] = [
+            "provider": "google",
+            "endpointUrl": "https://\(host)",
+            "allowLoopbackHttp": false,
+            "hubId": "hub-cold-772",
+            "appState": stateToken,
+            "appCodeVerifier": verifier,
+            "appCodeChallenge": challenge,
+            "createdAtMs": createdAt,
+            "expiresAtMs": createdAt + HubOAuthCoordinator.pendingSessionTTLMs
+        ]
+        // Persist via the exact Keychain storage contract used by HubOAuthCoordinator.
+        let seededServerInfo = HubServerInfo(
+            runtime: "rust",
+            hubId: "hub-cold-772",
+            hubVersion: "0.27.1",
+            buildCommit: nil,
+            builtAt: nil,
+            protocolVersion: HubProtocolConstants.protocolVersion,
+            minClientVersion: "0.27.0",
+            capabilities: [],
+            wsPath: "/api/hub/v1/ws",
+            serverTimeMs: createdAt
+        )
+        let seedCoord = HubOAuthCoordinator(secretStore: secretStore, nowMs: { clientClock.withLock { $0 } })
+        let prepared = try seedCoord.prepareAuthorization(
+            discovered: HubDiscoveredServer(
+                endpointUrl: "https://\(host)",
+                allowLoopbackHttp: false,
+                serverInfo: seededServerInfo,
+                authMethods: HubAuthMethodsInfo(oauthProviders: [.google]),
+                clockOffsetMs: 0
+            ),
+            provider: .google
+        )
+        // Overwrite the stored Keychain entry with a payload omitting `clockOffsetMs` (simulating legacy/missing offset).
+        let indexData = secretStore.loadData(forAccount: HubOAuthCoordinator.activePendingIndexKey)
+        let keys = try JSONDecoder().decode([String].self, from: XCTUnwrap(indexData))
+        let pendingKey = try XCTUnwrap(keys.first)
+        var rewritten = legacyJSON
+        rewritten["appState"] = prepared.pendingSession.appState
+        rewritten["appCodeVerifier"] = prepared.pendingSession.appCodeVerifier
+        rewritten["appCodeChallenge"] = prepared.pendingSession.appCodeChallenge
+        try secretStore.saveData(JSONSerialization.data(withJSONObject: rewritten), forAccount: pendingKey)
+
+        // Advance 85s after start and launch a brand-new HubStore (cold start: discoveredServer == nil).
+        clientClock.withLock { $0 += 85_000 }
+        let hubStore = HubStore(
+            domainStore: HubDomainStore(backend: secretStore),
+            session: makeMockSession(),
+            notificationPoster: NoOpHubNotificationPoster(),
+            oauthSecretStore: secretStore,
+            nowMs: { clientClock.withLock { $0 } }
+        )
+        XCTAssertNil(hubStore.discoveredServer)
+
+        let callbackURL = URL(
+            string: "botark://auth/callback?exchange_code=exch_cold_01&state=\(prepared.pendingSession.appState)&provider=google"
+        )!
+        let handled = await hubStore.handleRoutedDeepLink(BotArkDeepLinkRouter.route(url: callbackURL))
+        XCTAssertTrue(handled, "Cold-start onOpenURL should calibrate via /health and succeed with real 900_000ms TTL")
+        XCTAssertGreaterThanOrEqual(healthCallCount.withLock { $0 }, 1, "Must probe /api/hub/v1/health when clockOffsetMs is missing")
+        let diff = try XCTUnwrap(exchangeHeaderDiffMs.withLock { $0 })
+        XCTAssertLessThanOrEqual(diff, 250, "Calibrated X-Hub-Timestamp must match server clock tightly")
+        XCTAssertEqual(hubStore.activeDomain?.grant?.accessToken, "cold-oauth-access")
+    }
+
+    // MARK: - 12. Regression (RHEA-772 Blocker #2 & WS #5): force_logout, Race Frame Without terminateStreams, account_isolated
+
+    @MainActor
+    func testWebSocketRevocationForceLogoutRaceFrameAndAccountIsolatedScope() async throws {
+        let now: Int64 = 1_760_000_000_000
+
+        // 12a. Frame parser & close-code classification parity with Rust Hub & Electron PR #85.
+        for reason in ["force_logout", "token_revoked", "account_pending", "device_revoked", "credential_revoked"] {
+            let frameWithFlag = #"{"type":"session.revoked","hubId":"hub-a","terminateStreams":true,"reason":"\#(reason)"}"#
+            XCTAssertEqual(
+                HubWsFrameParser.parse(
+                    text: frameWithFlag,
+                    expectedHubId: "hub-a",
+                    expectedAccountId: "acct-a",
+                    expectedDeviceId: "dev-a",
+                    subscribedConversationId: "conv-a1"
+                ),
+                .deviceRevoked(reason: reason)
+            )
+            XCTAssertEqual(
+                HubWsFrameParser.classifyCloseCode(4401, reason: reason),
+                .deviceRevoked(reason: reason)
+            )
+        }
+
+        // Race-condition frame from rust/botark-hub/src/hub_state.rs:4656 omits `terminateStreams`.
+        let raceDeviceRevokedFrame = #"{"type":"session.revoked","reason":"device_revoked"}"#
+        XCTAssertEqual(
+            HubWsFrameParser.parse(
+                text: raceDeviceRevokedFrame,
+                expectedHubId: "hub-a",
+                expectedAccountId: "acct-a",
+                expectedDeviceId: "dev-a",
+                subscribedConversationId: "conv-a1"
+            ),
+            .deviceRevoked(reason: "device_revoked")
+        )
+
+        // Explicit `terminateStreams: false` is still rejected.
+        let explicitFalseFrame = #"{"type":"session.revoked","terminateStreams":false,"reason":"device_revoked"}"#
+        XCTAssertEqual(
+            HubWsFrameParser.parse(
+                text: explicitFalseFrame,
+                expectedHubId: "hub-a",
+                expectedAccountId: "acct-a",
+                expectedDeviceId: "dev-a",
+                subscribedConversationId: "conv-a1"
+            ),
+            .disconnected(reason: "invalid_revocation_frame")
+        )
+
+        // Room/isolation revocations map strictly to `.membershipRevoked`.
+        for roomReason in ["membership_revoked", "room_membership_revoked", "account_isolated"] {
+            let roomFrame = #"{"type":"session.revoked","hubId":"hub-a","terminateStreams":true,"reason":"\#(roomReason)","conversationId":"conv-a1"}"#
+            XCTAssertEqual(
+                HubWsFrameParser.parse(
+                    text: roomFrame,
+                    expectedHubId: "hub-a",
+                    expectedAccountId: "acct-a",
+                    expectedDeviceId: "dev-a",
+                    subscribedConversationId: "conv-a1"
+                ),
+                .membershipRevoked(reason: roomReason)
+            )
+            XCTAssertEqual(
+                HubWsFrameParser.classifyCloseCode(4403, reason: roomReason),
+                .membershipRevoked(reason: roomReason)
+            )
+        }
+
+        // 12b. Single-room isolation: `account_isolated` + `4403` clears ONLY `conv-a1`, preserving Keychain grant, `conv-a2`, and Domain B.
+        let secretStore = InMemoryHubSecretStore()
+        let domainStore = HubDomainStore(backend: secretStore)
+        let profileA = HubProfile(hubId: "hub-a", accountId: "acct-a", displayName: "Hub A", endpointUrl: "https://hub-a-ws.example.test")
+        let profileB = HubProfile(hubId: "hub-b", accountId: "acct-b", displayName: "Hub B", endpointUrl: "https://hub-b-ws.example.test")
+        let grantA = HubGrant(deviceId: "dev-a", fingerprint: "fp-a", accessToken: "tok-a", refreshToken: "ref-a", accessExpiresAtMs: now + 900_000, grantedScopes: ["sync:read", "sync:write"])
+        let grantB = HubGrant(deviceId: "dev-b", fingerprint: "fp-b", accessToken: "tok-b", refreshToken: "ref-b", accessExpiresAtMs: now + 900_000, grantedScopes: ["sync:read", "sync:write"])
+
+        func seedBothDomains() throws {
+            try domainStore.saveDomain(HubDomainState(
+                profile: profileA,
+                grant: grantA,
+                queue: [
+                    HubPendingMessage(conversationId: "conv-a1", text: "queued a1"),
+                    HubPendingMessage(conversationId: "conv-a2", text: "queued a2")
+                ],
+                previews: [
+                    HubConversationPreview(conversationId: "conv-a1", title: "Shared Room"),
+                    HubConversationPreview(conversationId: "conv-a2", title: "Private Room")
+                ],
+                snapshots: [
+                    "conv-a1": HubConversationSnapshot(conversationId: "conv-a1", messages: [], cachedAtMs: now),
+                    "conv-a2": HubConversationSnapshot(conversationId: "conv-a2", messages: [], cachedAtMs: now)
+                ]
+            ))
+            try domainStore.saveDomain(HubDomainState(
+                profile: profileB,
+                grant: grantB,
+                queue: [HubPendingMessage(conversationId: "conv-b1", text: "queued b1")],
+                previews: [HubConversationPreview(conversationId: "conv-b1", title: "Hub B Room")],
+                snapshots: [
+                    "conv-b1": HubConversationSnapshot(conversationId: "conv-b1", messages: [], cachedAtMs: now)
+                ]
+            ))
+            domainStore.setActiveDomainKey(profileA.domainKey)
+        }
+
+        try seedBothDomains()
+        let hubStore = HubStore(
+            domainStore: domainStore,
+            session: makeMockSession(),
+            notificationPoster: NoOpHubNotificationPoster(),
+            oauthSecretStore: secretStore,
+            nowMs: { now }
+        )
+
+        let isolatedSignal = HubWsFrameParser.classifyCloseCode(4403, reason: "account_isolated")
+        await hubStore.handleStreamSignal(isolatedSignal, for: profileA, conversationId: "conv-a1")
+
+        let afterIsoA = domainStore.loadDomain(hubId: "hub-a", accountId: "acct-a")
+        XCTAssertEqual(afterIsoA?.grant?.accessToken, "tok-a", "account_isolated MUST preserve Keychain grant")
+        XCTAssertNil(afterIsoA?.snapshots["conv-a1"], "Revoked room snapshot must be cleared")
+        XCTAssertNotNil(afterIsoA?.snapshots["conv-a2"], "Other room snapshot in same domain must be preserved")
+        XCTAssertEqual(afterIsoA?.previews.map(\.conversationId), ["conv-a2"])
+        XCTAssertEqual(afterIsoA?.queue.map(\.conversationId), ["conv-a2"])
+        XCTAssertEqual(domainStore.loadDomain(hubId: "hub-b", accountId: "acct-b")?.grant?.accessToken, "tok-b")
+
+        // 12c. `force_logout` wipes ONLY Domain A (Keychain + snapshots + queue) and preserves Domain B.
+        try seedBothDomains()
+        let forceLogoutStore = HubStore(
+            domainStore: domainStore,
+            session: makeMockSession(),
+            notificationPoster: NoOpHubNotificationPoster(),
+            oauthSecretStore: secretStore,
+            nowMs: { now }
+        )
+        let forceLogoutSignal = HubWsFrameParser.classifyCloseCode(4401, reason: "force_logout")
+        await forceLogoutStore.handleStreamSignal(forceLogoutSignal, for: profileA, conversationId: "conv-a1")
+
+        let wipedForceA = domainStore.loadDomain(hubId: "hub-a", accountId: "acct-a")
+        XCTAssertNil(wipedForceA?.grant, "force_logout must wipe Domain A Keychain grant")
+        XCTAssertTrue(wipedForceA?.snapshots.isEmpty == true)
+        XCTAssertTrue(wipedForceA?.previews.isEmpty == true)
+        XCTAssertTrue(wipedForceA?.queue.isEmpty == true)
+        XCTAssertEqual(wipedForceA?.authRestriction?.code, .deviceRevoked)
+        XCTAssertEqual(domainStore.loadDomain(hubId: "hub-b", accountId: "acct-b")?.grant?.accessToken, "tok-b")
+
+        // 12d. Race-condition frame without `terminateStreams` wipes ONLY Domain A and preserves Domain B.
+        try seedBothDomains()
+        let raceStore = HubStore(
+            domainStore: domainStore,
+            session: makeMockSession(),
+            notificationPoster: NoOpHubNotificationPoster(),
+            oauthSecretStore: secretStore,
+            nowMs: { now }
+        )
+        let raceSignal = HubWsFrameParser.parse(
+            text: raceDeviceRevokedFrame,
+            expectedHubId: "hub-a",
+            expectedAccountId: "acct-a",
+            expectedDeviceId: "dev-a",
+            subscribedConversationId: "conv-a1"
+        )
+        await raceStore.handleStreamSignal(raceSignal, for: profileA, conversationId: "conv-a1")
+
+        let wipedRaceA = domainStore.loadDomain(hubId: "hub-a", accountId: "acct-a")
+        XCTAssertNil(wipedRaceA?.grant, "Race device_revoked frame without terminateStreams must wipe Domain A")
+        XCTAssertTrue(wipedRaceA?.snapshots.isEmpty == true)
+        XCTAssertTrue(wipedRaceA?.queue.isEmpty == true)
+        XCTAssertEqual(domainStore.loadDomain(hubId: "hub-b", accountId: "acct-b")?.grant?.accessToken, "tok-b")
+    }
+
+    // MARK: - 13. Regression (RHEA-772 Important #3): Invite Preview & Pre-OAuth Validation Gate
+
+    @MainActor
+    func testInvitePreviewAndOAuthPreCheckBlocksInvalidInvitesBeforeBrowserLaunch() async throws {
+        let host = "auth-invite-preview-772.example.test"
+        defer { HubAuthMockURLProtocol.unregister(host: host) }
+
+        let now: Int64 = 1_760_000_000_000
+        let browserLaunchCount = AuthLockedBox(0)
+
+        HubAuthMockURLProtocol.register(host: host) { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/health") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "runtime": "rust",
+                    "hubId": "hub-invprev-772",
+                    "hubVersion": "0.27.1",
+                    "protocolVersion": HubProtocolConstants.protocolVersion,
+                    "minClientVersion": "0.27.0",
+                    "capabilities": [],
+                    "wsPath": "/api/hub/v1/ws",
+                    "serverTimeMs": now,
+                    "auth": [
+                        "selfRegistrationEnabled": false,
+                        "registrationPolicy": "invite_only",
+                        "oauthProviders": ["google"]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/auth/methods") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "selfRegistrationEnabled": false,
+                    "registrationPolicy": "invite_only",
+                    "oauthProviders": ["google"]
+                ])
+            }
+            if path.hasSuffix("/auth/invites/hubinv_valid_01") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "valid": true,
+                    "status": "valid",
+                    "role": "member",
+                    "uses": 1,
+                    "maxUses": 5,
+                    "expiresAtMs": now + 3_600_000,
+                    "oauthProviders": ["google"]
+                ])
+            }
+            if path.hasSuffix("/auth/invites/hubinv_invalid") {
+                return try authMockJSON(url: request.url!, status: 403, body: ["ok": false, "code": "INVITE_INVALID", "message": "Invalid invite"])
+            }
+            if path.hasSuffix("/auth/invites/hubinv_expired") {
+                return try authMockJSON(url: request.url!, status: 403, body: ["ok": false, "code": "INVITE_EXPIRED", "message": "Expired invite"])
+            }
+            if path.hasSuffix("/auth/invites/hubinv_exhausted") {
+                return try authMockJSON(url: request.url!, status: 403, body: ["ok": false, "code": "INVITE_EXHAUSTED", "message": "Exhausted invite"])
+            }
+            if path.hasSuffix("/auth/invites/hubinv_revoked") {
+                return try authMockJSON(url: request.url!, status: 403, body: ["ok": false, "code": "INVITE_REVOKED", "message": "Revoked invite"])
+            }
+            if path.hasSuffix("/auth/invites/hubinv_ratelimited") {
+                return try authMockJSON(url: request.url!, status: 429, body: ["ok": false, "code": "RATE_LIMITED", "message": "Too many requests"])
+            }
+            if path.hasSuffix("/auth/oauth/exchange") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "hubId": "hub-invprev-772",
+                    "accessToken": "invprev-oauth-access",
+                    "refreshToken": "invprev-oauth-refresh",
+                    "user": [
+                        "userId": "usr_invprev_1",
+                        "username": "invprev_user",
+                        "email": "invprev@example.test",
+                        "emailVerified": true,
+                        "displayName": "InvPrev User",
+                        "tenantId": "tenant_a",
+                        "accountId": "acct_invprev_1",
+                        "role": "member",
+                        "status": "active"
+                    ],
+                    "device": [
+                        "deviceId": "dev_invprev_1",
+                        "accountId": "acct_invprev_1",
+                        "deviceKeyFingerprint": "fp_invprev_1",
+                        "createdAtMs": now,
+                        "accessExpiresAtMs": now + 900_000,
+                        "scopes": ["sync:read", "sync:write", "device:manage"]
+                    ]
+                ])
+            }
+            if path.hasSuffix("/conversations/previews") {
+                return try authMockJSON(url: request.url!, body: ["ok": true, "hubId": "hub-invprev-772", "previews": []])
+            }
+            if path.hasSuffix("/config/events") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "hubId": "hub-invprev-772",
+                    "latestConfigSeq": 0,
+                    "requiresFullRefresh": false,
+                    "hasMore": false,
+                    "events": []
+                ])
+            }
+            return try authMockJSON(url: request.url!, status: 404, body: ["ok": false])
+        }
+
+        let secretStore = InMemoryHubSecretStore()
+        let starter = MockWebAuthSessionStarter { startURL, _ in
+            browserLaunchCount.withLock { $0 += 1 }
+            let comps = URLComponents(url: startURL, resolvingAgainstBaseURL: false)
+            let state = comps?.queryItems?.first(where: { $0.name == "appState" })?.value ?? ""
+            return URL(string: "botark://auth/callback?exchange_code=exch_invprev_ok&state=\(state)&provider=google")!
+        }
+        let hubStore = HubStore(
+            domainStore: HubDomainStore(backend: secretStore),
+            session: makeMockSession(),
+            notificationPoster: NoOpHubNotificationPoster(),
+            oauthSessionStarter: starter,
+            oauthSecretStore: secretStore,
+            nowMs: { now }
+        )
+
+        let discoveredOpt = await hubStore.discoverServer(endpointUrl: "https://\(host)")
+        let discovered = try XCTUnwrap(discoveredOpt)
+
+        // 13a. Valid invite preview populates metadata cleanly.
+        let validPreviewOpt = await hubStore.previewInvite(discovered: discovered, inviteToken: "hubinv_valid_01")
+        let validPreview = try XCTUnwrap(validPreviewOpt)
+        XCTAssertTrue(validPreview.valid)
+        XCTAssertEqual(validPreview.role, .member)
+        XCTAssertEqual(validPreview.uses, 1)
+        XCTAssertEqual(validPreview.maxUses, 5)
+        XCTAssertEqual(validPreview.remainingUses, 4)
+        XCTAssertEqual(validPreview.oauthProviders, [.google])
+
+        // 13b. Every invalid/expired/exhausted/revoked/rate-limited invite blocks BEFORE launching ASWebAuthenticationSession.
+        let rejectedCases: [(String, HubAuthErrorCode)] = [
+            ("hubinv_invalid", .inviteInvalid),
+            ("hubinv_expired", .inviteExpired),
+            ("hubinv_exhausted", .inviteExhausted),
+            ("hubinv_revoked", .inviteRevoked),
+            ("hubinv_ratelimited", .rateLimited)
+        ]
+        for (token, expectedCode) in rejectedCases {
+            let res = await hubStore.signInWithOAuth(
+                discovered: discovered,
+                provider: .google,
+                inviteToken: token
+            )
+            XCTAssertNil(res, "OAuth sign-in with rejected invite \(token) must fail in-app")
+            XCTAssertEqual(hubStore.authRestriction?.code, expectedCode)
+            XCTAssertNil(hubStore.invitePreview)
+            XCTAssertEqual(
+                browserLaunchCount.withLock { $0 },
+                0,
+                "ASWebAuthenticationSession must NEVER launch for rejected invite \(token)"
+            )
+        }
+
+        // 13c. Valid invite passes pre-check and launches ASWebAuthenticationSession once.
+        let okLogin = await hubStore.signInWithOAuth(
+            discovered: discovered,
+            provider: .google,
+            inviteToken: "hubinv_valid_01"
+        )
+        XCTAssertEqual(okLogin?.grant.accessToken, "invprev-oauth-access")
+        XCTAssertEqual(browserLaunchCount.withLock { $0 }, 1)
+    }
+
+    // MARK: - 14. Regression (RHEA-772 Important #4): Forced Password Change Clock Calibration & 401 Code Distinction
+
+    @MainActor
+    func testForcedPasswordChangeCalibratesClockAndDistinguishesReplayAndTokenExpiredFromWrongPassword() async throws {
+        let host = "auth-pwchange-clock-772.example.test"
+        defer { HubAuthMockURLProtocol.unregister(host: host) }
+
+        let clientClock = AuthLockedBox<Int64>(1_760_200_000_000)
+        let serverClockOffsetMs: Int64 = 48_000 // Server is 48s ahead of client
+        let healthCallCount = AuthLockedBox(0)
+        let refreshCallCount = AuthLockedBox(0)
+        let forcedChangeError = AuthLockedBox<String?>(nil)
+        let seenPasswordChangeHeaderDiff = AuthLockedBox<Int64?>(nil)
+
+        let liveServerNow: @Sendable () -> Int64 = {
+            clientClock.withLock { $0 } + serverClockOffsetMs
+        }
+
+        HubAuthMockURLProtocol.register(host: host) { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/health") {
+                healthCallCount.withLock { $0 += 1 }
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "runtime": "rust",
+                    "hubId": "hub-pwclock-772",
+                    "hubVersion": "0.27.1",
+                    "protocolVersion": HubProtocolConstants.protocolVersion,
+                    "minClientVersion": "0.27.0",
+                    "capabilities": [],
+                    "wsPath": "/api/hub/v1/ws",
+                    "serverTimeMs": liveServerNow()
+                ])
+            }
+            if path.hasSuffix("/sessions/refresh") {
+                refreshCallCount.withLock { $0 += 1 }
+                return try authMockJSON(url: request.url!, status: 403, body: [
+                    "ok": false,
+                    "code": "MUST_CHANGE_PASSWORD",
+                    "message": "Password change required"
+                ])
+            }
+            if path.hasSuffix("/auth/password/change") {
+                let headerTs = request.value(forHTTPHeaderField: "X-Hub-Timestamp").flatMap(Int64.init)
+                let arrivalServerNow = liveServerNow()
+                if let headerTs {
+                    seenPasswordChangeHeaderDiff.withLock { $0 = abs(arrivalServerNow - headerTs) }
+                }
+                if let errCode = forcedChangeError.withLock({ $0 }) {
+                    return try authMockJSON(url: request.url!, status: 401, body: [
+                        "ok": false,
+                        "code": errCode,
+                        "message": "Simulated \(errCode)"
+                    ])
+                }
+                guard let headerTs, abs(arrivalServerNow - headerTs) <= 1_000 else {
+                    return try authMockJSON(url: request.url!, status: 401, body: [
+                        "ok": false,
+                        "code": "REPLAY_DETECTED",
+                        "message": "Clock was not calibrated via /health before password change"
+                    ])
+                }
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "user": [
+                        "userId": "usr_pwclock_1",
+                        "username": "pwclock",
+                        "email": "pwclock@example.test",
+                        "displayName": "PW Clock",
+                        "tenantId": "tenant_a",
+                        "accountId": "acct_pwclock_1",
+                        "role": "member",
+                        "status": "active",
+                        "mustChangePassword": false
+                    ]
+                ])
+            }
+            if path.hasSuffix("/conversations/previews") {
+                return try authMockJSON(url: request.url!, body: ["ok": true, "hubId": "hub-pwclock-772", "previews": []])
+            }
+            if path.hasSuffix("/config/events") {
+                return try authMockJSON(url: request.url!, body: [
+                    "ok": true,
+                    "hubId": "hub-pwclock-772",
+                    "latestConfigSeq": 0,
+                    "requiresFullRefresh": false,
+                    "hasMore": false,
+                    "events": []
+                ])
+            }
+            return try authMockJSON(url: request.url!, status: 404, body: ["ok": false])
+        }
+
+        let secretStore = InMemoryHubSecretStore()
+        let domainStore = HubDomainStore(backend: secretStore)
+        let profile = HubProfile(
+            hubId: "hub-pwclock-772",
+            accountId: "acct_pwclock_1",
+            displayName: "PW Clock Hub",
+            endpointUrl: "https://\(host)"
+        )
+        let grant = HubGrant(
+            deviceId: "dev_pwclock_1",
+            fingerprint: "fp_pwclock_1",
+            accessToken: "pwclock-temp-access",
+            refreshToken: "pwclock-temp-refresh",
+            accessExpiresAtMs: liveServerNow() + 900_000,
+            grantedScopes: ["sync:read", "sync:write", "device:manage"]
+        )
+        let mcpUser = HubUserView(
+            userId: "usr_pwclock_1",
+            username: "pwclock",
+            email: "pwclock@example.test",
+            displayName: "PW Clock",
+            tenantId: "tenant_a",
+            accountId: "acct_pwclock_1",
+            role: .member,
+            status: .active,
+            mustChangePassword: true
+        )
+        try domainStore.saveDomain(HubDomainState(profile: profile, grant: grant, currentUser: mcpUser))
+        domainStore.setActiveDomainKey(profile.domainKey)
+
+        // 14a. Fresh HubApiClient (clockOffsetMs == nil) MUST probe /health before /auth/password/change.
+        let freshClient = try HubApiClient(
+            profile: profile,
+            store: domainStore,
+            session: makeMockSession(),
+            nowMs: { clientClock.withLock { $0 } }
+        )
+        let initialOffset = await freshClient.currentClockOffsetMs
+        XCTAssertNil(initialOffset)
+
+        // 14b. 401 REPLAY_DETECTED propagates as `.replayDetected` (never overwritten as INVALID_CREDENTIALS).
+        forcedChangeError.withLock { $0 = "REPLAY_DETECTED" }
+        do {
+            _ = try await freshClient.changePassword(currentPassword: "TempPass!2026", newPassword: "StrongNewPass!2026")
+            XCTFail("Expected HubClientError.replayDetected")
+        } catch HubClientError.replayDetected {
+            // expected
+        }
+        XCTAssertEqual(healthCallCount.withLock { $0 }, 1, "Must call probe() when clockOffsetMs is nil")
+        let calibratedOffset = await freshClient.currentClockOffsetMs
+        XCTAssertEqual(calibratedOffset, serverClockOffsetMs)
+        let diff = try XCTUnwrap(seenPasswordChangeHeaderDiff.withLock { $0 })
+        XCTAssertLessThanOrEqual(diff, 1_000, "X-Hub-Timestamp must use calibrated clockOffsetMs")
+
+        // 14c. 401 TOKEN_EXPIRED propagates as `.tokenExpired` (never overwritten as INVALID_CREDENTIALS, zero refresh).
+        forcedChangeError.withLock { $0 = "TOKEN_EXPIRED" }
+        do {
+            _ = try await freshClient.changePassword(currentPassword: "TempPass!2026", newPassword: "StrongNewPass!2026")
+            XCTFail("Expected HubClientError.tokenExpired")
+        } catch HubClientError.tokenExpired {
+            // expected
+        }
+        XCTAssertEqual(refreshCallCount.withLock { $0 }, 0)
+
+        // 14d. Via HubStore: REPLAY_DETECTED and TOKEN_EXPIRED do NOT report INVALID_CREDENTIALS ("当前密码不正确").
+        let hubStore = HubStore(
+            domainStore: domainStore,
+            session: makeMockSession(),
+            notificationPoster: NoOpHubNotificationPoster(),
+            oauthSecretStore: secretStore,
+            nowMs: { clientClock.withLock { $0 } }
+        )
+        forcedChangeError.withLock { $0 = "REPLAY_DETECTED" }
+        let replayStoreRes = await hubStore.changePassword(currentPassword: "TempPass!2026", newPassword: "StrongNewPass!2026")
+        XCTAssertNil(replayStoreRes)
+        XCTAssertNotEqual(hubStore.authRestriction?.code, .invalidCredentials)
+        XCTAssertTrue(hubStore.lastError?.contains("REPLAY_DETECTED") == true)
+        XCTAssertNotNil(hubStore.activeDomain?.grant)
+
+        forcedChangeError.withLock { $0 = "TOKEN_EXPIRED" }
+        let expiredStoreRes = await hubStore.changePassword(currentPassword: "TempPass!2026", newPassword: "StrongNewPass!2026")
+        XCTAssertNil(expiredStoreRes)
+        XCTAssertNotEqual(hubStore.authRestriction?.code, .invalidCredentials)
+        XCTAssertTrue(hubStore.lastError?.contains("TOKEN_EXPIRED") == true)
+        XCTAssertNotNil(hubStore.activeDomain?.grant)
+
+        // 14e. Once transient error clears, calibrated request succeeds and unlocks workspace.
+        forcedChangeError.withLock { $0 = nil }
+        let okRes = await hubStore.changePassword(currentPassword: "TempPass!2026", newPassword: "StrongNewPass!2026")
+        XCTAssertEqual(okRes?.ok, true)
+        XCTAssertFalse(hubStore.isActiveDomainLockedForPasswordChange)
+        XCTAssertEqual(refreshCallCount.withLock { $0 }, 0)
+    }
 }
