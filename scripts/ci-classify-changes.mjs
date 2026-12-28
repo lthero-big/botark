@@ -100,12 +100,12 @@ const PURE_BUILD_ICON_RE = /^build\/icon\.[^/]+$/
 const WORKFLOW_SELF_RE = /^(\.github\/workflows\/ci\.yml|scripts\/ci-classify-changes\.mjs)$/
 
 const WEB_PATH_RE =
-  /^(src\/renderer\/|src\/shared\/|src\/main\/hubPrototype\/|scripts\/hub-lab\/|scripts\/start-isolated-web-preview\.|vite\.web\.config\.mts$|vite\.shared\.mts$|tsconfig\.web\.json$|package\.json$|package-lock\.json$)/
+  /^(src\/renderer\/|src\/shared\/|vite\.web\.config\.mts$|vite\.shared\.mts$|tsconfig\.web\.json$|package\.json$|package-lock\.json$)/
 
 const SITE_PATH_RE =
   /^(site\/|vite\.site\.config\.mts$|vite\.shared\.mts$|src\/renderer\/src\/components\/ui\/(GrokBotMark\.tsx|grokMotionEngine\.)|package\.json$|package-lock\.json$)/
 
-const ANDROID_PATH_RE = /^(android\/|scripts\/android-version\.mjs$|package\.json$)/
+const ANDROID_PATH_RE = /^(android\/|scripts\/android-version\.mjs$|tests\/rust-hub-compat\/lib\/rfc6455Client\.mjs$|package\.json$)/
 
 const DESKTOP_PACKAGE_PATH_RE =
   /^(electron-builder\.config\.cjs$|electron\.vite\.config\.ts$|tsconfig\.node\.json$|src\/main\/(index|updater|updateCheck|appIcon|portableDataDir|webContentsViewManager|settingsMenu)\.ts$|src\/preload\/|resources\/|scripts\/(mac-adhoc-sign|verify-mac-dmg)\.mjs$|package\.json$|package-lock\.json$|\.github\/workflows\/ci\.yml$|scripts\/ci-classify-changes\.mjs$)/

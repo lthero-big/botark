@@ -6942,7 +6942,6 @@ impl HubEngine {
             }
         }
 
-        self.validate_local_references_on_write_locked(&inner, ctx, &mut clean_references)?;
         let effective_offline_ttl_ms = match offline_queue_ttl_ms {
             None => DEFAULT_OFFLINE_QUEUE_TTL_MS,
             Some(ttl) if (1_000..=MAX_OFFLINE_QUEUE_TTL_MS).contains(&ttl) => ttl,
@@ -7087,7 +7086,9 @@ impl HubEngine {
                         && existing.thread_id == thread_id
                         && existing.parent_message_id == parent_message_id
                         && existing.reply_to_message_id == reply_to_message_id
-                        && existing.references == clean_references;
+                        && existing.references.len() == clean_references.len()
+                        && existing.references.iter().zip(&clean_references)
+                            .all(|(stored, retry)| stored.matches_retry(retry));
                     if !same_author || !same_payload {
                         return Err(HubError::conflict(
                             "IDEMPOTENCY_CONFLICT",
@@ -7104,6 +7105,9 @@ impl HubEngine {
             }
             None => None,
         };
+
+        // A replay reads an existing message. Only new writes validate and stamp the current source.
+        self.validate_local_references_on_write_locked(&inner, ctx, &mut clean_references)?;
 
         if let Some(ref r_id) = reply_to_message_id {
             let exists = inner
