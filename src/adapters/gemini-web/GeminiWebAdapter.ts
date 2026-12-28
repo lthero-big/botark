@@ -289,7 +289,28 @@ export class GeminiWebAdapter implements PlatformAdapter {
         this.setStatus(accountId, this.pendingTurns.has(accountId) ? 'busy' : 'online')
         return this.getStatus(accountId)
       }
-      this.setStatus(accountId, 'offline', status.error || '需要重新登录 Gemini 网页版')
+      const isGatewayError =
+        status.probeReason === 'network' ||
+        status.probeReason === 'rate-limited' ||
+        status.gatewayState === 'error' ||
+        status.connectorState === 'error'
+      const isAuthExpired =
+        status.probeReason === 'unauthorized' ||
+        status.connectorState === 'auth_expired'
+      if (isGatewayError) {
+        const detail = status.error || '无法连接 Gemini 网页版网关，请检查网络或代理后重试'
+        this.setStatus(accountId, 'error', detail)
+        return 'error'
+      }
+      if (isAuthExpired) {
+        const detail = status.error || 'Gemini 网页版登录态已过期，请重新登录'
+        this.setStatus(accountId, 'error', detail)
+        return 'error'
+      }
+      // `no-cookies` / `login_required`: keep `offline` with an explicit sign-in-missing
+      // detail (never "重新登录", which would misclassify fresh sign-in as `auth_expired`).
+      const detail = status.error || '未登录 Gemini 网页版，请先完成 Google 登录'
+      this.setStatus(accountId, 'offline', detail)
       return 'offline'
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)

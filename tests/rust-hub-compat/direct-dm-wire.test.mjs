@@ -220,6 +220,7 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       executionNodeId: nodeId,
       visibilityScope: 'owner_only',
       connectorState: 'ready',
+      ...(providerId === 'grok' || providerId === 'meta-muse' ? { acceptsDelegation: false } : {}),
     }))
     const keys = bots.map((b) => [hubId, b.providerId, accountId, b.botId].join('::'))
     const sessions = new RelaySessionStore({ userDataDir: dir })
@@ -261,10 +262,16 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
     const registered = await web.registerLocalBots(mac, bots)
     expect(registered.bots).toHaveLength(4)
     const node = (
-      await manager.configure({ ...config, directDmBotKeys: keys, exposedBotKeys: [keys[0], keys[2]] })
+      await manager.configure({
+        ...config,
+        directDmBotKeys: keys,
+        exposedBotKeys: [keys[0], keys[2], keys[3]],
+      })
     ).lastReportedNode
     expect(node.catalogBotKeys.toSorted()).toEqual(keys.toSorted())
     expect(node.directDmBotKeys.toSorted()).toEqual(keys.slice(0, 3).sort())
+    // Server strips BOTH `keys[0]` (grok with acceptsDelegation=false) AND `keys[3]` (dot Calpico)
+    // from `exposedBotKeys`, leaving ONLY `keys[2]` (gemini-web), while directDmBotKeys stays orthogonal!
     expect(node.exposedBotKeys).toEqual([keys[2]])
     await online()
     const {
@@ -570,8 +577,15 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
           targetRoute: directory.find((b) => b.routeKey === keys[i]).route,
           instruction: 'background',
         }),
-      ).rejects.toMatchObject({ status: 403, code: 'CAPABILITY_RESTRICTED_MANUAL_BRIDGE' })
+      ).rejects.toMatchObject({ status: 403, code: 'DELEGATION_DENIED' })
     }
+    await expect(
+      web.createHubDelegation(owner, {
+        sourceConversationId: ids[0],
+        targetRoute: directory.find((b) => b.routeKey === keys[3]).route,
+        instruction: 'dot background',
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'TARGET_NO_ISOLATED_SESSION' })
     await manager.configure({
       ...config,
       exposedBotKeys: [],

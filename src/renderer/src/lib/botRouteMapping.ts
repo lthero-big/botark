@@ -305,6 +305,16 @@ export function summarizeHubBotAvailability(
         canAutoCollab: false
       }
     }
+    if (bot.acceptsDelegation === false) {
+      return {
+        selectable: false,
+        isHealthyNormal: false,
+        shortReason: canDirectDm ? '仅支持本人直聊' : '未开启自动协作',
+        exceptionTone: 'muted',
+        canDirectDm,
+        canAutoCollab: false
+      }
+    }
     if (!nodeFresh) {
       return {
         selectable: false,

@@ -92,7 +92,9 @@ it('isolated desktop syncs nine routes, limits relay, reconciles login and never
     directory = body.bots.map((b: Record<string, string>) => ({
       ...b, tenantId, route: { hubId, accountId, providerId: b.providerId, botId: b.botId },
       routeKey: [hubId, b.providerId, accountId, b.botId].join('::'), availability: { isAvailable: true },
-      executionCapability: b.providerId === 'gemini-web' ? 'remote_isolated_relay' : 'catalog_only_manual_bridge'
+      executionCapability: ['gemini-web', 'grok', 'meta-muse'].includes(b.providerId)
+        ? 'remote_isolated_relay'
+        : 'catalog_only_manual_bridge'
     }))
     return Response.json({ bots: directory, failedCount: 0 })
   })
@@ -103,21 +105,24 @@ it('isolated desktop syncs nine routes, limits relay, reconciles login and never
   expect(workspaceDirectory(directory, policy, hubId, accountId, tenantId)).toHaveLength(9)
   expect(workspaceDirectory(directory, { ...policy, accountId: 'bob' }, hubId, 'bob', tenantId)).toHaveLength(0)
   expect(node.catalogBotKeys).toHaveLength(9)
-  expect(directory.filter(b => relayReady(b, [node], true))).toEqual([directory[0]])
-  expect(directoryLabel(directory[1]!, [node], true)).toContain('手工桥接')
-  expect(relayReady({ ...directory[1]!, executionCapability: 'remote_isolated_relay' }, [node], true)).toBe(false)
+  expect(directory.filter(b => relayReady(b, [node], true)).map(b => b.providerId)).toEqual(['gemini-web', 'meta-muse', 'grok'])
+  // Dot / hark / etc. stay catalog_only_manual_bridge (手工桥接) and non-relayable even if spoofed
+  expect(directoryLabel(directory[3]!, [node], true)).toContain('手工桥接')
+  expect(relayReady({ ...directory[3]!, executionCapability: 'remote_isolated_relay' }, [node], true)).toBe(false)
   grants[0]!.connectorState = 'auth_expired'
   await sync(false)
-  expect(node.exposedBotKeys).toEqual([])
+  expect(node.exposedBotKeys).not.toContain(directory[0]!.routeKey)
+  expect(node.exposedBotKeys).toHaveLength(2)
   expect(node.status).toBe('online')
   directory[0] = { ...directory[0]!, connectorState: 'auth_expired' }
   grants[0]!.connectorState = 'ready'
   await sync(false)
-  expect(node.exposedBotKeys).toEqual([directory[0]!.routeKey])
+  expect(node.exposedBotKeys).toContain(directory[0]!.routeKey)
+  expect(node.exposedBotKeys).toHaveLength(3)
   directory.shift()
   await sync(false)
   expect(node.catalogBotKeys).toHaveLength(8)
-  expect(node.exposedBotKeys).toEqual([])
+  expect(node.exposedBotKeys).toHaveLength(2)
   expect(fetch.mock.calls.map(([,init]) => init.method)).toEqual(['POST','PATCH','PATCH'])
 })
 
