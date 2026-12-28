@@ -24,6 +24,9 @@ interface BotAvatarEditorDialogProps {
   bot: Bot
   open: boolean
   onOpenChange: (open: boolean) => void
+  /** Optional persistence hooks when customizing a Hub-synced Bot (instead of local `botStore`). */
+  onSaveAvatar?: (avatar: string | undefined) => void
+  onSaveCharacter?: (character: { shape: string; color: string }) => void
 }
 
 /**
@@ -31,12 +34,26 @@ interface BotAvatarEditorDialogProps {
  * - Bot tab: live interactive GrokBotMark preview + 26 shapes grid (5 per row) + 11 colors row
  * - Photo tab: upload custom image or switch back to animated Bot
  */
-export function BotAvatarEditorDialog({ bot, open, onOpenChange }: BotAvatarEditorDialogProps) {
+export function BotAvatarEditorDialog({
+  bot,
+  open,
+  onOpenChange,
+  onSaveAvatar,
+  onSaveCharacter
+}: BotAvatarEditorDialogProps) {
   useDesktopLocale()
   const t = useT()
-  const setBotAvatar = useBotStore((s) => s.setBotAvatar)
-  const setBotCharacter = useBotStore((s) => s.setBotCharacter)
+  const setBotAvatarStore = useBotStore((s) => s.setBotAvatar)
+  const setBotCharacterStore = useBotStore((s) => s.setBotCharacter)
   const renameBot = useBotStore((s) => s.renameBot)
+  const setBotAvatar = (id: string, avatar: string | undefined) => {
+    if (onSaveAvatar) onSaveAvatar(avatar)
+    else setBotAvatarStore(id, avatar)
+  }
+  const setBotCharacter = (id: string, character: { shape: string; color: string }) => {
+    if (onSaveCharacter) onSaveCharacter(character)
+    else setBotCharacterStore(id, character)
+  }
   const [tab, setTab] = useState<'bot' | 'upload'>(bot.avatar ? 'upload' : 'bot')
   const [poke, setPoke] = useState(0)
   const [syncingMuse, setSyncingMuse] = useState(false)

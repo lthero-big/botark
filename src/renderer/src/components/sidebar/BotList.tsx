@@ -1,14 +1,57 @@
+import { buildLocalRouteMapping, findDuplicateBotDisplayNames, matchesUnifiedBotSearch, normalizeBotNameForDisambiguation, providerDisplayLabel, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
+import { supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
+import { useAccountSyncSettingsStore } from '@/services/accountSyncSettings'
+import { UnifiedBotRow } from '@/components/unified-bot/UnifiedBotRow'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
-import { memo, useMemo, useRef, useState, type DragEvent } from 'react'
-import { ChevronRight, MoreHorizontal, Pencil, Plus, Trash2, UsersRound } from 'lucide-react'
+import { memo, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { AlertTriangle, ChevronRight, FolderInput, MoreHorizontal, Palette, Pencil, Pin, PinOff, Plus, SlidersHorizontal, Sparkles, Trash2, Users, UsersRound } from 'lucide-react'
+import type { PlatformId } from '@adapters/types'
+import { resolveConversationSurface } from '@shared/hub/friendCollab'
+import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
+import { buildBotRouteKey } from '@shared/richMessage'
+import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
+import { BotAvatar } from '@/components/ui/Avatar'
+import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { ArkProjectStackSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
+import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { InlineEdit } from '@/components/ui/InlineEdit'
-import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
+import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { cn } from '@/lib/cn'
+import {
+  resolveDmPrimaryBotRoute,
+  resolveLiveConversationTitle
+} from '@/lib/botDisplayName'
+import {
+  getHubBotAppearance,
+  setHubBotAppearance,
+  useHubBotAppearanceVersion
+} from '@/lib/hubBotAppearance'
+import {
+  clearHubConversationPrefsForScope,
+  clearHubConversationPrefsForTests,
+  getEffectiveHubConversationTitle,
+  getLocalHubConversationGroupId,
+  getLocalHubConversationRenamedTitle,
+  isHubConversationDeleted,
+  isHubConversationPinned,
+  setLocalHubConversationGroupId,
+  subscribeHubConversationPrefs,
+  useHubConversationPrefsVersion
+} from '@/lib/hubConversationPrefs'
+import { formatConversationPreviewText } from '@/lib/hubMessageParser'
 import { useOverlayLock } from '@/lib/overlay'
+import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { moveBetweenBotRows } from '@/lib/rowNavigation'
 import { getBotStatus, lastMessage } from '@/lib/selectors'
+import { isGroupChatBot } from '@/lib/sidebarSections'
+import type { HubConversationPreview } from '@/services/hubClient'
 import { useBotStore } from '@/store/botStore'
+import {
+  makeHubScopeKey,
+  useHubConnectionStore,
+  type ActiveHubBotRun
+} from '@/store/hubConnectionStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { applyDropOutOfRoom, BOT_DRAG_MIME, isRoomMemberDrag, showRoomDndNotice } from '@/rooms/roomDnd'
 import { PeerRoomSidebarItem } from '@/rooms/PeerRoomSidebarItem'
 import { RoomSidebarItem } from '@/rooms/RoomSidebarList'
@@ -18,16 +61,59 @@ import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { usePeerSelection } from '@/services/peerSelection'
 import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import type { Bot, BotGroup } from '@/types'
-import { BotListItem } from './BotListItem'
+import { BotListItem, formatShortTime } from './BotListItem'
 import { ConfigureSectionsDialog } from './ConfigureSectionsDialog'
+import { SidebarRow, type SidebarRowLayout } from './SidebarRow'
+import { formatSessionGroupName } from '@/components/settings/settingsTabs'
 import { t } from '@/lib/i18n'
 
 /** Private drag type for reordering sidebar sections (ignored by room/bot DnD). */
 const GROUP_DRAG_MIME = 'application/x-botark-group'
 
+export {
+  clearHubConversationPrefsForScope,
+  clearHubConversationPrefsForTests,
+  getEffectiveHubConversationTitle,
+  getLocalHubConversationGroupId,
+  getLocalHubConversationRenamedTitle,
+  isHubConversationDeleted,
+  isHubConversationPinned,
+  setLocalHubConversationGroupId,
+  subscribeHubConversationPrefs,
+  useHubConversationPrefsVersion
+}
+
+export async function togglePinHubConversationAction(
+  conversationId: string
+): Promise<{ ok: true; pinned: boolean; mode: 'server' | 'local_only' } | { ok: false; error?: string }> {
+  const st = useHubConnectionStore.getState()
+  const profile = st.getActiveProfile()
+  const session = st.getActiveSession()
+  if (!profile?.hubId || !session) return { ok: false, error: '尚未连接服务器' }
+  const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+  const curScoped = st.scopedData[scopeKey]
+  const preview = curScoped?.previews.find((p) => p.conversationId === conversationId)
+  const currentlyPinned = isHubConversationPinned(scopeKey, conversationId, Boolean(preview?.pinned))
+  return st.pinHubConversation(conversationId, !currentlyPinned)
+}
+
+export async function renameHubConversationAction(
+  conversationId: string,
+  rawTitle: string
+): Promise<{ ok: true; title: string; mode: 'server' | 'local_only' } | { ok: false; error: string }> {
+  return useHubConnectionStore.getState().renameHubConversation(conversationId, rawTitle)
+}
+
+export async function deleteHubConversationAction(
+  conversationId: string
+): Promise<{ ok: true; mode: 'server' | 'local_only' } | { ok: false; error: string }> {
+  return useHubConnectionStore.getState().deleteHubConversation(conversationId)
+}
+
 function SectionHeader({
   group,
   botCount,
+  exceptionCount,
   collapsed,
   onToggle,
   onGroupDragStart,
@@ -35,6 +121,7 @@ function SectionHeader({
 }: {
   group: BotGroup
   botCount: number
+  exceptionCount: number
   collapsed: boolean
   onToggle: () => void
   onGroupDragStart: (event: DragEvent<HTMLButtonElement>) => void
@@ -87,16 +174,26 @@ function SectionHeader({
           className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-md px-1.5 text-left text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
         >
           <span id={`${listId}-label`} className="truncate text-[12px] font-medium tracking-tight">
-            {group.name === 'Workspace' ? t('Workspace') : group.name || t('Unallocated')}
+            {formatSessionGroupName(group.name)}
           </span>
           <span className="ml-auto flex shrink-0 items-center gap-1 pr-0.5">
+            {collapsed && exceptionCount > 0 && (
+              <span
+                data-testid={`section-exception-${group.id}`}
+                title={`${exceptionCount} 个 Bot 连接异常或需处理`}
+                className="inline-flex items-center gap-0.5 rounded-full bg-status-attention/15 px-1.5 py-0.2 text-[10px] font-medium text-status-attention-ink"
+              >
+                <AlertTriangle className="size-2.5" aria-hidden />
+                {exceptionCount}
+              </span>
+            )}
             {collapsed && botCount > 0 && (
               <span className="text-[11px] tabular-nums opacity-70">{botCount}</span>
             )}
             <ChevronRight
               aria-hidden
               className={cn(
-                'size-3.5 shrink-0 transition-transform duration-150',
+                'size-3.5 shrink-0 transition-transform duration-200 ease-out motion-reduce:transition-none',
                 !collapsed ? 'rotate-90 opacity-0 group-hover/section:opacity-80' : 'opacity-70'
               )}
             />
@@ -142,27 +239,451 @@ function SectionHeader({
   )
 }
 
-const BotRow = memo(function BotRow({ bot, layout }: { bot: Bot; layout: 'collapsed' | 'pinned' | 'expanded' }) {
+const BotRow = memo(function BotRow({
+  bot,
+  layout,
+  mappedRouteKey
+}: {
+  bot: Bot
+  layout: 'collapsed' | 'pinned' | 'expanded'
+  mappedRouteKey?: string
+}) {
   const status = useBotStore((s) => getBotStatus(bot, s.accounts))
   const typing = useBotStore((s) => s.typing[bot.id] === true)
   const activity = useBotStore((s) => s.activity[bot.activeAccountId])
   const last = useBotStore((s) => layout === 'expanded' && !typing && !activity?.busy
     ? lastMessage(s.messages[bot.id]) : undefined)
-  const selected = useBotStore((s) => s.selectedBotId === bot.id && !s.settingsOpen && !s.canvasOpen && !s.liveRunsOpen)
+  const activeSurface = useUnifiedSurfaceStore((s) => s.activeSurface)
+  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const hubConnected = useHubConnectionStore(
+    (s) => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected'
+  )
+  const openDirectDm = useHubConnectionStore((s) => s.openDirectDm)
+  const syncPref = useAccountSyncSettingsStore((s) => s.getPreference(hubScope?.hubId, hubScope?.accountId))
+
+  const matchedHubBot = mappedRouteKey
+    ? hubScope?.bots.find((b) => b.routeKey === mappedRouteKey && b.enabled)
+    : undefined
+  const activeHubConv =
+    activeSurface === 'hub-conversation' && hubScope?.activeConversationId
+      ? hubScope.conversationsById[hubScope.activeConversationId]
+      : undefined
+  const selectedViaHubDm = Boolean(
+    matchedHubBot &&
+      activeHubConv?.kind === 'dm' &&
+      (activeHubConv.primaryBotRoute && buildBotRouteKey(activeHubConv.primaryBotRoute) === matchedHubBot.routeKey)
+  )
+  const selected = useBotStore(
+    (s) =>
+      ((activeSurface === 'bot' && s.selectedBotId === bot.id) || selectedViaHubDm) &&
+      !s.settingsOpen &&
+      !s.canvasOpen &&
+      !s.liveRunsOpen
+  )
   const selectBot = useBotStore((s) => s.selectBot)
+  const handleSelect = (botId: string) => {
+    // Single-source-of-truth canonical DM (`RHEA-768 P0-1`): when cross-device sync is enabled,
+    // Hub is online, and the bot supports controlled isolated direct DM relay, open the canonical Hub DM.
+    if (
+      syncPref.crossDeviceSyncEnabled &&
+      hubConnected &&
+      matchedHubBot &&
+      supportsLocalDirectDmRelay(matchedHubBot.providerId)
+    ) {
+      useBotStore.setState({ settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
+      setActiveSurface('hub-conversation')
+      void openDirectDm({
+        targetRoute: matchedHubBot.route,
+        targetRouteKey: matchedHubBot.routeKey,
+        title: bot.name
+      })
+      return
+    }
+    selectBot(botId)
+  }
   return (
     <BotListItem bot={bot} layout={layout} status={status} last={last} typing={typing}
-      activity={activity} selected={selected} onSelect={selectBot} />
+      activity={activity} selected={selected} onSelect={handleSelect} />
+  )
+})
+
+const EMPTY_HUB_RUNS: readonly ActiveHubBotRun[] = []
+
+function formatHubRunLabel(run: ActiveHubBotRun): string {
+  if (run.phase === 'consulting_friends') {
+    const names = run.consultingTargetNames?.filter(Boolean) ?? []
+    return names.length > 0 ? `正在咨询 ${names.join('、')}…` : '正在咨询好友…'
+  }
+  if (run.phase === 'replying') return '回复中…'
+  return '思考中…'
+}
+
+const HubConversationRow = memo(function HubConversationRow({
+  conv,
+  scopeKey,
+  effectiveTitle,
+  pinned,
+  canManageConversation,
+  selected,
+  layout,
+  platformId,
+  routeKey,
+  availability,
+  activeRuns,
+  onOpen
+}: {
+  conv: HubConversationPreview
+  scopeKey: string
+  effectiveTitle: string
+  pinned: boolean
+  canManageConversation: boolean
+  selected: boolean
+  layout: SidebarRowLayout
+  platformId: PlatformId
+  routeKey?: string
+  availability: ReturnType<typeof resolveBotAvailability> | null
+  activeRuns: readonly ActiveHubBotRun[]
+  onOpen: (conversationId: string) => void
+}) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [renaming, setRenaming] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
+  const groups = useBotStore((s) => s.groups)
+  const appearanceVersion = useHubBotAppearanceVersion()
+  void appearanceVersion
+  const assignedLocalGroupId = getLocalHubConversationGroupId(scopeKey, conv.conversationId)
+  const rowRef = useRef<HTMLButtonElement>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const botSeed = routeKey ?? conv.conversationId
+  const appearanceOverride = conv.kind === 'dm' ? getHubBotAppearance(scopeKey, botSeed) : undefined
+  const syntheticEditorBot: Bot | null =
+    conv.kind === 'dm'
+      ? {
+          id: botSeed,
+          name: effectiveTitle,
+          emoji: '',
+          description: '',
+          platformId,
+          groupId: 'g-hub',
+          accountIds: [scopeKey],
+          activeAccountId: scopeKey,
+          avatar: appearanceOverride?.avatar,
+          avatarShape: appearanceOverride?.avatarShape,
+          avatarColor: appearanceOverride?.avatarColor,
+          memory: [],
+          notes: '',
+          createdAt: conv.lastActivityAtMs || Date.now(),
+          unread: conv.unreadCount
+        }
+      : null
+
+  const handleRenameDone = () => {
+    setRenaming(false)
+    const focus = () => rowRef.current?.focus()
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus)
+    else focus()
+  }
+
+  const kindLabel = conv.kind === 'dm' ? '私聊' : conv.kind === 'delegation' ? '协作' : '群聊'
+  const primaryRun = activeRuns[0] ?? null
+  const isActivelyRunning = activeRuns.length > 0
+  const preview = primaryRun ? (
+    <span
+      data-testid={`hub-conv-run-status-${conv.conversationId}`}
+      data-run-phase={primaryRun.phase}
+      className="inline-flex items-center gap-1 text-accent-600"
+    >
+      <span className="truncate">{formatHubRunLabel(primaryRun)}</span>
+      <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+        <span className="size-1 rounded-full bg-current animate-bounce motion-reduce:animate-none [animation-delay:0ms]" />
+        <span className="size-1 rounded-full bg-current animate-bounce motion-reduce:animate-none [animation-delay:140ms]" />
+        <span className="size-1 rounded-full bg-current animate-bounce motion-reduce:animate-none [animation-delay:280ms]" />
+      </span>
+    </span>
+  ) : (
+    formatConversationPreviewText(conv.lastMessagePreview)
+  )
+  const fallback = conv.kind === 'dm' ? platformId : '已连接中央服务器'
+  const timeLabel = layout === 'expanded' && conv.lastActivityAtMs ? formatShortTime(conv.lastActivityAtMs) : undefined
+
+  const titleEditor = (
+    <InlineEdit
+      value={effectiveTitle}
+      label={conv.kind === 'dm' ? '私聊名称' : '群聊名称'}
+      maxLength={60}
+      className="-ml-1.5 text-[14px]"
+      onCommit={(nextName) => {
+        void renameHubConversationAction(conv.conversationId, nextName)
+      }}
+      onDone={handleRenameDone}
+    />
+  )
+
+  const openConversationInspector = () => {
+    onOpen(conv.conversationId)
+    useBotStore.setState({ infoPanelOpen: true })
+  }
+
+  const menuContent = (
+    <div data-testid={`sidebar-conv-context-menu-${conv.conversationId}`}>
+      <MenuItem
+        data-testid={`hub-conv-pin-${conv.conversationId}`}
+        onSelect={() => {
+          setMenuOpen(false)
+          void togglePinHubConversationAction(conv.conversationId)
+        }}
+      >
+        {pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />} {pinned ? '取消置顶' : '置顶会话'}
+      </MenuItem>
+      {canManageConversation && (
+        <MenuItem
+          data-testid={`hub-conv-rename-${conv.conversationId}`}
+          onSelect={() => {
+            setMenuOpen(false)
+            setRenaming(true)
+          }}
+        >
+          <Pencil aria-hidden /> {t('Rename')}
+        </MenuItem>
+      )}
+      {conv.kind === 'dm' && (
+        <MenuItem
+          data-testid={`hub-conv-appearance-${conv.conversationId}`}
+          onSelect={() => {
+            setMenuOpen(false)
+            setAvatarEditorOpen(true)
+          }}
+        >
+          <Palette aria-hidden /> Bot 形象改造
+        </MenuItem>
+      )}
+      <MenuItem
+        data-testid={`hub-conv-manage-${conv.conversationId}`}
+        onSelect={() => {
+          setMenuOpen(false)
+          openConversationInspector()
+        }}
+      >
+        {conv.kind === 'group' ? (
+          <>
+            <Users aria-hidden /> 群成员与详情管理
+          </>
+        ) : (
+          <>
+            <SlidersHorizontal aria-hidden /> Bot 详情与配置
+          </>
+        )}
+      </MenuItem>
+      {groups.length > 0 && (
+        <>
+          <MenuSeparator />
+          <MenuLabel>移动到会话分组（仅本设备）</MenuLabel>
+          {assignedLocalGroupId && (
+            <MenuItem
+              data-testid={`hub-conv-move-group-default-${conv.conversationId}`}
+              onSelect={() => {
+                setMenuOpen(false)
+                setLocalHubConversationGroupId(scopeKey, conv.conversationId, null)
+                useHubConnectionStore.setState({
+                  notice: {
+                    id: Date.now(),
+                    kind: 'info',
+                    text: `已将「${effectiveTitle}」移回默认会话列表`
+                  }
+                })
+              }}
+            >
+              <FolderInput aria-hidden /> 移回默认列表
+            </MenuItem>
+          )}
+          {groups
+            .filter((g) => g.id !== assignedLocalGroupId)
+            .map((g) => (
+              <MenuItem
+                key={g.id}
+                data-testid={`hub-conv-move-group-${g.id}-${conv.conversationId}`}
+                onSelect={() => {
+                  setMenuOpen(false)
+                  setLocalHubConversationGroupId(scopeKey, conv.conversationId, g.id)
+                  useHubConnectionStore.setState({
+                    notice: {
+                      id: Date.now(),
+                      kind: 'info',
+                      text: `已将「${effectiveTitle}」移至本设备会话分组「${formatSessionGroupName(g.name)}」`
+                    }
+                  })
+                }}
+              >
+                <FolderInput aria-hidden /> {formatSessionGroupName(g.name)}
+              </MenuItem>
+            ))}
+        </>
+      )}
+      {canManageConversation && (
+        <>
+          <MenuSeparator />
+          <MenuItem
+            danger
+            data-testid={
+              confirmDelete
+                ? `hub-conv-confirm-delete-${conv.conversationId}`
+                : `hub-conv-delete-${conv.conversationId}`
+            }
+            data-confirming={confirmDelete ? 'true' : 'false'}
+            className={cn(confirmDelete && 'bg-status-error/10 data-[highlighted]:bg-status-error/15')}
+            onSelect={(event) => {
+              if (!confirmDelete) {
+                event.preventDefault()
+                setConfirmDelete(true)
+                return
+              }
+              setMenuOpen(false)
+              setConfirmDelete(false)
+              void deleteHubConversationAction(conv.conversationId)
+            }}
+          >
+            <Trash2 aria-hidden />
+            {confirmDelete ? `确认删除「${effectiveTitle}」？再次点击` : `删除${kindLabel}`}
+          </MenuItem>
+        </>
+      )}
+    </div>
+  )
+
+  const avatarHealthStatus = availability
+    ? availability.dotTone === 'online'
+      ? 'online'
+      : availability.dotTone === 'attention'
+        ? 'attention'
+        : availability.dotTone === 'error'
+          ? 'error'
+          : 'offline'
+    : 'online'
+
+  return (
+    <>
+    <SidebarRow
+      layout={layout}
+      selected={selected}
+      menuOpen={menuOpen}
+      onMenuOpenChange={(open) => {
+        setMenuOpen(open)
+        if (!open) setConfirmDelete(false)
+      }}
+      menuTriggerLabel={`会话操作：${effectiveTitle}`}
+      menuContent={menuContent}
+      menuContentClassName="min-w-48"
+      renaming={renaming}
+      title={effectiveTitle}
+      titleNode={
+        layout === 'expanded' ? (
+          <span
+            className="flex min-w-0 flex-1 items-center gap-1.5"
+            data-hub-scope={scopeKey}
+          >
+            {pinned && (
+              <Pin
+                data-testid={`hub-conv-pinned-icon-${conv.conversationId}`}
+                className="size-3 shrink-0 text-ink-muted"
+                aria-label="已置顶"
+              />
+            )}
+            <span className="min-w-0 flex-1 truncate text-[13.5px] leading-5 font-medium text-ink">
+              {effectiveTitle}
+            </span>
+            {availability ? (
+              <BotAvailabilityBadge
+                resolution={availability}
+                variant="compact"
+                className="shrink-0"
+              />
+            ) : (
+              <span className="shrink-0 text-[10.5px] text-ink-muted">{kindLabel}</span>
+            )}
+          </span>
+        ) : undefined
+      }
+      titleEditor={titleEditor}
+      timeLabel={timeLabel}
+      preview={layout === 'expanded' ? preview : undefined}
+      previewWorking={isActivelyRunning}
+      fallback={fallback}
+      unread={conv.unreadCount}
+      avatar={
+        conv.kind === 'dm' ? (
+          <BotAvatar
+            emoji=""
+            seed={botSeed}
+            avatar={appearanceOverride?.avatar}
+            avatarShape={appearanceOverride?.avatarShape}
+            avatarColor={appearanceOverride?.avatarColor}
+            platformId={platformId}
+            status={avatarHealthStatus}
+            isWorking={isActivelyRunning}
+            followPointer
+            size="md"
+            ringClassName="ring-canvas"
+          />
+        ) : (
+          <span
+            className={cn(
+              'grid size-9 shrink-0 place-items-center rounded-full text-white',
+              conv.kind === 'delegation' ? 'bg-status-attention' : 'bg-accent-600',
+              isActivelyRunning && 'ring-2 ring-accent-500/40 animate-pulse motion-reduce:animate-none'
+            )}
+            aria-hidden
+          >
+            {conv.kind === 'delegation' ? (
+              <Sparkles className="size-4" />
+            ) : (
+              <Users className="size-4" />
+            )}
+          </span>
+        )
+      }
+      onClick={() => onOpen(conv.conversationId)}
+      rowTestId={`hub-conv-row-${conv.conversationId}`}
+      onRenameShortcut={() => setRenaming(true)}
+      titleAttr={layout === 'collapsed' ? effectiveTitle : undefined}
+      rowRef={rowRef}
+      rootRef={rootRef}
+    />
+    {syntheticEditorBot && (
+      <BotAvatarEditorDialog
+        bot={syntheticEditorBot}
+        open={avatarEditorOpen}
+        onOpenChange={setAvatarEditorOpen}
+        onSaveAvatar={(avatar) =>
+          setHubBotAppearance(
+            scopeKey,
+            botSeed,
+            avatar === undefined ? { clearAvatar: true } : { avatar }
+          )
+        }
+        onSaveCharacter={({ shape, color }) =>
+          setHubBotAppearance(scopeKey, botSeed, {
+            clearAvatar: true,
+            avatarShape: shape,
+            avatarColor: color
+          })
+        }
+      />
+    )}
+    </>
   )
 })
 
 function openNewGroupChat() {
+  useUnifiedSurfaceStore.getState().setActiveSurface('bot')
   const state = useBotStore.getState()
   if (state.settingsOpen) state.setSettingsOpen(false)
   state.selectBot(NEW_ROOM_ID)
 }
 
 function openNewPeerRoom() {
+  useUnifiedSurfaceStore.getState().setActiveSurface('bot')
   useBotStore.setState({
     selectedBotId: null,
     infoPanelOpen: false,
@@ -175,7 +696,9 @@ function openNewPeerRoom() {
   usePeerSelection.getState().setCreatingRoom(true)
 }
 
-export function BotList() {
+export type SidebarKindFilter = 'all' | 'dm' | 'group'
+
+export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter }) {
   useDesktopLocale()
   const groups = useBotStore((s) => s.groups)
   const bots = useBotStore((s) => s.bots)
@@ -189,18 +712,195 @@ export function BotList() {
   const peerState = usePeerSyncState()
   const peerRooms = peerState?.rooms ?? []
   const peerPinned = usePeerRoomPrefs((s) => s.pinned)
+  const sidebarQuery = useUnifiedSurfaceStore((s) => s.sidebarQuery)
+  const activeSurface = useUnifiedSurfaceStore((s) => s.activeSurface)
+  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
+  const setNewHubConversationOpen = useUnifiedSurfaceStore((s) => s.setNewHubConversationOpen)
+  const settingsOpen = useBotStore((s) => s.settingsOpen)
+  const canvasOpen = useBotStore((s) => s.canvasOpen)
+  const liveRunsOpen = useBotStore((s) => s.liveRunsOpen)
+  const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
+  const hubSession = useHubConnectionStore((s) => s.getActiveSession())
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
+  const wsStatus = useHubConnectionStore((s) => s.wsStatus)
+  const accounts = useBotStore((s) => s.accounts)
+  const activeBotRunsByConversationId = useHubConnectionStore((s) => s.activeBotRunsByConversationId)
+  const selectHubConversation = useHubConnectionStore((s) => s.selectConversation)
+  const hubConvPrefsVersion = useHubConversationPrefsVersion()
+
+  const canManageHubConversations = useMemo(() => {
+    if (!hubProfile || !hubSession) return false
+    if (hubProfile.connectionState === 'revoked' || wsStatus === 'revoked') return false
+    const scopes = hubSession.scopes ?? []
+    if (scopes.length === 0) return true
+    return scopes.includes('sync:write') || scopes.includes('conversations:write') || scopes.includes('*')
+  }, [hubProfile, hubSession, wsStatus])
+
+  const normalizedQuery = sidebarQuery.trim().toLowerCase()
+  const filteredBots = useMemo(() => {
+    return bots.filter((b) => {
+      if (kindFilter === 'dm' && isGroupChatBot(b)) return false
+      if (kindFilter === 'group' && !isGroupChatBot(b)) return false
+      if (!normalizedQuery) return true
+      return (
+        b.name.toLowerCase().includes(normalizedQuery) ||
+        b.platformId.toLowerCase().includes(normalizedQuery)
+      )
+    })
+  }, [bots, kindFilter, normalizedQuery])
+
+  const filteredHubPreviews = useMemo(() => {
+    void hubConvPrefsVersion
+    const list = hubScope?.previews ?? []
+    return list
+      // RHEA-680 / RHEA-686: Strictly keep internal_collab & legacy delegation sessions
+      // out of the ordinary inbox list (both Rust 18852 and legacy TS 18842 Hub).
+      .filter((p) => resolveConversationSurface(p.kind, p.surface) === 'inbox')
+      .filter((p) => !isHubConversationDeleted(hubScopeKey, p.conversationId))
+      .map((p) => {
+        const fullConv = hubScope?.conversationsById[p.conversationId]
+        const localRenamed = getLocalHubConversationRenamedTitle(hubScopeKey, p.conversationId)
+        const effectiveTitle = resolveLiveConversationTitle({
+          scoped: hubScope,
+          preview: p,
+          conv: fullConv,
+          localRenamedTitle: localRenamed,
+          fallbackTitle: p.title
+        })
+        return {
+          ...p,
+          effectiveTitle,
+          effectivePinned: isHubConversationPinned(hubScopeKey, p.conversationId, Boolean(p.pinned))
+        }
+      })
+      .filter((p) => {
+        if (kindFilter === 'dm' && p.kind !== 'dm') return false
+        if (kindFilter === 'group' && p.kind !== 'group') return false
+        if (!normalizedQuery) return true
+        return (
+          p.effectiveTitle.toLowerCase().includes(normalizedQuery) ||
+          (p.lastMessagePreview ?? '').toLowerCase().includes(normalizedQuery)
+        )
+      })
+      .sort((a, b) => {
+        if (a.effectivePinned !== b.effectivePinned) return a.effectivePinned ? -1 : 1
+        return b.lastActivityAtMs - a.lastActivityAtMs
+      })
+  }, [hubScope, hubScopeKey, hubConvPrefsVersion, kindFilter, normalizedQuery])
+
+  const openDirectDm = useHubConnectionStore((s) => s.openDirectDm)
+  const hubConnected = useHubConnectionStore(
+    (s) => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected'
+  )
+  const [localToRouteKey, setLocalToRouteKey] = useState<ReadonlyMap<string, string>>(new Map())
+  const [routeKeyToLocalBotId, setRouteKeyToLocalBotId] = useState<ReadonlyMap<string, string>>(new Map())
+  useEffect(() => {
+    if (!hubScope || !hubSession?.deviceId) {
+      setLocalToRouteKey(new Map())
+      setRouteKeyToLocalBotId(new Map())
+      return
+    }
+    let stale = false
+    void buildLocalRouteMapping(
+      hubScope.hubId,
+      hubScope.accountId,
+      hubSession.deviceId,
+      bots,
+      accounts
+    )
+      .then((res) => {
+        if (!stale) {
+          setLocalToRouteKey(res.localBotIdToRouteKey)
+          setRouteKeyToLocalBotId(res.routeKeyToLocalBotId)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      stale = true
+    }
+  }, [hubScope?.hubId, hubScope?.accountId, hubSession?.deviceId, bots, accounts])
+
+  const openHubDmRouteKeys = useMemo(() => {
+    const keys = new Set<string>()
+    if (!hubScope) return keys
+    for (const conv of filteredHubPreviews) {
+      if (conv.kind !== 'dm') continue
+      const fullConv = hubScope.conversationsById[conv.conversationId]
+      const route =
+        fullConv?.participants.find((p) => p.kind === 'bot')?.route ??
+        resolveDmPrimaryBotRoute(hubScope, conv, fullConv)
+      if (route) keys.add(buildBotRouteKey(route))
+    }
+    return keys
+  }, [hubScope, filteredHubPreviews])
+
+  // Non-local Hub bots (cloud API bots or remote-device bots) not already represented locally
+  // AND not already shown as an open Hub DM row — guarantees every Bot appears strictly ONCE.
+  const remoteOnlyHubBots = useMemo(() => {
+    if (!hubScope || kindFilter === 'group') return []
+    return hubScope.bots.filter((hb) => {
+      if (!hb.enabled || hb.route.accountId !== hubScope.accountId) return false
+      if (routeKeyToLocalBotId.has(hb.routeKey)) return false
+      if (openHubDmRouteKeys.has(hb.routeKey)) return false
+      return matchesUnifiedBotSearch(
+        {
+          displayName: hb.displayName,
+          shortAlias: hb.accountAlias,
+          providerLabel: providerDisplayLabel(hb.providerId)
+        },
+        normalizedQuery
+      )
+    })
+  }, [hubScope, kindFilter, routeKeyToLocalBotId, openHubDmRouteKeys, normalizedQuery])
+
+  const remoteDuplicateNames = useMemo(
+    () => findDuplicateBotDisplayNames(remoteOnlyHubBots.map((b) => b.displayName)),
+    [remoteOnlyHubBots]
+  )
+
+  const hubBotDirByRouteKey = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof hubScope>['bots'][number]>()
+    for (const entry of hubScope?.bots ?? []) {
+      map.set(buildBotRouteKey(entry.route), entry)
+    }
+    return map
+  }, [hubScope?.bots])
+
+  const openHubConversation = (conversationId: string) => {
+    usePeerSelection.getState().clear()
+    useBotStore.setState({
+      settingsOpen: false,
+      canvasOpen: false,
+      liveRunsOpen: false,
+      webSessionOpen: false,
+      webSessionTargetUrl: null
+    })
+    setActiveSurface('hub-conversation')
+    void selectHubConversation(conversationId)
+  }
+
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropAt, setDropAt] = useState<string | null>(null)
   const [groupDragId, setGroupDragId] = useState<string | null>(null)
   const [groupDrop, setGroupDrop] = useState<{ beforeId: string | null } | null>(null)
   const [memberOver, setMemberOver] = useState(false)
-  const pinnedBots = useMemo(() => bots.filter((b) => b.pinned), [bots])
-  const pinnedRooms = useMemo(() => localRooms.filter((room) => room.pinned === true), [localRooms])
-  const visiblePeerRooms = useMemo(() => peerRooms.filter((room) => !room.archived), [peerRooms])
-  const archivedPeerRooms = useMemo(() => peerRooms.filter((room) => room.archived), [peerRooms])
+  const pinnedBots = useMemo(() => filteredBots.filter((b) => b.pinned), [filteredBots])
+  const pinnedRooms = useMemo(
+    () => (kindFilter === 'dm' ? [] : localRooms.filter((room) => room.pinned === true)),
+    [localRooms, kindFilter]
+  )
+  const visiblePeerRooms = useMemo(
+    () => (kindFilter === 'dm' ? [] : peerRooms.filter((room) => !room.archived)),
+    [peerRooms, kindFilter]
+  )
+  const archivedPeerRooms = useMemo(
+    () => (kindFilter === 'dm' ? [] : peerRooms.filter((room) => room.archived)),
+    [peerRooms, kindFilter]
+  )
   const pinnedPeerRooms = useMemo(
-    () => peerRooms.filter((room) => peerPinned[room.roomId] === true),
-    [peerRooms, peerPinned]
+    () => (kindFilter === 'dm' ? [] : peerRooms.filter((room) => peerPinned[room.roomId] === true)),
+    [peerRooms, peerPinned, kindFilter]
   )
   const [configureOpen, setConfigureOpen] = useState(false)
 
@@ -233,16 +933,33 @@ export function BotList() {
     () =>
       groups.map((group, index) => ({
         group,
-        bots: bots.filter((b) => b.groupId === group.id && !b.pinned),
-        localRooms: index === 0 ? localRooms.filter((room) => room.pinned !== true) : [],
-        peerRooms: index === 0
-          ? visiblePeerRooms.filter((room) => peerPinned[room.roomId] !== true)
-          : [],
-        archivedPeerRooms: index === 0
-          ? archivedPeerRooms.filter((room) => peerPinned[room.roomId] !== true)
-          : []
+        bots: filteredBots.filter((b) => b.groupId === group.id && !b.pinned),
+        localRooms:
+          index === 0 && kindFilter !== 'dm'
+            ? localRooms.filter(
+                (room) =>
+                  room.pinned !== true &&
+                  (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery))
+              )
+            : [],
+        peerRooms:
+          index === 0 && kindFilter !== 'dm'
+            ? visiblePeerRooms.filter(
+                (room) =>
+                  peerPinned[room.roomId] !== true &&
+                  (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery))
+              )
+            : [],
+        archivedPeerRooms:
+          index === 0 && kindFilter !== 'dm'
+            ? archivedPeerRooms.filter(
+                (room) =>
+                  peerPinned[room.roomId] !== true &&
+                  (!normalizedQuery || room.title.toLowerCase().includes(normalizedQuery))
+              )
+            : []
       })),
-    [bots, groups, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned]
+    [filteredBots, groups, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned, normalizedQuery, kindFilter]
   )
   const pinnedCount = pinnedBots.length + pinnedRooms.length + pinnedPeerRooms.length
 
@@ -441,6 +1158,10 @@ export function BotList() {
                 <SectionHeader
                   group={group}
                   botCount={itemCount}
+                  exceptionCount={groupBots.filter((b) => {
+                    const st = getBotStatus(b, accounts)
+                    return st === 'error' || st === 'attention'
+                  }).length}
                   collapsed={isCollapsed}
                   onToggle={() => toggleGroup(group.id)}
                   onGroupDragStart={(e) => {
@@ -488,7 +1209,7 @@ export function BotList() {
                             'before:absolute before:inset-x-2 before:-top-px before:h-0.5 before:rounded-full before:bg-accent-500'
                         )}
                       >
-                        <BotRow bot={bot} layout="expanded" />
+                        <BotRow bot={bot} layout="expanded" mappedRouteKey={localToRouteKey.get(bot.id)} />
                       </li>
                     ))}
                     {groupRooms.map((room) => (
@@ -529,6 +1250,202 @@ export function BotList() {
               </section>
             )
           })}
+
+          {/* Unified Remote / Cloud Hub Bots — shown once without splitting by execution locality (`RHEA-768 P0-4`) */}
+          {hubScope && remoteOnlyHubBots.length > 0 && (
+            <section
+              aria-label="云端与跨端可用 Bot"
+              data-testid="sidebar-unified-remote-bots"
+              className="flex flex-col gap-0.5 pt-1"
+            >
+              <ul className="flex flex-col gap-0.5" role="list">
+                {remoteOnlyHubBots.map((hb) => {
+                  const summary = summarizeHubBotAvailability(hb, hubScope.nodes, hubConnected, 'direct_dm')
+                  const isDup = remoteDuplicateNames.has(normalizeBotNameForDisambiguation(hb.displayName))
+                  const activeConv = hubScope.activeConversationId
+                    ? hubScope.conversationsById[hubScope.activeConversationId]
+                    : undefined
+                  const isSelected =
+                    activeSurface === 'hub-conversation' &&
+                    activeConv?.kind === 'dm' &&
+                    Boolean(activeConv.primaryBotRoute && buildBotRouteKey(activeConv.primaryBotRoute) === hb.routeKey) &&
+                    !settingsOpen &&
+                    !canvasOpen &&
+                    !liveRunsOpen
+                  return (
+                    <li key={hb.routeKey}>
+                      <UnifiedBotRow
+                        id={hb.routeKey}
+                        routeKey={hb.routeKey}
+                        displayName={hb.displayName}
+                        platformId={hb.providerId as PlatformId}
+                        seed={hb.routeKey}
+                        shortAlias={hb.accountAlias || undefined}
+                        showAlias={isDup}
+                        exceptionReason={summary.isHealthyNormal ? undefined : summary.shortReason}
+                        exceptionTone={summary.exceptionTone}
+                        selected={isSelected}
+                        testId={`sidebar-remote-bot-${hb.route.botId}`}
+                        onClick={() => {
+                          usePeerSelection.getState().clear()
+                          useBotStore.setState({
+                            settingsOpen: false,
+                            canvasOpen: false,
+                            liveRunsOpen: false,
+                            webSessionOpen: false,
+                            webSessionTargetUrl: null
+                          })
+                          setActiveSurface('hub-conversation')
+                          void openDirectDm({
+                            targetRoute: hb.route,
+                            targetRouteKey: hb.routeKey,
+                            title: hb.displayName
+                          })
+                        }}
+                      />
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
+          )}
+
+          {/* Hub conversations (deduplicated against local Bots; preserves custom DM titles, runs & local grouping) */}
+          {hubScope && (() => {
+            const deduplicatedHubPreviews = filteredHubPreviews.filter((conv) => {
+              if (conv.kind !== 'dm') return true
+              const fullConv = hubScope.conversationsById[conv.conversationId]
+              const primaryBotRoute =
+                fullConv?.participants.find((p) => p.kind === 'bot')?.route ??
+                resolveDmPrimaryBotRoute(hubScope, conv, fullConv)
+              const rk = primaryBotRoute ? buildBotRouteKey(primaryBotRoute) : undefined
+              if (rk && routeKeyToLocalBotId.has(rk)) {
+                return false
+              }
+              return true
+            })
+            if (deduplicatedHubPreviews.length === 0) return null
+            const activeScopeKey = hubScopeKey ?? `${hubScope.hubId}::${hubScope.accountId}`
+            const validGroupIds = new Set(groups.map((g) => g.id))
+            const unassignedHubPreviews: typeof deduplicatedHubPreviews = []
+            const hubPreviewsByGroupId = new Map<string, typeof deduplicatedHubPreviews>()
+            for (const conv of deduplicatedHubPreviews) {
+              const localGid = getLocalHubConversationGroupId(activeScopeKey, conv.conversationId)
+              if (localGid && validGroupIds.has(localGid)) {
+                const bucket = hubPreviewsByGroupId.get(localGid) ?? []
+                bucket.push(conv)
+                hubPreviewsByGroupId.set(localGid, bucket)
+              } else {
+                unassignedHubPreviews.push(conv)
+              }
+            }
+            const renderHubConvLi = (conv: (typeof deduplicatedHubPreviews)[number]) => {
+              const fullConv = hubScope.conversationsById[conv.conversationId]
+              const primaryBotParticipant = fullConv?.participants.find((p) => p.kind === 'bot')
+              const primaryBotRoute =
+                primaryBotParticipant?.route ??
+                resolveDmPrimaryBotRoute(hubScope, conv, fullConv)
+              const routeKey = primaryBotRoute
+                ? buildBotRouteKey(primaryBotRoute)
+                : undefined
+              const dirEntry = routeKey ? hubBotDirByRouteKey.get(routeKey) : undefined
+              const platformId: PlatformId = isKnownPlatformId(primaryBotRoute?.providerId)
+                ? primaryBotRoute.providerId
+                : isKnownPlatformId(primaryBotParticipant?.platformId)
+                  ? primaryBotParticipant.platformId
+                  : 'grok'
+              const availability =
+                conv.kind === 'dm'
+                  ? dirEntry
+                    ? resolveHubBotAvailability({
+                        bot: dirEntry,
+                        nodes: hubScope.nodes
+                      })
+                    : resolveBotAvailability({
+                        providerId: platformId,
+                        providerAuthState: 'unauthenticated',
+                        nodeHealth: 'offline'
+                      })
+                  : null
+              const selected =
+                activeSurface === 'hub-conversation' &&
+                hubScope.activeConversationId === conv.conversationId &&
+                !settingsOpen &&
+                !canvasOpen &&
+                !liveRunsOpen
+
+              return (
+                <li key={conv.conversationId}>
+                  <HubConversationRow
+                    conv={conv}
+                    scopeKey={activeScopeKey}
+                    effectiveTitle={conv.effectiveTitle}
+                    pinned={conv.effectivePinned}
+                    canManageConversation={canManageHubConversations}
+                    selected={selected}
+                    layout="expanded"
+                    platformId={platformId}
+                    routeKey={routeKey}
+                    availability={availability}
+                    activeRuns={activeBotRunsByConversationId[conv.conversationId] ?? EMPTY_HUB_RUNS}
+                    onOpen={openHubConversation}
+                  />
+                </li>
+              )
+            }
+
+            return (
+              <CollapsibleSection
+                id={`bot-group:hub-synced:${activeScopeKey}`}
+                testId="sidebar-hub-conversations"
+                variant="subtle"
+                defaultOpen
+                title="跨端会话"
+                headerActions={
+                  <button
+                    type="button"
+                    title="新建群聊"
+                    aria-label="新建群聊"
+                    data-testid="sidebar-new-hub-conv-btn"
+                    onClick={() => setNewHubConversationOpen(true)}
+                    className="press-icon grid size-6 place-items-center rounded-md text-ink-muted hover:bg-hover hover:text-ink"
+                  >
+                    <Plus className="size-3.5" aria-hidden />
+                  </button>
+                }
+                className="space-y-1.5"
+              >
+                {unassignedHubPreviews.length > 0 && (
+                  <ul
+                    className="flex flex-col gap-0.5"
+                    role="list"
+                    data-testid="sidebar-hub-default-list"
+                  >
+                    {unassignedHubPreviews.map(renderHubConvLi)}
+                  </ul>
+                )}
+                {groups.map((g) => {
+                  const groupConvs = hubPreviewsByGroupId.get(g.id)
+                  if (!groupConvs || groupConvs.length === 0) return null
+                  return (
+                    <CollapsibleSection
+                      key={`hub-local-group:${g.id}`}
+                      id={`bot-group:hub-local:${activeScopeKey}:${g.id}`}
+                      testId={`sidebar-hub-group-${g.id}`}
+                      variant="subtle"
+                      defaultOpen
+                      title={formatSessionGroupName(g.name)}
+                      className="pl-1"
+                    >
+                      <ul className="flex flex-col gap-0.5" role="list">
+                        {groupConvs.map(renderHubConvLi)}
+                      </ul>
+                    </CollapsibleSection>
+                  )
+                })}
+              </CollapsibleSection>
+            )
+          })()}
 
           {/* Trailing drop zone: move a section to the end of the list. */}
           <div

@@ -12,7 +12,7 @@
 import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, ipcMain, safeStorage } from 'electron'
+import { app, ipcMain, safeStorage, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import { PROMPT_TEMPLATES_FILE } from '@shared/promptTemplates'
 import { createMutex } from '@shared/proxyPool'
 import {
@@ -23,6 +23,7 @@ import {
   type SecurityVaultStatus,
   type VaultStatusRequest
 } from '@shared/ipc'
+import { assertMainWindowMainFrameSender } from './ipcSecurityGuard'
 import { readJsonFile, writeJsonAtomicAsync } from './jsonFile'
 import { getProxyView, ProxyConfigUnreadableError } from './muse/accountProxy'
 import { nativeDisplayCopy } from './nativeDisplayCopy'
@@ -59,6 +60,8 @@ const AUDITED_STORES: ReadonlyArray<{ id: string; label: string; fileName: strin
   { id: 'dsbot-accounts', label: 'DS Bot 凭据与密钥保险箱', fileName: 'dsbot-accounts.json' },
   { id: 'mcp-registry', label: 'MCP 服务密钥库', fileName: 'mcp-registry.json' },
   { id: 'mobile-sync', label: 'iOS 配对设备令牌哈希库', fileName: 'mobile-sync-devices.json' },
+  { id: 'desktop-server-profiles', label: '桌面端独立服务器配置库', fileName: 'desktop-server-profiles.json' },
+  { id: 'desktop-server-credentials', label: '桌面端服务器会话密文库（按 hubId::accountId 隔离）', fileName: 'desktop-server-credentials.json' },
   { id: 'secrets-vault', label: '记忆快照与私密数据保险箱', fileName: VAULT_FILE },
   { id: 'credential-vault', label: '统一密码库（本地加密条目）', fileName: 'botark-credential-vault.json' },
   { id: 'credential-bitwarden', label: 'Bitwarden / Vaultwarden 连接配置', fileName: 'botark-credential-bitwarden.json' },
@@ -467,40 +470,51 @@ export async function getSecurityVaultStatus(
 
 let registered = false
 
-export function registerVaultIpc(): void {
+export function registerVaultIpc(getMainWindow?: () => BrowserWindow | null): void {
   if (registered) return
   registered = true
 
-  ipcMain.handle(VAULT_CHANNELS.status, async (_event, request: unknown) => {
+  const assertAuthorized = (event: IpcMainInvokeEvent): void => {
+    if (!getMainWindow) return
+    assertMainWindowMainFrameSender(event, getMainWindow, 'security vault')
+  }
+
+  ipcMain.handle(VAULT_CHANNELS.status, async (event, request: unknown) => {
+    assertAuthorized(event)
     const req =
       request && typeof request === 'object' ? (request as VaultStatusRequest) : {}
     return getSecurityVaultStatus(req)
   })
 
-  ipcMain.handle(VAULT_CHANNELS.getSecret, async (_event, key: unknown) => {
+  ipcMain.handle(VAULT_CHANNELS.getSecret, async (event, key: unknown) => {
+    assertAuthorized(event)
     if (typeof key !== 'string') throw new TypeError('Vault key required')
     return getVaultSecret(validatePublicKey(key))
   })
 
-  ipcMain.handle(VAULT_CHANNELS.setSecret, async (_event, key: unknown, value: unknown) => {
+  ipcMain.handle(VAULT_CHANNELS.setSecret, async (event, key: unknown, value: unknown) => {
+    assertAuthorized(event)
     if (typeof key !== 'string' || typeof value !== 'string') {
       throw new TypeError('Vault key and string value required')
     }
     return setVaultSecret(validatePublicKey(key), value)
   })
 
-  ipcMain.handle(VAULT_CHANNELS.deleteSecret, async (_event, key: unknown) => {
+  ipcMain.handle(VAULT_CHANNELS.deleteSecret, async (event, key: unknown) => {
+    assertAuthorized(event)
     if (typeof key !== 'string') throw new TypeError('Vault key required')
     await deleteVaultSecret(validatePublicKey(key))
     return { ok: true as const }
   })
 
-  ipcMain.handle(VAULT_CHANNELS.clearAll, async () => {
+  ipcMain.handle(VAULT_CHANNELS.clearAll, async (event) => {
+    assertAuthorized(event)
     await clearPublicVaultSecrets()
     return { ok: true as const }
   })
 
-  ipcMain.handle(VAULT_CHANNELS.hardenPermissions, async () => {
+  ipcMain.handle(VAULT_CHANNELS.hardenPermissions, async (event) => {
+    assertAuthorized(event)
     const repaired = hardenVaultFilePermissions()
     const status = await getSecurityVaultStatus()
     return { repaired, status }

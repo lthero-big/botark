@@ -1,0 +1,278 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { LocalExecutionNodeManager, LocalRelayWorker, type IsolatedExecutor } from './localExecutionNode'
+import type { PostExecutionNodeStatusParams, postCollabJob } from './hubTransport'
+
+const params: PostExecutionNodeStatusParams = {
+  endpointUrl: 'http://127.0.0.1:0', nodeId: 'node', platform: 'linux', status: 'online',
+  accessToken: 'synthetic', displayName: 'node', exposedBotKeys: ['hub::meta-muse::acct::bot']
+}
+
+function setup(execute: IsolatedExecutor, cancel = false, accountId = 'acct') {
+  vi.useFakeTimers()
+  const lease = {
+    leaseId: 'njl_001', dedupKey: 'a'.repeat(64), includesFullHistory: false, isolatedSessionMode: 'fresh_session',
+    targetRoute: { hubId: 'hub', accountId, botId: 'bot', providerId: 'meta-muse' },
+    leaseExpiresAtMs: Date.now() + 35000, timeoutMs: 60000, turnIndex: 1
+  }
+  const post = vi.fn<typeof postCollabJob>(async (_, action, body) => {
+    if (action === 'claim') return { leases: [lease] }
+    return { cancelRequested: cancel && body.phase === 'streaming' }
+  })
+  const worker = new LocalRelayWorker(new Map([['meta-muse', execute]]), post)
+  worker.start(params, 'hub', 'acct')
+  return { worker, post }
+}
+
+afterEach(() => vi.useRealTimers())
+
+it('reports acceptance, renews and suppresses duplicate deliveries', async () => {
+  const execute = vi.fn<IsolatedExecutor>(async (_, _signal, report) => {
+    await report({ phase: 'accepted_by_platform', acceptedAtMs: Date.now() })
+    await new Promise(resolve => setTimeout(resolve, 12000))
+    return { outcome: 'completed', replyText: 'reply', providerSessionId: 'isolated' }
+  })
+  const { worker, post } = setup(execute)
+  await vi.advanceTimersByTimeAsync(16000)
+  worker.stop()
+  expect(execute).toHaveBeenCalledOnce()
+  expect(post.mock.calls.filter(call => call[2].phase === 'accepted_by_platform')).toHaveLength(2)
+  expect(post).toHaveBeenCalledWith(params, 'complete', expect.objectContaining({ providerSessionId: 'isolated' }), 'njl_001')
+})
+
+it('interrupts the adapter and drops a late reply on cancellation', async () => {
+  const { worker, post } = setup(async (_, signal, report) => {
+    await report({ phase: 'streaming' })
+    expect(signal.aborted).toBe(true)
+    return { outcome: 'completed', replyText: 'late', providerSessionId: 'ignored' }
+  }, true)
+  await vi.advanceTimersByTimeAsync(1)
+  worker.stop()
+  expect(post).toHaveBeenCalledWith(params, 'complete', { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }, 'njl_001')
+})
+
+it('rejects a claim for a different account before calling any adapter', async () => {
+  const execute = vi.fn<IsolatedExecutor>()
+  const { worker, post } = setup(execute, false, 'wrong')
+  await vi.advanceTimersByTimeAsync(1)
+  worker.stop()
+  expect(execute).not.toHaveBeenCalled()
+  expect(post).toHaveBeenCalledOnce()
+})
+
+it('never uploads a local partition or cookie from an adapter reply', async () => {
+  const { worker, post } = setup(async () => ({
+    outcome: 'completed', replyText: 'persist:synthetic OSID=synthetic-cookie', providerSessionId: 'session'
+  }))
+  await vi.advanceTimersByTimeAsync(1)
+  worker.stop()
+  expect(post).toHaveBeenCalledWith(params, 'complete', { outcome: 'failed' }, 'njl_001')
+  expect(JSON.stringify(post.mock.calls)).not.toContain('synthetic-cookie')
+})
+
+it('RHEA-759: handleHubEndpointChanged stops old-origin LocalRelayWorker immediately and re-heartbeats to new endpointUrl', async () => {
+  let currentEndpoint = 'http://127.0.0.1:18852'
+  const postedEndpoints: string[] = []
+  const relayPolledEndpoints: string[] = []
+  const relay = new LocalRelayWorker(
+    new Map([['meta-muse', async () => ({ outcome: 'failed' })]]),
+    async (p) => {
+      relayPolledEndpoints.push(p.endpointUrl)
+      return { leases: [] }
+    }
+  )
+  const manager = new LocalExecutionNodeManager({
+    relay,
+    store: {
+      getProfile: (hubId: string) =>
+        hubId === 'hub-mig'
+          ? {
+              hubId: 'hub-mig',
+              displayName: 'Hub',
+              kind: 'standalone_hub',
+              endpointUrl: currentEndpoint,
+              domain: 'hub.local',
+              allowIsolatedLoopback: currentEndpoint.startsWith('http://127.0.0.1'),
+              pairingSource: 'manual',
+              connectionState: 'connected',
+              createdAtMs: 1,
+              updatedAtMs: 1
+            }
+          : undefined,
+      readSessionSecretForMain: async () => ({
+        hubId: 'hub-mig',
+        accountId: 'acct',
+        namespaceKey: 'hub-mig::acct',
+        deviceId: 'dev_1',
+        deviceKeyFingerprint: 'fp_1',
+        sessionId: 'sess_1',
+        accessToken: 'synthetic_tok',
+        accessExpiresAtMs: Date.now() + 60_000,
+        scopes: ['sync:read'],
+        updatedAtMs: 1
+      })
+    } as never,
+    postStatus: async (p) => {
+      postedEndpoints.push(p.endpointUrl)
+      return {
+        ok: true,
+        latencyMs: 5,
+        node: {
+          hubId: 'hub-mig',
+          accountId: 'acct',
+          tenantId: 'tenant_1',
+          ownerId: 'owner_1',
+          nodeId: p.nodeId,
+          displayName: p.displayName,
+          platform: p.platform,
+          status: p.status,
+          exposedBotKeys: [...p.exposedBotKeys],
+          lastHeartbeatAtMs: Date.now()
+        }
+      }
+    }
+  })
+
+  await manager.configure({
+    hubId: 'hub-mig',
+    accountId: 'acct',
+    enabled: true,
+    exposedBotKeys: ['hub-mig::meta-muse::acct::bot']
+  })
+  expect(relay.isRunning()).toBe(true)
+  expect(postedEndpoints).toEqual(['http://127.0.0.1:18852'])
+  expect(relayPolledEndpoints).toEqual(['http://127.0.0.1:18852'])
+
+  // Migrate endpointUrl and notify node manager
+  currentEndpoint = 'https://bots.example.test'
+  manager.handleHubEndpointChanged('hub-mig')
+  // Wait for immediate re-heartbeat to settle
+  await vi.waitFor(() => expect(postedEndpoints).toContain('https://bots.example.test'))
+  await vi.waitFor(() => expect(relayPolledEndpoints).toContain('https://bots.example.test'))
+  // Cleanup timer
+  await manager.stop()
+})
+
+it('reports explicit outcome=timeout with acceptedAtMs when job times out (P0-3)', async () => {
+  vi.useFakeTimers()
+  const lease = {
+    leaseId: 'njl_009',
+    dedupKey: 'e'.repeat(64),
+    includesFullHistory: false,
+    isolatedSessionMode: 'fresh_session',
+    jobPurpose: 'direct_dm',
+    targetRoute: { hubId: 'hub', accountId: 'acct', botId: 'bot', providerId: 'grok' },
+    leaseExpiresAtMs: Date.now() + 60_000,
+    timeoutMs: 1_500,
+    turnIndex: 2,
+    providerSessionId: 'grok_iso_1'
+  }
+  const dmParams: PostExecutionNodeStatusParams = {
+    ...params,
+    exposedBotKeys: [],
+    directDmBotKeys: ['hub::grok::acct::bot']
+  }
+  let claimed = false
+  const post = vi.fn<typeof postCollabJob>(async (_, action) => {
+    if (action === 'claim') {
+      if (claimed) return { leases: [] }
+      claimed = true
+      return { leases: [lease] }
+    }
+    return { ok: true }
+  })
+  const worker = new LocalRelayWorker(
+    new Map([
+      [
+        'grok',
+        async (_job, signal, report) => {
+          await report({ phase: 'accepted_by_platform', acceptedAtMs: 123456789 })
+          return await new Promise((resolve) => {
+            signal.addEventListener('abort', () => resolve({ outcome: 'timeout' }), { once: true })
+          })
+        }
+      ]
+    ]),
+    post
+  )
+  worker.start(dmParams, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(1_600)
+  worker.stop()
+  expect(post).toHaveBeenCalledWith(
+    dmParams,
+    'complete',
+    { outcome: 'timeout', acceptedAtMs: 123456789 },
+    'njl_009'
+  )
+})
+
+it('executes distinct bots concurrently and supports instant wakeNow() without 2s poll wait', async () => {
+  vi.useFakeTimers()
+  const dmParams: PostExecutionNodeStatusParams = {
+    ...params,
+    exposedBotKeys: [],
+    directDmBotKeys: ['hub::grok::acct::b1', 'hub::meta-muse::acct::b2']
+  }
+  let claimCall = 0
+  const post = vi.fn<typeof postCollabJob>(async (_, action) => {
+    if (action === 'claim') {
+      claimCall += 1
+      if (claimCall === 1) return { leases: [] }
+      if (claimCall === 2) {
+        return {
+          leases: [
+            {
+              leaseId: 'njl_101',
+              dedupKey: '1'.repeat(64),
+              includesFullHistory: false,
+              isolatedSessionMode: 'fresh_session',
+              jobPurpose: 'direct_dm',
+              targetRoute: { hubId: 'hub', accountId: 'acct', botId: 'b1', providerId: 'grok' },
+              leaseExpiresAtMs: Date.now() + 30_000,
+              timeoutMs: 20_000,
+              turnIndex: 1,
+              providerSessionId: null
+            },
+            {
+              leaseId: 'njl_102',
+              dedupKey: '2'.repeat(64),
+              includesFullHistory: false,
+              isolatedSessionMode: 'fresh_session',
+              jobPurpose: 'direct_dm',
+              targetRoute: { hubId: 'hub', accountId: 'acct', botId: 'b2', providerId: 'meta-muse' },
+              leaseExpiresAtMs: Date.now() + 30_000,
+              timeoutMs: 20_000,
+              turnIndex: 1,
+              providerSessionId: null
+            }
+          ]
+        }
+      }
+      return { leases: [] }
+    }
+    return { ok: true }
+  })
+
+  let inFlight = 0
+  let maxObservedConcurrency = 0
+  const runBot: IsolatedExecutor = async (job, _signal, report) => {
+    inFlight += 1
+    maxObservedConcurrency = Math.max(maxObservedConcurrency, inFlight)
+    await report({ phase: 'streaming', progressPreview: `working ${job.leaseId}`, progressPhase: 'streaming' })
+    await new Promise((r) => setTimeout(r, 100))
+    inFlight -= 1
+    return { outcome: 'completed', replyText: `done ${job.leaseId}`, providerSessionId: `s_${job.leaseId}` }
+  }
+
+  const worker = new LocalRelayWorker(new Map([['grok', runBot], ['meta-muse', runBot]]), post)
+  worker.start(dmParams, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(10)
+  // Trigger same-machine instant wake well before 2000ms timer!
+  expect(worker.wakeNow()).toBe(true)
+  await vi.advanceTimersByTimeAsync(150)
+  worker.stop()
+
+  expect(claimCall).toBe(2)
+  expect(maxObservedConcurrency).toBe(2)
+  expect(post).toHaveBeenCalledWith(dmParams, 'complete', expect.objectContaining({ replyText: 'done njl_101' }), 'njl_101')
+  expect(post).toHaveBeenCalledWith(dmParams, 'complete', expect.objectContaining({ replyText: 'done njl_102' }), 'njl_102')
+})

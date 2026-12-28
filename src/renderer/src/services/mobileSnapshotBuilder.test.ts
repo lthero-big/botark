@@ -41,7 +41,7 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
       platformId: acc.platformId,
       displayName: acc.displayName,
       handle: acc.handle,
-      status: acc.status,
+      status: acc.status === 'connecting' ? 'offline' : acc.status,
       statusDetail: acc.statusDetail
     }
   }

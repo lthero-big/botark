@@ -27,7 +27,6 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FileDownload
-import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -63,8 +62,12 @@ import com.qybaihe.botark.viewmodel.BotArkUiState
 
 @Composable
 fun SyncSettingsScreen(
+    expandHub: Boolean,
     state: BotArkUiState,
-    onOpenScanner: () -> Unit,
+    messageEvent: Pair<Long, String>? = null,
+    consumeMessage: () -> Unit = {},
+    pendingOAuthCallbackUri: String? = null,
+    onConsumeOAuthCallback: () -> Unit = {},
     onReconnect: () -> Unit,
     onUnpair: () -> Unit,
     onOpenAddHermes: () -> Unit,
@@ -109,7 +112,7 @@ fun SyncSettingsScreen(
                 .padding(horizontal = 18.dp, vertical = 12.dp)
         ) {
             Text(
-                text = tr("同步"),
+                text = tr("连接服务器"),
                 fontSize = 19.sp,
                 fontFamily = ArkSansFamily,
                 fontWeight = FontWeight.Bold,
@@ -118,7 +121,7 @@ fun SyncSettingsScreen(
             )
             Spacer(Modifier.weight(1f))
             Text(
-                text = "ZERO-SERVER",
+                text = buildLabel(),
                 fontSize = 10.sp,
                 fontFamily = ArkMonoFamily,
                 color = palette.textSecondary,
@@ -137,33 +140,36 @@ fun SyncSettingsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 92.dp)
         ) {
-            HubPanel()
+            HubPanel(
+                initiallyExpanded = expandHub,
+                messageEvent = messageEvent, consumeMessage = consumeMessage,
+                pendingOAuthCallbackUri = pendingOAuthCallbackUri,
+                onConsumeOAuthCallback = onConsumeOAuthCallback
+            )
             UpdatePanel()
             ReadingSettings(state)
-            // Signature Obsidian Hardware Bridge Hero Card
-            val heroShape = RoundedCornerShape(20.dp)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .shadow(14.dp, heroShape, ambientColor = Color.Black.copy(alpha = 0.22f))
-                    .clip(heroShape)
-                    .background(palette.obsidian)
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(
-                                palette.prismBlue.copy(alpha = 0.28f),
-                                palette.prismViolet.copy(alpha = 0.11f),
-                                Color.Transparent
-                            ),
-                            center = Offset(860f, 30f),
-                            radius = 520f
+            state.pairedDesktop?.let { desktop ->
+                val heroShape = RoundedCornerShape(20.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .shadow(14.dp, heroShape, ambientColor = Color.Black.copy(alpha = 0.22f))
+                        .clip(heroShape)
+                        .background(palette.obsidian)
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    palette.prismBlue.copy(alpha = 0.28f),
+                                    palette.prismViolet.copy(alpha = 0.11f),
+                                    Color.Transparent
+                                ),
+                                center = Offset(860f, 30f),
+                                radius = 520f
+                            )
                         )
-                    )
-                    .border(0.8.dp, Color.White.copy(alpha = 0.09f), heroShape)
-                    .padding(16.dp)
-            ) {
-                val desktop = state.pairedDesktop
-                if (desktop != null) {
+                        .border(0.8.dp, Color.White.copy(alpha = 0.09f), heroShape)
+                        .padding(16.dp)
+                ) {
                     val online = state.connectionState.isBridgeConnected
                     val reachable = state.connectionState.isDesktopReachable
                     val statusLabel = when (state.connectionState) {
@@ -244,21 +250,6 @@ fun SyncSettingsScreen(
                                 Text(tr("重连"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                             }
 
-                            Row(
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(36.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.porcelain)
-                                    .clickable(onClick = onOpenScanner)
-                            ) {
-                                Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = palette.obsidian, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(5.dp))
-                                Text(tr("重新扫码"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.obsidian)
-                            }
-
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
@@ -269,25 +260,6 @@ fun SyncSettingsScreen(
                             ) {
                                 Icon(Icons.Rounded.Close, contentDescription = tr("解绑"), tint = Color(0xFFFF8080), modifier = Modifier.size(15.dp))
                             }
-                        }
-                    }
-                } else {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.weight(1f)) {
-                            Text(tr("未配对电脑端"), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                            Text("LAN · Hotspot · Tailscale", fontSize = 11.sp, fontFamily = ArkMonoFamily, color = Color.White.copy(alpha = 0.6f))
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(palette.porcelain)
-                                .clickable(onClick = onOpenScanner)
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                        ) {
-                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = palette.obsidian, modifier = Modifier.size(14.dp))
-                            Text(tr("扫码"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.obsidian)
                         }
                     }
                 }

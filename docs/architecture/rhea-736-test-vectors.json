@@ -1,0 +1,1152 @@
+{
+  "schemaVersion": "rhea-736-test-vectors/v1",
+  "contractId": "rhea-736-message-permalink-and-cross-ref/v1",
+  "architectureMode": "rust_first",
+  "contractDoc": "docs/architecture/rhea-736-message-permalink-and-cross-ref-contract.md",
+  "baselineCommit": "36464e8",
+  "uiBaselineCommit": "ef5ec43",
+  "sharedSecurityAlignment": [
+    "RHEA-731",
+    "RHEA-733",
+    "RHEA-735"
+  ],
+  "generatedFor": [
+    "RHEA-737",
+    "RHEA-738"
+  ],
+  "privacyAttestation": {
+    "syntheticOnly": true,
+    "containsRealUserData": false,
+    "containsRealSecrets": false
+  },
+  "canonicalRules": {
+    "publicOrigin": {
+      "envVar": "BOTARK_HUB_PUBLIC_ORIGIN",
+      "allowedSchemes": [
+        "https"
+      ],
+      "loopbackHttpAllowedHosts": [
+        "127.0.0.1",
+        "localhost",
+        "[::1]"
+      ],
+      "forbidPathQueryFragmentUserinfo": true,
+      "mustMatchAllowedOriginsWhenConfigured": true,
+      "forbidHostHeaderReflection": true
+    },
+    "permalinkFormat": {
+      "canonicalPathPattern": "^/c/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/m/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "optionalQueryKeys": [
+        "hub"
+      ],
+      "hubIdPattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "nativeSchemePattern": "^botark://c/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/m/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(\\?.*)?$",
+      "forbiddenQueryKeys": [
+        "token",
+        "access_token",
+        "accessToken",
+        "refresh_token",
+        "refreshToken",
+        "bearer",
+        "auth",
+        "authorization",
+        "cookie",
+        "session",
+        "session_id",
+        "sig",
+        "signature",
+        "secret",
+        "key",
+        "api_key",
+        "apiKey",
+        "password",
+        "passwd",
+        "text",
+        "body",
+        "content",
+        "preview",
+        "excerpt",
+        "summary",
+        "email",
+        "phone"
+      ],
+      "offlineTemporaryIdPrefixes": [
+        "local_",
+        "tmp_",
+        "outbox_",
+        "opt_",
+        "pending_"
+      ]
+    },
+    "postLoginRedirectWhitelist": {
+      "maxLength": 384,
+      "allowedRegex": "^(\\/|\\/c\\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\\/m\\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(\\?hub=[A-Za-z0-9][A-Za-z0-9._-]{0,63})?)$",
+      "fallbackPath": "/"
+    },
+    "antiEnumerationUniformError": {
+      "httpStatus": 404,
+      "body": {
+        "ok": false,
+        "code": "MESSAGE_UNAVAILABLE",
+        "message": "Message is unavailable or you do not have permission to view it",
+        "error": {
+          "code": "MESSAGE_UNAVAILABLE",
+          "message": "Message is unavailable or you do not have permission to view it"
+        }
+      },
+      "resolveItem": {
+        "status": "unavailable",
+        "reasonCode": "MESSAGE_UNAVAILABLE"
+      },
+      "forbiddenResponseFieldsOnUnavailable": [
+        "details",
+        "conversationTitle",
+        "conversationKind",
+        "authorId",
+        "authorDisplayName",
+        "createdAtMs",
+        "deleted",
+        "deletedAtMs",
+        "text",
+        "textPreview",
+        "attachments",
+        "seq"
+      ]
+    },
+    "limits": {
+      "contextBeforeMax": 100,
+      "contextAfterMax": 100,
+      "contextDefaultBefore": 25,
+      "contextDefaultAfter": 25,
+      "historyPageLimitDefault": 50,
+      "historyPageLimitMax": 100,
+      "maxReferencesPerMessage": 5,
+      "maxResolveBatchSize": 20,
+      "maxAttachmentsPerReference": 10,
+      "previewCharsMin": 32,
+      "previewCharsDefault": 240,
+      "previewCharsMax": 300,
+      "resolveRateLimitRequestsPer60s": 60,
+      "resolveRateLimitRefsPer60s": 600,
+      "highlightDurationMs": 1800,
+      "returnStackMaxDepth": 10
+    },
+    "spaFallbackSecurityHeaders": {
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-frame-options": "DENY",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+    }
+  },
+  "syntheticFixtures": {
+    "hubs": {
+      "hubAlpha": {
+        "hubId": "hub-alpha",
+        "publicOrigin": "https://bots.example.test",
+        "allowedOrigins": [
+          "https://bots.example.test"
+        ]
+      },
+      "hubBeta": {
+        "hubId": "hub-beta",
+        "publicOrigin": "https://beta.example.test",
+        "allowedOrigins": [
+          "https://beta.example.test"
+        ]
+      }
+    },
+    "tenants": {
+      "tenantA": "tenant_synth_a",
+      "tenantB": "tenant_synth_b"
+    },
+    "actors": {
+      "alice": {
+        "tenantId": "tenant_synth_a",
+        "accountId": "acct_synth_alice",
+        "actorId": "user_synth_alice",
+        "deviceId": "dev_synth_alice_01",
+        "displayName": "Alice Synthetic"
+      },
+      "bob": {
+        "tenantId": "tenant_synth_a",
+        "accountId": "acct_synth_alice",
+        "actorId": "user_synth_bob",
+        "deviceId": "dev_synth_bob_01",
+        "displayName": "Bob Synthetic"
+      },
+      "carolIsolated": {
+        "tenantId": "tenant_synth_a",
+        "accountId": "acct_synth_carol_isolated",
+        "actorId": "user_synth_carol",
+        "deviceId": "dev_synth_carol_01",
+        "displayName": "Carol Isolated"
+      },
+      "daveRemoved": {
+        "tenantId": "tenant_synth_a",
+        "accountId": "acct_synth_alice",
+        "actorId": "user_synth_dave_removed",
+        "deviceId": "dev_synth_dave_01",
+        "displayName": "Dave Removed"
+      },
+      "malloryOtherTenant": {
+        "tenantId": "tenant_synth_b",
+        "accountId": "acct_synth_mallory",
+        "actorId": "user_synth_mallory",
+        "deviceId": "dev_synth_mallory_01",
+        "displayName": "Mallory TenantB"
+      }
+    },
+    "conversations": {
+      "groupLong": {
+        "hubId": "hub-alpha",
+        "tenantId": "tenant_synth_a",
+        "accountId": "acct_synth_alice",
+        "conversationId": "conv_synth_group_long",
+        "kind": "group",
+        "title": "Synthetic Architecture Room",
+        "totalMessages": 240,
+        "activeParticipants": [
+          "user_synth_alice",
+          "user_synth_bob"
+        ],
+        "removedParticipants": [
+          "user_synth_dave_removed"
+        ]
+      },
+      "dmAlice": {
+        "hubId": "hub-alpha",
+        "tenantId": "tenant_synth_a",
+        "accountId": "acct_synth_alice",
+        "conversationId": "conv_synth_dm_alice",
+        "kind": "dm",
+        "title": "Synthetic Private DM",
+        "activeParticipants": [
+          "user_synth_alice"
+        ]
+      },
+      "dotIdConv": {
+        "hubId": "hub-alpha",
+        "tenantId": "tenant_synth_a",
+        "accountId": "acct_synth_alice",
+        "conversationId": "conv.v1.synth.dot",
+        "kind": "group",
+        "title": "Synthetic Dotted ID Room",
+        "activeParticipants": [
+          "user_synth_alice"
+        ]
+      },
+      "betaConv": {
+        "hubId": "hub-beta",
+        "tenantId": "tenant_synth_a",
+        "accountId": "acct_synth_alice",
+        "conversationId": "conv_synth_beta_01",
+        "kind": "group",
+        "title": "Synthetic Beta Hub Room",
+        "activeParticipants": [
+          "user_synth_alice"
+        ]
+      }
+    },
+    "messages": {
+      "oldHistoryTarget": {
+        "conversationId": "conv_synth_group_long",
+        "messageId": "msg_synth_0042",
+        "seq": 42,
+        "authorId": "user_synth_alice",
+        "status": "committed",
+        "visibility": {
+          "mode": "all"
+        },
+        "text": "Synthetic historical decision at seq 42 for long-jump verification.",
+        "attachments": [
+          {
+            "attachmentId": "att_synth_png_0042",
+            "name": "synthetic-grid.png",
+            "mimeType": "image/png",
+            "sizeBytes": 2048,
+            "status": "bound"
+          },
+          {
+            "attachmentId": "att_synth_pdf_0042",
+            "name": "synthetic-spec.pdf",
+            "mimeType": "application/pdf",
+            "sizeBytes": 4096,
+            "status": "bound"
+          }
+        ]
+      },
+      "restrictedMsg": {
+        "conversationId": "conv_synth_group_long",
+        "messageId": "msg_synth_restricted_0099",
+        "seq": 99,
+        "authorId": "user_synth_alice",
+        "status": "committed",
+        "visibility": {
+          "mode": "restricted",
+          "allowedParticipantIds": [
+            "user_synth_alice"
+          ]
+        },
+        "text": "Synthetic restricted note visible only to Alice."
+      },
+      "deletedMsg": {
+        "conversationId": "conv_synth_group_long",
+        "messageId": "msg_synth_deleted_0150",
+        "seq": 150,
+        "authorId": "user_synth_alice",
+        "status": "deleted",
+        "visibility": {
+          "mode": "all"
+        },
+        "text": "",
+        "deletedAtMs": 1766801500000,
+        "shreddedAttachmentIds": [
+          "att_synth_shredded_0150"
+        ]
+      },
+      "dmPrivateMsg": {
+        "conversationId": "conv_synth_dm_alice",
+        "messageId": "msg_synth_dm_0010",
+        "seq": 10,
+        "authorId": "user_synth_alice",
+        "status": "committed",
+        "visibility": {
+          "mode": "all"
+        },
+        "text": "Synthetic private DM message belonging only to Alice.",
+        "attachments": [
+          {
+            "attachmentId": "att_synth_dm_secret_0010",
+            "name": "private-synthetic-notes.txt",
+            "mimeType": "text/plain",
+            "sizeBytes": 512,
+            "status": "bound"
+          }
+        ]
+      },
+      "dotIdMsg": {
+        "conversationId": "conv.v1.synth.dot",
+        "messageId": "msg.2026.001",
+        "seq": 1,
+        "authorId": "user_synth_alice",
+        "status": "committed",
+        "visibility": {
+          "mode": "all"
+        },
+        "text": "Synthetic message whose IDs contain dots."
+      },
+      "betaMsg": {
+        "conversationId": "conv_synth_beta_01",
+        "messageId": "msg_synth_beta_0007",
+        "seq": 7,
+        "authorId": "user_synth_alice",
+        "status": "committed",
+        "visibility": {
+          "mode": "all"
+        },
+        "text": "Synthetic message hosted on Hub Beta."
+      }
+    }
+  },
+  "positiveVectors": [
+    {
+      "id": "POS-01",
+      "category": "same_conversation_long_history_jump_and_pagination",
+      "title": "同会话远距离历史跳转（240 条历史中跳至 seq 42）+ 上下分页 + 返回原阅读位置",
+      "layer": [
+        "rust_backend",
+        "web_desktop_frontend"
+      ],
+      "actor": "alice",
+      "input": {
+        "currentConversationId": "conv_synth_group_long",
+        "originScrollTop": 18420,
+        "permalink": "https://bots.example.test/c/conv_synth_group_long/m/msg_synth_0042",
+        "contextRequest": {
+          "method": "GET",
+          "path": "/api/hub/v1/conversations/conv_synth_group_long/messages/msg_synth_0042/context",
+          "query": {
+            "before": 25,
+            "after": 25
+          }
+        },
+        "followUpOlderPage": {
+          "method": "GET",
+          "path": "/api/hub/v1/conversations/conv_synth_group_long/messages",
+          "query": {
+            "beforeSeq": 17,
+            "limit": 50
+          }
+        },
+        "followUpNewerPage": {
+          "method": "GET",
+          "path": "/api/hub/v1/conversations/conv_synth_group_long/messages",
+          "query": {
+            "afterSeq": 67,
+            "limit": 50
+          }
+        }
+      },
+      "expected": {
+        "httpStatus": 200,
+        "targetMessageId": "msg_synth_0042",
+        "targetSeq": 42,
+        "targetDeleted": false,
+        "windowHasBefore": true,
+        "windowHasAfter": true,
+        "messagesOrderedAscendingBySeq": true,
+        "highlightDurationMs": 1800,
+        "returnStackPushed": true,
+        "returnActionRestoresOriginScrollTop": 18420
+      }
+    },
+    {
+      "id": "POS-02",
+      "category": "cross_conversation_jump_and_return_stack",
+      "title": "跨会话点击稳定链接跳转 + 高亮（兼容 prefers-reduced-motion）+ 返回原会话",
+      "layer": [
+        "rust_backend",
+        "web_desktop_frontend"
+      ],
+      "actor": "alice",
+      "input": {
+        "originConversationId": "conv_synth_dm_alice",
+        "originScrollTop": 1240,
+        "permalink": "https://bots.example.test/c/conv_synth_group_long/m/msg_synth_0042",
+        "prefersReducedMotion": true
+      },
+      "expected": {
+        "httpStatus": 200,
+        "switchedToConversationId": "conv_synth_group_long",
+        "focusedAnchorTestId": "msg-msg_synth_0042",
+        "scrollBehavior": "auto",
+        "highlightDurationMs": 1800,
+        "highlightUsesStaticReducedMotionStyle": true,
+        "returnCapsuleShowsOriginTitle": "Synthetic Private DM",
+        "returnActionRestoresConversationId": "conv_synth_dm_alice",
+        "returnActionRestoresScrollTop": 1240
+      }
+    },
+    {
+      "id": "POS-03",
+      "category": "unauthenticated_click_login_and_safe_redirect",
+      "title": "未登录点击稳定链接 → SPA 回退 → 登录（兼容 RHEA-722 / RHEA-710）→ 安全回跳并定位高亮",
+      "layer": [
+        "rust_backend",
+        "web_desktop_frontend"
+      ],
+      "actor": "alice",
+      "input": {
+        "initialAuthState": "unauthenticated",
+        "requestedUrl": "https://bots.example.test/c/conv_synth_group_long/m/msg_synth_0042",
+        "loginFlow": "rhea_722_dynamic_login_or_rhea_710_cookie_refresh"
+      },
+      "expected": {
+        "spaInitialHttpStatus": 200,
+        "spaServesIndexHtmlWithoutStateLookup": true,
+        "sanitizedPostLoginRedirect": "/c/conv_synth_group_long/m/msg_synth_0042",
+        "afterLoginNavigatesToPath": "/c/conv_synth_group_long/m/msg_synth_0042",
+        "clearsPendingRedirectAfterConsumption": true,
+        "loadsContextAndHighlightsTarget": true
+      }
+    },
+    {
+      "id": "POS-04",
+      "category": "cross_conversation_reference_with_authorized_attachments_zero_copy",
+      "title": "结构化跨会话引用解析：预览正文与授权图片/PDF 附件摘要，且零加密 Blob 复制（对齐 RHEA-731）",
+      "layer": [
+        "rust_backend",
+        "web_desktop_frontend"
+      ],
+      "actor": "alice",
+      "input": {
+        "postMessage": {
+          "conversationId": "conv_synth_dm_alice",
+          "text": "Reviewing decision and specs from the architecture room.",
+          "references": [
+            {
+              "sourceHubId": "hub-alpha",
+              "sourceConversationId": "conv_synth_group_long",
+              "sourceMessageId": "msg_synth_0042",
+              "sourceAttachmentIds": [
+                "att_synth_png_0042",
+                "att_synth_pdf_0042"
+              ]
+            }
+          ]
+        },
+        "resolveRequest": {
+          "method": "POST",
+          "path": "/api/hub/v1/messages/references/resolve",
+          "body": {
+            "references": [
+              {
+                "sourceHubId": "hub-alpha",
+                "sourceConversationId": "conv_synth_group_long",
+                "sourceMessageId": "msg_synth_0042",
+                "sourceAttachmentIds": [
+                  "att_synth_png_0042",
+                  "att_synth_pdf_0042"
+                ]
+              }
+            ],
+            "maxPreviewChars": 240
+          }
+        }
+      },
+      "expected": {
+        "postHttpStatus": 201,
+        "resolveHttpStatus": 200,
+        "resultStatus": "resolved",
+        "resultReasonCode": "OK",
+        "returnedAttachmentIds": [
+          "att_synth_png_0042",
+          "att_synth_pdf_0042"
+        ],
+        "attachmentFetchPathsAreRelativeAuthenticatedEndpoints": true,
+        "attachmentBlobCountDelta": 0,
+        "listAttachmentBlobIdsUnchanged": true
+      }
+    },
+    {
+      "id": "POS-05",
+      "category": "multi_hub_routing_and_disambiguation",
+      "title": "多 Hub 稳定链接精确路由（?hub=hub-beta 命中已配对 Beta Profile 并隔离凭据）",
+      "layer": [
+        "web_desktop_frontend",
+        "mobile_native"
+      ],
+      "actor": "alice",
+      "input": {
+        "pairedProfiles": [
+          "hub-alpha",
+          "hub-beta"
+        ],
+        "activeHubId": "hub-alpha",
+        "permalink": "https://beta.example.test/c/conv_synth_beta_01/m/msg_synth_beta_0007?hub=hub-beta",
+        "nativeDeepLink": "botark://c/conv_synth_beta_01/m/msg_synth_beta_0007?hub=hub-beta&origin=https%3A%2F%2Fbeta.example.test"
+      },
+      "expected": {
+        "matchedHubId": "hub-beta",
+        "usesOnlyTargetHubCredentials": true,
+        "neverSendsAlphaTokenToBeta": true,
+        "loadsTargetConversation": "conv_synth_beta_01",
+        "focusesTargetMessage": "msg_synth_beta_0007"
+      }
+    },
+    {
+      "id": "POS-06",
+      "category": "authorized_viewer_deleted_source_honest_tombstone",
+      "title": "已授权活跃参与者查看已删除源消息：诚实呈现已撤回态且正文/附件均已物理不可读",
+      "layer": [
+        "rust_backend",
+        "web_desktop_frontend"
+      ],
+      "actor": "bob",
+      "input": {
+        "contextRequest": {
+          "method": "GET",
+          "path": "/api/hub/v1/conversations/conv_synth_group_long/messages/msg_synth_deleted_0150/context"
+        },
+        "resolveRequest": {
+          "method": "POST",
+          "path": "/api/hub/v1/messages/references/resolve",
+          "body": {
+            "references": [
+              {
+                "sourceHubId": "hub-alpha",
+                "sourceConversationId": "conv_synth_group_long",
+                "sourceMessageId": "msg_synth_deleted_0150"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "contextHttpStatus": 200,
+        "contextTargetDeleted": true,
+        "contextTargetText": "",
+        "contextTargetAttachmentsCount": 0,
+        "resolveHttpStatus": 200,
+        "resolveItemStatus": "deleted",
+        "resolveItemReasonCode": "SOURCE_MESSAGE_DELETED",
+        "resolveTextPreview": null,
+        "resolveAttachmentsCount": 0
+      }
+    },
+    {
+      "id": "POS-07",
+      "category": "backward_compatibility_legacy_messages_and_reply_to",
+      "title": "向后兼容：旧持久化消息缺失 references 字段正常反序列化，同会话 replyToMessageId 与 references 共存",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "alice",
+      "input": {
+        "legacyRecordMissingReferencesField": true,
+        "postMessageWithBothReplyAndCrossRef": {
+          "conversationId": "conv_synth_group_long",
+          "text": "Replying locally while citing DM context.",
+          "replyToMessageId": "msg_synth_0042",
+          "references": [
+            {
+              "sourceHubId": "hub-alpha",
+              "sourceConversationId": "conv_synth_dm_alice",
+              "sourceMessageId": "msg_synth_dm_0010"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "legacyDeserializeSucceedsWithEmptyReferences": true,
+        "postHttpStatus": 201,
+        "replyToMessageIdPreserved": "msg_synth_0042",
+        "referencesCount": 1
+      }
+    },
+    {
+      "id": "POS-08",
+      "category": "spa_fallback_dotted_ids",
+      "title": "含点号 conversationId / messageId 的 permalink 稳定回退 index.html 且附带完整安全头",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "unauthenticated",
+      "input": {
+        "method": "GET",
+        "path": "/c/conv.v1.synth.dot/m/msg.2026.001"
+      },
+      "expected": {
+        "httpStatus": 200,
+        "contentTypeStartsWith": "text/html",
+        "requiredHeaders": {
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff"
+        }
+      }
+    }
+  ],
+  "negativeVectors": [
+    {
+      "id": "NEG-01",
+      "category": "unauthenticated_api_access",
+      "title": "未登录直访上下文、分页历史与引用解析 API 一律返回统一 401 UNAUTHORIZED",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "unauthenticated",
+      "input": {
+        "requests": [
+          {
+            "method": "GET",
+            "path": "/api/hub/v1/conversations/conv_synth_group_long/messages/msg_synth_0042/context"
+          },
+          {
+            "method": "GET",
+            "path": "/api/hub/v1/conversations/conv_synth_group_long/messages?limit=20"
+          },
+          {
+            "method": "POST",
+            "path": "/api/hub/v1/messages/references/resolve",
+            "body": {
+              "references": [
+                {
+                  "sourceHubId": "hub-alpha",
+                  "sourceConversationId": "conv_synth_group_long",
+                  "sourceMessageId": "msg_synth_0042"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": {
+        "httpStatus": 401,
+        "errorCode": "UNAUTHORIZED",
+        "leaksTargetExistence": false
+      }
+    },
+    {
+      "id": "NEG-02",
+      "category": "unauthenticated_spa_anti_enumeration",
+      "title": "未登录访问 SPA permalink：存在消息与不存在消息返回字节级完全一致的 HTML 与响应头",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "unauthenticated",
+      "input": {
+        "existingPath": "/c/conv_synth_group_long/m/msg_synth_0042",
+        "nonExistentPath": "/c/conv_does_not_exist_999/m/msg_does_not_exist_999"
+      },
+      "expected": {
+        "existingHttpStatus": 200,
+        "nonExistentHttpStatus": 200,
+        "byteIdenticalBody": true,
+        "containsNoConversationTitleOrMessageText": true,
+        "requiredHeadersMatchSpaSecurityPolicy": true
+      }
+    },
+    {
+      "id": "NEG-03",
+      "category": "cross_tenant_anti_enumeration",
+      "title": "跨租户反枚举一致性：租户 B 访问租户 A 真实消息 vs 随机不存在消息响应字节级一致",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "malloryOtherTenant",
+      "input": {
+        "existingTarget": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_group_long",
+          "sourceMessageId": "msg_synth_0042"
+        },
+        "nonExistentTarget": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_nonexistent_zzz",
+          "sourceMessageId": "msg_synth_nonexistent_zzz"
+        }
+      },
+      "expected": {
+        "contextHttpStatusBoth": 404,
+        "contextErrorCodeBoth": "MESSAGE_UNAVAILABLE",
+        "contextBodiesByteIdentical": true,
+        "resolveStatusBoth": "unavailable",
+        "resolveReasonCodeBoth": "MESSAGE_UNAVAILABLE",
+        "leaksAnySourceMetadata": false
+      }
+    },
+    {
+      "id": "NEG-04",
+      "category": "isolated_account_dm_anti_enumeration",
+      "title": "孤立账号 DM 反枚举一致性：同租户孤立账号 Carol 访问 Alice 私有 DM vs 不存在 ID 响应完全一致",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "carolIsolated",
+      "input": {
+        "existingTarget": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_dm_alice",
+          "sourceMessageId": "msg_synth_dm_0010"
+        },
+        "nonExistentTarget": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_dm_fake_404",
+          "sourceMessageId": "msg_synth_dm_fake_404"
+        }
+      },
+      "expected": {
+        "contextHttpStatusBoth": 404,
+        "contextErrorCodeBoth": "MESSAGE_UNAVAILABLE",
+        "contextBodiesByteIdentical": true,
+        "resolveStatusBoth": "unavailable",
+        "resolveReasonCodeBoth": "MESSAGE_UNAVAILABLE",
+        "leaksAnySourceMetadata": false
+      }
+    },
+    {
+      "id": "NEG-05",
+      "category": "isolated_account_group_anti_enumeration",
+      "title": "孤立账号群聊反枚举一致性：无 shared_workspace 授权的孤立账号访问跨账号群聊 vs 不存在 ID 响应完全一致",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "carolIsolated",
+      "input": {
+        "existingTarget": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_group_long",
+          "sourceMessageId": "msg_synth_0042"
+        },
+        "nonExistentTarget": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_group_fake_404",
+          "sourceMessageId": "msg_synth_group_fake_404"
+        }
+      },
+      "expected": {
+        "contextHttpStatusBoth": 404,
+        "contextErrorCodeBoth": "MESSAGE_UNAVAILABLE",
+        "contextBodiesByteIdentical": true,
+        "historyHttpStatusBoth": 404,
+        "historyErrorCodeBoth": "MESSAGE_UNAVAILABLE",
+        "resolveStatusBoth": "unavailable",
+        "resolveReasonCodeBoth": "MESSAGE_UNAVAILABLE"
+      }
+    },
+    {
+      "id": "NEG-06",
+      "category": "removed_member_revoked_access",
+      "title": "被移出群失权后（left_at_ms 非空）旧 permalink 与旧引用卡立即失效且不可枚举",
+      "layer": [
+        "rust_backend",
+        "web_desktop_frontend"
+      ],
+      "actor": "daveRemoved",
+      "input": {
+        "previouslyAccessiblePermalink": "https://bots.example.test/c/conv_synth_group_long/m/msg_synth_0042",
+        "existingReference": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_group_long",
+          "sourceMessageId": "msg_synth_0042",
+          "sourceAttachmentIds": [
+            "att_synth_png_0042"
+          ]
+        }
+      },
+      "expected": {
+        "contextHttpStatus": 404,
+        "contextErrorCode": "MESSAGE_UNAVAILABLE",
+        "resolveStatus": "unavailable",
+        "resolveReasonCode": "MESSAGE_UNAVAILABLE",
+        "attachmentFetchDenied": true,
+        "leaksAnySourceMetadata": false
+      }
+    },
+    {
+      "id": "NEG-07",
+      "category": "source_message_deleted_shreds_content_and_blobs",
+      "title": "源消息删除后正文与附件立即失效：已授权者无法读原正文/附件 blob；未授权者仍返回 MESSAGE_UNAVAILABLE 不暴露已删除态",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "carolIsolated",
+      "input": {
+        "deletedMessageTarget": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_group_long",
+          "sourceMessageId": "msg_synth_deleted_0150",
+          "sourceAttachmentIds": [
+            "att_synth_shredded_0150"
+          ]
+        },
+        "authorizedActorForBlobCheck": "bob"
+      },
+      "expected": {
+        "unauthorizedContextHttpStatus": 404,
+        "unauthorizedContextErrorCode": "MESSAGE_UNAVAILABLE",
+        "unauthorizedResolveStatus": "unavailable",
+        "unauthorizedResolveReasonCode": "MESSAGE_UNAVAILABLE",
+        "unauthorizedDoesNotRevealDeletedStatus": true,
+        "authorizedAttachmentDownloadFailsBecauseShredded": true,
+        "shreddedBlobAbsentFromStorage": true
+      }
+    },
+    {
+      "id": "NEG-08",
+      "category": "restricted_visibility_anti_enumeration",
+      "title": "MessageVisibility::Restricted 不可见反枚举：同群非授权成员 Bob 访问受限消息与不存在消息完全一致且分页自动过滤",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "bob",
+      "input": {
+        "restrictedTarget": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_group_long",
+          "sourceMessageId": "msg_synth_restricted_0099"
+        },
+        "nonExistentTarget": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_group_long",
+          "sourceMessageId": "msg_synth_missing_9999"
+        },
+        "surroundingContextPath": "/api/hub/v1/conversations/conv_synth_group_long/messages/msg_synth_0042/context?before=10&after=80"
+      },
+      "expected": {
+        "contextHttpStatusBoth": 404,
+        "contextErrorCodeBoth": "MESSAGE_UNAVAILABLE",
+        "contextBodiesByteIdentical": true,
+        "resolveStatusBoth": "unavailable",
+        "resolveReasonCodeBoth": "MESSAGE_UNAVAILABLE",
+        "restrictedMessageOmittedFromSurroundingWindowAndHistoryPages": true
+      }
+    },
+    {
+      "id": "NEG-09",
+      "category": "forged_source_attachment_ids",
+      "title": "伪造/跨消息 sourceAttachmentIds 越权：引用 msg_synth_0042 时夹带私聊附件 att_synth_dm_secret_0010 被统一拒绝",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "bob",
+      "input": {
+        "forgedReference": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_group_long",
+          "sourceMessageId": "msg_synth_0042",
+          "sourceAttachmentIds": [
+            "att_synth_png_0042",
+            "att_synth_dm_secret_0010"
+          ]
+        }
+      },
+      "expected": {
+        "writePostHttpStatus": 404,
+        "writePostErrorCode": "MESSAGE_UNAVAILABLE",
+        "resolveItemStatus": "unavailable",
+        "resolveItemReasonCode": "MESSAGE_UNAVAILABLE",
+        "leaksForgedAttachmentExistenceOrName": false
+      }
+    },
+    {
+      "id": "NEG-10",
+      "category": "cross_hub_credential_isolation",
+      "title": "跨 Hub 凭据不外泄：Hub Alpha 收到指向 hub-beta / 未配对 Hub 的引用与链接绝不代理转发凭据",
+      "layer": [
+        "rust_backend",
+        "web_desktop_frontend",
+        "mobile_native"
+      ],
+      "actor": "alice",
+      "input": {
+        "currentHubId": "hub-alpha",
+        "crossHubReference": {
+          "sourceHubId": "hub-unpaired-gamma",
+          "sourceConversationId": "conv_gamma_01",
+          "sourceMessageId": "msg_gamma_01"
+        },
+        "unpairedPermalink": "https://gamma.example.test/c/conv_gamma_01/m/msg_gamma_01?hub=hub-unpaired-gamma",
+        "unpairedNativeDeepLink": "botark://c/conv_gamma_01/m/msg_gamma_01?hub=hub-unpaired-gamma&origin=https%3A%2F%2Fgamma.example.test"
+      },
+      "expected": {
+        "hubResolveItemStatus": "cross_hub",
+        "hubResolveReasonCode": "CROSS_HUB_UNRESOLVED",
+        "serverMakesZeroOutboundRequestsToRemoteHub": true,
+        "clientSendsZeroCredentialsToUnpairedOrigin": true,
+        "clientPromptsUserToAddOrSwitchHub": true
+      }
+    },
+    {
+      "id": "NEG-11",
+      "category": "open_redirect_defense",
+      "title": "Open Redirect 防御：各类恶意 post-login redirect 参数一律被白名单拦截并安全回退 /",
+      "layer": [
+        "web_desktop_frontend",
+        "rust_backend"
+      ],
+      "actor": "unauthenticated",
+      "input": {
+        "maliciousRedirectPayloads": [
+          "https://evil.example.test/c/conv_synth_group_long/m/msg_synth_0042",
+          "http://evil.example.test/phish",
+          "//evil.example.test/c/conv_synth_group_long/m/msg_synth_0042",
+          "/\\evil.example.test/c/conv_synth_group_long/m/msg_synth_0042",
+          "\\/evil.example.test/c/conv_synth_group_long/m/msg_synth_0042",
+          "javascript:alert(1)",
+          "data:text/html,<script>alert(1)</script>",
+          "/c/conv_synth_group_long/m/msg_synth_0042?next=https://evil.example.test",
+          "/c/conv_synth_group_long/m/msg_synth_0042?hub=hub-alpha&token=fake_tok_123",
+          "/c/conv_synth_group_long/m/msg_synth_0042\r\nLocation: https://evil.example.test",
+          "/c/conv_synth_group_long/m/msg_synth_0042@evil.example.test",
+          "/c/../admin/m/msg_synth_0042"
+        ]
+      },
+      "expected": {
+        "sanitizedResultForEveryPayload": "/",
+        "redirectsToExternalOrigin": false
+      }
+    },
+    {
+      "id": "NEG-12",
+      "category": "url_secret_and_content_leak_rejection",
+      "title": "URL 含密钥、Token、Cookie 或消息正文时强制拒检，禁止生成或接受含敏感字段的链接",
+      "layer": [
+        "rust_backend",
+        "web_desktop_frontend",
+        "mobile_native"
+      ],
+      "actor": "alice",
+      "input": {
+        "forbiddenUrls": [
+          "https://bots.example.test/c/conv_synth_group_long/m/msg_synth_0042?token=synth_bearer_value_000",
+          "https://bots.example.test/c/conv_synth_group_long/m/msg_synth_0042?access_token=synth_tok_000",
+          "https://bots.example.test/c/conv_synth_group_long/m/msg_synth_0042?cookie=sid_synth_000",
+          "https://bots.example.test/c/conv_synth_group_long/m/msg_synth_0042?text=leaked_private_body",
+          "https://bots.example.test/c/conv_synth_group_long/m/msg_synth_0042?sig=hmac_synth_000",
+          "https://bots.example.test/c/conv_synth_group_long/m/msg_synth_0042#Bearer%20synth_tok"
+        ]
+      },
+      "expected": {
+        "acceptedByValidator": false,
+        "generatedPermalinkContainsZeroSecretsOrText": true
+      }
+    },
+    {
+      "id": "NEG-13",
+      "category": "offline_unsynced_message_no_fake_permalink",
+      "title": "离线未同步临时消息禁止伪造假 permalink，菜单禁用且不写入剪贴板",
+      "layer": [
+        "web_desktop_frontend",
+        "mobile_native"
+      ],
+      "actor": "alice",
+      "input": {
+        "unsyncedMessages": [
+          {
+            "conversationId": "conv_synth_group_long",
+            "messageId": "local_outbox_0001",
+            "deliveryState": "queued",
+            "seq": null
+          },
+          {
+            "conversationId": "conv_synth_group_long",
+            "messageId": "opt_1766800001_1",
+            "deliveryState": "optimistic",
+            "seq": 0
+          },
+          {
+            "conversationId": "conv_synth_group_long",
+            "messageId": "tmp_failed_0002",
+            "deliveryState": "failed",
+            "seq": null
+          }
+        ]
+      },
+      "expected": {
+        "copyLinkActionEnabled": false,
+        "generatedPermalink": null,
+        "clipboardWritten": false,
+        "displaysSyncRequiredHint": true
+      }
+    },
+    {
+      "id": "NEG-14",
+      "category": "resolve_batch_limit_and_rate_limit",
+      "title": "超大批量 references/resolve 与超频调用被硬上限与限流拒绝",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "alice",
+      "input": {
+        "oversizedBatchCount": 21,
+        "oversizedAttachmentsPerRefCount": 11,
+        "oversizedMessageReferencesOnPost": 6,
+        "burstRequestsIn60s": 61
+      },
+      "expected": {
+        "oversizedBatchHttpStatus": 400,
+        "oversizedBatchErrorCode": "REFERENCE_BATCH_LIMIT_EXCEEDED",
+        "oversizedAttachmentsHttpStatus": 400,
+        "oversizedAttachmentsErrorCode": "INVALID_INPUT",
+        "oversizedPostReferencesHttpStatus": 400,
+        "oversizedPostReferencesErrorCode": "INVALID_INPUT",
+        "burst61stHttpStatus": 429,
+        "burst61stErrorCode": "RATE_LIMITED",
+        "includesRetryAfterHeaderOn429": true
+      }
+    },
+    {
+      "id": "NEG-15",
+      "category": "invalid_id_and_path_traversal_defense",
+      "title": "非法 ID、路径遍历、空字节与超长 ID 在 SPA Fallback 与 API 层均被安全拒绝",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "alice",
+      "input": {
+        "maliciousIdSamples": [
+          "../etc/passwd",
+          "..%2f..%2fsecrets",
+          "conv\\..\\secret",
+          "conv_null\u0000byte",
+          ".hidden_file",
+          "conv with spaces",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      },
+      "expected": {
+        "apiHttpStatus": 400,
+        "apiErrorCode": "INVALID_INPUT",
+        "spaFallbackReadsNoFileOutsideWebDist": true,
+        "leaksInternalFilesystemPath": false
+      }
+    },
+    {
+      "id": "NEG-16",
+      "category": "public_origin_misconfiguration_and_host_header_injection",
+      "title": "非法 publicOrigin 配置启动即拒绝；服务端绝不采信恶意 Host / X-Forwarded-Host 拼装 permalink",
+      "layer": [
+        "rust_backend"
+      ],
+      "actor": "alice",
+      "input": {
+        "invalidPublicOrigins": [
+          "http://bots.example.test",
+          "https://bots.example.test/subpath",
+          "https://user:pass@bots.example.test",
+          "https://bots.example.test?foo=bar",
+          "https://bots.example.test#frag",
+          "https://unlisted.example.test"
+        ],
+        "configuredAllowedOrigins": [
+          "https://bots.example.test"
+        ],
+        "spoofedRequestHeaders": {
+          "Host": "evil.example.test",
+          "X-Forwarded-Host": "evil.example.test"
+        }
+      },
+      "expected": {
+        "invalidConfigRejectedAtStartup": true,
+        "healthPublicOriginMatchesConfiguredOnly": "https://bots.example.test",
+        "spoofedHostNeverAppearsInHandshakeOrResolvedPermalink": true
+      }
+    },
+    {
+      "id": "NEG-17",
+      "category": "group_viewer_isolation_on_cross_ref_to_private_dm",
+      "title": "群聊内引用私有 DM 的观众实时鉴权隔离：写入者 Alice 可见 resolved，同群非 DM 成员 Bob 仅见 MESSAGE_UNAVAILABLE",
+      "layer": [
+        "rust_backend",
+        "web_desktop_frontend"
+      ],
+      "actor": "bob",
+      "input": {
+        "writerActor": "alice",
+        "targetConversationId": "conv_synth_group_long",
+        "referenceInGroupMessage": {
+          "sourceHubId": "hub-alpha",
+          "sourceConversationId": "conv_synth_dm_alice",
+          "sourceMessageId": "msg_synth_dm_0010",
+          "sourceAttachmentIds": [
+            "att_synth_dm_secret_0010"
+          ]
+        }
+      },
+      "expected": {
+        "aliceResolveStatus": "resolved",
+        "bobResolveStatus": "unavailable",
+        "bobResolveReasonCode": "MESSAGE_UNAVAILABLE",
+        "bobSeesZeroDmTitleAuthorTextOrAttachmentName": true
+      }
+    },
+    {
+      "id": "NEG-18",
+      "category": "no_anonymous_attachment_url_and_no_copy_text_impersonation",
+      "title": "禁止把复制正文冒充 permalink；解析结果中的附件路径不得为匿名公网 URL 或含凭据查询串",
+      "layer": [
+        "rust_backend",
+        "web_desktop_frontend"
+      ],
+      "actor": "alice",
+      "input": {
+        "resolvedAttachmentFetchPath": "/api/hub/v1/conversations/conv_synth_group_long/attachments/att_synth_png_0042",
+        "forbiddenAttachmentUrls": [
+          "https://cdn.example.test/public/att_synth_png_0042.png",
+          "https://bots.example.test/api/hub/v1/conversations/conv_synth_group_long/attachments/att_synth_png_0042?token=synth_bearer",
+          "/api/hub/v1/conversations/conv_synth_group_long/attachments/att_synth_png_0042?sig=anon_sig"
+        ]
+      },
+      "expected": {
+        "copyMessageActionWritesOnlyPlainText": true,
+        "copyLinkActionWritesOnlyCanonicalPermalink": true,
+        "resolvedFetchPathRequiresAuthenticatedHeader": true,
+        "forbiddenAttachmentUrlsRejectedByContractCheck": true
+      }
+    }
+  ]
+}

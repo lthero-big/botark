@@ -19,6 +19,12 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import type {
+  BotConversationCursor,
+  DelegationResponse,
+  DelegationTraceHop,
+  TraceableSummaryEntry
+} from '../../shared/hub/types.ts'
 import {
   HubError,
   type DeviceCursorState,
@@ -31,6 +37,7 @@ import {
   type HubEvent,
   type HubExecutionNodeStatus,
   type HubMessageRecord,
+  type MessageVisibility,
   type ReplayWindowState,
   type ResourcePermissionGrant,
   type SignedSyncEnvelope,
@@ -148,6 +155,55 @@ function saveJsonFile<T>(filePath: string, data: T, encryptionKeyBase64Url?: str
 // ---------------------------------------------------------------------------
 
 /** Persisted state for `EventLogStore` (metadata only — ZERO erasable message bodies). */
+export interface PersistedDelegationIdempotencyEntry {
+  requestId: string
+  payloadFingerprint: string
+  response: DelegationResponse
+  cachedResult?: Record<string, unknown>
+}
+
+export interface PersistedDelegationGuardState {
+  traceByCorrelation: Record<string, DelegationTraceHop[]>
+  hopsByCorrelation: Record<string, number>
+  idempotencyRecords: Record<string, PersistedDelegationIdempotencyEntry>
+}
+
+export interface PersistedDelegationApproval {
+  approvalId: string
+  tenantId: string
+  accountId: string
+  requestedByActorId: string
+  sourceConversationId: string
+  targetRouteKey: string
+  callerRouteKey?: string
+  instructionHash: string
+  reasons: string[]
+  status: 'pending' | 'approved' | 'rejected' | 'consumed'
+  createdAtMs: number
+  expiresAtMs: number
+  decidedAtMs?: number
+  decidedByActorId?: string
+  consumedAtMs?: number
+}
+
+export interface PersistedHubRoomMemory {
+  version: number
+  conversationId: string
+  coveredSeq: number
+  foldedCount: number
+  entries: TraceableSummaryEntry[]
+  artifactRefs: Array<{
+    ref: string
+    kind: 'file' | 'url' | 'reference'
+    authorId: string
+    messageId: string
+    seq: number
+    visibility: MessageVisibility
+  }>
+  humanNotes?: string
+  updatedAtMs: number
+}
+
 export interface EventLogSnapshot {
   schemaVersion: 1
   latestLogSeq: number
@@ -163,6 +219,11 @@ export interface EventLogSnapshot {
   executionNodes?: HubExecutionNodeStatus[]
   delegations?: HubDelegationRecord[]
   workspaceGrants?: Array<WorkspaceContactGrant & { tenantId: string; revokedAtMs?: number }>
+  delegationGuardState?: PersistedDelegationGuardState
+  /** Per-Bot incremental context cursors keyed by `${tenantId}::${conversationId}::${botRouteKey}`. */
+  botCursors?: Record<string, BotConversationCursor>
+  /** Traceable Hub RoomMemory snapshots keyed by `${tenantId}::${conversationId}`. */
+  roomMemories?: Record<string, PersistedHubRoomMemory>
 }
 
 export interface EventLogStore {
@@ -231,6 +292,7 @@ export interface SecurityStateSnapshot {
   idempotency: PersistedIdempotencyEntry[]
   seenNonces: PersistedNonceEntry[]
   auditLog: SecurityAuditEntry[]
+  delegationApprovals?: PersistedDelegationApproval[]
 }
 
 export interface SecurityStateStore {

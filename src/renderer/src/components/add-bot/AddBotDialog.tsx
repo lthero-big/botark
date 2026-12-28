@@ -9,8 +9,15 @@ import type { PlatformId } from '@adapters/types'
 import { createId } from '@shared/id'
 import { Camera, ChevronLeft, ChevronRight, ExternalLink, ListPlus, Plus, RefreshCw } from 'lucide-react'
 import { MuseBatchImport } from './MuseBatchImport'
+import {
+  isCloudDirectPlatform,
+  WebCloudConnectorStep,
+  WebDesktopNodeRequirementStep,
+  type CloudDirectPlatformId
+} from './CloudConnectorPanel'
 import { DsBotConnectForm } from '@/components/dsbot/DsBotConnectForm'
 import { OrcaConnectForm } from '@/components/orca/OrcaConnectForm'
+import { getPlatformCapability } from '@/lib/platformCapabilities'
 import { ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
@@ -23,7 +30,7 @@ import { NEW_ROOM_ID } from '@/rooms/roomExport'
 import { useMorphHeight } from '@/hooks/useMorphHeight'
 import { usePlatformLogin } from '@/hooks/usePlatformLogin'
 import { avatarFromFile } from '@/lib/avatarImage'
-import { getBridge } from '@/lib/bridge'
+import { getBridge, isPureWebBrowser } from '@/lib/bridge'
 import { importHarkCredentialsForAccount } from '@/lib/harkCredentialImport'
 import { cn } from '@/lib/cn'
 import { useBotStore } from '@/store/botStore'
@@ -81,6 +88,16 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
   const [dsBotConnectOpen, setDsBotConnectOpen] = useState(false)
   const [orcaConnectOpen, setOrcaConnectOpen] = useState(false)
   const [orcaReady, setOrcaReady] = useState<{ handle: string; displayName: string } | null>(null)
+  const [webCloudPlatform, setWebCloudPlatform] = useState<CloudDirectPlatformId | null>(() =>
+    isPureWebBrowser() && initialPlatform && isCloudDirectPlatform(initialPlatform)
+      ? initialPlatform
+      : null
+  )
+  const [webDesktopNodePlatform, setWebDesktopNodePlatform] = useState<PlatformId | null>(() =>
+    isPureWebBrowser() && initialPlatform && !isCloudDirectPlatform(initialPlatform)
+      ? initialPlatform
+      : null
+  )
   const activeGeminiAccount = useRef<string | null>(null)
   activeGeminiAccount.current = geminiOpen ? login.accountId : null
   const activeQwenAccount = useRef<string | null>(null)
@@ -105,7 +122,18 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
       (a.status === 'online' || a.status === 'busy' || a.status === 'attention')
   )
 
-  const handlePickPlatform = (platformId: PlatformId) => {
+  const handlePickPlatform = (platformId: PlatformId, source: 'user' | 'auto' = 'user') => {
+    const hasDesktopBridge = Boolean(getBridge())
+    if (!hasDesktopBridge) {
+      if (isCloudDirectPlatform(platformId)) {
+        setWebCloudPlatform(platformId)
+        return
+      }
+      if (source === 'user' || isPureWebBrowser()) {
+        setWebDesktopNodePlatform(platformId)
+        return
+      }
+    }
     if (platformId === 'grok' && liveGrokAccounts.length > 0) {
       setGrokAccountChoiceOpen(true)
       return
@@ -146,7 +174,7 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
   useEffect(() => {
     if (!open || !isCurrentWizard() || autoStartedRef.current || !initialPlatform) return
     autoStartedRef.current = true
-    handlePickPlatform(initialPlatform)
+    handlePickPlatform(initialPlatform, 'auto')
   }, [open, initialPlatform, isCurrentWizard, liveGrokAccounts.length])
 
   // Grok Bot: 1 account = many server-side Bots. As soon as sign-in completes,
@@ -235,6 +263,10 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
   const platform = phase.kind === 'idle' ? undefined : getPlatform(phase.platformId)
   const title = batch
     ? t('Batch import Muse accounts')
+    : webCloudPlatform
+      ? `${getPlatform(webCloudPlatform).name} · 云端连接器`
+    : webDesktopNodePlatform
+      ? `${getPlatform(webDesktopNodePlatform).name} · 桌面执行节点`
     : geminiOpen ? t('Configure Gemini connection')
     : qwenOpen ? t('Configure Qwen connection')
     : doubaoOpen ? t('Configure Doubao connection')
@@ -268,6 +300,24 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
             label={t('Back')}
             size="sm"
             onClick={() => confirmLeaveBatch() && setBatch(false)}
+            className="-ml-1"
+          >
+            <ChevronLeft />
+          </IconButton>
+        ) : webCloudPlatform ? (
+          <IconButton
+            label={t('Back')}
+            size="sm"
+            onClick={() => setWebCloudPlatform(null)}
+            className="-ml-1"
+          >
+            <ChevronLeft />
+          </IconButton>
+        ) : webDesktopNodePlatform ? (
+          <IconButton
+            label={t('Back')}
+            size="sm"
+            onClick={() => setWebDesktopNodePlatform(null)}
             className="-ml-1"
           >
             <ChevronLeft />
@@ -475,7 +525,23 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
               onDone={(name, avatar) => finish('orca', name, avatar)}
             />
           )}
-          {!batch && phase.kind === 'idle' && !grokAccountChoiceOpen && !geminiOpen && !qwenOpen && !doubaoOpen && !hermesConnectOpen && !hermesReady && !dsBotConnectOpen && !orcaConnectOpen && !orcaReady && (
+          {!batch && webCloudPlatform && (
+            <WebCloudConnectorStep
+              key={`web-cloud-${webCloudPlatform}`}
+              platformId={webCloudPlatform}
+              onSuccess={() => {
+                created.current = true
+                onClose()
+              }}
+            />
+          )}
+          {!batch && webDesktopNodePlatform && (
+            <WebDesktopNodeRequirementStep
+              key={`web-node-${webDesktopNodePlatform}`}
+              platformId={webDesktopNodePlatform}
+            />
+          )}
+          {!batch && phase.kind === 'idle' && !webCloudPlatform && !webDesktopNodePlatform && !grokAccountChoiceOpen && !geminiOpen && !qwenOpen && !doubaoOpen && !hermesConnectOpen && !hermesReady && !dsBotConnectOpen && !orcaConnectOpen && !orcaReady && (
             <PlatformStep
               key="platform"
               listRef={listRef}
@@ -736,13 +802,16 @@ function PlatformStep({
   const t = useT()
   return (
     <div className="animate-veil-in">
-      <ul ref={listRef} className="flex flex-col gap-0.5" onKeyDown={moveFocus} aria-label={t('Platforms')}>
+      <ul ref={listRef} className="flex max-h-[56vh] flex-col gap-0.5 overflow-y-auto pr-1" onKeyDown={moveFocus} aria-label={t('Platforms')}>
         {platforms.map((p) => {
           const highlighted = initialPlatform === p.id
+          const cap = getPlatformCapability(p.id)
           return (
             <li key={p.id}>
               <button
                 type="button"
+                data-platform-id={p.id}
+                data-connector-tier={cap.tier}
                 data-initial-platform={highlighted ? 'true' : undefined}
                 onClick={() => onPick(p.id)}
                 className={cn(
@@ -755,6 +824,18 @@ function PlatformStep({
                 <PlatformGlyph platform={p} size="md" />
                 <span className="min-w-0 flex-1 truncate text-[14px] font-medium text-ink">
                   {p.name}
+                </span>
+                <span
+                  className={cn(
+                    'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium',
+                    cap.tierBadgeTone === 'cloud'
+                      ? 'bg-status-online/10 text-status-online-ink'
+                      : cap.tierBadgeTone === 'gateway'
+                        ? 'bg-accent-50 text-accent-700'
+                        : 'bg-sunken text-ink-muted'
+                  )}
+                >
+                  {cap.tierBadgeLabel}
                 </span>
                 <ChevronRight
                   className={cn(

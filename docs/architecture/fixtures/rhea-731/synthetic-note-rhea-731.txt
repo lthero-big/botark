@@ -1,0 +1,4 @@
+BOTARK-RHEA-731-TEXT-SYNTHETIC
+fixtureId=rhea-731-note-v1
+verificationToken=RHEA-731-TXT-BRAVO-77
+privacy=synthetic-only-no-user-data

@@ -61,8 +61,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.qybaihe.botark.model.PlatformId
+import com.qybaihe.botark.service.BotArkDeepLink
+import com.qybaihe.botark.service.HubOAuthPkce
 import com.qybaihe.botark.service.LocalNotificationPoster
+import com.qybaihe.botark.service.LockedDeepLinkDecision
+import com.qybaihe.botark.service.LockedDeepLinkGate
 import com.qybaihe.botark.service.VisibleScreen
+import com.qybaihe.botark.service.classifyBotArkDeepLink
 import com.qybaihe.botark.ui.screens.AddBotPickerSheet
 import com.qybaihe.botark.ui.screens.AddHermesDialog
 import com.qybaihe.botark.ui.screens.AddStandaloneWebBotSheet
@@ -70,7 +75,6 @@ import com.qybaihe.botark.ui.screens.ApprovalsScreen
 import com.qybaihe.botark.ui.screens.BotListScreen
 import com.qybaihe.botark.ui.screens.ChatScreen
 import com.qybaihe.botark.ui.screens.CreateRoomSheet
-import com.qybaihe.botark.ui.screens.QRScannerSheet
 import com.qybaihe.botark.ui.screens.RoomChatScreen
 import com.qybaihe.botark.ui.screens.RoomsScreen
 import com.qybaihe.botark.ui.screens.StandaloneWebScreen
@@ -78,6 +82,8 @@ import com.qybaihe.botark.ui.screens.SyncSettingsScreen
 import com.qybaihe.botark.ui.theme.ArkColors
 import com.qybaihe.botark.ui.theme.ArkMonoFamily
 import com.qybaihe.botark.ui.theme.ArkSansFamily
+import androidx.compose.ui.tooling.preview.Preview
+import com.qybaihe.botark.viewmodel.BotArkUiState
 import com.qybaihe.botark.ui.theme.BotArkTheme
 import com.qybaihe.botark.viewmodel.BotArkViewModel
 
@@ -88,10 +94,24 @@ enum class MainTab(val label: String, val icon: ImageVector) {
     SYNC(tr("同步"), Icons.Rounded.Sensors)
 }
 
+
+internal object ServerEntry {
+    val tab = MainTab.SYNC
+    const val expandPanel = true
+}
+
 class MainActivity : ComponentActivity() {
     private var unlocked = false
     private var locked by mutableStateOf(false)
     private var auth: android.os.CancellationSignal? = null
+    private val lockedDeepLinkGate = LockedDeepLinkGate<Intent>(
+        oauthStateMatcher = { incomingState ->
+            runCatching {
+                val pending = com.qybaihe.botark.service.SecureVault(application).loadPendingOAuth()
+                pending != null && HubOAuthPkce.constantTimeEquals(pending.appState, incomingState)
+            }.getOrDefault(false)
+        }
+    )
 
     override fun onStop() {
         if (unlocked && android.os.Build.VERSION.SDK_INT >= 30 &&
@@ -113,7 +133,25 @@ class MainActivity : ComponentActivity() {
             .setTitle("解锁 BotArk").setAllowedAuthenticators(flags).build()
             .authenticate(signal, mainExecutor, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult) {
-                    if (auth === signal && !signal.isCanceled) locked = false
+                    if (auth === signal && !signal.isCanceled) {
+                        locked = false
+                        lockedDeepLinkGate.consumeOnUnlockSucceeded()?.let { pendingIntent ->
+                            setIntent(pendingIntent)
+                            handleIncomingIntent(pendingIntent)
+                        }
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (auth === signal) {
+                        lockedDeepLinkGate.onUnlockCancelledOrFailed()
+                    }
+                }
+
+                override fun onAuthenticationFailed() {
+                    if (auth === signal) {
+                        lockedDeepLinkGate.onUnlockCancelledOrFailed()
+                    }
                 }
             })
     }
@@ -122,6 +160,8 @@ class MainActivity : ComponentActivity() {
 
     private val navReducer = NotificationNavReducer()
     private val navEventState = mutableStateOf<NotificationNavEvent?>(null)
+    private val messageEvent = mutableStateOf<Pair<Long, String>?>(null)
+    private val oauthCallbackState = mutableStateOf<Pair<Long, String>?>(null)
     private val notifPermissionGranted = mutableStateOf(false)
 
     private val foregroundObserver = LifecycleEventObserver { _, event ->
@@ -149,6 +189,7 @@ class MainActivity : ComponentActivity() {
                     android.app.AlertDialog.Builder(this)
                         .setMessage("确认永久删除本机加密数据？")
                         .setPositiveButton("删除并重新配对") { _, _ ->
+                            lockedDeepLinkGate.clear()
                             com.qybaihe.botark.ui.screens.HubDirectory.reset()
                             com.qybaihe.botark.service.SecureVault.reset(application)
                             intent = android.content.Intent()
@@ -165,7 +206,7 @@ class MainActivity : ComponentActivity() {
         notificationPoster.ensureChannels()
         notifPermissionGranted.value = notificationPoster.hasPermission()
         lifecycle.addObserver(foregroundObserver)
-        if (!locked) handleIncomingIntent(intent)
+        dispatchOrQueueIntent(intent)
 
         setContent {
             BotArkTheme {
@@ -176,6 +217,10 @@ class MainActivity : ComponentActivity() {
                 } else BotArkRoot(
                     viewModel = viewModel,
                     navEvent = navEventState.value,
+                    messageEvent = messageEvent.value,
+                    consumeMessage = { messageEvent.value = null },
+                    oauthCallbackEvent = oauthCallbackState.value,
+                    onConsumeOAuthCallback = { oauthCallbackState.value = null },
                     notificationPermissionGranted = notifPermissionGranted.value,
                     onNotificationPermissionResult = { granted -> notifPermissionGranted.value = granted }
                 )
@@ -185,25 +230,63 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (!unlocked || locked) return
-        setIntent(intent)
-        handleIncomingIntent(intent)
+        dispatchOrQueueIntent(intent)
     }
 
     override fun onDestroy() {
+        auth?.cancel()
+        auth = null
+        lockedDeepLinkGate.clear()
         lifecycle.removeObserver(foregroundObserver)
         super.onDestroy()
+    }
+
+    private fun dispatchOrQueueIntent(intent: Intent?) {
+        if (intent == null) return
+        if (isMessageIntent(intent)) {
+            if (unlocked) {
+                setIntent(intent)
+                handleIncomingIntent(intent)
+            }
+            return
+        }
+        val result = lockedDeepLinkGate.onIncoming(
+            rawUri = intent.dataString,
+            payload = intent,
+            vaultUnlocked = unlocked,
+            appLocked = locked
+        )
+        if (result.decision == LockedDeepLinkDecision.DISPATCH_NOW && result.payload != null) {
+            setIntent(result.payload)
+            handleIncomingIntent(result.payload)
+        }
     }
 
     private fun emitNav(tab: String?, botId: String? = null, roomId: String? = null) {
         navReducer.reduce(tab, botId, roomId)?.let { navEventState.value = it }
     }
 
+    private fun isMessageIntent(intent: Intent): Boolean {
+        if (intent.action != Intent.ACTION_VIEW) return false
+        val data = intent.data ?: return false
+        return when (data.scheme?.lowercase()) {
+            "https" -> true
+            "botark" -> data.host == "c"
+            else -> false
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if (isMessageIntent(intent)) {
+            messageEvent.value = System.nanoTime() to intent.dataString.orEmpty().take(2049)
+            return
+        }
         val data = intent.data
-        if (data != null && data.scheme.equals("botark", ignoreCase = true)) {
-            viewModel.pair(data.toString())
+        when (val link = classifyBotArkDeepLink(data?.toString())) {
+            is BotArkDeepLink.Pair -> viewModel.pair(link.rawUri)
+            is BotArkDeepLink.OAuthCallback -> oauthCallbackState.value = System.nanoTime() to link.rawUri
+            BotArkDeepLink.Unknown -> Unit
         }
         intent.getStringExtra(EXTRA_NOTIF_TAB)?.let { tab ->
             emitNav(
@@ -282,6 +365,10 @@ private fun RequestNotificationPermissionEffect(
 private fun BotArkRoot(
     viewModel: BotArkViewModel,
     navEvent: NotificationNavEvent?,
+    messageEvent: Pair<Long, String>?,
+    consumeMessage: () -> Unit,
+    oauthCallbackEvent: Pair<Long, String>?,
+    onConsumeOAuthCallback: () -> Unit,
     notificationPermissionGranted: Boolean,
     onNotificationPermissionResult: (Boolean) -> Unit
 ) {
@@ -309,10 +396,14 @@ private fun BotArkRoot(
             } }
         )
     }
+    var expandHub by remember { mutableStateOf(false) }
     var currentTab by remember { mutableStateOf(MainTab.CHATS) }
     var activeBotId by remember { mutableStateOf<String?>(null) }
     var activeRoomId by remember { mutableStateOf<String?>(null) }
-    var showScanner by remember { mutableStateOf(false) }
+    val connectServer: () -> Unit = {
+        expandHub = ServerEntry.expandPanel
+        currentTab = ServerEntry.tab
+    }
     var showCreateRoom by remember { mutableStateOf(false) }
     var showAddHermes by remember { mutableStateOf(false) }
     var showAddPicker by remember { mutableStateOf(false) }
@@ -337,6 +428,14 @@ private fun BotArkRoot(
         currentTab = event.target.tab.toMainTab()
         activeBotId = event.target.botId
         activeRoomId = event.target.roomId
+    }
+    LaunchedEffect(oauthCallbackEvent, messageEvent) {
+        if (oauthCallbackEvent != null || messageEvent != null) {
+            activeBotId = null
+            activeRoomId = null
+            expandHub = true
+            currentTab = MainTab.SYNC
+        }
     }
     LaunchedEffect(currentTab, activeBotId, activeRoomId) {
         val visible: VisibleScreen = when {
@@ -399,9 +498,10 @@ private fun BotArkRoot(
         } else {
             when (currentTab) {
                 MainTab.CHATS -> BotListScreen(
+                    hasHub = if (state.snapshot.bots.isEmpty()) hasSavedHub() else null,
+                    onConnectServer = connectServer,
                     state = state,
                     onOpenBot = { activeBotId = it },
-                    onOpenScanner = { showScanner = true },
                     onOpenAddPicker = { showAddPicker = true },
                     onPickPlatform = handlePickPlatform,
                     onReconnect = { viewModel.reconnectDesktop() },
@@ -415,7 +515,7 @@ private fun BotArkRoot(
                 MainTab.ROOMS -> RoomsScreen(
                     state = state,
                     onOpenRoom = { activeRoomId = it },
-                    onOpenScanner = { showScanner = true },
+                    onConnectServer = connectServer,
                     onReconnect = { viewModel.reconnectDesktop() },
                     onOpenCreateRoom = { showCreateRoom = true },
                     onOpenBot = { botId ->
@@ -432,8 +532,11 @@ private fun BotArkRoot(
                     onSubmitSecret = { decision, option, value, scope -> viewModel.decideDecision(decision, option, value, scope) }
                 )
                 MainTab.SYNC -> SyncSettingsScreen(
+                    expandHub = expandHub,
                     state = state,
-                    onOpenScanner = { showScanner = true },
+                    messageEvent = messageEvent, consumeMessage = consumeMessage,
+                    pendingOAuthCallbackUri = oauthCallbackEvent?.second,
+                    onConsumeOAuthCallback = onConsumeOAuthCallback,
                     onReconnect = { viewModel.reconnectDesktop() },
                     onUnpair = { viewModel.unpairDesktop() },
                     onOpenAddHermes = { showAddHermes = true },
@@ -458,6 +561,7 @@ private fun BotArkRoot(
                 onSelect = { tab ->
                     activeBotId = null
                     activeRoomId = null
+                    expandHub = false
                     currentTab = tab
                 }
             )
@@ -465,17 +569,6 @@ private fun BotArkRoot(
         SnackbarHost(
             hostState = commandSnackbar,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (activeBotId == null && activeRoomId == null) 72.dp else 0.dp)
-        )
-    }
-
-    if (showScanner) {
-        QRScannerSheet(
-            pairingBusy = state.pairingBusy,
-            lastError = state.lastError,
-            onPair = { uri ->
-                viewModel.pair(uri) { showScanner = false }
-            },
-            onDismiss = { showScanner = false }
         )
     }
 
@@ -514,7 +607,6 @@ private fun BotArkRoot(
     if (showAddPicker) {
         AddBotPickerSheet(
             onPickPlatform = handlePickPlatform,
-            onOpenScanner = { showScanner = true },
             onDismiss = { showAddPicker = false }
         )
     }
@@ -527,7 +619,6 @@ private fun BotArkRoot(
                 currentTab = MainTab.CHATS
                 activeBotId = created.id
             },
-            onSwitchToQR = { showScanner = true },
             onDismiss = { pendingWebPlatform = null }
         )
     }
@@ -601,6 +692,33 @@ private fun FloatingObsidianDock(
                         maxLines = 1
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun hasSavedHub(): Boolean? {
+    val context = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    return androidx.compose.runtime.produceState<Boolean?>(null, context) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.qybaihe.botark.service.SecureVault(context).prefs.all.keys.any { it.startsWith("hub:") }
+        }
+    }.value
+}
+
+@Preview(widthDp = 375, heightDp = 812, locale = "zh")
+@Preview(widthDp = 390, heightDp = 844, locale = "zh")
+@Composable
+private fun FirstLaunchPreview() {
+    BotArkTheme(darkTheme = false) {
+        Box(Modifier.fillMaxSize()) {
+            BotListScreen(
+                hasHub = false, onConnectServer = {}, state = BotArkUiState(), onOpenBot = {},
+                onOpenAddPicker = {}, onPickPlatform = {}, onReconnect = {}
+            )
+            Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)) {
+                FloatingObsidianDock(MainTab.CHATS, 0) {}
             }
         }
     }

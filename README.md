@@ -318,7 +318,7 @@ No — official macOS `.dmg` releases are signed with an **Apple Developer ID** 
 <details>
 <summary><b>How are my tokens, local files, and MCP tools protected?</b></summary>
 
-Credentials stay locally on your computer (`~/Library/Application Support/botark` on macOS, `%APPDATA%\botark` on Windows) encrypted via OS Keychain / DPAPI (`safeStorage`). Local workspace access is strictly confined to folders you explicitly allowlist (`realpath`-checked against symlink traversal), and every MCP tool call requires explicit human approval before execution. Upgrading from legacy `BotHub` automatically migrates your local profile with zero account loss.
+Credentials stay locally on your computer (`~/Library/Application Support/botark` on macOS, `%APPDATA%\botark` on Windows) encrypted via OS Keychain / DPAPI (`safeStorage`). Local workspace access is strictly confined to folders you explicitly allowlist (`realpath`-checked against symlink traversal), and every MCP tool call requires explicit human approval before execution. Upgrading from legacy `BotHub` automatically migrates your local profile with zero account loss. See [**PRIVACY.md**](PRIVACY.md) for the code-verified network, storage, Rust Hub boundary, and grep audit guide.
 
 </details>
 

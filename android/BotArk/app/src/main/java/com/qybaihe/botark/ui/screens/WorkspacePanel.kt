@@ -23,9 +23,9 @@ internal fun WorkspacePanel(
     Text("通讯范围 · " + (profile.workspace?.let { "共享协作空间 · $it" } ?: "隔离账号"))
     Text(when {
         state.grant == null -> "配对后才能同步权限。"
-        !current.supportsWorkspace -> "请先测连。未确认 Hub 支持协作时，跨账号通讯关闭。"
-        !applied -> "本机策略尚未获 Hub 确认。请重试或在原平台核对权限。"
-        else -> "Hub 已确认本机策略。只显示双方均已授权的联系人。"
+        !current.supportsWorkspace -> "请先测连。未确认服务器支持协作时，跨账号通讯关闭。"
+        !applied -> "本机策略尚未获服务器确认。请重试或在原平台核对权限。"
+        else -> "服务器已确认本机策略。只显示双方均已授权的联系人。"
     })
     OutlinedTextField(space, { space = it }, enabled = !busy, singleLine = true,
         label = { Text("协作空间 ID（留空退出）") })
@@ -51,8 +51,8 @@ internal fun WorkspacePanel(
             val next = space.trim().ifBlank { null }
             val limits = if (next == null) emptySet() else denied
             submit {
-                if (current.setWorkspace(next, limits)) "Hub 已确认通讯策略"
-                else "仅本机已更新，Hub 未确认"
+                if (current.setWorkspace(next, limits)) "服务器已确认通讯策略"
+                else "仅本机已更新，服务器未确认"
             }
         }) { Text("确认") } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } })
@@ -108,7 +108,7 @@ internal fun WorkspacePanel(
                                 selected = null
                                 chosen = null
                             }
-                            if (status == "accepted") "Hub 已受理" else "Hub 已确认完成"
+                            if (status == "accepted") "服务器已受理" else "服务器已确认完成"
                         }
                     }) { Text("确认提交") } },
                     dismissButton = { TextButton(enabled = !busy, onClick = { selected = null; chosen = null }) { Text("取消") } })

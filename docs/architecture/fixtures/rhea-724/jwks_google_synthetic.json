@@ -1,0 +1,38 @@
+{
+  "schemaVersion": "rhea-724-synthetic-jwks/v1",
+  "privacyAttestation": {
+    "syntheticOnly": true,
+    "containsPrivateKeyMaterial": false,
+    "containsRealCredentials": false
+  },
+  "keys": [
+    {
+      "kty": "RSA",
+      "alg": "RS256",
+      "use": "sig",
+      "kid": "synth-google-k1",
+      "n": "4glMRZ4TOLbvebQFGRZQZkGFJt1NKy-DxGi-kw5lKkwLXzsQZmNUTP4o0TxUlZFrQ6dNxjJVurYGycYCk6QWnCVtJQULerGCU83H1XpK1QAyir4786Yb8AZIvQlA5Jg3FZeVhwBODDkjDbaPCb15IZ1C89wpx-1v5rZHGz0biEsxMSEHmes274jIyKxq4x8OXw8vpkr7oh1WLZjULrZsrdARAkyoRlkjWeWdc6_MISgy97li8Jv7bpr4cEqmF6rChZOQisz-P_Y1azFskVB0DdsBMRC58SzIMtLUjNoWqmDlZQHI3MBdDdYJYbvGwfOjxrG704eq7IdFugSLHoJ0OQ",
+      "e": "AQAB"
+    }
+  ],
+  "rotatedKeysetForRefreshTest": {
+    "keys": [
+      {
+        "kty": "RSA",
+        "alg": "RS256",
+        "use": "sig",
+        "kid": "synth-google-k1",
+        "n": "4glMRZ4TOLbvebQFGRZQZkGFJt1NKy-DxGi-kw5lKkwLXzsQZmNUTP4o0TxUlZFrQ6dNxjJVurYGycYCk6QWnCVtJQULerGCU83H1XpK1QAyir4786Yb8AZIvQlA5Jg3FZeVhwBODDkjDbaPCb15IZ1C89wpx-1v5rZHGz0biEsxMSEHmes274jIyKxq4x8OXw8vpkr7oh1WLZjULrZsrdARAkyoRlkjWeWdc6_MISgy97li8Jv7bpr4cEqmF6rChZOQisz-P_Y1azFskVB0DdsBMRC58SzIMtLUjNoWqmDlZQHI3MBdDdYJYbvGwfOjxrG704eq7IdFugSLHoJ0OQ",
+        "e": "AQAB"
+      },
+      {
+        "kty": "RSA",
+        "alg": "RS256",
+        "use": "sig",
+        "kid": "synth-google-k2-rotated",
+        "n": "0rGetsHP4F1cmMFNkJ92rbGl6koVosYYU0iRPJLvo_qHfEVPeJd-cFawLo7peWOn9BhLSswZtsh2egb00JkamM0iKwqhPiVGOKClDXxxj5pxKGSrtBIsUALdfoXJjyjdK1PM3SyCG4n61YQYdaNBqgh3-Ja5NzzNOpA2WkimJfErt5KCBT6I5A4V4X9yj0Ppb1iOMCpJrR1e-klAy6PwGYY23tTmgIUKj9V57E7pplkrjHBv2X8BPwRCEqHnYAYhXKXmQDTko1wYmx2lJ445C90mtFS8z1ld2RnN81DKxV20-Qg0gV6F4vl8bOve1EgOOqT_BNZJyPuNLddHNZFPfw",
+        "e": "AQAB"
+      }
+    ]
+  }
+}

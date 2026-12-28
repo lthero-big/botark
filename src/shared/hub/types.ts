@@ -268,6 +268,8 @@ export interface Conversation {
   tenantId: string
   accountId: string
   kind: ConversationKind
+  /** Session surface layering (`rhea-680-collab-contract/v1`): defaults to `'internal_collab'` for `delegation`, else `'inbox'`. */
+  surface?: 'inbox' | 'internal_collab'
   title: string
   topic?: string
   status: ConversationStatus
@@ -579,6 +581,8 @@ export type HubEventType =
   | 'run.updated'
   | 'cursor.advanced'
   | 'delegation.updated'
+  | 'collab_run.updated'
+  | 'collab_thread.updated'
   | 'decision.revision_created'
   | 'decision.approved'
   | 'external_task.synced'
@@ -670,6 +674,7 @@ export interface ConversationReadWatermark {
 export interface LightweightConversationPreview {
   conversationId: string
   kind: ConversationKind
+  surface?: 'inbox' | 'internal_collab'
   boardroomMode?: boolean
   title: string
   lastSeq: ConversationSeq
@@ -1574,6 +1579,8 @@ export interface HubHandshakeInfo {
   readonly supportedTransports?: readonly HubTransportCapability[]
   readonly wsPath?: string
   readonly serverTimeMs?: number
+  /** Controlled public origin configured on Hub (`BOTARK_HUB_PUBLIC_ORIGIN`), or null when unset. */
+  readonly publicOrigin?: string | null
 }
 
 /**
@@ -1641,12 +1648,46 @@ export interface HubExecutionNodeStatus {
   readonly displayName: string
   readonly platform: 'mac' | 'windows' | 'linux'
   readonly status: ExecutionNodeOnlineStatus
+  readonly catalogBotKeys?: readonly string[]
   readonly exposedBotKeys: readonly string[]
+  readonly directDmBotKeys?: readonly string[]
   readonly lastHeartbeatAtMs: number
   readonly offlineReason?: string
+  readonly relayMediaCapabilities?: {
+    readonly version: number
+    readonly supportsInboundAttachments: boolean
+    readonly allowedInboundMimes: string[]
+    readonly maxInboundBytesPerFile: number
+    readonly maxInboundFilesPerRun: number
+    readonly supportsOutboundArtifacts: boolean
+    readonly allowedOutboundMimes: string[]
+    readonly maxOutboundBytesPerFile: number
+    readonly maxOutboundArtifactsPerRun: number
+    readonly perBotOverrides?: Record<
+      string,
+      {
+        readonly supportsInboundAttachments?: boolean
+        readonly allowedInboundMimes?: string[]
+        readonly maxInboundBytesPerFile?: number
+        readonly maxInboundFilesPerRun?: number
+        readonly supportsOutboundArtifacts?: boolean
+        readonly allowedOutboundMimes?: string[]
+        readonly maxOutboundBytesPerFile?: number
+        readonly maxOutboundArtifactsPerRun?: number
+      }
+    >
+  }
 }
 
 export interface HubBotDirectoryItem {
+  readonly connectorState?: 'ready' | 'login_required' | 'auth_expired' | 'error' | 'unknown'
+  readonly executionCapability?: 'cloud_direct' | 'private_gateway' | 'remote_isolated_relay' | 'catalog_only_manual_bridge'
+  readonly directDmCapability?: 'cloud_direct' | 'private_gateway' | 'remote_isolated_relay' | 'catalog_only_manual_bridge'
+  readonly nodeDisplayName?: string
+  readonly effectiveLocality?: string
+  readonly visibilityScope?: 'owner_only' | 'shared_workspace'
+  readonly tombstonedAtMs?: number | null
+  readonly availability?: import('./botAvailability').BotAvailabilityResolution
   readonly route: BotRouteTuple
   readonly routeKey: string
   readonly tenantId: string
@@ -1662,6 +1703,14 @@ export interface HubBotDirectoryItem {
   readonly acceptsDelegation: boolean
   readonly enabled: boolean
   readonly disambiguationLabel: string
+  readonly avatar?: {
+    readonly kind: string
+    readonly value: string
+    readonly color?: string
+  }
+  readonly role?: string
+  readonly groupId?: string
+  readonly configVersion?: number
 }
 
 /**
@@ -1799,4 +1848,95 @@ export interface HubCompatibilityVerdict {
   readonly preserveOfflineOutbox: true
   readonly preservedOutboxCount: number
   readonly preservedCacheEntries: number
+}
+
+/* -------------------------------------------------------------------------- */
+/* RHEA-736: Message Permalink, Context Pagination & Cross-Conversation Refs  */
+/* Contract ID: rhea-736-message-permalink-and-cross-ref/v1                   */
+/* -------------------------------------------------------------------------- */
+
+export interface HubMessageReference {
+  readonly sourceHubId: string
+  readonly sourceConversationId: string
+  readonly sourceMessageId: string
+  readonly sourceAttachmentIds?: readonly string[]
+}
+
+export interface ResolvedReferenceAttachment {
+  readonly attachmentId: string
+  readonly name: string
+  readonly mimeType: string
+  readonly sniffedMimeType?: string
+  readonly sizeBytes: number
+  readonly sha256?: string
+  readonly width?: number
+  readonly height?: number
+  readonly status: 'bound' | string
+  readonly fetchPath: string
+}
+
+export interface ResolvedMessageReferencePreview {
+  readonly hubId: string
+  readonly conversationId: string
+  readonly conversationTitle: string
+  readonly conversationKind: ConversationKind | string
+  readonly messageId: string
+  readonly seq: number
+  readonly authorId: string
+  readonly authorKind: 'human' | 'bot' | string
+  readonly authorDisplayName?: string
+  readonly createdAtMs: number
+  readonly textPreview: string
+  readonly hasMoreText: boolean
+  readonly permalink?: string | null
+  readonly attachments: readonly ResolvedReferenceAttachment[]
+}
+
+export type ResolvedMessageReferenceItem =
+  | {
+      readonly ref: HubMessageReference
+      readonly status: 'resolved'
+      readonly reasonCode: 'OK' | string
+      readonly preview: ResolvedMessageReferencePreview
+    }
+  | {
+      readonly ref: HubMessageReference
+      readonly status: 'deleted'
+      readonly reasonCode: 'SOURCE_MESSAGE_DELETED' | string
+      readonly deletedAtMs?: number | null
+      readonly textPreview: null
+      readonly attachments: readonly []
+    }
+  | {
+      readonly ref: HubMessageReference
+      readonly status: 'unavailable'
+      readonly reasonCode: 'MESSAGE_UNAVAILABLE' | string
+    }
+  | {
+      readonly ref: HubMessageReference
+      readonly status: 'cross_hub'
+      readonly reasonCode: 'CROSS_HUB_UNRESOLVED' | string
+    }
+
+export interface MessageContextWindow {
+  readonly beforeRequested: number
+  readonly afterRequested: number
+  readonly firstSeq: number | null
+  readonly lastSeq: number | null
+  readonly hasBefore: boolean
+  readonly hasAfter: boolean
+  readonly beforeCursor: string | null
+  readonly afterCursor: string | null
+  readonly latestVisibleSeq: number
+}
+
+export interface ConversationMessagesPagination {
+  readonly limit: number
+  readonly firstSeq: number | null
+  readonly lastSeq: number | null
+  readonly hasBefore: boolean
+  readonly hasAfter: boolean
+  readonly beforeCursor: string | null
+  readonly afterCursor: string | null
+  readonly latestVisibleSeq: number
 }

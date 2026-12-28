@@ -1,0 +1,120 @@
+import { useEffect, useRef } from 'react'
+import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { useAccountSyncSettingsStore } from './accountSyncSettings'
+import { localGrant, localRoutes } from './localNodeAccess'
+
+/**
+ * Controlled `AccountSyncController` (`RHEA-768 P1-3`).
+ *
+ * Safety invariants:
+ * - Cross-device sync switch is persisted per `(hubId, accountId)` and defaults to `false`.
+ * - NEVER silently publishes new local bots while disabled.
+ * - NEVER performs startup diff-based batch deletion (protects existing 9 synced bots).
+ * - When enabled, incrementally publishes newly added bots and syncs displayName/group/connector
+ *   changes with `expectedConfigVersion` conflict protection; single-entry tombstones are issued
+ *   ONLY when the user explicitly deletes a bot or switches its sub-account.
+ */
+export function useLocalDirectory() {
+  const scope = useHubConnectionStore(s => s.getActiveScopedData())
+  const session = useHubConnectionStore(s => s.getActiveSession())
+  const connected = useHubConnectionStore(s => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected')
+  const syncPref = useAccountSyncSettingsStore(s =>
+    s.getPreference(scope?.hubId, scope?.accountId)
+  )
+  const crossDeviceSyncEnabled = syncPref.crossDeviceSyncEnabled
+
+  // Track previously observed `(botId -> routeKey)` ONLY after an enabled steady-state snapshot,
+  // so explicit local deletions or sub-account switches emit a single targeted tombstone.
+  const trackedRoutesRef = useRef<{ scopeKey: string; map: Map<string, string> } | null>(null)
+
+  useEffect(() => {
+    const bridge = globalThis.window?.botark?.executionNode
+    if (!connected || !bridge || !scope) return
+    void bridge.getStatus().then(node => {
+      if (node.hubId === scope.hubId && node.accountId === scope.accountId && node.enabled &&
+          node.status === 'online') return bridge.heartbeatNow()
+      return undefined
+    }).catch(() => undefined)
+  }, [scope?.hubId, scope?.accountId, connected])
+
+  const signature = useBotStore(s => JSON.stringify(s.bots.map(b => {
+    const g = localGrant(b, s.accounts[b.activeAccountId])
+    return [g.botId, g.localAccountId, g.providerId, g.displayName, g.groupId ?? '', g.selectedAgentId ?? '', g.connectorState]
+  })))
+
+  useEffect(() => {
+    if (!connected || !scope?.policy || !session?.deviceId || !window.botark?.executionNode) return
+    const scopeKey = `${scope.hubId}::${scope.accountId}`
+    const reconcile = async () => {
+      const hub = useHubConnectionStore.getState()
+      const liveScope = hub.getActiveScopedData()
+      if (!liveScope || liveScope.bots !== scope.bots) return
+      const { bots, accounts } = useBotStore.getState()
+      const grants = bots.map(b => localGrant(b, accounts[b.activeAccountId]))
+
+      if (crossDeviceSyncEnabled) {
+        const computed = await localRoutes(scope.hubId, scope.accountId, session.deviceId, grants)
+        const currentMap = new Map(computed.routes.map(r => [r.grant.botId, r.routeKey]))
+        const prev = trackedRoutesRef.current
+        if (prev && prev.scopeKey === scopeKey) {
+          // Emit targeted single-entry tombstones ONLY for bots explicitly removed or switched
+          // to a different sub-account (never from an empty startup list).
+          for (const [prevBotId, prevRouteKey] of prev.map) {
+            const nextRouteKey = currentMap.get(prevBotId)
+            const stillRegistered = liveScope.bots.some(
+              b => b.routeKey === prevRouteKey && b.locality === 'desktop_local_node' && b.route.accountId === scope.accountId
+            )
+            if (stillRegistered && nextRouteKey !== prevRouteKey) {
+              void hub.changeLocalGrant({ kind: 'tombstone', routeKey: prevRouteKey }).catch(() => undefined)
+            }
+          }
+        }
+        if (bots.length > 0) {
+          trackedRoutesRef.current = { scopeKey, map: currentMap }
+        }
+
+        const existingKeys = new Set(
+          liveScope.bots
+            .filter(b => b.locality === 'desktop_local_node' && b.route.accountId === scope.accountId)
+            .map(b => b.routeKey)
+        )
+        const unpublished = computed.routes
+          .filter(r => !existingKeys.has(r.routeKey))
+          .map(r => r.grant)
+        if (unpublished.length > 0) {
+          await hub.changeLocalGrant({ kind: 'publish', grants: unpublished }).catch(() => undefined)
+          return
+        }
+      }
+
+      await hub.changeLocalGrant({
+        kind: 'reconcile',
+        grants,
+        syncMetadata: crossDeviceSyncEnabled
+      }).catch(() => {
+        // A concurrent grant or failed node heartbeat is retried on the next snapshot.
+      })
+    }
+    const timer = setTimeout(() => void reconcile(), 250)
+    const retry = setInterval(() => void reconcile(), 30_000)
+    return () => { clearTimeout(timer); clearInterval(retry) }
+  }, [scope?.bots, scope?.policy, scope?.hubId, scope?.accountId, session?.deviceId, signature, connected, crossDeviceSyncEnabled])
+
+  useEffect(() => {
+    if (!scope?.nodes.length || !connected) return
+    const expires = scope.nodes.filter(n => n.status === 'online').map(n => n.lastHeartbeatAtMs + 90001)
+      .filter(at => at > Date.now())
+    if (!expires.length) return
+    const timer = setTimeout(() => {
+      const hub = useHubConnectionStore.getState()
+      const key = hub.getActiveScopeKey()
+      const live = hub.getActiveScopedData()
+      if (!key || !live || live.nodes !== scope.nodes) return
+      // Invalidate memoized candidates even if the network refresh fails.
+      useHubConnectionStore.setState({ scopedData: { ...hub.scopedData, [key]: { ...live, nodes: [...live.nodes] } } })
+      void hub.syncActiveHub()
+    }, Math.max(1, Math.min(...expires) - Date.now()))
+    return () => clearTimeout(timer)
+  }, [scope?.nodes, connected])
+}

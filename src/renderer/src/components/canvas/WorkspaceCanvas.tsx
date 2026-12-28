@@ -1,12 +1,20 @@
+import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import { useCallback, useMemo, useState, type KeyboardEvent } from 'react'
-import { Check, ChevronDown, Coffee, CornerDownLeft, Search, Send } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Coffee, Globe, MonitorOff, Plus, Search, Send, Server, Wifi, WifiOff } from 'lucide-react'
+import type { PlatformId } from '@adapters/types'
+import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
+import { buildBotRouteKey } from '@shared/richMessage'
+import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
 import { PaneHeader } from '@/components/layout/PaneHeader'
-import { AccountAvatar } from '@/components/ui/Avatar'
+import { AccountAvatar, BotAvatar } from '@/components/ui/Avatar'
 import { ArkPromptSparkSvg, ArkRelayOrbSvg, ArkWorkspaceVaultSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/SegmentedControl'
+import { cn } from '@/lib/cn'
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { formatConversationPreviewText } from '@/lib/hubMessageParser'
+import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { submitCanvasBrief, openCanvasSource } from './canvasNavigation'
 import { ArtifactsGallery } from './ArtifactsGallery'
@@ -20,7 +28,9 @@ import { collectWorkspaceDecisionItems, WorkspaceDecisionInbox } from '@/compone
 import { WorkspaceRoomsCard } from './WorkspaceRoomsCard'
 import { useNormalizedQuotas, useQuotaSnapshots } from '@/components/workspace/quotaSnapshotStore'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePrefsStore } from '@/store/prefsStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { useRooms } from '@/rooms/roomStore'
 import {
   collectArtifacts,
@@ -41,7 +51,6 @@ import {
   buildBriefTargets,
   canSubmitBrief,
   formatCanvasSummaryLine,
-  greetingPeriodForHour,
   needsYouSource,
   pickDefaultBriefTargetKey,
   resolveBriefTarget,
@@ -147,17 +156,146 @@ function QuickBriefComposer() {
         aria-label={desktopCopy('任务内容', 'Brief message')}
         className="mt-2.5 w-full resize-none rounded-xl border border-line bg-sunken/30 px-3 py-2 text-[13px] leading-5 text-ink outline-none placeholder:text-ink-faint focus:border-accent-300 focus:bg-surface focus:ring-3 focus:ring-accent-100"
       />
-      <div className="mt-2 flex items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1 text-[11px] text-ink-faint">
-          <CornerDownLeft className="size-3" aria-hidden />
-          {desktopCopy('Enter 发送 · Shift+Enter 换行', 'Enter to send · Shift+Enter for newline')}
-        </span>
+      <div className="mt-2 flex items-center justify-end gap-2">
         <Button size="sm" variant="primary" disabled={!ready} onClick={() => void send()}>
           <Send className="size-3.5" aria-hidden />
           {sending ? desktopCopy('发送中…', 'Sending…') : desktopCopy('发送', 'Send')}
         </Button>
       </div>
       {error && <p className="mt-1.5 text-[12px] text-status-error-ink">{desktopNotice(error)}</p>}
+    </section>
+  )
+}
+
+function MultiSourceSyncOverviewCard() {
+  const setAddBotOpen = useBotStore((s) => s.setAddBotOpen)
+  const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
+  const openHubOpsDrawer = useUnifiedSurfaceStore((s) => s.openHubOpsDrawer)
+  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
+  const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
+  const hubSession = useHubConnectionStore((s) => s.getActiveSession())
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const wsStatus = useHubConnectionStore((s) => s.wsStatus)
+  const selectHubConversation = useHubConnectionStore((s) => s.selectConversation)
+
+  const connected = Boolean(hubProfile?.hubId && hubSession && hubScope)
+  const nodes = hubScope?.nodes ?? []
+  const offlineNodeCount = nodes.filter((n) => n.status !== 'online').length
+  const recentSynced = (hubScope?.previews ?? []).slice(0, 4)
+
+  const openSyncedConversation = (conversationId: string) => {
+    useBotStore.setState({ settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
+    setActiveSurface('hub-conversation')
+    void selectHubConversation(conversationId)
+  }
+
+  return (
+    <section
+      className="rounded-2xl border border-line bg-surface p-3.5 shadow-soft"
+      data-testid="workspace-sync-overview-card"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="grid size-7 place-items-center rounded-xl bg-sunken text-ink-secondary">
+            {connected ? <Wifi className="size-3.5" aria-hidden /> : <WifiOff className="size-3.5" aria-hidden />}
+          </span>
+          <div>
+            <h3 className="text-[13px] font-semibold text-ink">
+              {desktopCopy('多来源会话与执行节点', 'Sessions & nodes')}
+            </h3>
+            <p className="text-[11px] text-ink-muted">
+              {connected && hubProfile
+                ? `${hubProfile.displayName} · ${hubRealtimeLabel(wsStatus)}`
+                : desktopCopy('未连接中央服务器', 'Not connected to a central Hub')}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {connected && offlineNodeCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-status-error/10 px-2 py-0.5 text-[10.5px] font-medium text-status-error-ink">
+              <MonitorOff className="size-3" aria-hidden />
+              节点离线 {offlineNodeCount} · {hubRealtimeLabel(wsStatus)}
+            </span>
+          )}
+          <Button size="sm" variant="secondary" onClick={() => openHubOpsDrawer('server')}>
+            <Server className="size-3.5" aria-hidden />
+            {connected ? desktopCopy('服务器与设备', 'Server & devices') : desktopCopy('连接中央服务器', 'Connect server')}
+          </Button>
+          <Button size="sm" variant="secondary" onClick={() => setSettingsOpen(true, 'proxy-pool')}>
+            <Globe className="size-3.5" aria-hidden />
+            {desktopCopy('代理处理', 'Proxy pool')}
+          </Button>
+          <Button size="sm" variant="primary" onClick={() => setAddBotOpen(true)}>
+            <Plus className="size-3.5" aria-hidden />
+            {desktopCopy('添加 Bot', 'Add Bot')}
+          </Button>
+        </div>
+      </div>
+
+      {recentSynced.length > 0 && hubScope && (
+        <div className="mt-3 grid gap-2 sm:grid-cols-2">
+          {recentSynced.map((conv) => {
+            const fullConv = hubScope.conversationsById[conv.conversationId]
+            const botP = fullConv?.participants.find((p) => p.kind === 'bot')
+            const routeKey = botP?.route ? buildBotRouteKey(botP.route) : undefined
+            const dirBot = routeKey
+              ? hubScope.bots.find((b) => buildBotRouteKey(b.route) === routeKey)
+              : undefined
+            const platformId: PlatformId = isKnownPlatformId(botP?.route?.providerId)
+              ? botP.route.providerId
+              : 'grok'
+            const availability =
+              conv.kind === 'dm'
+                ? dirBot
+                  ? resolveHubBotAvailability({
+                      bot: dirBot,
+                      nodes
+                    })
+                  : resolveBotAvailability({
+                      providerId: platformId,
+                      providerAuthState: 'unauthenticated',
+                      nodeHealth: 'offline'
+                    })
+                : null
+            return (
+              <button
+                key={conv.conversationId}
+                type="button"
+                onClick={() => openSyncedConversation(conv.conversationId)}
+                className="press flex items-center gap-2.5 rounded-xl border border-line bg-main px-3 py-2 text-left transition-colors hover:bg-hover"
+              >
+                <BotAvatar
+                  emoji=""
+                  seed={routeKey ?? conv.conversationId}
+                  platformId={platformId}
+                  status={availability && !availability.isAvailable ? 'offline' : 'online'}
+                  size="sm"
+                  ringClassName="ring-main"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-[12.5px] font-semibold text-ink">{conv.title}</span>
+                    {availability ? (
+                      <BotAvailabilityBadge
+                        resolution={availability}
+                        variant="compact"
+                        className="shrink-0"
+                      />
+                    ) : (
+                      <span className="shrink-0 text-[10.5px] text-ink-muted">群聊</span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 truncate text-[11px] text-ink-muted">
+                    {formatConversationPreviewText(conv.lastMessagePreview) || hubProfile?.displayName || hubScope.hubId}
+                  </p>
+                </div>
+                <ChevronRight className="size-3.5 shrink-0 text-ink-faint" aria-hidden />
+              </button>
+            )
+          })}
+        </div>
+      )}
     </section>
   )
 }
@@ -188,7 +326,7 @@ function AccountsHealthCard({ accounts, workingCount }: { accounts: Record<strin
         </div>
         <div className="rounded-xl bg-sunken/60 px-2.5 py-2">
           <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
-            <span className="size-1.5 animate-pulse rounded-full bg-status-busy" />
+            <span className={cn('size-1.5 rounded-full bg-status-busy', workingCount > 0 && 'animate-pulse')} />
             {desktopCopy('工作中', 'Working')}
           </div>
           <p className="mt-1 text-[16px] leading-5 font-semibold text-ink tabular-nums">{workingCount}</p>
@@ -201,7 +339,7 @@ function AccountsHealthCard({ accounts, workingCount }: { accounts: Record<strin
           <p className="mt-1 text-[16px] leading-5 font-semibold text-ink tabular-nums">{errorAccounts.length}</p>
         </div>
       </div>
-      {errorAccounts.length > 0 ? (
+      {errorAccounts.length > 0 && (
         <ul className="mt-2.5 flex flex-col gap-1.5">
           {errorAccounts.map((account) => (
             <li key={account.id} className="flex items-center gap-2 rounded-xl border border-line px-2.5 py-2">
@@ -223,10 +361,6 @@ function AccountsHealthCard({ accounts, workingCount }: { accounts: Record<strin
             </li>
           ))}
         </ul>
-      ) : (
-        <p className="mt-2.5 text-[11.5px] text-ink-muted">
-          {desktopCopy('所有账号连接正常，无需处理。', 'All accounts are healthy.')}
-        </p>
       )}
     </section>
   )
@@ -309,14 +443,6 @@ export function WorkspaceCanvas() {
     openCanvasSource(item)
   }, [])
 
-  const period = greetingPeriodForHour(new Date().getHours())
-  const greeting =
-    period === 'morning'
-      ? desktopCopy('早上好', 'Good morning')
-      : period === 'afternoon'
-        ? desktopCopy('下午好', 'Good afternoon')
-        : desktopCopy('晚上好', 'Good evening')
-
   const lensOptions: ReadonlyArray<SegmentedOption<CanvasLens>> = [
     { value: 'overview', label: desktopCopy('总览', 'Overview') },
     {
@@ -356,12 +482,11 @@ export function WorkspaceCanvas() {
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
           <div className="mx-auto flex max-w-[1080px] flex-col gap-5">
-            <div>
-              <h2 className="text-[20px] leading-7 font-semibold tracking-tight text-ink">{greeting}</h2>
-              <p className="mt-0.5 text-[13px] text-ink-muted">{formatCanvasSummaryLine(summary, locale)}</p>
-            </div>
+            <p className="text-[13px] text-ink-muted">{formatCanvasSummaryLine(summary, locale)}</p>
 
             <QuickBriefComposer />
+
+            <MultiSourceSyncOverviewCard />
 
             <WorkspaceRoomsCard />
 
@@ -386,17 +511,11 @@ export function WorkspaceCanvas() {
                   hideWhenEmpty
                 />
                 {nonApprovalNeedsYou.length === 0 && decisionItems.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-line bg-surface/60 px-4 py-10 text-center">
-                    <span className="grid size-10 place-items-center rounded-full bg-status-online/12 text-status-online-ink">
-                      <Check className="size-5" aria-hidden />
+                  <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-line bg-surface/60 px-4 py-8 text-center">
+                    <span className="grid size-9 place-items-center rounded-full bg-sunken text-ink-muted">
+                      <Check className="size-4" aria-hidden />
                     </span>
-                    <p className="mt-2.5 text-[13.5px] font-medium text-ink">{desktopCopy('都处理好了', "You're all caught up")}</p>
-                    <p className="mt-0.5 max-w-[300px] text-[12px] leading-5 text-ink-muted">
-                      {desktopCopy(
-                        '没有待审批的请求、发送失败的消息或未读回复。',
-                        'No pending approvals, failed deliveries, or unread replies.'
-                      )}
-                    </p>
+                    <p className="mt-2 text-[13px] font-medium text-ink-secondary">{desktopCopy('暂无待处理事项', 'Nothing needs attention')}</p>
                   </div>
                 ) : nonApprovalNeedsYou.length > 0 ? (
                   <div className="flex flex-col gap-2.5">

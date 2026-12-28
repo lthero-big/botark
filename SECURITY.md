@@ -2,6 +2,8 @@
 
 ## Local-First Privacy Model
 
+> For the code-verified outbound domain inventory, listening port boundaries, standalone Rust Hub encryption, and reproducible grep audit commands (`v0.27.x`), see [**PRIVACY.md**](PRIVACY.md).
+
 BotArk is a local-only desktop client:
 
 - **Zero Telemetry**: BotArk runs no backend servers and collects no analytics, crash dumps, or usage metrics.

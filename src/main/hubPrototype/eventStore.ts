@@ -50,16 +50,21 @@ import {
   type HubEvent,
   type HubEventStoreContract,
   type HubExecutionNodeStatus,
+  type HubGroupMode,
   type HubMessage,
   type HubMessageRecord,
   type HubParticipant,
   type HubPlatformId,
   type HubPushStream,
+  type InternalBotAuthor,
   type LightweightConversationPreview,
   type MessageVisibility,
   type MutationResult,
   type OfflineConflictOutcome,
   type OfflineMessageMutation,
+  type OfflineQueueReplayItem,
+  type OfflineQueueReplayItemOutcome,
+  type OfflineQueueReplayResult,
   type PairingChallengeView,
   type ParticipantKind,
   type ParticipantRole,
@@ -87,6 +92,11 @@ import {
   isValidIdempotencyKey
 } from './id.ts'
 import { assertNoSecrets } from './secretGuard.ts'
+import type {
+  BotConversationCursor,
+  DelegationResponse,
+  DelegationTraceHop
+} from '../../shared/hub/types.ts'
 import {
   computeKeyFingerprint,
   createFileHubStores,
@@ -101,6 +111,10 @@ import {
   verifySyncEnvelopeSignature,
   type EventLogSnapshot,
   type HubStorageBundle,
+  type PersistedDelegationApproval,
+  type PersistedDelegationGuardState,
+  type PersistedDelegationIdempotencyEntry,
+  type PersistedHubRoomMemory,
   type SecurityAuditAction,
   type SecurityAuditEntry,
   type SecurityAuditReason,
@@ -111,6 +125,8 @@ const DEFAULT_TENANT_ID = 'default'
 const DEFAULT_HUB_ID = 'hub-local-default'
 const DEFAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000
 const DEFAULT_MAX_IDEMPOTENCY_ENTRIES = 4096
+const DEFAULT_HTTP_REPLAY_SKEW_MS = 60 * 1000
+const DEFAULT_APPROVAL_TTL_MS = 10 * 60 * 1000
 const DEFAULT_ACCESS_TTL_MS = 15 * 60 * 1000
 const DEFAULT_REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_PAIRING_TTL_MS = 5 * 60 * 1000
@@ -384,7 +400,9 @@ function createEmptyEventLog(): EventLogSnapshot {
     bots: [],
     executionNodes: [],
     delegations: [],
-    workspaceGrants: []
+    workspaceGrants: [],
+    botCursors: {},
+    roomMemories: {}
   }
 }
 
@@ -407,7 +425,17 @@ function canActorSeeVisibility(actorId: string, visibility: MessageVisibility): 
   return visibility.allowedParticipantIds.includes(actorId)
 }
 
-function toDeviceView(record: DeviceGrantRecord): DeviceGrantView {
+type StoredDeviceGrantRecord = DeviceGrantRecord & {
+  archivedAtMs?: number
+  archivedBy?: string
+}
+
+export interface ManagedDeviceGrantView extends DeviceGrantView {
+  archivedAtMs?: number
+  archivedBy?: string
+}
+
+function toDeviceView(record: StoredDeviceGrantRecord): ManagedDeviceGrantView {
   return {
     deviceId: record.deviceId,
     tenantId: record.tenantId,
@@ -423,7 +451,9 @@ function toDeviceView(record: DeviceGrantRecord): DeviceGrantView {
     scopes: [...record.scopes],
     createdAtMs: record.createdAtMs,
     lastSeenAtMs: record.lastSeenAtMs,
-    ...(record.revokedAtMs !== undefined ? { revokedAtMs: record.revokedAtMs } : {})
+    ...(record.revokedAtMs !== undefined ? { revokedAtMs: record.revokedAtMs } : {}),
+    ...(record.archivedAtMs !== undefined ? { archivedAtMs: record.archivedAtMs } : {}),
+    ...(record.archivedBy ? { archivedBy: record.archivedBy } : {})
   }
 }
 
@@ -485,6 +515,7 @@ export class HubStore {
     this.secState = this.loadSecurityState()
     this.envelopeReplayGuard = new ReplayGuard({
       now: this.now,
+      maxClockSkewMs: DEFAULT_HTTP_REPLAY_SKEW_MS,
       initialEntries: this.secState.seenNonces
     })
   }
@@ -530,7 +561,19 @@ export class HubStore {
       bots: Array.isArray(raw.bots) ? raw.bots : [],
       executionNodes: Array.isArray(raw.executionNodes) ? raw.executionNodes : [],
       delegations: Array.isArray(raw.delegations) ? raw.delegations : [],
-      workspaceGrants: Array.isArray(raw.workspaceGrants) ? raw.workspaceGrants : []
+      workspaceGrants: Array.isArray(raw.workspaceGrants) ? raw.workspaceGrants : [],
+      delegationGuardState:
+        raw.delegationGuardState && typeof raw.delegationGuardState === 'object'
+          ? {
+              traceByCorrelation: raw.delegationGuardState.traceByCorrelation ?? {},
+              hopsByCorrelation: raw.delegationGuardState.hopsByCorrelation ?? {},
+              idempotencyRecords: raw.delegationGuardState.idempotencyRecords ?? {}
+            }
+          : { traceByCorrelation: {}, hopsByCorrelation: {}, idempotencyRecords: {} },
+      botCursors:
+        raw.botCursors && typeof raw.botCursors === 'object' ? raw.botCursors : {},
+      roomMemories:
+        raw.roomMemories && typeof raw.roomMemories === 'object' ? raw.roomMemories : {}
     }
   }
 
@@ -552,7 +595,8 @@ export class HubStore {
       resourceGrants: Array.isArray(raw.resourceGrants) ? raw.resourceGrants : [],
       idempotency: Array.isArray(raw.idempotency) ? raw.idempotency : [],
       seenNonces: Array.isArray(raw.seenNonces) ? raw.seenNonces : [],
-      auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : []
+      auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : [],
+      delegationApprovals: Array.isArray(raw.delegationApprovals) ? raw.delegationApprovals : []
     }
   }
 
@@ -582,11 +626,14 @@ export class HubStore {
       ...(rec.replyToMessageId ? { replyToMessageId: rec.replyToMessageId } : {}),
       authorId: rec.authorId,
       authorKind: rec.authorKind,
+      ...(rec.authorDisplayName ? { authorDisplayName: rec.authorDisplayName } : {}),
+      ...(rec.authorRoute ? { authorRoute: clone(rec.authorRoute) } : {}),
       authorDeviceId: rec.authorDeviceId,
       text,
       version: rec.version,
       status: rec.status,
       visibility: clone(rec.visibility),
+      ...(rec.metadata ? { metadata: clone(rec.metadata) } : {}),
       createdAtMs: rec.createdAtMs,
       updatedAtMs: rec.updatedAtMs,
       ...(rec.deletedAtMs !== undefined ? { deletedAtMs: rec.deletedAtMs } : {}),
@@ -606,7 +653,7 @@ export class HubStore {
   private projectEventForPrincipal(event: HubEvent, visibleSeq: number): ProjectedHubEvent {
     const safePayload: Record<string, unknown> = {}
     const allowKeysByType: Record<HubEvent['type'], readonly string[]> = {
-      'conversation.created': ['kind', 'title', 'participantIds'],
+      'conversation.created': ['kind', 'title', 'participantIds', 'groupMode', 'maxTurns'],
       'participant.added': ['participant'],
       'participant.updated': ['participantId', 'patch'],
       'participant.removed': ['participantId'],
@@ -617,13 +664,16 @@ export class HubStore {
         'replyToMessageId',
         'authorId',
         'authorKind',
+        'authorDisplayName',
+        'authorRoute',
         'version',
         'contentSha256',
+        'metadata',
         'externalRef',
         'mentions',
         'routingReceipts'
       ],
-      'message.edited': ['messageId', 'previousVersion', 'version', 'contentSha256'],
+      'message.edited': ['messageId', 'previousVersion', 'version', 'contentSha256', 'metadata'],
       'message.deleted': ['messageId', 'deletedBy', 'reason'],
       'attachment.attached': ['attachmentId', 'parentMessageId', 'name', 'mimeType', 'sizeBytes'],
       'cursor.acked': ['deviceId', 'lastAckedSeq', 'lastReadSeq'],
@@ -702,6 +752,13 @@ export class HubStore {
     if (filter?.tenantId) entries = entries.filter((e) => e.tenantId === filter.tenantId)
     if (filter?.actorId) entries = entries.filter((e) => e.actorId === filter.actorId)
     return entries.map(clone)
+  }
+
+  getAuditEntryCount(filter?: { tenantId?: string; actorId?: string }): number {
+    let entries = this.secState.auditLog
+    if (filter?.tenantId) entries = entries.filter((e) => e.tenantId === filter.tenantId)
+    if (filter?.actorId) entries = entries.filter((e) => e.actorId === filter.actorId)
+    return entries.length
   }
 
   private enforceSecretGuard(
@@ -1680,11 +1737,191 @@ export class HubStore {
     return toDeviceView(record)
   }
 
-  listDevices(ownerId: string, tenantId?: string): DeviceGrantView[] {
+  listDevices(ownerId: string, tenantId?: string): ManagedDeviceGrantView[] {
     const t = normalizeTenant(tenantId)
-    return this.secState.devices
+    return (this.secState.devices as StoredDeviceGrantRecord[])
       .filter((d) => d.ownerId === ownerId && d.tenantId === t)
       .map(toDeviceView)
+  }
+
+  hasActiveStreamForDevice(deviceId: string, tenantId?: string): boolean {
+    const t = tenantId ? normalizeTenant(tenantId) : undefined
+    for (const stream of this.activeStreams.values()) {
+      if (stream._closed) continue
+      if (stream.deviceId !== deviceId) continue
+      if (t && stream.tenantId !== t) continue
+      return true
+    }
+    return false
+  }
+
+  getActiveStreamDeviceIds(tenantId?: string): Set<string> {
+    const t = tenantId ? normalizeTenant(tenantId) : undefined
+    const active = new Set<string>()
+    for (const stream of this.activeStreams.values()) {
+      if (stream._closed) continue
+      if (t && stream.tenantId !== t) continue
+      active.add(stream.deviceId)
+    }
+    return active
+  }
+
+  /**
+   * Pure read-only lookup used by `UserAuthGatewayServer` during WS upgrades to track live
+   * per-device WS connections without consuming one-time tickets or mutating device state.
+   */
+  peekDeviceIdFromWsHeaders(headers: {
+    authorization?: string
+    wsTicket?: string
+    wsProtocol?: string
+  }): string | null {
+    const nowMs = this.now()
+    if (typeof headers.authorization === 'string' && headers.authorization.startsWith('Bearer ')) {
+      const token = headers.authorization.slice(7).trim()
+      if (token) {
+        const incomingHash = sha256Hex(token)
+        for (const record of this.secState.devices) {
+          if (
+            record.revokedAtMs === undefined &&
+            nowMs < record.accessExpiresAtMs &&
+            safeEqualHex(record.accessTokenHash, incomingHash)
+          ) {
+            return record.deviceId
+          }
+        }
+      }
+    }
+
+    let rawTicket = typeof headers.wsTicket === 'string' ? headers.wsTicket.trim() : ''
+    if (!rawTicket && typeof headers.wsProtocol === 'string') {
+      const protos = headers.wsProtocol.split(',').map((p) => p.trim())
+      const ticketProto = protos.find((p) => p.startsWith('botark-ticket.'))
+      if (ticketProto) {
+        rawTicket = ticketProto.slice('botark-ticket.'.length).trim()
+      }
+    }
+    if (rawTicket) {
+      const ticketHash = sha256Hex(rawTicket)
+      for (const ticket of this.secState.wsTickets ?? []) {
+        if (
+          ticket.consumedAtMs === undefined &&
+          nowMs < ticket.expiresAtMs &&
+          safeEqualHex(ticket.tokenHash, ticketHash)
+        ) {
+          const rec = this.secState.devices.find(
+            (d) => d.deviceId === ticket.deviceId && d.tenantId === ticket.tenantId
+          )
+          if (rec && rec.revokedAtMs === undefined && nowMs < rec.accessExpiresAtMs) {
+            return rec.deviceId
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  /**
+   * Archives a single ALREADY-REVOKED device so it is hidden from default device lists while
+   * preserving immutable security audit entries (`auditLog` is NEVER deleted or truncated).
+   */
+  archiveRevokedDevice(
+    ownerId: string,
+    deviceId: string,
+    actorDeviceId = 'hub-admin',
+    tenantId?: string
+  ): ManagedDeviceGrantView {
+    const record = (this.secState.devices as StoredDeviceGrantRecord[]).find(
+      (d) => d.deviceId === deviceId
+    )
+    if (!record) {
+      throw new HubError('NOT_FOUND', `Device not found: ${deviceId}`, 404)
+    }
+    const expectedTenant = tenantId ? normalizeTenant(tenantId) : record.tenantId
+    if (record.ownerId !== ownerId || record.tenantId !== expectedTenant) {
+      this.recordAudit({
+        action: 'acl.denied',
+        outcome: 'deny',
+        tenantId: expectedTenant,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: deviceId,
+        reasonCode: 'FORBIDDEN'
+      })
+      throw new HubError('FORBIDDEN', 'Only the device owner may archive this device', 403)
+    }
+    if (record.deviceId === actorDeviceId || record.revokedAtMs === undefined) {
+      this.recordAudit({
+        action: 'acl.denied',
+        outcome: 'deny',
+        tenantId: record.tenantId,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: deviceId,
+        reasonCode: 'FORBIDDEN'
+      })
+      throw new HubError(
+        'CONFLICT',
+        'Only revoked remote devices can be archived; active or current devices cannot be archived',
+        409
+      )
+    }
+    if (record.archivedAtMs === undefined) {
+      record.archivedAtMs = this.now()
+      record.archivedBy = ownerId
+      this.recordAudit({
+        action: 'device.revoked',
+        outcome: 'allow',
+        tenantId: record.tenantId,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: deviceId,
+        reasonCode: 'DEVICE_REVOKED'
+      })
+    }
+    return toDeviceView(record)
+  }
+
+  /**
+   * Archives all unarchived ALREADY-REVOKED devices belonging to `(ownerId, tenantId)`.
+   * Never archives active/current/offline devices and NEVER deletes any `auditLog` entry.
+   */
+  archiveAllRevokedDevices(
+    ownerId: string,
+    actorDeviceId = 'hub-admin',
+    tenantId?: string
+  ): { archivedCount: number; archivedDeviceIds: string[]; auditEntryCount: number } {
+    const t = normalizeTenant(tenantId)
+    const nowMs = this.now()
+    const archivedDeviceIds: string[] = []
+    for (const record of this.secState.devices as StoredDeviceGrantRecord[]) {
+      if (record.ownerId !== ownerId || record.tenantId !== t) continue
+      if (record.deviceId === actorDeviceId) continue
+      if (record.revokedAtMs === undefined) continue
+      if (record.archivedAtMs !== undefined) continue
+      record.archivedAtMs = nowMs
+      record.archivedBy = ownerId
+      archivedDeviceIds.push(record.deviceId)
+    }
+    if (archivedDeviceIds.length > 0) {
+      this.recordAudit({
+        action: 'device.revoked',
+        outcome: 'allow',
+        tenantId: t,
+        actorId: ownerId,
+        deviceId: actorDeviceId,
+        resourceKind: 'device',
+        resourceId: archivedDeviceIds[0],
+        reasonCode: 'DEVICE_REVOKED'
+      })
+    }
+    return {
+      archivedCount: archivedDeviceIds.length,
+      archivedDeviceIds,
+      auditEntryCount: this.getAuditEntryCount({ tenantId: t })
+    }
   }
 
   /**
@@ -2304,6 +2541,27 @@ export class HubStore {
       throw new HubError('CONFLICT', `Conversation already exists: ${conversationId}`, 409)
     }
 
+    let normalizedGroupMode: HubGroupMode | undefined
+    let normalizedMaxTurns: number | undefined
+    if (input.kind === 'group') {
+      if (input.groupMode !== undefined) {
+        if (input.groupMode !== 'auto' && input.groupMode !== 'manual') {
+          throw new HubError('INVALID_INPUT', 'groupMode must be "auto" or "manual"', 400)
+        }
+        normalizedGroupMode = input.groupMode
+      } else {
+        normalizedGroupMode = 'auto'
+      }
+      if (input.maxTurns !== undefined) {
+        if (!Number.isInteger(input.maxTurns) || input.maxTurns < 1 || input.maxTurns > 24) {
+          throw new HubError('INVALID_INPUT', 'maxTurns must be an integer between 1 and 24', 400)
+        }
+        normalizedMaxTurns = input.maxTurns
+      } else {
+        normalizedMaxTurns = 8
+      }
+    }
+
     const conv: HubConversation = {
       tenantId,
       accountId,
@@ -2314,6 +2572,8 @@ export class HubStore {
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
       latestSeq: 1,
+      ...(normalizedGroupMode ? { groupMode: normalizedGroupMode } : {}),
+      ...(normalizedMaxTurns !== undefined ? { maxTurns: normalizedMaxTurns } : {}),
       ...(input.parentConversationId ? { parentConversationId: input.parentConversationId } : {}),
       ...(input.parentMessageId ? { parentMessageId: input.parentMessageId } : {}),
       participants
@@ -2338,7 +2598,9 @@ export class HubStore {
         payload: {
           kind: conv.kind,
           title: conv.title,
-          participantIds: conv.participants.map((p) => p.participantId)
+          participantIds: conv.participants.map((p) => p.participantId),
+          ...(conv.groupMode ? { groupMode: conv.groupMode } : {}),
+          ...(conv.maxTurns !== undefined ? { maxTurns: conv.maxTurns } : {})
         }
       },
       conv
@@ -2553,7 +2815,8 @@ export class HubStore {
 
   postMessage(
     ctx: RequestContext,
-    input: PostMessageInput
+    input: PostMessageInput,
+    internalOptions?: { botAuthor?: InternalBotAuthor }
   ): MutationResult<HubMessage> & { routingReceipts?: HubBotRouteReceipt[] } {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
@@ -2564,6 +2827,24 @@ export class HubStore {
     }
     if (caller.muted) {
       throw new HubError('FORBIDDEN', 'Muted participants cannot post messages', 403)
+    }
+
+    let effectiveAuthorId = ctx.actorId
+    let effectiveAuthorKind: ParticipantKind = caller.kind
+    let effectiveAuthorDisplayName: string | undefined = caller.displayName
+    let effectiveAuthorRoute: BotRouteTuple | undefined = caller.route
+    let effectiveAuthorDeviceId = ctx.deviceId
+
+    if (internalOptions?.botAuthor) {
+      const ba = internalOptions.botAuthor
+      const normalizedBotRoute = normalizeRouteTuple(ba.authorRoute, this.hubId)
+      const cleanAuthorId = (ba.authorId ?? '').trim() || buildBotRouteKey(normalizedBotRoute)
+      const cleanDisplayName = (ba.authorDisplayName ?? '').trim() || normalizedBotRoute.botId
+      effectiveAuthorId = cleanAuthorId
+      effectiveAuthorKind = 'bot'
+      effectiveAuthorDisplayName = cleanDisplayName
+      effectiveAuthorRoute = normalizedBotRoute
+      effectiveAuthorDeviceId = `hub-bot:${normalizedBotRoute.providerId}:${normalizedBotRoute.botId}`
     }
 
     const text = input.text
@@ -2590,6 +2871,8 @@ export class HubStore {
         tenantId,
         conversationId: input.conversationId,
         text,
+        authorId: effectiveAuthorId,
+        authorKind: effectiveAuthorKind,
         threadId: input.threadId ?? null,
         parentMessageId: input.parentMessageId ?? null,
         replyToMessageId: input.replyToMessageId ?? null,
@@ -2603,6 +2886,61 @@ export class HubStore {
 
     const key = convCompositeKey(tenantId, input.conversationId)
     const convMessages = (this.logState.messagesByConversation[key] ??= [])
+    const contentSha256 = sha256Hex(text)
+
+    // Strict Message-ID idempotent deduplication (handles disconnect/retry with client-chosen messageId)
+    let explicitMessageId: string | undefined
+    if (input.messageId !== undefined) {
+      const trimmedId = input.messageId.trim()
+      if (!isValidEntityId(trimmedId)) {
+        throw new HubError('INVALID_INPUT', 'Invalid messageId format', 400)
+      }
+      explicitMessageId = trimmedId
+      const existingById = convMessages.find((m) => m.messageId === trimmedId)
+      if (existingById) {
+        const sameAuthor = existingById.authorId === effectiveAuthorId
+        const initialRevSlot = existingById.revisions[0]?.contentSlotId
+        const initialRevText = initialRevSlot ? this.stores.content.get(initialRevSlot) : null
+        const matchesCurrentOrInitialContent =
+          existingById.audit.contentSha256 === contentSha256 ||
+          (initialRevText !== null && sha256Hex(initialRevText) === contentSha256)
+        const samePayload =
+          matchesCurrentOrInitialContent &&
+          (existingById.threadId ?? null) === (input.threadId ?? null) &&
+          (existingById.parentMessageId ?? null) === (input.parentMessageId ?? null) &&
+          (existingById.replyToMessageId ?? null) === (input.replyToMessageId ?? null)
+        if (!sameAuthor || !samePayload) {
+          throw new HubError(
+            'IDEMPOTENCY_CONFLICT',
+            `messageId "${trimmedId}" was already committed with different content or author`,
+            409
+          )
+        }
+        const origEvent = this.logState.events.find((e) => e.eventId === existingById.audit.createdEventId)
+        const hydratedExisting = this.hydrateMessage(existingById)
+        return {
+          data: hydratedExisting,
+          event: origEvent
+            ? clone(origEvent)
+            : {
+                eventId: existingById.audit.createdEventId,
+                tenantId,
+                logSeq: this.logState.latestLogSeq,
+                conversationId: conv.conversationId,
+                conversationSeq: existingById.seq,
+                type: 'message.created',
+                actorId: existingById.authorId,
+                deviceId: existingById.authorDeviceId,
+                occurredAtMs: existingById.createdAtMs,
+                visibility: clone(existingById.visibility),
+                payload: { messageId: existingById.messageId }
+              },
+          deduplicated: true,
+          ...(routingReceipts ? { routingReceipts } : {})
+        }
+      }
+    }
+
     if (input.replyToMessageId && !convMessages.some((m) => m.messageId === input.replyToMessageId)) {
       throw new HubError('NOT_FOUND', `replyToMessageId not found: ${input.replyToMessageId}`, 404)
     }
@@ -2612,12 +2950,16 @@ export class HubStore {
 
     conv.latestSeq += 1
     conv.updatedAtMs = nowMs
-    const messageId = createMessageId(nowMs)
+    const messageId = explicitMessageId ?? createMessageId(nowMs)
     const contentSlotId = `slot_msg_${generateUuidV7(nowMs)}`
-    const contentSha256 = sha256Hex(text)
 
     // Store raw body strictly in `ErasableContentStore`; `EventLogStore` holds slot ID only!
     this.stores.content.put(contentSlotId, text)
+
+    const safeMeta =
+      input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
+        ? clone(input.metadata)
+        : undefined
 
     const event = this.appendEvent(
       {
@@ -2625,8 +2967,8 @@ export class HubStore {
         conversationId: conv.conversationId,
         conversationSeq: conv.latestSeq,
         type: 'message.created',
-        actorId: ctx.actorId,
-        deviceId: ctx.deviceId,
+        actorId: effectiveAuthorId,
+        deviceId: effectiveAuthorDeviceId,
         occurredAtMs: nowMs,
         idempotencyKey: input.idempotencyKey,
         visibility,
@@ -2636,10 +2978,13 @@ export class HubStore {
           threadId: input.threadId,
           parentMessageId: input.parentMessageId,
           replyToMessageId: input.replyToMessageId,
-          authorId: ctx.actorId,
-          authorKind: caller.kind,
+          authorId: effectiveAuthorId,
+          authorKind: effectiveAuthorKind,
+          ...(effectiveAuthorDisplayName ? { authorDisplayName: effectiveAuthorDisplayName } : {}),
+          ...(effectiveAuthorRoute ? { authorRoute: clone(effectiveAuthorRoute) } : {}),
           version: 1,
           contentSha256,
+          ...(safeMeta ? { metadata: safeMeta } : {}),
           ...(normalizedMentions ? { mentions: normalizedMentions } : {}),
           ...(routingReceipts ? { routingReceipts } : {}),
           ...(input.externalRef ? { externalRef: input.externalRef } : {})
@@ -2656,22 +3001,25 @@ export class HubStore {
       ...(input.threadId ? { threadId: input.threadId } : {}),
       ...(input.parentMessageId ? { parentMessageId: input.parentMessageId } : {}),
       ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
-      authorId: ctx.actorId,
-      authorKind: caller.kind,
-      authorDeviceId: ctx.deviceId,
+      authorId: effectiveAuthorId,
+      authorKind: effectiveAuthorKind,
+      ...(effectiveAuthorDisplayName ? { authorDisplayName: effectiveAuthorDisplayName } : {}),
+      ...(effectiveAuthorRoute ? { authorRoute: clone(effectiveAuthorRoute) } : {}),
+      authorDeviceId: effectiveAuthorDeviceId,
       currentContentSlotId: contentSlotId,
       version: 1,
       status: 'active',
       visibility,
+      ...(safeMeta ? { metadata: safeMeta } : {}),
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
       revisions: [
         {
           version: 1,
           contentSlotId,
-          editedBy: ctx.actorId,
+          editedBy: effectiveAuthorId,
           editedAtMs: nowMs,
-          deviceId: ctx.deviceId
+          deviceId: effectiveAuthorDeviceId
         }
       ],
       audit: {
@@ -2697,7 +3045,11 @@ export class HubStore {
     }
   }
 
-  editMessage(ctx: RequestContext, input: EditMessageInput): MutationResult<HubMessage> {
+  editMessage(
+    ctx: RequestContext,
+    input: EditMessageInput,
+    internalOptions?: { botAuthor?: InternalBotAuthor }
+  ): MutationResult<HubMessage> {
     this.ensureDeviceActiveIfRegistered(ctx)
     const tenantId = normalizeTenant(ctx.tenantId)
     const conv = this.getConversationMutable(tenantId, input.conversationId)
@@ -2733,7 +3085,16 @@ export class HubStore {
     if (!record) {
       throw new HubError('NOT_FOUND', `Message not found: ${input.messageId}`, 404)
     }
-    if (record.authorId !== ctx.actorId && caller.role !== 'owner' && caller.role !== 'admin') {
+    const isInternalBotAuthor =
+      Boolean(internalOptions?.botAuthor) &&
+      record.authorKind === 'bot' &&
+      record.authorId === internalOptions!.botAuthor!.authorId
+    if (
+      !isInternalBotAuthor &&
+      record.authorId !== ctx.actorId &&
+      caller.role !== 'owner' &&
+      caller.role !== 'admin'
+    ) {
       throw new HubError('FORBIDDEN', 'Only author or owner/admin may edit this message', 403)
     }
     if (record.status === 'deleted') {
@@ -2768,14 +3129,21 @@ export class HubStore {
     const contentSha256 = sha256Hex(text)
     this.stores.content.put(contentSlotId, text)
 
+    const safeMeta =
+      input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
+        ? clone(input.metadata)
+        : undefined
+    const effectiveActorId = isInternalBotAuthor ? record.authorId : ctx.actorId
+    const effectiveDeviceId = isInternalBotAuthor ? record.authorDeviceId : ctx.deviceId
+
     const event = this.appendEvent(
       {
         tenantId,
         conversationId: conv.conversationId,
         conversationSeq: conv.latestSeq,
         type: 'message.edited',
-        actorId: ctx.actorId,
-        deviceId: ctx.deviceId,
+        actorId: effectiveActorId,
+        deviceId: effectiveDeviceId,
         occurredAtMs: nowMs,
         idempotencyKey: input.idempotencyKey,
         visibility: record.visibility,
@@ -2784,7 +3152,8 @@ export class HubStore {
           messageId: record.messageId,
           previousVersion: record.version,
           version: nextVersion,
-          contentSha256
+          contentSha256,
+          ...(safeMeta ? { metadata: safeMeta } : {})
         }
       },
       conv
@@ -2793,12 +3162,15 @@ export class HubStore {
     record.currentContentSlotId = contentSlotId
     record.version = nextVersion
     record.updatedAtMs = nowMs
+    if (safeMeta) {
+      record.metadata = safeMeta
+    }
     record.revisions.push({
       version: nextVersion,
       contentSlotId,
-      editedBy: ctx.actorId,
+      editedBy: effectiveActorId,
       editedAtMs: nowMs,
-      deviceId: ctx.deviceId
+      deviceId: effectiveDeviceId
     })
     record.audit.lastEventId = event.eventId
     record.audit.contentSha256 = contentSha256
@@ -3510,6 +3882,264 @@ export class HubStore {
     }
     const found = this.findAccountPolicy(tenantId, targetAccountId)
     return found ? clone(found) : null
+  }
+
+  /**
+   * Internal server-only policy lookup for fail-closed cross-account ACL evaluation
+   * (never exposed directly over HTTP). Defaults to `isolated_account` when unset.
+   */
+  getAccountCollaborationStatusInternal(
+    tenantIdRaw: string | undefined,
+    accountId: string
+  ): {
+    mode: 'shared_workspace' | 'isolated_account'
+    workspaceId?: string
+    denied: readonly WorkspaceContactAction[]
+  } {
+    const tenantId = normalizeTenant(tenantIdRaw)
+    const found = this.findAccountPolicy(tenantId, accountId)
+    if (!found) {
+      return { mode: 'isolated_account', denied: [] }
+    }
+    return {
+      mode: found.collaborationMode,
+      ...(found.workspaceId ? { workspaceId: found.workspaceId } : {}),
+      denied: [...found.denied]
+    }
+  }
+
+  /**
+   * Persisted HTTP replay protection backed by `SecurityStateStore`:
+   * - Unified 60s clock skew window (`envelopeReplayGuard` persisted in `seenNonces`)
+   * - Persisted nonce deduplication surviving Hub restarts
+   * - Optional 64-wide `X-Hub-Client-Seq` sliding bitmap bound to the authenticated device
+   */
+  verifyHttpReplayProtection(
+    ctx: RequestContext,
+    params: { scopeKey: string; timestampMs: number; nonce: string; clientSeq?: number }
+  ): void {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    try {
+      this.envelopeReplayGuard.verifyAndConsume(params.scopeKey, params.timestampMs, params.nonce)
+      if (params.clientSeq !== undefined) {
+        const device = this.secState.devices.find(
+          (d) => d.tenantId === tenantId && d.deviceId === ctx.deviceId
+        )
+        if (!device) {
+          throw new HubError('UNAUTHORIZED', 'Device not registered for replay window tracking', 401)
+        }
+        device.replayWindow = verifyAndAdvanceReplayWindow(device.replayWindow, params.clientSeq)
+      }
+      this.persistSecurityState()
+    } catch (error) {
+      if (error instanceof HubError && error.code === 'REPLAY_DETECTED') {
+        this.recordAudit({
+          action: 'replay.blocked',
+          outcome: 'deny',
+          tenantId,
+          actorId: ctx.actorId,
+          deviceId: ctx.deviceId,
+          resourceKind: 'envelope',
+          reasonCode: 'REPLAY_DETECTED'
+        })
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Loads persisted anti-loop trace, correlation hop counters, and delegation
+   * idempotency records from `EventLogStore` so restart preserves all guardrails.
+   */
+  getPersistedDelegationGuardState(): {
+    traceByCorrelation: Map<string, DelegationTraceHop[]>
+    hopsByCorrelation: Map<string, number>
+    idempotencyRecords: Map<string, { requestId: string; payloadFingerprint: string; response: DelegationResponse }>
+    cachedResults: Map<string, Record<string, unknown>>
+  } {
+    const state: PersistedDelegationGuardState = (this.logState.delegationGuardState ??= {
+      traceByCorrelation: {},
+      hopsByCorrelation: {},
+      idempotencyRecords: {}
+    })
+    const traceByCorrelation = new Map<string, DelegationTraceHop[]>()
+    for (const [k, v] of Object.entries(state.traceByCorrelation)) {
+      traceByCorrelation.set(k, clone(v))
+    }
+    const hopsByCorrelation = new Map<string, number>()
+    for (const [k, v] of Object.entries(state.hopsByCorrelation)) {
+      hopsByCorrelation.set(k, v)
+    }
+    const idempotencyRecords = new Map<
+      string,
+      { requestId: string; payloadFingerprint: string; response: DelegationResponse }
+    >()
+    const cachedResults = new Map<string, Record<string, unknown>>()
+    for (const [k, entry] of Object.entries(state.idempotencyRecords)) {
+      idempotencyRecords.set(k, {
+        requestId: entry.requestId,
+        payloadFingerprint: entry.payloadFingerprint,
+        response: clone(entry.response)
+      })
+      if (entry.cachedResult) {
+        cachedResults.set(k, clone(entry.cachedResult))
+      }
+    }
+    return { traceByCorrelation, hopsByCorrelation, idempotencyRecords, cachedResults }
+  }
+
+  recordPersistedDelegationGuardState(params: {
+    correlationId: string
+    nextTrace: readonly DelegationTraceHop[]
+    nextChainHopCount: number
+    scopedIdempotencyKey?: string
+    idempotencyRecord?: PersistedDelegationIdempotencyEntry
+  }): void {
+    const state: PersistedDelegationGuardState = (this.logState.delegationGuardState ??= {
+      traceByCorrelation: {},
+      hopsByCorrelation: {},
+      idempotencyRecords: {}
+    })
+    state.traceByCorrelation[params.correlationId] = clone([...params.nextTrace])
+    state.hopsByCorrelation[params.correlationId] = params.nextChainHopCount
+    if (params.scopedIdempotencyKey && params.idempotencyRecord) {
+      state.idempotencyRecords[params.scopedIdempotencyKey] = clone(params.idempotencyRecord)
+    }
+    this.persistEventLog()
+  }
+
+  createDelegationApprovalTicket(
+    ctx: RequestContext,
+    input: {
+      sourceConversationId: string
+      targetRouteKey: string
+      callerRouteKey?: string
+      instructionHash: string
+      reasons: readonly string[]
+      ttlMs?: number
+    }
+  ): PersistedDelegationApproval {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const nowMs = this.now()
+    const approvalId = `appr_${generateUuidV7(nowMs)}`
+    const ticket: PersistedDelegationApproval = {
+      approvalId,
+      tenantId,
+      accountId,
+      requestedByActorId: ctx.actorId,
+      sourceConversationId: input.sourceConversationId,
+      targetRouteKey: input.targetRouteKey,
+      ...(input.callerRouteKey ? { callerRouteKey: input.callerRouteKey } : {}),
+      instructionHash: input.instructionHash,
+      reasons: [...input.reasons],
+      status: 'pending',
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + Math.max(30_000, Math.min(30 * 60 * 1000, input.ttlMs ?? DEFAULT_APPROVAL_TTL_MS))
+    }
+    const approvals = (this.secState.delegationApprovals ??= [])
+    approvals.push(ticket)
+    this.recordAudit({
+      action: 'delegation.denied',
+      outcome: 'deny',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'delegation',
+      resourceId: approvalId,
+      reasonCode: 'APPROVAL_REQUIRED'
+    })
+    this.persistSecurityState()
+    return clone(ticket)
+  }
+
+  decideDelegationApprovalTicket(
+    ctx: RequestContext,
+    approvalId: string,
+    decision: 'approved' | 'rejected'
+  ): PersistedDelegationApproval {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const approvals = (this.secState.delegationApprovals ??= [])
+    const ticket = approvals.find((t) => t.tenantId === tenantId && t.approvalId === approvalId)
+    if (!ticket) {
+      throw new HubError('NOT_FOUND', 'Approval ticket not found', 404)
+    }
+    if (ticket.accountId !== accountId) {
+      throw new HubError('FORBIDDEN', 'Cannot decide an approval ticket belonging to another account', 403)
+    }
+    const nowMs = this.now()
+    if (ticket.expiresAtMs <= nowMs) {
+      throw new HubError('FORBIDDEN', 'Approval ticket has expired', 403)
+    }
+    if (ticket.status !== 'pending') {
+      throw new HubError('CONFLICT', `Approval ticket is already ${ticket.status}`, 409)
+    }
+    ticket.status = decision
+    ticket.decidedAtMs = nowMs
+    ticket.decidedByActorId = ctx.actorId
+    this.recordAudit({
+      action: decision === 'approved' ? 'acl.allowed' : 'acl.denied',
+      outcome: decision === 'approved' ? 'allow' : 'deny',
+      tenantId,
+      actorId: ctx.actorId,
+      deviceId: ctx.deviceId,
+      resourceKind: 'delegation',
+      resourceId: approvalId,
+      reasonCode: decision === 'approved' ? 'APPROVAL_GRANTED' : 'APPROVAL_REJECTED'
+    })
+    this.persistSecurityState()
+    return clone(ticket)
+  }
+
+  consumeApprovedDelegationTicket(
+    ctx: RequestContext,
+    input: {
+      approvalId: string
+      sourceConversationId: string
+      targetRouteKey: string
+      callerRouteKey?: string
+      instructionHash: string
+    }
+  ): PersistedDelegationApproval {
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const accountId = ctx.accountId?.trim() || ctx.actorId
+    const approvals = (this.secState.delegationApprovals ??= [])
+    const ticket = approvals.find((t) => t.tenantId === tenantId && t.approvalId === input.approvalId)
+    if (!ticket) {
+      throw new HubError('FORBIDDEN', 'Approval ticket not found or invalid', 403)
+    }
+    if (ticket.accountId !== accountId) {
+      throw new HubError('FORBIDDEN', 'Approval ticket does not belong to authenticated account', 403)
+    }
+    const nowMs = this.now()
+    if (ticket.expiresAtMs <= nowMs) {
+      throw new HubError('FORBIDDEN', 'Approval ticket has expired', 403)
+    }
+    if (ticket.status !== 'approved') {
+      throw new HubError(
+        'FORBIDDEN',
+        `Approval ticket cannot be used (status=${ticket.status})`,
+        403
+      )
+    }
+    if (
+      ticket.sourceConversationId !== input.sourceConversationId ||
+      ticket.targetRouteKey !== input.targetRouteKey ||
+      (ticket.callerRouteKey ?? '') !== (input.callerRouteKey ?? '') ||
+      ticket.instructionHash !== input.instructionHash
+    ) {
+      throw new HubError(
+        'FORBIDDEN',
+        'Approval ticket binding mismatch (conversation, target, caller, or instruction changed)',
+        403
+      )
+    }
+    ticket.status = 'consumed'
+    ticket.consumedAtMs = nowMs
+    this.persistSecurityState()
+    return clone(ticket)
   }
 
   setAccountCollaborationPolicy(
@@ -4367,6 +4997,33 @@ export class HubStore {
       .map(clone)
   }
 
+  updateDelegationResult(
+    ctx: RequestContext,
+    delegationId: string,
+    update: { replyText?: string; status?: HubDelegationRecord['status'] }
+  ): HubDelegationRecord | null {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const callerAccountId = ctx.accountId?.trim() || ctx.actorId
+    const delegations = (this.logState.delegations ??= [])
+    const target = delegations.find(
+      (d) =>
+        d.tenantId === tenantId &&
+        d.delegationId === delegationId &&
+        d.callerAccountId === callerAccountId
+    )
+    if (!target) return null
+    if (typeof update.replyText === 'string' && update.replyText.trim()) {
+      target.replyText = update.replyText
+    }
+    if (update.status) {
+      target.status = update.status
+    }
+    target.updatedAtMs = this.now()
+    this.persistAll()
+    return clone(target)
+  }
+
   // ---------------------------------------------------------------------------
   // AC-8A Android-Aligned Workspace Contacts & Actions (`workspace/contacts`, `workspace/actions`)
   // ---------------------------------------------------------------------------
@@ -4754,5 +5411,186 @@ export class HubStore {
     })
     this.persistAll()
     return result
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-Bot Incremental Cursors, Persisted Hub RoomMemory & Offline Queue Replay
+  // ---------------------------------------------------------------------------
+
+  getBotConversationCursor(
+    ctx: RequestContext,
+    conversationId: string,
+    botRouteKey: string
+  ): BotConversationCursor | null {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+    const composite = `${tenantId}::${conversationId}::${botRouteKey}`
+    const existing = this.logState.botCursors?.[composite]
+    return existing ? clone(existing) : null
+  }
+
+  saveBotConversationCursor(
+    ctx: RequestContext,
+    conversationId: string,
+    botRouteKey: string,
+    cursor: BotConversationCursor
+  ): BotConversationCursor {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+    const composite = `${tenantId}::${conversationId}::${botRouteKey}`
+    const storeMap = (this.logState.botCursors ??= {})
+    storeMap[composite] = clone(cursor)
+    this.persistEventLog()
+    return clone(cursor)
+  }
+
+  getPersistedRoomMemory(
+    ctx: RequestContext,
+    conversationId: string
+  ): PersistedHubRoomMemory | null {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+    const composite = convCompositeKey(tenantId, conversationId)
+    const existing = this.logState.roomMemories?.[composite]
+    return existing ? clone(existing) : null
+  }
+
+  savePersistedRoomMemory(
+    ctx: RequestContext,
+    conversationId: string,
+    memory: PersistedHubRoomMemory
+  ): PersistedHubRoomMemory {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+    const composite = convCompositeKey(tenantId, conversationId)
+    const map = (this.logState.roomMemories ??= {})
+    map[composite] = clone(memory)
+    this.persistEventLog()
+    return clone(memory)
+  }
+
+  /**
+   * Replays an offline client mutation queue (message creates, edits, retracts)
+   * idempotently in order, returning per-item outcomes and a fresh opaque `resumeCursor`
+   * so disconnected DM & group clients recover cleanly with zero duplicate messages.
+   */
+  replayOfflineQueue(
+    ctx: RequestContext,
+    conversationId: string,
+    items: readonly OfflineQueueReplayItem[]
+  ): OfflineQueueReplayResult {
+    this.ensureDeviceActiveIfRegistered(ctx)
+    const tenantId = normalizeTenant(ctx.tenantId)
+    const conv = this.getConversationMutable(tenantId, conversationId)
+    this.requireActiveParticipant(conv, ctx.actorId, ctx.deviceId, ctx.accountId)
+
+    const outcomes: OfflineQueueReplayItemOutcome[] = []
+
+    for (const item of items) {
+      try {
+        if (item.kind === 'create') {
+          const posted = this.postMessage(ctx, {
+            conversationId,
+            ...(item.messageId ? { messageId: item.messageId } : {}),
+            idempotencyKey: item.idempotencyKey,
+            text: item.text,
+            ...(item.threadId ? { threadId: item.threadId } : {}),
+            ...(item.parentMessageId ? { parentMessageId: item.parentMessageId } : {}),
+            ...(item.replyToMessageId ? { replyToMessageId: item.replyToMessageId } : {}),
+            ...(item.visibility ? { visibility: item.visibility } : {})
+          })
+          outcomes.push({
+            mutationId: item.mutationId,
+            kind: 'create',
+            status: posted.deduplicated ? 'deduplicated' : 'applied',
+            messageId: posted.data.messageId,
+            seq: posted.data.seq,
+            version: posted.data.version
+          })
+        } else {
+          const res = this.applyOfflineMutation(ctx, {
+            mutationId: item.mutationId,
+            idempotencyKey: item.idempotencyKey,
+            conversationId,
+            messageId: item.messageId,
+            kind: item.kind,
+            baseVersion: item.baseVersion,
+            ...(item.kind === 'edit' ? { nextText: item.nextText } : {}),
+            ...(item.kind === 'retract' && item.reason ? { reason: item.reason } : {})
+          })
+          if (res.status === 'applied') {
+            outcomes.push({
+              mutationId: item.mutationId,
+              kind: item.kind,
+              status: 'applied',
+              messageId: item.messageId,
+              version: res.nextVersion
+            })
+          } else if (res.status === 'deduplicated') {
+            outcomes.push({
+              mutationId: item.mutationId,
+              kind: item.kind,
+              status: 'deduplicated',
+              messageId: item.messageId,
+              version: res.currentVersion
+            })
+          } else if (res.status === 'rejected_tombstoned') {
+            outcomes.push({
+              mutationId: item.mutationId,
+              kind: item.kind,
+              status: 'rejected_tombstoned',
+              messageId: item.messageId,
+              errorCode: 'DELETED_CONFLICT',
+              errorMessage: res.reason
+            })
+          } else {
+            outcomes.push({
+              mutationId: item.mutationId,
+              kind: item.kind,
+              status: 'conflict_version_mismatch',
+              messageId: item.messageId,
+              currentVersion: res.currentVersion,
+              ...(res.serverText !== undefined ? { serverText: res.serverText } : {}),
+              errorCode: 'VERSION_CONFLICT'
+            })
+          }
+        }
+      } catch (error) {
+        if (error instanceof HubError && error.code === 'IDEMPOTENCY_CONFLICT') {
+          outcomes.push({
+            mutationId: item.mutationId,
+            kind: item.kind,
+            status: 'idempotency_conflict',
+            ...(item.kind === 'create' && item.messageId ? { messageId: item.messageId } : {}),
+            errorCode: error.code,
+            errorMessage: error.message
+          })
+        } else {
+          outcomes.push({
+            mutationId: item.mutationId,
+            kind: item.kind,
+            status: 'error',
+            errorCode: error instanceof HubError ? error.code : 'INTERNAL_ERROR',
+            errorMessage: error instanceof Error ? error.message : String(error)
+          })
+        }
+      }
+    }
+
+    const snap = this.getConversationSnapshot(ctx, conversationId)
+    return {
+      conversationId,
+      resumeCursor: snap.resumeCursor,
+      latestSeq: snap.conversation.latestSeq,
+      outcomes
+    }
   }
 }

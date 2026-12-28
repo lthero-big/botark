@@ -33,7 +33,7 @@ import {
   type Participant,
   type TraceableSummaryEntry,
   type VisibilityAcl
-} from './types'
+} from './types.ts'
 
 export const DEFAULT_CONTEXT_BUDGET: ContextBudget = {
   maxTokens: 3_000,
@@ -183,13 +183,69 @@ function resolveBudget(overrides?: Partial<ContextBudget>): ContextBudget {
   }
 }
 
+/**
+ * Strips nested or redundant blockquote chains (`> ...`, `> > ...`, `「引用 ...」`,
+ * `[Quoted ...]`) from reply messages so mutual replies / cross-quotes across
+ * multi-turn chats NEVER accumulate quadratic duplicate context.
+ *
+ * - Removes multi-level nested quotes (`> > ...`) everywhere.
+ * - When a message explicitly carries a structured reply/quote reference (`hasStructuredRef`)
+ *   and contains non-quote body text, strips leading single-level quote lines (`> ...`,
+ *   `「引用...」`, `[Quoted ...]`) since the structured reference already links the target.
+ */
+export function stripAccumulatedQuotedText(raw: string, hasStructuredRef: boolean): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  const lines = trimmed.split(/\r?\n/)
+  const out: string[] = []
+  let inLeadingQuoteBlock = true
+
+  for (const line of lines) {
+    const t = line.trim()
+    // Always strip nested 2+ level quote chains (`> > ...` or `>> ...`)
+    if (/^>\s*>/.test(t)) {
+      continue
+    }
+    const isLeadingQuoteLine =
+      /^>\s?/.test(t) ||
+      /^\[(?:Quoted|引用|Reply\s+to)[^\]]*\]/i.test(t) ||
+      /^「引用[^」]*」/.test(t)
+
+    if (hasStructuredRef && inLeadingQuoteBlock && isLeadingQuoteLine) {
+      continue
+    }
+    if (t.length > 0) {
+      inLeadingQuoteBlock = false
+    }
+    out.push(line)
+  }
+
+  const normalized = out.join('\n').trim()
+  // Never erase a message completely if it was 100% quoted text; keep a single de-nested line.
+  if (!normalized) {
+    const firstNonEmpty = lines
+      .map((l) => l.replace(/^(?:\s*>\s*)+/, '').trim())
+      .find((l) => l.length > 0)
+    return firstNonEmpty ?? trimmed
+  }
+  return normalized
+}
+
 function formatMessageLine(message: Message, maxChars: number, edited = false): string {
   const editTag = edited ? ` (edited v${message.version})` : ''
   const roleTag = message.authorKind === 'human' ? 'Human' : message.authorKind === 'bot' ? 'Bot' : 'System'
   const header = `[#${message.seq} ${message.authorDisplayName} (${roleTag})${editTag} | id:${message.id}]`
-  const refPrefix = message.parentMessageId ? ` (reply->${message.parentMessageId})` : ''
+  const refTargets: string[] = []
+  if (message.parentMessageId) refTargets.push(message.parentMessageId)
+  for (const ref of message.references ?? []) {
+    if ((ref.kind === 'reply' || ref.kind === 'quote') && ref.targetMessageId && !refTargets.includes(ref.targetMessageId)) {
+      refTargets.push(ref.targetMessageId)
+    }
+  }
+  const refPrefix = refTargets.length > 0 ? ` (reply->${refTargets.join(',')})` : ''
   const bodyCap = Math.max(80, maxChars - header.length - refPrefix.length - 2)
-  const body = truncateText(message.text.trim(), bodyCap)
+  const cleanText = stripAccumulatedQuotedText(message.text, refTargets.length > 0)
+  const body = truncateText(cleanText, bodyCap)
   return `${header}${refPrefix} ${body}`
 }
 
@@ -568,7 +624,12 @@ export function compileContext(input: ContextCompileInput): CompiledContextRepor
 
     const deltaOnlyMsgs = deltaMessages.map((d) => d.msg)
     const quotedRefs = collectReferencedVisible(triggerMsg ? [...deltaOnlyMsgs, triggerMsg] : deltaOnlyMsgs).filter(
-      (ref) => !deltaOnlyMsgs.some((d) => d.id === ref.id)
+      (ref) =>
+        !deltaOnlyMsgs.some((d) => d.id === ref.id) &&
+        // Zero duplicate accumulation: if this exact version was ALREADY delivered to the bot's
+        // stateful session, keep the compact `(reply->id)` pointer on the replying line instead
+        // of re-sending the entire referenced message body again.
+        deliveredVersions[ref.id] !== ref.version
     )
 
     const suffixSections: string[] = []

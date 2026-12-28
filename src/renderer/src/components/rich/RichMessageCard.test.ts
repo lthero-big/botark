@@ -1,6 +1,6 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_LONG_MESSAGE_POLICY,
   LongMessageReadingStore,
@@ -8,6 +8,7 @@ import {
   mapDsBotSecretRequestToEnvelope,
   mapLegacyWidgetToEnvelope
 } from '@shared/richMessage'
+import { usePrefsStore } from '@/store/prefsStore'
 import { LongMessageInlineView } from './LongMessageInlineView'
 import { RichMessageCard } from './RichMessageCard'
 
@@ -286,6 +287,16 @@ describe('RichMessageCard desktop & 375/390px mobile rendering (RHEA-631)', () =
 })
 
 describe('AC-8B: LongMessageInlineView default full inline expansion, optional Canvas & privacy/media safety', () => {
+  const originalLocale = usePrefsStore.getState().locale
+
+  beforeEach(() => {
+    usePrefsStore.setState({ locale: 'zh' })
+  })
+
+  afterEach(() => {
+    usePrefsStore.setState({ locale: originalLocale })
+  })
+
   it('expands full long Markdown news inline by default alongside rich cards, blocks unsafe links & unauthorized external images, and keeps optional Canvas button', () => {
     const route = {
       hubId: 'hub_prod',
@@ -475,5 +486,211 @@ describe('AC-8B: LongMessageInlineView default full inline expansion, optional C
     expect(authorizedHtml).toContain('referrerPolicy="no-referrer"')
     expect(authorizedHtml).toContain('data-authorized-external-file')
     expect(authorizedHtml).toContain('href="https://cdn.example.com/report.pdf"')
+  })
+
+  it('renders full safe Markdown (bold, italic, inline code, hr, nested lists, code blocks, safe links) and denoises DM/Group long-doc headers (RHEA-677)', () => {
+    const route = {
+      hubId: 'hub_18852',
+      providerId: 'gemini' as const,
+      accountId: 'usr_internal_98a7b6',
+      botId: 'bot_gemini_main'
+    }
+    const richLongDoc = [
+      '# **架构评审纪要** · 长文渲染回归验证',
+      '',
+      '正文包含 **粗体双星号**、包含 *斜体* 的 **复合强调**、行内代码 `PATCH /api/hub/v1/connectors/:id` 以及双反引号 `` `code` ``、安全链接 [Docs](https://botark.space/docs) 与恶意链接 [XSS](javascript:alert(1))。',
+      '',
+      '---',
+      '',
+      '## 一、嵌套列表测试',
+      '',
+      '- **一级项目**',
+      '  - 二级子项 `nested_code`',
+      '    1. 三级有序一',
+      '    2. 三级有序二',
+      '  - [x] 已完成任务',
+      '  - [ ] 待办任务',
+      '',
+      '> 引用块中的 **加粗** 与 `code`',
+      '',
+      '```ts',
+      'export const ok = true',
+      '```'
+    ].join('\n')
+
+    const dmHtml = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_dm_1',
+        messageId: 'msg_long_dm',
+        conversationKind: 'dm',
+        markdown: richLongDoc,
+        botIdentity: {
+          botDisplayName: 'Gemini 助手',
+          accountAlias: 'usr_internal_98a7b6',
+          providerLabel: 'gemini',
+          hubLabel: 'http://192.168.1.152:18852',
+          workspaceMode: 'shared_workspace',
+          isDuplicateName: false
+        },
+        onOpenCanvas: vi.fn(),
+        onInspectRoute: vi.fn()
+      })
+    )
+
+    // Real Markdown nodes rendered (no raw **, `, or --- leaked into body)
+    expect(dmHtml).toContain('<strong')
+    expect(dmHtml).toContain('粗体双星号')
+    expect(dmHtml).toContain('<em')
+    expect(dmHtml).toContain('斜体')
+    expect(dmHtml).toContain('<code')
+    expect(dmHtml).toContain('PATCH /api/hub/v1/connectors/:id')
+    expect(dmHtml).toContain('<hr')
+    expect(dmHtml).toContain('<blockquote')
+    expect(dmHtml).toContain('<ol')
+    expect(dmHtml).toContain('三级有序一')
+    expect(dmHtml).toContain('type="checkbox"')
+    expect(dmHtml).toContain('href="https://botark.space/docs"')
+    expect(dmHtml).not.toContain('javascript:alert(1)')
+    expect(dmHtml).not.toContain('**粗体双星号**')
+    expect(dmHtml).not.toContain('`PATCH /api/hub/v1/connectors/:id`')
+
+    // Optional TOC / Search / Width / Collapse / Canvas controls preserved (never forced Canvas)
+    expect(dmHtml).toContain('目录 (2)')
+    expect(dmHtml).toContain('搜索')
+    expect(dmHtml).toContain('宽幅阅读')
+    expect(dmHtml).toContain('data-optional-canvas-btn')
+    expect(dmHtml).toContain('data-expanded="true"')
+
+    // DM header denoised: NO repeated Bot name / provider slug / internal user ID / shared workspace / Hub URL visible in card text
+    // (4-tuple stays preserved in data-route-key + title tooltip + onInspectRoute button)
+    expect(dmHtml).toContain('data-route-key="hub_18852::gemini::usr_internal_98a7b6::bot_gemini_main"')
+    expect(dmHtml).not.toContain('data-bot-identity-header')
+    expect(dmHtml).not.toContain('>共享协作空间<')
+    expect(dmHtml).not.toContain('>Hub: http://192.168.1.152:18852<')
+    expect(dmHtml).not.toContain('>usr_internal_98a7b6<')
+
+    // Group chat with duplicate-name bots: shows speaker + tiny platform icon + duplicate-only short alias, NO Hub URL / workspace pill
+    const groupDupHtml = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_grp_1',
+        messageId: 'msg_long_grp_dup',
+        conversationKind: 'group',
+        markdown: richLongDoc,
+        botIdentity: {
+          botDisplayName: 'Gemini 助手',
+          accountAlias: '主账号',
+          providerLabel: 'gemini',
+          hubLabel: 'http://192.168.1.152:18852',
+          workspaceMode: 'shared_workspace',
+          isDuplicateName: true
+        }
+      })
+    )
+    expect(groupDupHtml).toContain('data-identity-density="chat_group"')
+    expect(groupDupHtml).toContain('Gemini 助手')
+    expect(groupDupHtml).toContain('主账号')
+    expect(groupDupHtml).toContain('data-testid="longdoc-platform-icon"')
+    expect(groupDupHtml).not.toContain('>共享协作空间<')
+    expect(groupDupHtml).not.toContain('>Hub: http://192.168.1.152:18852<')
+
+    // Group chat with UNIQUE bot name: omits duplicate alias tag
+    const groupUniqueHtml = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_grp_2',
+        messageId: 'msg_long_grp_uniq',
+        conversationKind: 'group',
+        markdown: richLongDoc,
+        botIdentity: {
+          botDisplayName: '唯一架构师',
+          accountAlias: 'usr_internal_98a7b6',
+          providerLabel: 'gemini',
+          hubLabel: 'http://192.168.1.152:18852',
+          workspaceMode: 'shared_workspace',
+          isDuplicateName: false
+        }
+      })
+    )
+    expect(groupUniqueHtml).toContain('唯一架构师')
+    expect(groupUniqueHtml).not.toContain('data-account-alias="usr_internal_98a7b6"')
+
+    // Duplicate-name group bot whose alias is a raw internal ID masks the raw ID on the message card
+    const groupDupRawIdHtml = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_grp_3',
+        messageId: 'msg_long_grp_rawid',
+        conversationKind: 'group',
+        markdown: richLongDoc,
+        botIdentity: {
+          botDisplayName: 'Gemini 助手',
+          accountAlias: 'usr_internal_98a7b6',
+          providerLabel: 'gemini',
+          hubLabel: 'http://192.168.1.152:18852',
+          workspaceMode: 'shared_workspace',
+          isDuplicateName: true
+        }
+      })
+    )
+    expect(groupDupRawIdHtml).toContain('账号 ···a7b6')
+    expect(groupDupRawIdHtml).not.toContain('>usr_internal_98a7b6<')
+
+    // Two long-doc cards with identical headings generate distinct messageId-scoped anchor IDs (no TOC collision)
+    const docA = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_dm_1',
+        messageId: 'msg_doc_alpha',
+        markdown: '# 同名标题\n\n## 相同小节\n\n内容 A'
+      })
+    )
+    const docB = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_dm_1',
+        messageId: 'msg_doc_beta',
+        markdown: '# 同名标题\n\n## 相同小节\n\n内容 B'
+      })
+    )
+    expect(docA).toContain('id="msg_doc_alpha-sec-1-同名标题"')
+    expect(docB).toContain('id="msg_doc_beta-sec-1-同名标题"')
+    expect(docA).not.toContain('id="msg_doc_beta-sec-1-同名标题"')
+  })
+
+  it('localizes LongMessageInlineView controls and safety notices accurately in English when user locale is en', () => {
+    usePrefsStore.setState({ locale: 'en' })
+    const route = {
+      hubId: 'hub_18852',
+      providerId: 'gemini' as const,
+      accountId: 'acc_en_1',
+      botId: 'bot_en_1'
+    }
+    const enHtml = renderToStaticMarkup(
+      createElement(LongMessageInlineView, {
+        route,
+        conversationId: 'conv_en_1',
+        messageId: 'msg_en_1',
+        markdown: '# Architecture Review\n\n## Section One\n\nBotArk unifies BotArk reading across BotArk surfaces.',
+        initialSearchQuery: 'BotArk',
+        externalAttachments: [
+          {
+            id: 'att_en_1',
+            name: 'banner.png',
+            url: 'https://cdn.example.com/banner.png',
+            kind: 'image',
+            authorized: false
+          }
+        ],
+        onOpenCanvas: vi.fn()
+      })
+    )
+    expect(enHtml).toContain('Contents (2)')
+    expect(enHtml).toContain('Search')
+    expect(enHtml).toContain('3 matches')
+    expect(enHtml).toContain('Wide')
+    expect(enHtml).toContain('Open in Canvas')
+    expect(enHtml).toContain('Unauthorized remote media blocked by default')
   })
 })

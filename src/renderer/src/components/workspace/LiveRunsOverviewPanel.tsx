@@ -12,14 +12,23 @@ import {
   WifiOff,
   Wrench
 } from 'lucide-react'
+import { isFriendCollabRunActive, type FriendCollabRun } from '@shared/hub/friendCollab'
 import type { DesktopLiveRunStopResult, DesktopLiveRunView } from '@shared/dispatchMcp'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { Dialog } from '@/components/ui/Dialog'
 import { IconButton } from '@/components/ui/IconButton'
+import {
+  CancelCollabRunButton,
+  formatCollabDuration,
+  formatCollabIdleLabel,
+  formatFriendCollabStageLabel
+} from '@/components/hub-client/FriendCollabUI'
+import { CollabMediaDeliveryBadges } from '@/components/hub-client/CollabMediaAttachments'
 import { cn } from '@/lib/cn'
 import { useLocale, useT } from '@/lib/i18n'
+import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { RoomAvatarCluster } from '@/rooms/RoomAvatarCluster'
 import { useRooms } from '@/rooms/roomStore'
 import {
@@ -29,7 +38,14 @@ import {
   useDesktopLiveRunsStore
 } from '@/services/desktopLiveRunsSync'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import type { Bot } from '@/types'
+import {
+  FRIEND_COLLAB_STUCK_THRESHOLD_MS,
+  getFriendCollabRunIdleMs,
+  isFriendCollabRunStuck
+} from '@/workspace/liveRunsModel'
 import {
   desktopRunPhaseKey,
   desktopRunPlatformLabel,
@@ -378,6 +394,11 @@ export function LiveRunsOverviewPanel(props: LiveRunsOverviewPanelProps) {
   const t = useT()
   const runs = useDesktopLiveRunsStore((s) => s.runs)
   const stuckThresholdMs = useDesktopLiveRunsStore((s) => s.stuckThresholdMs)
+  const activeHubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const cancelFriendCollabRun = useHubConnectionStore((s) => s.cancelFriendCollabRun)
+  const refreshCollabState = useHubConnectionStore((s) => s.refreshCollabState)
+  const selectHubConversation = useHubConnectionStore((s) => s.selectConversation)
+  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
   const bots = useBotStore((s) => s.bots)
   const rooms = useRooms((s) => s.rooms)
   const [pendingStop, setPendingStop] = useState<DesktopLiveRunView | undefined>(undefined)
@@ -387,20 +408,59 @@ export function LiveRunsOverviewPanel(props: LiveRunsOverviewPanelProps) {
   const triggerRef = useRef<HTMLElement | null>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
 
+  const activeCollabRuns = useMemo<FriendCollabRun[]>(
+    () => (activeHubScope?.collabRuns ?? []).filter((r) => isFriendCollabRunActive(r.state)),
+    [activeHubScope?.collabRuns]
+  )
+  const collabThreadsById = useMemo(
+    () => new Map((activeHubScope?.collabThreads ?? []).map((t) => [t.collabThreadId, t])),
+    [activeHubScope?.collabThreads]
+  )
+
   useEffect(() => {
     if (!sync) return
     return acquireDesktopLiveRunsSync()
   }, [sync])
 
-  const tickNow = useTickingClock(nowProp === undefined && runs.length > 0)
+  const tickNow = useTickingClock(
+    nowProp === undefined && (runs.length > 0 || activeCollabRuns.length > 0)
+  )
   const now = nowProp ?? tickNow
 
   const sortedRuns = useMemo(() => sortDesktopLiveRuns(runs, now, stuckThresholdMs), [runs, now, stuckThresholdMs])
+  const totalRunCount = sortedRuns.length + activeCollabRuns.length
+  const collabStuckThreshold = stuckThresholdMs || FRIEND_COLLAB_STUCK_THRESHOLD_MS
   const stuckCount = useMemo(
-    () => sortedRuns.filter((run) => isDesktopRunStuck(run, now, stuckThresholdMs)).length,
-    [sortedRuns, now, stuckThresholdMs]
+    () =>
+      sortedRuns.filter((run) => isDesktopRunStuck(run, now, stuckThresholdMs)).length +
+      activeCollabRuns.filter((run) => isFriendCollabRunStuck(run, now, collabStuckThreshold))
+        .length,
+    [sortedRuns, activeCollabRuns, now, stuckThresholdMs, collabStuckThreshold]
   )
   const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots])
+
+  const handleJumpCollabRun = useCallback(
+    (run: FriendCollabRun) => {
+      setNotice('')
+      useBotStore.setState({
+        settingsOpen: false,
+        canvasOpen: false,
+        liveRunsOpen: false,
+        webSessionOpen: false,
+        webSessionTargetUrl: null
+      })
+      setActiveSurface('hub-conversation')
+      void selectHubConversation(run.sourceConversationId)
+    },
+    [selectHubConversation, setActiveSurface]
+  )
+
+  const handleCancelCollabRun = useCallback(
+    async (runId: string) => {
+      await cancelFriendCollabRun(runId, 'user_stopped_from_live_runs_overview')
+    },
+    [cancelFriendCollabRun]
+  )
 
   const handleRequestStop = useCallback((run: DesktopLiveRunView, trigger: HTMLElement | null) => {
     triggerRef.current = trigger
@@ -449,7 +509,7 @@ export function LiveRunsOverviewPanel(props: LiveRunsOverviewPanelProps) {
             data-testid="live-runs-count"
             className="rounded-full bg-sunken px-1.5 py-0.5 text-[11px] leading-3.5 font-medium text-ink-secondary tabular-nums"
           >
-            {sortedRuns.length}
+            {totalRunCount}
           </span>
           {stuckCount > 0 && (
             <span
@@ -463,7 +523,12 @@ export function LiveRunsOverviewPanel(props: LiveRunsOverviewPanelProps) {
         <IconButton
           label={t('liveRunsOverview.refresh')}
           data-testid="live-runs-refresh"
-          onClick={() => void (onRefresh ?? refreshDesktopLiveRuns)()}
+          onClick={() => {
+            void (onRefresh ?? refreshDesktopLiveRuns)()
+            if (activeHubScope?.collabSupported !== false) {
+              void refreshCollabState()
+            }
+          }}
         >
           <RefreshCw />
         </IconButton>
@@ -480,7 +545,7 @@ export function LiveRunsOverviewPanel(props: LiveRunsOverviewPanelProps) {
               {notice}
             </p>
           )}
-          {sortedRuns.length === 0 ? (
+          {totalRunCount === 0 ? (
             <div
               data-testid="live-runs-empty"
               className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-line bg-surface/60 px-4 py-12 text-center"
@@ -495,6 +560,103 @@ export function LiveRunsOverviewPanel(props: LiveRunsOverviewPanelProps) {
             </div>
           ) : (
             <ul aria-label={t('liveRunsOverview.listLabel')} className="flex list-none flex-col gap-2.5 p-0">
+              {activeCollabRuns.map((run) => {
+                const thread = collabThreadsById.get(run.collabThreadId)
+                const topicDisplay = thread?.topicLabel || run.topicKey
+                const idleMs = getFriendCollabRunIdleMs(run, now)
+                const stuck = isFriendCollabRunStuck(run, now, collabStuckThreshold)
+                const elapsed = formatCollabDuration(run.startedAtMs ?? run.createdAtMs, now) ?? '0s'
+                const stageText = formatFriendCollabStageLabel(run.state, run.stageLabel)
+                const targetPlatform = isKnownPlatformId(run.targetRoute?.providerId)
+                  ? run.targetRoute.providerId
+                  : 'gemini'
+                const runLabel = `${run.callerDisplayName} → ${run.targetDisplayName}`
+                return (
+                  <li
+                    key={`collab:${run.runId}`}
+                    data-testid={`live-run-collab-${run.runId}`}
+                    data-phase={run.state}
+                    data-stuck={stuck ? 'true' : 'false'}
+                    className={cn(
+                      'rounded-2xl border bg-surface p-3.5 shadow-soft',
+                      stuck ? 'border-status-attention/40' : 'border-line'
+                    )}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <BotAvatar
+                        seed={run.targetRouteKey || run.runId}
+                        platformId={targetPlatform}
+                        size="md"
+                        isWorking={!stuck}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <p className="truncate text-[13.5px] leading-5 font-medium text-ink">
+                              {run.callerDisplayName} → {run.targetDisplayName}
+                              {run.targetAccountAlias ? `（${run.targetAccountAlias}）` : ''}
+                            </p>
+                            <span className="shrink-0 rounded-full bg-sunken px-1.5 py-0.5 text-[10.5px] leading-3.5 font-medium text-ink-secondary">
+                              后台好友协作
+                            </span>
+                          </div>
+                          <span className="shrink-0 text-[11px] text-ink-muted tabular-nums">
+                            {elapsed}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 truncate text-[11.5px] text-ink-muted">
+                          主题：{topicDisplay} · 第 {run.turnIndex} 轮
+                        </p>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-status-busy/12 px-1.5 py-0.5 text-[10.5px] leading-3.5 font-medium text-status-busy-ink">
+                            <Loader2
+                              className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+                              aria-hidden
+                            />
+                            {stageText}
+                          </span>
+                          <CollabMediaDeliveryBadges
+                            run={run}
+                            testIdPrefix="live-run-collab-media"
+                          />
+                          {stuck && (
+                            <span
+                              role="status"
+                              data-testid={`live-run-collab-stuck-${run.runId}`}
+                              className="inline-flex items-center gap-1 rounded-full bg-status-attention/15 px-1.5 py-0.5 text-[10.5px] leading-3.5 font-semibold text-status-attention-ink"
+                            >
+                              <AlertTriangle className="size-3 shrink-0" aria-hidden />
+                              已无进展 {formatCollabIdleLabel(idleMs)}
+                            </span>
+                          )}
+                        </div>
+                        {run.coreQuestion && (
+                          <p className="mt-1.5 line-clamp-2 text-[12px] leading-4 text-ink-secondary">
+                            {run.coreQuestion}
+                          </p>
+                        )}
+                        <div className="mt-2.5 flex items-center justify-end gap-1.5">
+                          <CancelCollabRunButton
+                            runId={run.runId}
+                            runLabel={runLabel}
+                            onCancel={handleCancelCollabRun}
+                            compact
+                          />
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`live-run-collab-jump-${run.runId}`}
+                            onClick={() => handleJumpCollabRun(run)}
+                          >
+                            {t('liveRunsOverview.jump')}
+                            <ArrowRight className="size-3.5" aria-hidden />
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  </li>
+                )
+              })}
               {sortedRuns.map((run) => {
                 const target = resolveDesktopRunTarget(run, { bots, rooms })
                 return (

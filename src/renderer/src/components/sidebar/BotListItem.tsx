@@ -1,16 +1,22 @@
 import { memo, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import type { ConnectionStatus } from '@adapters/types'
+import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import { FolderInput, Pin, PinOff, Palette, Pencil, Trash2 } from 'lucide-react'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { MenuItem, MenuLabel, MenuSeparator } from '@/components/ui/Menu'
 import { resolveBotIdentity } from '@/lib/botIdentity'
+import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { previewTextSnippet } from '@/lib/format'
+import { resolveExecutionBadge } from '@/lib/platformCapabilities'
 import { platformIcon } from '@/lib/platformIcons'
 import { useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { usePrefsStore } from '@/store/prefsStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import type { Bot, BotActivity, ChatMessage } from '@/types'
 import { t } from '@/lib/i18n'
 import { SidebarRow, type SidebarRowLayout } from './SidebarRow'
@@ -88,6 +94,9 @@ export const BotListItem = memo(function BotListItem({
   const moveBotToGroup = useBotStore((s) => s.moveBotToGroup)
   const togglePinBot = useBotStore((s) => s.togglePinBot)
   const identityEntries = useAccountIdentityStore((s) => s.entries)
+  const hubNodes = useHubConnectionStore((s) => s.getActiveScopedData()?.nodes)
+  const locale = usePrefsStore((s) => s.locale)
+  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
   const [menuOpen, setMenuOpen] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -99,11 +108,39 @@ export const BotListItem = memo(function BotListItem({
   const isPinnedTile = layout === 'pinned'
   const isCollapsedRail = layout === 'collapsed'
 
+  const activeAccount = allAccounts[bot.activeAccountId]
+  const resolvedAccountStatus = useMemo(
+    () =>
+      resolveLocalAccountStatus({
+        platformId: bot.platformId,
+        status,
+        statusDetail: activeAccount?.statusDetail,
+        gatewayState: activeAccount?.gatewayState,
+        runState: activeAccount?.runState,
+        pending: activeAccount?.pending,
+        typing,
+        activityBusy: activity?.busy,
+        locale
+      }),
+    [bot.platformId, status, activeAccount?.statusDetail, activeAccount?.gatewayState, activeAccount?.runState, activeAccount?.pending, typing, activity?.busy, locale]
+  )
+  const effectiveStatus = resolvedAccountStatus.connectionStatus
   const identity = useMemo(
     () => resolveBotIdentity(bot, allBots, allAccounts, identityEntries),
     [bot, allBots, allAccounts, identityEntries]
   )
+  const execBadge = useMemo(
+    () =>
+      resolveExecutionBadge({
+        platformId: bot.platformId,
+        isElectron,
+        accountStatus: effectiveStatus,
+        nodes: hubNodes
+      }),
+    [bot.platformId, effectiveStatus, hubNodes]
+  )
   const showDisambiguation = identity.isDuplicateName || identity.showHubBadge
+  const showAbnormalExecBadge = execBadge.kind === 'node_offline'
   const pIcon = platformIcon(bot.platformId)
 
   const preview = previewText(last, typing, activity)
@@ -130,6 +167,7 @@ export const BotListItem = memo(function BotListItem({
 
   const handleSelect = () => {
     setPokeSignal((n) => n + 1)
+    setActiveSurface('bot')
     onSelect(bot.id)
   }
 
@@ -211,44 +249,62 @@ export const BotListItem = memo(function BotListItem({
         renaming={renaming}
         title={bot.name}
         titleNode={
-          showDisambiguation ? (
-            isPinnedTile ? (
+          isPinnedTile ? (
+            showDisambiguation ? (
               <span className="flex flex-col items-center" data-route-key={identity.routeKey}>
                 <span className="max-w-full truncate">{bot.name}</span>
                 <span
                   data-testid={`sidebar-disambiguate-${bot.id}`}
-                  className="mt-0.5 max-w-full truncate rounded bg-status-attention/12 px-1 text-[10px] leading-3.5 font-medium text-status-attention-ink"
+                  className="mt-0.5 max-w-full truncate text-[10px] leading-3.5 font-normal text-ink-muted"
                 >
-                  {identity.disambiguationBadge}
+                  · {identity.disambiguationBadge}
                 </span>
               </span>
-            ) : (
-              <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5" data-route-key={identity.routeKey}>
-                <span className="max-w-full truncate text-[14px] leading-5 font-medium text-ink">{bot.name}</span>
+            ) : undefined
+          ) : !isCollapsedRail ? (
+            <span className="flex min-w-0 flex-1 items-center gap-1.5" data-route-key={identity.routeKey}>
+              <span className="min-w-0 truncate text-[14px] leading-5 font-medium text-ink">{bot.name}</span>
+              {pIcon && (
+                <img
+                  src={pIcon}
+                  alt=""
+                  aria-hidden
+                  draggable={false}
+                  className="size-3.5 shrink-0 rounded-sm object-contain opacity-75"
+                />
+              )}
+              {showDisambiguation && (
                 <span
                   data-testid={`sidebar-disambiguate-${bot.id}`}
-                  className="inline-flex max-w-full items-center gap-1 rounded-full bg-status-attention/12 px-1.5 py-0.2 text-[10px] leading-3.5 font-medium text-status-attention-ink"
+                  className="min-w-0 truncate text-[11.5px] leading-4 font-normal text-ink-muted"
                 >
-                  {pIcon && (
-                    <img
-                      src={pIcon}
-                      alt=""
-                      aria-hidden
-                      draggable={false}
-                      className="size-2.5 shrink-0 rounded-[2px] object-cover"
-                    />
-                  )}
-                  <span className="truncate">{identity.disambiguationBadge}</span>
+                  · {identity.disambiguationBadge}
                 </span>
-              </span>
-            )
+              )}
+              {showAbnormalExecBadge && (
+                <span
+                  data-testid={`sidebar-exec-badge-${bot.id}`}
+                  title={execBadge.detail}
+                  className={cn(
+                    'shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] leading-3.5 font-medium',
+                    execBadge.toneClass
+                  )}
+                >
+                  {execBadge.compactLabel}
+                </span>
+              )}
+            </span>
           ) : undefined
         }
         titleEditor={titleEditor}
         timeLabel={isPinnedTile || isCollapsedRail ? undefined : timeLabel}
         preview={isPinnedTile || isCollapsedRail ? undefined : preview}
         previewWorking={isWorking}
-        fallback={status === 'offline' ? t('Offline') : t('Idle')}
+        fallback={
+          resolvedAccountStatus.isReady
+            ? t('Idle')
+            : resolvedAccountStatus.gatewayLabel
+        }
         unread={bot.unread}
         avatar={(
           <BotAvatar
@@ -258,7 +314,7 @@ export const BotListItem = memo(function BotListItem({
             avatarShape={bot.avatarShape}
             avatarColor={bot.avatarColor}
             platformId={bot.platformId}
-            status={status}
+            status={resolvedAccountStatus.avatarStatus}
             isWorking={isWorking}
             gaze={gaze}
             pokeSignal={pokeSignal}
@@ -267,6 +323,7 @@ export const BotListItem = memo(function BotListItem({
           />
         )}
         onClick={handleSelect}
+        onRenameShortcut={() => setRenaming(true)}
         titleAttr={isCollapsedRail || showDisambiguation ? identity.accessibleLabel : undefined}
         rowRef={rowRef}
         rootRef={rootRef}

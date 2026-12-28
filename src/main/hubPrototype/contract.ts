@@ -65,6 +65,15 @@ export type {
 
 export type ParticipantKind = 'human' | 'bot'
 
+export type HubGroupMode = 'auto' | 'manual'
+
+export interface InternalBotAuthor {
+  authorId: string
+  authorKind: 'bot'
+  authorDisplayName: string
+  authorRoute: BotRouteTuple
+}
+
 export interface HubParticipant {
   participantId: string
   kind: ParticipantKind
@@ -91,6 +100,10 @@ export interface HubConversation {
   updatedAtMs: number
   latestSeq: number
   pinned?: boolean
+  /** Group conversation routing mode (`auto` autonomous handoff vs `manual` targeted only). */
+  groupMode?: HubGroupMode
+  /** Upper bound on autonomous relay turns for group chats (1..24, default 8). */
+  maxTurns?: number
   parentConversationId?: string
   parentMessageId?: string
   participants: HubParticipant[]
@@ -178,11 +191,14 @@ export interface HubMessageRecord {
   replyToMessageId?: string
   authorId: string
   authorKind: ParticipantKind
+  authorDisplayName?: string
+  authorRoute?: BotRouteTuple
   authorDeviceId: string
   currentContentSlotId: string
   version: number
   status: MessageStatus
   visibility: MessageVisibility
+  metadata?: Record<string, unknown>
   createdAtMs: number
   updatedAtMs: number
   deletedAtMs?: number
@@ -202,11 +218,14 @@ export interface HubMessage {
   replyToMessageId?: string
   authorId: string
   authorKind: ParticipantKind
+  authorDisplayName?: string
+  authorRoute?: BotRouteTuple
   authorDeviceId: string
   text: string
   version: number
   status: MessageStatus
   visibility: MessageVisibility
+  metadata?: Record<string, unknown>
   createdAtMs: number
   updatedAtMs: number
   deletedAtMs?: number
@@ -644,11 +663,15 @@ export interface CreateConversationInput {
   }>
   parentConversationId?: string
   parentMessageId?: string
+  groupMode?: HubGroupMode
+  maxTurns?: number
   idempotencyKey?: string
 }
 
 export interface PostMessageInput {
   conversationId: string
+  /** Optional client-generated stable message ID for strict message-ID idempotent deduplication. */
+  messageId?: string
   text: string
   threadId?: string
   parentMessageId?: string
@@ -659,6 +682,67 @@ export interface PostMessageInput {
   metadata?: Record<string, unknown>
   externalRef?: ExternalTaskLink
   idempotencyKey?: string
+}
+
+export interface OfflineQueueCreateItem {
+  kind: 'create'
+  mutationId: string
+  messageId?: string
+  idempotencyKey: string
+  text: string
+  threadId?: string
+  parentMessageId?: string
+  replyToMessageId?: string
+  visibility?: MessageVisibility
+}
+
+export interface OfflineQueueEditItem {
+  kind: 'edit'
+  mutationId: string
+  idempotencyKey: string
+  messageId: string
+  baseVersion: number
+  nextText: string
+}
+
+export interface OfflineQueueRetractItem {
+  kind: 'retract'
+  mutationId: string
+  idempotencyKey: string
+  messageId: string
+  baseVersion: number
+  reason?: string
+}
+
+export type OfflineQueueReplayItem =
+  | OfflineQueueCreateItem
+  | OfflineQueueEditItem
+  | OfflineQueueRetractItem
+
+export interface OfflineQueueReplayItemOutcome {
+  mutationId: string
+  kind: OfflineQueueReplayItem['kind']
+  status:
+    | 'applied'
+    | 'deduplicated'
+    | 'conflict_version_mismatch'
+    | 'rejected_tombstoned'
+    | 'idempotency_conflict'
+    | 'error'
+  messageId?: string
+  seq?: number
+  version?: number
+  currentVersion?: number
+  serverText?: string
+  errorCode?: string
+  errorMessage?: string
+}
+
+export interface OfflineQueueReplayResult {
+  conversationId: string
+  resumeCursor: string
+  latestSeq: number
+  outcomes: OfflineQueueReplayItemOutcome[]
 }
 
 export interface EditMessageInput {

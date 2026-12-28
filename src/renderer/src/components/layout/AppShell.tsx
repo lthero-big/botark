@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { cn } from '@/lib/cn'
 import { SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN, useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
@@ -115,35 +115,81 @@ export function AppShell({ sidebar, main, aside, asideOpen }: AppShellProps) {
   const sidebarRef = useRef<HTMLElement>(null)
   const sidebarWidth = useBotStore((s) => s.sidebarWidth)
   const sidebarCollapsed = useBotStore((s) => s.sidebarCollapsed)
+  const [isNarrow, setIsNarrow] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 767px)')
+    const apply = (narrow: boolean) => {
+      setIsNarrow(narrow)
+      if (narrow) {
+        useBotStore.setState({ sidebarCollapsed: true, infoPanelOpen: false })
+      }
+    }
+    if (mq.matches) apply(true)
+    const onChange = (e: MediaQueryListEvent) => apply(e.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
   return (
-    <div className="flex h-full w-full overflow-hidden bg-canvas text-ink">
+    <div className="relative flex h-full w-full overflow-hidden bg-canvas text-ink">
+      {isNarrow && !sidebarCollapsed && (
+        <div
+          aria-hidden
+          onClick={() => useBotStore.setState({ sidebarCollapsed: true })}
+          className="fixed inset-0 z-30 bg-black/35"
+        />
+      )}
       <nav
         ref={sidebarRef}
         aria-label={t('Bots')}
-        style={{ width: sidebarCollapsed ? 68 : sidebarWidth }}
-        className="relative flex shrink-0 flex-col border-r border-ink/[0.12] bg-canvas transition-[width] duration-[300ms] ease-spring-shape"
+        style={isNarrow ? undefined : { width: sidebarCollapsed ? 68 : sidebarWidth }}
+        className={cn(
+          'relative flex shrink-0 flex-col border-r border-ink/[0.12] bg-canvas transition-[width] duration-[300ms] ease-spring-shape',
+          isNarrow && (sidebarCollapsed ? 'hidden' : 'fixed inset-y-0 left-0 z-40 w-[min(86vw,320px)] shadow-dialog')
+        )}
       >
         {sidebar}
-        {!sidebarCollapsed && <SidebarGrip sidebarRef={sidebarRef} />}
+        {!isNarrow && !sidebarCollapsed && <SidebarGrip sidebarRef={sidebarRef} />}
       </nav>
 
       <div className="flex min-w-0 flex-1">
-        <div className="flex min-w-0 flex-1 overflow-hidden bg-main">
+        <div className="relative flex min-w-0 flex-1 overflow-hidden bg-main">
           <main className="flex min-w-0 flex-1 flex-col">{main}</main>
+          {isNarrow && asideOpen && (
+            <div
+              aria-hidden
+              onClick={() => useBotStore.setState({ infoPanelOpen: false })}
+              className="fixed inset-0 z-30 bg-black/35"
+            />
+          )}
           {/* Only the panel's edge moves (shape spring); its content keeps
               the final width so nothing inside reflows mid-animation. */}
           <aside
             aria-label={t('Bot details')}
             aria-hidden={!asideOpen}
             inert={!asideOpen}
+            data-testid="unified-right-aside"
             className={cn(
               'flex shrink-0 flex-col overflow-hidden border-line bg-main transition-[width] duration-[420ms] ease-spring-shape motion-reduce:transition-none',
-              asideOpen ? 'w-[300px] border-l' : 'w-0'
+              isNarrow
+                ? asideOpen
+                  ? 'fixed inset-y-0 right-0 z-40 w-[min(92vw,320px)] border-l shadow-dialog'
+                  : 'hidden'
+                : asideOpen
+                  ? 'w-[320px] border-l'
+                  : 'w-0'
             )}
           >
             <div
               className={cn(
-                'flex h-full w-[300px] flex-col transition-opacity duration-200',
+                'flex h-full flex-col transition-opacity duration-200',
+                isNarrow ? 'w-full' : 'w-[320px]',
                 asideOpen ? 'opacity-100' : 'opacity-0'
               )}
             >

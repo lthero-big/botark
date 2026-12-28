@@ -50,12 +50,25 @@ import type { GeminiEvent } from '@shared/gemini'
 import type { QwenEvent } from '@shared/qwen'
 import type { DoubaoEvent } from '@shared/doubao'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
+import {
+  DESKTOP_PERMALINK_CHANNELS,
+  type DesktopPermalinkForwardEvent
+} from '@shared/desktopPermalink'
 import { TRANSCRIPT_EXPORT_CHANNEL } from '@shared/transcriptExport'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
 import { WORKSPACE_CHANNEL } from '@shared/workspace'
 import { WORKSPACE_PORTAL_CHANNEL } from '@shared/workspacePortal'
 import { contextBridge, ipcRenderer } from 'electron'
 import type { BotHubBridge } from '@shared/bridge'
+import {
+  DESKTOP_EXECUTION_NODE_CHANNELS,
+  DESKTOP_NETWORK_POLICY_CHANNELS,
+  DESKTOP_SERVER_PROFILE_CHANNELS,
+  type DesktopExecutionNodeStatusView,
+  type DesktopSocketEvent,
+  type DesktopServerApiSurface,
+  type DesktopServerProfilesChangedEvent
+} from '@shared/desktopServerBridge'
 import {
   ANTIGRAVITY_CHANNELS,
   CUE_CHANNELS,
@@ -661,11 +674,78 @@ const bridge: BotHubBridge = {
   },
   transcriptExport: {
     save: (request) => ipcRenderer.invoke(TRANSCRIPT_EXPORT_CHANNEL, request)
+  },
+  serverProfiles: {
+    list: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.list),
+    getActive: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.getActive),
+    upsert: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.upsert, input),
+    remove: (hubId) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.remove, hubId),
+    setActive: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.setActive, input),
+    testConnection: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.testConnection, input),
+    saveSession: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.saveSession, input),
+    getSessionStatus: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.getSessionStatus, ref),
+    clearSession: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.clearSession, ref),
+    proxyRequest: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.proxyRequest, input),
+    refreshSession: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.refreshSession, input),
+    socket: (command) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.socket, command),
+    onSocketEvent: (listener) => {
+      const handler = (_event: unknown, payload: DesktopSocketEvent) => listener(payload)
+      ipcRenderer.on(DESKTOP_SERVER_PROFILE_CHANNELS.socketEvent, handler)
+      return () => { ipcRenderer.removeListener(DESKTOP_SERVER_PROFILE_CHANNELS.socketEvent, handler) }
+    },
+    issueWsTicket: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.issueWsTicket, ref),
+    abortScope: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.abortScope, input),
+    getStorageHealth: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.getStorageHealth),
+    getLegacyLanMigration: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.getLegacyLanMigration),
+    dismissLegacyLanMigration: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.dismissLegacyLanMigration),
+    disableLegacyLanSync: () => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.disableLegacyLanSync),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, payload: DesktopServerProfilesChangedEvent) => listener(payload)
+      ipcRenderer.on(DESKTOP_SERVER_PROFILE_CHANNELS.changed, handler)
+      return () => ipcRenderer.removeListener(DESKTOP_SERVER_PROFILE_CHANNELS.changed, handler)
+    }
+  },
+  executionNode: {
+    getStatus: () => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.getStatus),
+    configure: (input) => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.configure, input),
+    heartbeatNow: () => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.heartbeatNow),
+    wakeRelayNow: () => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.wakeRelayNow),
+    setOffline: (reason) => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.setOffline, reason),
+    onStatusChanged: (listener) => {
+      const handler = (_event: unknown, payload: DesktopExecutionNodeStatusView) => listener(payload)
+      ipcRenderer.on(DESKTOP_EXECUTION_NODE_CHANNELS.statusChanged, handler)
+      return () => ipcRenderer.removeListener(DESKTOP_EXECUTION_NODE_CHANNELS.statusChanged, handler)
+    }
+  },
+  desktopNetwork: {
+    getPolicySnapshot: () => ipcRenderer.invoke(DESKTOP_NETWORK_POLICY_CHANNELS.getPolicySnapshot)
+  },
+  desktopPermalink: {
+    open: (rawUrl) => ipcRenderer.invoke(DESKTOP_PERMALINK_CHANNELS.open, rawUrl),
+    onReceived: (listener) => {
+      const handler = (_event: unknown, payload: DesktopPermalinkForwardEvent) => listener(payload)
+      ipcRenderer.on(DESKTOP_PERMALINK_CHANNELS.received, handler)
+      ipcRenderer.send(DESKTOP_PERMALINK_CHANNELS.ready)
+      return () => ipcRenderer.removeListener(DESKTOP_PERMALINK_CHANNELS.received, handler)
+    }
   }
+}
+
+const desktopServerApi: DesktopServerApiSurface = {
+  serverProfiles: bridge.serverProfiles!,
+  executionNode: bridge.executionNode!,
+  desktopNetwork: bridge.desktopNetwork!
 }
 
 try {
   contextBridge.exposeInMainWorld('electron', bridge)
+  contextBridge.exposeInMainWorld('api', desktopServerApi)
+  contextBridge.exposeInMainWorld('botark', { executionNode: desktopServerApi.executionNode })
+  contextBridge.exposeInMainWorld('desktopHubOAuth', {
+    start: (hubId: string, provider: 'google' | 'github', invite?: string) =>
+      ipcRenderer.invoke('desktop-hub:oauth-start', hubId, provider, invite),
+    cancel: (hubId: string) => ipcRenderer.invoke('desktop-hub:oauth-cancel', hubId)
+  })
 } catch (error) {
   console.error('[preload] failed to expose bridge', error)
 }

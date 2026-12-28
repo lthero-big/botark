@@ -68,7 +68,6 @@ data class BotArkUiState(
     val connectionState: BridgeConnectionState = BridgeConnectionState.Unpaired,
     val desktopCapabilities: Set<String> = emptySet(),
     val typingByBotId: Map<String, Boolean> = emptyMap(),
-    val pairingBusy: Boolean = false,
     val creatingRoom: Boolean = false,
     val decidingDecisionIds: Set<String> = emptySet(),
     val decidingOptionByDecisionId: Map<String, String> = emptyMap(),
@@ -304,14 +303,14 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun pair(rawUri: String, onSuccess: () -> Unit = {}) {
+    fun pair(rawUri: String) {
         val payload = PairingPayload.parse(rawUri)
         if (payload == null) {
-            _uiState.update { it.copy(lastError = tr("二维码格式无效，请扫描电脑端 BotArk 配对码")) }
+            _uiState.update { it.copy(lastError = tr("桌面配对链接无效")) }
             return
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(pairingBusy = true, lastError = null) }
+            _uiState.update { it.copy(lastError = null) }
             try {
                 val (info, initialSnapshot, directCreds) = bridge.pair(payload)
                 backoff.reset()
@@ -326,16 +325,14 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                         snapshot = mergedSnap,
                         connectionState = BridgeConnectionState.Syncing(info.hostName, info.activeHost),
                         desktopCapabilities = info.serverCapabilities.orEmpty().toSet(),
-                        pairingBusy = false,
                         lastError = null,
                         lastDisconnectDiagnostic = null
                     )
                 }
                 openLiveSocket(info)
                 refreshPromptTemplates(info)
-                onSuccess()
             } catch (e: Exception) {
-                _uiState.update { it.copy(pairingBusy = false, lastError = e.message ?: tr("配对失败")) }
+                _uiState.update { it.copy(lastError = e.message ?: tr("配对失败")) }
             }
         }
     }

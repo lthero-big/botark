@@ -1,6 +1,7 @@
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useEffect, useState } from 'react'
 import type { DoubaoConfig, DoubaoDraft, DoubaoSession } from '@shared/doubao'
+import { HubGeminiConfigSection } from '@/components/gemini/GeminiInfoSections'
 import { Section } from '@/components/info/Section'
 import { Button } from '@/components/ui/Button'
 import { Select } from '@/components/ui/Select'
@@ -37,6 +38,13 @@ export function DoubaoInfoSections({ bot }: { bot: Bot }) {
       .catch((e) => { if (active) setError(String(e)) })
     return () => { active = false }
   }, [api, accountId, bot.activeSessionId, typing, status, revision])
+  if (!api) {
+    return (
+      <Section title="Doubao">
+        <HubGeminiConfigSection providerId="doubao" botId={bot.id} accountId={accountId} botName={bot.name} />
+      </Section>
+    )
+  }
   const run = async (action: () => Promise<void>) => {
     setBusy(true)
     setError('')

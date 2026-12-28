@@ -1,4 +1,5 @@
 import { ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
+import { assertTopLevelSenderFrame, parseSafeExternalUrl } from '../ipcSecurityGuard'
 import {
   MUSE_CHANNELS,
   type MuseEnsureRequest,
@@ -33,6 +34,14 @@ export function disposeAllMuseManagers(): void {
     mgr.destroyAll()
   }
   managers.clear()
+}
+
+export function getReadyMuseNativeClient(accountId: string): import('../muse-native').MuseNativeClient | undefined {
+  for (const mgr of managers.values()) {
+    const client = mgr.peekReadyNativeClient(accountId)
+    if (client) return client
+  }
+  return undefined
 }
 
 function rebindNonMuseAccountStreams(accountId: string): void {
@@ -379,19 +388,20 @@ export function registerMuseIpc(): void {
     })
   })
 
-  ipcMain.handle(MUSE_CHANNELS.openExternal, async (_event, url: unknown) => {
-    if (typeof url !== 'string' || !/^https:\/\/(muse\.ai|www\.muse\.ai)(\/|$)/i.test(url)) {
-      throw new TypeError('Only https://muse.ai URLs can be opened')
-    }
-    await shell.openExternal(url)
+  ipcMain.handle(MUSE_CHANNELS.openExternal, async (event, url: unknown) => {
+    assertTopLevelSenderFrame(event, 'muse openExternal')
+    const safeUrl = parseSafeExternalUrl(url, {
+      allowedProtocols: ['https:'],
+      allowedHosts: ['muse.ai', 'www.muse.ai']
+    })
+    await shell.openExternal(safeUrl)
     return { ok: true as const }
   })
 
-  ipcMain.handle(MUSE_CHANNELS.openHttps, async (_event, url: unknown) => {
-    if (typeof url !== 'string' || !/^https:\/\//i.test(url)) {
-      throw new TypeError('Only https URLs can be opened')
-    }
-    await shell.openExternal(url)
+  ipcMain.handle(MUSE_CHANNELS.openHttps, async (event, url: unknown) => {
+    assertTopLevelSenderFrame(event, 'muse openHttps')
+    const safeUrl = parseSafeExternalUrl(url, { allowedProtocols: ['https:'] })
+    await shell.openExternal(safeUrl)
     return { ok: true as const }
   })
 }

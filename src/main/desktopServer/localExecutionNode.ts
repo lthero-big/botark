@@ -1,0 +1,700 @@
+import { redactSecretsInText } from '@shared/hub/delegationGuard'
+import type { LocalNodeCollabJobLease } from '@shared/hub/botAvailability'
+import { formatBotRouteKey } from '@shared/hub/types'
+import { existsSync, realpathSync } from 'node:fs'
+import { hostname } from 'node:os'
+import { resolve } from 'node:path'
+import { assertPathWithinAuthorizedRoots } from '../ipcSecurityGuard'
+import {
+  makeHubAccountNamespace,
+  type ExecutionNodeOnlineStatus,
+  type HubExecutionNodeStatus
+} from '@shared/hub/types'
+import type {
+  DesktopExecutionNodeConfigInput,
+  DesktopExecutionNodeStatusView
+} from '@shared/desktopServerBridge'
+import {
+  postExecutionNodeStatus,
+  postCollabJob,
+  type PostExecutionNodeStatusParams,
+  type PostExecutionNodeStatusResult
+} from './hubTransport'
+import type { DesktopServerProfileStore } from './serverProfileStore'
+
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000
+const MIN_HEARTBEAT_INTERVAL_MS = 5_000
+const MAX_HEARTBEAT_INTERVAL_MS = 300_000
+
+function mapNodePlatform(platform: NodeJS.Platform): 'mac' | 'windows' | 'linux' {
+  if (platform === 'darwin') return 'mac'
+  if (platform === 'win32') return 'windows'
+  return 'linux'
+}
+
+export interface LocalExecutionNodeManagerOptions {
+  readonly relay?: LocalRelayWorker
+  readonly store: DesktopServerProfileStore
+  readonly nodeId?: string
+  readonly displayName?: string
+  readonly platform?: 'mac' | 'windows' | 'linux'
+  readonly postStatus?: (params: PostExecutionNodeStatusParams) => Promise<PostExecutionNodeStatusResult>
+  readonly now?: () => number
+}
+
+/**
+ * Desktop Local Execution Node lifecycle manager.
+ *
+ * Registers this desktop instance as an explicit Hub execution node, maintains periodic
+ * heartbeats via `POST /api/hub/v1/nodes/status`, and emits explicit `offline` notifications
+ * when switching Hubs or quitting the app. Completely independent of legacy LAN QR sync.
+ */
+export class LocalExecutionNodeManager {
+  private readonly relay?: LocalRelayWorker
+  private readonly store: DesktopServerProfileStore
+  private readonly postStatus: (params: PostExecutionNodeStatusParams) => Promise<PostExecutionNodeStatusResult>
+  private readonly now: () => number
+  private readonly listeners = new Set<(status: DesktopExecutionNodeStatusView) => void>()
+
+  private enabled = false
+  private hubId: string | null = null
+  private accountId: string | null = null
+  private nodeId: string
+  private displayName: string
+  private readonly platform: 'mac' | 'windows' | 'linux'
+  private catalogBotKeys: string[] = []
+  private exposedBotKeys: string[] = []
+  private directDmBotKeys: string[] = []
+  private authorizedWorkspaceRoots: string[] = []
+  private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS
+  private status: ExecutionNodeOnlineStatus = 'offline'
+  private lastHeartbeatAtMs: number | null = null
+  private lastReportedNode: HubExecutionNodeStatus | undefined
+  private offlineReason: string | undefined = 'not_configured'
+  private lastErrorCode: string | undefined
+  private lastErrorMessage: string | undefined
+  private timer: ReturnType<typeof setInterval> | null = null
+  private inFlight: Promise<DesktopExecutionNodeStatusView> | null = null
+
+  constructor(options: LocalExecutionNodeManagerOptions) {
+    this.relay = options.relay
+    this.store = options.store
+    this.postStatus = options.postStatus ?? postExecutionNodeStatus
+    this.now = options.now ?? Date.now
+    this.platform = options.platform ?? mapNodePlatform(process.platform)
+    const host = hostname().replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 32) || 'desktop'
+    this.nodeId = options.nodeId?.trim() || `desktop-node-${host}`
+    this.displayName = options.displayName?.trim() || `Desktop (${host})`
+  }
+
+  getStatus(): DesktopExecutionNodeStatusView {
+    const namespaceKey =
+      this.hubId && this.accountId ? makeHubAccountNamespace(this.hubId, this.accountId) : null
+    return {
+      enabled: this.enabled,
+      hubId: this.hubId,
+      accountId: this.accountId,
+      namespaceKey,
+      nodeId: this.nodeId,
+      displayName: this.displayName,
+      platform: this.platform,
+      status: this.status,
+      catalogBotKeys: [...this.catalogBotKeys],
+      exposedBotKeys: [...this.exposedBotKeys],
+      directDmBotKeys: [...this.directDmBotKeys],
+      authorizedWorkspaceRoots: [...this.authorizedWorkspaceRoots],
+      relayActive: Boolean(this.relay?.isRunning()),
+      lastHeartbeatAtMs: this.lastHeartbeatAtMs,
+      ...(this.lastReportedNode ? { lastReportedNode: { ...this.lastReportedNode } } : {}),
+      ...(this.offlineReason ? { offlineReason: this.offlineReason } : {}),
+      ...(this.lastErrorCode ? { lastErrorCode: this.lastErrorCode } : {}),
+      ...(this.lastErrorMessage ? { lastErrorMessage: this.lastErrorMessage } : {}),
+      legacyLanIndependent: true
+    }
+  }
+
+  onStatusChanged(listener: (status: DesktopExecutionNodeStatusView) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private emit(): void {
+    const snapshot = this.getStatus()
+    for (const listener of this.listeners) {
+      try {
+        listener(snapshot)
+      } catch {
+        /* isolate listener failures */
+      }
+    }
+  }
+
+  private clearTimer(): void {
+    this.relay?.stop()
+    if (this.timer) {
+      clearInterval(this.timer)
+      this.timer = null
+    }
+  }
+
+  private scheduleTimer(): void {
+    this.clearTimer()
+    if (!this.enabled || !this.hubId || !this.accountId) return
+    this.timer = setInterval(() => {
+      void this.heartbeatNow().catch(() => undefined)
+    }, this.heartbeatIntervalMs)
+    this.timer.unref?.()
+  }
+
+  async configure(input: DesktopExecutionNodeConfigInput): Promise<DesktopExecutionNodeStatusView> {
+    const nextHubId = input.hubId.trim()
+    const nextAccountId = input.accountId.trim()
+    makeHubAccountNamespace(nextHubId, nextAccountId)
+
+    const switchingTarget =
+      this.enabled &&
+      this.status === 'online' &&
+      this.hubId &&
+      this.accountId &&
+      (this.hubId !== nextHubId || this.accountId !== nextAccountId)
+
+    if (switchingTarget) {
+      await this.setOffline('switched_hub_target')
+    }
+
+    this.hubId = nextHubId
+    this.accountId = nextAccountId
+    if (input.nodeId?.trim()) this.nodeId = input.nodeId.trim()
+    if (input.displayName?.trim()) this.displayName = input.displayName.trim()
+    this.catalogBotKeys = [...new Set(input.catalogBotKeys ?? input.exposedBotKeys ?? [])]
+    if (Array.isArray(input.exposedBotKeys)) {
+      this.exposedBotKeys = Array.from(
+        new Set(input.exposedBotKeys.map((k) => k.trim()).filter(Boolean))
+      )
+    }
+    if (Array.isArray(input.directDmBotKeys)) {
+      this.directDmBotKeys = Array.from(
+        new Set(input.directDmBotKeys.map((k) => k.trim()).filter(Boolean))
+      )
+    }
+    if (Array.isArray(input.authorizedWorkspaceRoots)) {
+      const canonicalRoots: string[] = []
+      for (const rawRoot of input.authorizedWorkspaceRoots) {
+        if (typeof rawRoot !== 'string' || !rawRoot.trim() || rawRoot.includes('\0')) continue
+        const resolvedRoot = resolve(rawRoot.trim())
+        if (!existsSync(resolvedRoot)) continue
+        try {
+          canonicalRoots.push(realpathSync(resolvedRoot))
+        } catch {
+          /* ignore unreadable roots (fail-closed) */
+        }
+      }
+      this.authorizedWorkspaceRoots = Array.from(new Set(canonicalRoots))
+    }
+    if (typeof input.heartbeatIntervalMs === 'number' && Number.isFinite(input.heartbeatIntervalMs)) {
+      this.heartbeatIntervalMs = Math.max(
+        MIN_HEARTBEAT_INTERVAL_MS,
+        Math.min(Math.round(input.heartbeatIntervalMs), MAX_HEARTBEAT_INTERVAL_MS)
+      )
+    }
+    this.enabled = input.enabled !== false
+
+    if (!this.enabled) {
+      this.clearTimer()
+      return this.setOffline('disabled_by_user')
+    }
+
+    this.inFlight = null
+    this.scheduleTimer()
+    return this.heartbeatNow()
+  }
+
+  /**
+   * Fail-closed workspace boundary check for local execution node operations.
+   * Rejects when node is offline/unconfigured, when no authorized roots exist,
+   * or when realpath/symlink resolution escapes authorized roots.
+   */
+  assertAuthorizedWorkspacePath(
+    candidatePath: string
+  ): { readonly resolvedPath: string; readonly matchedRoot: string } {
+    if (!this.enabled || this.status !== 'online') {
+      throw new Error('Local execution node is offline or disabled (fail-closed).')
+    }
+    return assertPathWithinAuthorizedRoots(candidatePath, this.authorizedWorkspaceRoots)
+  }
+
+  heartbeatNow(): Promise<DesktopExecutionNodeStatusView> {
+    if (this.inFlight) return this.inFlight
+    const task = this.reportStatus('online').finally(() => {
+      if (this.inFlight === task) this.inFlight = null
+    })
+    this.inFlight = task
+    return task
+  }
+
+  /** Same-machine instant wake signal so local Mac DM posts bypass the 2s claim poll interval. */
+  wakeRelayNow(): boolean {
+    if (!this.enabled || this.status !== 'online' || !this.relay) return false
+    return this.relay.wakeNow()
+  }
+
+  async setOffline(reason = 'desktop_offline'): Promise<DesktopExecutionNodeStatusView> {
+    this.clearTimer()
+    this.status = 'offline'
+    this.offlineReason = reason
+    this.inFlight = null
+    this.emit()
+    return this.reportStatus('offline', reason)
+  }
+
+  /**
+   * Immediately aborts any LocalRelayWorker polling the old origin with cached credentials
+   * when the bound Hub's endpointUrl changes, then re-heartbeats against the newly persisted
+   * endpoint if the node was enabled and online.
+   */
+  handleHubEndpointChanged(hubId: string): void {
+    const cleanHubId = hubId.trim()
+    if (!cleanHubId || this.hubId !== cleanHubId) return
+    this.relay?.stop()
+    this.clearTimer()
+    this.inFlight = null
+    if (this.enabled && this.status !== 'offline') {
+      this.status = 'offline'
+      this.offlineReason = 'hub_endpoint_changed'
+      this.emit()
+      this.scheduleTimer()
+      void this.heartbeatNow().catch(() => undefined)
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.clearTimer()
+    if (this.enabled && this.hubId && this.accountId && this.status !== 'offline') {
+      await this.reportStatus('offline', 'desktop_app_shutdown', 1_800).catch(() => undefined)
+    }
+    this.enabled = false
+  }
+
+  private async reportStatus(
+    desiredStatus: ExecutionNodeOnlineStatus,
+    offlineReason?: string,
+    timeoutMs?: number
+  ): Promise<DesktopExecutionNodeStatusView> {
+    if (!this.hubId || !this.accountId) {
+      this.status = 'offline'
+      this.offlineReason = offlineReason ?? 'not_configured'
+      this.lastErrorCode = 'node_not_configured'
+      this.lastErrorMessage = 'Execution node is not bound to an active (hubId, accountId) target.'
+      this.emit()
+      return this.getStatus()
+    }
+
+    const profile = this.store.getProfile(this.hubId)
+    if (!profile) {
+      this.relay?.stop()
+      this.status = 'offline'
+      this.offlineReason = offlineReason ?? 'hub_not_found'
+      this.lastErrorCode = 'hub_not_found'
+      this.lastErrorMessage = `Hub profile "${this.hubId}" does not exist.`
+      this.emit()
+      return this.getStatus()
+    }
+
+    const target = this.timer
+    const secret = await this.store.readSessionSecretForMain({
+      hubId: this.hubId,
+      accountId: this.accountId
+    })
+    if (target !== this.timer) return this.getStatus()
+    if (!secret) {
+      this.relay?.stop()
+      this.status = 'offline'
+      this.offlineReason = offlineReason ?? 'session_not_authenticated'
+      this.lastErrorCode = 'session_not_authenticated'
+      this.lastErrorMessage = `No encrypted desktop session found for (${this.hubId}, ${this.accountId}).`
+      this.emit()
+      return this.getStatus()
+    }
+
+    const params: PostExecutionNodeStatusParams = {
+      endpointUrl: profile.endpointUrl,
+      kind: profile.kind,
+      allowIsolatedLoopback: profile.allowIsolatedLoopback,
+      legacyLanOptInConfirmed: profile.legacyLanOptInConfirmed,
+      trustedCertPinSha256: profile.trustedCertPinSha256,
+      accessToken: secret.accessToken,
+      nodeId: this.nodeId,
+      displayName: this.displayName,
+      platform: this.platform,
+      status: desiredStatus,
+      catalogBotKeys: [...this.catalogBotKeys],
+      exposedBotKeys: this.exposedBotKeys,
+      directDmBotKeys: [...this.directDmBotKeys],
+      offlineReason: desiredStatus === 'offline' ? (offlineReason ?? 'desktop_offline') : undefined,
+      timeoutMs,
+      now: this.now
+    }
+    const result = await this.postStatus(params)
+    if (target !== this.timer) return this.getStatus()
+    if (result.ok && (result.node.hubId !== this.hubId || result.node.accountId !== this.accountId ||
+        result.node.nodeId !== this.nodeId || profile.endpointUrl !== this.store.getProfile(this.hubId)?.endpointUrl)) {
+      this.clearTimer()
+      this.status = 'offline'
+      this.lastErrorCode = 'node_identity_mismatch'
+      this.emit()
+      return this.getStatus()
+    }
+    const confirmedDirectKeys = result.ok ? (result.node.directDmBotKeys ?? []) : []
+    const directDmConfirmed = this.directDmBotKeys.every(
+      key => confirmedDirectKeys.includes(key) || (result.ok && result.node.exposedBotKeys.includes(key))
+    )
+    if (this.enabled && this.timer && desiredStatus === 'online' && result.ok && result.node.status === 'online' &&
+        Math.abs(this.now() - result.node.lastHeartbeatAtMs) <= 90_000 &&
+        this.exposedBotKeys.every(key => result.node.exposedBotKeys.includes(key)) &&
+        directDmConfirmed) {
+      this.relay?.start(params, this.hubId, this.accountId, secret.deviceId)
+    } else {
+      this.relay?.stop()
+    }
+
+    if (!result.ok) {
+      this.status = 'offline'
+      this.offlineReason = offlineReason ?? result.errorCode
+      this.lastErrorCode = result.errorCode
+      this.lastErrorMessage = result.errorMessage
+      if (result.errorCode === 'DEVICE_REVOKED' || result.errorCode === 'UNAUTHORIZED') {
+        this.clearTimer()
+      }
+      this.emit()
+      return this.getStatus()
+    }
+
+    this.status = result.node.status
+    this.lastHeartbeatAtMs = result.node.lastHeartbeatAtMs || this.now()
+    this.lastReportedNode = result.node
+    this.offlineReason = result.node.status === 'offline' ? (result.node.offlineReason ?? offlineReason) : undefined
+    this.lastErrorCode = undefined
+    this.lastErrorMessage = undefined
+    this.emit()
+    return this.getStatus()
+  }
+}
+
+function containsLocalSecret(text: string): boolean {
+  return redactSecretsInText(text).redactedCount > 0 ||
+    /(?:\bwhsec_[A-Za-z0-9+/=_-]{12,}|\bpersist:[a-zA-Z0-9._:-]{2,}|\bAIza[0-9A-Za-z_-]{20,}|\b(?:SAPISID|__Secure-3PSID|SIDCC)=|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\binternal\.[a-zA-Z0-9._:-]{3,})/.test(text)
+}
+
+const MAX_CONCURRENT_RELAY_JOBS = 4
+const STREAMING_HEARTBEAT_MIN_INTERVAL_MS = 500
+const MAX_PROGRESS_PREVIEW_CHARS = 200
+
+type Progress = {
+  phase: 'dispatching' | 'accepted_by_platform' | 'streaming' | 'waiting_platform_approval'
+  acceptedAtMs?: number
+  platformApprovalRef?: string
+  progressPreview?: string
+  progressPhase?: string
+}
+
+type RelayResult =
+  | { outcome: 'completed'; replyText: string; providerSessionId: string; acceptedAtMs?: number }
+  | { outcome: 'failed' | 'timeout' | 'auth_expired'; acceptedAtMs?: number }
+  | { outcome: 'cancelled'; cancellationOutcome: 'remote_interrupted' | 'local_wait_aborted' | 'queued_cancelled' }
+
+export type IsolatedExecutor = (
+  lease: LocalNodeCollabJobLease,
+  signal: AbortSignal,
+  report: (progress: Progress) => Promise<void>
+) => Promise<RelayResult>
+
+/**
+ * Only explicitly injected isolated adapters can consume a job. No primary chat fallback.
+ * Enforces bounded concurrency by `(providerId, routeKey)`: same bot runs serially while
+ * distinct bots execute concurrently (`RHEA-768 P0-3`).
+ */
+export class LocalRelayWorker {
+  private readonly seen = new Map<string, number>()
+  private readonly activeRouteSlots = new Set<string>()
+  private readonly activeControllers = new Set<AbortController>()
+  private readonly routeQueues = new Map<string, Promise<void>>()
+  private timer?: ReturnType<typeof setInterval>
+  private params?: PostExecutionNodeStatusParams
+  private hubId?: string
+  private accountId?: string
+  private deviceId?: string
+  private claiming = false
+
+  constructor(
+    private readonly adapters: ReadonlyMap<string, IsolatedExecutor>,
+    private readonly post = postCollabJob
+  ) {}
+
+  isRunning(): boolean {
+    return Boolean(this.timer)
+  }
+
+  start(params: PostExecutionNodeStatusParams, hubId: string, accountId: string, deviceId?: string): void {
+    this.params = params
+    this.hubId = hubId
+    this.accountId = accountId
+    this.deviceId = deviceId
+    const hasRelayKeys = params.exposedBotKeys.length > 0 || (params.directDmBotKeys?.length ?? 0) > 0
+    if (this.timer || !this.adapters.size || !hasRelayKeys) return
+    this.timer = setInterval(() => {
+      void this.poll()
+    }, 2000)
+    this.timer.unref?.()
+    void this.poll()
+  }
+
+  /** Trigger an immediate claim cycle (same-machine instant wake signal, bypassing 2s poll). */
+  wakeNow(): boolean {
+    if (!this.timer || !this.params) return false
+    void this.poll()
+    return true
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = undefined
+    this.params = undefined
+    this.hubId = undefined
+    this.accountId = undefined
+    this.deviceId = undefined
+    for (const controller of this.activeControllers) {
+      controller.abort('worker_stopped')
+    }
+    this.activeControllers.clear()
+    this.activeRouteSlots.clear()
+  }
+
+  private async poll(): Promise<void> {
+    if (this.claiming || !this.params || !this.hubId || !this.accountId) return
+    const freeSlots = MAX_CONCURRENT_RELAY_JOBS - this.activeRouteSlots.size
+    if (freeSlots <= 0) return
+    this.claiming = true
+    const params = this.params
+    const hub = this.hubId
+    const account = this.accountId
+    const deviceId = this.deviceId
+    try {
+      const claimBody: Record<string, unknown> = {
+        maxJobs: freeSlots,
+        waitMs: 0,
+        exposedBotKeys: params.exposedBotKeys,
+        supportedProviders: [...this.adapters.keys()]
+      }
+      if (params.directDmBotKeys?.length) {
+        claimBody['directDmBotKeys'] = params.directDmBotKeys
+      }
+      const res = await this.post(params, 'claim', claimBody)
+      const leases = Array.isArray(res['leases']) ? (res['leases'] as LocalNodeCollabJobLease[]) : []
+      if (!leases.length || !this.timer) return
+
+      for (const job of leases) {
+        const route = job.targetRoute
+        if (!route) continue
+        const routeKey = formatBotRouteKey(route)
+        const slotKey = `${route.providerId}::${routeKey}`
+        if (this.activeRouteSlots.size >= MAX_CONCURRENT_RELAY_JOBS && !this.activeRouteSlots.has(slotKey)) {
+          break
+        }
+        const prevChain = this.routeQueues.get(slotKey) ?? Promise.resolve()
+        const task = prevChain
+          .catch(() => undefined)
+          .then(async () => {
+            if (!this.timer) return
+            this.activeRouteSlots.add(slotKey)
+            const controller = new AbortController()
+            this.activeControllers.add(controller)
+            try {
+              await this.executeLease(job, params, hub, account, controller, deviceId)
+            } catch {
+              controller.abort()
+            } finally {
+              this.activeControllers.delete(controller)
+              this.activeRouteSlots.delete(slotKey)
+            }
+          })
+        this.routeQueues.set(slotKey, task)
+        void task.finally(() => {
+          if (this.routeQueues.get(slotKey) === task) {
+            this.routeQueues.delete(slotKey)
+          }
+        })
+      }
+    } catch {
+      /* transient claim errors retry on next poll or wake */
+    } finally {
+      this.claiming = false
+    }
+  }
+
+  private async executeLease(
+    job: LocalNodeCollabJobLease,
+    params: PostExecutionNodeStatusParams,
+    hub: string,
+    account: string,
+    controller: AbortController,
+    deviceId?: string
+  ): Promise<void> {
+    if (controller.signal.aborted) return
+    const now = (params.now ?? Date.now)()
+    const route = job.targetRoute
+    const routeKey = formatBotRouteKey(route)
+    const execute = this.adapters.get(route.providerId)
+    if (job.jobKind === 'group_chat_relay' && (job.nodeId !== params.nodeId || !deviceId ||
+        job.deviceId !== deviceId || job.targetRouteKey !== routeKey)) return
+    if (!Number.isFinite(job.timeoutMs) || job.timeoutMs <= 0 ||
+        (job.jobKind && !['group_chat_relay', 'friend_collab'].includes(job.jobKind))) return
+
+    const isDirectDm = job.jobPurpose === 'direct_dm'
+    const allowedDirectKeys = params.directDmBotKeys ?? []
+    const routeAuthorized = isDirectDm
+      ? allowedDirectKeys.includes(routeKey) || params.exposedBotKeys.includes(routeKey)
+      : params.exposedBotKeys.includes(routeKey)
+    const allowedProviders = isDirectDm
+      ? ['meta-muse', 'grok', 'gemini-web']
+      : ['meta-muse', 'grok', 'gemini-web', 'antigravity', 'hermes', 'hark']
+    const effectiveSessionId = job.providerSessionId ?? job.collabProviderSessionId ?? null
+    if (!execute || !allowedProviders.includes(route.providerId) ||
+        route.accountId !== account || route.hubId !== hub || !routeAuthorized ||
+        job.includesFullHistory !== false || job.isolatedSessionMode !== 'fresh_session' ||
+        !/^njl_[a-f0-9-]+$/.test(job.leaseId) || !/^[a-f0-9]{64}$/.test(job.dedupKey) ||
+        !Number.isFinite(job.leaseExpiresAtMs) || job.leaseExpiresAtMs <= now ||
+        (job.turnIndex === 1 && effectiveSessionId != null)) return
+
+    for (const [key, until] of this.seen) if (until <= now) this.seen.delete(key)
+    if (this.seen.has(job.dedupKey)) return
+    this.seen.set(job.dedupKey, now + 300_000)
+
+    let progress: Progress = { phase: 'dispatching' }
+    let pending = Promise.resolve()
+    let cancelled = false
+    let timedOut = false
+    let revoked = false
+    let latchedAcceptedAtMs: number | undefined
+    let lastStreamingBeatAtMs = 0
+
+    const beat = (next: Progress): Promise<void> => {
+      const prevPhase = progress.phase
+      const prevApprovalRef = progress.platformApprovalRef
+      if (typeof next.acceptedAtMs === 'number' && Number.isFinite(next.acceptedAtMs) && latchedAcceptedAtMs === undefined) {
+        latchedAcceptedAtMs = next.acceptedAtMs
+      }
+      const nowMs = (params.now ?? Date.now)()
+      const isPureStreamingUpdate =
+        next.phase === 'streaming' &&
+        prevPhase === 'streaming' &&
+        !next.platformApprovalRef &&
+        next.platformApprovalRef === prevApprovalRef
+      if (isPureStreamingUpdate && nowMs - lastStreamingBeatAtMs < STREAMING_HEARTBEAT_MIN_INTERVAL_MS) {
+        progress = { ...next, acceptedAtMs: latchedAcceptedAtMs ?? next.acceptedAtMs }
+        return pending
+      }
+      if (next.phase === 'streaming') {
+        lastStreamingBeatAtMs = nowMs
+      }
+      progress = { ...next, acceptedAtMs: latchedAcceptedAtMs ?? next.acceptedAtMs }
+      pending = pending.then(async () => {
+        if (controller.signal.aborted) return
+        const { phase, platformApprovalRef, progressPreview, progressPhase } = next
+        if (platformApprovalRef && containsLocalSecret(platformApprovalRef)) {
+          throw new Error('Rejected approval reference')
+        }
+        const safePreview =
+          typeof progressPreview === 'string' && progressPreview.trim() && !containsLocalSecret(progressPreview)
+            ? progressPreview.trim().slice(0, MAX_PROGRESS_PREVIEW_CHARS)
+            : undefined
+        const body: Record<string, unknown> = {
+          phase,
+          acceptedAtMs: latchedAcceptedAtMs ?? next.acceptedAtMs,
+          platformApprovalRef,
+          ...(safePreview ? { progressPreview: safePreview } : {}),
+          ...(typeof progressPhase === 'string' && progressPhase.trim()
+            ? { progressPhase: progressPhase.trim().slice(0, 64) }
+            : {})
+        }
+        const res = await this.post(params, 'heartbeat', body, job.leaseId)
+        if (res['revoked'] || res['cancelRequested']) {
+          revoked = Boolean(res['revoked'])
+          cancelled = !res['revoked']
+          controller.abort()
+        }
+      }).catch(() => controller.abort())
+      return pending
+    }
+
+    const renewal = setInterval(() => {
+      void beat({
+        phase: progress.phase,
+        acceptedAtMs: latchedAcceptedAtMs ?? progress.acceptedAtMs,
+        platformApprovalRef: progress.platformApprovalRef
+      })
+    }, 10_000)
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort('timeout')
+    }, Math.min(90_000, job.timeoutMs))
+
+    let result: RelayResult
+    try {
+      await beat(progress)
+      if (controller.signal.aborted) {
+        result = timedOut
+          ? { outcome: 'timeout', acceptedAtMs: latchedAcceptedAtMs }
+          : { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
+      } else {
+        result = await execute(job, controller.signal, beat)
+      }
+    } catch {
+      result = timedOut ? { outcome: 'timeout', acceptedAtMs: latchedAcceptedAtMs } : { outcome: 'failed' }
+    } finally {
+      clearInterval(renewal)
+      clearTimeout(timeout)
+    }
+
+    await pending
+    if (revoked) return
+    if (timedOut) {
+      await this.post(
+        params,
+        'complete',
+        {
+          outcome: 'timeout',
+          ...(latchedAcceptedAtMs !== undefined ? { acceptedAtMs: latchedAcceptedAtMs } : {})
+        },
+        job.leaseId
+      )
+      return
+    }
+    if (controller.signal.aborted && !cancelled) return
+    if (cancelled && result.outcome !== 'cancelled') {
+      result = { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+    }
+    if (result.outcome === 'completed' && (containsLocalSecret(result.replyText) || containsLocalSecret(result.providerSessionId))) {
+      result = { outcome: 'failed' }
+    }
+    const finalAcceptedAtMs =
+      (result.outcome === 'completed' || result.outcome === 'timeout' || result.outcome === 'failed' || result.outcome === 'auth_expired')
+        ? (result.acceptedAtMs ?? latchedAcceptedAtMs)
+        : latchedAcceptedAtMs
+    const body = result.outcome === 'completed'
+      ? {
+          outcome: result.outcome,
+          replyText: result.replyText,
+          providerSessionId: result.providerSessionId,
+          ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+        }
+      : result.outcome === 'cancelled'
+        ? { outcome: result.outcome, cancellationOutcome: result.cancellationOutcome }
+        : {
+            outcome: result.outcome,
+            ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+          }
+    await this.post(params, 'complete', body, job.leaseId)
+  }
+}

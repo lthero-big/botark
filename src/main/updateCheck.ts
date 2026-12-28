@@ -1,5 +1,59 @@
 /** Pure decision for the GitHub "latest release" check (testable without Electron). */
 
+export const FORK_GITHUB_OWNER = 'lthero-big'
+export const FORK_GITHUB_REPO = 'botark'
+export const ISOLATED_TRIAL_UPDATE_MESSAGE =
+  '当前为隔离试用包（lthero-big/botark），已默认关闭自动更新；如需升级请手动下载新版安装包'
+
+export interface PackagedUpdatePolicy {
+  schemaVersion?: number
+  channel?: string
+  autoUpdateEnabled?: boolean
+  githubOwner?: string
+  githubRepo?: string
+}
+
+export interface AutoUpdatePolicyResolution {
+  autoUpdateEnabled: boolean
+  isolatedTrial: boolean
+  reason: 'env-disabled' | 'env-enabled' | 'isolated-trial-default-off' | 'default-enabled'
+}
+
+function parseAutoUpdateFlag(value: string | undefined): boolean | null {
+  if (value == null) return null
+  const normalized = value.trim().toLowerCase()
+  if (normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on') return true
+  if (normalized === '0' || normalized === 'false' || normalized === 'no' || normalized === 'off') return false
+  return null
+}
+
+/**
+ * Determine whether automatic update checks/downloads/installs are enabled.
+ * Isolated trial builds (`resources/update-policy.json` with `autoUpdateEnabled: false`
+ * or `channel: 'isolated-trial'`) default to disabled unless explicitly opted back in
+ * with `BOTARK_AUTO_UPDATE_ENABLED=1`.
+ */
+export function resolveAutoUpdatePolicy(
+  env: Readonly<Record<string, string | undefined>>,
+  packagedPolicy: PackagedUpdatePolicy | null
+): AutoUpdatePolicyResolution {
+  const isTrialPolicy = Boolean(
+    packagedPolicy &&
+    (packagedPolicy.autoUpdateEnabled === false || packagedPolicy.channel === 'isolated-trial')
+  )
+  const envOverride = parseAutoUpdateFlag(env['BOTARK_AUTO_UPDATE_ENABLED'])
+  if (envOverride === false) {
+    return { autoUpdateEnabled: false, isolatedTrial: isTrialPolicy, reason: 'env-disabled' }
+  }
+  if (envOverride === true) {
+    return { autoUpdateEnabled: true, isolatedTrial: isTrialPolicy, reason: 'env-enabled' }
+  }
+  if (isTrialPolicy) {
+    return { autoUpdateEnabled: false, isolatedTrial: true, reason: 'isolated-trial-default-off' }
+  }
+  return { autoUpdateEnabled: true, isolatedTrial: false, reason: 'default-enabled' }
+}
+
 export type LatestReleaseOutcome =
   | { type: 'not-available' }
   | { type: 'available'; version: string; releaseNotes?: string }
@@ -97,8 +151,10 @@ export function checkFailedMessage(error: unknown): string {
 export function canPlatformAutoInstall(
   platform: NodeJS.Platform,
   env: Readonly<Record<string, string | undefined>>,
-  macCodeSigned: boolean
+  macCodeSigned: boolean,
+  autoUpdateEnabled = true
 ): boolean {
+  if (!autoUpdateEnabled) return false
   if (platform === 'darwin') return macCodeSigned
   if (platform === 'linux') return Boolean(env['APPIMAGE']?.trim())
   return true

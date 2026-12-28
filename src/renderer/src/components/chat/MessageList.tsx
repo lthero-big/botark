@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ChevronUp } from 'lucide-react'
+import { ChevronUp } from 'lucide-react'
 import type { DsBotSecretRequestView } from '@shared/ipc'
 import { DsBotSecretRequestCard } from '@/components/dsbot/DsBotSecretCard'
 import { planDsBotSecretPlacements } from '@/components/dsbot/dsBotSecretPlacement'
@@ -9,6 +9,10 @@ import { revealTranscriptRow } from '@/lib/transcriptFocus'
 import { cn } from '@/lib/cn'
 import { formatDayLabel } from '@/lib/format'
 import { readingWidthClass } from '@/lib/longMessageReading'
+import {
+  getConversationReadingPosition,
+  saveConversationReadingPosition
+} from '@/lib/webBuildUpdate'
 import { useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
@@ -16,6 +20,7 @@ import { useReadingPrefsStore } from '@/store/readingPrefsStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { MessageBubble } from './MessageBubble'
 import { TypingIndicator } from './TypingIndicator'
+import { ScrollToBottomBar } from './unified'
 import { plural, useT } from '@/lib/i18n'
 
 interface MessageListProps {
@@ -198,17 +203,39 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
     () => planDsBotSecretPlacements(bot, visibleMessages, secretsView?.requests),
     [bot, visibleMessages, secretsView?.requests]
   )
+  const readingPosKey = `local:${bot.id}:${bot.activeAccountId}:${bot.activeSessionId ?? ''}`
+  const restoredPosRef = useRef(false)
   const runMetaById = useRef(new Map<string, RunMeta>())
   const dayStartCache = useRef(new Map<number, number>())
   const previous = useRef({ lastMessage, count: messages.length })
-  const unseenLabel = plural(t, unseen, 'New message', '{n} new messages')
 
   const updateScrollState = useCallback((view: HTMLDivElement) => {
     const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < STICKY_THRESHOLD_PX
     stickToBottom.current = atBottom
     setAway(!atBottom)
     if (atBottom) setUnseen(0)
-  }, [])
+    saveConversationReadingPosition(readingPosKey, {
+      scrollTop: view.scrollTop,
+      atBottom
+    })
+  }, [readingPosKey])
+
+  // Restore saved reading position on conversation entry (defaults to bottom on first visit)
+  useLayoutEffect(() => {
+    if (restoredPosRef.current) return
+    restoredPosRef.current = true
+    const el = scrollRef.current
+    if (!el) return
+    const saved = getConversationReadingPosition(readingPosKey)
+    if (saved && !saved.atBottom) {
+      stickToBottom.current = false
+      el.scrollTop = saved.scrollTop
+      setAway(true)
+    } else {
+      stickToBottom.current = true
+      setAway(false)
+    }
+  }, [readingPosKey])
 
   const followBottom = useCallback(() => {
     if (!stickToBottom.current || scrollFrame.current !== null) return
@@ -319,8 +346,20 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
   const jumpToLatest = () => {
     if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current)
     scrollFrame.current = null
-    stickToBottom.current = false
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
+    stickToBottom.current = true
+    setAway(false)
+    const el = scrollRef.current
+    if (el) {
+      if (typeof el.scrollTo === 'function') {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+      } else {
+        el.scrollTop = el.scrollHeight
+      }
+      saveConversationReadingPosition(readingPosKey, {
+        scrollTop: el.scrollHeight,
+        atBottom: true
+      })
+    }
     setUnseen(0)
   }
 
@@ -399,22 +438,11 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
           )}
         </ol>
       </div>
-      {away && (
-        <button
-          type="button"
-          onClick={jumpToLatest}
-          aria-label={unseen > 0 ? unseenLabel : t('Jump to latest')}
-          className={cn(
-            'press absolute bottom-3 left-1/2 flex h-8 -translate-x-1/2 animate-pop-lift items-center gap-1.5 rounded-full shadow-float',
-            unseen > 0
-              ? 'bg-accent-600 px-3 text-[13px] text-white hover:bg-accent-700'
-              : 'w-8 justify-center border-[0.5px] border-line-strong bg-main text-ink-secondary hover:text-ink'
-          )}
-        >
-          <ArrowDown className="size-4" aria-hidden />
-          {unseen > 0 && <span className="tabular-nums">{unseenLabel}</span>}
-        </button>
-      )}
+      <ScrollToBottomBar
+        showScrollToBottom={away}
+        unreadCount={unseen}
+        onScrollToBottom={jumpToLatest}
+      />
     </div>
   )
 }

@@ -1,4 +1,4 @@
-import type { PlatformDescriptor, PlatformId } from './types'
+import type { PlatformDescriptor, PlatformId } from './types.ts'
 
 /**
  * Catalog of platforms shown in the UI. Only "available" platforms with a

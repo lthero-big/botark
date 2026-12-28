@@ -7,13 +7,44 @@ import {
   type RichInteractionState
 } from '@shared/richMessage'
 import { cn } from '@/lib/cn'
+import { platformDisplayName } from '@/lib/conversationExport'
+import { platformIcon } from '@/lib/platformIcons'
+import { isKnownPlatformId } from '@/lib/platformCapabilities'
+
+export type BotIdentityHeaderDensity = 'inspector' | 'chat_group' | 'chat_dm'
 
 export interface BotIdentityHeaderProps {
   readonly route: BotRouteTuple
   readonly identity?: BotIdentityBadge
   readonly state?: RichInteractionState
   readonly viewport?: 'desktop' | 'mobile'
+  readonly density?: BotIdentityHeaderDensity
   readonly className?: string
+}
+
+export function formatSafeGroupDisambiguationTag(alias: string | undefined): string | undefined {
+  const clean = alias?.trim()
+  if (!clean) return undefined
+  const looksInternalId =
+    /^(?:usr|user|acc|acct|tenant|dev|bot|hub)[_-][a-z0-9_-]{4,}$/i.test(clean) ||
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean) ||
+    /^[0-9a-f]{20,}$/i.test(clean)
+  if (!looksInternalId) return clean
+  const tail = clean.slice(-4)
+  return `账号 ···${tail}`
+}
+
+export function formatBotIdentityTooltip(route: BotRouteTuple, identity?: BotIdentityBadge): string {
+  const parts: string[] = []
+  if (identity?.botDisplayName) parts.push(identity.botDisplayName)
+  if (identity?.providerLabel) parts.push(identity.providerLabel)
+  if (identity?.accountAlias) parts.push(identity.accountAlias)
+  if (identity?.workspaceMode) {
+    parts.push(identity.workspaceMode === 'shared_workspace' ? '共享协作空间' : '隔离账号')
+  }
+  if (identity?.hubLabel) parts.push(`Hub: ${identity.hubLabel}`)
+  parts.push(buildBotRouteKey(route))
+  return parts.join(' · ')
 }
 
 function StatePill({ state }: { state: RichInteractionState }) {
@@ -75,24 +106,86 @@ function StatePill({ state }: { state: RichInteractionState }) {
 
 /**
  * AC-8A Disambiguation Header:
- * Always binds to the 4-tuple `(hubId, providerId, accountId, botId)` and explicitly
- * surfaces custom account alias, provider label, workspace collaboration mode
- * (`共享协作空间` vs `隔离账号`), and Hub tag so duplicate-name bots never confuse users.
+ * - `inspector` (default): full 4-tuple governance metadata for Bot/Conversation Inspector & directory cards.
+ * - `chat_group`: restrained speaker name + optional tiny platform icon + duplicate-only short alias tag.
+ * - `chat_dm`: zero internal ID / provider slug / workspace mode / Hub URL clutter; only renders active StatePill when needed.
  */
 export const BotIdentityHeader = memo(function BotIdentityHeader({
   route,
   identity,
   state,
   viewport = 'desktop',
+  density = 'inspector',
   className
 }: BotIdentityHeaderProps) {
   const routeKey = buildBotRouteKey(route)
   const isMobile = viewport === 'mobile'
+  const tooltip = formatBotIdentityTooltip(route, identity)
+  const platformId = isKnownPlatformId(route.providerId) ? route.providerId : undefined
+  const iconSrc = platformId ? platformIcon(platformId) : undefined
+
+  if (density === 'chat_dm') {
+    const hasPill = Boolean(state && state !== 'active')
+    if (!hasPill) return null
+    return (
+      <div
+        data-bot-identity-header
+        data-identity-density="chat_dm"
+        data-route-key={routeKey}
+        title={tooltip}
+        className={cn('flex items-center justify-end gap-2 text-[11.5px]', className)}
+      >
+        {state && <StatePill state={state} />}
+      </div>
+    )
+  }
+
+  if (density === 'chat_group') {
+    const safeDisambigTag = identity?.isDuplicateName
+      ? formatSafeGroupDisambiguationTag(identity.accountAlias)
+      : undefined
+    return (
+      <div
+        data-bot-identity-header
+        data-identity-density="chat_group"
+        data-route-key={routeKey}
+        title={tooltip}
+        className={cn('flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11.5px] leading-4', className)}
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="truncate max-w-[180px] font-semibold text-ink">
+            {identity?.botDisplayName ?? route.botId}
+          </span>
+          {iconSrc && (
+            <img
+              src={iconSrc}
+              alt=""
+              title={platformId ? platformDisplayName(platformId) : undefined}
+              data-testid="longdoc-platform-icon"
+              className="size-3.5 shrink-0 rounded-sm object-contain opacity-80"
+            />
+          )}
+          {safeDisambigTag && (
+            <span
+              data-account-alias={identity?.accountAlias}
+              data-testid="longdoc-disambiguation-tag"
+              className="rounded-full bg-sunken px-1.5 py-0.2 text-[10px] font-medium text-ink-secondary"
+            >
+              {safeDisambigTag}
+            </span>
+          )}
+        </div>
+        {state && <StatePill state={state} />}
+      </div>
+    )
+  }
 
   return (
     <div
       data-bot-identity-header
+      data-identity-density="inspector"
       data-route-key={routeKey}
+      title={tooltip}
       className={cn(
         'flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11.5px]',
         isMobile ? 'leading-4' : 'leading-4',

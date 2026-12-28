@@ -1,3 +1,7 @@
+import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
+import { compatibleMembers, relayReady } from '@/lib/workspaceDirectory'
+import { summarizeHubBotAvailability } from '@/lib/botRouteMapping'
+import { UnifiedBotPicker, type UnifiedBotPickerOption } from '@/components/unified-bot/UnifiedBotPicker'
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import {
   MAX_ATTACHMENT_FILE_BYTES,
@@ -64,6 +68,8 @@ import { useLocale, useT } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { DEFAULT_LOCAL_HUB_ID, useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { selectIsWatched, useWatchStore } from '@/store/watchStore'
 import { toggleRoomWatch } from '@/services/turnWatch'
 import {
@@ -156,21 +162,35 @@ function CreateRoom() {
   const accounts = useBotStore((s) => s.accounts)
   const identityEntries = useAccountIdentityStore((s) => s.entries)
   const selectBot = useBotStore((s) => s.selectBot)
-  const connectAccount = useBotStore((s) => s.connectAccount)
   const setAddBotOpen = useBotStore((s) => s.setAddBotOpen)
 
-  const isReadyStatus = (status?: string) =>
-    status === 'online' || status === 'attention' || status === 'busy'
+  const hubScoped = useHubConnectionStore((s) => s.getActiveScopedData())
+  const createHubGroup = useHubConnectionStore((s) => s.createConversation)
+  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
+
+  const connected = useHubConnectionStore(s => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected')
+  const workspaceBots = hubScoped?.bots ?? []
+
+  const isReadyStatus = (account?: (typeof accounts)[string]) =>
+    Boolean(account && resolveLocalAccountStatus(account).isReady)
   const onlineBots = useMemo(
-    () => bots.filter((b) => supportsCollabRooms(b.platformId) && isReadyStatus(accounts[b.activeAccountId]?.status)),
+    () => bots.filter((b) => supportsCollabRooms(b.platformId) && isReadyStatus(accounts[b.activeAccountId])),
     [bots, accounts]
   )
   const [ids, setIds] = useState<string[]>(() => onlineBots.slice(0, 3).map((b) => b.id))
+  const [selectedHubRouteKeys, setSelectedHubRouteKeys] = useState<string[]>(() =>
+    onlineBots.length ? [] : workspaceBots
+      .filter(b => b.locality === 'cloud_bot' && relayReady(b, hubScoped?.nodes ?? [], connected))
+      .slice(0, 3).map(b => b.routeKey)
+  )
+  useEffect(() => {
+    setSelectedHubRouteKeys(prev => prev.filter(key => hubScoped?.bots.some(b => b.routeKey === key)))
+  }, [hubScoped?.bots])
   const [title, setTitle] = useState('')
   const [mode, setMode] = useState<CollabRoom['mode']>('auto')
   const [limit, setLimit] = useState(8)
+  const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const [pokeMap, setPokeMap] = useState<Record<string, number>>({})
 
   const selectedBots = useMemo(
     () =>
@@ -179,36 +199,85 @@ function CreateRoom() {
         .filter((b): b is NonNullable<typeof b> => Boolean(b)),
     [ids, bots]
   )
-  const hasDuplicateNames = useMemo(
+  const selectedHubBots = useMemo(
     () =>
-      new Set(selectedBots.map((b) => b.name.trim().toLowerCase())).size !== selectedBots.length,
-    [selectedBots]
+      selectedHubRouteKeys
+        .map((rk) => workspaceBots.find((b) => b.routeKey === rk))
+        .filter((b): b is NonNullable<typeof b> => Boolean(b)),
+    [selectedHubRouteKeys, workspaceBots]
   )
+  const usingHubSelection = Boolean(hubScoped)
+  const activeSelectionCount = usingHubSelection ? selectedHubBots.length : selectedBots.length
 
-  const toggleBot = (botId: string) => {
+  const hasDuplicateNames = useMemo(() => {
+    const names = usingHubSelection
+      ? selectedHubBots.map((b) => b.displayName.trim().toLowerCase())
+      : selectedBots.map((b) => b.name.trim().toLowerCase())
+    return new Set(names).size !== names.length
+  }, [usingHubSelection, selectedHubBots, selectedBots])
+
+  const handleLocalSelectionChange = (nextIds: string[]) => {
     setError('')
-    setPokeMap((prev) => ({ ...prev, [botId]: (prev[botId] ?? 0) + 1 }))
-    setIds((prev) => {
-      if (prev.includes(botId)) return prev.filter((id) => id !== botId)
-      if (prev.length >= 6) return prev
-      const nextIds = [...prev, botId]
-      const candidateMembers = nextIds
-        .map((id) => bots.find((b) => b.id === id))
-        .filter((b): b is NonNullable<typeof b> => Boolean(b))
-        .map((b) => ({ botId: b.id, accountId: b.activeAccountId, platform: b.platformId }))
-      const check = validateRoomRosterCollaboration(candidateMembers, identityEntries)
-      if (!check.allowed) {
-        setError(check.message ?? formatRevocationReasonMessage(check.reason))
-        return prev
-      }
-      return nextIds
-    })
+    const candidateMembers = nextIds
+      .map((id) => bots.find((b) => b.id === id))
+      .filter((b): b is NonNullable<typeof b> => Boolean(b))
+      .map((b) => ({ botId: b.id, accountId: b.activeAccountId, platform: b.platformId }))
+    const check = validateRoomRosterCollaboration(candidateMembers, identityEntries)
+    if (!check.allowed) {
+      setError(check.message ?? formatRevocationReasonMessage(check.reason))
+      return
+    }
+    setIds(nextIds)
   }
 
+  const defaultSelectedNames = usingHubSelection
+    ? selectedHubBots.map((b) => b.displayName)
+    : selectedBots.map((b) => b.name)
+
   const placeholderTitle =
-    selectedBots.length >= 2
-      ? desktopCopy("群聊名称（默认：{0}）", "Group chat name (default: {0})", [(selectedBots.map((b) => b.name).join(' · '))])
+    defaultSelectedNames.length >= 2
+      ? desktopCopy("群聊名称（默认：{0}）", "Group chat name (default: {0})", [defaultSelectedNames.join(' · ')])
       : desktopCopy("群聊名称（选填）", "Group chat name (optional)")
+
+  const handleSubmitCreate = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (submitting) return
+    setError('')
+
+    if (usingHubSelection) {
+      if (selectedHubBots.length < 2) {
+        setError(desktopCopy('请至少选择 2 位工作区 Bot 成员', 'Choose at least 2 workspace bots'))
+        return
+      }
+      setSubmitting(true)
+      try {
+        const finalTitle = title.trim() || selectedHubBots.map((b) => b.displayName).join(' · ')
+        const res = await createHubGroup({
+          kind: 'group',
+          title: finalTitle,
+          botRoutes: selectedHubBots.map((b) => b.route),
+          groupMode: mode,
+          maxTurns: limit
+        })
+        if (res.ok) {
+          useBotStore.setState({ selectedBotId: null, settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
+          setActiveSurface('hub-conversation')
+        } else {
+          setError(res.error)
+        }
+      } finally {
+        setSubmitting(false)
+      }
+      return
+    }
+
+    try {
+      const created = addRoom(title, ids, mode, limit)
+      selectBot(created.id)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -219,20 +288,28 @@ function CreateRoom() {
       <div className="flex min-h-0 flex-1 overflow-y-auto px-6 pb-8">
         <form
           className="m-auto flex w-full max-w-[560px] animate-veil-in flex-col gap-5"
-          onSubmit={(e) => {
-            e.preventDefault()
-            try {
-              const created = addRoom(title, ids, mode, limit)
-              selectBot(created.id)
-            } catch (err) {
-              setError(err instanceof Error ? err.message : String(err))
-            }
-          }}
+          data-testid="create-room-form"
+          onSubmit={(e) => void handleSubmitCreate(e)}
         >
           {/* Living 3D Character Chorus */}
           <div className="flex flex-col items-center gap-3 pt-1 text-center">
             <div className="flex min-h-[52px] items-center justify-center gap-2">
-              {selectedBots.length > 0 ? (
+              {usingHubSelection && selectedHubBots.length > 0 ? (
+                selectedHubBots.map((b) => (
+                  <span
+                    key={b.routeKey}
+                    className="inline-flex animate-mark-pop rounded-2xl bg-surface p-1.5 shadow-float ring-1 ring-line"
+                  >
+                    <BotAvatar
+                      emoji=""
+                      seed={b.routeKey}
+                      platformId={b.providerId}
+                      status={relayReady(b, hubScoped?.nodes ?? [], connected) ? 'online' : 'offline'}
+                      size="sm"
+                    />
+                  </span>
+                ))
+              ) : !usingHubSelection && selectedBots.length > 0 ? (
                 selectedBots.map((b) => (
                   <span
                     key={b.id}
@@ -265,144 +342,84 @@ function CreateRoom() {
             className="h-10 rounded-xl px-3.5"
           />
 
-          {/* Sculpted 2-Column Bot Cards */}
+          {/* Sculpted 2-Column Bot Cards (Unified Hub Cloud Bots + Local Desktop Bots) */}
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between px-0.5 text-[12px] text-ink-muted">
               <span>{desktopCopy("选择 2–6 位成员", "Choose 2–6 members")}</span>
-              <span className="tabular-nums">{ids.length} / 6</span>
+              <span className="tabular-nums">{activeSelectionCount} / 6</span>
             </div>
 
-            {bots.length === 0 ? (
+            {usingHubSelection && !workspaceBots.length ? (
+              <p className="rounded-xl border border-dashed border-line px-4 py-6 text-center text-[12px] text-ink-muted">
+                暂无可协作的群聊成员，请在「Bot 与账号」启用同步或在「通讯录与协作授权」管理共享。
+              </p>
+            ) : bots.length === 0 && workspaceBots.length === 0 ? (
               <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-line-strong py-8 text-center">
                 <Button size="sm" variant="primary" onClick={() => setAddBotOpen(true)}>
                   <Plus />{desktopCopy(" 添加 Bot", " Add Bot")}</Button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {bots.map((b) => {
-                  const acc = accounts[b.activeAccountId]
-                  const roomEligible = supportsCollabRooms(b.platformId)
-                  const isOnline = roomEligible && isReadyStatus(acc?.status)
-                  const orderIndex = ids.indexOf(b.id)
-                  const checked = orderIndex >= 0
-                  const maxReached = !roomEligible || (!checked && ids.length >= 6)
-                  const platform = getPlatform(b.platformId)
-                  const memberIdentity = resolveMemberIdentity(
-                    { botId: b.id, accountId: b.activeAccountId, platform: b.platformId },
-                    accounts,
-                    identityEntries
-                  )
-                  const connectAndSelect = async () => {
-                    if (!roomEligible || !b.activeAccountId || acc?.pending) return
-                    await connectAccount(b.activeAccountId)
-                    const nextStatus = useBotStore.getState().accounts[b.activeAccountId]?.status
-                    if (isReadyStatus(nextStatus)) {
-                      setIds((prev) =>
-                        prev.includes(b.id) || prev.length >= 6 ? prev : [...prev, b.id]
+              <div className="space-y-3" data-testid={usingHubSelection ? 'create-room-hub-bots' : 'create-room-local-bots'}>
+                {usingHubSelection && hubScoped ? (
+                  <UnifiedBotPicker
+                    testId="create-room-unified-picker"
+                    mode="multi"
+                    maxSelected={6}
+                    maxHeightClass="max-h-[300px]"
+                    selectedIds={selectedHubRouteKeys}
+                    options={workspaceBots.map<UnifiedBotPickerOption>((hb) => {
+                      const compatible = compatibleMembers(
+                        [hb, ...workspaceBots.filter((b) => selectedHubRouteKeys.includes(b.routeKey))],
+                        hubScoped.accountId
                       )
-                    }
-                  }
-
-                  return (
-                    <div
-                      key={b.id}
-                      data-route-key={memberIdentity.routeKey}
-                      role={isOnline ? 'checkbox' : undefined}
-                      aria-checked={isOnline ? checked : undefined}
-                      tabIndex={isOnline && !maxReached ? 0 : -1}
-                      onClick={() => {
-                        if (isOnline && !maxReached) {
-                          toggleBot(b.id)
-                        } else if (!isOnline && !maxReached) {
-                          void connectAndSelect()
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if ((e.key === ' ' || e.key === 'Enter') && isOnline && !maxReached) {
-                          e.preventDefault()
-                          toggleBot(b.id)
-                        }
-                      }}
-                      className={cn(
-                        'press flex items-center gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition-all outline-none select-none',
-                        checked
-                          ? 'border-ink/25 bg-active/70 shadow-hairline'
-                          : isOnline && !maxReached
-                            ? 'cursor-pointer border-line bg-surface hover:border-line-strong hover:bg-hover/45'
-                            : !maxReached
-                              ? 'cursor-pointer border-line/60 bg-sunken/35 opacity-75 hover:opacity-95'
-                              : 'border-line/60 bg-sunken/35 opacity-55'
-                      )}
-                    >
-                      <BotAvatar
-                        emoji={b.emoji}
-                        seed={b.id}
-                        avatar={b.avatar}
-                        avatarShape={b.avatarShape}
-                        avatarColor={b.avatarColor}
-                        platformId={b.platformId}
-                        status={acc?.status ?? 'offline'}
-                        pokeSignal={pokeMap[b.id] ?? 0}
-                        size="sm"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <span className="block truncate text-[13.5px] font-medium tracking-tight text-ink">
-                          {b.name}
-                        </span>
-                        <span className="mt-0.5 flex items-center gap-1 text-[11px] text-ink-muted">
-                          <PlatformGlyph platform={platform} size="sm" className="size-3" />
-                          <span className="truncate">
-                            {platform.name}
-                            {memberIdentity.accountAlias && memberIdentity.accountAlias !== b.name
-                              ? ` · ${memberIdentity.accountAlias}`
-                              : ''}
-                            {memberIdentity.isNonLocalHub ? ` · ${memberIdentity.hubLabel}` : ''}
-                            {!roomEligible ? ` · ${desktopCopy('暂不支持群聊', '1-1 only')}` : ''}
-                          </span>
-                        </span>
-                        {memberIdentity.hasExplicitIdentity && (
-                          <span className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-ink-muted">
-                            <span
-                              className={cn(
-                                'rounded-full px-1.5 py-0.2',
-                                memberIdentity.collaborationMode === 'shared_workspace'
-                                  ? 'bg-accent-50 text-accent-700'
-                                  : 'bg-sunken text-ink-secondary'
-                              )}
-                            >
-                              {memberIdentity.collaborationMode === 'shared_workspace'
-                                ? desktopCopy('共享协作空间', 'Shared workspace')
-                                : desktopCopy('隔离账号', 'Isolated account')}
-                            </span>
-                          </span>
-                        )}
-                      </div>
-
-                      {isOnline ? (
-                        checked ? (
-                          <span className="grid size-5 shrink-0 place-items-center rounded-full bg-ink text-[10.5px] font-semibold text-canvas tabular-nums animate-mark-pop">
-                            {orderIndex + 1}
-                          </span>
-                        ) : (
-                          <span className="size-4.5 shrink-0 rounded-full border border-line-strong" />
-                        )
-                      ) : (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={Boolean(acc?.pending)}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void connectAndSelect()
-                          }}
-                          className="h-6.5 px-2.5 text-[11px]"
-                        >
-                          {acc?.pending ? desktopCopy("连接中…", "Connecting…") : desktopCopy("连接", "Connect")}
-                        </Button>
-                      )}
-                    </div>
-                  )
-                })}
+                      const summary = summarizeHubBotAvailability(hb, hubScoped.nodes, connected, 'group_or_collab')
+                      return {
+                        id: hb.routeKey,
+                        routeKey: hb.routeKey,
+                        displayName: hb.displayName,
+                        platformId: hb.providerId as import('@adapters/types').PlatformId,
+                        shortAlias: hb.accountAlias || undefined,
+                        selectable: compatible && summary.selectable,
+                        disabledReason: !compatible ? '跨账号群聊不能包含仅本人本机 Bot' : summary.shortReason,
+                        exceptionTone: !compatible ? 'warning' : summary.exceptionTone
+                      }
+                    })}
+                    onChange={(nextKeys) => {
+                      setSelectedHubRouteKeys(nextKeys)
+                    }}
+                  />
+                ) : (
+                  <UnifiedBotPicker
+                    testId="create-room-local-unified-picker"
+                    mode="multi"
+                    maxSelected={6}
+                    maxHeightClass="max-h-[300px]"
+                    selectedIds={ids}
+                    options={bots.map<UnifiedBotPickerOption>((b) => {
+                      const acc = accounts[b.activeAccountId]
+                      const roomEligible = supportsCollabRooms(b.platformId)
+                      const isOnline = roomEligible && isReadyStatus(acc)
+                      const memberIdentity = resolveMemberIdentity(
+                        { botId: b.id, accountId: b.activeAccountId, platform: b.platformId },
+                        accounts,
+                        identityEntries
+                      )
+                      return {
+                        id: b.id,
+                        routeKey: memberIdentity.routeKey,
+                        displayName: b.name,
+                        platformId: b.platformId,
+                        shortAlias: memberIdentity.accountAlias || undefined,
+                        selectable: isOnline,
+                        disabledReason: !roomEligible ? '暂不支持群聊' : !isOnline ? '未连接' : undefined,
+                        exceptionTone: !roomEligible ? 'muted' : 'warning'
+                      }
+                    })}
+                    onChange={(nextIds) => {
+                      handleLocalSelectionChange(nextIds)
+                    }}
+                  />
+                )}
               </div>
             )}
             {hasDuplicateNames && (
@@ -441,14 +458,23 @@ function CreateRoom() {
             </p>
           )}
 
-          <div className="flex justify-center pt-1">
+          <div
+            data-testid="create-room-sticky-bar"
+            className="sticky bottom-0 flex items-center justify-between gap-3 border-t border-line bg-canvas/95 py-3 backdrop-blur"
+          >
+            <span className="text-[12px] text-ink-secondary tabular-nums">
+              已选 {activeSelectionCount} / 6 位成员
+            </span>
             <Button
               type="submit"
               variant="primary"
               size="lg"
-              disabled={ids.length < 2}
-              className="min-w-44"
-            >{desktopCopy("创建群聊", "Create group chat")}</Button>
+              data-testid="create-room-submit-btn"
+              disabled={submitting || activeSelectionCount < 2}
+              className="min-w-40"
+            >
+              {submitting ? desktopCopy("创建中…", "Creating…") : desktopCopy("创建群聊", "Create group chat")}
+            </Button>
           </div>
         </form>
       </div>

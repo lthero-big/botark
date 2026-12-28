@@ -433,4 +433,8 @@ export interface BotHubBridge {
   readonly promptTemplates?: PromptTemplatesBridge
   readonly vault?: VaultBridge
   readonly transcriptExport?: import('./transcriptExport').TranscriptExportBridge
+  readonly serverProfiles?: import('./desktopServerBridge').DesktopServerProfilesBridge
+  readonly executionNode?: import('./desktopServerBridge').DesktopExecutionNodeBridge
+  readonly desktopNetwork?: import('./desktopServerBridge').DesktopNetworkBridge
+  readonly desktopPermalink?: import('./desktopPermalink').DesktopPermalinkBridge
 }

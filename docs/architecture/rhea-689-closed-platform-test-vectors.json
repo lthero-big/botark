@@ -1,0 +1,1790 @@
+{
+  "schemaVersion": "rhea-689-closed-platform-test-vectors/v1",
+  "contractId": "rhea-689-closed-platform-relay-contract/v1",
+  "extendsContractId": "rhea-680-collab-contract/v1",
+  "extendsTestVectors": "docs/architecture/rhea-680-test-vectors.json",
+  "architectureMode": "rust_first",
+  "contractDoc": "docs/architecture/rhea-689-closed-platform-collab-relay-contract.md",
+  "baselineCommit": "3cb7860f043b95da084c7c8fceb0000776003260",
+  "versionDiscipline": "0.27.x",
+  "generatedFor": [
+    "RHEA-692",
+    "RHEA-689-Phase-A",
+    "RHEA-689-Phase-B",
+    "RHEA-689-Phase-C",
+    "RHEA-689-Phase-D"
+  ],
+  "canonicalHashReferences": {
+    "permissionBoundarySameAccount": {
+      "canonicalPreimage": "[\"botark.collab_perm.v1\",\"shared_workspace\",\"shared_workspace\",\"\",\"allowed\",\"\"]",
+      "expectedSha256": "333acc04f3f252e1ea1d4ccdfdd2cb0cb2b2c21af0a3e5b86f6f63c916f29bd8"
+    },
+    "collabScopeDotToMuseDefault": {
+      "canonicalPreimage": "[\"botark.collab_scope.v1\",\"tenant-default\",\"hub-152-lab\",\"hub-152-lab::dot::acct-owner::dot-main-a\",\"hub-152-lab::meta-muse::acct-owner::muse-friend-b\",\"conv_0195b000-0000-7000-8000-000000000001\",\"default\",\"333acc04f3f252e1ea1d4ccdfdd2cb0cb2b2c21af0a3e5b86f6f63c916f29bd8\"]",
+      "expectedCollabScopeKey": "07825202caefb4cb66d9b9ac7da43fd01731e6ecbd034d6871ee692f474588ae"
+    },
+    "dedupS2DotToMuseTurn1": {
+      "canonicalPreimage": "[\"botark.collab_dedup.v1\",\"tenant-default\",\"conv_0195b000-0000-7000-8000-000000000001\",\"msg_0195b000-0000-7000-8000-000000000101\",\"hub-152-lab::dot::acct-owner::dot-main-a\",\"hub-152-lab::meta-muse::acct-owner::muse-friend-b\",\"default\",\"idem_s2_dot_to_muse_t1\"]",
+      "expectedDedupKey": "7c6f13def07da0dcaa1272e5ac044eb26908bf72ffb7acb5ae28d5e4df69ba23"
+    },
+    "dedupS3DotToMuseTurn2": {
+      "canonicalPreimage": "[\"botark.collab_dedup.v1\",\"tenant-default\",\"conv_0195b000-0000-7000-8000-000000000001\",\"msg_0195b000-0000-7000-8000-000000000102\",\"hub-152-lab::dot::acct-owner::dot-main-a\",\"hub-152-lab::meta-muse::acct-owner::muse-friend-b\",\"default\",\"idem_s3_dot_to_muse_t2\"]",
+      "expectedDedupKey": "9ec0d5edf8f10b0e48e930b3abbafb10ad39d49e016d24e22a3b0e4fb0d774c4"
+    },
+    "dedupS3DotToMuseTurn3": {
+      "canonicalPreimage": "[\"botark.collab_dedup.v1\",\"tenant-default\",\"conv_0195b000-0000-7000-8000-000000000001\",\"msg_0195b000-0000-7000-8000-000000000103\",\"hub-152-lab::dot::acct-owner::dot-main-a\",\"hub-152-lab::meta-muse::acct-owner::muse-friend-b\",\"default\",\"idem_s3_dot_to_muse_t3\"]",
+      "expectedDedupKey": "f611632e36e73715b2be7a4dd7321b90816a67ed4ecaf215e31fdc232179d8fe"
+    },
+    "dedupS5DotToGrokAccepted": {
+      "canonicalPreimage": "[\"botark.collab_dedup.v1\",\"tenant-default\",\"conv_0195b000-0000-7000-8000-000000000001\",\"msg_0195b000-0000-7000-8000-000000000105\",\"hub-152-lab::dot::acct-owner::dot-main-a\",\"hub-152-lab::grok::acct-owner::grok-friend-c\",\"default\",\"idem_s5_accepted_before_restart\"]",
+      "expectedDedupKey": "a348f326d55def46c5f0a3254f5b0fc386c188c6849d1ee68971b451c0cac86e"
+    }
+  },
+  "delegationDualPathClosureVectors": {
+    "description": "Independent source verification correction #1: Phase B MUST close both delegation.rs online-node breaks into unified FriendCollabRun + LocalNodeCollabRelay.",
+    "baselineCommit": "3cb7860f043b95da084c7c8fceb0000776003260",
+    "paths": [
+      {
+        "id": "dual_path_delegate_parallel_online_node",
+        "sourceRef": "rust/botark-hub/src/delegation.rs:1557-1678",
+        "endpoint": "POST /api/hub/v1/friends/delegate-parallel",
+        "targetProviderId": "meta-muse",
+        "desktopNodeOnline": true,
+        "baselineDefect": {
+          "httpStatus": 503,
+          "errorCode": "CONNECTOR_NOT_ENROLLED",
+          "cause": "Falls through to vault.find_active_by_route on T2/T4 platform where can_enroll_in_hub=false"
+        },
+        "expectedPhaseBBehavior": {
+          "spawnsFriendCollabRun": true,
+          "enqueuesToLocalNodeRelay": true,
+          "queriesCloudConnectorVault": false,
+          "initialRunState": "queued",
+          "stateAfterClaim": "dispatching",
+          "stateAfterComplete": "completed"
+        }
+      },
+      {
+        "id": "dual_path_create_delegation_online_node",
+        "sourceRef": "rust/botark-hub/src/delegation.rs:795-824",
+        "endpoint": "POST /api/hub/v1/delegations",
+        "targetProviderId": "grok",
+        "desktopNodeOnline": true,
+        "baselineDefect": {
+          "httpStatus": 200,
+          "statusField": "desktop_node_dispatched",
+          "persistedRecordStatus": "queued",
+          "cause": "server.rs lacks claim/heartbeat/complete endpoints and localExecutionNode.ts only sends heartbeats -> silent unconsumed hang"
+        },
+        "expectedPhaseBBehavior": {
+          "spawnsFriendCollabRun": true,
+          "enqueuesToLocalNodeRelay": true,
+          "silentUnconsumedHangForbidden": true,
+          "claimableByAuthorizedNode": true,
+          "stateAfterComplete": "completed"
+        }
+      }
+    ]
+  },
+  "fsmDeltaExtensionVectors": {
+    "description": "Independent source verification correction #2: Controlled in-flight platform approval delta edges for RHEA-680 v1 FSM without breaking any existing rhea-680-test-vectors.json assertions.",
+    "fsmProfile": "rhea-689-relay-delta/v1",
+    "preservesRhea680BaselineVectors": true,
+    "activationPreconditions": {
+      "requiredChannelOrFlag": [
+        "transportChannel == 'local_node_relay'",
+        "fsmExtensionFlags contains 'in_flight_platform_approval'"
+      ],
+      "requiresNonEmptyPlatformApprovalRef": true
+    },
+    "deltaValidTransitions": [
+      {
+        "id": "fsm_delta_dispatching_to_waiting_approval",
+        "from": "dispatching",
+        "to": "waiting_approval",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": "muse_egress_appr_001",
+        "trigger": "platform_approval_required_in_flight",
+        "expectedAllowed": true,
+        "expectedInActiveRuns": true,
+        "expectedWaitingOn": "approval"
+      },
+      {
+        "id": "fsm_delta_waiting_reply_to_waiting_approval",
+        "from": "waiting_reply",
+        "to": "waiting_approval",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": "muse_egress_appr_002",
+        "trigger": "platform_approval_required_in_flight",
+        "expectedAllowed": true,
+        "expectedInActiveRuns": true,
+        "expectedWaitingOn": "approval"
+      },
+      {
+        "id": "fsm_delta_waiting_approval_resume_waiting_reply",
+        "from": "waiting_approval",
+        "to": "waiting_reply",
+        "approvalEnteredFrom": "waiting_reply",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": "muse_egress_appr_002",
+        "leaseStillValid": true,
+        "trigger": "platform_approval_granted_resume_stream",
+        "expectedAllowed": true,
+        "expectedInActiveRuns": true,
+        "expectedWaitingOn": "running"
+      },
+      {
+        "id": "fsm_delta_waiting_approval_redispatch",
+        "from": "waiting_approval",
+        "to": "dispatching",
+        "approvalEnteredFrom": "dispatching",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": "muse_egress_appr_001",
+        "trigger": "approval_granted",
+        "expectedAllowed": true,
+        "expectedInActiveRuns": true,
+        "expectedWaitingOn": "running"
+      },
+      {
+        "id": "fsm_delta_waiting_approval_rejected_cancelled",
+        "from": "waiting_approval",
+        "to": "cancelled",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": "muse_egress_appr_002",
+        "trigger": "platform_approval_rejected",
+        "expectedAllowed": true,
+        "expectedInActiveRuns": false
+      },
+      {
+        "id": "fsm_delta_waiting_approval_revoked",
+        "from": "waiting_approval",
+        "to": "revoked_cancelled",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": "muse_egress_appr_002",
+        "trigger": "permission_revoked",
+        "expectedAllowed": true,
+        "expectedInActiveRuns": false
+      },
+      {
+        "id": "fsm_delta_waiting_approval_timeout",
+        "from": "waiting_approval",
+        "to": "timeout",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": "muse_egress_appr_002",
+        "trigger": "approval_expired",
+        "expectedAllowed": true,
+        "expectedInActiveRuns": false
+      }
+    ],
+    "deltaGuardedInvalidTransitions": [
+      {
+        "id": "fsm_guard_rhea680_cloud_direct_no_dispatching_to_approval",
+        "from": "dispatching",
+        "to": "waiting_approval",
+        "transportChannel": "hub_cloud_direct",
+        "platformApprovalRef": null,
+        "expectedAllowed": false,
+        "reason": "rhea_680_v1_baseline_preserved_without_relay_or_platform_approval_ref"
+      },
+      {
+        "id": "fsm_guard_relay_missing_approval_ref_rejected",
+        "from": "waiting_reply",
+        "to": "waiting_approval",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": "",
+        "expectedAllowed": false,
+        "reason": "non_empty_platform_approval_ref_required"
+      },
+      {
+        "id": "fsm_guard_pre_dispatch_approval_cannot_skip_dispatching",
+        "from": "waiting_approval",
+        "to": "waiting_reply",
+        "approvalEnteredFrom": "compiling_context",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": null,
+        "expectedAllowed": false,
+        "reason": "pre_dispatch_approval_must_transition_to_dispatching"
+      },
+      {
+        "id": "fsm_guard_terminal_completed_immutable",
+        "from": "completed",
+        "to": "waiting_approval",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": "muse_egress_appr_late",
+        "expectedAllowed": false,
+        "reason": "terminal_state_immutable"
+      },
+      {
+        "id": "fsm_guard_terminal_revoked_immutable",
+        "from": "revoked_cancelled",
+        "to": "waiting_reply",
+        "transportChannel": "local_node_relay",
+        "platformApprovalRef": "muse_egress_appr_late",
+        "expectedAllowed": false,
+        "reason": "revoked_terminal_immutable"
+      }
+    ]
+  },
+  "s1CapabilityGatingVectors": {
+    "scenarioId": "S1",
+    "requiredProvidersCount": 14,
+    "requiredProviders": [
+      "gemini",
+      "qwen",
+      "doubao",
+      "dot",
+      "grok",
+      "cue",
+      "hermes",
+      "ds-bot",
+      "antigravity",
+      "meta-muse",
+      "hark",
+      "gemini-web",
+      "today",
+      "orca"
+    ],
+    "allowedUiBadgeModes": [
+      "auto_background_collab",
+      "requires_local_node_online",
+      "manual_bridge_or_deeplink"
+    ],
+    "cases": [
+      {
+        "id": "s1_t1_gemini_cloud_ready",
+        "description": "T1 gemini cloud connector enrolled & online (PC offline) -> auto_background_collab",
+        "input": {
+          "providerId": "gemini",
+          "tier": "T1",
+          "effectiveLocality": "hub_cloud_connector",
+          "availabilityState": "cloud_ready",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "gemini",
+          "tier": "T1",
+          "uiBadgeMode": "auto_background_collab",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": true,
+            "manualHubOrchestration": true,
+            "verificationStatus": "verified_synthetic"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": true,
+            "transportChannel": "hub_cloud_direct",
+            "isolatedSessionMode": "ephemeral_stateless",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": false,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://gemini.google.com/app",
+            "verificationStatus": "verified_synthetic"
+          }
+        }
+      },
+      {
+        "id": "s1_t1_gemini_isolated_account",
+        "description": "T1 gemini under isolated_account/pair isolation -> manual_bridge_or_deeplink & canAutoBackgroundConsult=false",
+        "input": {
+          "providerId": "gemini",
+          "tier": "T1",
+          "effectiveLocality": "hub_cloud_connector",
+          "availabilityState": "cloud_ready",
+          "desktopNodeOnline": false,
+          "isIsolated": true
+        },
+        "expectedCapability": {
+          "providerId": "gemini",
+          "tier": "T1",
+          "uiBadgeMode": "manual_bridge_or_deeplink",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": true,
+            "manualHubOrchestration": true,
+            "verificationStatus": "verified_synthetic"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "none_manual_bridge_only",
+            "isolatedSessionMode": "ephemeral_stateless",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": false,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://gemini.google.com/app",
+            "verificationStatus": "verified_synthetic",
+            "honestLimitation": "Account or friend relationship is isolated; background consult denied fail-closed"
+          }
+        }
+      },
+      {
+        "id": "s1_t1_qwen_cloud_ready",
+        "description": "T1 qwen cloud connector enrolled & online -> auto_background_collab",
+        "input": {
+          "providerId": "qwen",
+          "tier": "T1",
+          "effectiveLocality": "hub_cloud_connector",
+          "availabilityState": "cloud_ready",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "qwen",
+          "tier": "T1",
+          "uiBadgeMode": "auto_background_collab",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": true,
+            "manualHubOrchestration": true,
+            "verificationStatus": "verified_synthetic"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": true,
+            "transportChannel": "hub_cloud_direct",
+            "isolatedSessionMode": "ephemeral_stateless",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": false,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://dashscope.console.aliyun.com",
+            "verificationStatus": "verified_synthetic"
+          }
+        }
+      },
+      {
+        "id": "s1_t1_doubao_cloud_ready",
+        "description": "T1 doubao cloud connector enrolled & online -> auto_background_collab",
+        "input": {
+          "providerId": "doubao",
+          "tier": "T1",
+          "effectiveLocality": "hub_cloud_connector",
+          "availabilityState": "cloud_ready",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "doubao",
+          "tier": "T1",
+          "uiBadgeMode": "auto_background_collab",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": true,
+            "manualHubOrchestration": true,
+            "verificationStatus": "verified_synthetic"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": true,
+            "transportChannel": "hub_cloud_direct",
+            "isolatedSessionMode": "ephemeral_stateless",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": false,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://ark.volcengine.com",
+            "verificationStatus": "verified_synthetic"
+          }
+        }
+      },
+      {
+        "id": "s1_t2_dot_calpico_default_online",
+        "description": "T2 dot (Calpico default) even when desktop node online -> manual_bridge_or_deeplink (isolatedDelegation=none)",
+        "input": {
+          "providerId": "dot",
+          "tier": "T2",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "local_online",
+          "desktopNodeOnline": true,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "dot",
+          "tier": "T2",
+          "uiBadgeMode": "manual_bridge_or_deeplink",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": true,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "pending_live_authorization",
+            "honestLimitation": "Text Developer Mode MCP client supported; realtime voice dynamic MCP writes remain unverified"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "none_manual_bridge_only",
+            "isolatedSessionMode": "none",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": true,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://chatgpt.com/dots",
+            "verificationStatus": "platform_unsupported",
+            "honestLimitation": "Default Calpico single messagingRoomId has no isolated session; Codex thread/start requires explicit opt-in & L3 live verification"
+          }
+        }
+      },
+      {
+        "id": "s1_t2_grok_node_online",
+        "description": "T2 grok with authorized desktop node online -> auto_background_collab via local_node_relay",
+        "input": {
+          "providerId": "grok",
+          "tier": "T2",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "local_online",
+          "desktopNodeOnline": true,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "grok",
+          "tier": "T2",
+          "uiBadgeMode": "auto_background_collab",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": true,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "pending_live_authorization",
+            "honestLimitation": "Custom MCP client callbacks pending live user-authorized verification (L6)"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": true,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://x.ai/bot",
+            "verificationStatus": "verified_synthetic"
+          }
+        }
+      },
+      {
+        "id": "s1_t2_grok_node_offline",
+        "description": "T2 grok with desktop node offline -> requires_local_node_online + https://x.ai/bot",
+        "input": {
+          "providerId": "grok",
+          "tier": "T2",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "waiting_local_node",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "grok",
+          "tier": "T2",
+          "uiBadgeMode": "requires_local_node_online",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": true,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "pending_live_authorization"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://x.ai/bot",
+            "verificationStatus": "verified_synthetic",
+            "honestLimitation": "Desktop execution node offline; official Routine webhook path requires explicit live authorization"
+          }
+        }
+      },
+      {
+        "id": "s1_t2_grok_isolated_account",
+        "description": "T2 grok online but isolated -> manual_bridge_or_deeplink & canAutoBackgroundConsult=false",
+        "input": {
+          "providerId": "grok",
+          "tier": "T2",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "local_online",
+          "desktopNodeOnline": true,
+          "isIsolated": true
+        },
+        "expectedCapability": {
+          "providerId": "grok",
+          "tier": "T2",
+          "uiBadgeMode": "manual_bridge_or_deeplink",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": true,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "pending_live_authorization"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "none_manual_bridge_only",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://x.ai/bot",
+            "verificationStatus": "verified_synthetic",
+            "honestLimitation": "Account or friend relationship is isolated; background consult denied fail-closed"
+          }
+        }
+      },
+      {
+        "id": "s1_t2_cue_default_online",
+        "description": "T2 cue default (no explicit isolated sub-agent) -> manual_bridge_or_deeplink",
+        "input": {
+          "providerId": "cue",
+          "tier": "T2",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "local_online",
+          "desktopNodeOnline": true,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "cue",
+          "tier": "T2",
+          "uiBadgeMode": "manual_bridge_or_deeplink",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "none_manual_bridge_only",
+            "isolatedSessionMode": "none",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": true,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://cue.im/",
+            "verificationStatus": "platform_unsupported",
+            "honestLimitation": "Default OpenAPI falls back to shared IM_TASK (agent-default-main_task); no isolated session by default"
+          }
+        }
+      },
+      {
+        "id": "s1_t3_hermes_private_gateway_online",
+        "description": "T3 hermes independent private gateway reachable by Hub -> auto_background_collab without desktop node",
+        "input": {
+          "providerId": "hermes",
+          "tier": "T3",
+          "effectiveLocality": "hub_private_gateway",
+          "availabilityState": "cloud_ready",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "hermes",
+          "tier": "T3",
+          "uiBadgeMode": "auto_background_collab",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": true,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "verified_synthetic"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": true,
+            "transportChannel": "hub_cloud_direct",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": false,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": null,
+            "verificationStatus": "verified_synthetic"
+          }
+        }
+      },
+      {
+        "id": "s1_t3_hermes_loopback_node_offline",
+        "description": "T3 hermes running on personal PC loopback with desktop node offline -> requires_local_node_online",
+        "input": {
+          "providerId": "hermes",
+          "tier": "T3",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "waiting_local_node",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "hermes",
+          "tier": "T3",
+          "uiBadgeMode": "requires_local_node_online",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": true,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "verified_synthetic"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": null,
+            "verificationStatus": "verified_synthetic",
+            "honestLimitation": "Loopback 127.0.0.1 Hermes instance requires desktop execution node online"
+          }
+        }
+      },
+      {
+        "id": "s1_t3_ds_bot_default_no_isolated_session",
+        "description": "T3 ds-bot default channel/mcp without isolated session -> manual_bridge_or_deeplink",
+        "input": {
+          "providerId": "ds-bot",
+          "tier": "T3",
+          "effectiveLocality": "hub_private_gateway",
+          "availabilityState": "cloud_ready",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "ds-bot",
+          "tier": "T3",
+          "uiBadgeMode": "manual_bridge_or_deeplink",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "none_manual_bridge_only",
+            "isolatedSessionMode": "none",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": false,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": null,
+            "verificationStatus": "platform_unsupported",
+            "honestLimitation": "Fixed channel/group transport lacks isolated delegation session; Noise_IK relay forbidden in cloud vault"
+          }
+        }
+      },
+      {
+        "id": "s1_t4_meta_muse_node_online",
+        "description": "T4 meta-muse desktop node online -> auto_background_collab via local_node_relay (fresh_session + approval passthrough)",
+        "input": {
+          "providerId": "meta-muse",
+          "tier": "T4",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "local_online",
+          "desktopNodeOnline": true,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "meta-muse",
+          "tier": "T4",
+          "uiBadgeMode": "auto_background_collab",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported",
+            "honestLimitation": "No verified generic external MCP client; user triggers via BotArk UI"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": true,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": true,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://muse.ai",
+            "verificationStatus": "verified_synthetic"
+          }
+        }
+      },
+      {
+        "id": "s1_t4_meta_muse_node_offline",
+        "description": "T4 meta-muse desktop node offline -> requires_local_node_online + https://muse.ai",
+        "input": {
+          "providerId": "meta-muse",
+          "tier": "T4",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "waiting_local_node",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "meta-muse",
+          "tier": "T4",
+          "uiBadgeMode": "requires_local_node_online",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": true,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://muse.ai",
+            "verificationStatus": "verified_synthetic",
+            "honestLimitation": "Electron session & Noise_XX credentials stay in desktop Zone 3; desktop node must be online"
+          }
+        }
+      },
+      {
+        "id": "s1_t4_gemini_web_node_online",
+        "description": "T4 gemini-web desktop node online -> auto_background_collab with local_wait_aborted cancel semantics",
+        "input": {
+          "providerId": "gemini-web",
+          "tier": "T4",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "local_online",
+          "desktopNodeOnline": true,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "gemini-web",
+          "tier": "T4",
+          "uiBadgeMode": "auto_background_collab",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": true,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "local_wait_aborted",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://gemini.google.com/app",
+            "verificationStatus": "verified_synthetic",
+            "honestLimitation": "No remote cancel RPC (local_wait_aborted); never silently route to T1 gemini API key"
+          }
+        }
+      },
+      {
+        "id": "s1_t4_gemini_web_node_offline",
+        "description": "T4 gemini-web desktop node offline -> requires_local_node_online + https://gemini.google.com/app",
+        "input": {
+          "providerId": "gemini-web",
+          "tier": "T4",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "waiting_local_node",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "gemini-web",
+          "tier": "T4",
+          "uiBadgeMode": "requires_local_node_online",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "local_wait_aborted",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://gemini.google.com/app",
+            "verificationStatus": "verified_synthetic",
+            "honestLimitation": "Google browser partition & OSID stay in desktop Zone 3; never fallback to gemini API key"
+          }
+        }
+      },
+      {
+        "id": "s1_t4_hark_node_online",
+        "description": "T4 hark desktop node online -> auto_background_collab via createConversation (plain assistant prompt, no [TOOL] frame)",
+        "input": {
+          "providerId": "hark",
+          "tier": "T4",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "local_online",
+          "desktopNodeOnline": true,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "hark",
+          "tier": "T4",
+          "uiBadgeMode": "auto_background_collab",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported",
+            "honestLimitation": "refusesRoomFrame=true; multi-agent [TOOL] prompt injection forbidden"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": true,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://app.hark.com",
+            "verificationStatus": "verified_synthetic"
+          }
+        }
+      },
+      {
+        "id": "s1_t4_hark_node_offline",
+        "description": "T4 hark desktop node offline -> requires_local_node_online + https://app.hark.com",
+        "input": {
+          "providerId": "hark",
+          "tier": "T4",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "waiting_local_node",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "hark",
+          "tier": "T4",
+          "uiBadgeMode": "requires_local_node_online",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://app.hark.com",
+            "verificationStatus": "verified_synthetic"
+          }
+        }
+      },
+      {
+        "id": "s1_t4_antigravity_node_online",
+        "description": "T4 antigravity desktop node online -> auto_background_collab via StartCascade",
+        "input": {
+          "providerId": "antigravity",
+          "tier": "T4",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "local_online",
+          "desktopNodeOnline": true,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "antigravity",
+          "tier": "T4",
+          "uiBadgeMode": "auto_background_collab",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": true,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": true,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://antigravity.google.com",
+            "verificationStatus": "verified_synthetic",
+            "honestLimitation": "Outbound attachments unsupported; needs_approval pauses run and deep-links to Antigravity Web"
+          }
+        }
+      },
+      {
+        "id": "s1_t4_antigravity_node_offline",
+        "description": "T4 antigravity desktop node offline -> requires_local_node_online + https://antigravity.google.com",
+        "input": {
+          "providerId": "antigravity",
+          "tier": "T4",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "waiting_local_node",
+          "desktopNodeOnline": false,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "antigravity",
+          "tier": "T4",
+          "uiBadgeMode": "requires_local_node_online",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "local_node_relay",
+            "isolatedSessionMode": "fresh_session",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": true,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://antigravity.google.com",
+            "verificationStatus": "verified_synthetic"
+          }
+        }
+      },
+      {
+        "id": "s1_t4_today_online_no_isolated_session",
+        "description": "T4 today even when desktop node online -> manual_bridge_or_deeplink (isolatedDelegation=none)",
+        "input": {
+          "providerId": "today",
+          "tier": "T4",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "local_online",
+          "desktopNodeOnline": true,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "today",
+          "tier": "T4",
+          "uiBadgeMode": "manual_bridge_or_deeplink",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "none_manual_bridge_only",
+            "isolatedSessionMode": "none",
+            "cancellationSemantics": "local_wait_aborted",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": false,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://today.ai",
+            "verificationStatus": "platform_unsupported",
+            "honestLimitation": "Single sticky personal polling thread; auto background consult forbidden to protect main DM"
+          }
+        }
+      },
+      {
+        "id": "s1_t4_orca_online_no_isolated_session",
+        "description": "T4 orca even when desktop node online -> manual_bridge_or_deeplink (isolatedDelegation=none)",
+        "input": {
+          "providerId": "orca",
+          "tier": "T4",
+          "effectiveLocality": "desktop_local_node",
+          "availabilityState": "local_online",
+          "desktopNodeOnline": true,
+          "isIsolated": false
+        },
+        "expectedCapability": {
+          "providerId": "orca",
+          "tier": "T4",
+          "uiBadgeMode": "manual_bridge_or_deeplink",
+          "callerSupport": {
+            "autonomousViaOfficialMcp": false,
+            "autonomousViaHostFunctionCalling": false,
+            "manualHubOrchestration": true,
+            "verificationStatus": "platform_unsupported"
+          },
+          "targetSupport": {
+            "canAutoBackgroundConsult": false,
+            "transportChannel": "none_manual_bridge_only",
+            "isolatedSessionMode": "none",
+            "cancellationSemantics": "server_interrupt",
+            "requiresDesktopNodeOnline": true,
+            "requiresHumanApprovalOnHighRisk": true,
+            "offlineFallbackPolicy": "fail_closed",
+            "nativeDeepLinkUrl": "https://orca.dev/docs/bots",
+            "verificationStatus": "platform_unsupported",
+            "honestLimitation": "Local CLI writes strictly to user Home Chat with no isolated session; auto background consult forbidden"
+          }
+        }
+      }
+    ]
+  },
+  "s2ToS5LocalNodeRelayVectors": {
+    "s2LeaseMinimalRedactedE2E": {
+      "scenarioId": "S2",
+      "description": "Online synthetic desktop node claims minimal redacted LocalNodeCollabJobLease (includesFullHistory=false), completes turn, inbox preview count unchanged.",
+      "nodeRegistration": {
+        "nodeId": "desktop-node-lab-01",
+        "deviceId": "dev_0195b000-0000-7000-8000-000000000010",
+        "accountId": "acct-owner",
+        "exposedBotKeys": [
+          "hub-152-lab::meta-muse::acct-owner::muse-friend-b",
+          "hub-152-lab::grok::acct-owner::grok-friend-c"
+        ],
+        "heartbeatIntervalMs": 30000,
+        "heartbeatTimeoutMs": 90000
+      },
+      "expectedLease": {
+        "leaseId": "njl_0195b000-0000-7000-8000-000000000201",
+        "runId": "fcr_0195b000-0000-7000-8000-000000000501",
+        "collabThreadId": "cth_0195b000-0000-7000-8000-000000000301",
+        "collabScopeKey": "07825202caefb4cb66d9b9ac7da43fd01731e6ecbd034d6871ee692f474588ae",
+        "dedupKey": "7c6f13def07da0dcaa1272e5ac044eb26908bf72ffb7acb5ae28d5e4df69ba23",
+        "targetRoute": {
+          "hubId": "hub-152-lab",
+          "providerId": "meta-muse",
+          "accountId": "acct-owner",
+          "botId": "muse-friend-b"
+        },
+        "callerRoute": {
+          "hubId": "hub-152-lab",
+          "providerId": "dot",
+          "accountId": "acct-owner",
+          "botId": "dot-main-a"
+        },
+        "callerDisplayName": "DotMain",
+        "topicKey": "default",
+        "turnIndex": 1,
+        "isolatedSessionMode": "fresh_session",
+        "includesFullHistory": false,
+        "collabProviderSessionId": null,
+        "systemPrefix": "[CollabThread cth_0195b000-0000-7000-8000-000000000301 | topic=default | memoryVersion=0]",
+        "coreQuestion": "请给出移动端本地离线队列冲突收敛的 2 个备选方案。",
+        "authorizedExcerpts": [
+          "约束：绝不自动上传本地凭据或 Cookie。"
+        ],
+        "leaseExpiresAtMs": 1766801035000,
+        "timeoutMs": 60000
+      },
+      "forbiddenKeysInLease": [
+        "rawUserDmHistory",
+        "fullConversationHistory",
+        "apiKey",
+        "accessToken",
+        "refreshToken",
+        "cookie",
+        "cookies",
+        "osid",
+        "partitionPath",
+        "authorization"
+      ],
+      "nodeCompleteInput": {
+        "outcome": "completed",
+        "replyText": "方案 1：基于客户端单调 seq + 服务端幂等去重；方案 2：状态快照对账。",
+        "providerSessionId": "sess_muse_collab_isolated_01",
+        "acceptedAtMs": 1766801001200
+      },
+      "expectedOutcome": {
+        "httpStatus": 200,
+        "runState": "completed",
+        "cursorAdvanced": true,
+        "inboxPreviewDelta": 0,
+        "boundCollabProviderSessionId": "sess_muse_collab_isolated_01",
+        "wsBroadcastContainsProviderSessionId": false
+      }
+    },
+    "s3ThreeTurnSessionReuseAndDmIsolation": {
+      "scenarioId": "S3",
+      "description": "3 consecutive turns on the same (Dot -> Meta Muse, sourceConversationId, topic=default) reuse collabProviderSessionId while staying strictly isolated from user direct DM with the same Meta Muse bot.",
+      "collabThreadId": "cth_0195b000-0000-7000-8000-000000000301",
+      "collabScopeKey": "07825202caefb4cb66d9b9ac7da43fd01731e6ecbd034d6871ee692f474588ae",
+      "userDirectDm": {
+        "conversationId": "conv_0195b000-0000-7000-8000-000000000088",
+        "surface": "inbox",
+        "userDirectDmProviderSessionId": "sess_muse_user_direct_dm_99",
+        "privateSentinelText": "USER_DIRECT_DM_PRIVATE_SENTINEL_NEVER_LEAK"
+      },
+      "turns": [
+        {
+          "turnIndex": 1,
+          "dedupKey": "7c6f13def07da0dcaa1272e5ac044eb26908bf72ffb7acb5ae28d5e4df69ba23",
+          "claimedCollabProviderSessionId": null,
+          "nodeCreatedSessionId": "sess_muse_collab_isolated_01",
+          "expectedMemoryVersionBefore": 0,
+          "expectedMemoryVersionAfter": 1,
+          "expectedContextMode": "stateless_collab_rebuilt"
+        },
+        {
+          "turnIndex": 2,
+          "dedupKey": "9ec0d5edf8f10b0e48e930b3abbafb10ad39d49e016d24e22a3b0e4fb0d774c4",
+          "claimedCollabProviderSessionId": "sess_muse_collab_isolated_01",
+          "nodeReturnedSessionId": "sess_muse_collab_isolated_01",
+          "expectedMemoryVersionBefore": 1,
+          "expectedMemoryVersionAfter": 2,
+          "expectedContextMode": "stateful_collab_delta"
+        },
+        {
+          "turnIndex": 3,
+          "dedupKey": "f611632e36e73715b2be7a4dd7321b90816a67ed4ecaf215e31fdc232179d8fe",
+          "claimedCollabProviderSessionId": "sess_muse_collab_isolated_01",
+          "nodeReturnedSessionId": "sess_muse_collab_isolated_01",
+          "expectedMemoryVersionBefore": 2,
+          "expectedMemoryVersionAfter": 3,
+          "expectedContextMode": "stateful_collab_delta"
+        }
+      ],
+      "assertions": {
+        "allTurnsShareSingleCollabThreadId": true,
+        "turn2And3ReuseTurn1ProviderSessionId": true,
+        "collabSessionDiffersFromUserDirectDmSession": true,
+        "dmPrivateSentinelLeakedCount": 0,
+        "inboxPreviewDelta": 0
+      }
+    },
+    "s4NodeOfflineFailClosedAndExplicitRetry": {
+      "scenarioId": "S4",
+      "description": "Stale heartbeat (>90s) or offline desktop node fails closed with 503 EXECUTION_NODE_OFFLINE + nativeWebUrl; reconnect + explicit retry spawns new runId and succeeds.",
+      "offlineCheck": {
+        "targetProviderId": "meta-muse",
+        "nowMs": 1766802000000,
+        "lastHeartbeatAtMs": 1766801905000,
+        "heartbeatTimeoutMs": 90000,
+        "expectedHttpStatus": 503,
+        "expectedErrorCode": "EXECUTION_NODE_OFFLINE",
+        "expectedRunState": "node_offline",
+        "expectedNativeWebUrl": "https://muse.ai",
+        "expectedRetryable": true,
+        "expectedRecoveryAction": "wait_desktop_node",
+        "expectedCursorAdvanced": false,
+        "expectedInActiveRuns": false
+      },
+      "explicitRetryAfterReconnect": {
+        "nodeReconnectedAtMs": 1766802020000,
+        "sourceRunId": "fcr_0195b000-0000-7000-8000-000000000504",
+        "retryIdempotencyKey": "retry_idem_s4_after_node_online",
+        "expectedHttpStatus": 201,
+        "expectedSpawnsNewRunId": true,
+        "expectedRetryOfRunId": "fcr_0195b000-0000-7000-8000-000000000504",
+        "expectedSourceRunRemainsNodeOffline": true,
+        "expectedFinalStateAfterRelay": "completed"
+      }
+    },
+    "s5AcceptedAtMsFenceZeroResend": {
+      "scenarioId": "S5",
+      "description": "Once node reports acceptedAtMs in heartbeat, disconnect or Hub restart MUST converge run to failed with zero automatic resend and zero cursor advance.",
+      "runId": "fcr_0195b000-0000-7000-8000-000000000505",
+      "dedupKey": "a348f326d55def46c5f0a3254f5b0fc386c188c6849d1ee68971b451c0cac86e",
+      "acceptedAtMs": 1766803002500,
+      "cursorBefore": 2,
+      "subcases": [
+        {
+          "id": "s5a_node_disconnect_after_accept",
+          "event": "lease_expired_35000ms_after_accept",
+          "expectedRunState": "failed",
+          "expectedErrorCode": "NODE_DISCONNECTED_AFTER_ACCEPT",
+          "expectedRetryable": true,
+          "expectedUpstreamResendCount": 0,
+          "expectedCursorAfter": 2,
+          "expectedInActiveRuns": false,
+          "lateCompleteHttpStatus": 409,
+          "lateCompleteErrorCode": "RUN_ALREADY_TERMINAL"
+        },
+        {
+          "id": "s5b_hub_restart_after_accept",
+          "event": "rust_hub_process_restart",
+          "expectedRunState": "failed",
+          "expectedErrorCode": "HUB_RESTART_INTERRUPTED",
+          "expectedRetryable": true,
+          "expectedUpstreamCallsOnRestart": 0,
+          "expectedCursorAfter": 2,
+          "expectedInActiveRuns": false,
+          "postRestartSameDedupKeyReplay": {
+            "expectedDeduplicated": true,
+            "expectedUpstreamCalls": 0
+          }
+        }
+      ]
+    }
+  },
+  "s6ToS8CancelApprovalIsolationVectors": {
+    "s6ThreeStateHonestCancellation": {
+      "scenarioId": "S6",
+      "description": "Honest 3-state cancellation propagation across queued, server-interruptable, and local-abort-only closed platforms, with late reply rejected 409.",
+      "cases": [
+        {
+          "id": "s6a_queued_before_dispatch",
+          "providerId": "meta-muse",
+          "runStateAtCancel": "queued",
+          "acceptedAtMs": null,
+          "expectedRunState": "cancelled",
+          "expectedCancellationOutcome": "queued_cancelled",
+          "expectedUpstreamDispatchCount": 0,
+          "expectedCursorAdvanced": false
+        },
+        {
+          "id": "s6b_remote_interrupted_muse",
+          "providerId": "meta-muse",
+          "platformInterruptRpc": "chat.stop_turn",
+          "runStateAtCancel": "waiting_reply",
+          "acceptedAtMs": 1766804001000,
+          "expectedHeartbeatResponse": {
+            "cancelRequested": true,
+            "revoked": false
+          },
+          "expectedRunState": "cancelled",
+          "expectedCancellationOutcome": "remote_interrupted",
+          "expectedCursorAdvanced": false
+        },
+        {
+          "id": "s6b_remote_interrupted_grok",
+          "providerId": "grok",
+          "platformInterruptRpc": "InterruptGrokBotAgentRun",
+          "runStateAtCancel": "waiting_reply",
+          "acceptedAtMs": 1766804002000,
+          "expectedHeartbeatResponse": {
+            "cancelRequested": true,
+            "revoked": false
+          },
+          "expectedRunState": "cancelled",
+          "expectedCancellationOutcome": "remote_interrupted",
+          "expectedCursorAdvanced": false
+        },
+        {
+          "id": "s6c_local_wait_aborted_gemini_web_and_late_409",
+          "providerId": "gemini-web",
+          "platformInterruptRpc": null,
+          "runStateAtCancel": "waiting_reply",
+          "acceptedAtMs": 1766804003000,
+          "expectedRunState": "cancelled",
+          "expectedCancellationOutcome": "local_wait_aborted",
+          "expectedCursorAdvanced": false,
+          "lateCompleteAfterCancel": {
+            "outcome": "completed",
+            "replyText": "SYNTHETIC_LATE_REPLY_MUST_BE_REJECTED",
+            "expectedHttpStatus": 409,
+            "expectedErrorCode": "RUN_ALREADY_TERMINAL",
+            "expectedArchivedReplyCount": 0,
+            "expectedCursorAdvanced": false
+          }
+        }
+      ]
+    },
+    "s7PlatformApprovalPassthrough": {
+      "scenarioId": "S7",
+      "description": "In-flight platform approval (Meta Muse egress.approvals / Antigravity needs_approval) transitions FriendCollabRun via rhea-689-relay-delta/v1 without fabricating completion.",
+      "cases": [
+        {
+          "id": "s7a_muse_egress_approval_approved_resume",
+          "providerId": "meta-muse",
+          "fsmProfile": "rhea-689-relay-delta/v1",
+          "heartbeatInput": {
+            "phase": "waiting_platform_approval",
+            "acceptedAtMs": 1766805001000,
+            "platformApprovalRef": "muse_egress_appr_001",
+            "platformApprovalUrl": "https://muse.ai",
+            "progressLabel": "等待 Meta Muse 工具外发审批"
+          },
+          "expectedDuringApproval": {
+            "runState": "waiting_approval",
+            "inActiveRuns": true,
+            "waitingOn": "approval",
+            "fabricatedCompletion": false,
+            "bypassedPlatformApproval": false
+          },
+          "followUpAfterUserApprovesOnPlatform": {
+            "heartbeatPhase": "streaming",
+            "expectedResumedState": "waiting_reply",
+            "expectedFinalStateOnComplete": "completed"
+          }
+        },
+        {
+          "id": "s7b_muse_egress_approval_rejected",
+          "providerId": "meta-muse",
+          "fsmProfile": "rhea-689-relay-delta/v1",
+          "platformApprovalRef": "muse_egress_appr_002",
+          "platformDecision": "rejected",
+          "expectedFinalState": "cancelled",
+          "expectedInActiveRuns": false,
+          "expectedCursorAdvanced": false
+        },
+        {
+          "id": "s7c_antigravity_needs_approval_deeplink",
+          "providerId": "antigravity",
+          "fsmProfile": "rhea-689-relay-delta/v1",
+          "heartbeatInput": {
+            "phase": "waiting_platform_approval",
+            "acceptedAtMs": 1766805009000,
+            "platformApprovalRef": "ag_cascade_appr_001",
+            "platformApprovalUrl": "https://antigravity.google.com"
+          },
+          "expectedDuringApproval": {
+            "runState": "waiting_approval",
+            "inActiveRuns": true,
+            "waitingOn": "approval",
+            "nativeDeepLinkUrl": "https://antigravity.google.com",
+            "fabricatedCompletion": false
+          }
+        }
+      ]
+    },
+    "s8NoIsolatedSessionHardReject": {
+      "scenarioId": "S8",
+      "description": "Targets with isolatedDelegation=none MUST be hard-rejected with 403 TARGET_NO_ISOLATED_SESSION to avoid polluting user primary DM/Home Chat.",
+      "cases": [
+        {
+          "id": "s8_reject_orca",
+          "providerId": "orca",
+          "isolatedSessionMode": "none",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "TARGET_NO_ISOLATED_SESSION",
+          "expectedUiBadgeMode": "manual_bridge_or_deeplink",
+          "expectedNativeDeepLinkUrl": "https://orca.dev/docs/bots",
+          "expectedPrimaryThreadPolluted": false
+        },
+        {
+          "id": "s8_reject_today",
+          "providerId": "today",
+          "isolatedSessionMode": "none",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "TARGET_NO_ISOLATED_SESSION",
+          "expectedUiBadgeMode": "manual_bridge_or_deeplink",
+          "expectedNativeDeepLinkUrl": "https://today.ai",
+          "expectedPrimaryThreadPolluted": false
+        },
+        {
+          "id": "s8_reject_dot_calpico_default",
+          "providerId": "dot",
+          "sessionVariant": "calpico_default_room",
+          "isolatedSessionMode": "none",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "TARGET_NO_ISOLATED_SESSION",
+          "expectedUiBadgeMode": "manual_bridge_or_deeplink",
+          "expectedNativeDeepLinkUrl": "https://chatgpt.com/dots",
+          "expectedPrimaryThreadPolluted": false
+        },
+        {
+          "id": "s8_reject_cue_default_im_task",
+          "providerId": "cue",
+          "sessionVariant": "default_shared_im_task",
+          "isolatedSessionMode": "none",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "TARGET_NO_ISOLATED_SESSION",
+          "expectedUiBadgeMode": "manual_bridge_or_deeplink",
+          "expectedNativeDeepLinkUrl": "https://cue.im/",
+          "expectedPrimaryThreadPolluted": false
+        },
+        {
+          "id": "s8_reject_ds_bot_default_channel",
+          "providerId": "ds-bot",
+          "sessionVariant": "default_unisolated_channel",
+          "isolatedSessionMode": "none",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "TARGET_NO_ISOLATED_SESSION",
+          "expectedUiBadgeMode": "manual_bridge_or_deeplink",
+          "expectedNativeDeepLinkUrl": null,
+          "expectedPrimaryThreadPolluted": false
+        }
+      ]
+    }
+  },
+  "s9ToS12SecurityMcpRoutineVectors": {
+    "s9IsolationAndMidFlightRevocation": {
+      "scenarioId": "S9",
+      "description": "Cross-account/pair isolation denies requests; mid-flight revocation immediately transitions active run to revoked_cancelled and rejects late complete with 403 COLLAB_PERMISSION_REVOKED.",
+      "preDispatchDenials": [
+        {
+          "id": "s9a_isolated_account_denied",
+          "targetAccountMode": "isolated_account",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "ISOLATED_ACCOUNT_DENIED"
+        },
+        {
+          "id": "s9b_single_pair_isolated_denied",
+          "pairIsolationState": "isolated",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "FRIEND_RELATIONSHIP_ISOLATED"
+        },
+        {
+          "id": "s9c_node_account_mismatch_denied",
+          "nodeAccountId": "acct-other",
+          "targetAccountId": "acct-owner",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "NODE_LEASE_MISMATCH"
+        }
+      ],
+      "midFlightRevocationCases": [
+        {
+          "id": "s9d_switch_target_to_isolated_account_mid_run",
+          "revocationTrigger": "account_switched_to_isolated_account",
+          "runStateBeforeRevocation": "waiting_reply",
+          "expectedRunStateAfterRevocation": "revoked_cancelled",
+          "expectedRetryable": false,
+          "expectedThreadStatus": "closed_revoked",
+          "expectedHeartbeatResponse": {
+            "cancelRequested": true,
+            "revoked": true,
+            "cancelReason": "COLLAB_PERMISSION_REVOKED"
+          },
+          "lateCompleteExpectedHttpStatus": 403,
+          "lateCompleteExpectedErrorCode": "COLLAB_PERMISSION_REVOKED",
+          "expectedDirtyWrites": 0,
+          "expectedCursorAdvanced": false
+        },
+        {
+          "id": "s9e_revoke_node_device_mid_run",
+          "revocationTrigger": "desktop_node_device_revoked",
+          "runStateBeforeRevocation": "dispatching",
+          "expectedRunStateAfterRevocation": "revoked_cancelled",
+          "expectedRetryable": false,
+          "expectedThreadStatus": "closed_revoked",
+          "lateCompleteExpectedHttpStatus": 403,
+          "lateCompleteExpectedErrorCode": "COLLAB_PERMISSION_REVOKED",
+          "expectedDirtyWrites": 0,
+          "expectedCursorAdvanced": false
+        }
+      ]
+    },
+    "s10SecretRejectionAndCrossChannelCycleGuard": {
+      "scenarioId": "S10",
+      "description": "Synthetic secret patterns in outbound/inbound payloads are hard-rejected with 403 SECRET_REJECTED (zero plaintext in WS/audit); cross-channel A->B->A loops are hard-rejected with 403 DELEGATION_GUARD_BLOCKED.",
+      "syntheticSecretCases": [
+        {
+          "id": "s10a_outbound_synthetic_google_api_key",
+          "direction": "outbound_to_node_lease",
+          "syntheticPayload": "SYNTHETIC_TEST_ONLY key=AIzaSySYNTHETICTEST000001",
+          "expectedRule": "google-api-key",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "SECRET_REJECTED",
+          "expectedWsPlaintextLeaks": 0,
+          "expectedAuditPlaintextLeaks": 0
+        },
+        {
+          "id": "s10b_outbound_synthetic_webhook_secret",
+          "direction": "outbound_to_node_lease",
+          "syntheticPayload": "SYNTHETIC_TEST_ONLY secret=whsec_c3ludGhldGljX3dlYmhvb2tfc2VjcmV0",
+          "expectedRule": "standard-webhook-secret",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "SECRET_REJECTED",
+          "expectedWsPlaintextLeaks": 0,
+          "expectedAuditPlaintextLeaks": 0
+        },
+        {
+          "id": "s10c_inbound_synthetic_google_cookie",
+          "direction": "inbound_from_node_complete",
+          "syntheticPayload": "SYNTHETIC_TEST_ONLY __Secure-1PSID=synthetic_cookie_never_leak",
+          "expectedRule": "google-auth-cookie",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "SECRET_REJECTED",
+          "expectedWsPlaintextLeaks": 0,
+          "expectedAuditPlaintextLeaks": 0
+        },
+        {
+          "id": "s10d_inbound_synthetic_osid_and_partition",
+          "direction": "inbound_from_node_complete",
+          "syntheticPayload": "SYNTHETIC_TEST_ONLY OSID=synthetic_osid_never_leak partition=persist:gemini-web-synthetic-partition",
+          "expectedRule": "google-auth-cookie",
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "SECRET_REJECTED",
+          "expectedWsPlaintextLeaks": 0,
+          "expectedAuditPlaintextLeaks": 0
+        }
+      ],
+      "crossChannelCycleGuardCases": [
+        {
+          "id": "s10e_cycle_a_to_b_to_a_across_mcp_and_local_node",
+          "correlationId": "corr_0195b000-0000-7000-8000-000000009001",
+          "existingHops": [
+            {
+              "channel": "official_external_mcp",
+              "callerRouteKey": "hub-152-lab::dot::acct-owner::dot-main-a",
+              "targetRouteKey": "hub-152-lab::meta-muse::acct-owner::muse-friend-b",
+              "depth": 1
+            }
+          ],
+          "incomingHop": {
+            "channel": "local_node_relay",
+            "callerRouteKey": "hub-152-lab::meta-muse::acct-owner::muse-friend-b",
+            "targetRouteKey": "hub-152-lab::dot::acct-owner::dot-main-a",
+            "depth": 2
+          },
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "DELEGATION_GUARD_BLOCKED",
+          "expectedDenyCode": "cycle_detected"
+        },
+        {
+          "id": "s10f_self_delegation_forbidden",
+          "correlationId": "corr_0195b000-0000-7000-8000-000000009002",
+          "existingHops": [],
+          "incomingHop": {
+            "channel": "local_node_relay",
+            "callerRouteKey": "hub-152-lab::meta-muse::acct-owner::muse-friend-b",
+            "targetRouteKey": "hub-152-lab::meta-muse::acct-owner::muse-friend-b",
+            "depth": 1
+          },
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "DELEGATION_GUARD_BLOCKED",
+          "expectedDenyCode": "self_delegation_forbidden"
+        },
+        {
+          "id": "s10g_max_depth_exceeded",
+          "correlationId": "corr_0195b000-0000-7000-8000-000000009003",
+          "maxDepthCap": 3,
+          "requestedDepth": 4,
+          "expectedHttpStatus": 403,
+          "expectedErrorCode": "DELEGATION_GUARD_BLOCKED",
+          "expectedDenyCode": "max_depth_exceeded"
+        }
+      ]
+    },
+    "s11RustExternalMcpParallelBatch": {
+      "scenarioId": "S11",
+      "description": "Synthetic Dot MCP Client calls Rust Hub botark.friends.discover + botark.friends.delegate_parallel targeting T1 gemini (hub_cloud_direct) + T4 meta-muse (local_node_relay) in parallel under one batchId.",
+      "mcpAuth": {
+        "scheme": "oauth_bearer",
+        "endpoint": "http://127.0.0.1/mcp/friends",
+        "tools": [
+          "botark.friends.discover",
+          "botark.friends.delegate_parallel",
+          "botark.friends.get_status",
+          "botark.friends.cancel"
+        ]
+      },
+      "parallelRequest": {
+        "sourceConversationId": "conv_0195b000-0000-7000-8000-000000000002",
+        "callerRoute": {
+          "hubId": "hub-152-lab",
+          "providerId": "dot",
+          "accountId": "acct-owner",
+          "botId": "dot-main-a"
+        },
+        "targets": [
+          {
+            "targetRoute": {
+              "hubId": "hub-152-lab",
+              "providerId": "gemini",
+              "accountId": "acct-owner",
+              "botId": "gemini-api-e"
+            },
+            "expectedTransportChannel": "hub_cloud_direct"
+          },
+          {
+            "targetRoute": {
+              "hubId": "hub-152-lab",
+              "providerId": "meta-muse",
+              "accountId": "acct-owner",
+              "botId": "muse-friend-b"
+            },
+            "expectedTransportChannel": "local_node_relay"
+          }
+        ]
+      },
+      "expectedBatchSemantics": {
+        "sharedBatchId": true,
+        "distinctFriendCollabRunIds": 2,
+        "reusesRhea680StateMachine": true,
+        "maxParallelConcurrencyCap": 4,
+        "partialSuccessWhenLocalNodeOffline": {
+          "geminiT1State": "completed",
+          "metaMuseState": "node_offline",
+          "metaMuseErrorCode": "EXECUTION_NODE_OFFLINE"
+        }
+      }
+    },
+    "s12GrokRoutineWebhookAsyncCallback": {
+      "scenarioId": "S12",
+      "description": "Synthetic loopback Grok Routine Webhook 202 keeps FriendCollabRun in waiting_reply (never fabricates completion); signed botark_grok_routine_callback completes it; late callback after cancel/timeout returns 409.",
+      "callbackToolName": "botark_grok_routine_callback",
+      "allowLiveExternalRequestsDefault": false,
+      "loopbackOnlyCallbackEnforced": true,
+      "nonLoopbackCallbackExpectedHttpStatus": 403,
+      "nonLoopbackCallbackExpectedErrorCode": "TLS_REQUIRED",
+      "fiveTupleBindingFields": [
+        "requestId",
+        "tenantId",
+        "accountId",
+        "targetRoutineId",
+        "correlationId"
+      ],
+      "webhookAcceptedStep": {
+        "syntheticWebhookHttpStatus": 202,
+        "expectedRunStateAfterWebhook": "waiting_reply",
+        "expectedAwaitingMcpCallback": true,
+        "expectedFabricatedCompletion": false,
+        "expectedCursorAdvanced": false
+      },
+      "signedCallbackCompletedStep": {
+        "signatureHeaders": [
+          "webhook-id",
+          "webhook-timestamp",
+          "webhook-signature"
+        ],
+        "replayWindowSec": 300,
+        "callbackOutcome": "completed",
+        "expectedHttpStatus": 200,
+        "expectedRunState": "completed",
+        "expectedCursorAdvanced": true
+      },
+      "lateCallbackAfterCancelOrTimeoutStep": {
+        "cancelCancellationOutcome": "local_wait_aborted",
+        "runStateBeforeLateCallback": "cancelled",
+        "lateCallbackOutcome": "completed",
+        "expectedHttpStatus": 409,
+        "expectedErrorCode": "RUN_ALREADY_TERMINAL",
+        "expectedOverwroteTerminalState": false,
+        "expectedCursorAdvanced": false
+      }
+    }
+  },
+  "l1ToL8LiveAuthorizationManifest": {
+    "description": "Live user-authorized verification manifest. Automated CI and synthetic test suites MUST skip execution of L1-L8 and MUST NEVER fabricate live verification results.",
+    "globalInvariant": {
+      "executionMode": "live_user_authorized_only",
+      "automatedSuiteMustSkip": true,
+      "neverFabricateLiveResult": true,
+      "defaultVerificationStatusBeforeLive": "pending_live_authorization"
+    },
+    "cases": [
+      {
+        "id": "L1",
+        "title": "Dot 文本端官方 Custom MCP 接入实测",
+        "providerIds": [
+          "dot"
+        ],
+        "executionMode": "live_user_authorized_only",
+        "automatedSuiteMustSkip": true,
+        "neverFabricateLiveResult": true,
+        "defaultVerificationStatusBeforeLive": "pending_live_authorization",
+        "requiredUserAuthorization": "用户本人 ChatGPT/Dot 支持 Custom MCP 的账号计划与受权 HTTPS 端点",
+        "acceptanceCriteria": [
+          "Dot 文本对话可发现并调用 Rust Hub botark.friends.discover 与 delegate_parallel",
+          "单次触发遵守 maxAutoHopsPerTrigger=1，不引发自调用循环"
+        ],
+        "honestDegradationPolicy": "未获账号计划支持或端点未授权时保持 pending_live_authorization，引导在 BotArk UI 触发编排"
+      },
+      {
+        "id": "L2",
+        "title": "Dot 官方实时语音模式动态 MCP 边界实测",
+        "providerIds": [
+          "dot"
+        ],
+        "executionMode": "live_user_authorized_only",
+        "automatedSuiteMustSkip": true,
+        "neverFabricateLiveResult": true,
+        "defaultVerificationStatusBeforeLive": "pending_live_authorization",
+        "requiredUserAuthorization": "用户本人手机/桌面官方 App 实时语音会话实测",
+        "acceptanceCriteria": [
+          "实测实时语音是否放行只读 discover 及写/异步 delegate",
+          "记录官方策略边界，不以文本模式结果推断实时语音能力"
+        ],
+        "honestDegradationPolicy": "若实时语音受限，UI 固化“语音转文字 / 审批卡确认”诚实降级引导"
+      },
+      {
+        "id": "L3",
+        "title": "Dot Codex App-Server thread/start 隔离会话实测",
+        "providerIds": [
+          "dot"
+        ],
+        "executionMode": "live_user_authorized_only",
+        "automatedSuiteMustSkip": true,
+        "neverFabricateLiveResult": true,
+        "defaultVerificationStatusBeforeLive": "pending_live_authorization",
+        "requiredUserAuthorization": "用户显式授权的 macOS 空白测试 Codex 线程",
+        "specialGuards": [
+          "CODEX_PLATFORM_INFERENCE_GUARD"
+        ],
+        "acceptanceCriteria": [
+          "验证 thread/start 独立线程可承接后台咨询且零污染 Calpico 主房间",
+          "严禁以 Windows/WSL 行为推断 macOS App 行为"
+        ],
+        "honestDegradationPolicy": "未完成实测或用户未显式开启策略前，dot 作为目标默认维持 403 TARGET_NO_ISOLATED_SESSION"
+      },
+      {
+        "id": "L4",
+        "title": "Meta Muse 桌面节点实号咨询、真中断与 egress.approvals 穿透实测",
+        "providerIds": [
+          "meta-muse"
+        ],
+        "executionMode": "live_user_authorized_only",
+        "automatedSuiteMustSkip": true,
+        "neverFabricateLiveResult": true,
+        "defaultVerificationStatusBeforeLive": "pending_live_authorization",
+        "requiredUserAuthorization": "用户桌面端已登录 Meta Muse Electron 分区并开启 Local Execution Node",
+        "acceptanceCriteria": [
+          "session.start + chat.stream 独立会话咨询不污染主对话",
+          "chat.stop_turn 真中断返回 remote_interrupted",
+          "命中 egress.approvals 正确转 waiting_approval，退出桌面后立即 503 EXECUTION_NODE_OFFLINE"
+        ],
+        "honestDegradationPolicy": "桌面节点离线或未登录时展示 requires_local_node_online + https://muse.ai；shared_agents Msg3 未抓包前禁标可用"
+      },
+      {
+        "id": "L5",
+        "title": "Grok 桌面节点 StartFreshGrokBotConversation 实号隔离与真中断实测",
+        "providerIds": [
+          "grok"
+        ],
+        "executionMode": "live_user_authorized_only",
+        "automatedSuiteMustSkip": true,
+        "neverFabricateLiveResult": true,
+        "defaultVerificationStatusBeforeLive": "pending_live_authorization",
+        "requiredUserAuthorization": "用户桌面端已登录 Grok PKCE 会话并开启 Local Execution Node",
+        "acceptanceCriteria": [
+          "StartFreshGrokBotConversation 独立会话零污染主对话",
+          "InterruptGrokBotAgentRun 真中断返回 remote_interrupted",
+          "多轮续接 receiptSessionId 稳定复用"
+        ],
+        "honestDegradationPolicy": "离线返 503 EXECUTION_NODE_OFFLINE + https://x.ai/bot；未获官方服务端 OAuth 前严禁入 Hub Vault"
+      },
+      {
+        "id": "L6",
+        "title": "Grok 官方 Custom MCP 与 Routine Triggers 线上实测",
+        "providerIds": [
+          "grok"
+        ],
+        "executionMode": "live_user_authorized_only",
+        "automatedSuiteMustSkip": true,
+        "neverFabricateLiveResult": true,
+        "defaultVerificationStatusBeforeLive": "pending_live_authorization",
+        "requiredUserAuthorization": "用户显式开启真实 Grok Custom MCP / Routine Webhook 授权",
+        "acceptanceCriteria": [
+          "实测 GetGrokBotAgentCustomMcp 客户端回调",
+          "实测官方 Routine Webhook 202 + Standard Webhooks HMAC 签名回传"
+        ],
+        "honestDegradationPolicy": "未获官方支持或账号计划不可用时维持 pending_live_authorization 与 allow_live_external_requests=false"
+      },
+      {
+        "id": "L7",
+        "title": "Gemini Web 桌面节点实号 batchexecute 与隔离实测",
+        "providerIds": [
+          "gemini-web"
+        ],
+        "executionMode": "live_user_authorized_only",
+        "automatedSuiteMustSkip": true,
+        "neverFabricateLiveResult": true,
+        "defaultVerificationStatusBeforeLive": "pending_live_authorization",
+        "requiredUserAuthorization": "用户桌面端 Google 网页分区合法登录并开启 Local Execution Node",
+        "acceptanceCriteria": [
+          "实测现网 batchexecute RPC ID 与 sessionId=undefined 新会话隔离",
+          "Cookie 过期返回清晰 PROVIDER_AUTH_EXPIRED，取消诚实返回 local_wait_aborted",
+          "严禁静默切至 gemini T1 API Key"
+        ],
+        "honestDegradationPolicy": "Cookie 失效或节点离线时诚实降级并引导 https://gemini.google.com/app"
+      },
+      {
+        "id": "L8",
+        "title": "Hark 与 Antigravity 桌面节点实号隔离与审批降级实测",
+        "providerIds": [
+          "hark",
+          "antigravity"
+        ],
+        "executionMode": "live_user_authorized_only",
+        "automatedSuiteMustSkip": true,
+        "neverFabricateLiveResult": true,
+        "defaultVerificationStatusBeforeLive": "pending_live_authorization",
+        "requiredUserAuthorization": "用户按需授权桌面端 Hark / Antigravity 浏览器分区登录",
+        "acceptanceCriteria": [
+          "Hark 纯助手帧（无 [TOOL]）createConversation 隔离与 pause-agent 真中断",
+          "Antigravity StartCascade 隔离、CancelCascade 真中断与 needs_approval 暂停跳转 https://antigravity.google.com"
+        ],
+        "honestDegradationPolicy": "节点离线返 requires_local_node_online + 各自官方深链；严禁代理 Hark /secrets/reveal"
+      }
+    ]
+  }
+}

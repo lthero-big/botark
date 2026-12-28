@@ -67,11 +67,21 @@ if (releaseTasksRequested && !hasUploadKeystore) {
     )
 }
 
+val repository = packageJsonFile.parentFile
+val gitSha = if (repository.resolve(".git").exists()) {
+    providers.exec {
+        workingDir(repository)
+        commandLine("git", "rev-parse", "--short", "HEAD")
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim().ifEmpty { "unknown" }
+} else "unknown"
+
 android {
     namespace = "com.qybaihe.botark"
     compileSdk = 35
 
     defaultConfig {
+        manifestPlaceholders["messageLinkHost"] = providers.gradleProperty("botarkMessageLinkHost").orElse("bots.lthero.com").get()
         applicationId = "com.qybaihe.botark"
         val legacy = providers.gradleProperty("allowInsecureLegacyLan").orNull == "I_ACCEPT_PLAINTEXT_RISK"
         manifestPlaceholders["legacyLan"] = legacy
@@ -81,6 +91,7 @@ android {
         targetSdk = 35
         versionCode = packageVersionCode
         versionName = packageVersionName
+        buildConfigField("String", "GIT_SHA", "\"$gitSha\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -163,22 +174,14 @@ dependencies {
     // Encrypted Local Keystore Vault
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
-    // Native CameraX + ZXing QR Code Scanner (100% offline, zero Google Play Services dependency!)
-    implementation("androidx.camera:camera-core:1.4.2")
-    implementation("androidx.camera:camera-camera2:1.4.2")
-    implementation("androidx.camera:camera-lifecycle:1.4.2")
-    implementation("androidx.camera:camera-view:1.4.2")
-    implementation("com.google.zxing:core:3.5.3")
+    // Chrome Custom Tabs for optional PKCE OAuth
+    implementation("androidx.browser:browser:1.8.0")
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
 
 tasks.withType<Test>().configureEach {
-    val fixture = providers.environmentVariable("BOTARK_HUB_FIXTURE")
-        .orElse(rootProject.file("../../src/main/hubPrototype").absolutePath)
-    val hub = file(fixture.get())
-    inputs.dir(hub)
     inputs.file("src/test/loopback.mjs")
-    environment("BOTARK_HUB_FIXTURE", hub.absolutePath)
+    inputs.file(rootProject.file("../../tests/rust-hub-compat/lib/rfc6455Client.mjs"))
 }

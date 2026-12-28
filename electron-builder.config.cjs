@@ -58,6 +58,13 @@ module.exports = {
       : [])
   ],
   asar: true,
+  // Runs after PublishManager writes app-update.yml:
+  // - writes update-policy.json on isolated trial builds (all platforms)
+  // - performs bottom-up ad-hoc codesigning on macOS when no Developer ID cert is configured
+  afterPack: async (context) => {
+    const { runAfterPack } = await import('./scripts/mac-adhoc-sign.mjs')
+    return runAfterPack(context)
+  },
   protocols: [
     {
       name: 'Cue Desktop OAuth Callback',
@@ -76,7 +83,9 @@ module.exports = {
       // zip is what electron-updater reads on macOS (latest-mac.yml).
       { target: 'zip', arch: macArchs }
     ],
-    // null = skip signing entirely (unsigned build, as before).
+    // When formal Developer ID credentials are absent, skip electron-builder's certificate
+    // signer and let `afterPack` (`scripts/mac-adhoc-sign.mjs`) perform bottom-up ad-hoc signing
+    // across all nested Mach-O binaries, frameworks, Helper apps, and the outer bundle.
     identity: macSigned ? undefined : null,
     hardenedRuntime: macSigned,
     gatekeeperAssess: false,
@@ -127,7 +136,7 @@ module.exports = {
   publish: [
     {
       provider: 'github',
-      owner: 'qybaihe',
+      owner: 'lthero-big',
       repo: 'botark',
       // CI creates the draft first and every platform job uploads into it,
       // then one final step publishes. No job ever creates the release, so

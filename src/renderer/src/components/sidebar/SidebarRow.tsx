@@ -1,4 +1,4 @@
-import { useEffect, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react'
+import { useEffect, useRef, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react'
 import { MoreHorizontal } from 'lucide-react'
 import { Menu, MenuContent, MenuTrigger } from '@/components/ui/Menu'
 import { cn } from '@/lib/cn'
@@ -27,6 +27,10 @@ interface SidebarRowProps {
   unread?: number
   avatar: ReactNode
   onClick: () => void
+  /** Optional testid on the primary clickable row button. */
+  rowTestId?: string
+  /** Optional F2 keyboard rename handler matching desktop semantics. */
+  onRenameShortcut?: () => void
   /** Tooltip/title on the row button (used by the compact rail). */
   titleAttr?: string
   rowRef?: RefObject<HTMLButtonElement | null>
@@ -60,6 +64,8 @@ export function SidebarRow({
   unread = 0,
   avatar,
   onClick,
+  rowTestId,
+  onRenameShortcut,
   titleAttr,
   rowRef,
   rootRef,
@@ -69,6 +75,19 @@ export function SidebarRow({
 }: SidebarRowProps) {
   const isPinnedTile = layout === 'pinned'
   const isCollapsedRail = layout === 'collapsed'
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null)
+  const longPressTriggeredRef = useRef(false)
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      clearTimeout(longPressTimerRef.current)
+      longPressTimerRef.current = null
+    }
+    longPressOriginRef.current = null
+  }
+
+  useEffect(() => () => clearLongPress(), [])
 
   // Keep the native WebContentsView detached for the whole menu → inline rename
   // handoff. If the view re-attaches while the input is open, Electron moves
@@ -182,11 +201,35 @@ export function SidebarRow({
     <div
       ref={rootRef}
       className={cn('group relative', fresh && 'animate-step-in')}
-      onPointerMove={onPointerMove}
-      onPointerLeave={onPointerLeave}
+      onPointerDown={(event) => {
+        if (event.pointerType !== 'touch' || renaming || isCollapsedRail || !menuContent) return
+        clearLongPress()
+        longPressTriggeredRef.current = false
+        longPressOriginRef.current = { x: event.clientX, y: event.clientY }
+        longPressTimerRef.current = setTimeout(() => {
+          longPressTimerRef.current = null
+          longPressTriggeredRef.current = true
+          onMenuOpenChange?.(true)
+        }, 450)
+      }}
+      onPointerMove={(event) => {
+        if (longPressOriginRef.current && longPressTimerRef.current !== null) {
+          const dx = Math.abs(event.clientX - longPressOriginRef.current.x)
+          const dy = Math.abs(event.clientY - longPressOriginRef.current.y)
+          if (dx > 10 || dy > 10) clearLongPress()
+        }
+        onPointerMove?.(event)
+      }}
+      onPointerUp={clearLongPress}
+      onPointerCancel={clearLongPress}
+      onPointerLeave={() => {
+        clearLongPress()
+        onPointerLeave?.()
+      }}
       onContextMenu={(event) => {
-        if (renaming || isCollapsedRail) return
+        if (renaming || isCollapsedRail || !menuContent) return
         event.preventDefault()
+        event.stopPropagation()
         onMenuOpenChange?.(true)
       }}
     >
@@ -197,8 +240,27 @@ export function SidebarRow({
           ref={rowRef}
           type="button"
           data-bot-row
+          data-testid={rowTestId}
           title={titleAttr}
-          onClick={onClick}
+          onClick={() => {
+            if (longPressTriggeredRef.current) {
+              longPressTriggeredRef.current = false
+              return
+            }
+            onClick()
+          }}
+          onKeyDown={(event) => {
+            if (isCollapsedRail || renaming) return
+            if (event.key === 'F2' && onRenameShortcut) {
+              event.preventDefault()
+              onRenameShortcut()
+              return
+            }
+            if ((event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) && menuContent) {
+              event.preventDefault()
+              onMenuOpenChange?.(true)
+            }
+          }}
           aria-current={selected ? 'page' : undefined}
           className={cn(rowClass, 'focus-visible:outline-offset-[-2px]')}
         >

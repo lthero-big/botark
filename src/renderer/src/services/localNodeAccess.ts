@@ -1,0 +1,205 @@
+import type { DesktopExecutionNodeBridge, LocalExecutionBinding } from '@shared/desktopServerBridge'
+import { supportsLocalAutoCollabRelay, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
+import { formatBotRouteKey, type HubBotDirectoryItem, type HubPlatformId } from '@shared/hub/types'
+import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
+import type { Bot, BotAccount } from '@/types'
+import { registerLocalBots, patchLocalBot, tombstoneLocalBot, type HubAuthParams } from './hubClient'
+
+export interface LocalGrant {
+  localAccountId: string
+  botId: string
+  displayName: string
+  providerId: HubPlatformId
+  selectedAgentId?: string
+  groupId?: string
+  connectorState: NonNullable<HubBotDirectoryItem['connectorState']>
+}
+
+export function localGrant(bot: Bot, account?: BotAccount): LocalGrant {
+  const state = account && account.platformId === bot.platformId ? resolveLocalAccountStatus(account) : undefined
+  return {
+    localAccountId: bot.activeAccountId,
+    botId: bot.id,
+    displayName: bot.name,
+    providerId: bot.platformId,
+    ...(bot.selectedAgentId ? { selectedAgentId: bot.selectedAgentId } : {}),
+    ...(bot.groupId ? { groupId: bot.groupId } : {}),
+    connectorState: state?.isReady ? 'ready' : state?.authExpired ? 'auth_expired' :
+      state?.gatewayState === 'error' ? 'error' : state?.gatewayState === 'awaiting_auth' ? 'login_required' : 'unknown'
+  }
+}
+
+async function opaqueId(parts: string[]) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(parts)))
+  return 'desktop-' + Array.from(new Uint8Array(bytes).slice(0, 16), n => n.toString(16).padStart(2, '0')).join('')
+}
+
+export async function localRoutes(hubId: string, accountId: string, deviceId: string, grants: LocalGrant[]) {
+  const nodeId = await opaqueId([hubId, accountId, deviceId])
+  const routes = await Promise.all(grants.map(async grant => {
+    const botId = await opaqueId([nodeId, grant.localAccountId, grant.botId])
+    const routeKey = formatBotRouteKey({ hubId, accountId, botId, providerId: grant.providerId })
+    return { grant, routeKey, botId }
+  }))
+  return { nodeId, routes }
+}
+
+export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: HubAuthParams,
+  hubId: string, accountId: string, deviceId: string, grants: LocalGrant[], active: () => boolean,
+  mode:
+    | { publish: true; workspaceId?: string }
+    | { publish: false; directory: readonly HubBotDirectoryItem[]; syncMetadata?: boolean }) {
+  const { nodeId, routes } = await localRoutes(hubId, accountId, deviceId, grants)
+  const current = await bridge.getStatus()
+  const same = current.nodeId === nodeId && current.hubId === hubId && current.accountId === accountId
+  const config = { hubId, accountId, nodeId, displayName: 'BotArk Desktop' }
+  const check = () => { if (!active()) throw new Error('Scope changed') }
+  check()
+  let entries: readonly HubBotDirectoryItem[]
+  if (mode.publish) {
+    const visibilityScope = mode.workspaceId ? 'shared_workspace' : 'owner_only'
+    const result = await registerLocalBots(auth, routes.map(({ grant, botId }) => ({
+      botId,
+      displayName: grant.displayName,
+      providerId: grant.providerId,
+      executionNodeId: nodeId,
+      locality: 'desktop_local_node',
+      visibilityScope,
+      workspaceId: mode.workspaceId,
+      ...(grant.groupId ? { groupId: grant.groupId } : {}),
+      connectorState: grant.connectorState,
+      enabled: true,
+      acceptsDelegation: supportsLocalAutoCollabRelay(grant.providerId),
+      capabilities: ['text']
+    })))
+    entries = result.bots
+    if (result.failedCount || !routes.every(r => entries.some(b => b.routeKey === r.routeKey &&
+        b.executionNodeId === nodeId && b.locality === 'desktop_local_node' && b.visibilityScope === visibilityScope &&
+        (b.workspaceId ?? undefined) === mode.workspaceId))) throw new Error('Registration mismatch')
+  } else {
+    if (same && current.offlineReason === 'user_offline') return
+    entries = mode.directory.filter(b => b.enabled && b.locality === 'desktop_local_node' &&
+      b.route.accountId === accountId && b.executionNodeId === nodeId)
+  }
+
+  // Reconciliation can only update state/metadata on existing routes. Never recreate revoked entries
+  // and NEVER run startup diff-based batch deletion (`RHEA-768 P1-3`).
+  const catalog = new Set(mode.publish && same ? current.catalogBotKeys ?? current.exposedBotKeys : [])
+  const exposed = new Set(mode.publish && same ? current.exposedBotKeys : [])
+  const directDm = new Set(mode.publish && same ? (current.directDmBotKeys ?? []) : [])
+  const localBindings: LocalExecutionBinding[] = []
+  let changed = false
+  for (const { routeKey, grant } of routes) {
+    const bot = entries.find(b => b.routeKey === routeKey)
+    if (!bot) continue
+    catalog.add(routeKey)
+    if (!mode.publish) {
+      const patch: Parameters<typeof patchLocalBot>[2] = {}
+      if (bot.connectorState !== grant.connectorState) {
+        patch.connectorState = grant.connectorState
+      }
+      if (mode.syncMetadata) {
+        if (grant.displayName && bot.displayName !== grant.displayName) {
+          patch.displayName = grant.displayName
+        }
+        if (grant.groupId !== undefined && (bot.groupId ?? undefined) !== grant.groupId) {
+          patch.groupId = grant.groupId
+        }
+      }
+      if (Object.keys(patch).length > 0) {
+        if (typeof bot.configVersion === 'number') {
+          patch.expectedConfigVersion = bot.configVersion
+        }
+        check()
+        try {
+          await patchLocalBot(auth, routeKey, patch)
+        } catch (error) {
+          const isVersionConflict =
+            Boolean(error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'CONFIG_VERSION_CONFLICT') ||
+            Boolean(error && typeof error === 'object' && 'status' in error && (error as { status?: unknown }).status === 409)
+          if (isVersionConflict) {
+            changed = true
+            continue
+          }
+          if (same && (current.exposedBotKeys.includes(routeKey) || current.directDmBotKeys?.includes(routeKey)) &&
+              grant.connectorState !== 'ready' && active()) {
+            await pruneLocalNode(bridge, hubId, accountId, key => key === routeKey)
+          }
+          throw error
+        }
+        changed = true
+      }
+    }
+    exposed.delete(routeKey)
+    directDm.delete(routeKey)
+    const allowAutoCollab =
+      supportsLocalAutoCollabRelay(grant.providerId) &&
+      grant.connectorState === 'ready' &&
+      bot.executionCapability === 'remote_isolated_relay'
+    const allowDirectDm =
+      supportsLocalDirectDmRelay(grant.providerId) &&
+      grant.connectorState === 'ready' &&
+      (bot.directDmCapability === 'remote_isolated_relay' ||
+        (grant.providerId === 'gemini-web' && bot.executionCapability === 'remote_isolated_relay'))
+    if (allowAutoCollab) exposed.add(routeKey)
+    if (allowDirectDm) directDm.add(routeKey)
+    if (allowAutoCollab || allowDirectDm) {
+      localBindings.push({
+        routeKey,
+        localAccountId: grant.localAccountId,
+        ...(grant.selectedAgentId ? { selectedAgentId: grant.selectedAgentId } : {})
+      })
+    }
+  }
+  if (!catalog.size && (!same || !current.enabled)) return
+  const matches = (keys: readonly string[], set: Set<string>) => keys.length === set.size && keys.every(k => set.has(k))
+  if (!mode.publish && !changed && same && current.status === 'online' &&
+      matches(current.catalogBotKeys ?? [], catalog) &&
+      matches(current.exposedBotKeys, exposed) &&
+      matches(current.directDmBotKeys ?? [], directDm)) return
+  check()
+  const result = await bridge.configure({
+    ...config,
+    catalogBotKeys: [...catalog],
+    exposedBotKeys: [...exposed],
+    directDmBotKeys: [...directDm],
+    localBindings,
+    enabled: catalog.size > 0
+  })
+  if (catalog.size && (result.status !== 'online' || ((exposed.size || directDm.size) && !result.relayActive))) {
+    throw new Error('Node offline')
+  }
+  return true
+}
+
+/** Explicit single-entry tombstone on user delete / sub-account switch (`RHEA-768 P1-3`). */
+export async function tombstoneLocalRoute(
+  bridge: DesktopExecutionNodeBridge,
+  auth: HubAuthParams,
+  hubId: string,
+  accountId: string,
+  routeKey: string
+) {
+  const node = await bridge.getStatus()
+  if (node.hubId !== hubId || node.accountId !== accountId || !node.nodeId) {
+    throw new Error('Execution node identity unavailable for tombstone')
+  }
+  await tombstoneLocalBot(auth, routeKey, node.nodeId)
+  await pruneLocalNode(bridge, hubId, accountId, (k) => k === routeKey)
+}
+
+export async function pruneLocalNode(bridge: DesktopExecutionNodeBridge, hubId: string, accountId: string, remove: (key: string) => boolean) {
+  const node = await bridge.getStatus()
+  if (node.hubId !== hubId || node.accountId !== accountId) return
+  const catalog = node.catalogBotKeys ?? node.exposedBotKeys
+  const catalogBotKeys = catalog.filter(k => !remove(k))
+  if (catalogBotKeys.length === catalog.length) return
+  await bridge.configure({
+    hubId,
+    accountId,
+    catalogBotKeys,
+    exposedBotKeys: node.exposedBotKeys.filter(k => !remove(k)),
+    directDmBotKeys: (node.directDmBotKeys ?? []).filter(k => !remove(k)),
+    enabled: node.status === 'online' && catalogBotKeys.length > 0
+  })
+}

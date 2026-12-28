@@ -1232,7 +1232,7 @@ export function DispatchMcpSettingsPanel() {
               {copied === 'instruction' ? tr('Copied') : tr('Copy')}
             </Button>
           </div>
-          <p className="mt-1.5 font-mono text-[12px] leading-relaxed text-ink-secondary">{DISPATCH_DOT_INSTRUCTION}</p>
+          <p className="mt-1.5 min-w-0 max-w-full break-words font-mono text-[12px] leading-relaxed text-ink-secondary">{DISPATCH_DOT_INSTRUCTION}</p>
         </div>
       </section>
     </div>

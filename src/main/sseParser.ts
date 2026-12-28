@@ -9,7 +9,11 @@ export interface ParsedSseFrame {
  */
 export class SseParser {
   private static readonly MAX_FRAME_LENGTH = 16 * 1024 * 1024
-  constructor(private readonly oversizedFrame: () => Error = () => new Error('SSE frame too large')) {}
+  private readonly oversizedFrame: () => Error
+
+  constructor(oversizedFrame: () => Error = () => new Error('SSE frame too large')) {
+    this.oversizedFrame = oversizedFrame
+  }
 
   private buffer = ''
   private currentEvent = ''

@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# Encrypted 5-file snapshot restore & integrity verification for BotArk 152 Isolated Rust Hub Lab (RHEA-630).
+# Usage:
+#   restore.sh <archive.tar.gz> <target-data-dir> [--env-file <path>] [--hub-id <hubId>]
+# Hard guard: NEVER writes to `/srv/botark-hub-lab/**` (live TS lab is 100% read-only / untouched).
+set -euo pipefail
+umask 0077
+
+if [[ $# -lt 2 ]]; then
+  echo "Usage: $0 <archive.tar.gz> <target-data-dir> [--env-file <path>] [--hub-id <hubId>]" >&2
+  exit 2
+fi
+
+ARCHIVE="$1"
+TARGET_DIR="$2"
+shift 2
+
+ENV_FILE=""
+HUB_ID_ARG=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --env-file)
+      ENV_FILE="${2:-}"
+      shift 2
+      ;;
+    --hub-id)
+      HUB_ID_ARG="${2:-}"
+      shift 2
+      ;;
+    *)
+      echo "[rust-restore] Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+REAL_TARGET="$(realpath -m "$TARGET_DIR")"
+case "$REAL_TARGET" in
+  /srv/botark-hub-lab|/srv/botark-hub-lab/*)
+    echo "[rust-restore] FATAL: refusing to write into live TS lab directory: $REAL_TARGET" >&2
+    exit 1
+    ;;
+esac
+
+if [[ ! -f "$ARCHIVE" ]]; then
+  echo "[rust-restore] ERROR: archive not found: $ARCHIVE" >&2
+  exit 1
+fi
+
+CHECKSUM="${ARCHIVE}.sha256"
+if [[ -f "$CHECKSUM" ]]; then
+  (cd "$(dirname "$ARCHIVE")" && sha256sum -c "$(basename "$CHECKSUM")" >/dev/null)
+  echo "[rust-restore] SHA-256 checksum verified"
+fi
+
+# Strictly reject path traversal or unexpected entries inside the archive.
+while IFS= read -r entry; do
+  clean="${entry#./}"
+  [[ -z "$clean" || "$clean" == "." ]] && continue
+  case "$clean" in
+    event-log.json|content-slots.json|security-state.json|users-state.json|connectors-vault.json|attachments|attachments/) ;;
+    *)
+      if [[ ! "$clean" =~ ^attachments/att_[a-f0-9]{16,32}\.bin\.enc$ ]]; then
+        echo "[rust-restore] FATAL: unexpected archive entry rejected: $entry" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done < <(tar -tzf "$ARCHIVE")
+
+mkdir -p "$TARGET_DIR"
+chmod 0700 "$TARGET_DIR"
+
+tar -xzf "$ARCHIVE" -C "$TARGET_DIR" --no-same-owner
+
+RESTORED_COUNT=0
+for fname in event-log.json content-slots.json security-state.json users-state.json connectors-vault.json; do
+  if [[ -f "${TARGET_DIR}/${fname}" ]]; then
+    chmod 0600 "${TARGET_DIR}/${fname}"
+    if ! grep -q '"format"[[:space:]]*:[[:space:]]*"botark-hub-enc-v1"' "${TARGET_DIR}/${fname}" || ! grep -q '"cipher"[[:space:]]*:[[:space:]]*"AES-256-GCM"' "${TARGET_DIR}/${fname}"; then
+      echo "[rust-restore] FATAL: restored file missing AES-256-GCM envelope: ${fname}" >&2
+      exit 1
+    fi
+    RESTORED_COUNT=$((RESTORED_COUNT + 1))
+  fi
+done
+
+RESTORED_ATT_COUNT=0
+if [[ -d "${TARGET_DIR}/attachments" ]]; then
+  chmod 0700 "${TARGET_DIR}/attachments"
+  while IFS= read -r -d '' att_file; do
+    base="$(basename "$att_file")"
+    if [[ ! "$base" =~ ^att_[a-f0-9]{16,32}\.bin\.enc$ ]]; then
+      echo "[rust-restore] FATAL: unexpected restored attachment entry: $att_file" >&2
+      exit 1
+    fi
+    chmod 0600 "$att_file"
+    if ! grep -q '"format"[[:space:]]*:[[:space:]]*"botark-hub-att-v1"' "$att_file" || ! grep -q '"cipher"[[:space:]]*:[[:space:]]*"AES-256-GCM"' "$att_file"; then
+      echo "[rust-restore] FATAL: restored attachment missing AES-256-GCM envelope: ${base}" >&2
+      exit 1
+    fi
+    RESTORED_ATT_COUNT=$((RESTORED_ATT_COUNT + 1))
+  done < <(find "${TARGET_DIR}/attachments" -maxdepth 1 -type f -print0)
+fi
+
+if [[ "$RESTORED_COUNT" -eq 0 ]]; then
+  echo "[rust-restore] FATAL: archive contained zero valid encrypted state files" >&2
+  exit 1
+fi
+
+if [[ -n "$ENV_FILE" && -f "$ENV_FILE" ]]; then
+  MASTER_KEY="$(grep -E '^BOTARK_HUB_MASTER_KEY=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "\"'")"
+  ENV_HUB_ID="$(grep -E '^BOTARK_HUB_ID=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "\"'")"
+  export BOTARK_VERIFY_MASTER_KEY="$MASTER_KEY"
+  export BOTARK_VERIFY_HUB_ID="${HUB_ID_ARG:-${ENV_HUB_ID:-hub-152-rust-lab}}"
+elif [[ -n "${BOTARK_HUB_MASTER_KEY:-}" ]]; then
+  export BOTARK_VERIFY_MASTER_KEY="${BOTARK_HUB_MASTER_KEY}"
+  export BOTARK_VERIFY_HUB_ID="${HUB_ID_ARG:-${BOTARK_HUB_ID:-hub-152-rust-lab}}"
+fi
+
+if [[ -n "${BOTARK_VERIFY_MASTER_KEY:-}" ]]; then
+  node --input-type=module - "$TARGET_DIR" <<'EOF'
+import { createDecipheriv, hkdfSync } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+
+const dir = process.argv[2]
+const masterKey = Buffer.from(process.env.BOTARK_VERIFY_MASTER_KEY.trim(), 'base64url')
+const hubId = (process.env.BOTARK_VERIFY_HUB_ID || 'hub-152-rust-lab').trim()
+if (masterKey.length !== 32) {
+  console.error('[rust-restore] FATAL: invalid 32-byte master key')
+  process.exit(1)
+}
+const vaultKey = Buffer.from(
+  hkdfSync('sha256', masterKey, Buffer.from(hubId, 'utf8'), Buffer.from('botark-tz2b-vault-v1', 'utf8'), 32)
+)
+
+const dirMode = statSync(dir).mode & 0o777
+if (dirMode !== 0o700) {
+  console.error(`[rust-restore] FATAL: target dir mode must be 0700 (got ${dirMode.toString(8)})`)
+  process.exit(1)
+}
+
+function decryptFile(fullPath, keyBuf) {
+  const env = JSON.parse(readFileSync(fullPath, 'utf8'))
+  if (env.format !== 'botark-hub-enc-v1' || env.cipher !== 'AES-256-GCM') {
+    throw new Error(`Invalid envelope header in ${fullPath}`)
+  }
+  const buf = Buffer.from(env.payload, 'base64')
+  const iv = buf.subarray(0, 12)
+  const tag = buf.subarray(buf.length - 16)
+  const ct = buf.subarray(12, buf.length - 16)
+  const dec = createDecipheriv('aes-256-gcm', keyBuf, iv)
+  dec.setAuthTag(tag)
+  return JSON.parse(Buffer.concat([dec.update(ct), dec.final()]).toString('utf8'))
+}
+
+const files = [
+  'users-state.json',
+  'security-state.json',
+  'event-log.json',
+  'content-slots.json',
+  'connectors-vault.json'
+]
+const summary = {
+  users: 0,
+  devices: 0,
+  auditEntries: 0,
+  seenNonces: 0,
+  conversations: 0,
+  events: 0,
+  contentSlots: 0,
+  connectors: 0
+}
+for (const fname of files) {
+  const full = join(dir, fname)
+  if (!existsSync(full)) continue
+  const mode = statSync(full).mode & 0o777
+  if (mode !== 0o600) {
+    console.error(`[rust-restore] FATAL: ${fname} mode must be 0600 (got ${mode.toString(8)})`)
+    process.exit(1)
+  }
+  const plain = decryptFile(full, fname === 'connectors-vault.json' ? vaultKey : masterKey)
+  if (plain.schemaVersion !== 1 && !(fname === 'users-state.json' && plain.schemaVersion === 2)) {
+    console.error(`[rust-restore] FATAL: unexpected schemaVersion in ${fname}`)
+    process.exit(1)
+  }
+  if (fname === 'users-state.json') summary.users = plain.users?.length ?? 0
+  if (fname === 'security-state.json') {
+    summary.devices = plain.devices?.length ?? 0
+    summary.auditEntries = plain.auditLog?.length ?? 0
+    summary.seenNonces = plain.seenNonces?.length ?? 0
+  }
+  if (fname === 'event-log.json') {
+    summary.conversations = plain.conversations?.length ?? 0
+    summary.events = plain.events?.length ?? 0
+  }
+  if (fname === 'content-slots.json') {
+    summary.contentSlots = Object.keys(plain.slots ?? {}).length
+  }
+  if (fname === 'connectors-vault.json') {
+    summary.connectors = plain.records?.length ?? 0
+  }
+}
+console.log('[rust-restore] decryption integrity verified:', JSON.stringify(summary))
+EOF
+fi
+
+echo "[rust-restore] OK target=${TARGET_DIR} restored_files=${RESTORED_COUNT}"

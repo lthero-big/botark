@@ -324,7 +324,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .build()
 
         client.newCall(req).execute().use { resp ->
-            if (resp.code == 401) throw DesktopBridgeException(tr("设备授权已失效，请重新扫码"), unauthorized = true)
+            if (resp.code == 401) throw DesktopBridgeException(tr("桌面授权已失效，请检查设备授权"), unauthorized = true)
             if (!resp.isSuccessful) throw DesktopBridgeException(tr("同步失败（HTTP ${resp.code}）"))
             val raw = resp.body?.string().orEmpty()
             val parsed = json.decodeFromString<SnapshotApiResponse>(raw)
@@ -439,7 +439,7 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .post(body)
             .build()
         client.newCall(req).execute().use { resp ->
-            if (resp.code == 401) throw DesktopBridgeException(tr("设备授权已失效，请重新扫码"), unauthorized = true)
+            if (resp.code == 401) throw DesktopBridgeException(tr("桌面授权已失效，请检查设备授权"), unauthorized = true)
             val payload = runCatching {
                 json.decodeFromString<DecideDecisionApiResponse>(resp.body?.string().orEmpty())
             }.getOrNull()

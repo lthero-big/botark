@@ -13,6 +13,7 @@ import java.security.cert.X509Certificate
 import kotlinx.coroutines.*
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
@@ -42,19 +43,39 @@ internal fun Artifact.verify(packageName: String, code: Long, digest: String, in
         signer == signingCertSha256.replace(":", "").lowercase())
 }
 
+internal fun Artifact.requireUpgrade(currentCode: Int) {
+    require(sizeBytes in 1..536870912 && versionCode > currentCode)
+    require(downloadUrl.startsWith(REPO + "download/") && allowedUpdateUrl(downloadUrl.toHttpUrl()))
+}
+
+internal fun allowedUpdateUrl(url: HttpUrl): Boolean =
+    safeUrl(url) && url.port == 443 && when (url.host) {
+        "github.com" -> url.toString().startsWith(REPO) &&
+            !url.encodedPath.contains(Regex("%(2f|5c|25)", RegexOption.IGNORE_CASE))
+        "release-assets.githubusercontent.com", "objects.githubusercontent.com" -> true
+        else -> false
+    }
+
+internal fun Response.manifestText(): String? {
+    if (code == 404) return null
+    check(code == 200)
+    val source = body!!.source()
+    require(!source.request(262145))
+    return source.readUtf8()
+}
+
 internal object Updates {
     private val http = secureClient().build()
     private val json = Json { ignoreUnknownKeys = true }
     private fun prefs(c: Context) = c.getSharedPreferences("release_policy", Context.MODE_PRIVATE)
 
-    private fun fetch(path: String): Response {
+    private fun fetch(path: String, manifest: Boolean = false): Response {
         require(path.startsWith(REPO))
         var url = path.toHttpUrl()
         repeat(5) {
-            require(safeUrl(url) && url.port == 443 && url.host in setOf("github.com",
-                "release-assets.githubusercontent.com", "objects.githubusercontent.com"))
+            require(allowedUpdateUrl(url))
             val response = http.newCall(Request.Builder().url(url).build()).execute()
-            if (response.code == 200) return response
+            if (response.code == 200 || (manifest && response.code == 404)) return response
             response.use {
                 check(it.isRedirect)
                 url = checkNotNull(url.resolve(it.header("Location")!!))
@@ -69,17 +90,16 @@ internal object Updates {
         val raw = if (!manual && now - prefs.getLong("last", 0) in 0 until INTERVAL) {
             prefs.getString("manifest", null) ?: return null
         } else {
-            prefs.edit().putLong("last", now).apply()
-            fetch(REPO + "latest/download/mobile-release.json").use {
-                val source = it.body!!.source()
-                require(!source.request(262145))
-                source.readUtf8()
-            }
+            prefs.edit().putLong("last", now).remove("manifest").apply()
+            fetch(REPO + "latest/download/mobile-release.json", manifest = true)
+                .use { it.manifestText() } ?: return null
         }
         val release = json.decodeFromString<Release>(raw)
-        require(release.schemaVersion == 1 && release.channel == "stable" && !release.draft && !release.prerelease)
-        prefs.edit().putString("manifest", raw).apply()
+        require(release.schemaVersion == 1)
+        if (release.channel != "stable" || release.draft || release.prerelease) return null
         if (versionNumber(release.version) <= versionNumber(BuildConfig.VERSION_NAME)) return null
+        release.android.requireUpgrade(BuildConfig.VERSION_CODE)
+        prefs.edit().putString("manifest", raw).apply()
         if (!manual && (prefs.getString("ignored", "") == release.version || prefs.getLong("later", 0) > now)) return null
         return release
     }
@@ -94,8 +114,7 @@ internal object Updates {
     @Suppress("DEPRECATION")
     @Synchronized fun installer(c: Context, release: Release, progress: (Int) -> Unit): Intent {
         val apk = release.android
-        require(apk.sizeBytes in 1..536870912 && apk.versionCode > BuildConfig.VERSION_CODE)
-        require(apk.downloadUrl.startsWith(REPO + "download/"))
+        apk.requireUpgrade(BuildConfig.VERSION_CODE)
         val dir = File(c.cacheDir, "updates").apply { mkdirs() }
         val file = File.createTempFile("verified-", ".apk", dir)
         try {
@@ -128,7 +147,8 @@ internal object Updates {
             fun pin(info: PackageInfo) = MessageDigest.getInstance("SHA-256").digest(cert(info)).hex()
             val x509 = CertificateFactory.getInstance("X.509").generateCertificate(cert(remote).inputStream()) as X509Certificate
             require(remote.versionName == release.version)
-            apk.verify(remote.packageName, remote.versionCode.toLong(), digest, pin(local), pin(remote),
+            val code = if (Build.VERSION.SDK_INT >= 28) remote.longVersionCode else remote.versionCode.toLong()
+            apk.verify(remote.packageName, code, digest, pin(local), pin(remote),
                 x509.subjectX500Principal.name, BuildConfig.DEBUG ||
                     remote.applicationInfo!!.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
             val uri = FileProvider.getUriForFile(c, c.packageName + ".fileprovider", file)

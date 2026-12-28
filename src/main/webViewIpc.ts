@@ -6,6 +6,7 @@ import {
   type WebViewBounds
 } from '@shared/ipc'
 import { handleDispatchAccountPurged } from './mcp/dispatchIpc'
+import { assertTopLevelSenderFrame, parseSafeWebViewUrl } from './ipcSecurityGuard'
 import { isHttpUrl, WebContentsViewManager, webViewId } from './webContentsViewManager'
 
 /** One manager per window, keyed by the window's own webContents id. */
@@ -82,6 +83,7 @@ export async function resolveAutofillWebContents(
 }
 
 function managerFor(event: IpcMainEvent | IpcMainInvokeEvent): WebContentsViewManager {
+  assertTopLevelSenderFrame(event, 'web views')
   const manager = managers.get(event.sender.id)
   if (!manager?.isAlive()) throw new Error('Web views are not available for this sender')
   return manager
@@ -101,10 +103,11 @@ function parseOptionalString(value: unknown, field: string, maxLength: number): 
 function parseCreateRequest(value: unknown): CreateWebViewRequest {
   if (typeof value !== 'object' || value === null) throw new TypeError('Invalid web view request')
   const request = value as Record<string, unknown>
+  const rawUrl = parseOptionalString(request['url'], 'url', 2048)
   return {
     botId: parseString(request['botId'], 'botId'),
     accountId: parseString(request['accountId'], 'accountId'),
-    url: parseOptionalString(request['url'], 'url', 2048),
+    url: rawUrl !== undefined ? parseSafeWebViewUrl(rawUrl) : undefined,
     label: parseOptionalString(request['label'], 'label', 200)
   }
 }
@@ -114,7 +117,7 @@ function parseOpenInPartitionRequest(value: unknown): OpenInPartitionRequest {
   const request = value as Record<string, unknown>
   return {
     accountId: parseString(request['accountId'], 'accountId'),
-    url: parseString(request['url'], 'url', 2048),
+    url: parseSafeWebViewUrl(parseString(request['url'], 'url', 2048)),
     title: parseOptionalString(request['title'], 'title', 200)
   }
 }
@@ -170,7 +173,7 @@ export function registerWebViewIpc(): void {
   ipcMain.handle(WEB_VIEW_CHANNELS.navigate, (event, viewId: unknown, url: unknown) =>
     managerFor(event).navigate(
       parseString(viewId, 'viewId', 600),
-      url === undefined ? undefined : parseString(url, 'url', 2048)
+      url === undefined ? undefined : parseSafeWebViewUrl(parseString(url, 'url', 2048))
     )
   )
 
