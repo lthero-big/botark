@@ -9,7 +9,7 @@ import {
   setHubBotAppearance,
   useHubBotAppearanceVersion
 } from '@/lib/hubBotAppearance'
-import { botNameFits, saveHubBotSettings, type BotCharacter, type OpenedBotSettings, type SaveBotSettingsResult } from '@/services/botSettingsSync'
+import { botNameFits, isActiveHubScope, saveHubBotSettings, type BotCharacter, type OpenedBotSettings, type SaveBotSettingsResult } from '@/services/botSettingsSync'
 import { BOT_USER_FIELDS_CAPABILITY } from '@/services/hubClient'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import type { Bot } from '@/types'
@@ -89,7 +89,7 @@ export function HubBotSettingsEditor({
   const picture = character ? undefined : pictureDraft === undefined ? shown?.avatar : (pictureDraft ?? undefined)
 
   const savePicture = () => {
-    if (scopeKey && !character && pictureDraft !== undefined) {
+    if (scopeKey && isActiveHubScope(scopeKey) && !character && pictureDraft !== undefined) {
       setHubBotAppearance(scopeKey, hubBot.routeKey, pictureDraft ? { avatar: pictureDraft } : { clearAvatar: true })
     }
   }
@@ -110,7 +110,7 @@ export function HubBotSettingsEditor({
     })
     setBusy(false)
     if (result.status === 'saved') {
-      if (character && scopeKey) {
+      if (character && scopeKey && isActiveHubScope(scopeKey)) {
         setHubBotAppearance(scopeKey, hubBot.routeKey, {
           clearAvatar: true, avatarShape: character.shape, avatarColor: character.color
         })

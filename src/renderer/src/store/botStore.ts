@@ -1,3 +1,4 @@
+import { rosterAvatarPatch } from '@/lib/rosterAvatar'
 import { localRevision, localSource } from '@/lib/localQuote'
 import { thoughtTools } from '@adapters/gemini/adapter'
 import { create } from 'zustand'
@@ -2841,8 +2842,10 @@ export const useBotStore = create<BotHubState>()(
             bindConversationAgent?: (c: string, a: string, accId?: string) => void
           }
         | undefined
-      const matchedAgent = grokAdapter?.listCachedAgents?.(botBefore.activeAccountId)?.find((a) => a.id === trimmed)
+      const cachedAgents = grokAdapter?.listCachedAgents?.(botBefore.activeAccountId)
+      const matchedAgent = cachedAgents?.find((a) => a.id === trimmed)
       const prevAgentId = botBefore.selectedAgentId
+      const previousAgent = cachedAgents?.find((a) => a.id === prevAgentId)
       const changed = prevAgentId !== trimmed
       if (changed) transcriptTransitions.delete(botId)
       const nextIsGroup = botBefore.platformId === 'ds-bot'
@@ -2854,9 +2857,8 @@ export const useBotStore = create<BotHubState>()(
         ...botBefore,
         selectedAgentId: trimmed,
         ...(prevAgentId && changed ? { activeSessionId: undefined } : {}),
-        ...(matchedAgent?.avatarShape && !botBefore.avatarLocked ? { avatarShape: matchedAgent.avatarShape } : {}),
-        ...(matchedAgent?.avatarColor && !botBefore.avatarLocked ? { avatarColor: matchedAgent.avatarColor } : {}),
-        ...(botBefore.name === 'Grok Bot' && matchedAgent?.name ? { name: matchedAgent.name } : {})
+        ...(matchedAgent ? rosterAvatarPatch(botBefore, matchedAgent, changed ? previousAgent ?? null : matchedAgent) : {}),
+        ...(botBefore.name === 'Grok Bot' && !botBefore.nameLocked && matchedAgent?.name ? { name: matchedAgent.name } : {})
       }, nextIsGroup)
       if (!shallow(botBefore, nextBot)) {
         set((s) => ({
@@ -3311,8 +3313,7 @@ export const useBotStore = create<BotHubState>()(
                 ? disambiguateGrokBotName(nextBots, agent.name, otherGrokNames, accountSuffix)
                 : prev.name,
             description: agent.description ?? prev.description,
-            ...(agent.avatarShape && !prev.avatarLocked ? { avatarShape: agent.avatarShape } : {}),
-            ...(agent.avatarColor && !prev.avatarLocked ? { avatarColor: agent.avatarColor } : {})
+            ...rosterAvatarPatch(prev, agent)
           }, agent.isGroup === true)
           adapter.bindConversationAgent?.(prev.id, agent.id, accountId)
         } else {
@@ -3337,8 +3338,7 @@ export const useBotStore = create<BotHubState>()(
             name: agent.name && !prev.nameLocked ? disambiguateGrokBotName(nextBots, agent.name, otherGrokNames, accountSuffix) : prev.name,
             selectedAgentId: agent.id,
             description: agent.description ?? prev.description,
-            ...(agent.avatarShape && !prev.avatarLocked ? { avatarShape: agent.avatarShape } : {}),
-            ...(agent.avatarColor && !prev.avatarLocked ? { avatarColor: agent.avatarColor } : {})
+            ...rosterAvatarPatch(prev, agent)
           }, agent.isGroup === true)
           botsToHydrate.push({ botId: prev.id, agentId: agent.id })
         } else {
@@ -3350,6 +3350,7 @@ export const useBotStore = create<BotHubState>()(
             emoji: '🤖',
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
             ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {}),
+            avatarLocked: false,
             selectedAgentId: agent.id,
             description: agent.description ?? '',
             ...(agent.isGroup ? { isGroup: true } : {}),
@@ -3547,8 +3548,7 @@ export const useBotStore = create<BotHubState>()(
                 ? disambiguateDsBotName(nextBots, agent.name, otherDsNames, accountSuffix)
                 : prev.name,
             description: agent.description ?? prev.description,
-            ...(agent.avatarShape && !prev.avatarLocked ? { avatarShape: agent.avatarShape } : {}),
-            ...(agent.avatarColor && !prev.avatarLocked ? { avatarColor: agent.avatarColor } : {})
+            ...rosterAvatarPatch(prev, agent)
           }, agent.isGroup === true || agent.id.startsWith('room:'))
           adapter.bindConversationAgent?.(prev.id, agent.id, accountId)
         } else {
@@ -3574,8 +3574,7 @@ export const useBotStore = create<BotHubState>()(
               : prev.name,
             selectedAgentId: agent.id,
             description: agent.description ?? prev.description,
-            ...(agent.avatarShape && !prev.avatarLocked ? { avatarShape: agent.avatarShape } : {}),
-            ...(agent.avatarColor && !prev.avatarLocked ? { avatarColor: agent.avatarColor } : {})
+            ...rosterAvatarPatch(prev, agent)
           }, agent.isGroup === true || agent.id.startsWith('room:'))
           botsToHydrate.push({ botId: prev.id, agentId: agent.id })
         } else {
@@ -3594,6 +3593,7 @@ export const useBotStore = create<BotHubState>()(
             ...(isGroup ? { isGroup: true } : {}),
             ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
             ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {}),
+            avatarLocked: false,
             selectedAgentId: agent.id,
             description: agent.description ?? '',
             platformId: 'ds-bot',

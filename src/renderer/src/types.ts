@@ -49,7 +49,11 @@ export interface Bot {
   avatarShape?: string
   /** Grok Bot-style animated character color (`blue`, `violet`, `green`, …). */
   avatarColor?: string
-  /** True once the user (here or through the Hub) chose the character; platform roster sync must not change it back. */
+  /**
+   * True once the user (here or through the Hub) chose the character; platform roster sync must not change it back.
+   * False when the platform supplied it. Missing on Bots saved before this marker existed, until the first roster
+   * refresh settles it (`rosterAvatarPatch`).
+   */
   avatarLocked?: boolean
   description: string
   platformId: PlatformId

@@ -41,6 +41,11 @@ function decodeCharacter(value: string): BotCharacter {
 /** Platforms whose roster refresh supplies an avatar of its own, which is not a user choice. */
 const ROSTER_AVATAR_PLATFORMS: readonly string[] = ['grok', 'ds-bot']
 
+/** Saved before `avatarLocked` existed: unknown whether the user or the platform chose this avatar. */
+const isAvatarOwnerUnknown = (bot: Bot) =>
+  bot.avatarLocked === undefined && Boolean(bot.avatarShape || bot.avatarColor) &&
+  ROSTER_AVATAR_PLATFORMS.includes(bot.platformId)
+
 /** The built-in avatar the user chose on this device; `undefined` for default or platform-supplied ones. */
 export function localBotCharacter(bot: Bot): BotCharacter | undefined {
   if (!bot.avatarShape && !bot.avatarColor) return undefined
@@ -95,7 +100,8 @@ export function compareBotSettings(
   return {
     name: { decision: nameDecision, local: localName, hub: hubName },
     avatar: {
-      decision: hubCharacter === null ? 'none' : decideSync(localAvatar, baseline?.avatar, hubAvatar),
+      // Wait for the first roster refresh rather than replace a choice made before the upgrade.
+      decision: hubCharacter === null || isAvatarOwnerUnknown(bot) ? 'none' : decideSync(localAvatar, baseline?.avatar, hubAvatar),
       local: localAvatar,
       hub: hubAvatar
     }
@@ -138,6 +144,12 @@ export function findOwnLocalHubBot(routeKey: string | null | undefined): HubBotD
   if (!scope || !routeKey) return undefined
   return scope.bots.find((b) => b.routeKey === routeKey && b.enabled &&
     b.locality === 'desktop_local_node' && b.route.accountId === scope.accountId)
+}
+
+/** False after signing out or switching account, when nothing may be stored for `scopeKey` any more. */
+export function isActiveHubScope(scopeKey: string): boolean {
+  const hub = useHubConnectionStore.getState()
+  return hub.getActiveScopeKey() === scopeKey && hub.getActiveScopedData() !== null
 }
 
 function adoptName(bot: Bot, name: string) {
@@ -184,7 +196,7 @@ export async function syncLocalBotSettings(deviceId: string): Promise<void> {
     const { routes } = await localRoutes(scope.hubId, scope.accountId, deviceId, grants)
     for (const { routeKey, grant } of routes) {
       const hub = useHubConnectionStore.getState()
-      if (hub.getActiveScopeKey() !== scopeKey || hub.wsStatus !== 'connected') return
+      if (!isActiveHubScope(scopeKey) || hub.wsStatus !== 'connected') return
       const bot = useBotStore.getState().bots.find((b) => b.id === grant.botId)
       const hubBot = findOwnLocalHubBot(routeKey)
       if (!bot || bot.activeAccountId !== grant.localAccountId || !hubBot) continue
@@ -242,7 +254,7 @@ export async function syncLocalBotSettings(deviceId: string): Promise<void> {
           if (savedAvatar && encodeCharacter(savedAvatar) === avatar.local) next.avatar = avatar.local
           else refused.add(refusedKey(avatar.local!))
         }
-        if (useHubConnectionStore.getState().getActiveScopeKey() === scopeKey) {
+        if (isActiveHubScope(scopeKey)) {
           setBotSettingsBaseline(scopeKey, routeKey, { ...next, configVersion: saved.configVersion })
         }
       } catch (error) {
@@ -360,7 +372,7 @@ export async function resolveBotSettingsConflict(input: {
     opened: hubBot,
     ...(field === 'name' ? { name: chosen.local } : { character: decodeCharacter(chosen.local!) })
   })
-  if (result.status === 'saved') {
+  if (result.status === 'saved' && isActiveHubScope(scopeKey)) {
     setBotSettingsBaseline(scopeKey, hubBot.routeKey, { [field]: chosen.local, configVersion: result.bot.configVersion })
   }
   return result

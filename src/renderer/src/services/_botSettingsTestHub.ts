@@ -1,6 +1,7 @@
 import { vi } from 'vitest'
 import { stage4aLocalStorage, testDoc } from '@/components/chat/_stage4aTestDom'
 import { buildLocalRouteMapping } from '@/lib/botRouteMapping'
+import { clearHubBotAppearanceForScope } from '@/lib/hubBotAppearance'
 import { useBotStore } from '@/store/botStore'
 import { createEmptyScopedHubData, makeHubScopeKey, useHubConnectionStore } from '@/store/hubConnectionStore'
 import type { Bot, BotAccount } from '@/types'
@@ -147,6 +148,44 @@ export async function createTestHub(input: {
     beforeNextPatch(fn: () => void) { beforePatch = fn },
     respondWith(fn: (body: PatchBody) => Record<string, unknown>) { patchResponse = fn },
     local: () => useBotStore.getState().bots.find((b) => b.id === bot.id)!
+  }
+}
+
+/** Sign out the way the store does: clear what is saved for the account, then drop its scope. */
+export function signOut() {
+  clearHubBotAppearanceForScope(SCOPE)
+  useHubConnectionStore.setState({ activeAccountId: null, wsStatus: 'disconnected', scopedData: {} })
+}
+
+const realTimeout = setTimeout
+const realImmediate = setImmediate
+
+/**
+ * Counts the only operations here that leave the microtask queue: route digests, requests and response bodies.
+ * `settle()` resolves once none is running and nothing new started afterwards, however long each one takes.
+ */
+export function trackAsyncWork(digestDelayMs = 0) {
+  let running = 0
+  const track = async <T>(work: () => Promise<T>): Promise<T> => {
+    running += 1
+    try { return await work() } finally { running -= 1 }
+  }
+  const digest = crypto.subtle.digest.bind(crypto.subtle)
+  const json = Response.prototype.json
+  const text = Response.prototype.text
+  vi.spyOn(crypto.subtle, 'digest').mockImplementation((algorithm, data) => track(async () => {
+    if (digestDelayMs) await new Promise((resolve) => realTimeout(resolve, digestDelayMs))
+    return digest(algorithm, data)
+  }))
+  vi.spyOn(Response.prototype, 'json').mockImplementation(function (this: Response) { return track(() => json.call(this)) })
+  vi.spyOn(Response.prototype, 'text').mockImplementation(function (this: Response) { return track(() => text.call(this)) })
+  const hubFetch = globalThis.fetch
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) => track(() => hubFetch(url, init)))
+  return async function settle() {
+    // A few idle turns let React's scheduler run and possibly start more work.
+    for (let idle = 0; idle < 5; idle = running ? 0 : idle + 1) {
+      await new Promise<void>((resolve) => (running ? realTimeout(resolve, 1) : realImmediate(resolve)))
+    }
   }
 }
 

@@ -3,7 +3,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
-import { createTestHub, localBot, seedBaseline, testDoc, ACCOUNT, HUB, SCOPE, USER_FIELDS_CAPABILITY } from './_botSettingsTestHub'
+import { createTestHub, localBot, seedBaseline, testDoc, trackAsyncWork, ACCOUNT, HUB, SCOPE, USER_FIELDS_CAPABILITY } from './_botSettingsTestHub'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import { findBotSettingsConflicts } from './botSettingsSync'
 import { useLocalDirectory } from './useLocalDirectory'
@@ -19,11 +19,8 @@ function Harness() {
   return null
 }
 
-const realImmediate = setImmediate
-/** Let real crypto digests and promise chains finish while timers are faked. */
-async function settle() {
-  for (let i = 0; i < 40; i++) await new Promise<void>((resolve) => realImmediate(resolve))
-}
+let settle: () => Promise<void>
+let digestDelayMs = 0
 async function advance(ms: number) {
   await act(async () => {
     vi.advanceTimersByTime(ms)
@@ -31,6 +28,7 @@ async function advance(ms: number) {
   })
 }
 async function mount() {
+  settle = trackAsyncWork(digestDelayMs)
   root = createRoot(testDoc.createElement('div') as unknown as Element)
   await act(async () => {
     root!.render(createElement(Harness))
@@ -51,9 +49,13 @@ afterEach(() => {
   root = undefined
   vi.useRealTimers()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
-describe('RHEA-791 1a: Mac directory reconcile', () => {
+// The second run makes every route digest take real time, as on a busy CI machine.
+describe.each([['', 0], [' with slow route digests', 3]])('RHEA-791 1a: Mac directory reconcile%s', (_label, delay) => {
+  beforeEach(() => { digestDelayMs = delay })
+
   it('keeps a web rename instead of writing the old Mac name back', async () => {
     const hub = await createTestHub({ bot: localBot({ nameLocked: true }) })
     seedBaseline(hub.routeKey, { name: 'A', configVersion: 10 })

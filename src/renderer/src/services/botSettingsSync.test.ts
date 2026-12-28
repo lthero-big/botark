@@ -5,7 +5,7 @@ import {
 } from '@/lib/hubBotAppearance'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
-import { createTestHub, localBot, seedBaseline, DEVICE, SCOPE } from './_botSettingsTestHub'
+import { createTestHub, localBot, seedBaseline, signOut, DEVICE, SCOPE } from './_botSettingsTestHub'
 import {
   botNameFits, decideSync, findBotSettingsConflicts, resolveBotSettingsConflict, saveHubBotSettings, syncLocalBotSettings
 } from './botSettingsSync'
@@ -88,7 +88,7 @@ describe('Mac pass', () => {
     for (const bot of [
       localBot(),
       localBot({ avatar: 'data:image/png;base64,AA' }),
-      localBot({ platformId: 'grok', avatarShape: 'sparkle', avatarColor: 'violet' })
+      localBot({ platformId: 'grok', avatarShape: 'sparkle', avatarColor: 'violet', avatarLocked: false })
     ]) {
       const hub = await createTestHub({ bot })
       await sync()
@@ -145,7 +145,33 @@ describe('Mac pass', () => {
   })
 })
 
+describe('avatars chosen before the marker existed', () => {
+  it.each(['grok', 'ds-bot'] as const)('leaves a %s avatar alone until the roster settles who chose it', async (platformId) => {
+    const hub = await createTestHub({
+      bot: localBot({ platformId, avatarShape: 'egg', avatarColor: 'blue' }), directory: { avatar: star }
+    })
+    await sync()
+    expect(hub.patches).toEqual([])
+    expect(hub.local()).toMatchObject({ avatarShape: 'egg', avatarColor: 'blue' })
+    expect(findBotSettingsConflicts(SCOPE, hub.local(), hub.item)).toEqual({})
+
+    useBotStore.setState({ bots: [{ ...hub.local(), avatarLocked: true }] })
+    await sync()
+    expect(hub.local().avatarShape).toBe('egg')
+    expect(findBotSettingsConflicts(SCOPE, hub.local(), hub.item).avatar)
+      .toEqual({ mine: { shape: 'egg', color: 'blue' }, hub: { shape: 'star', color: 'red' } })
+  })
+})
+
 describe('conflict choice', () => {
+  it('stores nothing for the account when the user signs out before the save returns', async () => {
+    const hub = await createTestHub({ bot: localBot({ name: 'Mac', nameLocked: true }), directory: { displayName: 'Web' } })
+    hub.beforeNextPatch(signOut)
+    await resolveBotSettingsConflict({ scopeKey: SCOPE, bot: hub.local(), hubBot: hub.item, field: 'name', keep: 'mine' })
+    expect(hub.patches).toHaveLength(1)
+    expect(getBotSettingsBaseline(SCOPE, hub.routeKey)).toBeUndefined()
+  })
+
   it('keeps the Hub value or sends the local one as a user edit', async () => {
     const make = async () => {
       const hub = await createTestHub({ bot: localBot({ name: 'Mac', nameLocked: true }), directory: { displayName: 'Web' } })
