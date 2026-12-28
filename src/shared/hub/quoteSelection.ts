@@ -83,7 +83,7 @@ export function findQuoteTextSelectorMatch(
     normalizeQuoteWhitespace(exact) !== exact ||
     prefix.length > 32 ||
     suffix.length > 32 ||
-    /[\uD800-\uDFFF]/u.test(exact)
+    [exact, prefix, suffix].some((value) => /[\uD800-\uDFFF]/u.test(value))
   )
     return null
   let best: MessageTextQuoteSelector | null = null
