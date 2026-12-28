@@ -1356,9 +1356,6 @@ impl DelegationEngine {
             if only_online && bot.online_status != "online" {
                 continue;
             }
-            if only_delegatable && !bot.accepts_delegation {
-                continue;
-            }
             if let Some(cap) = capability_filter {
                 if !bot.capabilities.iter().any(|c| c == cap) {
                     continue;
@@ -1411,6 +1408,9 @@ impl DelegationEngine {
             let auto_collab_capable = bot.accepts_delegation
                 && auto_collab_cap != "catalog_only_manual_bridge"
                 && !crate::availability::no_isolated_session(&bot.provider_id);
+            if only_delegatable && !auto_collab_capable {
+                continue;
+            }
             let owner_catalog_only = !direct_dm_capable && !auto_collab_capable;
             let capability_layer = if auto_collab_capable {
                 "auto_collab_capable"
@@ -1563,36 +1563,13 @@ impl DelegationEngine {
             na.cmp(nb)
         });
 
-        let auto_collab_online = friends
-            .iter()
-            .filter(|f| f["autoCollabCapable"].as_bool() == Some(true) && f["autoCollabReady"].as_bool() == Some(true))
-            .count();
-        let auto_collab_offline = friends
-            .iter()
-            .filter(|f| f["autoCollabCapable"].as_bool() == Some(true) && f["autoCollabReady"].as_bool() != Some(true))
-            .count();
-        let direct_dm_only = friends
-            .iter()
-            .filter(|f| f["capabilityLayer"].as_str() == Some("direct_dm_capable"))
-            .count();
-        let owner_catalog_only_count = friends
-            .iter()
-            .filter(|f| f["capabilityLayer"].as_str() == Some("owner_catalog_only"))
-            .count();
-        let delegatable_count = auto_collab_online + auto_collab_offline;
+        let summary = compute_friend_directory_summary(&friends);
 
         let mut resp = json!({
             "ok": true,
             "workspaceMode": ws_mode,
             "totalVisible": friends.len(),
-            "summary": {
-                "totalVisible": friends.len(),
-                "autoCollabOnline": auto_collab_online,
-                "autoCollabOffline": auto_collab_offline,
-                "directDmOnly": direct_dm_only,
-                "ownerCatalogOnly": owner_catalog_only_count,
-                "delegatableCount": delegatable_count
-            },
+            "summary": summary,
             "friends": friends
         });
         if let Some(wid) = ws_id {
@@ -5416,6 +5393,43 @@ pub fn distill_friend_consultation_prompt(
         core_question: core,
         prompt_for_friend,
     }
+}
+
+/// Computes the 4-layer friend directory summary counts from a visible/authorized slice.
+/// Shared by `discover_friends` and scoped Friend MCP token filtering so unauthorized bots
+/// never leak via stale summary counts (`RHEA-789` Round 1 P1).
+pub fn compute_friend_directory_summary(friends: &[Value]) -> Value {
+    let auto_collab_online = friends
+        .iter()
+        .filter(|f| {
+            f["autoCollabCapable"].as_bool() == Some(true)
+                && f["autoCollabReady"].as_bool() == Some(true)
+        })
+        .count();
+    let auto_collab_offline = friends
+        .iter()
+        .filter(|f| {
+            f["autoCollabCapable"].as_bool() == Some(true)
+                && f["autoCollabReady"].as_bool() != Some(true)
+        })
+        .count();
+    let direct_dm_only = friends
+        .iter()
+        .filter(|f| f["capabilityLayer"].as_str() == Some("direct_dm_capable"))
+        .count();
+    let owner_catalog_only = friends
+        .iter()
+        .filter(|f| f["capabilityLayer"].as_str() == Some("owner_catalog_only"))
+        .count();
+    let delegatable_count = auto_collab_online + auto_collab_offline;
+    json!({
+        "totalVisible": friends.len(),
+        "autoCollabOnline": auto_collab_online,
+        "autoCollabOffline": auto_collab_offline,
+        "directDmOnly": direct_dm_only,
+        "ownerCatalogOnly": owner_catalog_only,
+        "delegatableCount": delegatable_count
+    })
 }
 
 /// Builds a controlled, authorized-only friend capability summary for Bot A's system prompt

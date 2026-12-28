@@ -55,6 +55,25 @@ async fn post_json(
     (status, val)
 }
 
+async fn patch_json(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    body: Value,
+) -> (u16, Value) {
+    let mut req = client.patch(url);
+    if !token.is_empty() {
+        req = req.bearer_auth(token);
+    }
+    for (k, v) in replay_headers() {
+        req = req.header(k, v);
+    }
+    let resp = req.json(&body).send().await.unwrap();
+    let status = resp.status().as_u16();
+    let val = resp.json::<Value>().await.unwrap_or(Value::Null);
+    (status, val)
+}
+
 async fn get_json(client: &reqwest::Client, url: &str, token: &str) -> (u16, Value) {
     let resp = client.get(url).bearer_auth(token).send().await.unwrap();
     let status = resp.status().as_u16();
@@ -849,6 +868,517 @@ async fn rhea_789_grok_and_meta_muse_isolated_auto_collab_roundtrip_and_zero_pri
             .iter()
             .all(|m| !m["text"].as_str().unwrap_or("").contains("isolated auto-collab reply")),
         "primary DM must have zero contamination from auto-collab"
+    );
+
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn rhea_789_server_authoritative_accepts_delegation_orthogonal_gate_and_live_patch_revoke() {
+    let hub_id = "hub-rhea789-ortho";
+    let node_id = "node-r789-ortho-mac";
+    let (base, hub, hub_handle) = start_synth_hub(hub_id).await;
+    let api = format!("{}/api/hub/v1", base);
+    let client = reqwest::Client::new();
+
+    hub.create_user(
+        "owner_o789",
+        "OwnerPass!789",
+        Some("OrthoOwner"),
+        Some("default"),
+        Some("acct_o789_owner"),
+        None,
+        Some("owner"),
+    )
+    .unwrap();
+
+    let tok_mac = login(&client, &base, "owner_o789", "OwnerPass!789", "Mac", "mac").await;
+    let tok_web = login(&client, &base, "owner_o789", "OwnerPass!789", "Web", "web").await;
+
+    // 1. Register grok (acceptsDelegation=false), meta-muse (acceptsDelegation=false),
+    //    gemini-web (acceptsDelegation=true)
+    let (st, reg) = post_json(
+        &client,
+        &format!("{}/directory/bots/batch", api),
+        &tok_mac,
+        json!({
+            "atomic": true,
+            "bots": [
+                {
+                    "providerId": "grok",
+                    "botId": "ortho-grok",
+                    "displayName": "OrthoGrok",
+                    "locality": "desktop_local_node",
+                    "executionNodeId": node_id,
+                    "visibilityScope": "owner_only",
+                    "connectorState": "ready",
+                    "acceptsDelegation": false
+                },
+                {
+                    "providerId": "meta-muse",
+                    "botId": "ortho-muse",
+                    "displayName": "OrthoMuse",
+                    "locality": "desktop_local_node",
+                    "executionNodeId": node_id,
+                    "visibilityScope": "owner_only",
+                    "connectorState": "ready",
+                    "acceptsDelegation": false
+                },
+                {
+                    "providerId": "gemini-web",
+                    "botId": "ortho-gw",
+                    "displayName": "OrthoGeminiWeb",
+                    "locality": "desktop_local_node",
+                    "executionNodeId": node_id,
+                    "visibilityScope": "owner_only",
+                    "connectorState": "ready",
+                    "acceptsDelegation": true
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{reg}");
+
+    let grok_rk = format!("{}::grok::acct_o789_owner::ortho-grok", hub_id);
+    let muse_rk = format!("{}::meta-muse::acct_o789_owner::ortho-muse", hub_id);
+    let gw_rk = format!("{}::gemini-web::acct_o789_owner::ortho-gw", hub_id);
+
+    // 2. Node attempts to expose grok & meta-muse (acceptsDelegation=false) in exposedBotKeys:
+    //    Server MUST strip grok & meta-muse from exposedBotKeys while keeping all 3 in directDmBotKeys!
+    let (st, node_res) = post_json(
+        &client,
+        &format!("{}/nodes/status", api),
+        &tok_mac,
+        json!({
+            "nodeId": node_id,
+            "displayName": "Ortho Mac",
+            "platform": "mac",
+            "status": "online",
+            "exposedBotKeys": [grok_rk, muse_rk, gw_rk],
+            "directDmBotKeys": [grok_rk, muse_rk, gw_rk],
+            "catalogBotKeys": [grok_rk, muse_rk, gw_rk]
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{node_res}");
+    assert_eq!(node_res["node"]["exposedBotKeys"], json!([gw_rk]));
+    let dm_keys = node_res["node"]["directDmBotKeys"].as_array().unwrap();
+    assert_eq!(dm_keys.len(), 3);
+    assert!(dm_keys.contains(&json!(grok_rk)));
+    assert!(dm_keys.contains(&json!(muse_rk)));
+
+    // 3. Group chat dispatch to acceptsDelegation=false grok & meta-muse MUST fail closed
+    //    with DELEGATION_DISABLED and enqueue 0 relayJobs!
+    let grok_route = json!({
+        "hubId": hub_id,
+        "providerId": "grok",
+        "accountId": "acct_o789_owner",
+        "botId": "ortho-grok"
+    });
+    let muse_route = json!({
+        "hubId": hub_id,
+        "providerId": "meta-muse",
+        "accountId": "acct_o789_owner",
+        "botId": "ortho-muse"
+    });
+    let (st, grp) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &tok_web,
+        json!({
+            "kind": "group",
+            "title": "Ortho Group",
+            "participants": [
+                { "participantId": grok_rk, "kind": "bot", "role": "bot", "displayName": "OrthoGrok", "route": grok_route },
+                { "participantId": muse_rk, "kind": "bot", "role": "bot", "displayName": "OrthoMuse", "route": muse_route }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{grp}");
+    let grp_id = grp["data"]["conversationId"].as_str().unwrap().to_string();
+
+    let (st, disp) = post_json(
+        &client,
+        &format!("{}/conversations/{}/dispatch", api, grp_id),
+        &tok_web,
+        json!({
+            "targetRoutes": [grok_route, muse_route],
+            "prompt": "Group dispatch must be blocked when acceptsDelegation=false"
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{disp}");
+    assert_eq!(disp["relayJobs"].as_array().unwrap().len(), 0);
+    for receipt in disp["receipts"].as_array().unwrap() {
+        assert_eq!(receipt["deliveryStatus"], "capability_restricted");
+        assert_eq!(receipt["queueable"], false);
+        assert_eq!(receipt["errorCode"], "DELEGATION_DISABLED");
+    }
+
+    // With failOnAllOffline=true, dispatch MUST preserve exact 403 DELEGATION_DISABLED!
+    let (st, disp_fail) = post_json(
+        &client,
+        &format!("{}/conversations/{}/dispatch", api, grp_id),
+        &tok_web,
+        json!({
+            "targetRoutes": [grok_route],
+            "prompt": "Fail closed error code check",
+            "failOnAllOffline": true
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "{disp_fail}");
+    assert_eq!(disp_fail["code"], "DELEGATION_DISABLED");
+
+    // 4. Meanwhile, Owner's Direct DM to grok STILL works orthogonally!
+    let (st, dm_open) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &tok_web,
+        json!({ "targetRouteKey": grok_rk }),
+    )
+    .await;
+    assert_eq!(st, 201, "{dm_open}");
+    let dm_id = dm_open["conversation"]["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, dm_msg) = post_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, dm_id),
+        &tok_web,
+        json!({ "text": "Direct DM works even when acceptsDelegation=false" }),
+    )
+    .await;
+    assert_eq!(st, 201, "{dm_msg}");
+    let dm_job_id_1 = dm_msg["relayJobs"][0]["jobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(dm_msg["relayJobs"][0]["jobPurpose"], "direct_dm");
+
+    // 5. Enable acceptsDelegation=true on grok, expose on node, enqueue BOTH a group relay job
+    //    AND a second Direct DM job, then PATCH acceptsDelegation=false!
+    let (st, patch_on) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, grok_rk),
+        &tok_mac,
+        json!({ "acceptsDelegation": true }),
+    )
+    .await;
+    assert_eq!(st, 200, "{patch_on}");
+    assert_eq!(patch_on["bot"]["acceptsDelegation"], true);
+
+    let (st, node_on) = post_json(
+        &client,
+        &format!("{}/nodes/status", api),
+        &tok_mac,
+        json!({
+            "nodeId": node_id,
+            "displayName": "Ortho Mac",
+            "platform": "mac",
+            "status": "online",
+            "exposedBotKeys": [grok_rk, gw_rk],
+            "directDmBotKeys": [grok_rk, muse_rk, gw_rk],
+            "catalogBotKeys": [grok_rk, muse_rk, gw_rk]
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{node_on}");
+    assert!(node_on["node"]["exposedBotKeys"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(grok_rk)));
+
+    let (st, grp_ok) = post_json(
+        &client,
+        &format!("{}/conversations/{}/dispatch", api, grp_id),
+        &tok_web,
+        json!({
+            "targetRoutes": [grok_route],
+            "prompt": "Group job to be revoked when acceptsDelegation turns off"
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{grp_ok}");
+    let grp_job_id = grp_ok["relayJobs"][0]["jobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(grp_ok["relayJobs"][0]["jobPurpose"], "group_chat_relay");
+
+    // Dynamically PATCH acceptsDelegation: false!
+    let (st, patch_off) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, grok_rk),
+        &tok_mac,
+        json!({ "acceptsDelegation": false }),
+    )
+    .await;
+    assert_eq!(st, 200, "{patch_off}");
+    assert_eq!(patch_off["bot"]["acceptsDelegation"], false);
+
+    // Node's exposedBotKeys MUST be atomically pruned of grok_rk, while directDmBotKeys keeps grok_rk!
+    let (st, nodes_after) = get_json(&client, &format!("{}/nodes/status", api), &tok_web).await;
+    assert_eq!(st, 200, "{nodes_after}");
+    let node_after = &nodes_after["nodes"][0];
+    assert!(
+        !node_after["exposedBotKeys"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(grok_rk)),
+        "PATCH acceptsDelegation=false must prune grok_rk from exposedBotKeys: {node_after}"
+    );
+    assert!(
+        node_after["directDmBotKeys"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(grok_rk)),
+        "PATCH acceptsDelegation=false must NOT touch directDmBotKeys: {node_after}"
+    );
+
+    // Group relay job MUST be revoked (`revoked_cancelled`), while Direct DM job MUST remain queued!
+    let (st, grp_jobs) = get_json(
+        &client,
+        &format!("{}/conversations/{}/relay-jobs", api, grp_id),
+        &tok_web,
+    )
+    .await;
+    assert_eq!(st, 200, "{grp_jobs}");
+    let gjob = grp_jobs["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["jobId"] == grp_job_id)
+        .unwrap();
+    assert_eq!(gjob["state"], "revoked_cancelled", "{gjob}");
+
+    let (st, dm_jobs) = get_json(
+        &client,
+        &format!("{}/conversations/{}/relay-jobs", api, dm_id),
+        &tok_web,
+    )
+    .await;
+    assert_eq!(st, 200, "{dm_jobs}");
+    let djob = dm_jobs["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["jobId"] == dm_job_id_1)
+        .unwrap();
+    assert_eq!(
+        djob["state"], "queued",
+        "Direct DM job must stay intact when acceptsDelegation is turned off: {djob}"
+    );
+
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn rhea_789_scoped_mcp_token_recomputes_summary_and_only_delegatable_matches_auto_collab_capable() {
+    let hub_id = "hub-rhea789-mcp";
+    let node_id = "node-r789-mcp-mac";
+    let (base, hub, hub_handle) = start_synth_hub(hub_id).await;
+    let api = format!("{}/api/hub/v1", base);
+    let client = reqwest::Client::new();
+
+    hub.create_user(
+        "owner_m789",
+        "OwnerPass!789",
+        Some("McpOwner"),
+        Some("default"),
+        Some("acct_m789_owner"),
+        None,
+        Some("owner"),
+    )
+    .unwrap();
+
+    let tok_mac = login(&client, &base, "owner_m789", "OwnerPass!789", "Mac", "mac").await;
+    let tok_web = login(&client, &base, "owner_m789", "OwnerPass!789", "Web", "web").await;
+
+    // Register 4 bots across all layers:
+    // - grok: auto_collab_capable + online
+    // - gemini-web: auto_collab_capable + offline (login_required)
+    // - meta-muse: direct_dm_capable only (acceptsDelegation=false)
+    // - dot: owner_catalog_only (no_isolated_session)
+    let (st, reg) = post_json(
+        &client,
+        &format!("{}/directory/bots/batch", api),
+        &tok_mac,
+        json!({
+            "atomic": true,
+            "bots": [
+                {
+                    "providerId": "grok",
+                    "botId": "mcp-grok-on",
+                    "displayName": "McpGrok",
+                    "locality": "desktop_local_node",
+                    "executionNodeId": node_id,
+                    "visibilityScope": "owner_only",
+                    "connectorState": "ready",
+                    "acceptsDelegation": true
+                },
+                {
+                    "providerId": "gemini-web",
+                    "botId": "mcp-gw-off",
+                    "displayName": "McpGeminiWeb",
+                    "locality": "desktop_local_node",
+                    "executionNodeId": node_id,
+                    "visibilityScope": "owner_only",
+                    "connectorState": "login_required",
+                    "acceptsDelegation": true
+                },
+                {
+                    "providerId": "meta-muse",
+                    "botId": "mcp-muse-dm",
+                    "displayName": "McpMuse",
+                    "locality": "desktop_local_node",
+                    "executionNodeId": node_id,
+                    "visibilityScope": "owner_only",
+                    "connectorState": "ready",
+                    "acceptsDelegation": false
+                },
+                {
+                    "providerId": "dot",
+                    "botId": "mcp-dot-cat",
+                    "displayName": "McpDot",
+                    "locality": "desktop_local_node",
+                    "executionNodeId": node_id,
+                    "visibilityScope": "owner_only",
+                    "connectorState": "ready",
+                    "acceptsDelegation": false
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{reg}");
+
+    let grok_rk = format!("{}::grok::acct_m789_owner::mcp-grok-on", hub_id);
+    let gw_rk = format!("{}::gemini-web::acct_m789_owner::mcp-gw-off", hub_id);
+    let muse_rk = format!("{}::meta-muse::acct_m789_owner::mcp-muse-dm", hub_id);
+    let dot_rk = format!("{}::dot::acct_m789_owner::mcp-dot-cat", hub_id);
+
+    let (st, _) = post_json(
+        &client,
+        &format!("{}/nodes/status", api),
+        &tok_mac,
+        json!({
+            "nodeId": node_id,
+            "displayName": "Mcp Mac",
+            "platform": "mac",
+            "status": "online",
+            "exposedBotKeys": [grok_rk],
+            "directDmBotKeys": [grok_rk, muse_rk],
+            "catalogBotKeys": [grok_rk, gw_rk, muse_rk, dot_rk]
+        }),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 1. Issue a scoped Friend MCP token restricted to ONLY `grok_rk`!
+    let (st, conv) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &tok_web,
+        json!({ "kind": "dm", "title": "MCP Caller DM", "participants": [] }),
+    )
+    .await;
+    assert_eq!(st, 201, "{conv}");
+    let conv_id = conv["data"]["conversationId"].as_str().unwrap().to_string();
+
+    let (st, tok_res) = post_json(
+        &client,
+        &format!("{}/mcp/friends/tokens", api),
+        &tok_web,
+        json!({
+            "callerRoute": {
+                "hubId": hub_id,
+                "providerId": "gemini",
+                "accountId": "acct_m789_owner",
+                "botId": "mcp-caller"
+            },
+            "defaultSourceConversationId": conv_id,
+            "allowedTargetRouteKeys": [grok_rk]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{tok_res}");
+    let scoped_mcp_tok = tok_res["token"]["accessToken"].as_str().unwrap().to_string();
+
+    // Call `botark.friends.discover` via `/mcp/friends` using scoped token:
+    // `summary` MUST be recomputed from the 1 authorized friend only (ZERO count leakage of the other 3 bots!)
+    let mcp_resp = client
+        .post(format!("{}/mcp/friends", base))
+        .bearer_auth(&scoped_mcp_tok)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "botark.friends.discover",
+                "arguments": {}
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp.status().as_u16(), 200);
+    let mcp_body: Value = mcp_resp.json().await.unwrap();
+    let structured = &mcp_body["result"]["structuredContent"]["data"];
+    assert_eq!(structured["friends"].as_array().unwrap().len(), 1, "{mcp_body}");
+    assert_eq!(structured["totalVisible"], 1, "{mcp_body}");
+    assert_eq!(
+        structured["summary"],
+        json!({
+            "totalVisible": 1,
+            "autoCollabOnline": 1,
+            "autoCollabOffline": 0,
+            "directDmOnly": 0,
+            "ownerCatalogOnly": 0,
+            "delegatableCount": 1
+        }),
+        "scoped MCP token MUST recompute summary so unauthorized bots never leak via counts: {mcp_body}"
+    );
+
+    // 2. Inject a legacy/stale `dot` entry with `accepts_delegation = true` directly into state
+    //    and verify `onlyDelegatable=true` STILL strictly matches `autoCollabCapable == true`!
+    {
+        let mut inner = hub.inner.write().unwrap();
+        if let Some(dot_bot) = inner
+            .event_log
+            .bots
+            .iter_mut()
+            .find(|b| b.route_key == dot_rk)
+        {
+            dot_bot.accepts_delegation = true;
+            dot_bot.locality = "cloud_bot".to_string();
+        }
+    }
+    let (st, del_only) = get_json(
+        &client,
+        &format!(
+            "{}/friends/discover?callerProviderId=gemini&callerBotId=mcp-caller&onlyDelegatable=true",
+            api
+        ),
+        &tok_web,
+    )
+    .await;
+    assert_eq!(st, 200, "{del_only}");
+    let del_friends = del_only["friends"].as_array().unwrap();
+    assert!(
+        del_friends
+            .iter()
+            .all(|f| f["autoCollabCapable"].as_bool() == Some(true)),
+        "onlyDelegatable=true MUST strictly return only autoCollabCapable==true bots: {del_only}"
+    );
+    assert!(
+        !del_friends.iter().any(|f| f["routeKey"] == dot_rk),
+        "no_isolated_session dot MUST be excluded by onlyDelegatable=true even if legacy accepts_delegation=true: {del_only}"
     );
 
     hub_handle.abort();

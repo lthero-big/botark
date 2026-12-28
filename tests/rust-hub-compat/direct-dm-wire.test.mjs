@@ -270,7 +270,9 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
     ).lastReportedNode
     expect(node.catalogBotKeys.toSorted()).toEqual(keys.toSorted())
     expect(node.directDmBotKeys.toSorted()).toEqual(keys.slice(0, 3).sort())
-    expect(node.exposedBotKeys.toSorted()).toEqual([keys[0], keys[2]].sort())
+    // Server strips BOTH `keys[0]` (grok with acceptsDelegation=false) AND `keys[3]` (dot Calpico)
+    // from `exposedBotKeys`, leaving ONLY `keys[2]` (gemini-web), while directDmBotKeys stays orthogonal!
+    expect(node.exposedBotKeys).toEqual([keys[2]])
     await online()
     const {
       group: { groupId },
