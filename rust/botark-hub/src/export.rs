@@ -401,19 +401,26 @@ fn build_export_message(
     };
     let role = if is_bot { "assistant" } else { "user" }.to_string();
     let text = sanitize_export_text(&msg.text);
-    let quote = msg.reply_to_message_id.as_deref().and_then(|rid| {
-        by_id.get(rid).and_then(|quoted| {
-            if quoted.status != "active" {
-                return None;
-            }
-            let cleaned = sanitize_export_inline(&quoted.text);
-            if cleaned.is_empty() {
-                None
-            } else {
-                Some(truncate_utf8_boundary(&cleaned, 280).to_string())
-            }
+    let quote = if msg.references.iter().any(|r| r.is_selection()) {
+        msg.references
+            .iter()
+            .find_map(|r| r.resolved_selection.as_ref())
+            .map(|q| sanitize_export_inline(&q.exact))
+    } else {
+        msg.reply_to_message_id.as_deref().and_then(|rid| {
+            by_id.get(rid).and_then(|quoted| {
+                if quoted.status != "active" {
+                    return None;
+                }
+                let cleaned = sanitize_export_inline(&quoted.text);
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(truncate_utf8_boundary(&cleaned, 280).to_string())
+                }
+            })
         })
-    });
+    };
     let attachments = msg
         .attachments
         .iter()

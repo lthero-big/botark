@@ -1978,6 +1978,9 @@ async fn rhea_736_batch_limits_rate_limit_and_invalid_id_rejection() {
     assert_eq!(st_m, 201);
 
     let single_ref = MessageReference {
+        selection: None,
+        selection_status: None,
+        resolved_selection: None,
         source_hub_id: "hub-alpha".to_string(),
         source_conversation_id: "conv_synth_group_long".to_string(),
         source_message_id: "msg_synth_0042".to_string(),

@@ -5834,12 +5834,15 @@ async fn handle_connector_run(
                     trigger_msg_rec.and_then(|m| m.reply_to_message_id.as_deref())
                 });
                 effective_reply_to_id_owned = effective_reply_to_id.map(String::from);
-                if is_group_conv {
+                if trigger_msg_rec.is_some_and(|m| m.references.iter().any(MessageReference::is_selection)) {
+                    // The compiler rechecks current visibility and excludes the full source from history.
+                    effective_prompt = pkg.effective_user_prompt.clone();
+                } else if is_group_conv {
                     if let Some(quoted) = effective_reply_to_id.and_then(|rid| {
                         conv_snap
                             .messages
                             .iter()
-                            .find(|m| m.message_id == rid && m.status == "active")
+                            .find(|m| m.message_id == rid && m.status == "active" && m.visibility.can_see(&task_bot_route_key))
                     }) {
                         let quoted_author = quoted
                             .author_display_name
