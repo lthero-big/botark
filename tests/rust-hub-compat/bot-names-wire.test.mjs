@@ -139,9 +139,8 @@ beforeAll(async () => {
       configure: async (config) => (status = { ...status, ...config, status: 'online', relayActive: true }),
     },
   }
-  // A new account has no collaboration policy yet, and the client hides the whole directory without one.
-  expect(await mac.hub().switchCollaborationMode('isolated_account')).toMatchObject({ ok: true })
-  expect(mac.hub().getActiveScopedData()).toMatchObject({ lastSyncedAtMs: expect.any(Number), policy: { accountId } })
+  // A new account has no collaboration policy and must still see and sync its own Bots.
+  expect(mac.hub().getActiveScopedData()).toMatchObject({ lastSyncedAtMs: expect.any(Number), policy: null })
   const { bots, accounts } = mac.useBotStore.getState()
   await mac.hub().changeLocalGrant({ kind: 'publish', grants: bots.map((b) => mac.localGrant(b, accounts[b.activeAccountId])) })
   delete window.botark
