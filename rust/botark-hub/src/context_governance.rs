@@ -496,6 +496,28 @@ fn classify_recovery_action(error_code: &str) -> (bool, &'static str) {
     }
 }
 
+/// Only explicitly selected, live, same-room text crosses the bot boundary.
+/// The caller supplies the target's Layer-2 visibility check on the source.
+pub(crate) fn selected_excerpts(
+    trigger: &HubMessage,
+    route: &str,
+    visible: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    if trigger.status != "active" || !trigger.visibility.can_see(route) {
+        return Vec::new();
+    }
+    trigger
+        .references
+        .iter()
+        .filter(|r| {
+            r.source_conversation_id == trigger.conversation_id && visible(&r.source_message_id)
+        })
+        .filter_map(|r| r.resolved_selection.as_ref())
+        .filter(|q| assert_no_secrets(&q.exact, None).is_ok())
+        .map(|q| q.exact.clone())
+        .collect()
+}
+
 fn is_message_visible_to_bot(vis: &MessageVisibility, bot_route_key: &str) -> bool {
     match vis {
         MessageVisibility::All => true,
@@ -729,7 +751,32 @@ impl ContextGovernanceEngine {
         reply_to_message_id: Option<&str>,
     ) -> HubResult<CompiledHubTurnPackage> {
         let snap = hub.get_conversation_snapshot(ctx, conversation_id)?;
-        let room_memory = self.sync_room_memory(hub, ctx, conversation_id)?;
+        let mut room_memory = self.sync_room_memory(hub, ctx, conversation_id)?;
+        let trigger =
+            trigger_message_id.and_then(|id| snap.messages.iter().find(|m| m.message_id == id));
+        let selected_ids: HashSet<&str> = trigger
+            .into_iter()
+            .flat_map(|m| &m.references)
+            .filter(|r| r.is_selection() && r.source_conversation_id == conversation_id)
+            .map(|r| r.source_message_id.as_str())
+            .collect();
+        let excerpts = trigger
+            .map(|m| {
+                selected_excerpts(m, bot_route_key, |id| {
+                    snap.messages.iter().any(|src| {
+                        src.message_id == id
+                            && src.status == "active"
+                            && is_message_visible_to_bot(&src.visibility, bot_route_key)
+                    })
+                })
+            })
+            .unwrap_or_default();
+        room_memory.entries.retain(|entry| {
+            !entry
+                .source_message_ids
+                .iter()
+                .any(|id| selected_ids.contains(id.as_str()))
+        });
         let persisted_cursor = hub.get_bot_cursor(ctx, conversation_id, bot_route_key)?;
 
         let stateful_capable = supports_stateful_cursor(provider_id);
@@ -852,6 +899,10 @@ impl ContextGovernanceEngine {
                     seq: msg.seq,
                     reason: "acl_restricted".to_string(),
                 });
+                continue;
+            }
+            // Do not also send the whole source via history, focus or reference expansion.
+            if selected_ids.contains(msg.message_id.as_str()) {
                 continue;
             }
             visible_msgs.push(msg);
@@ -1252,6 +1303,19 @@ impl ContextGovernanceEngine {
             None => compiled_prompt,
         };
 
+        let effective_user_prompt = if excerpts.is_empty() {
+            effective_user_prompt
+        } else {
+            let question = strip_accumulated_quoted_text(
+                current_prompt.unwrap_or(&effective_user_prompt),
+                true,
+            );
+            format!(
+                "[Selected text] {}\n\n{}",
+                excerpts.join("\n[Selected text] "),
+                question
+            )
+        };
         let pending_recovery = self.recovery_by_bot_conv.read().unwrap().get(&key).cloned();
 
         Ok(CompiledHubTurnPackage {

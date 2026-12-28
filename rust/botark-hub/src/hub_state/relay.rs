@@ -1724,28 +1724,19 @@ impl HubEngine {
             }
         }
 
-        // Minimal bounded excerpt: ONLY optional quoted reply inside THIS conversation (never full history!)
-        let mut excerpts: Vec<String> = Vec::new();
-        if let Some(rid) = reply_to_message_id {
-            let key = conv_composite_key(&ctx.tenant_id, conversation_id);
-            if let Some(quoted_rec) = inner
-                .event_log
-                .messages_by_conversation
-                .get(&key)
-                .and_then(|list| list.iter().find(|m| m.message_id == rid && m.status == "active"))
-                .filter(|m| m.visibility.can_see(&ctx.actor_id))
-            {
-                let hydrated = Self::hydrate_message(inner, quoted_rec);
-                let excerpt: String = hydrated.text.chars().take(400).collect();
-                if assert_no_secrets(&excerpt, None).is_ok() && !excerpt.is_empty() {
-                    let author_label = hydrated
-                        .author_display_name
-                        .as_deref()
-                        .unwrap_or(&hydrated.author_id);
-                    excerpts.push(format!("[Reply #{} {}]: {}", hydrated.seq, author_label, excerpt));
-                }
-            }
-        }
+        // A message-backed job can wait offline. Resolve excerpts only when it is leased.
+        let excerpts = if source_message_id.is_none() {
+            self.relay_excerpts(
+                inner,
+                ctx,
+                conversation_id,
+                &bot.route_key,
+                None,
+                reply_to_message_id,
+            )
+        } else {
+            Vec::new()
+        };
 
         let conv_title = conv_opt
             .as_ref()
@@ -2029,6 +2020,49 @@ impl HubEngine {
         Ok(bot.clone())
     }
 
+    fn relay_excerpts(
+        &self,
+        inner: &HubInner,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        route: &str,
+        trigger_id: Option<&str>,
+        fallback: Option<&str>,
+    ) -> Vec<String> {
+        let authorized = |id: &str| {
+            Self::authorize_message_access_opaque(inner, ctx, conversation_id, id)
+                .ok()
+                .map(|(_, _, m)| m)
+                .filter(|m| m.status == "active" && m.visibility.can_see(route))
+        };
+        let trigger = trigger_id.and_then(authorized);
+        if let Some(rec) = trigger {
+            if rec.references.iter().any(MessageReference::is_selection) {
+                let msg = self.hydrate_message_for_window(ctx, inner, rec);
+                return crate::context_governance::selected_excerpts(&msg, route, |id| {
+                    authorized(id).is_some()
+                });
+            }
+        }
+        let Some(quoted) = trigger
+            .and_then(|m| m.reply_to_message_id.as_deref())
+            .or(fallback)
+            .and_then(authorized)
+        else {
+            return Vec::new();
+        };
+        let hydrated = Self::hydrate_message(inner, quoted);
+        let excerpt: String = hydrated.text.chars().take(400).collect();
+        if excerpt.is_empty() || assert_no_secrets(&excerpt, None).is_err() {
+            return Vec::new();
+        }
+        let author = hydrated
+            .author_display_name
+            .as_deref()
+            .unwrap_or(&hydrated.author_id);
+        vec![format!("[Reply #{} {}]: {}", hydrated.seq, author, excerpt)]
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn claim_group_relay_jobs(
         &self,
@@ -2161,6 +2195,25 @@ impl HubEngine {
                     .or(snap.provider_session_id.clone())
             };
 
+            let excerpts = if snap.source_message_id.is_some() {
+                let sender = RequestContext {
+                    tenant_id: snap.tenant_id.clone(),
+                    account_id: snap.source_account_id.clone(),
+                    actor_id: snap.source_actor_id.clone(),
+                    device_id: snap.source_device_id.clone(),
+                    peer_id: None,
+                };
+                self.relay_excerpts(
+                    &inner,
+                    &sender,
+                    &snap.conversation_id,
+                    &snap.target_route_key,
+                    snap.source_message_id.as_deref(),
+                    None,
+                )
+            } else {
+                snap.authorized_excerpts.clone()
+            };
             let mut lease_payload = json!({
                 "jobKind": "group_chat_relay",
                 "jobPurpose": snap.job_purpose.as_str(),
@@ -2178,7 +2231,7 @@ impl HubEngine {
                 "isolatedSessionMode": "fresh_session",
                 "includesFullHistory": false,
                 "prompt": snap.prompt,
-                "authorizedExcerpts": snap.authorized_excerpts,
+                "authorizedExcerpts": excerpts,
                 "systemPrefix": snap.system_prefix.clone().unwrap_or_default(),
                 "providerSessionId": latest_provider_session_id,
                 "dedupKey": snap.dedup_key,

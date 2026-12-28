@@ -267,7 +267,10 @@ impl HubEngine {
                     dedup_att_ids.push(att_id);
                 }
             }
-            let item = MessageReference {
+            let mut item = MessageReference {
+                selection: None,
+                selection_status: None,
+                resolved_selection: None,
                 source_hub_id: hub_id,
                 source_conversation_id: conv_id,
                 source_message_id: msg_id,
@@ -275,6 +278,12 @@ impl HubEngine {
             };
             let serialized = serde_json::to_value(&item).unwrap_or(Value::Null);
             assert_no_secrets("", Some(&serialized))?;
+            // Output fields are never trusted. Defer text checks until after opaque ACL.
+            item.selection = raw.selection.clone();
+            if raw.selection.is_none() && raw.selection_status.is_some() {
+                // A redacted pointer must never silently become a full-message quote.
+                item.selection_status = Some("unavailable".into());
+            }
             cleaned.push(item);
         }
         Ok(cleaned)
@@ -290,10 +299,11 @@ impl HubEngine {
         &self,
         inner: &HubInner,
         ctx: &RequestContext,
-        refs: &[MessageReference],
+        refs: &mut [MessageReference],
     ) -> HubResult<()> {
         for r in refs {
             if r.source_hub_id != self.config.hub_id {
+                r.redact("cross_hub");
                 continue;
             }
             let (conv, _, src_msg) = Self::authorize_message_access_opaque(
@@ -302,6 +312,29 @@ impl HubEngine {
                 &r.source_conversation_id,
                 &r.source_message_id,
             )?;
+            if r.is_selection() && src_msg.status != "active" {
+                return Err(HubError::message_unavailable());
+            }
+            if let Some(q) = &mut r.selection {
+                for value in [&q.exact, &q.prefix, &q.suffix] {
+                    assert_no_secrets(value, None)?;
+                }
+                let body = inner
+                    .content_slots
+                    .slots
+                    .get(&src_msg.current_content_slot_id)
+                    .ok_or_else(HubError::message_unavailable)?;
+                if q.source_version.is_none() {
+                    q.source_version = Some(src_msg.version);
+                }
+                *q = super::quote::resolve(body, q, src_msg.version).ok_or_else(|| {
+                    HubError::new(
+                        "INVALID_QUOTE_SELECTION",
+                        "Selection does not match source",
+                        StatusCode::BAD_REQUEST,
+                    )
+                })?;
+            }
             if !r.source_attachment_ids.is_empty() {
                 if src_msg.status == "deleted" {
                     return Err(HubError::message_unavailable());
@@ -324,8 +357,62 @@ impl HubEngine {
         Ok(())
     }
 
-    fn hydrate_message_for_window(inner: &HubInner, rec: &HubMessageRecord) -> HubMessage {
+    pub(super) fn project_reference(
+        &self,
+        inner: &HubInner,
+        ctx: &RequestContext,
+        raw: &MessageReference,
+    ) -> MessageReference {
+        let mut r = raw.clone();
+        if !r.is_selection() {
+            return r;
+        }
+        if r.source_hub_id != self.config.hub_id {
+            r.redact("cross_hub");
+        } else if let Ok((_, _, msg)) = Self::authorize_message_access_opaque(
+            inner,
+            ctx,
+            &r.source_conversation_id,
+            &r.source_message_id,
+        ) {
+            if msg.status != "active" {
+                r.redact("source_deleted");
+            } else if let Some(found) = r.selection.as_ref().and_then(|q| {
+                let body = inner
+                    .content_slots
+                    .slots
+                    .get(&msg.current_content_slot_id)?;
+                super::quote::resolve(body, q, msg.version)
+            }) {
+                let edited = r
+                    .selection
+                    .as_ref()
+                    .and_then(|q| q.source_version)
+                    .is_some_and(|v| v < msg.version);
+                r.selection_status = Some(if edited { "exact_after_edit" } else { "exact" }.into());
+                r.selection = Some(found.clone());
+                r.resolved_selection = Some(found);
+            } else {
+                r.redact("source_edited_unmatched");
+            }
+        } else {
+            r.redact("unavailable");
+        }
+        r
+    }
+
+    pub(super) fn hydrate_message_for_window(
+        &self,
+        ctx: &RequestContext,
+        inner: &HubInner,
+        rec: &HubMessageRecord,
+    ) -> HubMessage {
         let mut msg = Self::hydrate_message(inner, rec);
+        msg.references = rec
+            .references
+            .iter()
+            .map(|r| self.project_reference(inner, ctx, r))
+            .collect();
         if rec.status == "deleted" {
             msg.text.clear();
             msg.revisions.clear();
@@ -390,7 +477,7 @@ impl HubEngine {
 
         let messages: Vec<HubMessage> = slice
             .iter()
-            .map(|rec| Self::hydrate_message_for_window(&inner, rec))
+            .map(|rec| self.hydrate_message_for_window(ctx, &inner, rec))
             .collect();
         let first_seq = slice.first().map(|m| m.seq);
         let last_seq = slice.last().map(|m| m.seq);
@@ -502,7 +589,7 @@ impl HubEngine {
 
         let messages: Vec<HubMessage> = page
             .iter()
-            .map(|rec| Self::hydrate_message_for_window(&inner, rec))
+            .map(|rec| self.hydrate_message_for_window(ctx, &inner, rec))
             .collect();
         let first_seq = page.first().map(|m| m.seq);
         let last_seq = page.last().map(|m| m.seq);
@@ -583,7 +670,8 @@ impl HubEngine {
         let mut unavailable_count: usize = 0;
         let mut cross_hub_count: usize = 0;
 
-        for r in clean_refs {
+        for raw in clean_refs {
+            let mut r = self.project_reference(&inner, ctx, &raw);
             if r.source_hub_id != self.config.hub_id {
                 cross_hub_count += 1;
                 results.push(ResolvedMessageReferenceItem::CrossHub {
@@ -691,6 +779,7 @@ impl HubEngine {
             }
 
             if forged_or_invalid_att {
+                r.redact("unavailable");
                 unavailable_count += 1;
                 results.push(ResolvedMessageReferenceItem::Unavailable {
                     reference: r,
@@ -730,11 +819,24 @@ impl HubEngine {
                 build_canonical_permalink(origin, &conv.conversation_id, &msg.message_id, None).ok()
             });
 
+            let (text_preview, has_more_text) = if r.is_selection() {
+                (
+                    r.resolved_selection
+                        .as_ref()
+                        .map(|q| q.exact.clone())
+                        .unwrap_or_default(),
+                    false,
+                )
+            } else {
+                (text_preview, has_more_text)
+            };
             resolved_count += 1;
             results.push(ResolvedMessageReferenceItem::Resolved {
-                reference: r,
+                reference: r.clone(),
                 reason_code: "OK".to_string(),
                 preview: ResolvedMessageReferencePreview {
+                    selection_status: r.selection_status,
+                    resolved_selection: r.resolved_selection,
                     hub_id: self.config.hub_id.clone(),
                     conversation_id: conv.conversation_id.clone(),
                     conversation_title: conv.title.clone(),
@@ -776,5 +878,19 @@ impl HubEngine {
         let _ = self.persist_security_state(&mut inner);
 
         Ok(results)
+    }
+}
+
+impl MessageReference {
+    pub(crate) fn is_selection(&self) -> bool {
+        self.selection.is_some() || self.selection_status.is_some()
+    }
+
+    pub(super) fn redact(&mut self, status: &str) {
+        if self.is_selection() {
+            self.selection = None;
+            self.resolved_selection = None;
+            self.selection_status = Some(status.into());
+        }
     }
 }
