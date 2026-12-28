@@ -1523,7 +1523,7 @@ async fn test_legacy_stale_account_policy_blocked_in_collab_and_shared_registrat
     )
     .await;
     assert_eq!(st, 201, "{msg_a}");
-    let src_msg_id = msg_a["message"]["messageId"].as_str().unwrap().to_string();
+    let src_msg_id = msg_a["data"]["messageId"].as_str().unwrap().to_string();
 
     // Inject stale pre-RHEA-763 account_policies pointing both accounts at an unregistered
     // legacy workspaceId ("ws_legacy_unregistered_999") WITHOUT any HubWorkspaceRecord in shared_workspaces!
