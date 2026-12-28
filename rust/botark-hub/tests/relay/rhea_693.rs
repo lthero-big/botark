@@ -345,11 +345,21 @@ async fn s2_to_s10_pull_only_relay() {
                 true
             );
             assert_eq!(post_json(&c, &done, &tok, result.clone()).await.0, 409);
-            let outcome = if turn == 5 {
-                "remote_interrupted"
-            } else {
-                "local_wait_aborted"
-            };
+            if turn == 5 {
+                // gemini-web has no remote cancel RPC: spoofing `remote_interrupted` must fail closed 400
+                assert_eq!(
+                    post_json(
+                        &c,
+                        &done,
+                        &tok,
+                        json!({"outcome":"cancelled","cancellationOutcome":"remote_interrupted"})
+                    )
+                    .await
+                    .0,
+                    400
+                );
+            }
+            let outcome = "local_wait_aborted";
             assert_eq!(
                 post_json(
                     &c,

@@ -996,7 +996,7 @@ async fn s11_rust_external_mcp_discover_parallel_cancel_and_security_guards() {
     .await;
     assert_eq!(st, 200, "{cancel_res}");
 
-    // Local node observes `cancelRequested: true` and finishes honest remote_interrupted
+    // Local node observes `cancelRequested: true` and finishes honest local_wait_aborted (gemini-web has no remote cancel RPC)
     let (st, hb_cancel) = post_json(
         &client,
         &format!("{jobs_base}/{c_lease_id}/heartbeat"),
@@ -1011,18 +1011,18 @@ async fn s11_rust_external_mcp_discover_parallel_cancel_and_security_guards() {
         &client,
         &format!("{jobs_base}/{c_lease_id}/complete"),
         &tok_owner,
-        json!({ "outcome": "cancelled", "cancellationOutcome": "remote_interrupted" }),
+        json!({ "outcome": "cancelled", "cancellationOutcome": "local_wait_aborted" }),
     )
     .await;
     assert_eq!(st, 200, "{done_cancel}");
-    assert_eq!(done_cancel["cancellationOutcome"], "remote_interrupted");
+    assert_eq!(done_cancel["cancellationOutcome"], "local_wait_aborted");
 
     let (st, cancelled_batch_res) = cancel_batch_fut.await.unwrap();
     assert_eq!(st, 200, "{cancelled_batch_res}");
     assert_eq!(
         cancelled_batch_res["result"]["structuredContent"]["data"]["batch"]["tasks"][0]
             ["cancellationOutcome"],
-        "remote_interrupted"
+        "local_wait_aborted"
     );
 
     // 13. Token revocation & backing device revocation never bypassed
