@@ -66,7 +66,11 @@ internal fun HubState.permalink(room: String, row: JsonObject): String? = runCat
 }.getOrNull()
 
 internal data class ReadingPosition(val anchor: String, val offset: Int)
-internal data class ReadingFrame(val link: MessageLink, val position: ReadingPosition? = null) {
+internal data class ReadingFrame(
+    val link: MessageLink,
+    val position: ReadingPosition? = null,
+    val highlightSelection: MessageTextQuoteSelector? = null
+) {
     val destination get() = position?.let { link.copy(message = it.anchor) } ?: link
 }
 
@@ -78,7 +82,7 @@ internal fun JsonObject.readWindow(profile: HubProfile, link: MessageLink, previ
     require(this["ok"] == JsonPrimitive(true) && id("hubId") == profile.hubId)
     checkOwner(profile,link.room)
     val page = getValue("messages").jsonArray.map {
-        it.jsonObject.apply {
+        sanitizeMessageRow(it.jsonObject).apply {
             checkOwner(profile,link.room)
             require(stableId(id("messageId")) && getValue("seq").jsonPrimitive.long > 0)
             id("authorId")
@@ -102,8 +106,23 @@ internal fun JsonObject.readWindow(profile: HubProfile, link: MessageLink, previ
 
 internal const val UNAVAILABLE_MESSAGE = "原消息不可用"
 internal data class ReferencePreview(
-    val link: MessageLink, val text: String, val files: List<JsonObject>, val conversationKind: String?
+    val link: MessageLink,
+    val text: String,
+    val files: List<JsonObject>,
+    val conversationKind: String?,
+    val selectionStatus: QuoteSelectionStatus? = null,
+    val resolvedSelection: MessageTextQuoteSelector? = null
 )
+
+internal sealed class ReferenceOutcome {
+    data class Resolved(val preview: ReferencePreview) : ReferenceOutcome()
+    data class Degraded(
+        val link: MessageLink,
+        val status: QuoteSelectionStatus?,
+        val message: String,
+        val canJumpToMessage: Boolean = false
+    ) : ReferenceOutcome()
+}
 
 internal fun JsonObject.readReference(profile: HubProfile, link: MessageLink, files: List<String>): ReferencePreview {
     require(this["ok"] == JsonPrimitive(true) && id("hubId") == profile.hubId)
@@ -115,5 +134,91 @@ internal fun JsonObject.readReference(profile: HubProfile, link: MessageLink, fi
     val attachments = preview.getValue("attachments").jsonArray.map {
         it.jsonObject.apply { require(stableId(id("attachmentId")) && (files.isEmpty() || id("attachmentId") in files) && id("status") == "bound") }
     }
-    return ReferencePreview(link,preview.field("textPreview").take(300),attachments,preview.string("conversationKind"))
+    val refObj = result["ref"] as? JsonObject
+    val rawStatus = preview.string("selectionStatus") ?: refObj?.string("selectionStatus")
+    val selectionStatus = QuoteSelectionStatus.fromWire(rawStatus)
+    val isSelection = rawStatus != null || (refObj != null && isSelectionReferenceObject(refObj))
+    val resolvedSelection = if (selectionStatus?.isAuthorizedExcerpt == true) {
+        parseQuoteSelectorOrNull(preview["resolvedSelection"])
+            ?: parseQuoteSelectorOrNull(refObj?.get("resolvedSelection"))
+    } else {
+        null
+    }
+    val effectiveStatus = when {
+        !isSelection -> null
+        selectionStatus == null -> QuoteSelectionStatus.UNAVAILABLE
+        selectionStatus.isAuthorizedExcerpt && resolvedSelection == null -> QuoteSelectionStatus.UNAVAILABLE
+        else -> selectionStatus
+    }
+    val safeText = when {
+        !isSelection -> preview.field("textPreview").take(300)
+        effectiveStatus?.isAuthorizedExcerpt == true && resolvedSelection != null -> resolvedSelection.exact
+        else -> ""
+    }
+    return ReferencePreview(
+        link = link,
+        text = safeText,
+        files = attachments,
+        conversationKind = preview.string("conversationKind"),
+        selectionStatus = effectiveStatus,
+        resolvedSelection = resolvedSelection
+    )
+}
+
+internal fun JsonObject.readReferenceOutcome(
+    profile: HubProfile,
+    link: MessageLink,
+    files: List<String>,
+    isSelectionRef: Boolean
+): ReferenceOutcome {
+    require(this["ok"] == JsonPrimitive(true) && id("hubId") == profile.hubId)
+    val result = getValue("results").jsonArray.single().jsonObject
+    val refObj = result["ref"] as? JsonObject
+    val selectionMode = isSelectionRef || (refObj != null && isSelectionReferenceObject(refObj))
+    return when (result.id("status")) {
+        "resolved" -> {
+            val preview = readReference(profile, link, files)
+            val status = preview.selectionStatus
+            when {
+                selectionMode && status == QuoteSelectionStatus.SOURCE_EDITED_UNMATCHED ->
+                    ReferenceOutcome.Degraded(
+                        link = link,
+                        status = QuoteSelectionStatus.SOURCE_EDITED_UNMATCHED,
+                        message = QuoteSelectionStatus.SOURCE_EDITED_UNMATCHED.degradedNotice!!,
+                        canJumpToMessage = true
+                    )
+                selectionMode && (status == null || !status.isAuthorizedExcerpt || preview.resolvedSelection == null) -> {
+                    val degraded = status?.takeUnless { it.isAuthorizedExcerpt } ?: QuoteSelectionStatus.UNAVAILABLE
+                    ReferenceOutcome.Degraded(
+                        link = link,
+                        status = degraded,
+                        message = degraded.degradedNotice ?: UNAVAILABLE_MESSAGE,
+                        canJumpToMessage = false
+                    )
+                }
+                else -> ReferenceOutcome.Resolved(preview)
+            }
+        }
+        "deleted" -> {
+            val status = if (selectionMode) QuoteSelectionStatus.SOURCE_DELETED else null
+            ReferenceOutcome.Degraded(
+                link = link,
+                status = status,
+                message = QuoteSelectionStatus.SOURCE_DELETED.degradedNotice!!,
+                canJumpToMessage = false
+            )
+        }
+        "cross_hub" -> ReferenceOutcome.Degraded(
+            link = link,
+            status = QuoteSelectionStatus.CROSS_HUB,
+            message = QuoteSelectionStatus.CROSS_HUB.degradedNotice!!,
+            canJumpToMessage = false
+        )
+        else -> ReferenceOutcome.Degraded(
+            link = link,
+            status = if (selectionMode) QuoteSelectionStatus.UNAVAILABLE else null,
+            message = UNAVAILABLE_MESSAGE,
+            canJumpToMessage = false
+        )
+    }
 }
