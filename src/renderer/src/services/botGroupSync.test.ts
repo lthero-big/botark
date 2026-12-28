@@ -623,6 +623,21 @@ describe('conversations and Bots without a local copy', () => {
     expect(hub.groupOf(CLOUD)).toBe('Renamed')
   })
 
+  it('takes a group, and its removal, from a live event', async () => {
+    await setup({ desktop: false })
+    const group = hub.group('One')
+    await refresh()
+    const shown = () => useHubConnectionStore.getState().scopedData[SCOPE]!.bots.find((b) => b.routeKey === CLOUD)!.groupId
+    const send = (groupId: string | null, entityVersion: number) => useHubConnectionStore.getState().applyLiveWsEventForTest(HUB, ACCOUNT, {
+      conversationId: '', opaqueCursor: '', event: { type: 'bot.updated', conversationId: '', occurredAtMs: 1,
+        payload: { route: hub.bot(CLOUD).route, displayName: 'Cloud', groupId, entityVersion } }
+    } as never)
+    send(group, 500)
+    expect(shown()).toBe(group)
+    send(null, 501)
+    expect(shown()).toBeUndefined()
+  })
+
   it('says so when the target group was just deleted, or the Hub is unreachable', async () => {
     await setup({ desktop: false })
     hub.group('One')
