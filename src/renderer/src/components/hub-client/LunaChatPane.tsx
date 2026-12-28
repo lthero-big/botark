@@ -1,4 +1,6 @@
-import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
+import { relayReady } from '@/lib/workspaceDirectory'
+import { buildLocalRouteMapping, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
+import { useBotStore } from '@/store/botStore'
 import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import {
   useCallback,
@@ -1640,6 +1642,39 @@ export function LunaChatPane({
     }
   }, [readyDraftAttachments.length])
 
+  const cancelDirectDmRelayJob = useHubConnectionStore((s) => s.cancelDirectDmRelayJob)
+  const localBots = useBotStore((s) => s.bots)
+  const localAccounts = useBotStore((s) => s.accounts)
+  const localMessagesMap = useBotStore((s) => s.messages)
+  const [matchedLocalBotId, setMatchedLocalBotId] = useState<string | null>(null)
+  const earlyPrimaryDmRouteKey =
+    activeConv?.kind === 'dm' && activeConv.participants.find((p) => p.kind === 'bot')?.route
+      ? buildBotRouteKey(activeConv.participants.find((p) => p.kind === 'bot')!.route!)
+      : activeConv?.kind === 'dm' && activeConv.primaryBotRoute
+        ? buildBotRouteKey(activeConv.primaryBotRoute)
+        : undefined
+  useEffect(() => {
+    if (!earlyPrimaryDmRouteKey || !profile?.hubId || !session?.accountId || !session?.deviceId) {
+      setMatchedLocalBotId(null)
+      return
+    }
+    let stale = false
+    void buildLocalRouteMapping(
+      profile.hubId,
+      session.accountId,
+      session.deviceId,
+      localBots,
+      localAccounts
+    )
+      .then((res) => {
+        if (!stale) setMatchedLocalBotId(res.routeKeyToLocalBotId.get(earlyPrimaryDmRouteKey) ?? null)
+      })
+      .catch(() => undefined)
+    return () => {
+      stale = true
+    }
+  }, [earlyPrimaryDmRouteKey, profile?.hubId, session?.accountId, session?.deviceId, localBots, localAccounts])
+
   if (!profile || !session || !scoped || !activeConvId) {
     return (
       <div className="flex h-full flex-col items-center justify-center bg-main p-8 text-center">
@@ -2204,8 +2239,24 @@ export function LunaChatPane({
     if (dx > 10 || dy > 10) clearLongPressTimer()
   }
 
+  const legacyLocalMessages = matchedLocalBotId ? (localMessagesMap[matchedLocalBotId] ?? []) : []
   const activeAlert =
     scoped.offlineNodeAlert?.conversationId === activeConvId ? scoped.offlineNodeAlert : null
+  const activeRelayJobs = scoped.directDmRelayJobsByConversationId?.[activeConvId] ?? []
+  const formatCancellationLabel = (outcome?: string): string => {
+    switch (outcome) {
+      case 'queued_cancelled':
+        return '已从离线队列取消（未发送）'
+      case 'remote_interrupted':
+        return '已请求远端中断'
+      case 'local_wait_aborted':
+        return '已停止等待（远端可能仍在收尾）'
+      case 'revoked_cancelled':
+        return '已因撤权终止'
+      default:
+        return '已取消'
+    }
+  }
 
   const renderCollaborationEventCard = (msg: HubMessageView, ev: HubCollaborationEventData) => {
     // RHEA-686: If this timeline event binds to a Rust Hub FriendCollabRun, upgrade the
@@ -2852,7 +2903,7 @@ export function LunaChatPane({
         />
       )}
 
-      {/* Explicit 503 EXECUTION_NODE_OFFLINE Alert Banner */}
+      {/* Explicit Execution Node Offline Alert Banner */}
       {activeAlert && (
         <div
           role="alert"
@@ -2863,8 +2914,8 @@ export function LunaChatPane({
             <MonitorOff className="mt-0.5 size-4 shrink-0 text-status-error-ink" aria-hidden />
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded bg-status-error px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-white">
-                  503 EXECUTION_NODE_OFFLINE
+                <span className="rounded-md bg-status-error/15 px-1.5 py-0.5 text-[11px] font-medium text-status-error-ink">
+                  节点离线
                 </span>
                 <span className="text-[12.5px] font-semibold text-ink">
                   本地执行节点「{activeAlert.nodeName}」离线
@@ -2878,16 +2929,33 @@ export function LunaChatPane({
                   size="sm"
                   data-testid="queue-offline-node-msg-btn"
                   onClick={() => {
+                    if (activeAlert.queueable) {
+                      void sendMessage({
+                        conversationId: activeAlert.conversationId,
+                        text: activeAlert.pendingText,
+                        mentions: [activeAlert.route],
+                        offlineQueuePolicy: 'queue_cancellable',
+                        offlineQueueTtlMs: 900_000
+                      }).then((res) => {
+                        if (res.ok) {
+                          dismissOfflineNodeAlert()
+                          updateDraft('')
+                        }
+                      })
+                      return
+                    }
                     enqueueOfflineMessage({
                       conversationId: activeAlert.conversationId,
                       text: activeAlert.pendingText,
                       mentions: [activeAlert.route],
-                      reason: `503 EXECUTION_NODE_OFFLINE（节点 ${activeAlert.nodeName} 离线排队）`
+                      reason: `本地执行节点「${activeAlert.nodeName}」离线排队`
                     })
                     updateDraft('')
                   }}
                 >
-                  加入离线队列
+                  {activeAlert.queueable
+                    ? '加入离线队列（15 分钟内上线自动发送，可随时取消）'
+                    : '加入离线队列'}
                 </Button>
                 <Button size="sm" variant="secondary" onClick={dismissOfflineNodeAlert}>
                   关闭
@@ -2993,6 +3061,26 @@ export function LunaChatPane({
           data-rendered-count={renderedTimeline.length}
           data-total-count={visibleTimeline.length}
         >
+          {convKind === 'dm' && legacyLocalMessages.length > 0 && (
+            <details
+              data-testid="legacy-local-dm-history"
+              className="rounded-xl border border-line bg-surface/70 px-3 py-2 text-[12px] text-ink-secondary"
+            >
+              <summary className="cursor-pointer font-medium text-ink select-none">
+                本机历史（仅本地 · {legacyLocalMessages.length} 条，未上传）
+              </summary>
+              <div className="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-t border-line/70 pt-2">
+                {legacyLocalMessages.slice(-20).map((m) => (
+                  <div key={m.id} className="text-[11.5px] leading-relaxed">
+                    <span className="font-medium text-ink">
+                      {m.role === 'user' ? '我' : primaryBotParticipant?.displayName ?? 'Bot'}：
+                    </span>
+                    <span className="whitespace-pre-wrap text-ink-secondary">{m.text}</span>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
           {activeContextWindow?.hasBefore && windowStart === 0 && (
             <div className="flex justify-center pb-1">
               <button
@@ -3602,6 +3690,96 @@ export function LunaChatPane({
               ))}
             </div>
           )}
+          {activeRelayJobs.length > 0 && (
+            <div data-testid="direct-dm-relay-jobs" className="space-y-2 pt-1">
+              {activeRelayJobs.map((job) => {
+                const isRunning = ['queued', 'claimed', 'running', 'streaming', 'dispatching', 'accepted_by_platform', 'waiting_platform_approval'].includes(job.state)
+                const isQueuedOffline = job.state === 'queued_offline'
+                const isCancelled = job.state === 'cancelled' || job.state === 'revoked_cancelled'
+                const isTerminalErr = ['failed', 'timeout', 'node_offline', 'auth_expired'].includes(job.state)
+                const remainingMin = job.expiresAtMs
+                  ? Math.max(1, Math.ceil((job.expiresAtMs - Date.now()) / 60_000))
+                  : 15
+                if (job.state === 'completed') return null
+                return (
+                  <div
+                    key={job.jobId}
+                    data-testid={`direct-dm-relay-job-${job.jobId}`}
+                    data-relay-state={job.state}
+                    className="flex flex-wrap items-start justify-between gap-2.5 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[12.5px] shadow-soft"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-ink">
+                          {isQueuedOffline
+                            ? `离线队列待发（约 ${remainingMin} 分钟内节点上线后自动发送）`
+                            : job.state === 'waiting_platform_approval'
+                              ? '等待平台审批确认'
+                              : isRunning
+                                ? '正在通过本地执行节点生成回复'
+                                : isCancelled
+                                  ? formatCancellationLabel(job.cancellationOutcome)
+                                  : isTerminalErr
+                                    ? job.state === 'timeout'
+                                      ? '本轮生成已超时'
+                                      : job.state === 'auth_expired'
+                                        ? '平台登录已过期，请在桌面端重新登录'
+                                        : '本轮执行未完成'
+                                    : job.state}
+                        </span>
+                        {(isQueuedOffline || isTerminalErr || job.state === 'waiting_platform_approval') && (
+                          <span
+                            className={cn(
+                              'rounded-md px-1.5 py-0.2 text-[10.5px] font-medium',
+                              isTerminalErr
+                                ? 'bg-status-error/12 text-status-error'
+                                : 'bg-status-attention/15 text-status-attention-ink'
+                            )}
+                          >
+                            {isQueuedOffline
+                              ? '离线排队'
+                              : job.state === 'waiting_platform_approval'
+                                ? '待审批'
+                                : job.state === 'timeout'
+                                  ? '超时'
+                                  : '异常'}
+                          </span>
+                        )}
+                      </div>
+                      {job.progressPreview && isRunning && (
+                        <p
+                          data-testid="direct-dm-progress-preview"
+                          className="line-clamp-3 whitespace-pre-wrap text-[12px] text-ink-secondary"
+                        >
+                          {job.progressPreview}
+                        </p>
+                      )}
+                      {job.promptPreview && isQueuedOffline && (
+                        <p className="truncate text-[11.5px] text-ink-muted">
+                          待发内容：{job.promptPreview}
+                        </p>
+                      )}
+                      {job.platformApprovalRef && (
+                        <p className="font-mono text-[11px] text-ink-muted">
+                          审批参考：{job.platformApprovalRef}
+                        </p>
+                      )}
+                    </div>
+                    {(isRunning || isQueuedOffline) && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid={`cancel-relay-job-${job.jobId}`}
+                        onClick={() => void cancelDirectDmRelayJob(activeConvId, job.jobId)}
+                      >
+                        {isQueuedOffline ? '取消排队' : '停止生成'}
+                      </Button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
           {activeRuns.length > 0 && (
             <div
               data-testid="timeline-active-runs"
@@ -3801,15 +3979,26 @@ export function LunaChatPane({
                         {cand.isDuplicateName && (
                           <span
                             data-testid="group-mention-disambig"
-                            className="shrink-0 rounded-full bg-status-attention/15 px-1.5 py-0.2 text-[10px] font-medium text-status-attention-ink"
+                            className="truncate text-[11px] font-normal text-ink-muted"
                           >
-                            {cand.disambiguationTag}
+                            · {cand.disambiguationTag}
                           </span>
                         )}
                       </span>
-                      <span className="block truncate text-[11px] text-ink-muted">
-                        {entry && directoryLabel(entry, scoped.nodes, wsStatus === 'connected')}
-                      </span>
+                      {entry && (() => {
+                        const summary = summarizeHubBotAvailability(
+                          entry,
+                          scoped.nodes,
+                          wsStatus === 'connected',
+                          'group_or_collab'
+                        )
+                        if (summary.isHealthyNormal || !summary.shortReason) return null
+                        return (
+                          <span className="block truncate text-[11px] text-ink-muted">
+                            {summary.shortReason}
+                          </span>
+                        )
+                      })()}
                     </span>
                     {alreadyPicked && <Check className="size-3.5 shrink-0 text-accent-600" aria-hidden />}
                   </button>

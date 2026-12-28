@@ -102,6 +102,11 @@ export interface BotAvailabilityInput {
 export interface BotAvailabilityResolution {
   readonly connectorState?: HubBotDirectoryItem['connectorState']
   readonly executionCapability?: HubBotDirectoryItem['executionCapability']
+  readonly directDmExecutionCapability?: HubBotDirectoryItem['directDmCapability']
+  readonly directDmAvailable?: boolean
+  readonly directDmState?: BotAvailabilityState | 'catalog_only_manual_bridge'
+  readonly autoCollabExecutionCapability?: HubBotDirectoryItem['executionCapability']
+  readonly autoCollabAvailable?: boolean
   readonly closedPlatformCollabCapability?: ClosedPlatformCollabCapability
   readonly state: BotAvailabilityState
   readonly providerId: string
@@ -535,13 +540,59 @@ export function resolveHubBotAvailability(input: {
     errorCode,
     errorMessage
   })
-  if (bot.locality !== 'desktop_local_node' || !bot.executionCapability) return resolved
-  if (localRelayReady(bot, nodes, nowMs)) return { ...resolved, connectorState: bot.connectorState, executionCapability: bot.executionCapability }
-  const manual = bot.providerId !== 'gemini-web' || bot.executionCapability !== 'remote_isolated_relay'
+  if (bot.locality !== 'desktop_local_node' || (!bot.executionCapability && !bot.directDmCapability)) return resolved
+  const autoCollabReady = localRelayReady(bot, nodes, nowMs)
+  const directDmReady = localDirectDmRelayReady(bot, nodes, nowMs)
+  const directDmCap =
+    bot.directDmCapability ??
+    (supportsLocalDirectDmRelay(bot.providerId) && bot.executionCapability === 'remote_isolated_relay'
+      ? 'remote_isolated_relay'
+      : 'catalog_only_manual_bridge')
+  const autoCollabCap = bot.executionCapability ?? 'catalog_only_manual_bridge'
+  if (autoCollabReady || directDmReady) {
+    return {
+      ...resolved,
+      connectorState: bot.connectorState,
+      executionCapability: autoCollabCap,
+      directDmExecutionCapability: directDmCap,
+      directDmAvailable: directDmReady,
+      directDmState: directDmReady ? 'local_online' : 'waiting_local_node',
+      autoCollabExecutionCapability: autoCollabCap,
+      autoCollabAvailable: autoCollabReady
+    }
+  }
+  const manual = !supportsLocalDirectDmRelay(bot.providerId) || directDmCap !== 'remote_isolated_relay'
   const label = manual ? '仅目录可见 · 手工桥接' : bot.connectorState !== 'ready' ? '请在桌面重新登录' : '等待本地节点'
-  return { ...resolved, connectorState: bot.connectorState, executionCapability: bot.executionCapability,
-    isAvailable: false, isHealthyNormal: false, dotTone: 'offline', state: 'waiting_local_node',
-    label, compactLabel: label, detail: label, recoveryAction: 'none', recoveryLabel: undefined }
+  return {
+    ...resolved,
+    connectorState: bot.connectorState,
+    executionCapability: autoCollabCap,
+    directDmExecutionCapability: directDmCap,
+    directDmAvailable: false,
+    directDmState: manual ? 'catalog_only_manual_bridge' : bot.connectorState !== 'ready' ? 'unconnected' : 'waiting_local_node',
+    autoCollabExecutionCapability: autoCollabCap,
+    autoCollabAvailable: false,
+    isAvailable: false,
+    isHealthyNormal: false,
+    dotTone: 'offline',
+    state: 'waiting_local_node',
+    label,
+    compactLabel: label,
+    detail: label,
+    recoveryAction: 'none',
+    recoveryLabel: undefined
+  }
+}
+
+export const VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS = ['gemini-web', 'grok', 'meta-muse'] as const
+export const VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS = ['gemini-web'] as const
+
+export function supportsLocalDirectDmRelay(providerId: string): boolean {
+  return (VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS as readonly string[]).includes(providerId)
+}
+
+export function supportsLocalAutoCollabRelay(providerId: string): boolean {
+  return (VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS as readonly string[]).includes(providerId)
 }
 
 export function directoryNode(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[]) {
@@ -554,9 +605,20 @@ export function freshNode(node?: HubExecutionNodeStatus, now = Date.now()) {
     node.lastHeartbeatAtMs - now <= MAX_FUTURE_HEARTBEAT_SKEW_MS
 }
 
+export function localDirectDmRelayReady(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], now = Date.now()) {
+  const node = directoryNode(bot, nodes)
+  if (!bot.enabled || !supportsLocalDirectDmRelay(bot.providerId)) return false
+  const directCap = bot.directDmCapability ?? (bot.providerId === 'gemini-web' ? bot.executionCapability : undefined)
+  if (directCap !== 'remote_isolated_relay') return false
+  if (bot.connectorState !== 'ready') return false
+  if (bot.availability?.directDmAvailable === false) return false
+  if (!freshNode(node, now)) return false
+  return Boolean(node?.directDmBotKeys?.includes(bot.routeKey) || node?.exposedBotKeys.includes(bot.routeKey))
+}
+
 export function localRelayReady(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], now = Date.now()) {
   const node = directoryNode(bot, nodes)
-  return bot.enabled && bot.providerId === 'gemini-web' && bot.executionCapability === 'remote_isolated_relay' &&
+  return bot.enabled && supportsLocalAutoCollabRelay(bot.providerId) && bot.executionCapability === 'remote_isolated_relay' &&
     bot.connectorState === 'ready' && bot.availability?.isAvailable === true &&
     freshNode(node, now) && !!node?.exposedBotKeys.includes(bot.routeKey)
 }
@@ -615,6 +677,8 @@ export interface ClosedPlatformCollabCapability {
 
 export interface LocalNodeCollabJobLease {
   readonly jobKind?: 'group_chat_relay' | 'friend_collab'
+  readonly jobPurpose?: 'direct_dm' | 'group_chat_relay' | 'auto_friend_collab'
+  readonly conversationId?: string
   readonly prompt?: string
   readonly nodeId?: string
   readonly deviceId?: string
@@ -631,7 +695,8 @@ export interface LocalNodeCollabJobLease {
   readonly turnIndex: number
   readonly isolatedSessionMode: 'fresh_session'
   readonly includesFullHistory: false
-  readonly collabProviderSessionId: string | null
+  readonly providerSessionId?: string | null
+  readonly collabProviderSessionId?: string | null
   readonly systemPrefix: string
   readonly coreQuestion: string
   readonly authorizedExcerpts: readonly string[]

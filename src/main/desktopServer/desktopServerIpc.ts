@@ -19,13 +19,20 @@ import { authFailure, validDesktopInvite } from './desktopAuth'
 import { DesktopHubProxyService } from './hubProxyService'
 import { probeHubHealth } from './hubTransport'
 import { geminiRelay } from './geminiRelay'
+import { grokRelay } from './grokRelay'
+import { museRelay } from './museRelay'
 import { LocalRelayWorker, LocalExecutionNodeManager } from './localExecutionNode'
 import { NativeHubSocket } from './nativeHubSocket'
 import { getDesktopNetworkPolicySnapshot } from './networkSecurity'
+import { RelaySessionStore } from './relaySessionStore'
 import { DesktopServerProfileStore } from './serverProfileStore'
+import {
+  supportsLocalAutoCollabRelay,
+  supportsLocalDirectDmRelay
+} from '@shared/hub/botAvailability'
 
 let storeSingleton: DesktopServerProfileStore | null = null
-const relayAccounts = new Map<string, string>()
+let relaySessionStoreSingleton: RelaySessionStore | null = null
 let nodeManagerSingleton: LocalExecutionNodeManager | null = null
 let proxyServiceSingleton: DesktopHubProxyService | null = null
 const nativeSocket = new NativeHubSocket()
@@ -46,10 +53,26 @@ export function getDesktopServerProfileStore(): DesktopServerProfileStore {
   return storeSingleton
 }
 
+export function getRelaySessionStore(): RelaySessionStore {
+  if (!relaySessionStoreSingleton) {
+    relaySessionStoreSingleton = new RelaySessionStore({
+      userDataDir: app.getPath('userData')
+    })
+  }
+  return relaySessionStoreSingleton
+}
+
 export function getLocalExecutionNodeManager(): LocalExecutionNodeManager {
   if (!nodeManagerSingleton) {
+    const sessionStore = getRelaySessionStore()
     nodeManagerSingleton = new LocalExecutionNodeManager({
-      relay: new LocalRelayWorker(new Map([['gemini-web', geminiRelay(relayAccounts)]])),
+      relay: new LocalRelayWorker(
+        new Map([
+          ['gemini-web', geminiRelay(sessionStore, sessionStore)],
+          ['grok', grokRelay(sessionStore, sessionStore)],
+          ['meta-muse', museRelay(sessionStore, sessionStore)]
+        ])
+      ),
       store: getDesktopServerProfileStore()
     })
   }
@@ -185,7 +208,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       const activeNode = nodeManager.getStatus()
       if (activeNode.hubId === prev.hubId) {
         // setOffline stops the relay and local access synchronously. Only the old Hub report is remote.
-        relayAccounts.clear()
+        getRelaySessionStore().setBindings([], new Set())
         void nodeManager.setOffline('switched_hub_or_account').catch(() => undefined)
       }
     }
@@ -263,7 +286,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     nativeSocket.reset({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
     const activeNode = nodeManager.getStatus()
     if (activeNode.hubId === ref.hubId.trim() && activeNode.accountId === ref.accountId.trim()) {
-      relayAccounts.clear()
+      getRelaySessionStore().setBindings([], new Set())
       await nodeManager.setOffline('session_cleared')
     }
     const result = await store.clearSession(ref)
@@ -420,25 +443,61 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     const input = rawInput as DesktopExecutionNodeConfigInput
     const active = store.getActiveSelection()
     if (input.hubId !== active.hubId || input.accountId !== active.accountId) throw new Error('Inactive Hub account')
-    const keys = input.exposedBotKeys ?? []
-    const catalog = input.catalogBotKeys ?? keys
-    if (catalog.some(key => {
+    const exposedKeys = Array.from(new Set((input.exposedBotKeys ?? []).map((k) => k.trim()).filter(Boolean)))
+    const directDmKeys = Array.from(new Set((input.directDmBotKeys ?? []).map((k) => k.trim()).filter(Boolean)))
+    const catalog = Array.from(
+      new Set([...(input.catalogBotKeys ?? []), ...exposedKeys, ...directDmKeys].map((k) => k.trim()).filter(Boolean))
+    )
+    const parseRouteParts = (key: string): [string, string, string, string] | null => {
       const parts = key.split('::')
-      return parts.length !== 4 || parts[0] !== active.hubId || parts[2] !== active.accountId
-    })) throw new Error('Invalid catalog scope')
+      if (parts.length !== 4 || parts[0] !== active.hubId || parts[2] !== active.accountId) return null
+      return [parts[0]!, parts[1]!, parts[2]!, parts[3]!]
+    }
+    if (catalog.some((key) => !parseRouteParts(key))) throw new Error('Invalid catalog scope')
+
+    // Orthogonal capability policy table (`RHEA-768 P1-2 / P1-4`):
+    // - `exposedBotKeys` (auto-collab/group relay): strictly `gemini-web`
+    // - `directDmBotKeys` (human direct DM relay): strictly `gemini-web`, `grok`, `meta-muse`
+    // - `dot` (Calpico) and all other local providers stay strictly `catalog_only_manual_bridge`
+    const allRelayKeys = Array.from(new Set([...exposedKeys, ...directDmKeys]))
+    const relayStore = getRelaySessionStore()
     const bindings = input.localBindings ?? (input.localBinding ? [input.localBinding] : [])
-    const next = new Map(relayAccounts)
+    const candidateBindings = new Map(relayStore.listBindings().map((b) => [b.routeKey, b]))
     for (const binding of bindings) {
-      if (!keys.includes(binding.routeKey) || !binding.localAccountId?.trim()) throw new Error('Invalid binding')
-      next.set(binding.routeKey, binding.localAccountId)
+      if (!allRelayKeys.includes(binding.routeKey) || !binding.localAccountId?.trim()) {
+        throw new Error('Invalid binding')
+      }
+      candidateBindings.set(binding.routeKey, {
+        routeKey: binding.routeKey,
+        localAccountId: binding.localAccountId.trim(),
+        ...(binding.selectedAgentId?.trim() ? { selectedAgentId: binding.selectedAgentId.trim() } : {})
+      })
     }
-    if (keys.some(key => !catalog.includes(key) || !next.has(key) ||
-        !key.startsWith(input.hubId + '::gemini-web::' + input.accountId + '::'))) {
-      throw new Error('Missing local execution grant')
+
+    for (const key of exposedKeys) {
+      const parts = parseRouteParts(key)
+      if (!parts || !catalog.includes(key) || !candidateBindings.has(key) || !supportsLocalAutoCollabRelay(parts[1])) {
+        throw new Error('Missing local execution grant')
+      }
     }
-    for (const binding of bindings) relayAccounts.set(binding.routeKey, binding.localAccountId)
-    for (const key of relayAccounts.keys()) if (!keys.includes(key)) relayAccounts.delete(key)
-    return nodeManager.configure({ ...input, exposedBotKeys: keys })
+    for (const key of directDmKeys) {
+      const parts = parseRouteParts(key)
+      if (!parts || !catalog.includes(key) || !candidateBindings.has(key) || !supportsLocalDirectDmRelay(parts[1])) {
+        throw new Error('Missing local direct DM grant')
+      }
+    }
+
+    const retainSet = new Set(allRelayKeys)
+    relayStore.setBindings(
+      allRelayKeys.map((k) => candidateBindings.get(k)!).filter(Boolean),
+      retainSet
+    )
+    return nodeManager.configure({
+      ...input,
+      catalogBotKeys: catalog,
+      exposedBotKeys: exposedKeys,
+      directDmBotKeys: directDmKeys
+    })
   })
 
   ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.heartbeatNow, (event) => {
@@ -448,6 +507,11 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     if (!node.enabled || node.status === 'offline' || node.hubId !== active.hubId ||
         node.accountId !== active.accountId) throw new Error('Reconfigure the active node before reconnecting')
     return nodeManager.heartbeatNow()
+  })
+
+  ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.wakeRelayNow, (event) => {
+    assertMainWindowSender(event)
+    return { ok: nodeManager.wakeRelayNow() }
   })
 
   ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.setOffline, (event, reason: unknown) => {

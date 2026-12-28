@@ -1,5 +1,6 @@
-import { workspaceDirectory, relayReady, compatibleMembers } from '@/lib/workspaceDirectory'
-import { syncLocalNode, pruneLocalNode, type LocalGrant } from '@/services/localNodeAccess'
+import { workspaceDirectory, relayReady, directDmReady, compatibleMembers } from '@/lib/workspaceDirectory'
+import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
+import { directoryNode, freshNode, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
 import {
   clearPendingRefreshAttempt,
   createWebAuthTabCoordinator,
@@ -47,6 +48,7 @@ import {
   archiveRevokedHubAuthDevices,
   cancelCollabRun,
   cancelHubConnectorRun,
+  cancelHubRelayJob,
   completeHubPairing,
   connectHubWebSocket,
   continueHubConversationRelay,
@@ -70,7 +72,16 @@ import {
   fetchConversationSnapshot,
   fetchConversationWorkspaces,
   fetchDirectoryBots,
-  fetchExecutionNodes, listWorkspaces, manageWorkspace, revokeLocalBots, patchLocalBot, type WorkspaceList, type WorkspaceAction,
+  fetchExecutionNodes,
+  listWorkspaces,
+  manageWorkspace,
+  openOrCreateDirectDm,
+  reorderHubBotGroups,
+  revokeLocalBots,
+  patchLocalBot,
+  type HubBotGroupRecord,
+  type WorkspaceList,
+  type WorkspaceAction,
   fetchHubAuthDevices,
   fetchHubAuthMe,
   fetchHubConversationMessagesPage,
@@ -271,7 +282,26 @@ export interface OfflineNodeAlert {
   readonly code: 'EXECUTION_NODE_OFFLINE'
   readonly message: string
   readonly pendingText: string
+  readonly queueable?: boolean
   readonly occurredAtMs: number
+}
+
+export interface DirectDmRelayJobView {
+  readonly jobId: string
+  readonly conversationId: string
+  readonly targetRouteKey: string
+  readonly targetDisplayName?: string
+  readonly state: string
+  readonly jobPurpose?: 'direct_dm' | 'group_chat_relay' | 'auto_friend_collab'
+  readonly progressPhase?: string
+  readonly progressPreview?: string
+  readonly platformApprovalRef?: string
+  readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
+  readonly errorCode?: string
+  readonly acceptedAtMs?: number
+  readonly expiresAtMs?: number
+  readonly createdAtMs: number
+  readonly promptPreview?: string
 }
 
 export interface ScopedHubData {
@@ -282,6 +312,8 @@ export interface ScopedHubData {
   readonly messagesByConversationId: Record<string, readonly HubMessageView[]>
   readonly cursorsByConversationId: Record<string, string>
   readonly relayStateByConversationId?: Record<string, HubRoomRelayState>
+  readonly directDmRelayJobsByConversationId?: Record<string, readonly DirectDmRelayJobView[]>
+  readonly botGroups?: readonly HubBotGroupRecord[]
   readonly bots: readonly HubBotDirectoryItem[]
   readonly workspaceList?: WorkspaceList
   readonly nodes: readonly HubExecutionNodeStatus[]
@@ -1283,10 +1315,23 @@ export interface HubConnectionStoreState {
   readonly workspaceAction: (action: WorkspaceAction) => Promise<void>
   readonly changeLocalGrant: (action:
     | { kind: 'publish'; grants: LocalGrant[]; workspaceId?: string }
-    | { kind: 'reconcile'; grants: LocalGrant[] }
+    | { kind: 'reconcile'; grants: LocalGrant[]; syncMetadata?: boolean }
     | { kind: 'scope'; keys: string[]; workspaceId?: string }
     | { kind: 'revoke'; keys: string[] }
+    | { kind: 'tombstone'; routeKey: string }
   ) => Promise<void>
+  readonly openDirectDm: (input: {
+    readonly targetRoute: BotRouteTuple
+    readonly targetRouteKey?: string
+    readonly title?: string
+  }) => Promise<{ ok: true; conversationId: string; created: boolean } | { ok: false; error: string; code?: string }>
+  readonly cancelDirectDmRelayJob: (
+    conversationId: string,
+    jobId: string
+  ) => Promise<{ ok: boolean; cancellationOutcome?: string; error?: string }>
+  readonly syncBotGroupsOrder: (
+    orders: readonly { groupId: string; sortOrder: number }[]
+  ) => Promise<boolean>
   readonly syncActiveHub: () => Promise<void>
   readonly connectActiveWs: (conversationId?: string) => Promise<void>
   readonly selectConversation: (conversationId: string) => Promise<void>
@@ -1316,7 +1361,10 @@ export interface HubConnectionStoreState {
      * honors the exact subset without falling back to all message attachments.
      */
     readonly authorizedAttachmentIds?: readonly string[]
-  }) => Promise<{ ok: true; queued?: boolean } | { ok: false; error: string; code?: string }>
+    /** Explicit offline queue policy (`fail_closed` default; `queue_cancellable` only on manual user click). */
+    readonly offlineQueuePolicy?: 'fail_closed' | 'queue_cancellable'
+    readonly offlineQueueTtlMs?: number
+  }) => Promise<{ ok: true; queued?: boolean; queuedOfflineJobId?: string } | { ok: false; error: string; code?: string }>
   readonly uploadAttachment: (
     conversationId: string,
     input: {
@@ -2486,12 +2534,91 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (get().getActiveScopeKey() === scopeKey) void get().syncActiveHub()
       return
     }
-    if (ev.type === 'group_relay.job_updated' && get().getActiveScopeKey() === scopeKey &&
-        get().getActiveScopedData()?.activeConversationId === frame.conversationId) {
-      const { state, targetDisplayName } = ev.payload
-      if (typeof state === 'string' && typeof targetDisplayName === 'string') {
+    if (ev.type === 'group_relay.job_updated') {
+      const payload = ev.payload
+      const targetConvId =
+        (typeof payload['conversationId'] === 'string' && payload['conversationId'].trim()) ||
+        frame.conversationId ||
+        ev.conversationId
+      const jobId =
+        (typeof payload['jobId'] === 'string' && payload['jobId'].trim()) ||
+        (typeof payload['relayJobId'] === 'string' && payload['relayJobId'].trim()) ||
+        ''
+      const state = typeof payload['state'] === 'string' ? payload['state'] : ''
+      const targetRouteKey =
+        typeof payload['targetRouteKey'] === 'string' ? payload['targetRouteKey'] : ''
+      const targetDisplayName =
+        typeof payload['targetDisplayName'] === 'string' ? payload['targetDisplayName'] : undefined
+
+      if (targetConvId && jobId && state) {
+        updateScopeData(hubId, accountId, (prev) => {
+          const existingMap = prev.directDmRelayJobsByConversationId ?? {}
+          const list = existingMap[targetConvId] ?? []
+          const prevJob = list.find((j) => j.jobId === jobId)
+          const nextJob: DirectDmRelayJobView = {
+            jobId,
+            conversationId: targetConvId,
+            targetRouteKey: targetRouteKey || prevJob?.targetRouteKey || '',
+            targetDisplayName: targetDisplayName ?? prevJob?.targetDisplayName,
+            state,
+            jobPurpose:
+              payload['jobPurpose'] === 'direct_dm' ||
+              payload['jobPurpose'] === 'group_chat_relay' ||
+              payload['jobPurpose'] === 'auto_friend_collab'
+                ? payload['jobPurpose']
+                : prevJob?.jobPurpose,
+            progressPhase:
+              typeof payload['progressPhase'] === 'string'
+                ? payload['progressPhase']
+                : prevJob?.progressPhase,
+            progressPreview:
+              typeof payload['progressPreview'] === 'string'
+                ? payload['progressPreview']
+                : state === 'completed' || state === 'cancelled' || state === 'failed' || state === 'timeout' || state === 'revoked_cancelled'
+                  ? undefined
+                  : prevJob?.progressPreview,
+            platformApprovalRef:
+              typeof payload['platformApprovalRef'] === 'string'
+                ? payload['platformApprovalRef']
+                : prevJob?.platformApprovalRef,
+            cancellationOutcome:
+              typeof payload['cancellationOutcome'] === 'string'
+                ? (payload['cancellationOutcome'] as DirectDmRelayJobView['cancellationOutcome'])
+                : prevJob?.cancellationOutcome,
+            errorCode:
+              typeof payload['errorCode'] === 'string' ? payload['errorCode'] : prevJob?.errorCode,
+            acceptedAtMs:
+              typeof payload['acceptedAtMs'] === 'number'
+                ? payload['acceptedAtMs']
+                : prevJob?.acceptedAtMs,
+            expiresAtMs:
+              typeof payload['expiresAtMs'] === 'number'
+                ? payload['expiresAtMs']
+                : prevJob?.expiresAtMs,
+            createdAtMs: prevJob?.createdAtMs ?? Date.now(),
+            promptPreview: prevJob?.promptPreview
+          }
+          const nextList = prevJob
+            ? list.map((j) => (j.jobId === jobId ? nextJob : j))
+            : [...list, nextJob].slice(-12)
+          return {
+            ...prev,
+            directDmRelayJobsByConversationId: {
+              ...existingMap,
+              [targetConvId]: nextList
+            }
+          }
+        })
+      }
+
+      const isTransient = payload['transient'] === true
+      if (!isTransient && get().getActiveScopeKey() === scopeKey &&
+          get().getActiveScopedData()?.activeConversationId === targetConvId &&
+          typeof state === 'string' && typeof targetDisplayName === 'string' &&
+          !['running', 'claimed', 'streaming'].includes(state)) {
         pushNotice(state === 'completed' ? 'success' : 'warning', targetDisplayName + ' · 本地节点 · ' + state)
       }
+      return
     }
 
     // Rust Hub unified config invalidation (`config.changed` / `config.invalidated`)
@@ -5595,6 +5722,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       try {
         await runAuthed(async (auth, profile, session) => {
           if (!active() || profile.hubId !== hubId || session.accountId !== accountId) throw new Error('Session changed')
+          if (action.kind === 'tombstone') {
+            if (!bridge) throw new Error('No desktop')
+            await tombstoneLocalRoute(bridge, auth, hubId, accountId, action.routeKey)
+            invalidateBot(hubId, accountId, action.routeKey)
+            return
+          }
           if ('keys' in action) {
             const keys = action.keys
             if (!keys.length || keys.some(k => !scope.bots.some(b => b.routeKey === k && b.route.accountId === accountId &&
@@ -5611,13 +5744,119 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             return
           }
           if (!bridge) throw new Error('No desktop')
-          const changed = await syncLocalNode(bridge, auth, hubId, accountId, session.deviceId, action.grants, active,
-            action.kind === 'publish' ? { publish: true, workspaceId } : { publish: false, directory: scope.bots })
+          const changed = await syncLocalNode(
+            bridge,
+            auth,
+            hubId,
+            accountId,
+            session.deviceId,
+            action.grants,
+            active,
+            action.kind === 'publish'
+              ? { publish: true, workspaceId }
+              : { publish: false, directory: scope.bots, syncMetadata: action.syncMetadata }
+          )
           if (changed) refresh = true
         })
       } finally {
         if (refresh && get().getActiveScopeKey() === key) await get().syncActiveHub()
         nodeBusy = false
+      }
+    },
+
+    openDirectDm: async ({ targetRoute, targetRouteKey, title }) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      const routeKey = targetRouteKey ?? buildBotRouteKey(targetRoute)
+      try {
+        const res = await runAuthed((auth) =>
+          openOrCreateDirectDm(auth, {
+            targetRouteKey: routeKey,
+            targetRoute,
+            ...(title ? { title } : {})
+          })
+        )
+        const conv = res.conversation ?? res.data
+        const convId = conv.conversationId
+        updateScopeData(profile.hubId, session.accountId, (prev) => {
+          const hasPreview = prev.previews.some((p) => p.conversationId === convId)
+          const preview: HubConversationPreview = {
+            conversationId: convId,
+            kind: 'dm',
+            title: conv.title,
+            pinned: Boolean(conv.pinned),
+            lastVisibleSeq: prev.previews.find((p) => p.conversationId === convId)?.lastVisibleSeq ?? 0,
+            unreadCount: 0,
+            lastActivityAtMs: conv.updatedAtMs ?? Date.now(),
+            ...(conv.primaryBotRoute ? { primaryBotRoute: conv.primaryBotRoute } : {})
+          }
+          return {
+            ...prev,
+            conversationsById: { ...prev.conversationsById, [convId]: conv },
+            previews: hasPreview ? prev.previews : [preview, ...prev.previews],
+            activeConversationId: convId
+          }
+        })
+        await get().selectConversation(convId)
+        return { ok: true, conversationId: convId, created: Boolean(res.created) }
+      } catch (err) {
+        const error = err instanceof HubClientError ? err.friendlyMessage : '无法打开直接私聊'
+        const code = err instanceof HubClientError ? err.code : undefined
+        pushNotice('warning', error)
+        return { ok: false, error, code }
+      }
+    },
+
+    cancelDirectDmRelayJob: async (conversationId, jobId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return { ok: false, error: '尚未连接服务器' }
+      try {
+        const res = await runAuthed((auth) => cancelHubRelayJob(auth, conversationId, jobId))
+        updateScopeData(profile.hubId, session.accountId, (prev) => {
+          const map = prev.directDmRelayJobsByConversationId ?? {}
+          const list = map[conversationId] ?? []
+          return {
+            ...prev,
+            directDmRelayJobsByConversationId: {
+              ...map,
+              [conversationId]: list.map((j) =>
+                j.jobId === jobId
+                  ? {
+                      ...j,
+                      state: res.state ?? 'cancelled',
+                      cancellationOutcome: res.cancellationOutcome ?? 'local_wait_aborted',
+                      progressPreview: undefined
+                    }
+                  : j
+              )
+            }
+          }
+        })
+        return { ok: true, cancellationOutcome: res.cancellationOutcome }
+      } catch (err) {
+        const error = err instanceof HubClientError ? err.friendlyMessage : '取消请求失败'
+        pushNotice('warning', error)
+        return { ok: false, error }
+      }
+    },
+
+    syncBotGroupsOrder: async (orders) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return false
+      try {
+        const res = await runAuthed((auth) => reorderHubBotGroups(auth, orders))
+        updateScopeData(profile.hubId, session.accountId, (prev) => ({
+          ...prev,
+          botGroups: res.groups ?? prev.botGroups
+        }))
+        return true
+      } catch {
+        return false
       }
     },
 
@@ -6253,7 +6492,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       mentions,
       attachmentIds,
       references,
-      authorizedAttachmentIds
+      authorizedAttachmentIds,
+      offlineQueuePolicy,
+      offlineQueueTtlMs
     }) => {
       const cleanText = text.trim()
       const cleanAttachmentIds = (attachmentIds ?? []).filter(
@@ -6333,15 +6574,35 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         targetRoutes = groupBotParticipants.map((p) => p.route)
       }
 
+      const connectedNow = get().wsStatus === 'connected' && profile.connectionState === 'connected'
+      const isDirectDm = conv?.kind === 'dm'
       const members = scoped.bots.filter(b => groupBotParticipants.some(p => buildBotRouteKey(p.route) === b.routeKey))
+      const isQueueableOfflineDirectDm = (bot: HubBotDirectoryItem): boolean => {
+        if (!isDirectDm || bot.locality !== 'desktop_local_node' || !bot.enabled) return false
+        if (!supportsLocalDirectDmRelay(bot.providerId)) return false
+        const directCap = bot.directDmCapability ?? (bot.providerId === 'gemini-web' ? bot.executionCapability : undefined)
+        if (directCap !== 'remote_isolated_relay' || bot.connectorState !== 'ready') return false
+        const node = directoryNode(bot, scoped.nodes)
+        return !freshNode(node)
+      }
+
       if (!compatibleMembers(members, session.accountId) || targetRoutes.some(route => {
         const bot = scoped.bots.find(b => b.routeKey === buildBotRouteKey(route))
-        return bot?.locality === 'desktop_local_node' &&
-          (!relayReady(bot, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected') ||
-           (bot.visibilityScope === 'owner_only' && conv?.participants.some(p =>
-             (p.route?.accountId ?? p.accountId ?? session.accountId) !== session.accountId)))
+        if (!bot || bot.locality !== 'desktop_local_node') return false
+        const unauthorizedOwnerOnly =
+          bot.visibilityScope === 'owner_only' &&
+          conv?.participants.some(p => (p.route?.accountId ?? p.accountId ?? session.accountId) !== session.accountId)
+        if (unauthorizedOwnerOnly) return true
+        if (isDirectDm) {
+          if (directDmReady(bot, scoped.nodes, connectedNow)) return false
+          if (isQueueableOfflineDirectDm(bot)) return false
+          return true
+        }
+        return !relayReady(bot, scoped.nodes, connectedNow)
       })) {
-        const error = '请检查私有范围、节点心跳与桌面登录。仅目录可见的 Bot 请手工桥接。'
+        const error = isDirectDm
+          ? '该 Bot 暂不支持远程隔离直聊，请在桌面端或官方网页使用。'
+          : '请检查私有范围、节点心跳与桌面登录。仅目录可见的 Bot 请手工桥接。'
         pushNotice('warning', error)
         return { ok: false, error }
       }
@@ -6359,13 +6620,21 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
       const offlineLocalRoutes = targetRoutes.filter((route) => {
         const dirBot = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))
-        if (!dirBot) return conv?.kind === 'dm' // Check legacy private targets without publishing them.
+        if (!dirBot) return conv?.kind === 'dm'
         if (dirBot.locality !== 'desktop_local_node') return false
-        return !relayReady(dirBot, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected')
+        return isDirectDm
+          ? !directDmReady(dirBot, scoped.nodes, connectedNow)
+          : !relayReady(dirBot, scoped.nodes, connectedNow)
       })
 
-      if (offlineLocalRoutes.length > 0 && offlineLocalRoutes.length === targetRoutes.length) {
-        // Call real Hub `/dispatch` endpoint so we surface authentic server `503 EXECUTION_NODE_OFFLINE`!
+      if (
+        offlineQueuePolicy !== 'queue_cancellable' &&
+        offlineLocalRoutes.length > 0 &&
+        offlineLocalRoutes.length === targetRoutes.length
+      ) {
+        const firstRoute = offlineLocalRoutes[0]!
+        const firstDirBot = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(firstRoute))
+        const queueable = Boolean(firstDirBot && isQueueableOfflineDirectDm(firstDirBot))
         try {
           await runAuthed((auth) =>
             dispatchToHubBots(auth, conversationId, {
@@ -6374,12 +6643,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             })
           )
         } catch (err) {
-          if (err instanceof HubClientError && err.code === 'EXECUTION_NODE_OFFLINE') {
-            const firstRoute = offlineLocalRoutes[0]!
-            const dirBot = scoped.bots.find(
-              (b) => buildBotRouteKey(b.route) === buildBotRouteKey(firstRoute)
-            )
-            const node = scoped.nodes.find((n) => n.nodeId === dirBot?.executionNodeId)
+          if (err instanceof HubClientError && (err.code === 'EXECUTION_NODE_OFFLINE' || err.code === 'NODE_HEARTBEAT_TIMEOUT')) {
+            const node = scoped.nodes.find((n) => n.nodeId === firstDirBot?.executionNodeId)
             updateScopeData(hubId, accountId, (prev) => ({
               ...prev,
               offlineNodeAlert: {
@@ -6389,10 +6654,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 code: 'EXECUTION_NODE_OFFLINE',
                 message: err.friendlyMessage,
                 pendingText: cleanText,
+                queueable,
                 occurredAtMs: Date.now()
               }
             }))
-            pushNotice('warning', `503 EXECUTION_NODE_OFFLINE：${err.friendlyMessage}`)
+            pushNotice('warning', `执行节点离线：${err.friendlyMessage}`)
             return { ok: false, error: err.friendlyMessage, code: 'EXECUTION_NODE_OFFLINE' }
           }
           if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
@@ -6421,12 +6687,55 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             mentions: conv?.kind === 'group' || members.some(b => b.locality === 'desktop_local_node') ? targetRoutes : mentions,
             ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
             ...(cleanReferences.length > 0 ? { references: cleanReferences } : {}),
+            ...(offlineQueuePolicy ? { offlineQueuePolicy } : {}),
+            ...(typeof offlineQueueTtlMs === 'number' ? { offlineQueueTtlMs } : {}),
             idempotencyKey: idem
           })
         )
+        const queuedRelayJobs: DirectDmRelayJobView[] = []
+        for (const job of posted.relayJobs ?? []) {
+          const jid = job.jobId || job.relayJobId
+          if (!jid) continue
+          queuedRelayJobs.push({
+            jobId: jid,
+            conversationId,
+            targetRouteKey: job.targetRouteKey ?? (targetRoutes[0] ? buildBotRouteKey(targetRoutes[0]) : ''),
+            state: job.status ?? job.state ?? 'queued_offline',
+            jobPurpose: job.jobPurpose ?? (isDirectDm ? 'direct_dm' : 'group_chat_relay'),
+            expiresAtMs: job.expiresAtMs,
+            errorCode: job.errorCode,
+            createdAtMs: Date.now(),
+            promptPreview: cleanText.slice(0, 120)
+          })
+        }
+        let hasLocalTarget = false
         for (const receipt of posted.routingReceipts ?? []) {
-          if (receipt.locality === 'desktop_local_node') pushNotice(receipt.relayState ? 'success' : 'warning',
-            receipt.routeKey + ' · ' + (receipt.relayState ?? receipt.deliveryStatus))
+          if (receipt.locality === 'desktop_local_node') {
+            hasLocalTarget = true
+            if (receipt.deliveryStatus === 'node_offline_queueable' && offlineQueuePolicy !== 'queue_cancellable') {
+              const route = targetRoutes.find((r) => buildBotRouteKey(r) === receipt.routeKey) ?? targetRoutes[0]
+              const dirBot = scoped.bots.find((b) => b.routeKey === receipt.routeKey)
+              const node = scoped.nodes.find((n) => n.nodeId === dirBot?.executionNodeId)
+              if (route) {
+                updateScopeData(hubId, accountId, (prev) => ({
+                  ...prev,
+                  offlineNodeAlert: {
+                    conversationId,
+                    route,
+                    nodeName: node?.displayName ?? 'Desktop',
+                    code: 'EXECUTION_NODE_OFFLINE',
+                    message: '执行节点离线，可手动加入 15 分钟可取消离线队列。',
+                    pendingText: cleanText,
+                    queueable: true,
+                    occurredAtMs: Date.now()
+                  }
+                }))
+              }
+            }
+          }
+        }
+        if (hasLocalTarget && offlineQueuePolicy !== 'queue_cancellable') {
+          void globalThis.window?.botark?.executionNode?.wakeRelayNow?.().catch(() => undefined)
         }
         const previewSnippet =
           posted.data.text.trim() ||
@@ -6436,9 +6745,26 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         updateScopeData(hubId, accountId, (prev) => {
           const list = prev.messagesByConversationId[conversationId] ?? []
           const exists = list.some((m) => m.messageId === posted.data.messageId)
+          const existingJobMap = prev.directDmRelayJobsByConversationId ?? {}
+          const mergedJobs = queuedRelayJobs.length
+            ? [
+                ...(existingJobMap[conversationId] ?? []).filter(
+                  (j) => !queuedRelayJobs.some((q) => q.jobId === j.jobId)
+                ),
+                ...queuedRelayJobs
+              ].slice(-12)
+            : existingJobMap[conversationId]
           return {
             ...prev,
-            offlineNodeAlert: null,
+            offlineNodeAlert: offlineQueuePolicy === 'queue_cancellable' ? null : prev.offlineNodeAlert,
+            ...(mergedJobs
+              ? {
+                  directDmRelayJobsByConversationId: {
+                    ...existingJobMap,
+                    [conversationId]: mergedJobs
+                  }
+                }
+              : {}),
             messagesByConversationId: {
               ...prev.messagesByConversationId,
               [conversationId]: exists ? list : [...list, posted.data]
@@ -7407,7 +7733,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               occurredAtMs: Date.now()
             }
           }))
-          pushNotice('warning', `503 EXECUTION_NODE_OFFLINE：${err.friendlyMessage}`)
+          pushNotice('warning', `执行节点离线：${err.friendlyMessage}`)
           return { ok: false, error: err.friendlyMessage, code: 'EXECUTION_NODE_OFFLINE' }
         }
         const msg = err instanceof HubClientError ? err.friendlyMessage : '派发测试失败'

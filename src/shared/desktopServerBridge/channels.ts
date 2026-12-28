@@ -25,6 +25,7 @@ export const DESKTOP_EXECUTION_NODE_CHANNELS = {
   getStatus: 'desktop-server:node:get-status',
   configure: 'desktop-server:node:configure',
   heartbeatNow: 'desktop-server:node:heartbeat-now',
+  wakeRelayNow: 'desktop-server:node:wake-relay-now',
   setOffline: 'desktop-server:node:set-offline',
   statusChanged: 'desktop-server:node:status-changed'
 } as const

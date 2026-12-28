@@ -1,4 +1,6 @@
-import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
+import { relayReady } from '@/lib/workspaceDirectory'
+import { summarizeHubBotAvailability } from '@/lib/botRouteMapping'
+import { UnifiedBotPicker, type UnifiedBotPickerOption } from '@/components/unified-bot/UnifiedBotPicker'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   Activity,
@@ -792,7 +794,6 @@ export function CollabHistoryDrawer({
     return convThreads.filter((t) => t.status === filterTab)
   }, [convThreads, filterTab])
 
-  const [targetQuery, setTargetQuery] = useState('')
   const connected = useHubConnectionStore(s => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected')
   const availableBots = useMemo(() => scoped?.bots ?? [], [scoped?.bots])
   const activeTopic = scoped?.activeTopicByConversationId?.[sourceConversationId] ?? null
@@ -837,13 +838,13 @@ export function CollabHistoryDrawer({
       setCallerRouteKey(defaultCallerKey)
     }
     const effectiveCaller = callerRouteKey || defaultCallerKey
-    if (!targetQuery && (!targetRouteKey || targetRouteKey === effectiveCaller)) {
+    if (!targetRouteKey || targetRouteKey === effectiveCaller) {
       const firstOther = availableBots.find(
         (b) => buildBotRouteKey(b.route) !== effectiveCaller
       )
       setTargetRouteKey(firstOther ? buildBotRouteKey(firstOther.route) : '')
     }
-  }, [newTopicOpen, defaultCallerRoute, availableBots, callerRouteKey, targetRouteKey, targetQuery])
+  }, [newTopicOpen, defaultCallerRoute, availableBots, callerRouteKey, targetRouteKey])
 
   const loadDetail = useCallback(
     async (threadId: string) => {
@@ -1005,7 +1006,7 @@ export function CollabHistoryDrawer({
           </div>
         </header>
 
-        {/* New Topic Creation Form */}
+        {/* New Topic Creation Form — native <select> replaced by UnifiedBotPicker (`RHEA-768 P1-5`) */}
         {newTopicOpen && (
           <form
             onSubmit={(e) => void handleCreateTopic(e)}
@@ -1013,52 +1014,58 @@ export function CollabHistoryDrawer({
             className="shrink-0 space-y-2.5 border-b border-line bg-surface px-4 py-3 text-[12px]"
           >
             <p className="text-[12px] font-medium text-ink">
-              开启独立协作主题（与旧主题上下文严格隔离）
+              开启独立协作主题
             </p>
-            <input aria-label="搜索目标好友" placeholder="名称、账号、路由、能力" value={targetQuery}
-              onChange={e => { setTargetQuery(e.target.value); setTargetRouteKey('') }}
-              className="w-full rounded-lg border border-line bg-main p-2 text-xs" />
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <label className="space-y-1">
-                <span className="block text-[11px] text-ink-muted">发起方 Bot</span>
-                <select
-                  value={callerRouteKey}
-                  data-testid="collab-new-topic-caller"
-                  onChange={(e) => setCallerRouteKey(e.target.value)}
-                  className="h-9 w-full rounded-xl border border-line bg-main px-2.5 text-[12px] text-ink"
-                >
-                  {availableBots.map((b) => {
-                    const rk = buildBotRouteKey(b.route)
-                    return (
-                      <option key={rk} value={rk}>
-                        {b.displayName} · {directoryLabel(b, scoped?.nodes ?? [], connected)}
-                      </option>
-                    )
-                  })}
-                </select>
-              </label>
-              <label className="space-y-1">
-                <span className="block text-[11px] text-ink-muted">目标好友 Bot</span>
-                <select
-                  value={targetRouteKey}
-                  data-testid="collab-new-topic-target"
-                  onChange={(e) => setTargetRouteKey(e.target.value)}
-                  className="h-9 w-full rounded-xl border border-line bg-main px-2.5 text-[12px] text-ink"
-                >
-                  <option value="">选择授权目标</option>
-                  {availableBots
-                    .filter(b => (b.displayName + directoryLabel(b, scoped?.nodes ?? [], connected)).toLowerCase().includes(targetQuery.toLowerCase()))
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="space-y-1">
+                <span className="block text-[11px] font-medium text-ink-muted">发起方 Bot</span>
+                <UnifiedBotPicker
+                  testId="collab-new-topic-caller"
+                  mode="single"
+                  maxHeightClass="max-h-[140px]"
+                  selectedIds={callerRouteKey ? [callerRouteKey] : []}
+                  options={availableBots.map<UnifiedBotPickerOption>((b) => ({
+                    id: buildBotRouteKey(b.route),
+                    routeKey: buildBotRouteKey(b.route),
+                    displayName: b.displayName,
+                    platformId: b.providerId as PlatformId,
+                    shortAlias: b.accountAlias || undefined,
+                    selectable: true
+                  }))}
+                  onChange={(next) => setCallerRouteKey(next[0] ?? '')}
+                />
+              </div>
+              <div className="space-y-1">
+                <span className="block text-[11px] font-medium text-ink-muted">目标好友 Bot</span>
+                <UnifiedBotPicker
+                  testId="collab-new-topic-target"
+                  mode="single"
+                  maxHeightClass="max-h-[140px]"
+                  selectedIds={targetRouteKey ? [targetRouteKey] : []}
+                  options={availableBots
                     .filter((b) => buildBotRouteKey(b.route) !== callerRouteKey)
-                    .map((b) => {
-                      const rk = buildBotRouteKey(b.route)
-                      return (
-                        <option key={rk} value={rk} disabled={!b.acceptsDelegation || !relayReady(b, scoped?.nodes ?? [], connected)}>
-                          {b.displayName} · {directoryLabel(b, scoped?.nodes ?? [], connected)}
-                        </option>
+                    .map<UnifiedBotPickerOption>((b) => {
+                      const summary = summarizeHubBotAvailability(
+                        b,
+                        scoped?.nodes ?? [],
+                        connected,
+                        'group_or_collab'
                       )
+                      const canSelect = Boolean(b.acceptsDelegation && relayReady(b, scoped?.nodes ?? [], connected))
+                      return {
+                        id: buildBotRouteKey(b.route),
+                        routeKey: buildBotRouteKey(b.route),
+                        displayName: b.displayName,
+                        platformId: b.providerId as PlatformId,
+                        shortAlias: b.accountAlias || undefined,
+                        selectable: canSelect,
+                        disabledReason: canSelect ? undefined : (summary.shortReason ?? '暂不支持协作'),
+                        exceptionTone: summary.exceptionTone
+                      }
                     })}
-                </select>
-              </label>
+                  onChange={(next) => setTargetRouteKey(next[0] ?? '')}
+                />
+              </div>
             </div>
             <label className="block space-y-1">
               <span className="block text-[11px] text-ink-muted">主题名称（可选）</span>
@@ -1077,7 +1084,7 @@ export function CollabHistoryDrawer({
                 {createTopicError}
               </p>
             )}
-            <div className="flex items-center justify-end gap-1.5">
+            <div className="sticky bottom-0 flex items-center justify-end gap-1.5 border-t border-line/70 bg-surface pt-2">
               <Button
                 type="button"
                 size="sm"
@@ -1089,7 +1096,7 @@ export function CollabHistoryDrawer({
               <Button
                 type="submit"
                 size="sm"
-                disabled={creatingTopic}
+                disabled={creatingTopic || !callerRouteKey || !targetRouteKey}
                 data-testid="collab-new-topic-submit"
               >
                 {creatingTopic ? '创建中…' : '创建并启用主题'}

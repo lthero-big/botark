@@ -598,7 +598,7 @@ export function BotDirectoryPanel({
 
 /** Shared Hub picker. The stable route key stays separate from the display name. */
 export function WorkspaceBotSearch({ value, onChange }: { value: string; onChange: (q: string) => void }) {
-  return <input type="search" aria-label="搜索工作区 Bot" placeholder="搜索名称、账号、路由或能力"
+  return <input type="search" aria-label="搜索工作区 Bot" placeholder="搜索名称、别名或平台…"
     value={value} onChange={event => onChange(event.target.value)}
     className="w-full rounded-lg border border-line bg-main p-2 text-xs" />
 }
