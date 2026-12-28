@@ -1,3 +1,4 @@
+import { SyncedBots } from '@/components/hub-client/DirectoryActions'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useMemo, useRef, useState, type DragEvent } from 'react'
 import { AlertTriangle, ChevronRight, FolderInput, MoreHorizontal, Palette, Pencil, Pin, PinOff, Plus, SlidersHorizontal, Sparkles, Trash2, Users, UsersRound } from 'lucide-react'
@@ -1125,6 +1126,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
             )
           })}
 
+          <SyncedBots query={normalizedQuery} />
           {/* Hub-synced unified conversations (DM / Group / Delegation) with real local-device group sections */}
           {hubScope && filteredHubPreviews.length > 0 && (() => {
             const activeScopeKey = hubScopeKey ?? `${hubScope.hubId}::${hubScope.accountId}`

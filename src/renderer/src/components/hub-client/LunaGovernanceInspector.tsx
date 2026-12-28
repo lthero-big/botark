@@ -1,3 +1,5 @@
+import { WorkspaceManager } from './WorkspaceManager'
+import { DirectoryActions } from './DirectoryActions'
 import { WorkspaceBotSearch } from '@/components/hub/BotDirectoryPanel'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
@@ -5,7 +7,6 @@ import { useMemo, useState } from 'react'
 import {
   Cpu,
   KeyRound,
-  Lock,
   LogOut,
   RefreshCw,
   ShieldOff,
@@ -61,16 +62,12 @@ export function LunaGovernanceInspector({
   const wsStatus = useHubConnectionStore((s) => s.wsStatus)
   const syncing = useHubConnectionStore((s) => s.syncing)
 
-  const switchCollaborationMode = useHubConnectionStore((s) => s.switchCollaborationMode)
   const refreshActiveToken = useHubConnectionStore((s) => s.refreshActiveToken)
   const revokeCurrentDevice = useHubConnectionStore((s) => s.revokeCurrentDevice)
   const logoutCurrentUser = useHubConnectionStore((s) => s.logoutCurrentUser)
   const syncActiveHub = useHubConnectionStore((s) => s.syncActiveHub)
 
   const [query, setQuery] = useState('')
-  const [workspace, setWorkspace] = useState('')
-  const [modeBusy, setModeBusy] = useState(false)
-
   const discovery = useMemo(() => {
     if (!session || !scoped) return null
     return resolveDiscoverableFriends({
@@ -87,12 +84,11 @@ export function LunaGovernanceInspector({
 
   const currentMode = discovery.workspaceMode
 
-  const handleToggleMode = async (nextMode: 'shared_workspace' | 'isolated_account') => {
-    if (nextMode === currentMode) return
-    setModeBusy(true)
-    await switchCollaborationMode(nextMode, workspace.trim() || scoped.policy?.workspaceId)
-    setModeBusy(false)
-  }
+  const groups = [
+    { title: '我的本机 Bot', friends: discovery.friends.filter(f => f.bot.route.accountId === session.accountId && f.bot.locality === 'desktop_local_node') },
+    { title: '云端连接器', friends: discovery.friends.filter(f => f.bot.route.accountId === session.accountId && f.bot.locality === 'cloud_bot') },
+    { title: '共享协作空间好友 Bot', friends: discovery.friends.filter(f => f.bot.route.accountId !== session.accountId) }
+  ]
 
   return (
     <aside
@@ -167,39 +163,7 @@ export function LunaGovernanceInspector({
                 共享协作空间下，已授权 Bot 默认相互认识——私聊中自然提及或 @好友即可由当前 Bot 自主私信并回传摘要。切为隔离账号将立即撤权跨账号协作并断开实时流，私聊历史与凭据始终隔离。
               </p>
 
-              {currentMode === 'isolated_account' && <input aria-label="工作区 ID" placeholder="输入已授权的工作区 ID" value={workspace} onChange={e => setWorkspace(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-canvas p-2 text-xs" />}
-              <div className="mt-2.5 grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  disabled={modeBusy || (!workspace.trim() && !scoped.policy?.workspaceId)}
-                  data-testid="mode-shared-workspace-btn"
-                  onClick={() => void handleToggleMode('shared_workspace')}
-                  className={cn(
-                    'press flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border text-[12px] font-medium',
-                    currentMode === 'shared_workspace'
-                      ? 'border-ink bg-ink text-main'
-                      : 'border-line bg-canvas text-ink-secondary hover:bg-hover hover:text-ink'
-                  )}
-                >
-                  <Users className="size-3.5" aria-hidden />
-                  共享协作空间
-                </button>
-                <button
-                  type="button"
-                  disabled={modeBusy}
-                  data-testid="mode-isolated-account-btn"
-                  onClick={() => void handleToggleMode('isolated_account')}
-                  className={cn(
-                    'press flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl border text-[12px] font-medium',
-                    currentMode === 'isolated_account'
-                      ? 'border-status-attention/50 bg-status-attention/15 text-status-attention-ink'
-                      : 'border-line bg-canvas text-ink-secondary hover:bg-hover hover:text-ink'
-                  )}
-                >
-                  <Lock className="size-3.5" aria-hidden />
-                  切回隔离撤权
-                </button>
-              </div>
+              <WorkspaceManager key={scoped.hubId + session.accountId} />
 
               {scoped.lastCollaborationImpact && (
                 <div
@@ -254,7 +218,9 @@ export function LunaGovernanceInspector({
               </div>
 
               <WorkspaceBotSearch value={query} onChange={setQuery} />
-              {discovery.friends.map((friend) => {
+              {groups.map(group => group.friends.length > 0 && <div key={group.title} className="space-y-2">
+                <h3 className="text-xs font-semibold">{group.title} · {group.friends.length}</h3>
+                {group.friends.map((friend) => {
                 const { bot, routeKey } = friend
                 const isDup = friend.isDuplicateName
                 const availability = resolveHubBotAvailability({
@@ -292,9 +258,11 @@ export function LunaGovernanceInspector({
                         disabled={!friend.canMention || !relayReady(bot, scoped.nodes, wsStatus === 'connected' && profile.connectionState === 'connected')}
                         onClick={() => useUnifiedSurfaceStore.getState().setNewHubConversationOpen(true, routeKey)}>选入新群</button>
                     </div>
+                    <DirectoryActions bot={bot} />
                   </article>
                 )
               })}
+              </div>)}
             </section>
           </>
         ) : (

@@ -62,6 +62,7 @@ export class LocalExecutionNodeManager {
   private nodeId: string
   private displayName: string
   private readonly platform: 'mac' | 'windows' | 'linux'
+  private catalogBotKeys: string[] = []
   private exposedBotKeys: string[] = []
   private authorizedWorkspaceRoots: string[] = []
   private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS
@@ -97,6 +98,7 @@ export class LocalExecutionNodeManager {
       displayName: this.displayName,
       platform: this.platform,
       status: this.status,
+      catalogBotKeys: [...this.catalogBotKeys],
       exposedBotKeys: [...this.exposedBotKeys],
       authorizedWorkspaceRoots: [...this.authorizedWorkspaceRoots],
       relayActive: Boolean(this.relay?.isRunning()),
@@ -164,6 +166,7 @@ export class LocalExecutionNodeManager {
     this.accountId = nextAccountId
     if (input.nodeId?.trim()) this.nodeId = input.nodeId.trim()
     if (input.displayName?.trim()) this.displayName = input.displayName.trim()
+    this.catalogBotKeys = [...new Set(input.catalogBotKeys ?? input.exposedBotKeys ?? [])]
     if (Array.isArray(input.exposedBotKeys)) {
       this.exposedBotKeys = Array.from(
         new Set(input.exposedBotKeys.map((k) => k.trim()).filter(Boolean))
@@ -293,6 +296,7 @@ export class LocalExecutionNodeManager {
       displayName: this.displayName,
       platform: this.platform,
       status: desiredStatus,
+      catalogBotKeys: [...this.catalogBotKeys],
       exposedBotKeys: this.exposedBotKeys,
       offlineReason: desiredStatus === 'offline' ? (offlineReason ?? 'desktop_offline') : undefined,
       timeoutMs,

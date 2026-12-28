@@ -1,5 +1,5 @@
-import { workspaceDirectory, relayReady } from '@/lib/workspaceDirectory'
-import { publishLocalBot, withdrawLocalBot, pruneLocalNode, type LocalGrant } from '@/services/localNodeAccess'
+import { workspaceDirectory, relayReady, compatibleMembers } from '@/lib/workspaceDirectory'
+import { syncLocalNode, pruneLocalNode, type LocalGrant } from '@/services/localNodeAccess'
 import {
   clearPendingRefreshAttempt,
   createWebAuthTabCoordinator,
@@ -70,7 +70,7 @@ import {
   fetchConversationSnapshot,
   fetchConversationWorkspaces,
   fetchDirectoryBots,
-  fetchExecutionNodes,
+  fetchExecutionNodes, listWorkspaces, manageWorkspace, revokeLocalBots, patchLocalBot, type WorkspaceList, type WorkspaceAction,
   fetchHubAuthDevices,
   fetchHubAuthMe,
   fetchHubConversationMessagesPage,
@@ -277,6 +277,7 @@ export interface ScopedHubData {
   readonly cursorsByConversationId: Record<string, string>
   readonly relayStateByConversationId?: Record<string, HubRoomRelayState>
   readonly bots: readonly HubBotDirectoryItem[]
+  readonly workspaceList?: WorkspaceList
   readonly nodes: readonly HubExecutionNodeStatus[]
   readonly connectors?: readonly HubCloudConnectorView[]
   readonly policy: HubAccountCollaborationPolicy | null
@@ -1044,7 +1045,13 @@ export interface HubConnectionStoreState {
   }>
 
   // Real data sync & messaging
-  readonly changeLocalGrant: (grant: LocalGrant | HubBotDirectoryItem) => Promise<void>
+  readonly workspaceAction: (action: WorkspaceAction) => Promise<void>
+  readonly changeLocalGrant: (action:
+    | { kind: 'publish'; grants: LocalGrant[]; workspaceId?: string }
+    | { kind: 'reconcile'; grants: LocalGrant[] }
+    | { kind: 'scope'; keys: string[]; workspaceId?: string }
+    | { kind: 'revoke'; keys: string[] }
+  ) => Promise<void>
   readonly syncActiveHub: () => Promise<void>
   readonly connectActiveWs: (conversationId?: string) => Promise<void>
   readonly selectConversation: (conversationId: string) => Promise<void>
@@ -2175,6 +2182,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
   }
 
   let directoryEpoch = 0
+  let nodeBusy = false
   const invalidateBot = (hubId: string, accountId: string, routeKey: string) => {
     directoryEpoch++
     updateScopeData(hubId, accountId, prev => ({ ...prev, bots: prev.bots.filter(b => b.routeKey !== routeKey) }))
@@ -2203,6 +2211,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return
     }
 
+    if (/^(node\.|workspace\.|bot\.(updated|batch_))/.test(ev.type) && get().getActiveScopeKey() === scopeKey) {
+      void get().syncActiveHub()
+    }
     if (ev.type === 'bot.revoked') {
       if (typeof ev.payload.routeKey === 'string') invalidateBot(hubId, accountId, ev.payload.routeKey)
       if (get().getActiveScopeKey() === scopeKey) void get().syncActiveHub()
@@ -4562,31 +4573,51 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return desktopVaultHydrationPromise
     },
 
-    changeLocalGrant: async grant => {
+    workspaceAction: async action => {
+      const key = get().getActiveScopeKey()
+      await runAuthed(auth => manageWorkspace(auth, action))
+      if (key === get().getActiveScopeKey()) await get().syncActiveHub()
+    },
+
+    changeLocalGrant: async action => {
       const bridge = globalThis.window?.botark?.executionNode
       const scope = get().getActiveScopedData()
       const key = get().getActiveScopeKey()
-      if (!bridge || !scope || !key) throw new Error('No desktop session')
+      if (!scope || !key || nodeBusy) throw new Error('Node unavailable')
       const { hubId, accountId } = scope
+      const workspaceId = 'workspaceId' in action ? action.workspaceId : undefined
       const active = () => get().getActiveScopeKey() === key && get().wsStatus === 'connected' &&
-        get().getActiveProfile()?.connectionState === 'connected' &&
-        get().getActiveScopedData()?.policy?.workspaceMode === 'shared_workspace' &&
-        get().getActiveScopedData()?.policy?.workspaceId === grant.workspaceId
+        get().getActiveProfile()?.connectionState === 'connected' && (!workspaceId ||
+          (get().getActiveScopedData()?.policy?.workspaceMode === 'shared_workspace' &&
+           get().getActiveScopedData()?.policy?.workspaceId === workspaceId))
+      nodeBusy = true
+      let refresh = action.kind !== 'reconcile'
       try {
         await runAuthed(async (auth, profile, session) => {
-          if (profile.hubId !== hubId || session.accountId !== accountId) throw new Error('Session changed')
-          if ('route' in grant) {
-            if (grant.route.accountId !== accountId || grant.route.hubId !== hubId ||
-                grant.locality !== 'desktop_local_node' || grant.tenantId !== session.tenantId) throw new Error('Wrong owner')
-            await withdrawLocalBot(bridge, auth, grant)
-            invalidateBot(hubId, accountId, grant.routeKey)
-          } else {
-            if (grant.hubId !== hubId || grant.accountId !== accountId || !active()) throw new Error('Workspace changed')
-            await publishLocalBot(bridge, auth, grant, session.deviceId, active)
+          if (!active() || profile.hubId !== hubId || session.accountId !== accountId) throw new Error('Session changed')
+          if ('keys' in action) {
+            const keys = action.keys
+            if (!keys.length || keys.some(k => !scope.bots.some(b => b.routeKey === k && b.route.accountId === accountId &&
+                b.locality === 'desktop_local_node' && b.tenantId === session.tenantId))) throw new Error('Wrong owner')
+            if (action.kind === 'scope') {
+              for (const k of keys) await patchLocalBot(auth, k, {
+                visibilityScope: workspaceId ? 'shared_workspace' : 'owner_only', workspaceId
+              })
+            } else {
+              await revokeLocalBots(auth, keys)
+              if (bridge) await pruneLocalNode(bridge, hubId, accountId, k => keys.includes(k))
+              for (const k of keys) invalidateBot(hubId, accountId, k)
+            }
+            return
           }
+          if (!bridge) throw new Error('No desktop')
+          const changed = await syncLocalNode(bridge, auth, hubId, accountId, session.deviceId, action.grants, active,
+            action.kind === 'publish' ? { publish: true, workspaceId } : { publish: false, directory: scope.bots })
+          if (changed) refresh = true
         })
       } finally {
-        if (get().getActiveScopeKey() === key) await get().syncActiveHub()
+        if (refresh && get().getActiveScopeKey() === key) await get().syncActiveHub()
+        nodeBusy = false
       }
     },
 
@@ -4616,7 +4647,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           connectors,
           authMe,
           authDevicesRes,
-          collabProbe
+          collabProbe, workspaceList
         ] = await runAuthed(async (auth) =>
           Promise.all([
             fetchConversationPreviews(auth),
@@ -4644,12 +4675,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   return { supported: false as const, runs: [] as FriendCollabRun[], threads: [] as FriendCollabThread[] }
                 }
                 return null
-              })
+              }),
+            listWorkspaces(auth).catch(() => undefined)
           ])
         )
 
         if (epoch !== directoryEpoch || get().getActiveScopeKey() !== makeHubScopeKey(hubId, accountId)) return
         const currentScoped = get().scopedData[makeHubScopeKey(hubId, accountId)]
+        const visible = workspaceDirectory(bots, policy, hubId, accountId, session.tenantId)
+        const scopedNodes = nodes.filter(n => n.hubId === hubId && n.tenantId === session.tenantId).flatMap(n => {
+          if (n.accountId === accountId) return [n]
+          const allowed = (key: string) => visible.some(b => b.routeKey === key && b.executionNodeId === n.nodeId &&
+            b.route.accountId === n.accountId && b.visibilityScope === 'shared_workspace')
+          const exposedBotKeys = n.exposedBotKeys.filter(allowed)
+          const catalogBotKeys = (n.catalogBotKeys ?? []).filter(allowed)
+          return exposedBotKeys.length || catalogBotKeys.length ? [{ ...n, exposedBotKeys, catalogBotKeys }] : []
+        })
         const existingConvId = currentScoped?.activeConversationId
         const nextActiveConvId =
           existingConvId && previews.some((p) => p.conversationId === existingConvId)
@@ -4668,8 +4709,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           return reprojectScopedDataFromDirectory({
             ...prev,
             previews,
-            bots: workspaceDirectory(bots, policy, hubId, accountId, session.tenantId),
-            nodes,
+            bots: visible,
+            workspaceList,
+            nodes: scopedNodes,
             connectors,
             policy,
             workspaceContacts,
@@ -4838,6 +4880,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           onReady: (frame) => {
             wsReconnectAttempt = 0
             set({ wsStatus: 'connected', wsManualDisconnected: false })
+            if (get().getActiveScopeKey() === scopeKey) void get().syncActiveHub()
             updateAndPersist((st) => ({
               profiles: st.profiles.map((p) =>
                 p.id === profile.id && p.connectionState === 'offline'
@@ -5120,8 +5163,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       try {
         const botParticipants = botRoutes.map((route) => {
           const found = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))
-          if (!found || (kind === 'dm' && found.locality === 'desktop_local_node') ||
-              (kind === 'group' && !relayReady(found, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected'))) {
+          if (!found || (found.locality === 'desktop_local_node' && found.visibilityScope !== 'shared_workspace' &&
+              botRoutes.some(r => r.accountId !== session.accountId)) ||
+              !relayReady(found, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected')) {
             throw new HubClientError(403, 'WORKSPACE_MISMATCH', '请检查工作区授权、独立会话能力及节点心跳')
           }
           return {
@@ -5289,6 +5333,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         targetRoutes = groupBotParticipants.map((p) => p.route)
       }
 
+      const members = scoped.bots.filter(b => groupBotParticipants.some(p => buildBotRouteKey(p.route) === b.routeKey))
+      if (!compatibleMembers(members, session.accountId) || targetRoutes.some(route => {
+        const bot = scoped.bots.find(b => b.routeKey === buildBotRouteKey(route))
+        return bot?.locality === 'desktop_local_node' &&
+          (!relayReady(bot, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected') ||
+           (bot.visibilityScope === 'owner_only' && conv?.participants.some(p =>
+             (p.route?.accountId ?? p.accountId ?? session.accountId) !== session.accountId)))
+      })) {
+        const error = '请检查私有范围、节点心跳与桌面登录。仅目录可见的 Bot 请手工桥接。'
+        pushNotice('warning', error)
+        return { ok: false, error }
+      }
       if (conv?.kind === 'group' && targetRoutes.some(r => !scoped.bots.some(b => b.routeKey === buildBotRouteKey(r)))) {
         pushNotice('error', '目标已撤权或不属于当前工作区，请刷新群成员')
         return { ok: false, error: '目标未授权' }
@@ -5362,7 +5418,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           postHubMessage(auth, conversationId, {
             text: cleanText,
             replyToMessageId,
-            mentions: conv?.kind === 'group' ? targetRoutes : mentions,
+            mentions: conv?.kind === 'group' || members.some(b => b.locality === 'desktop_local_node') ? targetRoutes : mentions,
             ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
             ...(cleanReferences.length > 0 ? { references: cleanReferences } : {}),
             idempotencyKey: idem
@@ -5897,17 +5953,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const res = await runAuthed((auth) =>
           updateWorkspaceMembership(auth, {
             workspaceMode: mode,
-            workspaceId: mode === 'shared_workspace' ? (workspaceId ?? 'ws-boardroom-alpha') : null
+            workspaceId: mode === 'shared_workspace' ? workspaceId : null
           })
         )
         if (mode === 'isolated_account') {
           directoryEpoch++
           const bridge = globalThis.window?.botark?.executionNode
-          if (bridge) await pruneLocalNode(bridge, hubId, accountId, () => true)
+          if (bridge) await pruneLocalNode(bridge, hubId, accountId, key =>
+            !get().getActiveScopedData()?.bots.some(b => b.routeKey === key && b.visibilityScope === 'owner_only'))
         }
         updateScopeData(hubId, accountId, (prev) => ({
           ...prev,
-          ...(mode === 'isolated_account' ? { bots: [] } : {}),
+          bots: prev.bots.filter(b => b.route.accountId === accountId && b.visibilityScope === 'owner_only'),
           policy: res.policy,
           lastCollaborationImpact: res.impact
         }))
@@ -5916,7 +5973,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           mode === 'isolated_account' ? 'warning' : 'success',
           mode === 'isolated_account'
             ? `已切换为「隔离账号」：撤权跨账号群聊 ${res.impact.revokedGroupConversationIds.length}、委派 ${res.impact.revokedDelegationIds.length}、联系人授权 ${res.impact.revokedGrantIds.length}，原私聊零迁移。`
-            : `已切换为「共享协作空间」（${res.policy.workspaceId ?? 'ws-boardroom-alpha'}），同空间授权账号 Bot 已按四元组可见。`
+            : `已切换为「共享协作空间」（${res.policy.workspaceId ?? ''}），同空间授权账号 Bot 已按四元组可见。`
         )
         return { ok: true, impact: res.impact }
       } catch (err) {

@@ -1,3 +1,4 @@
+import { directoryNode, freshNode, localRelayReady } from '@shared/hub/botAvailability'
 import type { HubBotDirectoryItem, HubAccountCollaborationPolicy, HubExecutionNodeStatus } from '@shared/hub/types'
 import { formatBotRouteKey } from '@shared/hub/types'
 
@@ -10,8 +11,11 @@ export function workspaceDirectory(bots: readonly HubBotDirectoryItem[], policy:
         bot.route.providerId !== bot.providerId || formatBotRouteKey(bot.route) !== bot.routeKey) continue
     const shared = policy.workspaceMode === 'shared_workspace' && policy.workspaceId &&
       bot.workspaceId === policy.workspaceId && bot.collaborationMode === 'shared_workspace'
-    if (bot.locality === 'desktop_local_node' && (!shared || bot.visibilityScope !== 'shared_workspace' || !bot.executionNodeId)) continue
-    if (bot.route.accountId !== accountId && (!shared || bot.visibilityScope === 'owner_only')) continue
+    const own = bot.route.accountId === accountId
+    const privateBot = own && bot.visibilityScope === 'owner_only' && !bot.workspaceId
+    const visibleShared = shared && bot.visibilityScope === 'shared_workspace'
+    if (!own && !visibleShared) continue
+    if (bot.locality === 'desktop_local_node' && (!bot.executionNodeId || (!privateBot && !visibleShared))) continue
     unique.set(bot.routeKey, bot)
   }
   return [...unique.values()]
@@ -25,20 +29,27 @@ function lacksIsolation(bot: HubBotDirectoryItem) {
 export function relayReady(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], connected: boolean) {
   const cap = bot.availability?.closedPlatformCollabCapability
   if (!connected || !bot.enabled || lacksIsolation(bot) || cap?.uiBadgeMode === 'manual_bridge_or_deeplink') return false
-  if (bot.locality === 'cloud_bot') return bot.onlineStatus === 'online' && bot.availability?.isAvailable !== false
-  return bot.onlineStatus === 'online' && bot.availability?.isAvailable === true &&
-    nodes.some(n => n.nodeId === bot.executionNodeId && n.accountId === bot.route.accountId &&
-      n.tenantId === bot.tenantId && n.hubId === bot.route.hubId && n.status === 'online' &&
-      n.exposedBotKeys.includes(bot.routeKey) && Math.abs(Date.now() - n.lastHeartbeatAtMs) <= 90000)
+  if (bot.locality === 'cloud_bot') return (!bot.executionCapability || ['cloud_direct','private_gateway'].includes(bot.executionCapability)) &&
+    bot.onlineStatus === 'online' && bot.availability?.isAvailable !== false
+  return localRelayReady(bot, nodes)
+}
+
+export function compatibleMembers(bots: readonly HubBotDirectoryItem[], accountId: string) {
+  return !bots.some(b => b.route.accountId !== accountId) ||
+    !bots.some(b => b.locality === 'desktop_local_node' && b.visibilityScope !== 'shared_workspace')
 }
 
 export function directoryLabel(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], connected: boolean) {
+  const node = directoryNode(bot, nodes)
   const local = bot.locality === 'desktop_local_node'
-  const location = local ? '本地 ' + (bot.nodeDisplayName ?? '') + ' ' + bot.executionNodeId :
-    bot.effectiveLocality === 'hub_private_gateway' ? '私有网关' : '云端连接器'
-  const restricted = lacksIsolation(bot)
-  const status = restricted ? '无独立会话 · 请用官方 MCP 或手工桥接' : !connected ? '连接待确认' :
-    relayReady(bot, nodes, connected) ? '在线' : local ? '不可用，请检查节点心跳和登录' : '不可用'
-  return [bot.accountAlias, bot.routeKey, location, status, bot.workspaceId ?? '仅本人',
-    bot.acceptsDelegation ? '允许委派' : '禁止委派', ...bot.capabilities].join(' · ')
+  const health = !connected || !node ? '节点待确认' : freshNode(node) ? '节点在线 · 心跳正常' :
+    node.status === 'online' ? '心跳超时' : '节点离线'
+  const login = { ready: '已登录就绪', login_required: '请在桌面登录', auth_expired: '登录过期', error: '连接异常', unknown: '登录未知' }
+  const manual = local ? bot.providerId !== 'gemini-web' || bot.executionCapability !== 'remote_isolated_relay' : lacksIsolation(bot)
+  const channel = local ? [node?.displayName ?? '桌面', bot.executionNodeId?.slice(-6), health, login[bot.connectorState ?? 'unknown']].join(' · ') :
+    bot.executionCapability === 'private_gateway' || bot.effectiveLocality === 'hub_private_gateway' ? '私有网关' : '云端直连'
+  const status = manual ? '仅目录可见 · 官方 MCP 或手工桥接' :
+    relayReady(bot, nodes, connected) ? '可远程执行' : '不可执行 · 请检查连接与授权'
+  return [bot.accountAlias, bot.providerId, bot.route.accountId, bot.route.botId.slice(-8), channel, status,
+    bot.visibilityScope === 'shared_workspace' ? '已共享 · ' + bot.workspaceId : '仅本人跨端私有'].join(' · ')
 }

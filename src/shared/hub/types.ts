@@ -1648,6 +1648,7 @@ export interface HubExecutionNodeStatus {
   readonly displayName: string
   readonly platform: 'mac' | 'windows' | 'linux'
   readonly status: ExecutionNodeOnlineStatus
+  readonly catalogBotKeys?: readonly string[]
   readonly exposedBotKeys: readonly string[]
   readonly lastHeartbeatAtMs: number
   readonly offlineReason?: string
@@ -1678,6 +1679,8 @@ export interface HubExecutionNodeStatus {
 }
 
 export interface HubBotDirectoryItem {
+  readonly connectorState?: 'ready' | 'login_required' | 'auth_expired' | 'error' | 'unknown'
+  readonly executionCapability?: 'cloud_direct' | 'private_gateway' | 'remote_isolated_relay' | 'catalog_only_manual_bridge'
   readonly nodeDisplayName?: string
   readonly effectiveLocality?: string
   readonly visibilityScope?: 'owner_only' | 'shared_workspace'

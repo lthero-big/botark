@@ -1,3 +1,4 @@
+import { useLocalDirectory } from '@/services/useLocalDirectory'
 import { mountWebE2eHarness } from './lib/webE2eHarnessGate'
 import { desktopCopy } from '@/lib/desktopCopy'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -87,6 +88,7 @@ function OnDemandMount({ open, children }: { open: boolean; children: ReactNode 
 }
 
 export default function App() {
+  useLocalDirectory()
   usePrefsStore((s) => s.locale)
   const settingsOpen = useBotStore((s) => s.settingsOpen)
   const canvasOpen = useBotStore((s) => s.canvasOpen)
