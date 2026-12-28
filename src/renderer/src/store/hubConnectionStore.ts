@@ -286,6 +286,62 @@ export interface OfflineNodeAlert {
   readonly occurredAtMs: number
 }
 
+export type RelayCancellationOutcome =
+  | 'queued_cancelled'
+  | 'remote_interrupted'
+  | 'local_wait_aborted'
+  | 'revoked_cancelled'
+
+const SPECIFIC_CANCELLATION_OUTCOMES: ReadonlySet<RelayCancellationOutcome> = new Set([
+  'queued_cancelled',
+  'remote_interrupted',
+  'revoked_cancelled'
+])
+
+/**
+ * Resolve relay job cancellation outcome without ever downgrading a more specific
+ * WS-delivered outcome (`queued_cancelled`, `remote_interrupted`, `revoked_cancelled`)
+ * back to generic `local_wait_aborted`.
+ */
+export function resolveRelayCancellationOutcome(
+  incoming?: RelayCancellationOutcome,
+  existing?: RelayCancellationOutcome
+): RelayCancellationOutcome {
+  if (existing && SPECIFIC_CANCELLATION_OUTCOMES.has(existing)) {
+    if (!incoming || incoming === 'local_wait_aborted') return existing
+  }
+  return incoming ?? existing ?? 'local_wait_aborted'
+}
+
+/**
+ * Format user-facing Toast for local-node relay state transitions (`unslop-ui` #4).
+ * Routine states (`queued`, `queued_offline`, `completed`, `cancelled`, etc.) are
+ * already surfaced by the inline timeline card and return `null` to stay silent.
+ * Never exposes raw English backend enums.
+ */
+export function formatRelayJobToastNotice(
+  targetDisplayName: string,
+  state: string
+): { readonly kind: 'warning'; readonly message: string } | null {
+  const name = targetDisplayName.trim() || 'Bot'
+  switch (state) {
+    case 'failed':
+      return { kind: 'warning', message: `${name} 本轮回复未完成，请稍后重试` }
+    case 'timeout':
+      return { kind: 'warning', message: `${name} 本轮生成已超时，请重试` }
+    case 'revoked_cancelled':
+      return { kind: 'warning', message: `${name} 已因权限变更停止执行` }
+    case 'auth_expired':
+      return { kind: 'warning', message: `${name} 平台登录已过期，请在桌面端重新登录` }
+    case 'node_offline':
+      return { kind: 'warning', message: `${name} 所在本地执行节点已离线` }
+    case 'waiting_platform_approval':
+      return { kind: 'warning', message: `${name} 需要你在目标平台确认审批` }
+    default:
+      return null
+  }
+}
+
 export interface DirectDmRelayJobView {
   readonly jobId: string
   readonly conversationId: string
@@ -2614,9 +2670,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const isTransient = payload['transient'] === true
       if (!isTransient && get().getActiveScopeKey() === scopeKey &&
           get().getActiveScopedData()?.activeConversationId === targetConvId &&
-          typeof state === 'string' && typeof targetDisplayName === 'string' &&
-          !['running', 'claimed', 'streaming'].includes(state)) {
-        pushNotice(state === 'completed' ? 'success' : 'warning', targetDisplayName + ' · 本地节点 · ' + state)
+          typeof state === 'string' && typeof targetDisplayName === 'string') {
+        const notice = formatRelayJobToastNotice(targetDisplayName, state)
+        if (notice) {
+          pushNotice(notice.kind, notice.message)
+        }
       }
       return
     }
@@ -5816,6 +5874,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (!profile?.hubId || !session) return { ok: false, error: '尚未连接服务器' }
       try {
         const res = await runAuthed((auth) => cancelHubRelayJob(auth, conversationId, jobId))
+        const nestedJob = (
+          res as {
+            readonly job?: {
+              readonly state?: string
+              readonly cancellationOutcome?: RelayCancellationOutcome
+            }
+          }
+        ).job
+        const responseState = nestedJob?.state ?? res.state
+        const responseOutcome = nestedJob?.cancellationOutcome ?? res.cancellationOutcome
+        let resolvedOutcome: RelayCancellationOutcome | undefined = responseOutcome
         updateScopeData(profile.hubId, session.accountId, (prev) => {
           const map = prev.directDmRelayJobsByConversationId ?? {}
           const list = map[conversationId] ?? []
@@ -5823,20 +5892,24 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ...prev,
             directDmRelayJobsByConversationId: {
               ...map,
-              [conversationId]: list.map((j) =>
-                j.jobId === jobId
-                  ? {
-                      ...j,
-                      state: res.state ?? 'cancelled',
-                      cancellationOutcome: res.cancellationOutcome ?? 'local_wait_aborted',
-                      progressPreview: undefined
-                    }
-                  : j
-              )
+              [conversationId]: list.map((j) => {
+                if (j.jobId !== jobId) return j
+                const nextOutcome = resolveRelayCancellationOutcome(
+                  responseOutcome,
+                  j.cancellationOutcome
+                )
+                resolvedOutcome = nextOutcome
+                return {
+                  ...j,
+                  state: responseState ?? 'cancelled',
+                  cancellationOutcome: nextOutcome,
+                  progressPreview: undefined
+                }
+              })
             }
           }
         })
-        return { ok: true, cancellationOutcome: res.cancellationOutcome }
+        return { ok: true, cancellationOutcome: resolvedOutcome }
       } catch (err) {
         const error = err instanceof HubClientError ? err.friendlyMessage : '取消请求失败'
         pushNotice('warning', error)
@@ -6658,7 +6731,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 occurredAtMs: Date.now()
               }
             }))
-            pushNotice('warning', `执行节点离线：${err.friendlyMessage}`)
+            pushNotice('warning', '目标桌面执行节点当前离线，可在对话内加入离线待发队列')
             return { ok: false, error: err.friendlyMessage, code: 'EXECUTION_NODE_OFFLINE' }
           }
           if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
