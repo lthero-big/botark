@@ -1,5 +1,5 @@
 import { WorkspaceBotSearch } from '@/components/hub/BotDirectoryPanel'
-import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
+import { directoryLabel, relayReady, compatibleMembers } from '@/lib/workspaceDirectory'
 import { useEffect, useState, type FormEvent } from 'react'
 import { Server, Shield, ShieldCheck, Users, X } from 'lucide-react'
 import type { BotRouteTuple, ConversationKind } from '@shared/hub/types'
@@ -292,7 +292,7 @@ export function HubNewConversationDialog() {
             <button
               key={item}
               type="button"
-              onClick={() => { setKind(item); setSelectedRoutes([]) }}
+              onClick={() => { setKind(item); setSelectedRoutes(initialMemberKey ? selectedRoutes.slice(0, 1) : []) }}
               className={cn(
                 'press min-h-[38px] rounded-xl border text-[12.5px] font-medium',
                 kind === item
@@ -324,7 +324,9 @@ export function HubNewConversationDialog() {
           <div className="max-h-[180px] space-y-1.5 overflow-y-auto rounded-xl border border-line bg-canvas p-2">
             <WorkspaceBotSearch value={query} onChange={setQuery} />
             {activeScope.bots.map((bot) => {
-              const label = directoryLabel(bot, activeScope.nodes, connected)
+              const compatible = kind === 'dm' || compatibleMembers([bot, ...activeScope.bots.filter(b =>
+                selectedRoutes.some(r => buildBotRouteKey(r) === b.routeKey))], activeScope.accountId)
+              const label = compatible ? directoryLabel(bot, activeScope.nodes, connected) : '跨账号群聊不能包含仅本人可见的本机 Bot'
               if (!(bot.displayName + label).toLowerCase().includes(query.trim().toLowerCase())) return null
               const key = buildBotRouteKey(bot.route)
               const checked = selectedRoutes.some((r) => buildBotRouteKey(r) === key)
@@ -336,7 +338,7 @@ export function HubNewConversationDialog() {
                   <span className="flex items-center gap-2 text-[12.5px] text-ink">
                     <input
                       type="checkbox"
-                      disabled={!checked && (kind === 'group' ? !relayReady(bot, activeScope.nodes, connected) : bot.locality === 'desktop_local_node')}
+                      disabled={!checked && (!compatible || !relayReady(bot, activeScope.nodes, connected))}
                       checked={checked}
                       onChange={() =>
                         setSelectedRoutes((prev) =>

@@ -801,10 +801,12 @@ export function LunaChatPane({
     })
     const keys = new Set<string>()
     for (const f of summary.friends) {
+      if (f.bot.visibilityScope === 'owner_only' && activeConv?.participants.some(p =>
+        (p.route?.accountId ?? p.accountId ?? session.accountId) !== session.accountId)) continue
       if (f.canMention && relayReady(f.bot, scoped.nodes, wsStatus === 'connected' && profile?.connectionState === 'connected')) keys.add(f.routeKey)
     }
     return keys
-  }, [session, scoped, wsStatus, profile])
+  }, [session, scoped, wsStatus, profile, activeConv])
   useEffect(() => {
     setSelectedMentions(prev => prev.filter(r => authorizedGroupRouteKeys.has(buildBotRouteKey(r))))
   }, [authorizedGroupRouteKeys])

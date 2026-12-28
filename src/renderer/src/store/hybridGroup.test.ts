@@ -12,7 +12,8 @@ it('posts a fresh A/B + desktop group turn once, runs only cloud connectors and 
     const providerId = local ? 'gemini-web' : 'gemini'
     return { route: { hubId, accountId, botId, providerId }, providerId, displayName: botId,
       routeKey: [hubId, providerId, accountId, botId].join('::'), enabled: true, tenantId: 'qa', availability: { isAvailable: true },
-      locality: local ? 'desktop_local_node' : 'cloud_bot', executionNodeId: local ? 'qa-node' : undefined }
+      onlineStatus: 'online', connectorState: 'ready', visibilityScope: 'owner_only',
+      executionCapability: local ? 'remote_isolated_relay' : 'cloud_direct', locality: local ? 'desktop_local_node' : 'cloud_bot', executionNodeId: local ? 'qa-node' : undefined }
   }) as HubBotDirectoryItem[]
   const participants = bots.map(b => ({ route: b.route, displayName: b.displayName, kind: 'bot' as const, participantId: b.routeKey, role: 'bot', joinedAtMs: 1 }))
   const routes = bots.map(b => b.route)

@@ -1,5 +1,5 @@
 import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
-import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
+import { directoryLabel, relayReady, compatibleMembers } from '@/lib/workspaceDirectory'
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import {
   MAX_ATTACHMENT_FILE_BYTES,
@@ -391,9 +391,10 @@ function CreateRoom() {
                     </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       {workspaceBots.map((hb) => {
-                        const label = directoryLabel(hb, hubScoped.nodes, connected)
+                        const compatible = compatibleMembers([hb, ...workspaceBots.filter(b => selectedHubRouteKeys.includes(b.routeKey))], hubScoped.accountId)
+                        const label = compatible ? directoryLabel(hb, hubScoped.nodes, connected) : '跨账号群聊不能包含仅本人可见的本机 Bot'
                         if (!(hb.displayName + label).toLowerCase().includes(query.trim().toLowerCase())) return null
-                        const ready = relayReady(hb, hubScoped.nodes, connected)
+                        const ready = compatible && relayReady(hb, hubScoped.nodes, connected)
                         const orderIndex = selectedHubRouteKeys.indexOf(hb.routeKey)
                         const checked = orderIndex >= 0
                         const maxReached = !checked && (!ready || selectedHubRouteKeys.length >= 6)

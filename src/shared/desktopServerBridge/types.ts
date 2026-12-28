@@ -148,7 +148,9 @@ export interface DesktopServerProfilesChangedEvent {
 }
 
 export interface DesktopExecutionNodeConfigInput {
+  readonly catalogBotKeys?: readonly string[]
   /** IPC only. Never serialized to the Hub. */
+  readonly localBindings?: readonly { routeKey: string; localAccountId: string }[]
   readonly localBinding?: { routeKey: string; localAccountId: string }
   readonly hubId: string
   readonly accountId: string
@@ -169,6 +171,7 @@ export interface DesktopExecutionNodeStatusView {
   readonly displayName: string
   readonly platform: 'mac' | 'windows' | 'linux'
   readonly status: ExecutionNodeOnlineStatus
+  readonly catalogBotKeys?: readonly string[]
   readonly exposedBotKeys: readonly string[]
   readonly authorizedWorkspaceRoots: readonly string[]
   readonly relayActive: boolean

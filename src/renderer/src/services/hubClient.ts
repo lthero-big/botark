@@ -3923,24 +3923,70 @@ export async function exportHubConversation(
   }
 }
 
-export async function registerLocalBot(auth: HubAuthParams, input: {
-  botId: string; displayName: string; executionNodeId: string; workspaceId: string
-}) {
-  const result = await requestAuthedJson<{ bot: HubBotDirectoryItem }>(auth, auth.endpointUrl + '/api/hub/v1/directory/bots', {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + auth.accessToken, 'Content-Type': 'application/json', ...buildReplayHeaders(auth.clockOffsetMs) },
-    body: JSON.stringify({
-      botId: input.botId, displayName: input.displayName, providerId: 'gemini-web',
-      executionNodeId: input.executionNodeId, workspaceId: input.workspaceId,
-      locality: 'desktop_local_node', visibilityScope: 'shared_workspace', onlineStatus: 'offline',
-      enabled: true, acceptsDelegation: true, capabilities: ['text']
-    })
-  })
-  return result.bot
+interface Invite {
+  inviteId: string
+  workspaceName: string
+  inviterDisplayName: string
+  targetUsername?: string
+  expiresAtMs: number
 }
 
-export function revokeLocalBot(auth: HubAuthParams, routeKey: string) {
-  return requestAuthedJson(auth, auth.endpointUrl + '/api/hub/v1/directory/bots/' + encodeURIComponent(routeKey), {
-    method: 'DELETE', headers: { Authorization: 'Bearer ' + auth.accessToken, ...buildReplayHeaders(auth.clockOffsetMs) }
+export interface WorkspaceList {
+  pendingInvites: Invite[]
+  workspaces: {
+    workspaceId: string
+    name: string
+    myRole: string
+    isActive: boolean
+    members: { accountId: string; username?: string; role: string }[]
+    pendingInvites: Invite[]
+  }[]
+}
+
+export type WorkspaceAction =
+  | { kind: 'create'; name: string }
+  | { kind: 'invite'; workspaceId: string; targetUsername: string }
+  | { kind: 'accept' | 'decline' | 'revoke'; inviteId: string }
+  | { kind: 'leave'; workspaceId: string }
+  | { kind: 'remove'; workspaceId: string; accountId: string }
+
+function directoryRequest<T>(auth: HubAuthParams, path: string, body?: object, method = body ? 'POST' : 'GET') {
+  return requestAuthedJson<T>(auth, auth.endpointUrl + '/api/hub/v1/' + path, {
+    method,
+    headers: { Authorization: 'Bearer ' + auth.accessToken, 'Content-Type': 'application/json',
+      ...(body ? buildReplayHeaders(auth.clockOffsetMs) : {}) },
+    body: JSON.stringify(body)
   })
+}
+
+export function listWorkspaces(auth: HubAuthParams) {
+  return directoryRequest<WorkspaceList>(auth, 'workspaces')
+}
+
+export function manageWorkspace(auth: HubAuthParams, action: WorkspaceAction) {
+  const post = (suffix: string, body: object = {}) => directoryRequest(auth, 'workspaces' + suffix, body)
+  const id = encodeURIComponent
+  switch (action.kind) {
+    case 'create': return post('', { name: action.name, activate: false })
+    case 'invite': return post('/' + id(action.workspaceId) + '/invites', { targetUsername: action.targetUsername })
+    case 'remove': return post('/' + id(action.workspaceId) + '/members/' + id(action.accountId) + '/revoke')
+    case 'leave': return post('/' + id(action.workspaceId) + '/leave')
+    default: return post('/invites/' + id(action.inviteId) + '/' + action.kind, { activate: false })
+  }
+}
+
+export function registerLocalBots(auth: HubAuthParams, bots: readonly object[]) {
+  return directoryRequest<{ bots: HubBotDirectoryItem[]; failedCount: number }>(auth, 'directory/bots/batch', { bots, atomic: true })
+}
+
+export function patchLocalBot(auth: HubAuthParams, key: string, change: {
+  connectorState?: HubBotDirectoryItem['connectorState']
+  visibilityScope?: HubBotDirectoryItem['visibilityScope']
+  workspaceId?: string
+}) {
+  return directoryRequest(auth, 'directory/bots/' + encodeURIComponent(key), change, 'PATCH')
+}
+
+export function revokeLocalBots(auth: HubAuthParams, routeKeys: string[]) {
+  return directoryRequest(auth, 'directory/bots/batch-revoke', { routeKeys })
 }

@@ -100,6 +100,8 @@ export interface BotAvailabilityInput {
 }
 
 export interface BotAvailabilityResolution {
+  readonly connectorState?: HubBotDirectoryItem['connectorState']
+  readonly executionCapability?: HubBotDirectoryItem['executionCapability']
   readonly closedPlatformCollabCapability?: ClosedPlatformCollabCapability
   readonly state: BotAvailabilityState
   readonly providerId: string
@@ -517,7 +519,7 @@ export function resolveHubBotAvailability(input: {
     providerAuthState = 'authenticated'
   }
 
-  return resolveBotAvailability({
+  const resolved = resolveBotAvailability({
     providerId: bot.providerId,
     tier,
     locality: bot.locality,
@@ -533,6 +535,30 @@ export function resolveHubBotAvailability(input: {
     errorCode,
     errorMessage
   })
+  if (bot.locality !== 'desktop_local_node' || !bot.executionCapability) return resolved
+  if (localRelayReady(bot, nodes, nowMs)) return { ...resolved, connectorState: bot.connectorState, executionCapability: bot.executionCapability }
+  const manual = bot.providerId !== 'gemini-web' || bot.executionCapability !== 'remote_isolated_relay'
+  const label = manual ? '仅目录可见 · 手工桥接' : bot.connectorState !== 'ready' ? '请在桌面重新登录' : '等待本地节点'
+  return { ...resolved, connectorState: bot.connectorState, executionCapability: bot.executionCapability,
+    isAvailable: false, isHealthyNormal: false, dotTone: 'offline', state: 'waiting_local_node',
+    label, compactLabel: label, detail: label, recoveryAction: 'none', recoveryLabel: undefined }
+}
+
+export function directoryNode(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[]) {
+  return nodes.find(n => n.nodeId === bot.executionNodeId && n.accountId === bot.route.accountId &&
+    n.tenantId === bot.tenantId && n.hubId === bot.route.hubId)
+}
+
+export function freshNode(node?: HubExecutionNodeStatus, now = Date.now()) {
+  return node?.status === 'online' && now - node.lastHeartbeatAtMs <= DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS &&
+    node.lastHeartbeatAtMs - now <= MAX_FUTURE_HEARTBEAT_SKEW_MS
+}
+
+export function localRelayReady(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], now = Date.now()) {
+  const node = directoryNode(bot, nodes)
+  return bot.enabled && bot.providerId === 'gemini-web' && bot.executionCapability === 'remote_isolated_relay' &&
+    bot.connectorState === 'ready' && bot.availability?.isAvailable === true &&
+    freshNode(node, now) && !!node?.exposedBotKeys.includes(bot.routeKey)
 }
 
 export type ClosedPlatformCollabUiMode =

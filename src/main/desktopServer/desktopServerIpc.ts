@@ -411,12 +411,22 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     const active = store.getActiveSelection()
     if (input.hubId !== active.hubId || input.accountId !== active.accountId) throw new Error('Inactive Hub account')
     const keys = input.exposedBotKeys ?? []
-    const binding = input.localBinding
-    if (binding && keys.includes(binding.routeKey) && binding.localAccountId?.trim() &&
-        binding.routeKey.startsWith(input.hubId + '::gemini-web::' + input.accountId + '::')) {
-      relayAccounts.set(binding.routeKey, binding.localAccountId)
+    const catalog = input.catalogBotKeys ?? keys
+    if (catalog.some(key => {
+      const parts = key.split('::')
+      return parts.length !== 4 || parts[0] !== active.hubId || parts[2] !== active.accountId
+    })) throw new Error('Invalid catalog scope')
+    const bindings = input.localBindings ?? (input.localBinding ? [input.localBinding] : [])
+    const next = new Map(relayAccounts)
+    for (const binding of bindings) {
+      if (!keys.includes(binding.routeKey) || !binding.localAccountId?.trim()) throw new Error('Invalid binding')
+      next.set(binding.routeKey, binding.localAccountId)
     }
-    if (keys.some(key => !relayAccounts.has(key))) throw new Error('Missing local execution grant')
+    if (keys.some(key => !catalog.includes(key) || !next.has(key) ||
+        !key.startsWith(input.hubId + '::gemini-web::' + input.accountId + '::'))) {
+      throw new Error('Missing local execution grant')
+    }
+    for (const binding of bindings) relayAccounts.set(binding.routeKey, binding.localAccountId)
     for (const key of relayAccounts.keys()) if (!keys.includes(key)) relayAccounts.delete(key)
     return nodeManager.configure({ ...input, exposedBotKeys: keys })
   })
