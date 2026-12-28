@@ -684,10 +684,23 @@ impl DelegationEngine {
                 )
             })?;
 
-        if !target_bot.enabled || !target_bot.accepts_delegation {
+        if !target_bot.enabled {
             return Err(HubError::new(
                 "DELEGATION_DENIED",
-                "Target bot is disabled or not accepting delegations",
+                "Target bot is disabled or revoked",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        if target_bot.locality == "desktop_local_node" {
+            crate::availability::require_remote_relay_capability(
+                &target_bot.provider_id,
+                Some(&target_bot.locality),
+            )?;
+        }
+        if !target_bot.accepts_delegation {
+            return Err(HubError::new(
+                "DELEGATION_DENIED",
+                "Target bot is not accepting delegations",
                 StatusCode::FORBIDDEN,
             ));
         }
