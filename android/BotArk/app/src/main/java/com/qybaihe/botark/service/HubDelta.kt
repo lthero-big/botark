@@ -22,7 +22,7 @@ internal fun JsonObject.checkOwner(profile: HubProfile, room: String? = null) {
 }
 
 internal fun HubState.messages(room: String) =
-    history[room]?.get("messages")?.jsonArray.orEmpty().map { it.jsonObject }
+    history[room]?.get("messages")?.jsonArray.orEmpty().map { sanitizeMessageRow(it.jsonObject) }
 internal fun HubState.indexOfMessage(room: String, id: String) =
     messages(room).indexOfFirst { it.string("messageId") == id }
 
@@ -45,18 +45,20 @@ internal fun mergePage(profile: HubProfile, room: String, base: JsonObject, page
         when (event.id("type")) {
             "message.created" -> {
                 val id = payload.id("messageId")
-                val row = buildJsonObject {
+                val row = sanitizeMessageRow(buildJsonObject {
                     put("conversationId",room)
                     put("messageId",id)
                     // The authenticated event confirms persistence without exposing message seq.
                     put("fromHubEvent",true)
                     payload["references"]?.let { put("references",it.jsonArray) }
                     put("authorId",payload.id("authorId"))
+                    payload.string("authorDisplayName")?.let { put("authorDisplayName",it) }
+                    payload["version"]?.let { put("version",it) }
                     put("text",requireNotNull(payload.string("text")))
                     payload.string("replyToMessageId")?.let { put("replyToMessageId",it) }
                     payload["metadata"]?.let { put("metadata",it) }
                     payload["attachments"]?.let { put("attachments",it.jsonArray) }
-                }
+                })
                 val existing = rows[id]?.jsonObject
                 if (existing == null) rows[id] = row
                 else require(existing["text"] == row["text"] && existing["authorId"] == row["authorId"])
@@ -65,10 +67,10 @@ internal fun mergePage(profile: HubProfile, room: String, base: JsonObject, page
             else -> error("Refresh snapshot for mutations or membership changes")
         }
     }
-    return buildJsonObject {
+    return sanitizeHistoryView(buildJsonObject {
         base.forEach { (k,v) -> put(k,v) }
         put("resumeCursor",cursor)
         put("messages",JsonArray(rows.values.toList()))
         position?.let { put("visiblePosition",it) }
-    }
+    })
 }
