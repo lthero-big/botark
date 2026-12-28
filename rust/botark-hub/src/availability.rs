@@ -13,6 +13,134 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS: i64 = 90_000;
 const MAX_FUTURE_HEARTBEAT_SKEW_MS: i64 = 60_000;
 
+/// Providers with a server-verified isolated remote Local Relay execution channel (`RHEA-760`).
+/// All other `desktop_local_node` providers are enforced server-side as `catalog_only_manual_bridge`.
+pub const VERIFIED_LOCAL_RELAY_PROVIDERS: &[&str] = &["gemini-web"];
+
+pub const ALLOWED_CONNECTOR_STATES: &[&str] = &[
+    "ready",
+    "login_required",
+    "auth_expired",
+    "error",
+    "unknown",
+];
+
+pub const ALLOWED_EXECUTION_CAPABILITIES: &[&str] = &[
+    "cloud_direct",
+    "private_gateway",
+    "remote_isolated_relay",
+    "catalog_only_manual_bridge",
+];
+
+pub fn is_verified_local_relay_provider(provider_id: &str) -> bool {
+    let norm = provider_id.trim().to_ascii_lowercase();
+    VERIFIED_LOCAL_RELAY_PROVIDERS.contains(&norm.as_str())
+}
+
+pub fn normalize_connector_state(raw: Option<&str>) -> crate::error::HubResult<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = s.to_ascii_lowercase();
+    if ALLOWED_CONNECTOR_STATES.contains(&lower.as_str()) {
+        Ok(Some(lower))
+    } else {
+        Err(crate::error::HubError::invalid_input(format!(
+            "Unsupported connectorState: {}",
+            s
+        )))
+    }
+}
+
+pub fn validate_requested_execution_capability(
+    raw: Option<&str>,
+) -> crate::error::HubResult<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = s.to_ascii_lowercase();
+    if ALLOWED_EXECUTION_CAPABILITIES.contains(&lower.as_str()) {
+        Ok(Some(lower))
+    } else {
+        Err(crate::error::HubError::invalid_input(format!(
+            "Unsupported executionCapability: {}",
+            s
+        )))
+    }
+}
+
+/// Server-authoritative 4-layer execution capability (`RHEA-760`).
+/// Unverified `desktop_local_node` providers are ALWAYS downgraded to `catalog_only_manual_bridge`.
+pub fn resolve_execution_capability(
+    provider_id: &str,
+    locality: Option<&str>,
+    official_oauth_verified: bool,
+) -> &'static str {
+    let tier = resolve_platform_tier(provider_id, None);
+    let eff = resolve_effective_locality(tier, locality, official_oauth_verified);
+    match eff {
+        "hub_cloud_connector" => "cloud_direct",
+        "hub_private_gateway" => "private_gateway",
+        _ => {
+            if is_verified_local_relay_provider(provider_id) {
+                "remote_isolated_relay"
+            } else {
+                "catalog_only_manual_bridge"
+            }
+        }
+    }
+}
+
+/// Effective connector readiness for a registered `HubBotDirectoryItem`.
+pub fn effective_connector_state_for_bot(bot: &HubBotDirectoryItem) -> String {
+    if let Some(ref cs) = bot.connector_state {
+        let lower = cs.trim().to_ascii_lowercase();
+        if ALLOWED_CONNECTOR_STATES.contains(&lower.as_str()) {
+            return lower;
+        }
+    }
+    if !bot.enabled {
+        return "unknown".to_string();
+    }
+    match bot.online_status.as_str() {
+        "error" => "error".to_string(),
+        "online" | "busy" => "ready".to_string(),
+        _ => {
+            if bot.locality == "desktop_local_node" {
+                "unknown".to_string()
+            } else {
+                "ready".to_string()
+            }
+        }
+    }
+}
+
+pub fn require_remote_relay_capability(
+    provider_id: &str,
+    locality: Option<&str>,
+) -> crate::error::HubResult<()> {
+    let exec_cap = resolve_execution_capability(provider_id, locality, false);
+    if exec_cap == "catalog_only_manual_bridge" {
+        let (code, msg) = if no_isolated_session(provider_id) {
+            (
+                "TARGET_NO_ISOLATED_SESSION",
+                "Target lacks isolated sessions",
+            )
+        } else {
+            (
+                "CAPABILITY_RESTRICTED_MANUAL_BRIDGE",
+                "Local provider lacks a verified isolated remote relay channel; catalog sync and manual bridge only",
+            )
+        };
+        return Err(crate::error::HubError::new(
+            code,
+            msg,
+            http::StatusCode::FORBIDDEN,
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotAvailabilityInput {
@@ -39,6 +167,10 @@ pub struct BotAvailabilityResolution {
     pub provider_id: String,
     pub tier: String,
     pub effective_locality: String,
+    #[serde(default)]
+    pub execution_capability: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_state: Option<String>,
     pub provider_auth_state: String,
     pub node_health: String,
     pub heartbeat_fresh: Option<bool>,
@@ -140,6 +272,11 @@ pub fn resolve_bot_availability(input: &BotAvailabilityInput) -> BotAvailability
         input.locality.as_deref(),
         input.official_oauth_verified.unwrap_or(false),
     );
+    let execution_capability = resolve_execution_capability(
+        &provider_id,
+        input.locality.as_deref(),
+        input.official_oauth_verified.unwrap_or(false),
+    );
     let is_cloud = effective_locality != "desktop_local_node";
     let node_health = input
         .node_health
@@ -174,6 +311,8 @@ pub fn resolve_bot_availability(input: &BotAvailabilityInput) -> BotAvailability
         provider_id: provider_id.clone(),
         tier: tier.to_string(),
         effective_locality: effective_locality.to_string(),
+        execution_capability: execution_capability.to_string(),
+        connector_state: None,
         provider_auth_state: input.provider_auth_state.clone(),
         node_health: node_health.clone(),
         heartbeat_fresh,
@@ -381,7 +520,11 @@ pub fn resolve_hub_bot_availability(
     now: i64,
 ) -> BotAvailabilityResolution {
     let tier = resolve_platform_tier(&bot.provider_id, None);
-    let matched_node = bot
+    let exec_cap = resolve_execution_capability(&bot.provider_id, Some(&bot.locality), false);
+    let conn_state = effective_connector_state_for_bot(bot);
+
+    // Node where the bot is actively exposed for remote isolated Local Relay
+    let relay_node = bot
         .execution_node_id
         .as_deref()
         .and_then(|nid| {
@@ -392,11 +535,36 @@ pub fn resolve_hub_bot_availability(
             })
         })
         .or_else(|| {
-            nodes.iter().find(|n| {
-                n.account_id == bot.route.account_id
-                    && n.exposed_bot_keys.iter().any(|k| k == &bot.route_key)
-            })
+            if bot.execution_node_id.is_some() {
+                None
+            } else {
+                nodes.iter().find(|n| {
+                    n.account_id == bot.route.account_id
+                        && n.exposed_bot_keys.iter().any(|k| k == &bot.route_key)
+                })
+            }
         });
+
+    // Node for catalog & status visibility (covers `catalog_bot_keys`, `exposed_bot_keys`, or pinned `execution_node_id`)
+    let catalog_node = relay_node.or_else(|| {
+        bot.execution_node_id
+            .as_deref()
+            .and_then(|nid| {
+                nodes.iter().find(|n| {
+                    n.node_id == nid && n.account_id == bot.route.account_id
+                })
+            })
+            .or_else(|| {
+                nodes.iter().find(|n| {
+                    n.account_id == bot.route.account_id
+                        && (n.catalog_bot_keys.iter().any(|k| k == &bot.route_key)
+                            || n.exposed_bot_keys.iter().any(|k| k == &bot.route_key))
+                })
+            })
+    });
+
+    let is_local = bot.locality == "desktop_local_node"
+        || resolve_effective_locality(tier, Some(&bot.locality), false) == "desktop_local_node";
 
     let (provider_auth_state, error_code) = if let Some(conn) = connector {
         if conn.revoked {
@@ -417,41 +585,111 @@ pub fn resolve_hub_bot_availability(
         }
     } else if !bot.enabled {
         ("revoked", Some("BOT_DISABLED".to_string()))
+    } else if is_local {
+        match conn_state.as_str() {
+            "ready" => ("authenticated", None),
+            "auth_expired" => ("expired", Some("PROVIDER_AUTH_EXPIRED".to_string())),
+            "error" => ("error", Some("CONNECTOR_ERROR".to_string())),
+            "login_required" => ("unauthenticated", Some("CONNECTOR_LOGIN_REQUIRED".to_string())),
+            _ => {
+                // For legacy offline records with no explicit connector_state and no node,
+                // keep `unauthenticated` if node is missing, or `CONNECTOR_STATE_UNKNOWN`.
+                if bot.connector_state.is_some() {
+                    ("unauthenticated", Some("CONNECTOR_STATE_UNKNOWN".to_string()))
+                } else if bot.online_status == "offline" && catalog_node.is_none() {
+                    ("unauthenticated", None)
+                } else {
+                    ("authenticated", None)
+                }
+            }
+        }
     } else if bot.online_status == "error" {
         ("error", Some("BOT_PROVIDER_ERROR".to_string()))
     } else if tier == "T2" && bot.locality == "cloud_bot" {
-        ("unauthenticated", None)
-    } else if bot.locality == "desktop_local_node"
-        && bot.online_status == "offline"
-        && matched_node.is_none()
-    {
         ("unauthenticated", None)
     } else {
         ("authenticated", None)
     };
 
-    resolve_bot_availability(&BotAvailabilityInput {
+    let mut res = resolve_bot_availability(&BotAvailabilityInput {
         provider_id: bot.provider_id.clone(),
         tier: Some(tier.to_string()),
         locality: Some(bot.locality.clone()),
         provider_auth_state: provider_auth_state.to_string(),
         official_oauth_verified: Some(false),
         node_health: Some(
-            matched_node
+            catalog_node
                 .map(|n| n.status.clone())
                 .unwrap_or_else(|| "offline".to_string()),
         ),
-        node_id: matched_node
+        node_id: catalog_node
             .map(|n| n.node_id.clone())
             .or_else(|| bot.execution_node_id.clone()),
-        node_display_name: matched_node.map(|n| n.display_name.clone()),
-        node_offline_reason: matched_node.and_then(|n| n.offline_reason.clone()),
-        last_heartbeat_at_ms: matched_node.map(|n| n.last_heartbeat_at_ms),
+        node_display_name: catalog_node.map(|n| n.display_name.clone()),
+        node_offline_reason: catalog_node.and_then(|n| n.offline_reason.clone()),
+        last_heartbeat_at_ms: catalog_node.map(|n| n.last_heartbeat_at_ms),
         heartbeat_timeout_ms: Some(DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS),
         now_ms: Some(now),
         error_code,
         error_message: None,
-    })
+    });
+
+    res.execution_capability = exec_cap.to_string();
+    res.connector_state = Some(conn_state.clone());
+
+    if is_local && bot.enabled {
+        if exec_cap == "catalog_only_manual_bridge" {
+            // Unverified local providers NEVER report `is_available = true` for remote execution.
+            res.state = "catalog_only_manual_bridge".to_string();
+            res.is_available = false;
+            res.is_healthy_normal = false;
+            res.label = "仅目录可见 · 手工桥接".to_string();
+            res.compact_label = "仅目录/手工".to_string();
+            res.detail = "该本地连接器仅同步目录与状态，尚未具备已验证独立远程执行通道，请使用本机桌面或官方网页/MCP 手工桥接。".to_string();
+            res.error_code = Some(if no_isolated_session(&bot.provider_id) {
+                "TARGET_NO_ISOLATED_SESSION".to_string()
+            } else {
+                "CAPABILITY_RESTRICTED_MANUAL_BRIDGE".to_string()
+            });
+            res.recovery_action = "open_official_web".to_string();
+            res.recovery_label = Some("打开官方网页 / 本机处理".to_string());
+            res.recovery_hint = Some(
+                "此本地 Bot 仅支持跨端查看目录与在线状态，不支持远程自动派发或 Local Relay 认领。"
+                    .to_string(),
+            );
+        } else if exec_cap == "remote_isolated_relay" && res.is_available {
+            // Strict 5-condition gate: MUST be in `node.exposed_bot_keys` and `connector_state == "ready"`!
+            let exposed_on_online_node = relay_node.is_some();
+            if !exposed_on_online_node || conn_state != "ready" {
+                res.is_available = false;
+                res.is_healthy_normal = false;
+                if conn_state != "ready" {
+                    res.state = if conn_state == "auth_expired" || conn_state == "error" {
+                        "degraded_error".to_string()
+                    } else {
+                        "unconnected".to_string()
+                    };
+                    res.error_code = Some(if conn_state == "auth_expired" {
+                        "PROVIDER_AUTH_EXPIRED".to_string()
+                    } else {
+                        "CONNECTOR_NOT_READY".to_string()
+                    });
+                } else {
+                    res.state = "waiting_local_node".to_string();
+                    res.label = "仅目录同步（未开启远程中继）".to_string();
+                    res.compact_label = "未开中继".to_string();
+                    res.detail =
+                        "桌面节点在线且已同步目录，但该 Bot 尚未加入节点的远程隔离中继列表（exposedBotKeys）。"
+                            .to_string();
+                    res.error_code = Some("REMOTE_RELAY_NOT_ENABLED".to_string());
+                    res.recovery_action = "start_desktop_node".to_string();
+                    res.recovery_label = Some("开启远程中继".to_string());
+                }
+            }
+        }
+    }
+
+    res
 }
 
 pub fn no_isolated_session(id: &str) -> bool {

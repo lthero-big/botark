@@ -1463,20 +1463,39 @@ async fn rhea_714_security_isolation_and_mid_flight_revocation() {
     )
     .await;
     let tok_p1 = login(&client, &base, "peer1", "Peer1#Pass123").await;
-    for (tok, alias) in [(&tok_d1, "Main"), (&tok_p1, "Peer1")] {
-        let (st_pol, pol_body) = post_json(
-            &client,
-            &format!("{}/api/hub/v1/accounts/policy", base),
-            tok,
-            json!({
-                "collaborationMode": "shared_workspace",
-                "workspaceId": "ws_shared_714",
-                "accountAlias": alias
-            }),
-        )
-        .await;
-        assert_eq!(st_pol, 200, "policy update failed: {}", pol_body);
-    }
+    let (st_ws, ws_body) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/workspaces", base),
+        &tok_d1,
+        json!({ "name": "RHEA-714 Shared Workspace", "activate": true, "accountAlias": "Main" }),
+    )
+    .await;
+    assert_eq!(st_ws, 201, "create workspace failed: {}", ws_body);
+    let ws_id = ws_body["workspace"]["workspaceId"].as_str().unwrap();
+    let (st_inv, inv_body) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/workspaces/{}/invites", base, ws_id),
+        &tok_d1,
+        json!({ "singleUseCode": true }),
+    )
+    .await;
+    assert_eq!(st_inv, 201, "invite failed: {}", inv_body);
+    let (st_acc, acc_body) = post_json(
+        &client,
+        &format!(
+            "{}/api/hub/v1/workspaces/invites/{}/accept",
+            base,
+            inv_body["invite"]["inviteId"].as_str().unwrap()
+        ),
+        &tok_p1,
+        json!({
+            "inviteCode": inv_body["inviteCode"].as_str().unwrap(),
+            "activate": true,
+            "accountAlias": "Peer1"
+        }),
+    )
+    .await;
+    assert_eq!(st_acc, 200, "accept failed: {}", acc_body);
     let _conn_p1 =
         enroll_gemini(&client, &base, &tok_p1, "bot-p1-rm", "Bot P1 Rm", &ep_rev_rm).await;
 

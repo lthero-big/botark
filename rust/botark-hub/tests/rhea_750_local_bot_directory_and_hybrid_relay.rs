@@ -269,11 +269,61 @@ fn test_vectors_schema_and_privacy_attestation() {
     assert!(v["negativeVectors"].as_array().unwrap().len() >= 12);
 }
 
+async fn setup_real_shared_workspace(
+    client: &reqwest::Client,
+    api: &str,
+    tok_owner: &str,
+    owner_alias: &str,
+    tok_peer: &str,
+    peer_alias: &str,
+) -> String {
+    let (st, ws_resp) = post_json(
+        client,
+        &format!("{}/workspaces", api),
+        tok_owner,
+        json!({
+            "name": "RHEA-750 Synth Shared Workspace",
+            "activate": true,
+            "accountAlias": owner_alias
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "create workspace failed: {ws_resp}");
+    let ws_id = ws_resp["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, inv_resp) = post_json(
+        client,
+        &format!("{}/workspaces/{}/invites", api, ws_id),
+        tok_owner,
+        json!({ "singleUseCode": true }),
+    )
+    .await;
+    assert_eq!(st, 201, "create invite failed: {inv_resp}");
+    let inv_id = inv_resp["invite"]["inviteId"].as_str().unwrap();
+    let inv_code = inv_resp["inviteCode"].as_str().unwrap();
+
+    let (st, acc_resp) = post_json(
+        client,
+        &format!("{}/workspaces/invites/{}/accept", api, inv_id),
+        tok_peer,
+        json!({
+            "inviteCode": inv_code,
+            "activate": true,
+            "accountAlias": peer_alias
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "accept invite failed: {acc_resp}");
+    ws_id
+}
+
 #[tokio::test]
 async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_and_secret_rejection() {
     let v = vectors();
     let hub_id = v["syntheticActors"]["hubId"].as_str().unwrap();
-    let ws_shared = v["syntheticActors"]["workspaceShared"].as_str().unwrap();
     let ws_other = v["syntheticActors"]["workspaceOther"].as_str().unwrap();
 
     let (base, _ws_base, hub, handle) = start_synth_hub(hub_id).await;
@@ -333,29 +383,11 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
     .await;
     let api = format!("{}/api/hub/v1", base);
 
-    // Put owner and peer into the same shared workspace; keep iso in isolated_account
-    assert_eq!(
-        post_json(
-            &client,
-            &format!("{}/workspace/membership", api),
-            &tok_owner,
-            json!({ "workspaceMode": "shared_workspace", "workspaceId": ws_shared, "accountAlias": "OwnerLab" }),
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        post_json(
-            &client,
-            &format!("{}/workspace/membership", api),
-            &tok_peer,
-            json!({ "workspaceMode": "shared_workspace", "workspaceId": ws_shared, "accountAlias": "PeerLab" }),
-        )
-        .await
-        .0,
-        200
-    );
+    // Create a real shared workspace for owner + invite/accept peer; keep iso in isolated_account
+    let ws_shared_owned =
+        setup_real_shared_workspace(&client, &api, &tok_owner, "OwnerLab", &tok_peer, "PeerLab")
+            .await;
+    let ws_shared = ws_shared_owned.as_str();
 
     // neg_02: isolated_account cannot register a bot with visibilityScope="shared_workspace"
     let (st, body) = post_json(
@@ -397,9 +429,9 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
 
     // pos_03: Register 3 same-named bots ("Architect") across cloud vs local & owner vs peer
     let rk_cloud_owner = format!("{}::gemini::acct_synth_owner::arch-cloud-1", hub_id);
-    let rk_local_owner = format!("{}::meta-muse::acct_synth_owner::arch-local-1", hub_id);
-    let rk_local_peer = format!("{}::meta-muse::acct_synth_peer::arch-local-peer", hub_id);
-    let rk_private_owner = format!("{}::meta-muse::acct_synth_owner::private-local-only", hub_id);
+    let rk_local_owner = format!("{}::gemini-web::acct_synth_owner::arch-local-1", hub_id);
+    let rk_local_peer = format!("{}::gemini-web::acct_synth_peer::arch-local-peer", hub_id);
+    let rk_private_owner = format!("{}::gemini-web::acct_synth_owner::private-local-only", hub_id);
 
     for (tok, payload) in [
         (
@@ -417,38 +449,41 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
         (
             &tok_owner,
             json!({
-                "providerId": "meta-muse",
+                "providerId": "gemini-web",
                 "botId": "arch-local-1",
                 "displayName": "Architect",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
                 "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared,
+                "connectorState": "ready",
                 "capabilities": ["design", "reasoning"]
             }),
         ),
         (
             &tok_owner,
             json!({
-                "providerId": "meta-muse",
+                "providerId": "gemini-web",
                 "botId": "private-local-only",
                 "displayName": "OwnerSecretLocalBot",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
                 "visibilityScope": "owner_only",
+                "connectorState": "ready",
                 "capabilities": ["private_notes"]
             }),
         ),
         (
             &tok_peer,
             json!({
-                "providerId": "meta-muse",
+                "providerId": "gemini-web",
                 "botId": "arch-local-peer",
                 "displayName": "Architect",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-peer-1",
                 "visibilityScope": "shared_workspace",
                 "workspaceId": ws_shared,
+                "connectorState": "ready",
                 "capabilities": ["analysis"]
             }),
         ),
@@ -464,13 +499,14 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
         &format!("{}/directory/bots", api),
         &tok_owner,
         json!({
-            "providerId": "meta-muse",
+            "providerId": "gemini-web",
             "botId": "arch-local-1",
             "displayName": "Architect",
             "locality": "desktop_local_node",
             "executionNodeId": "node-mac-owner-1",
             "visibilityScope": "shared_workspace",
-            "workspaceId": ws_shared
+            "workspaceId": ws_shared,
+            "connectorState": "ready"
         }),
     )
     .await;
@@ -608,7 +644,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
     let (_, peer_discover) = get_json(
         &client,
         &format!(
-            "{}/friends/discover?callerProviderId=meta-muse&callerBotId=arch-local-peer",
+            "{}/friends/discover?callerProviderId=gemini-web&callerBotId=arch-local-peer",
             api
         ),
         &tok_peer,
@@ -659,7 +695,7 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
         json!({
             "targetRoutes": [{
                 "hubId": hub_id,
-                "providerId": "meta-muse",
+                "providerId": "gemini-web",
                 "accountId": "acct_synth_owner",
                 "botId": "private-local-only"
             }],
@@ -753,7 +789,6 @@ async fn test_directory_registration_dedup_disambiguation_owner_only_isolation_a
 async fn test_atomic_revocation_prunes_node_aborts_leases_broadcasts_ws_and_preserves_dm() {
     let v = vectors();
     let hub_id = v["syntheticActors"]["hubId"].as_str().unwrap();
-    let ws_shared = v["syntheticActors"]["workspaceShared"].as_str().unwrap();
 
     let (base, ws_base, hub, handle) = start_synth_hub(hub_id).await;
     hub.create_user(
@@ -782,40 +817,32 @@ async fn test_atomic_revocation_prunes_node_aborts_leases_broadcasts_ws_and_pres
     let (tok_peer, _) = login_device(&client, &base, "synth_peer", "PeerPass!1234", "PeerClient").await;
     let api = format!("{}/api/hub/v1", base);
 
-    for (tok, alias) in [(&tok_owner, "OwnerLab"), (&tok_peer, "PeerLab")] {
-        assert_eq!(
-            post_json(
-                &client,
-                &format!("{}/workspace/membership", api),
-                tok,
-                json!({ "workspaceMode": "shared_workspace", "workspaceId": ws_shared, "accountAlias": alias }),
-            )
-            .await
-            .0,
-            200
-        );
-    }
+    let ws_shared_owned =
+        setup_real_shared_workspace(&client, &api, &tok_owner, "OwnerLab", &tok_peer, "PeerLab")
+            .await;
+    let ws_shared = ws_shared_owned.as_str();
 
     let local_route = json!({
         "hubId": hub_id,
-        "providerId": "meta-muse",
+        "providerId": "gemini-web",
         "accountId": "acct_synth_owner",
         "botId": "local-muse-rev"
     });
-    let rk = format!("{}::meta-muse::acct_synth_owner::local-muse-rev", hub_id);
+    let rk = format!("{}::gemini-web::acct_synth_owner::local-muse-rev", hub_id);
     assert_eq!(
         post_json(
             &client,
             &format!("{}/directory/bots", api),
             &tok_owner,
             json!({
-                "providerId": "meta-muse",
+                "providerId": "gemini-web",
                 "botId": "local-muse-rev",
                 "displayName": "Local Muse Rev",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
                 "visibilityScope": "shared_workspace",
-                "workspaceId": ws_shared
+                "workspaceId": ws_shared,
+                "connectorState": "ready"
             }),
         )
         .await
@@ -1004,13 +1031,14 @@ async fn test_atomic_revocation_prunes_node_aborts_leases_broadcasts_ws_and_pres
             &format!("{}/directory/bots", api),
             &tok_owner,
             json!({
-                "providerId": "meta-muse",
+                "providerId": "gemini-web",
                 "botId": "local-muse-rev",
                 "displayName": "Local Muse Rev",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
                 "visibilityScope": "shared_workspace",
-                "workspaceId": ws_shared
+                "workspaceId": ws_shared,
+                "connectorState": "ready"
             }),
         )
         .await
@@ -1166,7 +1194,6 @@ async fn test_atomic_revocation_prunes_node_aborts_leases_broadcasts_ws_and_pres
 async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_fail_closed() {
     let v = vectors();
     let hub_id = v["syntheticActors"]["hubId"].as_str().unwrap();
-    let ws_shared = v["syntheticActors"]["workspaceShared"].as_str().unwrap();
 
     let (base, ws_base, hub, handle) = start_synth_hub(hub_id).await;
     hub.create_user(
@@ -1198,19 +1225,16 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
     let (tok_peer, _) = login_device(&client, &base, "synth_peer", "PeerPass!1234", "PeerClient").await;
     let api = format!("{}/api/hub/v1", base);
 
-    for (tok, alias) in [(&tok_owner_node, "OwnerLab"), (&tok_peer, "PeerLab")] {
-        assert_eq!(
-            post_json(
-                &client,
-                &format!("{}/workspace/membership", api),
-                tok,
-                json!({ "workspaceMode": "shared_workspace", "workspaceId": ws_shared, "accountAlias": alias }),
-            )
-            .await
-            .0,
-            200
-        );
-    }
+    let ws_shared_owned = setup_real_shared_workspace(
+        &client,
+        &api,
+        &tok_owner_node,
+        "OwnerLab",
+        &tok_peer,
+        "PeerLab",
+    )
+    .await;
+    let ws_shared = ws_shared_owned.as_str();
 
     let cloud_gemini_route = json!({
         "hubId": hub_id,
@@ -1226,7 +1250,7 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
     });
     let local_muse_route = json!({
         "hubId": hub_id,
-        "providerId": "meta-muse",
+        "providerId": "gemini-web",
         "accountId": "acct_synth_owner",
         "botId": "local-muse-1"
     });
@@ -1236,7 +1260,7 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
         "accountId": "acct_synth_owner",
         "botId": "local-dot-1"
     });
-    let rk_muse = format!("{}::meta-muse::acct_synth_owner::local-muse-1", hub_id);
+    let rk_muse = format!("{}::gemini-web::acct_synth_owner::local-muse-1", hub_id);
     let rk_dot = format!("{}::dot::acct_synth_owner::local-dot-1", hub_id);
 
     for (tok, body) in [
@@ -1265,13 +1289,14 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
         (
             &tok_owner_node,
             json!({
-                "providerId": "meta-muse",
+                "providerId": "gemini-web",
                 "botId": "local-muse-1",
                 "displayName": "Local Muse",
                 "locality": "desktop_local_node",
                 "executionNodeId": "node-mac-owner-1",
                 "visibilityScope": "shared_workspace",
-                "workspaceId": ws_shared
+                "workspaceId": ws_shared,
+                "connectorState": "ready"
             }),
         ),
         (

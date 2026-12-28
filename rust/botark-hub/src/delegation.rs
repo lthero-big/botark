@@ -849,6 +849,26 @@ impl DelegationEngine {
         let requires_desktop = catalog.is_none_or(|c| !c.can_enroll_in_hub)
             || target_bot.locality == "desktop_local_node";
         if requires_desktop {
+            crate::availability::require_remote_relay_capability(
+                &input.target_route.provider_id,
+                Some(&target_bot.locality),
+            )?;
+            let conn_state = crate::availability::effective_connector_state_for_bot(&target_bot);
+            if conn_state != "ready" {
+                let code = if conn_state == "auth_expired" {
+                    "PROVIDER_AUTH_EXPIRED"
+                } else {
+                    "CONNECTOR_NOT_READY"
+                };
+                return Err(HubError::new(
+                    code,
+                    format!(
+                        "Target local connector is not ready (connectorState={})",
+                        conn_state
+                    ),
+                    StatusCode::CONFLICT,
+                ));
+            }
             if redacted_count > 0 {
                 return Err(HubError::new(
                     "SECRET_REJECTED",
@@ -1365,7 +1385,8 @@ impl DelegationEngine {
                 .max_by_key(|c| (!c.revoked, c.updated_at_ms));
             let av = crate::availability::resolve_hub_bot_availability(&bot, &nodes, matched_conn, now);
             let ready = if av.effective_locality == "desktop_local_node" {
-                av.state == "local_online"
+                av.is_available
+                    && av.state == "local_online"
                     && hub.relay_online(ctx, &bot.route, bot.execution_node_id.as_deref())
             } else {
                 av.state == "cloud_ready"
@@ -1412,6 +1433,8 @@ impl DelegationEngine {
                 "executionNodeId": bot.execution_node_id,
                 "nodeDisplayName": bot.node_display_name.clone().or_else(|| av.node_display_name.clone()),
                 "visibilityScope": bot.visibility_scope,
+                "connectorState": bot.connector_state,
+                "executionCapability": bot.execution_capability,
                 "collaborationMode": bot.collaboration_mode,
                 "workspaceId": bot.workspace_id,
                 "acceptsDelegation": bot.accepts_delegation,

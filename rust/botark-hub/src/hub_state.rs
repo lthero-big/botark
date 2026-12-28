@@ -47,6 +47,7 @@ pub mod connector_dedup;
 pub(crate) mod grok_collab;
 pub mod message_refs;
 pub(crate) mod relay;
+pub(crate) mod workspaces;
 
 pub const DEFAULT_TENANT_ID: &str = "default";
 pub const DEFAULT_HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -214,6 +215,16 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "artifact.shredded",
     "node.status_updated",
     "dispatch.node_offline",
+    "workspace.created",
+    "workspace.invite_created",
+    "workspace.invite_accepted",
+    "workspace.invite_declined",
+    "workspace.invite_revoked",
+    "workspace.member_revoked",
+    "workspace.member_left",
+    "bot.revoked",
+    "bot.batch_registered",
+    "bot.batch_revoked",
     "unknown",
 ];
 
@@ -312,6 +323,10 @@ const ALLOWED_AUDIT_REASONS: &[&str] = &[
     "MESSAGE_UNAVAILABLE",
     "REFERENCE_BATCH_LIMIT_EXCEEDED",
     "WORKSPACE_MISMATCH",
+    "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
+    "WORKSPACE_INVITE_INVALID",
+    "CAPABILITY_RESTRICTED_MANUAL_BRIDGE",
+    "CONNECTOR_NOT_READY",
     "NODE_HEARTBEAT_TIMEOUT",
     "HUB_RESTART_INTERRUPTED",
 ];
@@ -5708,6 +5723,43 @@ impl HubEngine {
             None
         };
 
+        // Fail-closed: NEVER allow an `owner_only` bot inside a conversation with other accounts
+        let has_multi_account_participants = participants.iter().any(|p| {
+            p.left_at_ms.is_none()
+                && (p.account_id
+                    .as_deref()
+                    .is_some_and(|a| !a.is_empty() && a != ctx.account_id)
+                    || p.route
+                        .as_ref()
+                        .is_some_and(|r| r.account_id != ctx.account_id))
+        });
+        for p in &participants {
+            if p.kind == "bot" && p.left_at_ms.is_none() {
+                let rk = p
+                    .route
+                    .as_ref()
+                    .map(|r| r.route_key())
+                    .unwrap_or_else(|| p.participant_id.clone());
+                if let Some(bot) = inner
+                    .event_log
+                    .bots
+                    .iter()
+                    .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == rk)
+                {
+                    if bot.visibility_scope.as_deref() == Some("owner_only")
+                        && (bot.route.account_id != ctx.account_id
+                            || has_multi_account_participants)
+                    {
+                        return Err(HubError::new(
+                            "ISOLATED_ACCOUNT_DENIED",
+                            "owner_only local bot cannot be added to a shared multi-account conversation",
+                            StatusCode::FORBIDDEN,
+                        ));
+                    }
+                }
+            }
+        }
+
         let conv = HubConversation {
             tenant_id: ctx.tenant_id.clone(),
             account_id: ctx.account_id.clone(),
@@ -5864,6 +5916,63 @@ impl HubEngine {
             joined_at_ms: now,
             left_at_ms: None,
         };
+
+        // Fail-closed: prevent combining `owner_only` bots with other accounts in a shared conversation
+        {
+            let conv_ref = inner
+                .event_log
+                .conversations
+                .iter()
+                .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+                .ok_or_else(|| HubError::not_found("Conversation not found"))?;
+            if participant.kind == "bot" {
+                let rk = participant
+                    .route
+                    .as_ref()
+                    .map(|r| r.route_key())
+                    .unwrap_or_else(|| participant.participant_id.clone());
+                if let Some(bot) = inner
+                    .event_log
+                    .bots
+                    .iter()
+                    .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == rk)
+                {
+                    Self::authorize_bot_target_in_conversation_locked(
+                        &inner, ctx, conv_ref, bot,
+                    )?;
+                }
+            } else {
+                let joining_acc = participant
+                    .account_id
+                    .as_deref()
+                    .unwrap_or(&conv_ref.account_id);
+                for existing_p in &conv_ref.participants {
+                    if existing_p.kind == "bot" && existing_p.left_at_ms.is_none() {
+                        let rk = existing_p
+                            .route
+                            .as_ref()
+                            .map(|r| r.route_key())
+                            .unwrap_or_else(|| existing_p.participant_id.clone());
+                        if let Some(bot) = inner
+                            .event_log
+                            .bots
+                            .iter()
+                            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == rk)
+                        {
+                            if bot.visibility_scope.as_deref() == Some("owner_only")
+                                && bot.route.account_id != joining_acc
+                            {
+                                return Err(HubError::new(
+                                    "ISOLATED_ACCOUNT_DENIED",
+                                    "Cannot add another account to a conversation containing an owner_only local bot",
+                                    StatusCode::FORBIDDEN,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let seq = {
             let conv = inner
@@ -6460,6 +6569,12 @@ impl HubEngine {
 
         // Validate mentions & enforce fail-closed ACL before committing the message
         if let Some(ref m_list) = mentions {
+            let conv_ref = inner
+                .event_log
+                .conversations
+                .iter()
+                .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+                .cloned();
             for tuple in m_list {
                 self.validate_route_tuple(tuple)?;
                 if bot_author.is_none() {
@@ -6469,7 +6584,13 @@ impl HubEngine {
                         .iter()
                         .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == tuple.route_key())
                     {
-                        Self::authorize_bot_target_locked(&inner, ctx, bot)?;
+                        if let Some(ref c) = conv_ref {
+                            Self::authorize_bot_target_in_conversation_locked(
+                                &inner, ctx, c, bot,
+                            )?;
+                        } else {
+                            Self::authorize_bot_target_locked(&inner, ctx, bot)?;
+                        }
                     }
                 }
             }
@@ -6659,12 +6780,12 @@ impl HubEngine {
         // Local Relay job anchored to `message_id` and surface its `relayJobId` in `routingReceipts`.
         let mut pending_group_relay_events: Vec<HubEvent> = Vec::new();
         if bot_author.is_none() {
-            let is_group_conv = inner.event_log.conversations.iter().any(|c| {
+            let is_relay_eligible_conv = inner.event_log.conversations.iter().any(|c| {
                 c.tenant_id == ctx.tenant_id
                     && c.conversation_id == conversation_id
-                    && c.kind == "group"
+                    && matches!(c.kind.as_str(), "group" | "dm")
             });
-            if is_group_conv {
+            if is_relay_eligible_conv {
                 if let Some(ref mut receipts) = routing_receipts {
                     for receipt in receipts.iter_mut() {
                         if receipt.delivery_status == "routed_local_node" {
@@ -9391,10 +9512,19 @@ impl HubEngine {
         ) else {
             return false;
         };
-        pa.collaboration_mode == "shared_workspace"
-            && pb.collaboration_mode == "shared_workspace"
-            && pa.workspace_id.is_some()
-            && pa.workspace_id == pb.workspace_id
+        if pa.collaboration_mode != "shared_workspace"
+            || pb.collaboration_mode != "shared_workspace"
+        {
+            return false;
+        }
+        let Some(ws_id) = pa.workspace_id.as_deref() else {
+            return false;
+        };
+        if pb.workspace_id.as_deref() != Some(ws_id) {
+            return false;
+        }
+        Self::is_active_workspace_member_locked(inner, tenant_id, ws_id, acc_a)
+            && Self::is_active_workspace_member_locked(inner, tenant_id, ws_id, acc_b)
     }
 
     pub fn get_account_collaboration_policy(
@@ -9454,11 +9584,73 @@ impl HubEngine {
                 .ok_or_else(|| {
                     HubError::invalid_input("workspaceId is required for shared_workspace mode")
                 })?;
+            // P0 Security Gate (RHEA-760 / RHEA-763): NEVER allow joining or switching into
+            // an arbitrary workspaceId unless the caller is an authorized active member!
+            let is_member = {
+                let mut inner = self.inner.write().unwrap();
+                let ok = Self::is_active_workspace_member_locked(
+                    &inner,
+                    &ctx.tenant_id,
+                    ws,
+                    target,
+                );
+                if !ok {
+                    Self::push_audit(
+                        &mut inner,
+                        "acl.denied",
+                        "deny",
+                        Some(&ctx.tenant_id),
+                        Some(&ctx.actor_id),
+                        Some(&ctx.device_id),
+                        None,
+                        Some("workspace"),
+                        Some(ws),
+                        Some("WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED"),
+                    );
+                    let _ = self.persist_security_state(&mut inner);
+                }
+                ok
+            };
+            if !is_member {
+                return Err(HubError::new(
+                    "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
+                    "Account is not an authorized active member of this workspace",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
             Some(ws.to_string())
         } else {
             None
         };
 
+        self.transition_account_collaboration_policy_internal(
+            &ctx.tenant_id,
+            &ctx.actor_id,
+            &ctx.device_id,
+            target,
+            account_alias,
+            provider_id,
+            norm_mode,
+            workspace_id,
+            denied_opt,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transition_account_collaboration_policy_internal(
+        &self,
+        tenant_id: &str,
+        actor_id: &str,
+        device_id: &str,
+        target: &str,
+        account_alias: Option<&str>,
+        provider_id: Option<&str>,
+        norm_mode: &str,
+        workspace_id: Option<String>,
+        denied_opt: Option<Vec<String>>,
+        extra_former_collaborators: Vec<String>,
+    ) -> HubResult<(HubAccountCollaborationPolicy, AccountCollaborationImpact, bool)> {
         let mut denied = Vec::new();
         if let Some(list) = denied_opt {
             for item in list {
@@ -9478,29 +9670,34 @@ impl HubEngine {
         let next_rev = format!("rev_{}", generate_uuid_v7(now));
         let mut inner = self.inner.write().unwrap();
 
-        let prev = Self::find_account_policy(&inner, &ctx.tenant_id, target).cloned();
-        let former_collaborators: Vec<String> = inner
+        let prev = Self::find_account_policy(&inner, tenant_id, target).cloned();
+        let mut former_collaborators: Vec<String> = inner
             .event_log
             .account_policies
             .iter()
             .filter(|p| {
-                p.tenant_id == ctx.tenant_id
+                p.tenant_id == tenant_id
                     && p.account_id != target
                     && Self::can_accounts_collaborate_locked(
                         &inner,
-                        &ctx.tenant_id,
+                        tenant_id,
                         target,
                         &p.account_id,
                     )
             })
             .map(|p| p.account_id.clone())
             .collect();
+        for extra in extra_former_collaborators {
+            if extra != target && !former_collaborators.contains(&extra) {
+                former_collaborators.push(extra);
+            }
+        }
         let target_shared_bot_keys: Vec<String> = inner
             .event_log
             .bots
             .iter()
             .filter(|b| {
-                b.tenant_id == ctx.tenant_id
+                b.tenant_id == tenant_id
                     && b.route.account_id == target
                     && b.enabled
                     && b.visibility_scope.as_deref() != Some("owner_only")
@@ -9522,7 +9719,7 @@ impl HubEngine {
 
         let policy = HubAccountCollaborationPolicy {
             hub_id: self.config.hub_id.clone(),
-            tenant_id: ctx.tenant_id.clone(),
+            tenant_id: tenant_id.to_string(),
             account_id: target.to_string(),
             account_alias: alias.clone(),
             provider_id: provider,
@@ -9532,14 +9729,14 @@ impl HubEngine {
             revision: next_rev.clone(),
             denied,
             updated_at_ms: now,
-            updated_by: ctx.actor_id.clone(),
+            updated_by: actor_id.to_string(),
         };
 
         if let Some(pos) = inner
             .event_log
             .account_policies
             .iter()
-            .position(|p| p.tenant_id == ctx.tenant_id && p.account_id == target)
+            .position(|p| p.tenant_id == tenant_id && p.account_id == target)
         {
             inner.event_log.account_policies[pos] = policy.clone();
         } else {
@@ -9551,11 +9748,11 @@ impl HubEngine {
             .event_log
             .execution_nodes
             .iter()
-            .filter(|n| n.tenant_id == ctx.tenant_id && n.account_id == target)
+            .filter(|n| n.tenant_id == tenant_id && n.account_id == target)
             .map(|n| (n.node_id.clone(), n.display_name.clone()))
             .collect();
         for bot in &mut inner.event_log.bots {
-            if bot.tenant_id == ctx.tenant_id && bot.route.account_id == target {
+            if bot.tenant_id == tenant_id && bot.route.account_id == target {
                 bot.collaboration_mode = norm_mode.to_string();
                 let is_owner_only = bot.visibility_scope.as_deref() == Some("owner_only");
                 bot.workspace_id = if is_owner_only {
@@ -9590,7 +9787,7 @@ impl HubEngine {
 
         if norm_mode == "isolated_account" {
             for del in &mut inner.event_log.delegations {
-                if del.tenant_id == ctx.tenant_id
+                if del.tenant_id == tenant_id
                     && (del.caller_account_id == target || del.target_route.account_id == target)
                     && del.caller_account_id != del.target_route.account_id
                     && del.status != "revoked"
@@ -9602,7 +9799,7 @@ impl HubEngine {
                 }
             }
             for g in &mut inner.event_log.workspace_grants {
-                if g.tenant_id.as_deref() == Some(ctx.tenant_id.as_str())
+                if g.tenant_id.as_deref() == Some(tenant_id)
                     && (g.source.account_id == target || g.target.account_id == target)
                     && g.revoked_at_ms.is_none()
                 {
@@ -9615,7 +9812,7 @@ impl HubEngine {
             // and immediately terminate unauthorized WS streams subscribed to them.
             let mut revoked_group_map: HashMap<String, String> = HashMap::new();
             for conv in &inner.event_log.conversations {
-                if conv.tenant_id != ctx.tenant_id || conv.kind != "group" {
+                if conv.tenant_id != tenant_id || conv.kind != "group" {
                     continue;
                 }
                 let involves_target = conv.account_id == target
@@ -9641,7 +9838,7 @@ impl HubEngine {
                 .ws_sessions
                 .values()
                 .filter_map(|s| {
-                    if s.tenant_id != ctx.tenant_id {
+                    if s.tenant_id != tenant_id {
                         return None;
                     }
                     for sub_cid in &s.subscribed_conversations {
@@ -9649,7 +9846,7 @@ impl HubEngine {
                             if s.account_id != *conv_owner_acc
                                 && !Self::can_accounts_collaborate_locked(
                                     &inner,
-                                    &ctx.tenant_id,
+                                    tenant_id,
                                     &s.account_id,
                                     conv_owner_acc,
                                 )
@@ -9685,7 +9882,7 @@ impl HubEngine {
                         &mut inner,
                         "stream.closed",
                         "allow",
-                        Some(&ctx.tenant_id),
+                        Some(tenant_id),
                         Some(&sess.owner_id),
                         Some(&sess.device_id),
                         Some(&conv_id),
@@ -9721,15 +9918,15 @@ impl HubEngine {
         cfg_payload.insert("denied".into(), json!(policy.denied));
         self.record_and_broadcast_config_event_locked(
             &mut inner,
-            &ctx.tenant_id,
+            tenant_id,
             target,
             "account_only",
             None,
             "policy",
             "config.changed",
             &format!("policy:{}", target),
-            &ctx.actor_id,
-            &ctx.device_id,
+            actor_id,
+            device_id,
             now,
             cfg_payload,
             None,
@@ -9739,9 +9936,9 @@ impl HubEngine {
             &mut inner,
             "account.policy_updated",
             "allow",
-            Some(&ctx.tenant_id),
-            Some(&ctx.actor_id),
-            Some(&ctx.device_id),
+            Some(tenant_id),
+            Some(actor_id),
+            Some(device_id),
             None,
             Some("account"),
             Some(target),
@@ -9755,7 +9952,7 @@ impl HubEngine {
         if norm_mode == "isolated_account" || workspace_changed || delegate_denied {
             let revoked_relay_events = Self::revoke_group_relay_jobs_matching_locked(
                 &mut inner,
-                &ctx.tenant_id,
+                tenant_id,
                 now,
                 "COLLAB_PERMISSION_REVOKED",
                 "Account collaboration policy changed or isolated",
@@ -9788,7 +9985,7 @@ impl HubEngine {
                 ev_payload.insert("revoked".into(), json!(true));
                 ev_payload.insert("revokedRouteKeys".into(), json!(target_shared_bot_keys));
                 for sess in inner.ws_sessions.values() {
-                    if sess.tenant_id != ctx.tenant_id
+                    if sess.tenant_id != tenant_id
                         || !former_collaborators.iter().any(|acc| acc == &sess.account_id)
                         || Self::ensure_device_active_locked(
                             &inner,
@@ -9805,7 +10002,7 @@ impl HubEngine {
                         conversation_id: "__hub__".to_string(),
                         visible_seq: seq as usize,
                         event_type: "bot.revoked".to_string(),
-                        actor_id: ctx.actor_id.clone(),
+                        actor_id: actor_id.to_string(),
                         occurred_at_ms: now,
                         payload: ev_payload.clone(),
                     };
@@ -9835,7 +10032,7 @@ impl HubEngine {
             };
             let target_acc = target.to_string();
             let _ = self.revoke_collab_runs_matching(
-                &ctx.tenant_id,
+                tenant_id,
                 reason,
                 |run, _| {
                     let cross = run.caller_route.account_id != run.target_route.account_id;
@@ -9914,6 +10111,9 @@ impl HubEngine {
         tenant_id: &str,
         bot: &HubBotDirectoryItem,
     ) -> Option<&'a HubExecutionNodeStatus> {
+        if !crate::availability::is_verified_local_relay_provider(&bot.provider_id) {
+            return None;
+        }
         bot.execution_node_id
             .as_deref()
             .and_then(|nid| {
@@ -9937,12 +10137,44 @@ impl HubEngine {
             })
     }
 
+    pub(crate) fn find_catalog_node_for_bot_locked<'a>(
+        inner: &'a HubInner,
+        tenant_id: &str,
+        bot: &HubBotDirectoryItem,
+    ) -> Option<&'a HubExecutionNodeStatus> {
+        bot.execution_node_id
+            .as_deref()
+            .and_then(|nid| {
+                inner.event_log.execution_nodes.iter().find(|n| {
+                    n.tenant_id == tenant_id
+                        && n.node_id == nid
+                        && n.account_id == bot.route.account_id
+                        && (n.catalog_bot_keys.iter().any(|k| k == &bot.route_key)
+                            || n.exposed_bot_keys.iter().any(|k| k == &bot.route_key))
+                })
+            })
+            .or_else(|| {
+                if bot.execution_node_id.is_some() {
+                    None
+                } else {
+                    inner.event_log.execution_nodes.iter().find(|n| {
+                        n.tenant_id == tenant_id
+                            && n.account_id == bot.route.account_id
+                            && (n.catalog_bot_keys.iter().any(|k| k == &bot.route_key)
+                                || n.exposed_bot_keys.iter().any(|k| k == &bot.route_key))
+                    })
+                }
+            })
+    }
+
     pub(crate) fn find_pinned_node_display_name_locked(
         inner: &HubInner,
         tenant_id: &str,
         bot: &HubBotDirectoryItem,
     ) -> Option<String> {
-        if let Some(n) = Self::find_matching_node_for_bot_locked(inner, tenant_id, bot) {
+        if let Some(n) = Self::find_matching_node_for_bot_locked(inner, tenant_id, bot)
+            .or_else(|| Self::find_catalog_node_for_bot_locked(inner, tenant_id, bot))
+        {
             return Some(n.display_name.clone());
         }
         bot.execution_node_id.as_deref().and_then(|nid| {
@@ -9968,7 +10200,20 @@ impl HubEngine {
         let tier = crate::availability::resolve_platform_tier(&item.provider_id, None);
         let eff_loc =
             crate::availability::resolve_effective_locality(tier, Some(&item.locality), false);
+        let exec_cap = crate::availability::resolve_execution_capability(
+            &item.provider_id,
+            Some(&item.locality),
+            false,
+        );
         item.effective_locality = Some(eff_loc.to_string());
+        item.execution_capability = Some(exec_cap.to_string());
+        if exec_cap == "catalog_only_manual_bridge" {
+            // Server-authoritative enforcement: catalog-only local providers NEVER accept remote delegation
+            item.accepts_delegation = false;
+        }
+        if item.locality == "desktop_local_node" || item.connector_state.is_some() {
+            item.connector_state = Some(crate::availability::effective_connector_state_for_bot(&item));
+        }
         let ndn = if item.locality == "desktop_local_node" {
             Self::find_pinned_node_display_name_locked(inner, tenant_id, &item)
         } else {
@@ -9987,6 +10232,47 @@ impl HubEngine {
             ndn.as_deref(),
         );
         item
+    }
+
+    pub(crate) fn conversation_has_other_account_participants_locked(
+        conv: &HubConversation,
+        owner_account_id: &str,
+    ) -> bool {
+        if conv.account_id != owner_account_id {
+            return true;
+        }
+        conv.participants.iter().any(|p| {
+            p.left_at_ms.is_none()
+                && (p
+                    .account_id
+                    .as_deref()
+                    .is_some_and(|a| !a.is_empty() && a != owner_account_id)
+                    || p.route
+                        .as_ref()
+                        .is_some_and(|r| r.account_id != owner_account_id))
+        })
+    }
+
+    pub(crate) fn authorize_bot_target_in_conversation_locked(
+        inner: &HubInner,
+        ctx: &RequestContext,
+        conv: &HubConversation,
+        bot: &HubBotDirectoryItem,
+    ) -> HubResult<()> {
+        Self::authorize_bot_target_locked(inner, ctx, bot)?;
+        if bot.visibility_scope.as_deref() == Some("owner_only")
+            && Self::conversation_has_other_account_participants_locked(
+                conv,
+                &bot.route.account_id,
+            )
+        {
+            return Err(HubError::new(
+                "ISOLATED_ACCOUNT_DENIED",
+                "owner_only local bot cannot be dispatched or used in a shared conversation containing other accounts",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn authorize_bot_target_locked(
@@ -10092,6 +10378,42 @@ impl HubEngine {
         visibility_scope_opt: Option<&str>,
         requested_workspace_id_opt: Option<&str>,
     ) -> HubResult<(HubBotDirectoryItem, u64)> {
+        self.register_bot_full(
+            ctx,
+            provider_id,
+            bot_id,
+            display_name,
+            locality_opt,
+            execution_node_id,
+            online_status_opt,
+            capabilities,
+            accepts_delegation,
+            enabled,
+            visibility_scope_opt,
+            requested_workspace_id_opt,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_bot_full(
+        &self,
+        ctx: &RequestContext,
+        provider_id: &str,
+        bot_id: &str,
+        display_name: &str,
+        locality_opt: Option<&str>,
+        execution_node_id: Option<&str>,
+        online_status_opt: Option<&str>,
+        capabilities: Option<Vec<String>>,
+        accepts_delegation: Option<bool>,
+        enabled: Option<bool>,
+        visibility_scope_opt: Option<&str>,
+        requested_workspace_id_opt: Option<&str>,
+        connector_state_opt: Option<&str>,
+        requested_execution_capability_opt: Option<&str>,
+    ) -> HubResult<(HubBotDirectoryItem, u64)> {
         let dname = display_name.trim();
         if dname.is_empty() || dname.len() > 120 {
             return Err(HubError::invalid_input(
@@ -10137,6 +10459,11 @@ impl HubEngine {
                 assert_no_secrets(c, None)?;
             }
         }
+        let norm_conn_state = crate::availability::normalize_connector_state(connector_state_opt)?;
+        // Validate syntax if client passed executionCapability/channelMode, but ALWAYS compute authoritative value server-side
+        let _ = crate::availability::validate_requested_execution_capability(
+            requested_execution_capability_opt,
+        )?;
         let norm_auth_scope: Option<String> = match visibility_scope_opt
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -10239,14 +10566,29 @@ impl HubEngine {
                     b.config_version,
                     b.display_name.clone(),
                     b.visibility_scope.clone(),
+                    b.connector_state.clone(),
                 )
             });
-        let (prev_avatar, prev_role, prev_group_id, prev_cfg_ver, prev_name, prev_scope) =
-            match existing_meta {
-                Some((av, role, gid, cv, dn, sc)) => (av, role, gid, cv, Some(dn), sc),
-                None => (None, None, None, inner.event_log.config_seq, None, None),
-            };
-        let final_scope = norm_auth_scope.or(prev_scope);
+        let (
+            prev_avatar,
+            prev_role,
+            prev_group_id,
+            prev_cfg_ver,
+            prev_name,
+            prev_scope,
+            prev_conn_state,
+        ) = match existing_meta {
+            Some((av, role, gid, cv, dn, sc, cs)) => (av, role, gid, cv, Some(dn), sc, cs),
+            None => (None, None, None, inner.event_log.config_seq, None, None, None),
+        };
+        // Under `isolated_account`, `desktop_local_node` bots default to `owner_only` without erroring
+        let final_scope = norm_auth_scope.or(prev_scope).or_else(|| {
+            if locality == "desktop_local_node" && collab_mode != "shared_workspace" {
+                Some("owner_only".to_string())
+            } else {
+                None
+            }
+        });
         let final_ws = if final_scope.as_deref() == Some("owner_only") {
             None
         } else {
@@ -10255,6 +10597,27 @@ impl HubEngine {
         let is_enabled = enabled.unwrap_or(true);
         let tier = crate::availability::resolve_platform_tier(provider_id, None);
         let eff_loc = crate::availability::resolve_effective_locality(tier, Some(locality), false);
+        let exec_cap =
+            crate::availability::resolve_execution_capability(provider_id, Some(locality), false);
+        let enforced_accepts_delegation = if exec_cap == "catalog_only_manual_bridge" {
+            false
+        } else {
+            accepts_delegation.unwrap_or(true)
+        };
+        let final_connector_state = norm_conn_state.or(prev_conn_state).or_else(|| {
+            if locality == "desktop_local_node" {
+                Some(
+                    match online_status_opt.unwrap_or("online") {
+                        "error" => "error",
+                        "offline" => "unknown",
+                        _ => "ready",
+                    }
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        });
         let ndn = clean_node_id.as_deref().and_then(|nid| {
             inner
                 .event_log
@@ -10285,9 +10648,11 @@ impl HubEngine {
             execution_node_id: clean_node_id,
             node_display_name: ndn.clone(),
             visibility_scope: final_scope,
+            connector_state: final_connector_state,
+            execution_capability: Some(exec_cap.to_string()),
             online_status: online_status_opt.unwrap_or("online").to_string(),
             capabilities: capabilities.unwrap_or_else(|| vec!["reasoning".to_string()]),
-            accepts_delegation: accepts_delegation.unwrap_or(true),
+            accepts_delegation: enforced_accepts_delegation,
             enabled: is_enabled,
             revoked_at_ms: if is_enabled { None } else { Some(now) },
             disambiguation_label: Self::build_bot_disambiguation_label(
@@ -10468,8 +10833,27 @@ impl HubEngine {
                 next.revoked_at_ms = None;
             }
         }
+        if let Some(cs_raw) = body.get("connectorState").and_then(|v| v.as_str()) {
+            next.connector_state = crate::availability::normalize_connector_state(Some(cs_raw))?;
+        }
+        if let Some(ec_raw) = body
+            .get("executionCapability")
+            .or_else(|| body.get("channelMode"))
+            .and_then(|v| v.as_str())
+        {
+            let _ = crate::availability::validate_requested_execution_capability(Some(ec_raw))?;
+        }
+        let enforced_cap = crate::availability::resolve_execution_capability(
+            &next.provider_id,
+            Some(&next.locality),
+            false,
+        );
+        next.execution_capability = Some(enforced_cap.to_string());
         if let Some(ad) = body.get("acceptsDelegation").and_then(|v| v.as_bool()) {
             next.accepts_delegation = ad;
+        }
+        if enforced_cap == "catalog_only_manual_bridge" {
+            next.accepts_delegation = false;
         }
         if let Some(st) = body.get("onlineStatus").and_then(|v| v.as_str()) {
             let clean = st.trim();
@@ -10630,6 +11014,19 @@ impl HubEngine {
             }
 
             let already_revoked = !inner.event_log.bots[pos].enabled;
+            // Capture pre-revocation visibility BEFORE mutating `visibility_scope` so we never
+            // broadcast private `owner_only` routeKeys/displayNames to workspace collaborators!
+            let was_owner_only =
+                inner.event_log.bots[pos].visibility_scope.as_deref() == Some("owner_only");
+            let owner_is_isolated =
+                Self::find_account_policy(&inner, &ctx.tenant_id, &ctx.account_id)
+                    .map(|p| p.collaboration_mode != "shared_workspace" || p.workspace_id.is_none())
+                    .unwrap_or(true);
+            let revoke_audience = if was_owner_only || owner_is_isolated {
+                "account_only"
+            } else {
+                "collaborators"
+            };
             {
                 let bot = &mut inner.event_log.bots[pos];
                 bot.enabled = false;
@@ -10641,15 +11038,22 @@ impl HubEngine {
             }
             let bot_snap = inner.event_log.bots[pos].clone();
 
-            // 2. Prune from all execution_nodes owned by this account
-            let mut pruned_nodes: Vec<(String, Vec<String>)> = Vec::new();
+            // 2. Prune from BOTH `exposed_bot_keys` and `catalog_bot_keys` of all owned execution nodes
+            let mut pruned_nodes: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
             for node in &mut inner.event_log.execution_nodes {
                 if node.tenant_id == ctx.tenant_id && node.account_id == ctx.account_id {
-                    let before_len = node.exposed_bot_keys.len();
+                    let before_exp = node.exposed_bot_keys.len();
+                    let before_cat = node.catalog_bot_keys.len();
                     node.exposed_bot_keys.retain(|k| k != route_key);
-                    if node.exposed_bot_keys.len() != before_len {
-                        pruned_nodes
-                            .push((node.node_id.clone(), node.exposed_bot_keys.clone()));
+                    node.catalog_bot_keys.retain(|k| k != route_key);
+                    if node.exposed_bot_keys.len() != before_exp
+                        || node.catalog_bot_keys.len() != before_cat
+                    {
+                        pruned_nodes.push((
+                            node.node_id.clone(),
+                            node.exposed_bot_keys.clone(),
+                            node.catalog_bot_keys.clone(),
+                        ));
                     }
                 }
             }
@@ -10694,9 +11098,9 @@ impl HubEngine {
                 self.broadcast_event_locked(&inner, ev);
             }
 
-            // 4. Broadcast bot.revoked & node config.changed
+            // 4. Broadcast bot.revoked & node config.changed with strict audience isolation
             let pruned_node_ids: Vec<String> =
-                pruned_nodes.iter().map(|(nid, _)| nid.clone()).collect();
+                pruned_nodes.iter().map(|(nid, _, _)| nid.clone()).collect();
             let mut rev_payload = serde_json::Map::new();
             rev_payload.insert("route".into(), json!(bot_snap.route));
             rev_payload.insert("routeKey".into(), json!(bot_snap.route_key));
@@ -10707,12 +11111,16 @@ impl HubEngine {
             rev_payload.insert("revoked".into(), json!(true));
             rev_payload.insert("reason".into(), json!(reason));
             rev_payload.insert("prunedNodeIds".into(), json!(pruned_node_ids));
-            let collab_rev_payload = rev_payload.clone();
+            let collab_rev_payload = if revoke_audience == "account_only" {
+                None
+            } else {
+                Some(rev_payload.clone())
+            };
             let cfg_seq = self.record_and_broadcast_config_event_locked(
                 &mut inner,
                 &ctx.tenant_id,
                 &ctx.account_id,
-                "collaborators",
+                revoke_audience,
                 None,
                 "bot",
                 "bot.revoked",
@@ -10721,29 +11129,42 @@ impl HubEngine {
                 &ctx.device_id,
                 now,
                 rev_payload,
-                Some(collab_rev_payload),
+                collab_rev_payload,
             );
             inner.event_log.bots[pos].config_version = cfg_seq;
 
-            for (nid, remaining_keys) in &pruned_nodes {
-                let shared_remaining = Self::filter_shared_exposed_bot_keys_locked(
-                    &inner,
-                    &ctx.tenant_id,
-                    &ctx.account_id,
-                    remaining_keys,
-                );
+            for (nid, remaining_exposed, remaining_catalog) in &pruned_nodes {
                 let mut np = serde_json::Map::new();
                 np.insert("nodeId".into(), json!(nid));
                 np.insert("accountId".into(), json!(ctx.account_id));
                 np.insert("prunedBotRouteKey".into(), json!(route_key));
-                np.insert("exposedBotKeys".into(), json!(remaining_keys));
-                let mut cnp = np.clone();
-                cnp.insert("exposedBotKeys".into(), json!(shared_remaining));
+                np.insert("exposedBotKeys".into(), json!(remaining_exposed));
+                np.insert("catalogBotKeys".into(), json!(remaining_catalog));
+                let cnp_opt = if revoke_audience == "account_only" {
+                    None
+                } else {
+                    let shared_exposed = Self::filter_shared_exposed_bot_keys_locked(
+                        &inner,
+                        &ctx.tenant_id,
+                        &ctx.account_id,
+                        remaining_exposed,
+                    );
+                    let shared_catalog = Self::filter_shared_exposed_bot_keys_locked(
+                        &inner,
+                        &ctx.tenant_id,
+                        &ctx.account_id,
+                        remaining_catalog,
+                    );
+                    let mut cnp = np.clone();
+                    cnp.insert("exposedBotKeys".into(), json!(shared_exposed));
+                    cnp.insert("catalogBotKeys".into(), json!(shared_catalog));
+                    Some(cnp)
+                };
                 self.record_and_broadcast_config_event_locked(
                     &mut inner,
                     &ctx.tenant_id,
                     &ctx.account_id,
-                    "collaborators",
+                    revoke_audience,
                     None,
                     "node",
                     "config.changed",
@@ -10752,7 +11173,7 @@ impl HubEngine {
                     &ctx.device_id,
                     now,
                     np,
-                    Some(cnp),
+                    cnp_opt,
                 );
             }
 
@@ -11120,7 +11541,17 @@ impl HubEngine {
             return bot.online_status.clone();
         }
         let now = now_ms();
-        let node = Self::find_matching_node_for_bot_locked(inner, tenant_id, bot);
+        let exec_cap = crate::availability::resolve_execution_capability(
+            &bot.provider_id,
+            Some(&bot.locality),
+            false,
+        );
+        let conn_state = crate::availability::effective_connector_state_for_bot(bot);
+        let node = if exec_cap == "remote_isolated_relay" {
+            Self::find_matching_node_for_bot_locked(inner, tenant_id, bot)
+        } else {
+            Self::find_catalog_node_for_bot_locked(inner, tenant_id, bot)
+        };
         match node {
             None => "offline".to_string(),
             Some(n) if n.status == "offline" => "offline".to_string(),
@@ -11135,7 +11566,11 @@ impl HubEngine {
                 "offline".to_string()
             }
             Some(n) if n.status == "degraded" => "busy".to_string(),
-            Some(n) if n.status == "online" => "online".to_string(),
+            Some(n) if n.status == "online" => match conn_state.as_str() {
+                "ready" => "online".to_string(),
+                "error" => "error".to_string(),
+                _ => "offline".to_string(),
+            },
             Some(_) => "offline".to_string(),
         }
     }
@@ -11282,6 +11717,34 @@ impl HubEngine {
         authorized_workspaces_opt: Option<Vec<AuthorizedNodeWorkspace>>,
         relay_media_capabilities_opt: Option<RelayMediaCapabilities>,
     ) -> HubResult<HubExecutionNodeStatus> {
+        self.report_execution_node_status_v2(
+            ctx,
+            node_id,
+            display_name,
+            platform,
+            status,
+            exposed_bot_keys,
+            Vec::new(),
+            offline_reason,
+            authorized_workspaces_opt,
+            relay_media_capabilities_opt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_execution_node_status_v2(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+        display_name: &str,
+        platform: &str,
+        status: &str,
+        exposed_bot_keys: Vec<String>,
+        catalog_bot_keys: Vec<String>,
+        offline_reason: Option<String>,
+        authorized_workspaces_opt: Option<Vec<AuthorizedNodeWorkspace>>,
+        relay_media_capabilities_opt: Option<RelayMediaCapabilities>,
+    ) -> HubResult<HubExecutionNodeStatus> {
         let nid = node_id.trim();
         if !is_valid_entity_id(nid) {
             return Err(HubError::invalid_input("Invalid execution nodeId"));
@@ -11314,14 +11777,39 @@ impl HubEngine {
         }
 
         let mut deduped_exposed_keys: Vec<String> = Vec::with_capacity(exposed_bot_keys.len());
+        let mut deduped_catalog_keys: Vec<String> = Vec::with_capacity(catalog_bot_keys.len());
+        for raw_k in catalog_bot_keys {
+            let clean_k = raw_k.trim().to_string();
+            if clean_k.is_empty() {
+                continue;
+            }
+            assert_no_secrets(&clean_k, None)?;
+            if !deduped_catalog_keys.contains(&clean_k) {
+                deduped_catalog_keys.push(clean_k);
+            }
+        }
         for raw_k in exposed_bot_keys {
             let clean_k = raw_k.trim().to_string();
             if clean_k.is_empty() {
                 continue;
             }
             assert_no_secrets(&clean_k, None)?;
+            // Server-authoritative enforcement (`RHEA-760`): only verified local relay providers
+            // may appear in `exposed_bot_keys`; unverified providers are downgraded to `catalog_bot_keys` only!
+            let provider_from_key = clean_k.split("::").nth(1).unwrap_or("");
+            if !provider_from_key.is_empty()
+                && !crate::availability::is_verified_local_relay_provider(provider_from_key)
+            {
+                if !deduped_catalog_keys.contains(&clean_k) {
+                    deduped_catalog_keys.push(clean_k);
+                }
+                continue;
+            }
             if !deduped_exposed_keys.contains(&clean_k) {
-                deduped_exposed_keys.push(clean_k);
+                deduped_exposed_keys.push(clean_k.clone());
+            }
+            if !deduped_catalog_keys.contains(&clean_k) {
+                deduped_catalog_keys.push(clean_k);
             }
         }
         let validated_workspaces = match authorized_workspaces_opt {
@@ -11363,6 +11851,7 @@ impl HubEngine {
                 platform: platform.to_string(),
                 status: status.to_string(),
                 exposed_bot_keys: deduped_exposed_keys,
+                catalog_bot_keys: deduped_catalog_keys,
                 last_heartbeat_at_ms: now,
                 offline_reason: offline_reason.clone(),
                 authorized_workspaces: if validated_workspaces.is_empty() {
@@ -11424,11 +11913,21 @@ impl HubEngine {
                 }
             }
 
+            let owner_is_isolated =
+                Self::find_account_policy(&inner, &ctx.tenant_id, &ctx.account_id)
+                    .map(|p| p.collaboration_mode != "shared_workspace" || p.workspace_id.is_none())
+                    .unwrap_or(true);
             let shared_exposed = Self::filter_shared_exposed_bot_keys_locked(
                 &inner,
                 &ctx.tenant_id,
                 &ctx.account_id,
                 &rec.exposed_bot_keys,
+            );
+            let shared_catalog = Self::filter_shared_exposed_bot_keys_locked(
+                &inner,
+                &ctx.tenant_id,
+                &ctx.account_id,
+                &rec.catalog_bot_keys,
             );
             let mut node_payload = serde_json::Map::new();
             node_payload.insert("nodeId".into(), json!(rec.node_id));
@@ -11438,16 +11937,28 @@ impl HubEngine {
             node_payload.insert("status".into(), json!(rec.status));
             node_payload.insert("lastHeartbeatAtMs".into(), json!(rec.last_heartbeat_at_ms));
             node_payload.insert("exposedBotKeys".into(), json!(rec.exposed_bot_keys));
+            node_payload.insert("catalogBotKeys".into(), json!(rec.catalog_bot_keys));
             if let Some(ref or) = rec.offline_reason {
                 node_payload.insert("offlineReason".into(), json!(or));
             }
-            let mut collab_node_payload = node_payload.clone();
-            collab_node_payload.insert("exposedBotKeys".into(), json!(shared_exposed));
+            let node_audience = if owner_is_isolated {
+                "account_only"
+            } else {
+                "collaborators"
+            };
+            let collab_node_payload = if node_audience == "account_only" {
+                None
+            } else {
+                let mut cnp = node_payload.clone();
+                cnp.insert("exposedBotKeys".into(), json!(shared_exposed));
+                cnp.insert("catalogBotKeys".into(), json!(shared_catalog));
+                Some(cnp)
+            };
             self.record_and_broadcast_config_event_locked(
                 &mut inner,
                 &ctx.tenant_id,
                 &ctx.account_id,
-                "collaborators",
+                node_audience,
                 None,
                 "node",
                 "config.changed",
@@ -11456,7 +11967,7 @@ impl HubEngine {
                 &ctx.device_id,
                 now,
                 node_payload,
-                Some(collab_node_payload),
+                collab_node_payload,
             );
 
             Self::push_audit(
@@ -12038,6 +12549,12 @@ impl HubEngine {
                         &cloned.account_id,
                         &cloned.exposed_bot_keys,
                     );
+                    cloned.catalog_bot_keys = Self::filter_shared_exposed_bot_keys_locked(
+                        &inner,
+                        &ctx.tenant_id,
+                        &cloned.account_id,
+                        &cloned.catalog_bot_keys,
+                    );
                 }
                 cloned
             })
@@ -12132,9 +12649,14 @@ impl HubEngine {
                 closed_platform_collab_capability: None,
             };
         }
-        // Closed platforms without isolated sessions (Dot/Calpico, Orca, Today, Cue, ds-bot)
-        // MUST fail closed and NEVER enqueue Local Relay jobs or pollute the main thread.
-        if crate::availability::no_isolated_session(&bot.provider_id) {
+        // Unverified local providers (`catalog_only_manual_bridge`, including closed platforms
+        // without isolated sessions) MUST fail closed and NEVER enqueue Local Relay jobs!
+        let exec_cap = crate::availability::resolve_execution_capability(
+            &bot.provider_id,
+            Some(&bot.locality),
+            false,
+        );
+        if exec_cap == "catalog_only_manual_bridge" {
             let cap = crate::availability::capability(
                 &bot.provider_id,
                 tier,
@@ -12142,6 +12664,17 @@ impl HubEngine {
                 false,
                 false,
             );
+            let (err_code, err_msg) = if crate::availability::no_isolated_session(&bot.provider_id) {
+                (
+                    "TARGET_NO_ISOLATED_SESSION",
+                    "Target platform lacks an isolated execution session; use official MCP or manual bridge instead of polluting main thread",
+                )
+            } else {
+                (
+                    "CAPABILITY_RESTRICTED_MANUAL_BRIDGE",
+                    "Local provider is catalog-only (manual bridge); no verified isolated remote relay channel is available",
+                )
+            };
             return HubBotRouteReceipt {
                 route: bot.route.clone(),
                 route_key: bot.route_key.clone(),
@@ -12156,11 +12689,49 @@ impl HubEngine {
                 queueable: false,
                 relay_job_id: None,
                 relay_state: None,
-                error_code: Some("TARGET_NO_ISOLATED_SESSION".to_string()),
-                error_message: Some(
-                    "Target platform lacks an isolated execution session; use official MCP or manual bridge instead of polluting main thread"
-                        .to_string(),
-                ),
+                error_code: Some(err_code.to_string()),
+                error_message: Some(err_msg.to_string()),
+                closed_platform_collab_capability: Some(json!(cap)),
+            };
+        }
+
+        // Local connector MUST be `ready` before any remote dispatch / Local Relay enqueue
+        let conn_state = crate::availability::effective_connector_state_for_bot(bot);
+        if conn_state != "ready" {
+            let cap = crate::availability::capability(
+                &bot.provider_id,
+                tier,
+                eff_loc,
+                false,
+                false,
+            );
+            let (err_code, err_msg) = if conn_state == "auth_expired" {
+                (
+                    "PROVIDER_AUTH_EXPIRED",
+                    "Local connector authentication expired; re-login on desktop node before remote execution",
+                )
+            } else {
+                (
+                    "CONNECTOR_NOT_READY",
+                    "Local connector is not ready; complete local login/setup on desktop node first",
+                )
+            };
+            return HubBotRouteReceipt {
+                route: bot.route.clone(),
+                route_key: bot.route_key.clone(),
+                display_name: bot.display_name.clone(),
+                account_alias: bot.account_alias.clone(),
+                provider_id: bot.provider_id.clone(),
+                locality: bot.locality.clone(),
+                effective_locality: Some(eff_loc.to_string()),
+                execution_node_id: bot.execution_node_id.clone(),
+                node_display_name: ndn,
+                delivery_status: "connector_not_ready".to_string(),
+                queueable: false,
+                relay_job_id: None,
+                relay_state: None,
+                error_code: Some(err_code.to_string()),
+                error_message: Some(err_msg.to_string()),
                 closed_platform_collab_capability: Some(json!(cap)),
             };
         }
@@ -12288,13 +12859,16 @@ impl HubEngine {
 
         let mut inner = self.inner.write().unwrap();
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
-        let (_, caller) = Self::require_active_participant(
-            &inner,
-            &ctx.tenant_id,
-            conversation_id,
-            &ctx.actor_id,
-            &ctx.account_id,
-        )?;
+        let (conv_snap, caller) = {
+            let (c, p) = Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            (c.clone(), p.clone())
+        };
         if should_enqueue && (caller.role == "observer" || caller.muted == Some(true)) {
             return Err(HubError::forbidden(
                 "Observer or muted participants cannot enqueue bot execution",
@@ -12351,7 +12925,7 @@ impl HubEngine {
                 .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == r.route_key())
                 .cloned()
                 .ok_or_else(|| HubError::not_found(format!("Bot not found: {}", r.route_key())))?;
-            Self::authorize_bot_target_locked(&inner, ctx, &bot)?;
+            Self::authorize_bot_target_in_conversation_locked(&inner, ctx, &conv_snap, &bot)?;
             let mut receipt = Self::build_routing_receipt_locked(&inner, &ctx.tenant_id, &bot, now);
             if should_enqueue && receipt.delivery_status == "routed_local_node" {
                 let prompt_text = if effective_prompt.is_empty() {
@@ -12397,21 +12971,52 @@ impl HubEngine {
         let any_restricted = receipts
             .iter()
             .any(|r| r.delivery_status == "capability_restricted");
+        let any_not_ready = receipts
+            .iter()
+            .any(|r| r.delivery_status == "connector_not_ready");
         if fail_on_all_offline && !receipts.is_empty() {
             if receipts
                 .iter()
                 .all(|r| r.delivery_status == "capability_restricted")
             {
+                let code = if receipts
+                    .iter()
+                    .all(|r| r.error_code.as_deref() == Some("TARGET_NO_ISOLATED_SESSION"))
+                {
+                    "TARGET_NO_ISOLATED_SESSION"
+                } else {
+                    "CAPABILITY_RESTRICTED_MANUAL_BRIDGE"
+                };
                 return Err(HubError::with_details(
-                    "TARGET_NO_ISOLATED_SESSION",
-                    "All target bots lack isolated execution sessions",
+                    code,
+                    "All target bots lack verified isolated remote execution capability",
                     StatusCode::FORBIDDEN,
+                    json!({ "receipts": receipts }),
+                ));
+            }
+            if receipts
+                .iter()
+                .all(|r| r.delivery_status == "connector_not_ready")
+            {
+                let code = if receipts
+                    .iter()
+                    .all(|r| r.error_code.as_deref() == Some("PROVIDER_AUTH_EXPIRED"))
+                {
+                    "PROVIDER_AUTH_EXPIRED"
+                } else {
+                    "CONNECTOR_NOT_READY"
+                };
+                return Err(HubError::with_details(
+                    code,
+                    "All target local connectors are not ready",
+                    StatusCode::CONFLICT,
                     json!({ "receipts": receipts }),
                 ));
             }
             if receipts.iter().all(|r| {
                 r.delivery_status == "node_offline_queueable"
                     || r.delivery_status == "capability_restricted"
+                    || r.delivery_status == "connector_not_ready"
             }) {
                 let code = if receipts
                     .iter()
@@ -12434,7 +13039,8 @@ impl HubEngine {
             "receipts": receipts,
             "relayJobs": enqueued_jobs,
             "anyNodeOffline": any_offline,
-            "anyCapabilityRestricted": any_restricted
+            "anyCapabilityRestricted": any_restricted,
+            "anyConnectorNotReady": any_not_ready
         }))
     }
 
@@ -12830,6 +13436,13 @@ impl HubEngine {
         let prev_name = prev_pos.map(|p| inner.event_log.bots[p].display_name.clone());
         let tier = crate::availability::resolve_platform_tier(provider_id, None);
         let eff_loc = crate::availability::resolve_effective_locality(tier, Some(locality), false);
+        let exec_cap =
+            crate::availability::resolve_execution_capability(provider_id, Some(locality), false);
+        let enforced_accepts_delegation = if exec_cap == "catalog_only_manual_bridge" {
+            false
+        } else {
+            accepts_delegation
+        };
         let record = HubBotDirectoryItem {
             route,
             route_key: route_key.clone(),
@@ -12848,9 +13461,11 @@ impl HubEngine {
             execution_node_id: None,
             node_display_name: None,
             visibility_scope: None,
+            connector_state: None,
+            execution_capability: Some(exec_cap.to_string()),
             online_status: online_status.to_string(),
             capabilities,
-            accepts_delegation,
+            accepts_delegation: enforced_accepts_delegation,
             enabled,
             revoked_at_ms: if enabled { None } else { Some(now_ms()) },
             disambiguation_label: Self::build_bot_disambiguation_label(
@@ -12920,6 +13535,12 @@ impl HubEngine {
         if let Some(ref sc) = bot.visibility_scope {
             owner_payload.insert("visibilityScope".into(), json!(sc));
         }
+        if let Some(ref cs) = bot.connector_state {
+            owner_payload.insert("connectorState".into(), json!(cs));
+        }
+        if let Some(ref ec) = bot.execution_capability {
+            owner_payload.insert("executionCapability".into(), json!(ec));
+        }
         owner_payload.insert("disambiguationLabel".into(), json!(bot.disambiguation_label));
         owner_payload.insert("capabilities".into(), json!(bot.capabilities));
 
@@ -12964,11 +13585,16 @@ impl HubEngine {
             );
         }
 
-        let audience_scope = if bot.visibility_scope.as_deref() == Some("owner_only") {
-            "account_only"
-        } else {
-            "collaborators"
-        };
+        let owner_is_isolated =
+            Self::find_account_policy(inner, &ctx.tenant_id, &bot.route.account_id)
+                .map(|p| p.collaboration_mode != "shared_workspace" || p.workspace_id.is_none())
+                .unwrap_or(true);
+        let audience_scope =
+            if bot.visibility_scope.as_deref() == Some("owner_only") || owner_is_isolated {
+                "account_only"
+            } else {
+                "collaborators"
+            };
         let bot_cfg_seq = self.record_and_broadcast_config_event_locked(
             inner,
             &ctx.tenant_id,
@@ -14085,6 +14711,57 @@ impl HubEngine {
             .filter(|p| p.collaboration_mode == "shared_workspace")
             .and_then(|p| p.workspace_id.clone())
             .unwrap_or_else(|| "ws_lab_boardroom".to_string());
+        // Seed authoritative workspace membership record for synthetic lab fixtures (no policy bypass!)
+        {
+            let now_seed = now_ms();
+            let mut inner = self.inner.write().unwrap();
+            if !inner
+                .event_log
+                .shared_workspaces
+                .iter()
+                .any(|w| w.tenant_id == user.tenant_id && w.workspace_id == ws_id)
+            {
+                inner.event_log.shared_workspaces.push(HubWorkspaceRecord {
+                    workspace_id: ws_id.clone(),
+                    tenant_id: user.tenant_id.clone(),
+                    name: "Lab Boardroom (Synthetic)".to_string(),
+                    description: Some("Synthetic lab workspace fixture".to_string()),
+                    owner_account_id: seed_ctx.account_id.clone(),
+                    created_by_actor_id: seed_ctx.actor_id.clone(),
+                    created_at_ms: now_seed,
+                    updated_at_ms: now_seed,
+                    members: vec![
+                        HubWorkspaceMemberRecord {
+                            account_id: seed_ctx.account_id.clone(),
+                            actor_id: Some(seed_ctx.actor_id.clone()),
+                            username: Some(user.username.clone()),
+                            display_name: Some("Lab 主账号".to_string()),
+                            role: "owner".to_string(),
+                            status: "active".to_string(),
+                            joined_at_ms: now_seed,
+                            invited_by_account_id: None,
+                            revoked_at_ms: None,
+                            revoked_by_account_id: None,
+                            left_at_ms: None,
+                        },
+                        HubWorkspaceMemberRecord {
+                            account_id: partner_ctx.account_id.clone(),
+                            actor_id: Some(partner_ctx.actor_id.clone()),
+                            username: None,
+                            display_name: Some("协作伙伴账号".to_string()),
+                            role: "member".to_string(),
+                            status: "active".to_string(),
+                            joined_at_ms: now_seed,
+                            invited_by_account_id: Some(seed_ctx.account_id.clone()),
+                            revoked_at_ms: None,
+                            revoked_by_account_id: None,
+                            left_at_ms: None,
+                        },
+                    ],
+                });
+                self.persist_event_log(&inner)?;
+            }
+        }
         if existing_lab_pol.is_none() {
             self.set_account_collaboration_policy(
                 &seed_ctx,
@@ -14160,6 +14837,22 @@ impl HubEngine {
             Some(vec!["design".into(), "execution".into()]),
             Some(true),
             Some(true),
+        )?;
+        self.register_bot_full(
+            &partner_ctx,
+            "gemini-web",
+            "synth-gemini-web-offline",
+            "Gemini Web Desktop (Synthetic Offline)",
+            Some("desktop_local_node"),
+            Some("node_synth_partner_desktop"),
+            Some("offline"),
+            Some(vec!["reasoning".into(), "analysis".into()]),
+            Some(true),
+            Some(true),
+            Some("shared_workspace"),
+            Some(&ws_id),
+            Some("ready"),
+            None,
         )?;
         self.register_bot(
             &isolated_ctx,
@@ -14936,6 +15629,25 @@ impl HubEngine {
         target_route_raw: &BotRouteTuple,
         caller_display_override: Option<&str>,
     ) -> HubResult<LiveCollabPermission> {
+        self.evaluate_collab_permission_with_channel_locked(
+            inner,
+            ctx,
+            caller_route_raw,
+            target_route_raw,
+            caller_display_override,
+            false,
+        )
+    }
+
+    pub fn evaluate_collab_permission_with_channel_locked(
+        &self,
+        inner: &HubInner,
+        ctx: &RequestContext,
+        caller_route_raw: &BotRouteTuple,
+        target_route_raw: &BotRouteTuple,
+        caller_display_override: Option<&str>,
+        via_grok_routine_webhook: bool,
+    ) -> HubResult<LiveCollabPermission> {
         let (caller_route, caller_rk) = normalize_collab_route_tuple(caller_route_raw)?;
         let (target_route, target_rk) = normalize_collab_route_tuple(target_route_raw)?;
 
@@ -15106,10 +15818,52 @@ impl HubEngine {
             }
         }
         if let Some(tb) = target_bot {
-            if !tb.enabled || !tb.accepts_delegation {
+            if !same_account && tb.visibility_scope.as_deref() == Some("owner_only") {
+                return Err(HubError::new(
+                    "ISOLATED_ACCOUNT_DENIED",
+                    "Target local bot is owner-only and not authorized for shared collaboration",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            if !tb.enabled {
                 return Err(HubError::new(
                     "COLLAB_PERMISSION_REVOKED",
                     "Target bot is disabled or revoked",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            // Enforce 4-layer execution capability BEFORE generic accepts_delegation check so
+            // `catalog_only_manual_bridge` returns honest capability_restricted error codes!
+            // Official Grok Routine Webhook (`via_grok_routine_webhook == true`, provider == "grok")
+            // runs over its explicit signed webhook channel rather than desktop Local Relay.
+            let is_official_grok_routine =
+                via_grok_routine_webhook && tb.provider_id.eq_ignore_ascii_case("grok");
+            if tb.locality == "desktop_local_node" && !is_official_grok_routine {
+                crate::availability::require_remote_relay_capability(
+                    &tb.provider_id,
+                    Some(&tb.locality),
+                )?;
+                let cs = crate::availability::effective_connector_state_for_bot(tb);
+                if cs != "ready" {
+                    let code = if cs == "auth_expired" {
+                        "PROVIDER_AUTH_EXPIRED"
+                    } else {
+                        "CONNECTOR_NOT_READY"
+                    };
+                    return Err(HubError::new(
+                        code,
+                        format!(
+                            "Target local connector is not ready (connectorState={})",
+                            cs
+                        ),
+                        StatusCode::CONFLICT,
+                    ));
+                }
+            }
+            if !tb.accepts_delegation && !is_official_grok_routine {
+                return Err(HubError::new(
+                    "COLLAB_PERMISSION_REVOKED",
+                    "Target bot is disabled or does not accept delegation",
                     StatusCode::FORBIDDEN,
                 ));
             }
@@ -17422,6 +18176,54 @@ impl HubEngine {
         timeout_ms: Option<u64>,
         retry_of_run_id: Option<String>,
     ) -> HubResult<PreparedCollabRun> {
+        self.prepare_collab_run_submission_with_channel(
+            ctx,
+            source_conversation_id,
+            source_message_id,
+            caller_route,
+            caller_display_override,
+            target_route,
+            topic_key_opt,
+            topic_label_opt,
+            batch_id,
+            correlation_id,
+            idempotency_key,
+            core_question,
+            prompt_for_friend,
+            excerpts,
+            authorized_excerpt_ids,
+            authorized_artifact_ids,
+            authorized_attachment_ids,
+            timeout_ms,
+            retry_of_run_id,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_collab_run_submission_with_channel(
+        &self,
+        ctx: &RequestContext,
+        source_conversation_id: &str,
+        source_message_id: &str,
+        caller_route: &BotRouteTuple,
+        caller_display_override: Option<&str>,
+        target_route: &BotRouteTuple,
+        topic_key_opt: Option<&str>,
+        topic_label_opt: Option<&str>,
+        batch_id: Option<String>,
+        correlation_id: &str,
+        idempotency_key: &str,
+        core_question: &str,
+        prompt_for_friend: &str,
+        excerpts: Vec<Value>,
+        authorized_excerpt_ids: Vec<String>,
+        authorized_artifact_ids: Vec<String>,
+        authorized_attachment_ids: Vec<String>,
+        timeout_ms: Option<u64>,
+        retry_of_run_id: Option<String>,
+        via_grok_routine_webhook: bool,
+    ) -> HubResult<PreparedCollabRun> {
         let clean_q = core_question.trim();
         if clean_q.is_empty() {
             return Err(HubError::invalid_input("coreQuestion must not be empty"));
@@ -17445,12 +18247,13 @@ impl HubEngine {
             ));
         }
 
-        let perm = self.evaluate_collab_permission_locked(
+        let perm = self.evaluate_collab_permission_with_channel_locked(
             &inner,
             ctx,
             caller_route,
             target_route,
             caller_display_override,
+            via_grok_routine_webhook,
         )?;
         if src_conv.kind == "group" && src_conv.participants.iter().any(|p| p.kind == "bot") {
             let caller_active_in_group = src_conv.participants.iter().any(|p| {
@@ -18082,6 +18885,16 @@ impl HubEngine {
         run_id: &str,
         outbound_text: &str,
     ) -> HubResult<Option<(FriendCollabRun, String, u64)>> {
+        self.commit_collab_run_dispatch_with_channel(ctx, run_id, outbound_text, false)
+    }
+
+    pub fn commit_collab_run_dispatch_with_channel(
+        &self,
+        ctx: &RequestContext,
+        run_id: &str,
+        outbound_text: &str,
+        via_grok_routine_webhook: bool,
+    ) -> HubResult<Option<(FriendCollabRun, String, u64)>> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
 
@@ -18118,12 +18931,13 @@ impl HubEngine {
                 )
             })
             .and_then(|_| {
-                self.evaluate_collab_permission_locked(
+                self.evaluate_collab_permission_with_channel_locked(
                     &inner,
                     ctx,
                     &run_snap.caller_route,
                     &run_snap.target_route,
                     Some(&run_snap.caller_display_name),
+                    via_grok_routine_webhook,
                 )
             });
 
@@ -18319,6 +19133,11 @@ impl HubEngine {
         let thread_snap = inner.event_log.collab_threads[thread_idx].clone();
 
         // Pre-commit live permission re-check
+        let is_grok_routine_run = inner
+            .event_log
+            .collab_run_internals
+            .get(run_id)
+            .is_some_and(|m| m.grok_routine_request_id.is_some());
         let perm_ok = Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)
             .and_then(|_| {
                 Self::require_active_participant(
@@ -18330,12 +19149,13 @@ impl HubEngine {
                 )
             })
             .and_then(|_| {
-                self.evaluate_collab_permission_locked(
+                self.evaluate_collab_permission_with_channel_locked(
                     &inner,
                     ctx,
                     &run_snap.caller_route,
                     &run_snap.target_route,
                     Some(&run_snap.caller_display_name),
+                    is_grok_routine_run,
                 )
             });
 

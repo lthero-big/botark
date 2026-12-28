@@ -238,19 +238,54 @@ impl TestHubHarness {
         (status, text)
     }
 
-    async fn enable_shared_workspace(&self, token: &str, workspace_id: &str, alias: &str) {
-        let (st, _, txt) = self
+    async fn create_shared_workspace(&self, owner_token: &str, name: &str, alias: &str) -> String {
+        let (st, v, txt) = self
             .post_json(
-                "/api/hub/v1/accounts/policy",
-                token,
+                "/api/hub/v1/workspaces",
+                owner_token,
                 json!({
-                    "collaborationMode": "shared_workspace",
-                    "workspaceId": workspace_id,
+                    "name": name,
+                    "activate": true,
                     "accountAlias": alias
                 }),
             )
             .await;
-        assert_eq!(st, 200, "enable_shared_workspace failed: {}", txt);
+        assert_eq!(st, 201, "create_shared_workspace failed: {}", txt);
+        v["workspace"]["workspaceId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn invite_and_join_shared_workspace(
+        &self,
+        owner_token: &str,
+        member_token: &str,
+        workspace_id: &str,
+        alias: &str,
+    ) {
+        let (st_i, inv_v, txt_i) = self
+            .post_json(
+                &format!("/api/hub/v1/workspaces/{}/invites", workspace_id),
+                owner_token,
+                json!({ "singleUseCode": true }),
+            )
+            .await;
+        assert_eq!(st_i, 201, "workspace invite failed: {}", txt_i);
+        let inv_id = inv_v["invite"]["inviteId"].as_str().unwrap();
+        let inv_code = inv_v["inviteCode"].as_str().unwrap();
+        let (st_a, _, txt_a) = self
+            .post_json(
+                &format!("/api/hub/v1/workspaces/invites/{}/accept", inv_id),
+                member_token,
+                json!({
+                    "inviteCode": inv_code,
+                    "activate": true,
+                    "accountAlias": alias
+                }),
+            )
+            .await;
+        assert_eq!(st_a, 200, "workspace invite accept failed: {}", txt_a);
     }
 
     async fn upload_attachment(
@@ -661,9 +696,10 @@ async fn rhea_736_long_history_240_context_pagination_and_restricted_visibility(
         "dev_synth_bob_01",
         "Bob Synthetic",
     );
-    h.enable_shared_workspace(&alice_tok, "ws_synth_alpha", "alice")
+    let ws_alpha = h
+        .create_shared_workspace(&alice_tok, "Synth Alpha", "alice")
         .await;
-    h.enable_shared_workspace(&bob_tok, "ws_synth_alpha", "bob")
+    h.invite_and_join_shared_workspace(&alice_tok, &bob_tok, &ws_alpha, "bob")
         .await;
 
     let (st_c, _, txt_c) = h
@@ -931,9 +967,10 @@ async fn rhea_736_cross_refs_zero_copy_attachments_deletion_and_viewer_isolation
         "dev_synth_bob_01",
         "Bob Synthetic",
     );
-    h.enable_shared_workspace(&alice_tok, "ws_synth_alpha", "alice")
+    let ws_alpha = h
+        .create_shared_workspace(&alice_tok, "Synth Alpha", "alice")
         .await;
-    h.enable_shared_workspace(&bob_tok, "ws_synth_alpha", "bob")
+    h.invite_and_join_shared_workspace(&alice_tok, &bob_tok, &ws_alpha, "bob")
         .await;
     let carol_tok = h.issue_token(
         "tenant_synth_a",
@@ -1546,9 +1583,10 @@ async fn rhea_736_anti_enumeration_matrix_and_cross_hub_isolation() {
         "dev_synth_bob_01",
         "Bob Synthetic",
     );
-    h.enable_shared_workspace(&alice_tok, "ws_synth_alpha", "alice")
+    let ws_alpha = h
+        .create_shared_workspace(&alice_tok, "Synth Alpha", "alice")
         .await;
-    h.enable_shared_workspace(&bob_tok, "ws_synth_alpha", "bob")
+    h.invite_and_join_shared_workspace(&alice_tok, &bob_tok, &ws_alpha, "bob")
         .await;
     let dave_tok = h.issue_token(
         "tenant_synth_a",
@@ -1557,7 +1595,7 @@ async fn rhea_736_anti_enumeration_matrix_and_cross_hub_isolation() {
         "dev_synth_dave_01",
         "Dave Removed",
     );
-    h.enable_shared_workspace(&dave_tok, "ws_synth_alpha", "dave")
+    h.invite_and_join_shared_workspace(&alice_tok, &dave_tok, &ws_alpha, "dave")
         .await;
     let carol_tok = h.issue_token(
         "tenant_synth_a",
@@ -1907,9 +1945,10 @@ async fn rhea_736_batch_limits_rate_limit_and_invalid_id_rejection() {
         "dev_synth_bob_01",
         "Bob Synthetic",
     );
-    h.enable_shared_workspace(&alice_tok, "ws_synth_alpha", "alice")
+    let ws_alpha = h
+        .create_shared_workspace(&alice_tok, "Synth Alpha", "alice")
         .await;
-    h.enable_shared_workspace(&bob_tok, "ws_synth_alpha", "bob")
+    h.invite_and_join_shared_workspace(&alice_tok, &bob_tok, &ws_alpha, "bob")
         .await;
 
     let (st_g, _, _) = h

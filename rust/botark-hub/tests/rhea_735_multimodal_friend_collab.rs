@@ -1399,10 +1399,10 @@ async fn rhea_735_local_relay_media_gate_scoped_grants_and_lifecycle_negatives()
     .await;
     let (_cid_a, route_a) = enroll_gemini(&client, &base_url, &token, "bot_a", "GeminiA", &stub_a_url).await;
 
-    // Register local node bot `meta-muse` in directory
+    // Register verified local relay bot `gemini-web` in directory (`RHEA-760`)
     let muse_route = BotRouteTuple {
         hub_id: "hub_r735_relay".into(),
-        provider_id: "meta-muse".into(),
+        provider_id: "gemini-web".into(),
         account_id: "acct_a".into(),
         bot_id: "bot_muse".into(),
     };
@@ -1413,7 +1413,7 @@ async fn rhea_735_local_relay_media_gate_scoped_grants_and_lifecycle_negatives()
         Some(&token),
         &replay_headers(),
         json!({
-            "providerId": "meta-muse",
+            "providerId": "gemini-web",
             "accountId": "acct_a",
             "botId": "bot_muse",
             "displayName": "MuseLocal",
@@ -1421,6 +1421,7 @@ async fn rhea_735_local_relay_media_gate_scoped_grants_and_lifecycle_negatives()
             "locality": "desktop_local_node",
             "executionNodeId": "node_mac_01",
             "onlineStatus": "online",
+            "connectorState": "ready",
             "acceptsDelegation": true
         }),
     )

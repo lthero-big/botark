@@ -267,19 +267,19 @@ async fn s11_rust_external_mcp_discover_parallel_cancel_and_security_guards() {
     let (tok_iso, _) =
         login_device(&client, &base, "bob_iso", "BobIsolated123!", "IsoMac").await;
 
-    // Put acct-owner into shared_workspace; keep acct-isolated in isolated_account
-    let (st, _) = post_json(
+    // Create a real shared workspace for acct-owner; keep acct-isolated in isolated_account
+    let (st, ws_res) = post_json(
         &client,
-        &format!("{api}/accounts/policy"),
+        &format!("{api}/workspaces"),
         &tok_owner,
         json!({
-            "collaborationMode": "shared_workspace",
-            "workspaceId": "ws-s11-main",
+            "name": "S11 Main Workspace",
+            "activate": true,
             "accountAlias": "Owner Main"
         }),
     )
     .await;
-    assert_eq!(st, 200);
+    assert_eq!(st, 201, "{ws_res}");
     let (st, _) = post_json(
         &client,
         &format!("{api}/accounts/policy"),
@@ -294,7 +294,10 @@ async fn s11_rust_external_mcp_discover_parallel_cancel_and_security_guards() {
 
     let caller_route = &s11["parallelRequest"]["callerRoute"];
     let gemini_route = &s11["parallelRequest"]["targets"][0]["targetRoute"];
-    let muse_route = &s11["parallelRequest"]["targets"][1]["targetRoute"];
+    // RHEA-760: use verified local relay provider `gemini-web` for live Local Relay execution
+    let mut muse_route_val = s11["parallelRequest"]["targets"][1]["targetRoute"].clone();
+    muse_route_val["providerId"] = json!("gemini-web");
+    let muse_route = &muse_route_val;
     let muse_key = format!(
         "{}::{}::{}::{}",
         muse_route["hubId"].as_str().unwrap(),
@@ -731,13 +734,13 @@ async fn s11_rust_external_mcp_discover_parallel_cancel_and_security_guards() {
     .await;
     assert_eq!(st, 200, "{b}");
 
-    // Verify discover now reflects live `auto_background_collab` for Meta Muse
+    // Verify discover now reflects live `auto_background_collab` for verified local relay bot
     let (st, disc_online) = mcp_call(
         &client,
         &mcp_url,
         &mcp_token,
         "tools/call",
-        json!({ "name": "botark.friends.discover", "arguments": { "providerId": "meta-muse" } }),
+        json!({ "name": "botark.friends.discover", "arguments": { "providerId": "gemini-web" } }),
         false,
     )
     .await;
@@ -2509,12 +2512,12 @@ async fn rhea_700_audit_block3_mcp_target_scope_enforcement_and_mixed_batches() 
     });
     let muse_route = json!({
         "hubId": hub_id,
-        "providerId": "meta-muse",
+        "providerId": "gemini-web",
         "accountId": "acct-owner",
         "botId": "muse-friend-b"
     });
     let gemini_key = "hub-152-lab::gemini::acct-owner::gemini-api-e";
-    let muse_key = "hub-152-lab::meta-muse::acct-owner::muse-friend-b";
+    let muse_key = "hub-152-lab::gemini-web::acct-owner::muse-friend-b";
 
     // Enroll Gemini T1 + register Dot & Meta Muse + bring local node online
     assert_eq!(

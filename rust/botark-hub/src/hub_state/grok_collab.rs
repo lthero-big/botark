@@ -236,7 +236,7 @@ impl HubEngine {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(|| format!("gr_src_{}", idem_key));
-        let prepared = self.prepare_collab_run_submission(
+        let prepared = self.prepare_collab_run_submission_with_channel(
             ctx,
             &input.source_conversation_id,
             &source_msg_id,
@@ -256,6 +256,7 @@ impl HubEngine {
             Vec::new(),
             input.timeout_ms.map(|t| t.max(50) as u64),
             None,
+            true,
         )?;
         if prepared.deduplicated {
             let existing_req_id = self
@@ -316,7 +317,12 @@ impl HubEngine {
 
         // 5. Persist Dispatching + backing `friend_collab_request` BEFORE external Webhook POST
         let Some((_dispatched, outbound_msg_id, outbound_seq)) =
-            self.commit_collab_run_dispatch(ctx, &run_id, &compiled.effective_prompt)?
+            self.commit_collab_run_dispatch_with_channel(
+                ctx,
+                &run_id,
+                &compiled.effective_prompt,
+                true,
+            )?
         else {
             return Err(HubError::new(
                 "COLLAB_PERMISSION_REVOKED",
