@@ -110,12 +110,14 @@ export function useMessageLongPress<T>(
     (e: ReactPointerEvent, payload: T) => {
       if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return
       clearLongPress()
+      if (typeof Element !== "undefined" && e.target instanceof Element && e.target.closest("[data-quote-source-message-id]")) return
       const startX = e.clientX
       const startY = e.clientY
       originRef.current = { x: startX, y: startY }
       timerRef.current = setTimeout(() => {
         timerRef.current = null
         originRef.current = null
+        if (window.getSelection?.()?.isCollapsed === false) return
         onTriggerRef.current(payload, startX, startY)
       }, delayMs)
     },
@@ -155,16 +157,15 @@ export function UnifiedQuoteBlock({
   useDesktopLocale()
   const content = (
     <>
-      <CornerDownRight className="size-3 shrink-0 text-accent-600" aria-hidden />
-      <span className="truncate">
-        {desktopCopy('引用：', 'Quote: ')}
+      <CornerDownRight className="mt-0.5 size-3 shrink-0 text-accent-600" aria-hidden />
+      <span className="max-h-24 min-w-0 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
         {preview}
       </span>
     </>
   )
 
   const baseCls = cn(
-    'mb-1.5 flex w-full max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1 text-left text-[11.5px] text-ink-secondary',
+    'mb-1.5 flex w-full max-w-full items-start gap-1.5 rounded-lg px-2.5 py-1 text-left text-[11.5px] text-ink-secondary',
     mine
       ? 'bg-black/[0.05] dark:bg-white/[0.08]'
       : 'bg-sunken/80',

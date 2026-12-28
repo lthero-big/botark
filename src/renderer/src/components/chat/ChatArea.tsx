@@ -297,6 +297,7 @@ export function ChatArea() {
         }
       }
       const replyTarget = state.replyingTo[current.id]
+      if (replyTarget?.selection) return { ok: false, error: '精确引用需要在线发送，请连接后重试' }
       const validated = validateOutboxEnqueueDraft({
         id: createId('out'),
         target: {

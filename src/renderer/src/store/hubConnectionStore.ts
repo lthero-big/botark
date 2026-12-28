@@ -6574,6 +6574,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         (id) => typeof id === 'string' && id.trim().length > 0
       )
       const cleanReferences = (references ?? []).slice(0, 5)
+      const hasSelection = cleanReferences.some(ref => ref.selection)
+      // The offline outbox stores only the parent ID. Never silently widen a selection.
+      const selectionOffline = () => {
+        const error = '精确引用需要在线发送，请检查连接和发送状态'
+        pushNotice('warning', error)
+        return { ok: false as const, error }
+      }
       const explicitAuthorizedAttachmentIds =
         authorizedAttachmentIds !== undefined
           ? authorizedAttachmentIds.filter(
@@ -6605,6 +6612,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
       // If server is marked offline, enqueue into this (hubId, accountId)'s isolated offline outbox
       if (profile.connectionState === 'offline') {
+        if (hasSelection) return selectionOffline()
         get().enqueueOfflineMessage({
           conversationId,
           text: cleanText,
@@ -6705,6 +6713,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         offlineLocalRoutes.length > 0 &&
         offlineLocalRoutes.length === targetRoutes.length
       ) {
+        if (hasSelection) return selectionOffline()
         const firstRoute = offlineLocalRoutes[0]!
         const firstDirBot = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(firstRoute))
         const queueable = Boolean(firstDirBot && isQueueableOfflineDirectDm(firstDirBot))
@@ -6735,6 +6744,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             return { ok: false, error: err.friendlyMessage, code: 'EXECUTION_NODE_OFFLINE' }
           }
           if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
+            if (hasSelection) return selectionOffline()
             get().enqueueOfflineMessage({
               conversationId,
               text: cleanText,
@@ -6785,6 +6795,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         for (const receipt of posted.routingReceipts ?? []) {
           if (receipt.locality === 'desktop_local_node') {
             hasLocalTarget = true
+            if (receipt.deliveryStatus === 'node_offline_queueable' && hasSelection) {
+              pushNotice('warning', '消息已发送，但执行节点离线，选区未转交')
+              continue
+            }
             if (receipt.deliveryStatus === 'node_offline_queueable' && offlineQueuePolicy !== 'queue_cancellable') {
               const route = targetRoutes.find((r) => buildBotRouteKey(r) === receipt.routeKey) ?? targetRoutes[0]
               const dirBot = scoped.bots.find((b) => b.routeKey === receipt.routeKey)
@@ -7103,6 +7117,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         return { ok: true }
       } catch (err) {
         if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
+          if (hasSelection) return selectionOffline()
           get().enqueueOfflineMessage({
             conversationId,
             text: cleanText,

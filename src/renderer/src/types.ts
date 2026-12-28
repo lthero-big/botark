@@ -218,6 +218,7 @@ export interface ChatOptionWidget {
 }
 
 export interface ChatReplyTarget {
+  selection?: import('@shared/hub/quoteSelection').MessageTextQuoteSelector
   messageId: string
   entryId: string
   quote: string
@@ -240,6 +241,8 @@ export interface ChatMessage {
   replyToId?: string
   /** Quoted text snippet displayed above the user's reply. */
   replyQuote?: string
+  quoteSourceId?: string
+  replySelection?: import('@shared/hub/quoteSelection').MessageTextQuoteSelector
   attachments?: AttachmentMeta[]
   /** Muse option chips (onboarding name picker, etc.). */
   widgets?: ChatOptionWidget[]

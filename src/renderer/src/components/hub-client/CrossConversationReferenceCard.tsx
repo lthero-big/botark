@@ -1,3 +1,5 @@
+import { isSelection } from '@/lib/quotePreview'
+import { SelectionReference } from './SelectionReference'
 import { useEffect, useState } from 'react'
 import {
   ChevronRight,
@@ -232,8 +234,14 @@ export function CrossConversationReferenceList({
       data-testid="cross-conversation-refs"
       className="mb-2 flex w-full max-w-full flex-col gap-1.5"
     >
-      {references.map((ref) => {
+      {references.map((ref, index) => {
         const key = buildMessageReferenceKey(ref)
+        if (isSelection(ref)) return (
+          <SelectionReference key={key + index} reference={ref} auth={auth} mine={mine}
+            jump={onJumpToReference}
+            switchHub={pairedHubIds?.has(ref.sourceHubId) ? () => onSwitchToHub?.(ref.sourceHubId, ref) : undefined}
+          />
+        )
         const item = resolvedByKey[key]
 
         if (!item) {
