@@ -3617,6 +3617,14 @@ public actor HubApiClient {
             throw HubClientError.deviceRevoked(code: code ?? "device_revoked")
         }
 
+        // Non-auth endpoints surface 429 RATE_LIMITED with Retry-After without polluting authRestriction state.
+        let isAuthEndpoint = path.hasPrefix("auth/") || isPairingEndpoint || isRefreshEndpoint
+        if !isAuthEndpoint && (http.statusCode == 429 || lowerCode == "rate_limited") {
+            let retryAfterHeader = http.value(forHTTPHeaderField: "Retry-After")
+            let retrySeconds = retryAfterHeader.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            throw HubClientError.rateLimited(retryAfterSeconds: retrySeconds)
+        }
+
         if let structuredAuth = Self.mapStructuredAuthError(
             status: http.statusCode,
             rawCode: code,
@@ -3678,12 +3686,6 @@ public actor HubApiClient {
 
         if http.statusCode == 404 && lowerCode == "message_unavailable" {
             throw HubClientError.messageUnavailable
-        }
-
-        if http.statusCode == 429 || lowerCode == "rate_limited" {
-            let retryAfterHeader = http.value(forHTTPHeaderField: "Retry-After")
-            let retrySeconds = retryAfterHeader.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            throw HubClientError.rateLimited(retryAfterSeconds: retrySeconds)
         }
 
         if http.statusCode == 503 && code == "EXECUTION_NODE_OFFLINE" {
