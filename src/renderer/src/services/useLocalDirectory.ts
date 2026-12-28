@@ -1,9 +1,12 @@
 import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useBotGroupLinksVersion } from '@/lib/botGroupLinks'
 import { clearBotSettingsBaseline } from '@/lib/botSettingsBaseline'
 import { setDirectoryBotAvatars } from '@/lib/hubBotAppearance'
+import { useHubConversationPrefsVersion } from '@/lib/hubConversationPrefs'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
+import { syncBotGroups } from './botGroupSync'
 import { syncLocalBotSettings } from './botSettingsSync'
 import { localGrant, localRoutes } from './localNodeAccess'
 
@@ -16,7 +19,7 @@ import { localGrant, localRoutes } from './localNodeAccess'
  * - NEVER performs startup diff-based batch deletion (protects existing 9 synced bots).
  * - When enabled, incrementally publishes newly added bots and syncs names and built-in avatars both
  *   ways (`botSettingsSync`, RHEA-791 1a); single-entry tombstones are issued ONLY when the user
- *   explicitly deletes a bot or switches its sub-account. Groups are not synced until 1b.
+ *   explicitly deletes a bot or switches its sub-account. Groups follow the same switch (`botGroupSync`).
  */
 export function useLocalDirectory() {
   const scope = useHubConnectionStore(s => s.getActiveScopedData())
@@ -61,9 +64,13 @@ export function useLocalDirectory() {
 
   const signature = useBotStore(s => JSON.stringify(s.bots.map(b => {
     const g = localGrant(b, s.accounts[b.activeAccountId])
-    return [g.botId, g.localAccountId, g.providerId, g.displayName, g.groupId ?? '', g.selectedAgentId ?? '', g.connectorState,
+    return [g.botId, g.localAccountId, g.providerId, g.displayName, b.groupId, g.selectedAgentId ?? '', g.connectorState,
       b.avatarShape ?? '', b.avatarColor ?? '', b.avatarLocked ?? false]
   })))
+  const groupSignature = useBotStore(s => JSON.stringify(s.groups))
+  const groupLinksVersion = useBotGroupLinksVersion()
+  const conversationPrefsVersion = useHubConversationPrefsVersion()
+  const groupsRead = useHubConnectionStore(s => s.botGroupsReadFor !== null && s.botGroupsReadFor === s.getActiveScopeKey())
 
   // A new account has no policy, so also accept a finished sync. Before either, `scope.bots` is only
   // a placeholder and every local Bot would look unpublished.
@@ -120,12 +127,22 @@ export function useLocalDirectory() {
       await hub.changeLocalGrant({ kind: 'reconcile', grants, syncMetadata: false }).catch(() => {
         // A concurrent grant or failed node heartbeat is retried on the next snapshot.
       })
-      if (crossDeviceSyncEnabled) await syncLocalBotSettings(session.deviceId)
+      if (crossDeviceSyncEnabled) {
+        await syncLocalBotSettings(session.deviceId)
+        await syncBotGroups(session.deviceId)
+      }
     }
     const timer = setTimeout(() => void reconcile(), 250)
     const retry = setInterval(() => void reconcile(), 30_000)
     return () => { clearTimeout(timer); clearInterval(retry) }
-  }, [scope?.bots, scope?.policy, directoryLoaded, scope?.hubId, scope?.accountId, session?.deviceId, signature, connected, crossDeviceSyncEnabled])
+  }, [scope?.bots, scope?.policy, directoryLoaded, scope?.hubId, scope?.accountId, session?.deviceId, signature, groupSignature, groupLinksVersion, conversationPrefsVersion, groupsRead, connected, crossDeviceSyncEnabled])
+
+  // The web has no local Bots; it only uploads groups its conversations already used.
+  useEffect(() => {
+    if (!connected || !groupsRead || !crossDeviceSyncEnabled || !session?.deviceId || window.botark?.executionNode) return
+    const timer = setTimeout(() => void syncBotGroups(session.deviceId), 250)
+    return () => clearTimeout(timer)
+  }, [scope?.bots, scope?.botGroups, groupsRead, groupLinksVersion, conversationPrefsVersion, session?.deviceId, connected, crossDeviceSyncEnabled])
 
   useEffect(() => {
     if (!scope?.nodes.length || !connected) return

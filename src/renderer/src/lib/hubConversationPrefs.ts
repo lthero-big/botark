@@ -265,6 +265,10 @@ export function getLocalHubConversationGroupId(
   return g && g.trim() ? g.trim() : null
 }
 
+export function getLocalHubConversationGroupIds(scopeKey: string): Readonly<Record<string, string>> {
+  return readHubConvPrefs()[scopeKey]?.groupIds ?? {}
+}
+
 export function setLocalHubConversationGroupId(
   scopeKey: string,
   conversationId: string,

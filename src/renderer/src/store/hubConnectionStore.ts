@@ -76,7 +76,8 @@ import {
   listWorkspaces,
   manageWorkspace,
   openOrCreateDirectDm,
-  reorderHubBotGroups,
+  BOT_GROUP_SYNC_CAPABILITY,
+  fetchHubBotGroups,
   revokeLocalBots,
   patchLocalBot,
   type LocalBotPatch,
@@ -1337,6 +1338,8 @@ export interface HubConnectionStoreState {
   readonly wsManualDisconnected: boolean
   readonly wsLastRevokeReason: string | null
   readonly syncing: boolean
+  /** The scope whose Bot groups the last directory sync read. Not persisted: a saved list may be older than deletions here. */
+  readonly botGroupsReadFor: string | null
   readonly openingDirectDm: boolean
   readonly activeBotRunsByConversationId: Record<string, readonly ActiveHubBotRun[]>
   readonly pendingSwitch: PendingSwitchRequest | null
@@ -1491,9 +1494,12 @@ export interface HubConnectionStoreState {
     conversationId: string,
     jobId: string
   ) => Promise<{ ok: boolean; cancellationOutcome?: string; error?: string }>
-  readonly syncBotGroupsOrder: (
-    orders: readonly { groupId: string; sortOrder: number }[]
-  ) => Promise<boolean>
+  /** Send a Bot group request for `scopeKey` and put its result into that scope, unless the user has switched away. */
+  readonly requestBotGroups: <T>(
+    scopeKey: string,
+    request: (auth: HubAuthParams) => Promise<T>,
+    apply?: (scope: ScopedHubData, result: T) => Partial<ScopedHubData>
+  ) => Promise<T>
   readonly syncActiveHub: () => Promise<void>
   readonly connectActiveWs: (conversationId?: string) => Promise<void>
   readonly selectConversation: (conversationId: string) => Promise<void>
@@ -2955,8 +2961,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ? (ev.payload['avatar'] as { kind: string; value: string; color?: string })
           : undefined
       const payloadRole = typeof ev.payload['role'] === 'string' ? ev.payload['role'] : undefined
-      const payloadGroupId =
-        typeof ev.payload['groupId'] === 'string' ? ev.payload['groupId'] : undefined
+      const payloadGroupId = ev.payload['groupId']
       const payloadEnabled =
         typeof ev.payload['enabled'] === 'boolean' ? ev.payload['enabled'] : undefined
       const payloadOnlineStatus =
@@ -3005,7 +3010,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ...(refreshAvailability ? { availability: undefined } : {}),
             ...(payloadAvatar !== undefined ? { avatar: payloadAvatar } : {}),
             ...(payloadRole !== undefined ? { role: payloadRole } : {}),
-            ...(payloadGroupId !== undefined ? { groupId: payloadGroupId } : {}),
+            ...(typeof payloadGroupId === 'string' || payloadGroupId === null
+              ? { groupId: payloadGroupId ?? undefined }
+              : {}),
             ...(payloadEnabled !== undefined ? { enabled: payloadEnabled } : {}),
             ...(payloadOnlineStatus !== undefined ? { onlineStatus: payloadOnlineStatus } : {}),
             ...(payloadAcceptsDelegation !== undefined
@@ -3483,6 +3490,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     wsManualDisconnected: false,
     wsLastRevokeReason: null,
     syncing: false,
+    botGroupsReadFor: null,
     openingDirectDm: false,
     activeBotRunsByConversationId: {},
     pendingSwitch: null,
@@ -6102,20 +6110,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
-    syncBotGroupsOrder: async (orders) => {
-      const profile = get().getActiveProfile()
-      const session = get().getActiveSession()
-      if (!profile?.hubId || !session) return false
-      try {
-        const res = await runAuthed((auth) => reorderHubBotGroups(auth, orders))
-        updateScopeData(profile.hubId, session.accountId, (prev) => ({
-          ...prev,
-          botGroups: res.groups ?? prev.botGroups
-        }))
-        return true
-      } catch {
-        return false
+    requestBotGroups: async (scopeKey, request, apply) => {
+      const result = await runAuthed((auth, profile, session) => {
+        if (get().getActiveScopeKey() !== scopeKey || !profile.hubId ||
+            makeHubScopeKey(profile.hubId, session.accountId) !== scopeKey) throw new Error('Scope changed')
+        return request(auth)
+      })
+      const scope = get().scopedData[scopeKey]
+      if (apply && scope && get().getActiveScopeKey() === scopeKey) {
+        // A directory read that started before this change would bring the old list back.
+        directoryEpoch++
+        updateScopeData(scope.hubId, scope.accountId, (prev) => ({ ...prev, ...apply(prev, result) }))
       }
+      return result
     },
 
     syncActiveHub: async () => {
@@ -6136,7 +6143,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           Boolean(profile.userAuthEnabled) || session.authMode === 'user_password' || session.authMode === 'oauth'
         const [
           previews,
-          bots,
+          { items: bots, groups: botGroups },
           nodes,
           policy,
           workspaceContacts,
@@ -6148,7 +6155,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         ] = await runAuthed(async (auth) =>
           Promise.all([
             fetchConversationPreviews(auth),
-            fetchDirectoryBots(auth),
+            // Groups are read after the Bots, so a group that a Bot was just moved to is in the list.
+            fetchDirectoryBots(auth).then(async (items) => ({
+              items,
+              groups: profile.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY)
+                ? await fetchHubBotGroups(auth).then((res) => res.groups).catch(() => undefined)
+                : undefined
+            })),
             fetchExecutionNodes(auth),
             fetchAccountPolicy(auth),
             fetchWorkspaceContacts(auth),
@@ -6195,6 +6208,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             : (previews[0]?.conversationId ?? null)
 
         const activeScopeKeyForSync = makeHubScopeKey(hubId, accountId)
+        set({ botGroupsReadFor: botGroups ? activeScopeKeyForSync : null })
         updateScopeData(hubId, accountId, (prev) => {
           const liveConvId = prev.activeConversationId
           const resolvedActiveConvId =
@@ -6207,6 +6221,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ...prev,
             previews,
             bots: visible,
+            // A failed read keeps the last list for display, but says nothing about deleted groups.
+            ...(botGroups ? { botGroups } : {}),
             workspaceList,
             nodes: scopedNodes,
             connectors,

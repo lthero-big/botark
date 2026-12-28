@@ -2,7 +2,7 @@
  * Last name and built-in avatar this desktop and the Hub agreed on (RHEA-791 1a).
  *
  * It tells an old local value apart from a new one, so a web rename is never
- * written back. Only names and preset avatars are stored, per Hub account and route key.
+ * written back. Only names, preset avatars and Hub group IDs are stored, per Hub account and route key.
  */
 import { useSyncExternalStore } from 'react'
 
@@ -10,6 +10,8 @@ export interface BotSettingsBaseline {
   readonly name?: string
   /** `<shape>/<color>` of the built-in avatar. */
   readonly avatar?: string
+  /** Hub ID of the Bot's group. */
+  readonly group?: string
   /** Directory version the values were seen at. Older snapshots are ignored. */
   readonly configVersion?: number
 }

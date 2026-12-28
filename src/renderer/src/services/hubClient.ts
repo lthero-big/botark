@@ -97,6 +97,9 @@ export type HubRefreshTransport = 'json' | 'cookie'
  */
 export const BOT_USER_FIELDS_CAPABILITY = 'bot-user-fields-v1' as const
 
+/** The Hub owns Bot group IDs. Without it the Hub ignores any `groupId` this client sends for a Bot. */
+export const BOT_GROUP_SYNC_CAPABILITY = 'bot-group-sync-v1' as const
+
 export const WEB_HUB_CAPABILITIES = [
   'workspace-contacts/1',
   'collab-runs-v1',
@@ -106,7 +109,8 @@ export const WEB_HUB_CAPABILITIES = [
   'capability-negotiation-v1',
   'message_permalink_v1',
   'cross_conversation_references_v1',
-  BOT_USER_FIELDS_CAPABILITY
+  BOT_USER_FIELDS_CAPABILITY,
+  BOT_GROUP_SYNC_CAPABILITY
 ] as const
 
 export interface HubHealthCompatibility {
@@ -4078,7 +4082,9 @@ function directoryRequest<T>(auth: HubAuthParams, path: string, body?: object, m
   return requestAuthedJson<T>(auth, auth.endpointUrl + '/api/hub/v1/' + path, {
     method,
     headers: { Authorization: 'Bearer ' + auth.accessToken, 'Content-Type': 'application/json',
-      ...(body ? buildReplayHeaders(auth.clockOffsetMs) : {}) },
+      'X-Hub-Capabilities': WEB_HUB_CAPABILITIES.join(','),
+      // Every write needs them, including a DELETE without a body.
+      ...(method === 'GET' ? {} : buildReplayHeaders(auth.clockOffsetMs)) },
     body: JSON.stringify(body)
   })
 }
@@ -4159,7 +4165,11 @@ export function fetchHubBotGroups(auth: HubAuthParams) {
   return directoryRequest<{ groups: readonly HubBotGroupRecord[] }>(auth, 'bot-groups', undefined, 'GET')
 }
 
-export function createHubBotGroup(auth: HubAuthParams, input: { name: string; sortOrder?: number }) {
+/** Repeating a request with the same `creationKey` returns the group it created the first time. */
+export function createHubBotGroup(
+  auth: HubAuthParams,
+  input: { name: string; sortOrder?: number; creationKey?: string }
+) {
   return directoryRequest<{ group: HubBotGroupRecord }>(auth, 'bot-groups', input, 'POST')
 }
 
@@ -4188,8 +4198,15 @@ export function reorderHubBotGroups(
   )
 }
 
+export interface HubBotGroupDeletion {
+  readonly ok: boolean
+  /** The group that received the deleted group's Bots. */
+  readonly movedToGroupId: string
+  readonly movedBotRouteKeys: readonly string[]
+}
+
 export function deleteHubBotGroup(auth: HubAuthParams, groupId: string) {
-  return directoryRequest<{ ok: boolean }>(auth, 'bot-groups/' + encodeURIComponent(groupId), undefined, 'DELETE')
+  return directoryRequest<HubBotGroupDeletion>(auth, 'bot-groups/' + encodeURIComponent(groupId), undefined, 'DELETE')
 }
 
 // Resolve mounted quotes together, preserving request order even when two

@@ -28,6 +28,8 @@ export interface BotAccount extends PlatformAccount {
 export interface BotGroup {
   id: string
   name: string
+  /** True while the name is one received from a Hub. Such a group is never uploaded to another Hub or account. */
+  fromHub?: boolean
 }
 
 export interface MemoryItem {
@@ -46,6 +48,8 @@ export interface Bot {
   nameFromHub?: boolean
   /** Same as `nameFromHub`, for the built-in avatar. */
   avatarFromHub?: boolean
+  /** Same as `nameFromHub`, for the group: the user did not choose it on this device. */
+  groupFromHub?: boolean
   emoji: string
   /** Optional photo (data URL); replaces the animated bot character. */
   avatar?: string
