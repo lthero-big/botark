@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GeminiWebMainEvent, GeminiWebSendRequest } from '@shared/ipc'
+import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
+import { resolveConnectorStateFromLocalAccount } from '@/services/localNodeAccess'
 import type { AdapterEvent } from '../types'
 import { GeminiWebAdapter } from './GeminiWebAdapter'
 
@@ -342,5 +344,119 @@ describe('GeminiWebAdapter', () => {
     await expect(adapter.sendMessage({ accountId: 'a', conversationId: 'bot-1', text: 'Hi', onAccepted }))
       .rejects.toMatchObject({ name: 'AbortError', code: 'no-reply' })
     expect(onAccepted).toHaveBeenCalledOnce()
+  })
+
+  it('RHEA-789: maps ready, awaiting_auth (no-cookies), auth_expired, and error states end-to-end into localAccountStatus and connectorState with clean recovery', async () => {
+    const adapter = new GeminiWebAdapter()
+    const statusEvents: Array<{ status: string; detail?: string }> = []
+    adapter.subscribe((e) => {
+      if (e.type === 'status' && e.accountId === 'acct_gw') {
+        statusEvents.push({ status: e.status, detail: e.detail })
+      }
+    })
+
+    const mapLast = () => {
+      const last = statusEvents.at(-1)!
+      const account = {
+        id: 'acct_gw',
+        platformId: 'gemini-web' as const,
+        handle: 'synth@example.com',
+        label: 'Gemini Web',
+        displayName: 'Gemini Web',
+        status: last.status as 'online' | 'offline' | 'error' | 'connecting' | 'busy' | 'attention',
+        statusDetail: last.detail
+      }
+      return {
+        local: resolveLocalAccountStatus(account),
+        connectorState: resolveConnectorStateFromLocalAccount(account)
+      }
+    }
+
+    // 1. no-cookies -> offline + awaiting_auth + login_required (NEVER misclassified as auth_expired!)
+    bridge.authStatus.mockResolvedValueOnce({
+      accountId: 'acct_gw',
+      signedIn: false,
+      sessionCookieNames: [],
+      probeReason: 'no-cookies',
+      diagnosticCode: 'NO_SIGNING_COOKIES',
+      gatewayState: 'awaiting_auth',
+      connectorState: 'login_required'
+    })
+    expect(await adapter.connect('acct_gw')).toBe('offline')
+    expect(mapLast()).toMatchObject({
+      local: { gatewayState: 'awaiting_auth', authExpired: false, isReady: false },
+      connectorState: 'login_required'
+    })
+
+    // 2. unauthorized / CookieMismatch -> error + awaiting_auth (authExpired=true) + auth_expired
+    bridge.authStatus.mockResolvedValueOnce({
+      accountId: 'acct_gw',
+      signedIn: false,
+      sessionCookieNames: ['SAPISID'],
+      error: 'Gemini 网页版拒绝验证 Google 会话（HTTP 401）。Google 提示 Cookie 域名不匹配（CookieMismatch）。',
+      probeReason: 'unauthorized',
+      diagnosticCode: 'COOKIE_MISMATCH',
+      gatewayState: 'awaiting_auth',
+      connectorState: 'auth_expired',
+      httpStatus: 401
+    })
+    expect(await adapter.connect('acct_gw')).toBe('error')
+    expect(mapLast()).toMatchObject({
+      local: { gatewayState: 'awaiting_auth', authExpired: true, isReady: false },
+      connectorState: 'auth_expired'
+    })
+
+    // 3. network / proxy / rate-limited -> error + gatewayState='error' + connectorState='error' (NEVER stuck in unknown/connecting!)
+    bridge.authStatus.mockResolvedValueOnce({
+      accountId: 'acct_gw',
+      signedIn: false,
+      sessionCookieNames: ['SAPISID', '__Secure-1PSID'],
+      error: 'Gemini 网页版账号代理连接异常。请检查代理配置后重试。',
+      probeReason: 'network',
+      diagnosticCode: 'PROXY_ERROR',
+      gatewayState: 'error',
+      connectorState: 'error'
+    })
+    expect(await adapter.connect('acct_gw')).toBe('error')
+    expect(mapLast()).toMatchObject({
+      local: { gatewayState: 'error', authExpired: false, isReady: false },
+      connectorState: 'error'
+    })
+
+    // 4. rate-limited / captcha -> error + connectorState='error'
+    bridge.authStatus.mockResolvedValueOnce({
+      accountId: 'acct_gw',
+      signedIn: false,
+      sessionCookieNames: ['SAPISID', '__Secure-1PSID'],
+      error: 'Google 触发了人机验证或安全拦截（/sorry）。请检查账号代理 IP 是否被限流，或稍后再试。',
+      probeReason: 'rate-limited',
+      diagnosticCode: 'CAPTCHA_BLOCKED',
+      gatewayState: 'error',
+      connectorState: 'error',
+      httpStatus: 429
+    })
+    expect(await adapter.connect('acct_gw')).toBe('error')
+    expect(mapLast()).toMatchObject({
+      local: { gatewayState: 'error', authExpired: false, isReady: false },
+      connectorState: 'error'
+    })
+
+    // 5. recovery -> ready + online + connectorState='ready'
+    bridge.authStatus.mockResolvedValueOnce({
+      accountId: 'acct_gw',
+      signedIn: true,
+      handle: 'synth@example.com',
+      displayName: 'Synth User',
+      sessionCookieNames: ['SAPISID', '__Secure-1PSID', 'OSID'],
+      diagnosticCode: 'OK',
+      gatewayState: 'ready',
+      connectorState: 'ready',
+      httpStatus: 200
+    })
+    expect(await adapter.connect('acct_gw')).toBe('online')
+    expect(mapLast()).toMatchObject({
+      local: { gatewayState: 'ready', isReady: true, authExpired: false },
+      connectorState: 'ready'
+    })
   })
 })

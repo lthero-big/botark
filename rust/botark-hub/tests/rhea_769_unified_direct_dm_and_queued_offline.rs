@@ -312,19 +312,28 @@ fn test_rhea_767_vectors_schema_and_orthogonal_capability_matrix() {
             "catalog_only_manual_bridge"
         );
     }
-    // Auto-collab policy remains conservatively locked to gemini-web only
-    assert!(supports_local_auto_collab_relay("gemini-web"));
-    assert!(!supports_local_auto_collab_relay("grok"));
-    assert!(!supports_local_auto_collab_relay("meta-muse"));
-    assert!(!supports_local_auto_collab_relay("dot"));
-    assert_eq!(
-        resolve_execution_capability("grok", Some("desktop_local_node"), false),
-        "catalog_only_manual_bridge"
-    );
-    assert_eq!(
-        resolve_execution_capability("meta-muse", Some("desktop_local_node"), false),
-        "catalog_only_manual_bridge"
-    );
+    // Auto-collab policy allows verified isolated-session local providers (`gemini-web`, `grok`, `meta-muse`)
+    // while strictly blocking `dot` (Calpico) and other unverified local providers (`RHEA-789`).
+    for p in ["gemini-web", "grok", "meta-muse"] {
+        assert!(
+            supports_local_auto_collab_relay(p),
+            "{p} must support verified isolated auto-collab"
+        );
+        assert_eq!(
+            resolve_execution_capability(p, Some("desktop_local_node"), false),
+            "remote_isolated_relay"
+        );
+    }
+    for p in ["dot", "hark", "antigravity", "cue", "today", "orca", "ds-bot"] {
+        assert!(
+            !supports_local_auto_collab_relay(p),
+            "{p} must NOT support blanket auto-collab"
+        );
+        assert_eq!(
+            resolve_execution_capability(p, Some("desktop_local_node"), false),
+            "catalog_only_manual_bridge"
+        );
+    }
 }
 
 #[tokio::test]
@@ -396,7 +405,8 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     .await;
     let api = format!("{}/api/hub/v1", base);
 
-    // Register grok, meta-muse, gemini-web, and dot (Calpico) on Mac node as owner_only
+    // Register grok (direct-DM-only opt-out: acceptsDelegation=false), meta-muse (direct-DM-only: acceptsDelegation=false),
+    // gemini-web (auto-collab enabled), dot (Calpico, catalog-only), and hark (unverified local, catalog-only) on Mac node as owner_only
     let bots_batch = vec![
         json!({
             "providerId": "grok",
@@ -406,7 +416,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
             "executionNodeId": node_id,
             "visibilityScope": "owner_only",
             "connectorState": "ready",
-            "acceptsDelegation": true
+            "acceptsDelegation": false
         }),
         json!({
             "providerId": "meta-muse",
@@ -416,7 +426,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
             "executionNodeId": node_id,
             "visibilityScope": "owner_only",
             "connectorState": "ready",
-            "acceptsDelegation": true
+            "acceptsDelegation": false
         }),
         json!({
             "providerId": "gemini-web",
@@ -436,6 +446,16 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
             "visibilityScope": "owner_only",
             "connectorState": "ready"
         }),
+        json!({
+            "providerId": "hark",
+            "botId": "local-hark-1",
+            "displayName": "Synth Hark Local",
+            "locality": "desktop_local_node",
+            "executionNodeId": node_id,
+            "visibilityScope": "owner_only",
+            "connectorState": "ready",
+            "acceptsDelegation": true
+        }),
     ];
     let (st, reg_resp) = post_json(
         &client,
@@ -450,28 +470,28 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     let muse_rk = format!("{}::meta-muse::acct_r769_owner::local-muse-1", hub_id);
     let gw_rk = format!("{}::gemini-web::acct_r769_owner::local-gw-1", hub_id);
     let dot_rk = format!("{}::dot::acct_r769_owner::local-dot-1", hub_id);
+    let hark_rk = format!("{}::hark::acct_r769_owner::local-hark-1", hub_id);
 
     // Verify orthogonal capability fields on directory items:
-    // grok & meta-muse have directDmCapability=remote_isolated_relay,
-    // BUT executionCapability=catalog_only_manual_bridge AND acceptsDelegation=false!
+    // grok & meta-muse have directDmCapability=remote_isolated_relay and acceptsDelegation=false
+    // (explicit direct-DM-only opt-out); dot & hark stay catalog_only_manual_bridge + acceptsDelegation=false!
     let registered_bots = reg_resp["bots"].as_array().unwrap();
     for rk in [&grok_rk, &muse_rk] {
         let b = registered_bots.iter().find(|x| x["routeKey"] == *rk).unwrap();
         assert_eq!(b["directDmCapability"], "remote_isolated_relay");
+        assert_eq!(b["executionCapability"], "remote_isolated_relay");
+        assert_eq!(b["acceptsDelegation"], false);
+    }
+    for rk in [&dot_rk, &hark_rk] {
+        let b = registered_bots.iter().find(|x| x["routeKey"] == *rk).unwrap();
+        assert_eq!(b["directDmCapability"], "catalog_only_manual_bridge");
         assert_eq!(b["executionCapability"], "catalog_only_manual_bridge");
         assert_eq!(b["acceptsDelegation"], false);
     }
-    let dot_bot = registered_bots
-        .iter()
-        .find(|x| x["routeKey"] == dot_rk)
-        .unwrap();
-    assert_eq!(dot_bot["directDmCapability"], "catalog_only_manual_bridge");
-    assert_eq!(dot_bot["executionCapability"], "catalog_only_manual_bridge");
-    assert_eq!(dot_bot["acceptsDelegation"], false);
 
-    // Node reports online with directDmBotKeys containing grok, muse, gw, AND spoofed dot;
-    // exposedBotKeys containing gw AND spoofed grok.
-    // Server must strip dot from directDmBotKeys and strip grok from exposedBotKeys!
+    // Node reports online with directDmBotKeys containing grok, muse, gw, AND spoofed dot/hark;
+    // exposedBotKeys containing gw AND spoofed hark.
+    // Server must strip dot/hark from directDmBotKeys and strip hark from exposedBotKeys!
     let (st, node_resp) = post_json(
         &client,
         &format!("{}/nodes/status", api),
@@ -481,9 +501,9 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
             "displayName": "Synth Mac Primary",
             "platform": "mac",
             "status": "online",
-            "exposedBotKeys": [gw_rk, grok_rk],
-            "directDmBotKeys": [grok_rk, muse_rk, gw_rk, dot_rk],
-            "catalogBotKeys": [grok_rk, muse_rk, gw_rk, dot_rk]
+            "exposedBotKeys": [gw_rk, hark_rk],
+            "directDmBotKeys": [grok_rk, muse_rk, gw_rk, dot_rk, hark_rk],
+            "catalogBotKeys": [grok_rk, muse_rk, gw_rk, dot_rk, hark_rk]
         }),
     )
     .await;
@@ -493,8 +513,9 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     let dm_keys = node_resp["node"]["directDmBotKeys"].as_array().unwrap();
     assert_eq!(dm_keys.len(), 3);
     assert!(!dm_keys.contains(&json!(dot_rk)));
+    assert!(!dm_keys.contains(&json!(hark_rk)));
 
-    // Verify orthogonal availability API
+    // Verify orthogonal availability API: grok has directDmAvailable=true, autoCollabAvailable=false!
     let (_, av_resp) = get_json(
         &client,
         &format!("{}/directory/bots/availability", api),
@@ -688,7 +709,8 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     );
     assert!(dot_msg.get("relayJobs").is_none());
 
-    // 6. Autonomous delegation MUST NOT piggyback on grok / meta-muse Direct DM capability!
+    // 6. Autonomous delegation MUST NOT piggyback on grok / meta-muse Direct DM capability
+    // when acceptsDelegation=false, AND unverified local providers (hark / dot) stay strictly blocked!
     let (st, del_grok) = post_json(
         &client,
         &format!("{}/delegations", api),
@@ -701,12 +723,12 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
                 "accountId": "acct_r769_owner",
                 "botId": "local-grok-1"
             },
-            "instruction": "Automation must NOT borrow direct_dm"
+            "instruction": "Automation must NOT borrow direct_dm when acceptsDelegation=false"
         }),
     )
     .await;
     assert_eq!(st, 403, "{del_grok}");
-    assert_eq!(del_grok["code"], "CAPABILITY_RESTRICTED_MANUAL_BRIDGE");
+    assert_eq!(del_grok["code"], "DELEGATION_DENIED");
 
     let (st, del_muse) = post_json(
         &client,
@@ -720,12 +742,31 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
                 "accountId": "acct_r769_owner",
                 "botId": "local-muse-1"
             },
-            "instruction": "Automation must NOT borrow direct_dm for muse"
+            "instruction": "Automation must NOT borrow direct_dm for muse when acceptsDelegation=false"
         }),
     )
     .await;
     assert_eq!(st, 403, "{del_muse}");
-    assert_eq!(del_muse["code"], "CAPABILITY_RESTRICTED_MANUAL_BRIDGE");
+    assert_eq!(del_muse["code"], "DELEGATION_DENIED");
+
+    let (st, del_hark) = post_json(
+        &client,
+        &format!("{}/delegations", api),
+        &tok_web,
+        json!({
+            "sourceConversationId": conv_id,
+            "targetRoute": {
+                "hubId": hub_id,
+                "providerId": "hark",
+                "accountId": "acct_r769_owner",
+                "botId": "local-hark-1"
+            },
+            "instruction": "Unverified local provider stays manual bridge"
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "{del_hark}");
+    assert_eq!(del_hark["code"], "CAPABILITY_RESTRICTED_MANUAL_BRIDGE");
 
     handle.abort();
 }

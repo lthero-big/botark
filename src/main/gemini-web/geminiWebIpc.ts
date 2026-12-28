@@ -87,14 +87,24 @@ async function getAuthStatus(accountId: string): Promise<GeminiWebAuthStatus> {
       planDisplayName: probe.profile.planDisplayName,
       gemId: prefs.gemId,
       gemName: prefs.gemName,
-      sessionCookieNames: cookieNames
+      sessionCookieNames: cookieNames,
+      diagnosticCode: probe.diagnosticCode,
+      gatewayState: probe.gatewayState,
+      connectorState: probe.connectorState,
+      httpStatus: probe.httpStatus
     }
   }
   return {
     accountId,
     signedIn: false,
     sessionCookieNames: cookieNames,
-    error: probe.reason === 'no-cookies' ? undefined : probe.message
+    error: probe.reason === 'no-cookies' ? undefined : probe.message,
+    probeReason: probe.reason,
+    diagnosticCode: probe.diagnosticCode,
+    gatewayState: probe.gatewayState,
+    connectorState: probe.connectorState,
+    ...(probe.httpStatus !== undefined ? { httpStatus: probe.httpStatus } : {}),
+    ...(probe.redirectKind ? { redirectKind: probe.redirectKind } : {})
   }
 }
 
