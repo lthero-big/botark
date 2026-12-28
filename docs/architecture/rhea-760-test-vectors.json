@@ -1,0 +1,347 @@
+{
+  "schemaVersion": "rhea-760-test-vectors/v1",
+  "contractId": "rhea-760-private-local-bot-sync-and-workspace-auth/v1",
+  "architectureMode": "rust_first",
+  "contractDoc": "docs/architecture/rhea-760-private-local-bot-sync-and-workspace-auth-contract.md",
+  "parentIssue": "RHEA-760",
+  "stageIssue": "RHEA-763",
+  "unblocks": [
+    "RHEA-762",
+    "RHEA-761"
+  ],
+  "reusedFoundations": [
+    "RHEA-645",
+    "RHEA-680",
+    "RHEA-689",
+    "RHEA-731",
+    "RHEA-735",
+    "RHEA-745",
+    "RHEA-750"
+  ],
+  "privacyAttestation": {
+    "syntheticOnly": true,
+    "containsRealUserData": false,
+    "containsRealSecrets": false,
+    "containsUserScreenshots": false,
+    "containsRealPrivateHistory": false
+  },
+  "canonicalRules": {
+    "nodeHeartbeatTimeoutMs": 90000,
+    "allowedConnectorStates": [
+      "ready",
+      "login_required",
+      "auth_expired",
+      "error",
+      "unknown"
+    ],
+    "allowedVisibilityScopes": [
+      "owner_only",
+      "shared_workspace"
+    ],
+    "allowedExecutionCapabilities": [
+      "cloud_direct",
+      "private_gateway",
+      "remote_isolated_relay",
+      "catalog_only_manual_bridge"
+    ],
+    "verifiedLocalRelayProviders": [
+      "gemini-web"
+    ],
+    "catalogOnlyLocalProviders": [
+      "meta-muse",
+      "grok",
+      "dot",
+      "hark",
+      "antigravity",
+      "cue",
+      "today",
+      "orca",
+      "ds-bot"
+    ],
+    "workspaceIdPrefix": "ws_",
+    "workspaceUnauthorizedErrorCode": "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
+    "maxBatchSize": 64
+  },
+  "syntheticActors": {
+    "hubId": "hub-rhea760-synth",
+    "tenantDefault": "default",
+    "tenantOther": "tenant-rhea760-other",
+    "ownerAccount": {
+      "username": "synth_r760_owner",
+      "accountId": "acct_r760_owner",
+      "accountAlias": "OwnerMacWeb",
+      "macNodeId": "node-r760-owner-mac",
+      "macNodeDisplayName": "Synth Owner MacBook Pro"
+    },
+    "peerAccount": {
+      "username": "synth_r760_peer",
+      "accountId": "acct_r760_peer",
+      "accountAlias": "PeerStudio"
+    },
+    "attackerAccount": {
+      "username": "synth_r760_attacker",
+      "accountId": "acct_r760_attacker",
+      "accountAlias": "UninvitedSameTenant"
+    },
+    "crossTenantAccount": {
+      "username": "synth_r760_other_tenant",
+      "accountId": "acct_r760_other_tenant",
+      "accountAlias": "OtherTenantAccount"
+    }
+  },
+  "positiveVectors": [
+    {
+      "id": "pos_760_01_same_account_multi_device_private_catalog_sync",
+      "description": "An isolated_account owner on Device 1 (Mac) explicitly batch-opts in 9 mixed local bots (gemini-web + meta-muse/grok/dot/hark/antigravity/cue/today/orca) with visibilityScope='owner_only' and reports node online with 0 exposedBotKeys and 9 catalogBotKeys. Device 2 (Web) of the same account sees the node online and all 9 local bots with accurate 4-layer status without joining any shared workspace.",
+      "expected": {
+        "batchHttpStatus": 201,
+        "ownerWebVisibleBotCount": 9,
+        "ownerWebNodeOnline": true,
+        "nodeExposedBotKeysCount": 0,
+        "nodeCatalogBotKeysCount": 9,
+        "geminiWebCapability": "remote_isolated_relay",
+        "catalogOnlyProvidersCapability": "catalog_only_manual_bridge",
+        "catalogOnlyAcceptsDelegation": false,
+        "catalogOnlyAvailabilityIsAvailable": false,
+        "otherAccountVisibleBotCount": 0,
+        "otherAccountVisibleNodeCount": 0
+      }
+    },
+    {
+      "id": "pos_760_02_owner_private_dm_and_personal_group_relay_ready",
+      "description": "Owner in isolated_account exposes ready gemini-web in node exposedBotKeys, and dispatches to their own owner_only gemini-web inside a personal single-account group and private DM; Local Relay claims, heartbeats, and writes back cleanly.",
+      "expected": {
+        "availabilityIsAvailable": true,
+        "dispatchDeliveryStatus": "routed_local_node",
+        "relayClaimCount": 1,
+        "completeHttpStatus": 200
+      }
+    },
+    {
+      "id": "pos_760_03_real_workspace_create_invite_accept_and_selective_share",
+      "description": "Owner creates a real workspace via POST /workspaces (server generates ws_... ID), invites peer via directed invite and via single-use invite code, peer accepts, owner shares ONLY gemini-web to shared_workspace while keeping meta-muse owner_only. Peer sees ONLY the shared bot and sees owner_only keys stripped from node status.",
+      "expected": {
+        "createHttpStatus": 201,
+        "workspaceIdStartsWith": "ws_",
+        "inviteHttpStatus": 201,
+        "acceptHttpStatus": 200,
+        "peerSeesSharedBot": true,
+        "peerSeesOwnerOnlyBot": false,
+        "peerSeesOwnerOnlyInNodeCatalogKeys": false,
+        "peerSeesOwnerOnlyInNodeExposedKeys": false
+      }
+    },
+    {
+      "id": "pos_760_04_workspace_member_revoke_and_leave_atomic_cascade",
+      "description": "Owner revokes peer membership (and in a second flow peer leaves workspace). Peer is immediately transitioned to isolated_account, active cross-account relay leases become revoked_cancelled, peer loses visibility of owner's shared bots, and peer's own owner_only bots + private DM history + local credentials remain intact.",
+      "expected": {
+        "revokeHttpStatus": 200,
+        "dmHistoryPreserved": true,
+        "credentialsIsolated": true,
+        "peerOwnerOnlyBotsPreserved": true,
+        "peerCanReenterRevokedWorkspace": false,
+        "reenterErrorCode": "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED"
+      }
+    },
+    {
+      "id": "pos_760_05_batch_opt_in_and_batch_revoke_atomic",
+      "description": "Owner registers multiple local bots via POST /directory/bots/batch and revokes them atomically via POST /directory/bots/batch-revoke, pruning both catalogBotKeys and exposedBotKeys on the node and preserving private DM history.",
+      "expected": {
+        "batchRegisterHttpStatus": 201,
+        "batchRevokeHttpStatus": 200,
+        "prunedFromCatalogKeys": true,
+        "prunedFromExposedKeys": true,
+        "dmHistoryPreserved": true
+      }
+    },
+    {
+      "id": "pos_760_06_reconnect_and_connector_state_transition_sync",
+      "description": "Local gemini-web transitions login_required -> ready -> auth_expired -> ready via PATCH/batch and node heartbeat reconnects; Web device receives real-time bot.updated / node config.changed WS frames and availability.isAvailable flips strictly in lockstep.",
+      "expected": {
+        "loginRequiredIsAvailable": false,
+        "readyAndExposedIsAvailable": true,
+        "authExpiredIsAvailable": false,
+        "recoveredReadyIsAvailable": true
+      }
+    }
+  ],
+  "negativeVectors": [
+    {
+      "id": "neg_760_01_arbitrary_workspace_id_join_rejected",
+      "description": "Uninvited same-tenant attacker attempts to join owner's real workspaceId OR a fabricated workspaceId via POST /workspace/membership, POST /accounts/policy, and PATCH /accounts/{id}/collaboration; all three endpoints fail closed with 403 WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED and write deny audit entries.",
+      "endpoints": [
+        "POST /api/hub/v1/workspace/membership",
+        "POST /api/hub/v1/accounts/policy",
+        "PATCH /api/hub/v1/accounts/{accountId}/collaboration"
+      ],
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED"
+    },
+    {
+      "id": "neg_760_02_workspace_anti_enumeration_and_invite_hijack_blocked",
+      "description": "Non-member GET /workspaces returns zero entries for owner's workspace; attacker attempting to accept a directed invite belonging to peer, replay a consumed single-use invite code, or accept a revoked/expired invite is denied fail-closed.",
+      "expectedListCountForAttacker": 0,
+      "expectedHijackStatus": 403,
+      "expectedReplayStatus": 409,
+      "expectedRevokedInviteStatus": 409
+    },
+    {
+      "id": "neg_760_03_owner_only_revoke_ws_broadcast_zero_leakage",
+      "description": "Owner in a shared_workspace with peer revokes an owner_only local bot (both single DELETE and batch-revoke). Owner's other device receives bot.revoked, while peer's live WS stream receives ZERO bot.revoked or node prunedBotRouteKey frames containing the private routeKey or displayName.",
+      "expectedPeerReceivedPrivateRevokeFrame": false,
+      "expectedPeerReceivedPrivateRouteKey": false,
+      "expectedOwnerReceivedRevokeFrame": true
+    },
+    {
+      "id": "neg_760_04_unverified_local_provider_spoof_and_dispatch_fail_closed",
+      "description": "Client attempts to register meta-muse / grok / dot / hark / antigravity / cue / today / orca / ds-bot with spoofed executionCapability='remote_isolated_relay' and acceptsDelegation=true, and puts them in node exposedBotKeys. Server forces executionCapability='catalog_only_manual_bridge', acceptsDelegation=false, strips them from exposedBotKeys, returns deliveryStatus='capability_restricted' on dispatch/mentions, and refuses Local Relay claim.",
+      "providers": [
+        "meta-muse",
+        "grok",
+        "dot",
+        "hark",
+        "antigravity",
+        "cue",
+        "today",
+        "orca",
+        "ds-bot"
+      ],
+      "expectedExecutionCapability": "catalog_only_manual_bridge",
+      "expectedAcceptsDelegation": false,
+      "expectedDispatchDeliveryStatus": "capability_restricted",
+      "expectedRelayJobsEnqueued": 0,
+      "expectedAvailabilityIsAvailable": false
+    },
+    {
+      "id": "neg_760_05_connector_not_ready_blocks_dispatch_and_claim",
+      "description": "Even for verified gemini-web on an online node, when connectorState is login_required, auth_expired, error, or unknown, availability.isAvailable is false, dispatch/mentions return deliveryStatus='connector_not_ready' with 0 relay jobs enqueued, and delegation/relay claim fail closed.",
+      "nonReadyStates": [
+        "login_required",
+        "auth_expired",
+        "error",
+        "unknown"
+      ],
+      "expectedDispatchDeliveryStatus": "connector_not_ready",
+      "expectedAvailabilityIsAvailable": false,
+      "expectedRelayJobsEnqueued": 0
+    },
+    {
+      "id": "neg_760_06_owner_only_bot_rejected_in_shared_multi_account_group",
+      "description": "Even when triggered by the bot's own owner, dispatching or mentioning an owner_only local bot (or adding it as participant) in a group conversation containing another account fails closed with 403 ISOLATED_ACCOUNT_DENIED.",
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "ISOLATED_ACCOUNT_DENIED"
+    },
+    {
+      "id": "neg_760_07_heartbeat_timeout_and_offline_degradation",
+      "description": "When node heartbeat exceeds 90_000 ms TTL or node reports offline, availability.isAvailable flips to false, onlineStatus becomes offline, and dispatch fails closed with NODE_HEARTBEAT_TIMEOUT / EXECUTION_NODE_OFFLINE (0 relay jobs enqueued).",
+      "expectedTimeoutCode": "NODE_HEARTBEAT_TIMEOUT",
+      "expectedOfflineCode": "EXECUTION_NODE_OFFLINE",
+      "expectedRelayJobsEnqueued": 0
+    },
+    {
+      "id": "neg_760_08_batch_cookie_token_partition_and_private_history_rejected",
+      "description": "Submitting cookie, storageState, electronPartition, accessToken, rawPrivateHistory, or synthetic API keys inside POST /directory/bots/batch or POST /nodes/status fails closed with 403 LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN or 403 SECRET_REJECTED and mutates zero records.",
+      "syntheticCases": [
+        {
+          "name": "batch_cookie_field",
+          "endpoint": "POST /api/hub/v1/directory/bots/batch",
+          "payload": {
+            "bots": [
+              {
+                "providerId": "gemini-web",
+                "botId": "ok-bot",
+                "displayName": "ValidBot",
+                "locality": "desktop_local_node",
+                "executionNodeId": "node-r760-owner-mac",
+                "visibilityScope": "owner_only"
+              },
+              {
+                "providerId": "meta-muse",
+                "botId": "bad-cookie",
+                "displayName": "BadCookie",
+                "locality": "desktop_local_node",
+                "executionNodeId": "node-r760-owner-mac",
+                "cookie": "SYNTH_COOKIE_R760_FORBIDDEN"
+              }
+            ]
+          },
+          "expectedStatus": 403,
+          "expectedCode": "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN"
+        },
+        {
+          "name": "batch_electron_partition_value",
+          "endpoint": "POST /api/hub/v1/directory/bots/batch",
+          "payload": {
+            "bots": [
+              {
+                "providerId": "meta-muse",
+                "botId": "bad-part",
+                "displayName": "persist:synth_r760_partition",
+                "locality": "desktop_local_node",
+                "executionNodeId": "node-r760-owner-mac"
+              }
+            ]
+          },
+          "expectedStatus": 403,
+          "expectedCode": "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN"
+        },
+        {
+          "name": "batch_private_history_field",
+          "endpoint": "POST /api/hub/v1/directory/bots/batch",
+          "payload": {
+            "bots": [
+              {
+                "providerId": "grok",
+                "botId": "bad-hist",
+                "displayName": "GrokLocal",
+                "locality": "desktop_local_node",
+                "executionNodeId": "node-r760-owner-mac",
+                "rawPrivateHistory": "SYNTH_DM_CONTENT_NEVER_UPLOAD"
+              }
+            ]
+          },
+          "expectedStatus": 403,
+          "expectedCode": "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN"
+        },
+        {
+          "name": "batch_secret_token_in_display_name",
+          "endpoint": "POST /api/hub/v1/directory/bots/batch",
+          "payload": {
+            "bots": [
+              {
+                "providerId": "dot",
+                "botId": "bad-secret",
+                "displayName": "sk-proj-SYNTHETICR760TESTSECRET1234567890",
+                "locality": "desktop_local_node",
+                "executionNodeId": "node-r760-owner-mac"
+              }
+            ]
+          },
+          "expectedStatus": 403,
+          "expectedCode": "SECRET_REJECTED"
+        }
+      ]
+    },
+    {
+      "id": "neg_760_09_cross_tenant_workspace_and_batch_revoke_isolation",
+      "description": "Cross-tenant account attempting to join/invite/revoke default-tenant workspace or batch-revoke default-tenant bots fails closed with 403/404 and zero cross-tenant side effects.",
+      "expectedWorkspaceStatus": 403,
+      "expectedWorkspaceCode": "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
+      "expectedBatchRevokeStatus": 404
+    },
+    {
+      "id": "neg_760_10_legacy_stale_policy_collab_and_shared_register_blocked",
+      "description": "Upgraded snapshot with stale pre-RHEA-763 account_policies pointing two accounts at an unregistered workspaceId without active membership in shared_workspaces fails closed with 403 WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED across friends/autonomous-dm, collab/threads, POST/PATCH /directory/bots, and POST /directory/bots/batch.",
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED"
+    },
+    {
+      "id": "neg_760_11_cross_workspace_zero_silent_reshare_and_direct_switch_cascade",
+      "description": "When an owner leaves ws_1 or directly switches from ws_2 to ws_3, previously shared bots are automatically narrowed to visibilityScope='owner_only' (workspaceId=null) while preserving owner cross-device visibility and private DM history; peers in the new workspace have zero visibility until fresh opt-in, and direct workspace switching immediately revokes stale grants/delegations and closes former-workspace group WS streams.",
+      "expectedNarrowedVisibilityScope": "owner_only",
+      "expectedNewWorkspacePeerVisibleBeforeReoptIn": false,
+      "expectedDirectSwitchClosedStreamsAtLeast": 1,
+      "expectedDirectSwitchWsRevokeReason": "workspace_changed"
+    }
+  ]
+}

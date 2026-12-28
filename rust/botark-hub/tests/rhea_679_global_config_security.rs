@@ -959,20 +959,41 @@ async fn neg_rs_05_isolation_policy_immediately_kicks_cross_account_group_ws_and
         "P1-1: cross-account group must default fail-closed without explicit shared_workspace"
     );
 
-    // Enable shared_workspace for both A and B
-    for (tok, acc) in [(&tok_a, "acct_wa"), (&tok_b, "acct_wb")] {
-        let p = with_replay(client.post(format!("{}/api/hub/v1/accounts/policy", base)))
-            .bearer_auth(tok)
-            .json(&json!({
-                "accountId": acc,
-                "workspaceMode": "shared_workspace",
-                "workspaceId": "ws_shared_1"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(p.status(), StatusCode::OK);
-    }
+    // Enable shared_workspace for both A and B via real create + invite + accept flow
+    let create_ws = with_replay(client.post(format!("{}/api/hub/v1/workspaces", base)))
+        .bearer_auth(&tok_a)
+        .json(&json!({ "name": "Shared WS 1", "activate": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_ws.status(), StatusCode::CREATED);
+    let ws_id = create_ws.json::<Value>().await.unwrap()["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inv_resp = with_replay(client.post(format!(
+        "{}/api/hub/v1/workspaces/{}/invites",
+        base, ws_id
+    )))
+    .bearer_auth(&tok_a)
+    .json(&json!({ "singleUseCode": true }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(inv_resp.status(), StatusCode::CREATED);
+    let inv_body = inv_resp.json::<Value>().await.unwrap();
+    let inv_id = inv_body["invite"]["inviteId"].as_str().unwrap();
+    let inv_code = inv_body["inviteCode"].as_str().unwrap();
+    let acc_resp = with_replay(client.post(format!(
+        "{}/api/hub/v1/workspaces/invites/{}/accept",
+        base, inv_id
+    )))
+    .bearer_auth(&tok_b)
+    .json(&json!({ "inviteCode": inv_code, "activate": true }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(acc_resp.status(), StatusCode::OK);
 
     // Now B subscribes to the shared group via WS
     let (mut ws_b, _) = open_ws_with_ticket(&client, &base, &ws_base, &tok_b).await;

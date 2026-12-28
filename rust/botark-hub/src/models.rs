@@ -1564,6 +1564,10 @@ pub struct HubBotDirectoryItem {
     pub node_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_capability: Option<String>,
     pub online_status: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -1639,6 +1643,8 @@ pub struct HubExecutionNodeStatus {
     pub status: String,
     #[serde(default)]
     pub exposed_bot_keys: Vec<String>,
+    #[serde(default)]
+    pub catalog_bot_keys: Vec<String>,
     pub last_heartbeat_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offline_reason: Option<String>,
@@ -2935,6 +2941,83 @@ pub struct PersistedCollabRunInternal {
     pub prompt_for_friend: Option<String>,
 }
 
+/// Real server-authoritative shared workspace membership record (`RHEA-760` / `RHEA-763`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubWorkspaceMemberRecord {
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// `"owner"` | `"admin"` | `"member"`
+    pub role: String,
+    /// `"active"` | `"revoked"` | `"left"`
+    pub status: String,
+    pub joined_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invited_by_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_at_ms: Option<i64>,
+}
+
+/// Persisted server-authoritative shared workspace (`RHEA-760` / `RHEA-763`).
+/// Workspace IDs are server-generated (`ws_<24 hex>`); clients may never join an arbitrary ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubWorkspaceRecord {
+    pub workspace_id: String,
+    pub tenant_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub owner_account_id: String,
+    pub created_by_actor_id: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub members: Vec<HubWorkspaceMemberRecord>,
+}
+
+/// Persisted shared workspace invite (`RHEA-760` / `RHEA-763`).
+/// Single-use invite codes are persisted strictly as SHA-256 hashes (`invite_code_sha256`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubWorkspaceInviteRecord {
+    pub invite_id: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub tenant_id: String,
+    pub inviter_account_id: String,
+    pub inviter_actor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inviter_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_username: Option<String>,
+    /// `"member"` | `"admin"`
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_code_sha256: Option<String>,
+    /// `"pending"` | `"accepted"` | `"declined"` | `"revoked"` | `"expired"`
+    pub status: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_by_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responded_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by_account_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventLogSnapshot {
@@ -2973,6 +3056,10 @@ pub struct EventLogSnapshot {
     pub delegations: Vec<HubDelegationRecord>,
     #[serde(default)]
     pub workspace_grants: Vec<WorkspaceContactGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_workspaces: Vec<HubWorkspaceRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_invites: Vec<HubWorkspaceInviteRecord>,
     #[serde(default)]
     pub delegation_guard_state: PersistedDelegationGuardState,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -3023,6 +3110,8 @@ impl Default for EventLogSnapshot {
             execution_nodes: Vec::new(),
             delegations: Vec::new(),
             workspace_grants: Vec::new(),
+            shared_workspaces: Vec::new(),
+            workspace_invites: Vec::new(),
             delegation_guard_state: PersistedDelegationGuardState::default(),
             bot_cursors: HashMap::new(),
             room_memories: HashMap::new(),

@@ -68,9 +68,19 @@ async fn s2_to_s10_pull_only_relay() {
     let (tok, _) = login_device(&c, &base, "alice", "AlicePass123!", "Node").await;
     let (other, _) = login_device(&c, &base, "alice", "AlicePass123!", "Other").await;
     let api = format!("{base}/api/hub/v1");
-    let target = &s2["expectedLease"]["targetRoute"];
+    let mut target_val = s2["expectedLease"]["targetRoute"].clone();
+    // RHEA-760: `gemini-web` is the verified isolated local relay provider (`meta-muse` is catalog_only_manual_bridge)
+    target_val["providerId"] = json!("gemini-web");
+    let target = &target_val;
     let caller = &s2["expectedLease"]["callerRoute"];
-    let keys = &s2["nodeRegistration"]["exposedBotKeys"];
+    let keys_val = json!([format!(
+        "{}::{}::{}::{}",
+        target["hubId"].as_str().unwrap(),
+        target["providerId"].as_str().unwrap(),
+        target["accountId"].as_str().unwrap(),
+        target["botId"].as_str().unwrap()
+    )]);
+    let keys = &keys_val;
     let jobs = format!("{api}/nodes/test-node/collab-jobs");
     let claim = json!({"waitMs":2500,"exposedBotKeys":keys});
     for route in [caller, target] {
@@ -335,11 +345,21 @@ async fn s2_to_s10_pull_only_relay() {
                 true
             );
             assert_eq!(post_json(&c, &done, &tok, result.clone()).await.0, 409);
-            let outcome = if turn == 5 {
-                "remote_interrupted"
-            } else {
-                "local_wait_aborted"
-            };
+            if turn == 5 {
+                // gemini-web has no remote cancel RPC: spoofing `remote_interrupted` must fail closed 400
+                assert_eq!(
+                    post_json(
+                        &c,
+                        &done,
+                        &tok,
+                        json!({"outcome":"cancelled","cancellationOutcome":"remote_interrupted"})
+                    )
+                    .await
+                    .0,
+                    400
+                );
+            }
+            let outcome = "local_wait_aborted";
             assert_eq!(
                 post_json(
                     &c,

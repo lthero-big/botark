@@ -412,27 +412,58 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
     let tok_member = login(&client, &base, "member", "Mem#Pass123").await;
     let tok_iso = login(&client, &base, "isolated", "Iso#Pass123").await;
 
-    // Distinct account owners explicitly opt in to the same group workspace.
-    for (token, alias) in [(&tok_main, "OwnerMain"), (&tok_member, "Member")] {
-        let mut pol = client
-            .post(format!("{}/api/hub/v1/accounts/policy", base))
-            .bearer_auth(token);
-        for (k, v) in replay_headers() {
-            pol = pol.header(k, v);
-        }
-        assert_eq!(
-            pol.json(&json!({
-                "workspaceMode": "shared_workspace",
-                "workspaceId": "ws-rhea675",
-                "accountAlias": alias
-            }))
+    // Distinct account owners explicitly create + invite/accept into the same real workspace.
+    let mut create_ws = client
+        .post(format!("{}/api/hub/v1/workspaces", base))
+        .bearer_auth(&tok_main);
+    for (k, v) in replay_headers() {
+        create_ws = create_ws.header(k, v);
+    }
+    let ws_resp = create_ws
+        .json(&json!({ "name": "RHEA-675 Workspace", "activate": true, "accountAlias": "OwnerMain" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_resp.status(), 201);
+    let ws_id = ws_resp.json::<Value>().await.unwrap()["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut inv_req = client
+        .post(format!("{}/api/hub/v1/workspaces/{}/invites", base, ws_id))
+        .bearer_auth(&tok_main);
+    for (k, v) in replay_headers() {
+        inv_req = inv_req.header(k, v);
+    }
+    let inv_resp = inv_req
+        .json(&json!({ "singleUseCode": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inv_resp.status(), 201);
+    let inv_body = inv_resp.json::<Value>().await.unwrap();
+    let inv_id = inv_body["invite"]["inviteId"].as_str().unwrap();
+    let inv_code = inv_body["inviteCode"].as_str().unwrap();
+
+    let mut acc_req = client
+        .post(format!(
+            "{}/api/hub/v1/workspaces/invites/{}/accept",
+            base, inv_id
+        ))
+        .bearer_auth(&tok_member);
+    for (k, v) in replay_headers() {
+        acc_req = acc_req.header(k, v);
+    }
+    assert_eq!(
+        acc_req
+            .json(&json!({ "inviteCode": inv_code, "activate": true, "accountAlias": "Member" }))
             .send()
             .await
             .unwrap()
             .status(),
-            200
-        );
-    }
+        200
+    );
     // Enroll Gemini Alpha & Gemini Beta in acct_main + IsoSecret in acct_iso
     let enroll = |tok: &str, bot_id: &str, alias: &str, base_url: &str, sys: &str| {
         let client = client.clone();

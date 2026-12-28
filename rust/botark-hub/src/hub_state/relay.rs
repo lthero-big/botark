@@ -59,14 +59,24 @@ impl HubEngine {
         route: &BotRouteTuple,
         node: Option<&str>,
     ) -> bool {
+        if !crate::availability::is_verified_local_relay_provider(&route.provider_id) {
+            return false;
+        }
         let inner = self.inner.read().unwrap();
         let key = route.route_key();
-        let pinned = inner
+        let bot_opt = inner
             .event_log
             .bots
             .iter()
-            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == key)
-            .and_then(|b| b.execution_node_id.as_deref());
+            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == key);
+        if let Some(b) = bot_opt {
+            if !b.enabled
+                || crate::availability::effective_connector_state_for_bot(b) != "ready"
+            {
+                return false;
+            }
+        }
+        let pinned = bot_opt.and_then(|b| b.execution_node_id.as_deref());
         inner.event_log.execution_nodes.iter().any(|n| {
             n.tenant_id == ctx.tenant_id
                 && n.account_id == route.account_id
@@ -130,14 +140,24 @@ impl HubEngine {
         route: &BotRouteTuple,
         attachments: &[CollabMediaRefSummary],
     ) -> HubResult<bool> {
+        if !crate::availability::is_verified_local_relay_provider(&route.provider_id) {
+            return Ok(false);
+        }
         let inner = self.inner.read().unwrap();
         let key = route.route_key();
-        let pinned = inner
+        let bot_opt = inner
             .event_log
             .bots
             .iter()
-            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == key)
-            .and_then(|b| b.execution_node_id.as_deref());
+            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == key);
+        if let Some(b) = bot_opt {
+            if !b.enabled
+                || crate::availability::effective_connector_state_for_bot(b) != "ready"
+            {
+                return Ok(false);
+            }
+        }
+        let pinned = bot_opt.and_then(|b| b.execution_node_id.as_deref());
         let now = now_ms();
         let online_nodes: Vec<&HubExecutionNodeStatus> = inner
             .event_log
@@ -1390,7 +1410,31 @@ impl HubEngine {
         }
         assert_no_secrets(clean_prompt, None)?;
         crate::availability::require_isolation(&bot.provider_id)?;
-        Self::authorize_bot_target_locked(inner, ctx, bot)?;
+        crate::availability::require_remote_relay_capability(&bot.provider_id, Some(&bot.locality))?;
+        let conn_state = crate::availability::effective_connector_state_for_bot(bot);
+        if conn_state != "ready" {
+            let code = if conn_state == "auth_expired" {
+                "PROVIDER_AUTH_EXPIRED"
+            } else {
+                "CONNECTOR_NOT_READY"
+            };
+            return Err(HubError::new(
+                code,
+                format!("Local connector is not ready (connectorState={})", conn_state),
+                StatusCode::CONFLICT,
+            ));
+        }
+        if let Some(conv) = inner
+            .event_log
+            .conversations
+            .iter()
+            .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+            .cloned()
+        {
+            Self::authorize_bot_target_in_conversation_locked(inner, ctx, &conv, bot)?;
+        } else {
+            Self::authorize_bot_target_locked(inner, ctx, bot)?;
+        }
 
         let node = Self::find_matching_node_for_bot_locked(inner, &ctx.tenant_id, bot)
             .filter(|n| {
@@ -1618,8 +1662,24 @@ impl HubEngine {
         else {
             return Err("COLLAB_PERMISSION_REVOKED");
         };
-        if !bot.enabled || crate::availability::no_isolated_session(&bot.provider_id) {
+        if !bot.enabled
+            || crate::availability::no_isolated_session(&bot.provider_id)
+            || !crate::availability::is_verified_local_relay_provider(&bot.provider_id)
+            || crate::availability::effective_connector_state_for_bot(bot) != "ready"
+        {
             return Err("COLLAB_PERMISSION_REVOKED");
+        }
+        if bot.visibility_scope.as_deref() == Some("owner_only") {
+            if let Some(conv) = inner.event_log.conversations.iter().find(|c| {
+                c.tenant_id == job.tenant_id && c.conversation_id == job.conversation_id
+            }) {
+                if Self::conversation_has_other_account_participants_locked(
+                    conv,
+                    &bot.route.account_id,
+                ) {
+                    return Err("COLLAB_PERMISSION_REVOKED");
+                }
+            }
         }
         if job.source_account_id != job.target_route.account_id {
             if bot.visibility_scope.as_deref() == Some("owner_only") {

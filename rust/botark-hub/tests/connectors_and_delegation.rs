@@ -386,7 +386,34 @@ async fn cloud_connectors_vault_controlled_delegation_and_parallel_friends_flow(
         .contains("Rust Loopback Gemini Verified"));
     assert!(del_res["replyMessageId"].as_str().is_some());
 
-    // 7. Honest 503 EXECUTION_NODE_OFFLINE for offline T4 meta-muse
+    // 7a. Honest 403 CAPABILITY_RESTRICTED_MANUAL_BRIDGE for unverified local T4 meta-muse
+    let mut muse_req = client
+        .post(format!("{}/api/hub/v1/delegations", base))
+        .bearer_auth(&tok_main);
+    for (k, v) in replay_headers() {
+        muse_req = muse_req.header(k, v);
+    }
+    let muse_resp = muse_req
+        .json(&json!({
+            "sourceConversationId": "conv_lab_welcome_dm",
+            "targetRoute": {
+                "hubId": hub_id,
+                "providerId": "meta-muse",
+                "accountId": "acct_lab_partner",
+                "botId": "synth-muse-offline"
+            },
+            "instruction": "Catalog-only local provider must fail closed"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(muse_resp.status(), 403);
+    assert_eq!(
+        muse_resp.json::<Value>().await.unwrap()["code"],
+        "CAPABILITY_RESTRICTED_MANUAL_BRIDGE"
+    );
+
+    // 7b. Honest 503 EXECUTION_NODE_OFFLINE for offline verified T4 gemini-web
     let mut off_req = client
         .post(format!("{}/api/hub/v1/delegations", base))
         .bearer_auth(&tok_main);
@@ -398,9 +425,9 @@ async fn cloud_connectors_vault_controlled_delegation_and_parallel_friends_flow(
             "sourceConversationId": "conv_lab_welcome_dm",
             "targetRoute": {
                 "hubId": hub_id,
-                "providerId": "meta-muse",
+                "providerId": "gemini-web",
                 "accountId": "acct_lab_partner",
-                "botId": "synth-muse-offline"
+                "botId": "synth-gemini-web-offline"
             },
             "instruction": "Run on offline node"
         }))
@@ -410,7 +437,7 @@ async fn cloud_connectors_vault_controlled_delegation_and_parallel_friends_flow(
     assert_eq!(off_resp.status(), 503);
     assert_eq!(off_resp.json::<Value>().await.unwrap()["code"], "EXECUTION_NODE_OFFLINE");
 
-    // 8. Autonomous parallel delegation: Partner live Gemini + Offline Muse + Isolated Bot -> partial_success
+    // 8. Autonomous parallel delegation: Partner live Gemini + Offline Gemini-Web + Isolated Bot -> partial_success
     let mut par_req = client
         .post(format!("{}/api/hub/v1/friends/delegate-parallel", base))
         .bearer_auth(&tok_main);
@@ -441,9 +468,9 @@ async fn cloud_connectors_vault_controlled_delegation_and_parallel_friends_flow(
                     "taskId": "t_offline",
                     "targetRoute": {
                         "hubId": hub_id,
-                        "providerId": "meta-muse",
+                        "providerId": "gemini-web",
                         "accountId": "acct_lab_partner",
-                        "botId": "synth-muse-offline"
+                        "botId": "synth-gemini-web-offline"
                     }
                 },
                 {
