@@ -12,7 +12,7 @@ import {
   setBotSettingsBaseline,
   type BotSettingsBaseline
 } from '@/lib/botSettingsBaseline'
-import { useBotStore } from '@/store/botStore'
+import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import type { Bot } from '@/types'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
@@ -83,6 +83,15 @@ interface FieldComparison {
   readonly hub?: string
 }
 
+/**
+ * A value received from a Hub was not edited here, so it never replaces what a Hub has. This matters
+ * when one Mac uses several Hubs or accounts: each keeps its own value.
+ */
+function keepReceived(decision: SyncDecision, received: boolean | undefined, hub: string | undefined): SyncDecision {
+  if (!received || (decision !== 'push' && decision !== 'conflict')) return decision
+  return hub === undefined ? 'none' : 'adopt'
+}
+
 export function compareBotSettings(
   bot: Bot,
   hubBot: HubBotDirectoryItem,
@@ -93,6 +102,7 @@ export function compareBotSettings(
   let nameDecision = decideSync(localName, baseline?.name, hubName)
   // A name the platform supplied is not a user edit, so a changed Hub name wins.
   if (nameDecision === 'conflict' && baseline?.name !== undefined && !bot.nameLocked) nameDecision = 'adopt'
+  nameDecision = keepReceived(nameDecision, bot.nameFromHub, hubName)
 
   const localCharacter = localBotCharacter(bot)
   const hubCharacter = hubBotCharacter(hubBot, bot.id)
@@ -102,7 +112,8 @@ export function compareBotSettings(
     name: { decision: nameDecision, local: localName, hub: hubName },
     avatar: {
       // Wait for the first roster refresh rather than replace a choice made before the upgrade.
-      decision: hubCharacter === null || isAvatarOwnerUnknown(bot) ? 'none' : decideSync(localAvatar, baseline?.avatar, hubAvatar),
+      decision: hubCharacter === null || isAvatarOwnerUnknown(bot) ? 'none'
+        : keepReceived(decideSync(localAvatar, baseline?.avatar, hubAvatar), bot.avatarFromHub, hubAvatar),
       local: localAvatar,
       hub: hubAvatar
     }
@@ -154,12 +165,16 @@ export function isActiveHubScope(scopeKey: string): boolean {
 }
 
 function adoptName(bot: Bot, name: string) {
-  useBotStore.getState().renameBot(bot.id, name)
+  useBotStore.getState().renameBot(bot.id, name, { fromHub: true })
+  // Saved before the agreed value: after a crash in between, the old value would look like a local edit.
+  flushWorkspacePersistence()
 }
 
 function adoptAvatar(bot: Bot, avatar: string) {
   // Leaves an uploaded picture in place; only the built-in character changes.
-  useBotStore.getState().setBotCharacter(bot.id, decodeCharacter(avatar))
+  useBotStore.getState().setBotCharacter(bot.id, decodeCharacter(avatar), { fromHub: true })
+  // Saved before the agreed value: after a crash in between, the old value would look like a local edit.
+  flushWorkspacePersistence()
 }
 
 /** A DM titled exactly like the old name follows the rename; any other custom title stays. */

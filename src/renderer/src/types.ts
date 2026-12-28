@@ -42,6 +42,10 @@ export interface Bot {
   name: string
   /** True once the user renamed this bot; platform roster sync must not rename it back. */
   nameLocked?: boolean
+  /** True while the name is one received from a Hub rather than typed here; such a name never overwrites a Hub's. */
+  nameFromHub?: boolean
+  /** Same as `nameFromHub`, for the built-in avatar. */
+  avatarFromHub?: boolean
   emoji: string
   /** Optional photo (data URL); replaces the animated bot character. */
   avatar?: string

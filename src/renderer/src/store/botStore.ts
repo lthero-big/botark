@@ -287,9 +287,9 @@ export interface BotHubState {
   /** Create a bot (and any new accounts/group), select it, and connect its accounts. */
   addBot: (input: NewBotInput) => string
   addAccountsToBot: (botId: string, drafts: AccountDraft[]) => void
-  renameBot: (botId: string, name: string, opts?: { lock?: boolean }) => void
+  renameBot: (botId: string, name: string, opts?: { lock?: boolean; fromHub?: boolean }) => void
   setBotAvatar: (botId: string, avatar: string | undefined) => void
-  setBotCharacter: (botId: string, character: { shape?: string; color?: string }) => void
+  setBotCharacter: (botId: string, character: { shape?: string; color?: string }, opts?: { fromHub?: boolean }) => void
   /** Delete a bot; accounts no other bot uses are signed out and dropped. */
   removeBot: (botId: string) => Promise<void>
 
@@ -1870,17 +1870,28 @@ export const useBotStore = create<BotHubState>()(
 
     renameBot: (botId, name, opts) => {
       const trimmed = name.trim()
-      if (trimmed) patchBot(botId, () => ({ name: trimmed, nameLocked: opts?.lock ?? true }))
+      if (trimmed) patchBot(botId, (b) => ({
+        name: trimmed,
+        nameLocked: opts?.lock ?? true,
+        // Confirming the same name in an editor is not a rename.
+        nameFromHub: opts?.fromHub ?? (trimmed === b.name ? b.nameFromHub : undefined)
+      }))
     },
 
     setBotAvatar: (botId, avatar) => patchBot(botId, () => ({ avatar })),
 
-    setBotCharacter: (botId, character) =>
-      patchBot(botId, (b) => ({
-        avatarShape: character.shape ?? b.avatarShape,
-        avatarColor: character.color ?? b.avatarColor,
-        avatarLocked: true
-      })),
+    setBotCharacter: (botId, character, opts) =>
+      patchBot(botId, (b) => {
+        const avatarShape = character.shape ?? b.avatarShape
+        const avatarColor = character.color ?? b.avatarColor
+        const unchanged = avatarShape === b.avatarShape && avatarColor === b.avatarColor
+        return {
+          avatarShape,
+          avatarColor,
+          avatarLocked: true,
+          avatarFromHub: opts?.fromHub ?? (unchanged ? b.avatarFromHub : undefined)
+        }
+      }),
 
     removeBot: async (botId) => {
       const state = get()
