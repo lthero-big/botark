@@ -5,9 +5,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.qybaihe.botark.BuildConfig
 import com.qybaihe.botark.service.*
@@ -30,7 +32,7 @@ internal object HubDirectory {
     @Synchronized fun load(vault: SecureVault): List<HubClient> {
         for (key in vault.prefs.all.keys.filter { it.startsWith("hub:") }) {
             clients.getOrPut(key) {
-                val state = Json.decodeFromString<HubState>(vault.prefs.getString(key, null)!!)
+                val state = sanitizeHubState(Json.decodeFromString<HubState>(vault.prefs.getString(key, null)!!))
                 require("hub:" + state.profile.key == key)
                 val fresh = if (System.currentTimeMillis() - state.cachedAt in 0..86_400_000) state
                     else state.copy(history = emptyMap(), previews = JsonArray(emptyList()))
@@ -133,41 +135,52 @@ internal fun HubPanel(
         notice = ""
     }
     var pending by remember { mutableStateOf<MessageLink?>(null) }
-    var reader by remember { mutableStateOf<Pair<HubClient,MessageLink>?>(null) }
+    var pendingSelection by remember { mutableStateOf<MessageTextQuoteSelector?>(null) }
+    var reader by remember { mutableStateOf<Triple<HubClient, MessageLink, MessageTextQuoteSelector?>?>(null) }
     var linkError by remember { mutableStateOf(false) }
     LaunchedEffect(loaded,messageEvent) {
         if (loaded && messageEvent != null) {
             expanded = true
             reader = null
             pending = MessageLink.parse(messageEvent.second)
+            pendingSelection = null
             linkError = pending == null
             consumeMessage()
         }
     }
-    fun openLink(client: HubClient, link: MessageLink, chosen: Boolean = false) {
+    fun openLink(
+        client: HubClient,
+        link: MessageLink,
+        chosen: Boolean = false,
+        selection: MessageTextQuoteSelector? = null
+    ) {
         val ambiguous = link.origin != null && clients.count { link.matches(it.state) } > 1
         if (!link.matches(client.state) || (ambiguous && !chosen)) {
             pending = link
+            pendingSelection = selection
             return
         }
         pending = null
+        pendingSelection = null
         linkError = false
-        reader = client to link
+        reader = Triple(client, link, selection)
     }
     val candidates = clients.filter { pending?.matches(it.state) == true }
     LaunchedEffect(pending,candidates,revision,busy) {
         val link = pending ?: return@LaunchedEffect
         val match = candidates.singleOrNull() ?: return@LaunchedEffect
-        if (!busy && match.state.grant != null && !match.state.mustChangePassword) openLink(match,link)
+        if (!busy && match.state.grant != null && !match.state.mustChangePassword) openLink(match, link, selection = pendingSelection)
     }
-    reader?.let { (client,link) ->
-        key(client,link) {
+    reader?.let { (client, link, selection) ->
+        key(client, link, selection) {
             if (client.state.grant != null && !client.state.mustChangePassword && !client.state.blocked)
-                MessageReader(client,link,{ reader = null },{ revision++ })
+                MessageReader(client, link, { reader = null }, { revision++ }, initialSelection = selection)
             else LaunchedEffect(Unit) {
                 reader = null
-                if (client.state.grant == null || client.state.mustChangePassword) pending = link
-                else linkError = true
+                if (client.state.grant == null || client.state.mustChangePassword) {
+                    pending = link
+                    pendingSelection = selection
+                } else linkError = true
             }
         }
     }
@@ -253,10 +266,10 @@ internal fun HubPanel(
                 val profile = candidate.state.profile
                 TextButton(enabled = !busy,onClick = {
                     if (candidate.state.grant == null || candidate.state.mustChangePassword) select(candidate)
-                    else openLink(candidate,link,chosen = true)
+                    else openLink(candidate, link, chosen = true, selection = pendingSelection)
                 }) { Text("${profile.displayName} · ${profile.hubId} · ${profile.accountId}") }
             }
-            TextButton(onClick = { pending = null }) { Text("取消打开消息") }
+            TextButton(onClick = { pending = null; pendingSelection = null }) { Text("取消打开消息") }
         }
         Text("本页在前台时自动同步。后台不保证提醒，请在桌面核对审批。")
         Text(if (BuildConfig.LEGACY_LAN) "高风险：此构建允许局域网明文桥接" else "旧版明文 LAN 桥已关闭 · 仅受信 TLS 1.3")
@@ -757,7 +770,7 @@ internal fun HubPanel(
                 room?.takeIf { id -> state.previews.any { it.jsonObject.field("conversationId") == id } }?.let { target ->
                     val limit = vault.prefs.getInt("foldAt", 3000)
                     val autoFold = vault.prefs.getBoolean("autoFold", false)
-                    var reply by remember(target) { mutableStateOf<String?>(null) }
+                    var quoteDraft by remember(target) { mutableStateOf<QuoteDraft?>(null) }
                     var selectedImages by remember(target) { mutableStateOf(emptyList<android.net.Uri>()) }
                     var selectionError by remember(target) { mutableStateOf("") }
                     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { result ->
@@ -767,9 +780,10 @@ internal fun HubPanel(
                         }
                     }
                     key(target) {
-                        HubMessages(current,state,target,busy,limit,autoFold,
-                            feed?.runs.orEmpty().filter { it.topic.room == target },writable,change,
-                            { showSheet(true,it) },{ reply = it },{ revision++ },{ openLink(current,it) }) {
+                        HubMessages(current, state, target, busy, limit, autoFold,
+                            feed?.runs.orEmpty().filter { it.topic.room == target }, writable, change,
+                            { showSheet(true, it) }, { quoteDraft = it }, { revision++ },
+                            { link, selection -> openLink(current, link, selection = selection) }) {
                             notice = describeHubFailure(it, current)
                             revision++
                         }
@@ -798,10 +812,40 @@ internal fun HubPanel(
                                 "@$name · $alias (${route.account}) · ${route.provider} · ${route.hub} · ${route.bot}")
                         }
                     }
-                    reply?.let { id ->
-                        val original = state.messages(target).getOrNull(state.indexOfMessage(target,id))
-                        TextButton(onClick = { reply = null }, enabled = !busy) {
-                            Text("取消引用 · " + (original?.displayBody()?.take(64) ?: "原文未加载"))
+                    quoteDraft?.let { activeQuote ->
+                        val originalIndex = state.indexOfMessage(target, activeQuote.messageId)
+                        val original = state.messages(target).getOrNull(originalIndex)
+                        val quoteText = activeQuote.selection?.exact
+                            ?: original?.displayBody()?.take(64)
+                            ?: "原文未加载"
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            tonalElevation = 1.dp,
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = quoteText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { quoteDraft = null },
+                                    enabled = !busy,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text("取消")
+                                }
+                            }
                         }
                     }
                     if (state.grant.attachmentRead) {
@@ -815,10 +859,12 @@ internal fun HubPanel(
                         if (selectionError.isNotEmpty()) Text(selectionError)
                     } else Text("图片功能需重新配对并授权 attachment:read，文字可继续发送。")
                     OutlinedTextField(draft, { draft = it.take(16000) }, enabled = !busy, label = { Text("消息") })
+                    val activeReplyId = quoteDraft?.messageId
                     Button(enabled = !busy && draft.isNotBlank() && !state.blocked &&
                         selectedImages.size <= 10 && (selectedImages.isEmpty() || state.grant.attachmentRead) &&
-                        (reply == null || state.indexOfMessage(target,reply!!) >= 0), onClick = {
+                        (activeReplyId == null || state.indexOfMessage(target, activeReplyId) >= 0), onClick = {
                         val text = draft
+                        val currentQuote = quoteDraft
                         run(current) {
                             val uploads = try {
                                 var used = current.state.queue.sumOf { pending ->
@@ -834,11 +880,11 @@ internal fun HubPanel(
                                 selectionError = "图片无法读取、格式不支持或待发图片合计超过 20 MiB，已保留选择，可重试或重选。"
                                 return@run selectionError
                             }
-                            current.enqueue(target, text, mentions,reply,uploads)
+                            current.enqueue(target, text, mentions, currentQuote?.messageId, uploads, currentQuote?.selection)
                             androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
                                 if (draft == text) draft = ""
                                 mentions = emptyList()
-                                reply = null
+                                quoteDraft = null
                                 selectedImages = emptyList()
                                 selectionError = ""
                             }
