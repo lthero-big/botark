@@ -9,10 +9,11 @@ struct BotArkApp: App {
         WindowGroup {
             RootTabView(store: store)
                 .onOpenURL { url in
-                    if url.scheme?.lowercased() == "botark" {
-                        Task {
-                            await store.pair(withUri: url.absoluteString)
-                        }
+                    handleIncomingDeepLink(url)
+                }
+                .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+                    if let url = activity.webpageURL {
+                        handleIncomingDeepLink(url)
                     }
                 }
                 #if DEBUG
@@ -26,6 +27,22 @@ struct BotArkApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     store.handleScenePhase(newPhase)
                 }
+        }
+    }
+
+    @MainActor
+    private func handleIncomingDeepLink(_ url: URL) {
+        let allowLoopback = HubStore.shared.domains.contains(where: \.profile.allowLoopbackHttp)
+        let route = BotArkDeepLinkRouter.route(url: url, allowLoopbackHttp: allowLoopback)
+        switch route {
+        case .legacyDesktopPair(let rawURI):
+            Task {
+                await store.pair(withUri: rawURI)
+            }
+        case .hubOAuthCallback, .messagePermalink, .rejected:
+            Task {
+                _ = await HubStore.shared.handleRoutedDeepLink(route)
+            }
         }
     }
 }

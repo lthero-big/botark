@@ -42,10 +42,9 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   ALLOWED_AUDIT_ACTIONS,
-  ALLOWED_AUDIT_REASONS,
-  assertSafeBindPolicy
-} from '../../src/main/hubPrototype/security.ts'
-import { connectRfc6455WebSocket } from '../../src/main/hubPrototype/wsTransport.ts'
+  ALLOWED_AUDIT_REASONS
+} from './lib/securityContract.mjs'
+import { connectRfc6455WebSocket } from './lib/rfc6455Client.mjs'
 import { resolveBotAvailability } from '../../src/shared/hub/botAvailability.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -66,6 +65,7 @@ function parseConfig(argv) {
     username: (process.env.BOTARK_SEED_USERNAME || 'lab_tester').trim(),
     password: process.env.BOTARK_SEED_PASSWORD || '',
     hubId: (process.env.BOTARK_TARGET_HUB_ID || '').trim(),
+    binPath: (process.env.BOTARK_TARGET_BIN_PATH || process.env.BOTARK_RUST_HUB_BIN || '').trim(),
     reportPath: (process.env.BOTARK_PARITY_REPORT_PATH || '').trim()
   }
   for (let i = 0; i < argv.length; i++) {
@@ -77,6 +77,7 @@ function parseConfig(argv) {
     else if (a === '--username' && argv[i + 1]) cfg.username = argv[++i]
     else if (a === '--password' && argv[i + 1]) cfg.password = argv[++i]
     else if (a === '--hub-id' && argv[i + 1]) cfg.hubId = argv[++i]
+    else if (a === '--bin-path' && argv[i + 1]) cfg.binPath = argv[++i]
     else if (a === '--report' && argv[i + 1]) cfg.reportPath = argv[++i]
   }
   assert.ok(cfg.hubUrl, 'BOTARK_TARGET_HUB_URL (or --hub-url) is required')
@@ -1342,14 +1343,33 @@ async function main() {
     await runCase(
       '2-security',
       'S2.7',
-      'Non-loopback bind fail-closed guard & untrusted Origin 403 (HTTP CORS + WS upgrade)',
+      'Non-loopback bind fail-closed guard (real Rust binary) & untrusted Origin 403 (HTTP CORS + WS upgrade)',
       async () => {
-        // Non-loopback bind without TLS 1.3 must throw TLS_REQUIRED
-        assert.throws(() => assertSafeBindPolicy('0.0.0.0'), (err) => err?.code === 'TLS_REQUIRED')
-        assert.throws(
-          () => assertSafeBindPolicy('192.168.1.10', { key: 'k', cert: 'c', tlsVersion: '1.2' }),
-          (err) => err?.code === 'TLS_REQUIRED'
-        )
+        // Real Rust binary fail-closed check: default bind_policy=loopback must reject non-loopback hosts
+        let bindCheckLabel = 'bindGuard=cargo_rhea_697_network'
+        if (cfg.binPath && existsSync(cfg.binPath)) {
+          for (const badHost of ['0.0.0.0', '192.168.1.10']) {
+            let blocked = false
+            let stderrText = ''
+            try {
+              execFileSync(cfg.binPath, ['serve', '--host', badHost, '--port', '0'], {
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe'],
+                timeout: 5000
+              })
+            } catch (err) {
+              blocked = true
+              stderrText = String(err?.stderr ?? err?.message ?? '')
+            }
+            assert.equal(blocked, true, `botark-hub serve --host ${badHost} MUST fail closed`)
+            assert.match(
+              stderrText,
+              /FATAL|loopback|bind/i,
+              `unexpected stderr when rejecting --host ${badHost}: ${stderrText}`
+            )
+          }
+          bindCheckLabel = 'bindGuard=rust_bin_fail_closed(0.0.0.0,192.168.1.10)'
+        }
 
         // Untrusted Origin preflight -> 403
         const evilCors = await httpJson(`${cfg.hubUrl}/api/hub/v1/health`, {
@@ -1372,7 +1392,7 @@ async function main() {
         }
         assert.equal(wsRejectedStatus, 403, `evil WS Origin expected 403, got ${wsRejectedStatus}`)
 
-        return 'bindGuard=TLS_REQUIRED, corsEvilOrigin=403, wsEvilOrigin=403'
+        return `${bindCheckLabel}, corsEvilOrigin=403, wsEvilOrigin=403`
       }
     )
 

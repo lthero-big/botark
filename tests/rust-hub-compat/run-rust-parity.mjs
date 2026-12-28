@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Ephemeral Isolated Rust Hub Dual-Stack Parity Runner for `verify-hub-parity.mjs` (RHEA-630 / RHEA-672).
+ * Ephemeral Isolated Rust Hub Protocol & Security Regression Runner for `verify-hub-parity.mjs`
+ * (RHEA-630 / RHEA-672 / RHEA-764 Rust-only backend).
  *
- * Symmetric to `tests/rust-hub-compat/run-ts-baseline.mjs`:
- * - Picks a free random loopback port on `127.0.0.1` (NEVER touches 18841/18842 or 18851/18852).
- * - Uses a freshly created temporary directory with `0700` perms (NEVER touches `/srv/botark-rust-hub-lab/` or `/srv/botark-hub-lab/`).
+ * - Picks a free random loopback port on `127.0.0.1` (NEVER touches fixed ports 18851/18852).
+ * - Uses a freshly created temporary directory with `0700` perms (NEVER touches `/srv/botark-*`).
  * - Starts the compiled `botark-hub` binary with synthetic master key, bootstrap token, and test credentials.
- * - Executes `tests/rust-hub-compat/verify-hub-parity.mjs` (19/19 dual-stack parity checks).
+ * - Executes `tests/rust-hub-compat/verify-hub-parity.mjs` (20/20 Rust protocol & security checks).
  * - Always terminates the temporary Rust Hub child process and removes the temporary directory in `finally`.
  *
  * Usage:
@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..', '..')
 const PARITY_ENTRY = resolve(__dirname, 'verify-hub-parity.mjs')
+const TRANSPORT_SELF_TEST = resolve(__dirname, 'lib', 'rfc6455Client.test.mjs')
 
 function parseArgs(argv) {
   let binPath =
@@ -118,6 +119,18 @@ async function main() {
 
   let exitCode = 1
   try {
+    const transportSelfTestCode = await new Promise((resolveExit, rejectExit) => {
+      const child = spawn(process.execPath, ['--test', TRANSPORT_SELF_TEST], {
+        cwd: REPO_ROOT,
+        stdio: 'inherit'
+      })
+      child.once('error', rejectExit)
+      child.once('exit', (code) => resolveExit(code ?? 1))
+    })
+    if (transportSelfTestCode !== 0) {
+      throw new Error(`rfc6455Client.test.mjs failed with exit code ${transportSelfTestCode}`)
+    }
+
     const health = await waitForHealth(hubUrl)
     console.log(
       `[run-rust-parity] Ephemeral Rust Hub ready at ${hubUrl} (runtime=${health.runtime}, protocol=${health.protocolVersion}); launching verify-hub-parity.mjs...`
@@ -136,6 +149,7 @@ async function main() {
             BOTARK_TARGET_MASTER_KEY: masterKey,
             BOTARK_TARGET_BOOTSTRAP_TOKEN: bootstrapToken,
             BOTARK_TARGET_HUB_ID: hubId,
+            BOTARK_TARGET_BIN_PATH: binPath,
             BOTARK_SEED_USERNAME: seedUsername,
             BOTARK_SEED_PASSWORD: seedPassword
           },

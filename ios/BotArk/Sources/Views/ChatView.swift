@@ -658,6 +658,15 @@ private struct MessageBubbleRow: View {
                             bubbleShape.strokeBorder(message.isUser ? .clear : ArkTheme.hairline, lineWidth: 0.8)
                         )
                         .shadow(color: ArkTheme.cardShadow, radius: message.isUser ? 10 : 8, y: 3)
+                        .contextMenu {
+                            // Legacy desktop bridge messages are NOT Hub-persisted permalinks:
+                            // offer ONLY honest plain-text copy and never fabricate a fake permalink.
+                            Button {
+                                UIPasteboard.general.string = message.text
+                            } label: {
+                                Label(String(localized: "复制正文"), systemImage: "doc.on.doc")
+                            }
+                        }
                 }
 
                 if let error = message.error, !error.isEmpty {
