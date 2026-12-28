@@ -1568,6 +1568,8 @@ pub struct HubBotDirectoryItem {
     pub connector_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_dm_capability: Option<String>,
     pub online_status: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -1575,6 +1577,8 @@ pub struct HubBotDirectoryItem {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstoned_at_ms: Option<i64>,
     pub disambiguation_label: String,
 }
 
@@ -1643,6 +1647,8 @@ pub struct HubExecutionNodeStatus {
     pub status: String,
     #[serde(default)]
     pub exposed_bot_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_dm_bot_keys: Vec<String>,
     #[serde(default)]
     pub catalog_bot_keys: Vec<String>,
     pub last_heartbeat_at_ms: i64,
@@ -1675,6 +1681,14 @@ pub struct HubBotRouteReceipt {
     pub relay_job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_queue_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queueable_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1683,11 +1697,80 @@ pub struct HubBotRouteReceipt {
     pub closed_platform_collab_capability: Option<Value>,
 }
 
-/// Hybrid group-chat pull-only Local Relay job state machine (`RHEA-745` / `RHEA-750`).
+/// Orthogonal purpose classification for pull-only Local Relay jobs (`RHEA-767` / `RHEA-769` P1-2).
+/// Prevents autonomous background collaboration / MCP / delegation from piggybacking on Direct DM relay.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayJobPurpose {
+    DirectDm,
+    GroupChatRelay,
+    AutoFriendCollab,
+}
+
+impl Default for RelayJobPurpose {
+    fn default() -> Self {
+        Self::GroupChatRelay
+    }
+}
+
+impl RelayJobPurpose {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DirectDm => "direct_dm",
+            Self::GroupChatRelay => "group_chat_relay",
+            Self::AutoFriendCollab => "auto_friend_collab",
+        }
+    }
+}
+
+/// Hard ceiling (15 minutes) for explicit user-confirmed cancellable offline queuing (`RHEA-769` P0-3).
+pub const MAX_OFFLINE_QUEUE_TTL_MS: i64 = 900_000;
+pub const DEFAULT_OFFLINE_QUEUE_TTL_MS: i64 = 900_000;
+
+/// Explicit offline queue policy for Local Relay dispatch / DM sends (`RHEA-769` P0-3).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OfflineQueuePolicy {
+    FailClosed,
+    QueueCancellable,
+}
+
+impl Default for OfflineQueuePolicy {
+    fn default() -> Self {
+        Self::FailClosed
+    }
+}
+
+impl OfflineQueuePolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FailClosed => "fail_closed",
+            Self::QueueCancellable => "queue_cancellable",
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> crate::error::HubResult<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("fail_closed") => Ok(Self::FailClosed),
+            Some("queue_cancellable") => Ok(Self::QueueCancellable),
+            Some(other) => Err(crate::error::HubError::invalid_input(format!(
+                "Unsupported offlineQueuePolicy: {} (expected fail_closed or queue_cancellable)",
+                other
+            ))),
+        }
+    }
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Hybrid group-chat & Direct DM pull-only Local Relay job state machine (`RHEA-745` / `RHEA-750` / `RHEA-769`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupRelayJobState {
     Queued,
+    QueuedOffline,
     Claimed,
     Running,
     WaitingApproval,
@@ -1703,6 +1786,7 @@ impl GroupRelayJobState {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::QueuedOffline => "queued_offline",
             Self::Claimed => "claimed",
             Self::Running => "running",
             Self::WaitingApproval => "waiting_approval",
@@ -1732,9 +1816,9 @@ impl GroupRelayJobState {
     }
 }
 
-/// Persisted hybrid group-chat Local Relay job (`RHEA-745` / `RHEA-750` Gap #6).
+/// Persisted hybrid group-chat & Direct DM Local Relay job (`RHEA-745` / `RHEA-750` / `RHEA-769`).
 /// Pull-only: desktop execution node claims via `POST /api/hub/v1/nodes/{node}/collab-jobs/claim`
-/// with `jobKind = "group_chat_relay"`, `isolatedSessionMode = "fresh_session"`, and
+/// with explicit `jobPurpose`, `isolatedSessionMode = "fresh_session"`, and
 /// `includesFullHistory = false`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1742,6 +1826,14 @@ pub struct GroupRelayJobRecord {
     pub job_id: String,
     pub tenant_id: String,
     pub conversation_id: String,
+    #[serde(default)]
+    pub job_purpose: RelayJobPurpose,
+    #[serde(default = "default_true_bool")]
+    pub initiated_by_human: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_queue_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_message_id: Option<String>,
     pub source_actor_id: String,

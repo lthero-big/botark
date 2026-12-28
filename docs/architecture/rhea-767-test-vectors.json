@@ -1,0 +1,192 @@
+{
+  "schemaVersion": "rhea-767-test-vectors/v1",
+  "contractId": "rhea-767-unified-direct-dm-and-relay/v1",
+  "architectureMode": "rust_first",
+  "contractDoc": "docs/architecture/rhea-767-unified-direct-dm-and-relay-contract.md",
+  "parentIssue": "RHEA-767",
+  "stageIssue": "RHEA-769",
+  "unblocks": [
+    "RHEA-767-Stage-3-Electron-Web",
+    "RHEA-767-Android-Parity"
+  ],
+  "reusedFoundations": [
+    "RHEA-689",
+    "RHEA-693",
+    "RHEA-745",
+    "RHEA-750",
+    "RHEA-760",
+    "RHEA-763"
+  ],
+  "privacyAttestation": {
+    "syntheticOnly": true,
+    "containsRealUserData": false,
+    "containsRealSecrets": false,
+    "containsRealAccountIdsOrShortcodes": false,
+    "containsUserScreenshots": false,
+    "containsRealPrivateHistory": false
+  },
+  "canonicalRules": {
+    "verifiedLocalDirectDmRelayProviders": [
+      "gemini-web",
+      "grok",
+      "meta-muse"
+    ],
+    "verifiedLocalAutoCollabRelayProviders": [
+      "gemini-web"
+    ],
+    "calpicoDotDirectDmCapability": "catalog_only_manual_bridge",
+    "jobPurposes": [
+      "direct_dm",
+      "group_chat_relay",
+      "auto_friend_collab"
+    ],
+    "offlineQueuePolicies": [
+      "fail_closed",
+      "queue_cancellable"
+    ],
+    "maxOfflineQueueTtlMs": 900000,
+    "progressPreviewMaxChars": 200,
+    "progressWsThrottleMs": 500,
+    "allowedCancellationOutcomes": [
+      "queued_cancelled",
+      "remote_interrupted",
+      "local_wait_aborted",
+      "revoked_cancelled"
+    ],
+    "reusedBotGroupsEndpointPrefix": "/api/hub/v1/bot-groups"
+  },
+  "syntheticActors": {
+    "hubId": "hub-rhea769-synth",
+    "tenantDefault": "default",
+    "ownerAccount": {
+      "username": "synth_r769_owner",
+      "accountId": "acct_r769_owner",
+      "accountAlias": "SynthOwnerCrossDevice",
+      "macNodeId": "node-r769-mac-primary",
+      "macNodeDisplayName": "Synth Owner MacBook",
+      "secondaryNodeId": "node-r769-mac-secondary",
+      "secondaryNodeDisplayName": "Synth Owner Secondary Mac"
+    },
+    "peerAccount": {
+      "username": "synth_r769_peer",
+      "accountId": "acct_r769_peer",
+      "accountAlias": "SynthWorkspacePeer"
+    },
+    "attackerAccount": {
+      "username": "synth_r769_attacker",
+      "accountId": "acct_r769_attacker",
+      "accountAlias": "SynthIsolatedOutsider"
+    }
+  },
+  "positiveVectors": [
+    {
+      "id": "pos_769_01_direct_dm_idempotent_get_or_create_and_cross_device_turn_continuity",
+      "description": "Same-account Web, Mac, and Android clients call POST /api/hub/v1/conversations/direct for the same owner_only grok bot; first returns 201 created=true and subsequent calls return 200 created=false with the identical conversationId. Turn 1 from Web and Turn 2 from Android share one canonical DM and one bot_cursors.provider_session_id with a concise direct_dm systemPrefix.",
+      "expected": {
+        "firstHttpStatus": 201,
+        "secondHttpStatus": 200,
+        "sameConversationId": true,
+        "jobPurpose": "direct_dm",
+        "replyMetadataKind": "direct_dm_local_relay_reply",
+        "turn2LeaseReceivesTurn1ProviderSessionId": true
+      }
+    },
+    {
+      "id": "pos_769_02_orthogonal_direct_dm_providers_and_shared_workspace_dm",
+      "description": "gemini-web, grok, and meta-muse report ready on an online node with directDmBotKeys; Direct DM succeeds for all three while acceptsDelegation remains false for grok/meta-muse. Authorized shared_workspace peer can open Direct DM to an explicitly shared bot.",
+      "expected": {
+        "directDmEnabledProviders": [
+          "gemini-web",
+          "grok",
+          "meta-muse"
+        ],
+        "grokAndMuseAcceptsDelegation": false,
+        "grokAndMuseAutoCollabCapability": "catalog_only_manual_bridge",
+        "grokAndMuseDirectDmCapability": "remote_isolated_relay",
+        "sharedPeerDirectDmHttpStatus": 201
+      }
+    },
+    {
+      "id": "pos_769_03_queued_offline_full_lifecycle_survives_offline_and_restart_then_claims",
+      "description": "When Mac node is offline, explicit offlineQueuePolicy='queue_cancellable' (TTL <= 900_000ms) enqueues QueuedOffline with jobId/status='queued_offline'/expiresAtMs. Subsequent node offline report kills claimed jobs without killing QueuedOffline; Hub restart reconciliation preserves unexpired QueuedOffline; node reconnect re-validates live ACL + TTL and claims into Claimed -> Running -> Completed.",
+      "expected": {
+        "queuedState": "queued_offline",
+        "preservedOnNodeOffline": true,
+        "preservedOnHubRestart": true,
+        "claimedAfterNodeReconnect": true,
+        "completedHttpStatus": 200
+      }
+    },
+    {
+      "id": "pos_769_04_streaming_progress_preview_transient_ws_throttled_and_zero_event_log_growth",
+      "description": "Streaming heartbeat with progressPreview > 200 chars is truncated to 200 chars, broadcast as transient in-memory WS event throttled at >= 500ms, and does NOT increment event_log.events or trigger persist_event_log. Complete supports outcome='timeout' and monotonic acceptedAtMs fence.",
+      "expected": {
+        "truncatedPreviewChars": 200,
+        "streamingPersisted": false,
+        "rapidSecondHeartbeatThrottled": true,
+        "eventLogLenUnchangedOnStreaming": true,
+        "timeoutCompleteState": "timeout",
+        "acceptedAtMsPreservedMonotonically": true
+      }
+    },
+    {
+      "id": "pos_769_05_reused_bot_groups_put_partial_patch_and_batch_reorder",
+      "description": "Existing /api/hub/v1/bot-groups* supports GET/POST, partial PATCH/PUT (preserving name), PUT /bot-groups/reorder, account_only WS broadcast, cross-account 403, and monotonic configVersion without introducing /accounts/me/groups.",
+      "expected": {
+        "createHttpStatus": 201,
+        "putPartialHttpStatus": 200,
+        "reorderHttpStatus": 200,
+        "crossAccountHttpStatus": 403
+      }
+    },
+    {
+      "id": "pos_769_06_directory_incremental_metadata_config_version_and_valid_tombstone",
+      "description": "POST /directory/bots and PATCH /directory/bots/{routeKey} update displayName, avatar, and groupId incrementally, advance monotonic configVersion, and allow explicit single-entry tombstone when callerNodeId matches executionNodeId.",
+      "expected": {
+        "incrementalUpdateHttpStatus": 201,
+        "matchingNodeTombstoneHttpStatus": 200,
+        "tombstoneFlag": true
+      }
+    }
+  ],
+  "negativeVectors": [
+    {
+      "id": "neg_769_01_cross_account_owner_only_direct_dm_denied",
+      "description": "Cross-account caller (attacker or even workspace peer) calling POST /conversations/direct on an owner_only local bot fails closed with 403 ISOLATED_ACCOUNT_DENIED.",
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "ISOLATED_ACCOUNT_DENIED"
+    },
+    {
+      "id": "neg_769_02_dot_calpico_stays_catalog_only_and_automation_blocked_from_direct_dm",
+      "description": "Dot (Calpico) is stripped from directDmBotKeys and fails closed with TARGET_NO_ISOLATED_SESSION. Autonomous delegation / friend DM targeting grok or meta-muse fails closed with 403 CAPABILITY_RESTRICTED_MANUAL_BRIDGE, never piggybacking on direct_dm.",
+      "expectedDotErrorCode": "TARGET_NO_ISOLATED_SESSION",
+      "expectedAutoCollabHttpStatus": 403,
+      "expectedAutoCollabErrorCode": "CAPABILITY_RESTRICTED_MANUAL_BRIDGE"
+    },
+    {
+      "id": "neg_769_03_offline_fail_closed_and_ttl_ceiling_and_cancel_and_revoke_queued_offline",
+      "description": "Default fail_closed returns explicit NODE_OFFLINE + queueableHint (never silently swallowed). TTL > 900_000ms returns 400. Expired QueuedOffline converges to timeout (OFFLINE_QUEUE_TTL_EXPIRED). User cancel -> cancelled + queued_cancelled. Route revoke while QueuedOffline -> revoked_cancelled with account_only WS isolation for owner_only bots.",
+      "expectedFailClosedErrorCode": "NODE_OFFLINE",
+      "expectedExcessiveTtlHttpStatus": 400,
+      "expectedExpiredState": "timeout",
+      "expectedExpiredErrorCode": "OFFLINE_QUEUE_TTL_EXPIRED",
+      "expectedCancelOutcome": "queued_cancelled",
+      "expectedRevokedState": "revoked_cancelled"
+    },
+    {
+      "id": "neg_769_04_progress_preview_secret_rejected",
+      "description": "Heartbeat progressPreview containing synthetic API key / bearer secret is rejected fail-closed with 403 SECRET_REJECTED and never broadcast or persisted.",
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "SECRET_REJECTED"
+    },
+    {
+      "id": "neg_769_05_stale_config_version_and_mismatched_tombstone_node_and_empty_batch_revoke_rejected",
+      "description": "Reconnecting stale device supplying older expectedConfigVersion is rejected with 409 CONFIG_VERSION_CONFLICT. Tombstone with mismatched callerNodeId is rejected with 403 EXECUTION_NODE_MISMATCH. Empty batch-revoke routeKeys=[] is rejected with 400 INVALID_INPUT.",
+      "expectedStaleVersionHttpStatus": 409,
+      "expectedStaleVersionErrorCode": "CONFIG_VERSION_CONFLICT",
+      "expectedMismatchTombstoneHttpStatus": 403,
+      "expectedMismatchTombstoneErrorCode": "EXECUTION_NODE_MISMATCH",
+      "expectedEmptyBatchRevokeHttpStatus": 400
+    }
+  ]
+}

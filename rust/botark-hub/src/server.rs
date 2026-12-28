@@ -27,9 +27,9 @@ use crate::hub_state::{CookieTransportSpec, HubEngine, WsOutgoingSignal};
 use crate::models::{
     compute_effective_collab_idempotency_key, AuthorizedNodeWorkspace, BotRouteTuple,
     CollabMediaRefSummary, ConnectorAttachmentInput, ConnectorRunDedupState, DeviceGrantView,
-    InternalBotAuthor, MessageReference, MessageVisibility, OfflineQueueReplayItem,
-    RefreshTransport,
-    RelayMediaCapabilities, RequestContext, WorkspaceOriginMetadata,
+    InternalBotAuthor, MessageReference, MessageVisibility, OfflineQueuePolicy,
+    OfflineQueueReplayItem, RefreshTransport, RelayMediaCapabilities, RequestContext,
+    WorkspaceOriginMetadata,
 };
 use crate::security::{
     assert_directory_minimal_metadata, assert_no_auth_payload_secrets,
@@ -46,7 +46,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -162,6 +162,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/hub/v1/conversations/previews",
             get(handle_conv_previews),
+        )
+        .route(
+            "/api/hub/v1/conversations/direct",
+            post(handle_get_or_create_direct_conversation),
         )
         .route("/api/hub/v1/conversations", post(handle_create_conversation))
         .route(
@@ -347,11 +351,19 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/hub/v1/bot-groups",
-            get(handle_list_bot_groups).post(handle_create_bot_group),
+            get(handle_list_bot_groups)
+                .post(handle_create_bot_group)
+                .patch(handle_reorder_bot_groups),
+        )
+        .route(
+            "/api/hub/v1/bot-groups/reorder",
+            put(handle_reorder_bot_groups).post(handle_reorder_bot_groups),
         )
         .route(
             "/api/hub/v1/bot-groups/{group_id}",
-            patch(handle_patch_bot_group).delete(handle_delete_bot_group),
+            patch(handle_patch_bot_group)
+                .put(handle_patch_bot_group)
+                .delete(handle_delete_bot_group),
         )
         .route(
             "/api/hub/v1/nodes/status",
@@ -3286,7 +3298,10 @@ async fn handle_dispatch_bots(
         .and_then(|v| v.as_str());
     let enqueue_local_relay = obj.get("enqueueLocalRelay").and_then(|v| v.as_bool());
     let timeout_ms = obj.get("timeoutMs").and_then(|v| v.as_u64());
-    let resp = state.hub.dispatch_to_bots_with_options(
+    let offline_queue_policy =
+        OfflineQueuePolicy::parse(obj.get("offlineQueuePolicy").and_then(|v| v.as_str()))?;
+    let offline_queue_ttl_ms = obj.get("offlineQueueTtlMs").and_then(|v| v.as_i64());
+    let resp = state.hub.dispatch_to_bots_with_relay_options(
         &ctx,
         &conversation_id,
         routes,
@@ -3295,8 +3310,65 @@ async fn handle_dispatch_bots(
         source_msg_opt,
         enqueue_local_relay,
         timeout_ms,
+        offline_queue_policy,
+        offline_queue_ttl_ms,
     )?;
     Ok(json_ok(StatusCode::OK, resp))
+}
+
+async fn handle_get_or_create_direct_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    assert_no_local_credential_upload(&obj)?;
+    let idem = idempotency_key_from(&headers, &obj);
+    let target_route_key = obj
+        .get("targetRouteKey")
+        .or_else(|| obj.get("routeKey"))
+        .and_then(|v| v.as_str());
+    let target_route: Option<BotRouteTuple> = match obj.get("targetRoute") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|_| HubError::invalid_input("targetRoute must be a valid BotRouteTuple"))?,
+        ),
+    };
+    let title = obj.get("title").and_then(|v| v.as_str());
+    let (conv, created, provider_session_id, direct_dm_cap) = state
+        .hub
+        .get_or_create_direct_conversation(
+            &ctx,
+            target_route_key,
+            target_route.as_ref(),
+            title,
+            idem.as_deref(),
+        )?;
+    Ok(json_ok(
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        json!({
+            "ok": true,
+            "created": created,
+            "deduplicated": !created,
+            "conversation": conv,
+            "data": conv,
+            "directDmCapability": direct_dm_cap,
+            "providerSessionId": provider_session_id
+        }),
+    ))
 }
 
 async fn handle_list_group_relay_jobs(
@@ -3365,7 +3437,10 @@ async fn handle_post_message(
             })?,
         ),
     };
-    let (msg, dup, receipts) = state.hub.post_message_with_attachments_and_references(
+    let offline_queue_policy =
+        OfflineQueuePolicy::parse(obj.get("offlineQueuePolicy").and_then(|v| v.as_str()))?;
+    let offline_queue_ttl_ms = obj.get("offlineQueueTtlMs").and_then(|v| v.as_i64());
+    let (msg, dup, receipts) = state.hub.post_message_with_relay_options(
         &ctx,
         &conversation_id,
         obj.get("messageId").and_then(|v| v.as_str()),
@@ -3383,10 +3458,38 @@ async fn handle_post_message(
         references,
         obj.get("metadata"),
         idem.as_deref(),
+        offline_queue_policy,
+        offline_queue_ttl_ms,
     )?;
     let mut resp = json!({ "ok": true, "data": msg, "deduplicated": dup });
     if let Some(r) = receipts {
+        let relay_jobs: Vec<Value> = r
+            .iter()
+            .filter_map(|rec| {
+                let job_id = rec.relay_job_id.as_ref()?;
+                let status = rec.relay_state.as_deref().unwrap_or(rec.delivery_status.as_str());
+                let mut item = json!({
+                    "jobId": job_id,
+                    "status": status,
+                    "state": status,
+                    "targetRouteKey": rec.route_key
+                });
+                if let Some(exp) = rec.expires_at_ms {
+                    item["expiresAtMs"] = json!(exp);
+                }
+                if let Some(ref jp) = rec.job_purpose {
+                    item["jobPurpose"] = json!(jp);
+                }
+                if let Some(ref ec) = rec.error_code {
+                    item["errorCode"] = json!(ec);
+                }
+                Some(item)
+            })
+            .collect();
         resp["routingReceipts"] = json!(r);
+        if !relay_jobs.is_empty() {
+            resp["relayJobs"] = json!(relay_jobs);
+        }
     }
     Ok(json_ok(
         if dup { StatusCode::OK } else { StatusCode::CREATED },
@@ -4340,23 +4443,40 @@ async fn handle_revoke_bot(
         header_str(&headers, "x-hub-nonce"),
         header_str(&headers, "x-hub-client-seq"),
     )?;
-    let reason_opt = if let Some(Json(v)) = body {
+    let (reason_opt, body_node_id, is_tombstone) = if let Some(Json(v)) = body {
         if v.is_object() {
             assert_directory_minimal_metadata(&v)?;
-            v.get("reason").and_then(|r| r.as_str()).map(String::from)
+            let reason = v.get("reason").and_then(|r| r.as_str()).map(String::from);
+            let node_id = v
+                .get("callerNodeId")
+                .or_else(|| v.get("executionNodeId"))
+                .and_then(|r| r.as_str())
+                .map(String::from);
+            let tomb = v.get("tombstone").and_then(|r| r.as_bool()).unwrap_or(false);
+            (reason, node_id, tomb)
         } else {
-            None
+            (None, None, false)
         }
     } else {
-        None
+        (None, None, false)
     };
+    let caller_node_id = body_node_id.or_else(|| {
+        header_str(&headers, "x-botark-node-id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    });
     let decoded_key = percent_encoding::percent_decode_str(&route_key)
         .decode_utf8()
         .map(|s| s.into_owned())
         .unwrap_or(route_key);
-    let resp = state
-        .hub
-        .revoke_bot_directory_entry(&ctx, &decoded_key, reason_opt.as_deref())?;
+    let resp = state.hub.revoke_bot_directory_entry_with_options(
+        &ctx,
+        &decoded_key,
+        reason_opt.as_deref(),
+        caller_node_id.as_deref(),
+        is_tombstone,
+    )?;
     Ok(json_ok(StatusCode::OK, resp))
 }
 
@@ -4415,19 +4535,65 @@ async fn handle_patch_bot_group(
         header_str(&headers, "x-hub-client-seq"),
     )?;
     let obj = parse_json_object(body)?;
-    let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let name_opt = obj.get("name").and_then(|v| v.as_str());
     let sort_order = obj.get("sortOrder").and_then(|v| v.as_i64()).map(|n| n as i32);
     let bot_keys = obj.get("botRouteKeys").and_then(|v| v.as_array()).map(|a| {
         a.iter()
             .filter_map(|x| x.as_str().map(String::from))
             .collect()
     });
-    let (group, cfg_seq) = state
-        .hub
-        .upsert_bot_group(&ctx, Some(&group_id), name, sort_order, bot_keys)?;
+    let expected_cv = obj
+        .get("expectedConfigVersion")
+        .or_else(|| obj.get("baseConfigVersion"))
+        .and_then(|v| v.as_u64());
+    let (group, cfg_seq) = state.hub.upsert_bot_group_with_options(
+        &ctx,
+        Some(&group_id),
+        name_opt,
+        sort_order,
+        bot_keys,
+        expected_cv,
+    )?;
     Ok(json_ok(
         StatusCode::OK,
         json!({ "ok": true, "group": group, "configSeq": cfg_seq }),
+    ))
+}
+
+async fn handle_reorder_bot_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> HubResult<Response> {
+    let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.verify_http_replay(
+        &ctx,
+        &format!("dev:{}", ctx.device_id),
+        header_str(&headers, "x-hub-timestamp"),
+        header_str(&headers, "x-hub-nonce"),
+        header_str(&headers, "x-hub-client-seq"),
+    )?;
+    let obj = parse_json_object(body)?;
+    let arr = obj
+        .get("orders")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| HubError::invalid_input("orders array is required"))?;
+    let mut orders: Vec<(String, i32)> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let gid = item
+            .get("groupId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| HubError::invalid_input("Each order item requires groupId"))?;
+        let so = item
+            .get("sortOrder")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| HubError::invalid_input("Each order item requires sortOrder"))?;
+        orders.push((gid.to_string(), so as i32));
+    }
+    let (groups, cfg_seq) = state.hub.reorder_bot_groups(&ctx, orders)?;
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({ "ok": true, "groups": groups, "configSeq": cfg_seq }),
     ))
 }
 
@@ -4471,7 +4637,27 @@ async fn handle_register_bot(
             .filter_map(|x| x.as_str().map(String::from))
             .collect()
     });
-    let (bot, cfg_seq) = state.hub.register_bot_full(
+    let role_patch: Option<Option<&str>> = match obj.get("role") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| HubError::invalid_input("role must be a string or null"))?,
+        ),
+    };
+    let group_id_patch: Option<Option<&str>> = match obj.get("groupId") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| HubError::invalid_input("groupId must be a string or null"))?,
+        ),
+    };
+    let expected_cv = obj
+        .get("expectedConfigVersion")
+        .or_else(|| obj.get("baseConfigVersion"))
+        .and_then(|v| v.as_u64());
+    let (bot, cfg_seq) = state.hub.register_bot_with_metadata(
         &ctx,
         obj.get("providerId").and_then(|v| v.as_str()).unwrap_or(""),
         obj.get("botId").and_then(|v| v.as_str()).unwrap_or(""),
@@ -4490,6 +4676,10 @@ async fn handle_register_bot(
         obj.get("executionCapability")
             .or_else(|| obj.get("channelMode"))
             .and_then(|v| v.as_str()),
+        obj.get("avatar"),
+        role_patch,
+        group_id_patch,
+        expected_cv,
     )?;
     Ok(json_ok(
         StatusCode::CREATED,
@@ -4544,9 +4734,28 @@ async fn handle_batch_revoke_bots(
         .filter_map(|x| x.as_str().map(String::from))
         .collect();
     let reason = obj.get("reason").and_then(|v| v.as_str());
-    let resp = state
-        .hub
-        .batch_revoke_bot_directory_entries(&ctx, &route_keys, reason)?;
+    let caller_node_id = obj
+        .get("callerNodeId")
+        .or_else(|| obj.get("executionNodeId"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| {
+            header_str(&headers, "x-botark-node-id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+    let is_tombstone = obj
+        .get("tombstone")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let resp = state.hub.batch_revoke_bot_directory_entries_with_options(
+        &ctx,
+        &route_keys,
+        reason,
+        caller_node_id.as_deref(),
+        is_tombstone,
+    )?;
     Ok(json_ok(StatusCode::OK, resp))
 }
 
@@ -4668,6 +4877,15 @@ async fn handle_report_node(
                 .collect()
         })
         .unwrap_or_default();
+    let direct_dm_keys = obj
+        .get("directDmBotKeys")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     let catalog_keys = obj
         .get("catalogBotKeys")
         .and_then(|v| v.as_array())
@@ -4693,7 +4911,7 @@ async fn handle_report_node(
                 HubError::invalid_input("relayMediaCapabilities must be a valid object")
             })?),
         };
-    let node = state.hub.report_execution_node_status_v2(
+    let node = state.hub.report_execution_node_status_v3(
         &ctx,
         obj.get("nodeId").and_then(|v| v.as_str()).unwrap_or(""),
         obj.get("displayName")
@@ -4702,6 +4920,7 @@ async fn handle_report_node(
         obj.get("platform").and_then(|v| v.as_str()).unwrap_or("mac"),
         obj.get("status").and_then(|v| v.as_str()).unwrap_or("offline"),
         keys,
+        direct_dm_keys,
         catalog_keys,
         obj.get("offlineReason")
             .and_then(|v| v.as_str())

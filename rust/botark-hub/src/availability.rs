@@ -13,9 +13,24 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS: i64 = 90_000;
 const MAX_FUTURE_HEARTBEAT_SKEW_MS: i64 = 60_000;
 
-/// Providers with a server-verified isolated remote Local Relay execution channel (`RHEA-760`).
-/// All other `desktop_local_node` providers are enforced server-side as `catalog_only_manual_bridge`.
-pub const VERIFIED_LOCAL_RELAY_PROVIDERS: &[&str] = &["gemini-web"];
+/// Providers verified for human-initiated Direct DM Local Relay (`RHEA-767` / `RHEA-769` P1-2).
+/// `dot` is intentionally excluded at provider level: Calpico single-room mode remains
+/// `catalog_only_manual_bridge` and must NEVER be blanket-enabled by `provider_id == "dot"`.
+/// Future Codex mode support must be gated by explicit runtime-mode verification.
+pub const VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS: &[&str] = &[
+    "gemini-web",
+    "grok",
+    "meta-muse",
+];
+
+/// Providers with a server-verified isolated remote Local Relay execution channel for autonomous
+/// background collaboration / delegation / hybrid group relay (`RHEA-760`).
+/// Kept strictly decoupled from `VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS` so enabling Direct DM
+/// never widens `acceptsDelegation` or autonomous background collaboration permissions.
+pub const VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS: &[&str] = &["gemini-web"];
+
+/// Backwards-compatible alias for autonomous background collaboration Local Relay verification.
+pub const VERIFIED_LOCAL_RELAY_PROVIDERS: &[&str] = VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS;
 
 pub const ALLOWED_CONNECTOR_STATES: &[&str] = &[
     "ready",
@@ -32,9 +47,22 @@ pub const ALLOWED_EXECUTION_CAPABILITIES: &[&str] = &[
     "catalog_only_manual_bridge",
 ];
 
-pub fn is_verified_local_relay_provider(provider_id: &str) -> bool {
+/// Orthogonal policy #1 (`RHEA-769` P1-2): whether a `desktop_local_node` provider supports
+/// human-initiated isolated Direct DM Local Relay.
+pub fn supports_local_direct_dm_relay(provider_id: &str) -> bool {
     let norm = provider_id.trim().to_ascii_lowercase();
-    VERIFIED_LOCAL_RELAY_PROVIDERS.contains(&norm.as_str())
+    VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS.contains(&norm.as_str())
+}
+
+/// Orthogonal policy #2 (`RHEA-769` P1-2): whether a `desktop_local_node` provider supports
+/// autonomous background collaboration / delegation / hybrid group Local Relay.
+pub fn supports_local_auto_collab_relay(provider_id: &str) -> bool {
+    let norm = provider_id.trim().to_ascii_lowercase();
+    VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS.contains(&norm.as_str())
+}
+
+pub fn is_verified_local_relay_provider(provider_id: &str) -> bool {
+    supports_local_auto_collab_relay(provider_id)
 }
 
 pub fn normalize_connector_state(raw: Option<&str>) -> crate::error::HubResult<Option<String>> {
@@ -69,7 +97,7 @@ pub fn validate_requested_execution_capability(
     }
 }
 
-/// Server-authoritative 4-layer execution capability (`RHEA-760`).
+/// Server-authoritative 4-layer execution capability for autonomous collab / group relay (`RHEA-760`).
 /// Unverified `desktop_local_node` providers are ALWAYS downgraded to `catalog_only_manual_bridge`.
 pub fn resolve_execution_capability(
     provider_id: &str,
@@ -82,7 +110,31 @@ pub fn resolve_execution_capability(
         "hub_cloud_connector" => "cloud_direct",
         "hub_private_gateway" => "private_gateway",
         _ => {
-            if is_verified_local_relay_provider(provider_id) {
+            if supports_local_auto_collab_relay(provider_id) {
+                "remote_isolated_relay"
+            } else {
+                "catalog_only_manual_bridge"
+            }
+        }
+    }
+}
+
+/// Server-authoritative 4-layer execution capability for human-initiated Direct DM (`RHEA-769` P1-2).
+/// Strictly orthogonal to `resolve_execution_capability`: grants `remote_isolated_relay` to
+/// `gemini-web`, `grok`, and `meta-muse` for Direct DM ONLY while keeping `dot` (Calpico) and
+/// other unverified local providers at `catalog_only_manual_bridge`.
+pub fn resolve_direct_dm_execution_capability(
+    provider_id: &str,
+    locality: Option<&str>,
+    official_oauth_verified: bool,
+) -> &'static str {
+    let tier = resolve_platform_tier(provider_id, None);
+    let eff = resolve_effective_locality(tier, locality, official_oauth_verified);
+    match eff {
+        "hub_cloud_connector" => "cloud_direct",
+        "hub_private_gateway" => "private_gateway",
+        _ => {
+            if supports_local_direct_dm_relay(provider_id) {
                 "remote_isolated_relay"
             } else {
                 "catalog_only_manual_bridge"
@@ -141,6 +193,32 @@ pub fn require_remote_relay_capability(
     Ok(())
 }
 
+pub fn require_direct_dm_relay_capability(
+    provider_id: &str,
+    locality: Option<&str>,
+) -> crate::error::HubResult<()> {
+    let exec_cap = resolve_direct_dm_execution_capability(provider_id, locality, false);
+    if exec_cap == "catalog_only_manual_bridge" {
+        let (code, msg) = if no_isolated_session(provider_id) {
+            (
+                "TARGET_NO_ISOLATED_SESSION",
+                "Target lacks isolated sessions (e.g. Dot Calpico single-room mode); catalog sync and manual bridge only",
+            )
+        } else {
+            (
+                "CAPABILITY_RESTRICTED_MANUAL_BRIDGE",
+                "Local provider lacks a verified isolated Direct DM Local Relay channel; catalog sync and manual bridge only",
+            )
+        };
+        return Err(crate::error::HubError::new(
+            code,
+            msg,
+            http::StatusCode::FORBIDDEN,
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotAvailabilityInput {
@@ -169,6 +247,16 @@ pub struct BotAvailabilityResolution {
     pub effective_locality: String,
     #[serde(default)]
     pub execution_capability: String,
+    #[serde(default)]
+    pub direct_dm_execution_capability: String,
+    #[serde(default)]
+    pub direct_dm_available: bool,
+    #[serde(default)]
+    pub direct_dm_state: String,
+    #[serde(default)]
+    pub auto_collab_execution_capability: String,
+    #[serde(default)]
+    pub auto_collab_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector_state: Option<String>,
     pub provider_auth_state: String,
@@ -277,6 +365,11 @@ pub fn resolve_bot_availability(input: &BotAvailabilityInput) -> BotAvailability
         input.locality.as_deref(),
         input.official_oauth_verified.unwrap_or(false),
     );
+    let direct_dm_execution_capability = resolve_direct_dm_execution_capability(
+        &provider_id,
+        input.locality.as_deref(),
+        input.official_oauth_verified.unwrap_or(false),
+    );
     let is_cloud = effective_locality != "desktop_local_node";
     let node_health = input
         .node_health
@@ -312,6 +405,15 @@ pub fn resolve_bot_availability(input: &BotAvailabilityInput) -> BotAvailability
         tier: tier.to_string(),
         effective_locality: effective_locality.to_string(),
         execution_capability: execution_capability.to_string(),
+        direct_dm_execution_capability: direct_dm_execution_capability.to_string(),
+        direct_dm_available: is_available && direct_dm_execution_capability != "catalog_only_manual_bridge",
+        direct_dm_state: if !is_cloud && direct_dm_execution_capability == "catalog_only_manual_bridge" {
+            "catalog_only_manual_bridge".to_string()
+        } else {
+            state.to_string()
+        },
+        auto_collab_execution_capability: execution_capability.to_string(),
+        auto_collab_available: is_available && execution_capability != "catalog_only_manual_bridge",
         connector_state: None,
         provider_auth_state: input.provider_auth_state.clone(),
         node_health: node_health.clone(),
@@ -521,9 +623,11 @@ pub fn resolve_hub_bot_availability(
 ) -> BotAvailabilityResolution {
     let tier = resolve_platform_tier(&bot.provider_id, None);
     let exec_cap = resolve_execution_capability(&bot.provider_id, Some(&bot.locality), false);
+    let direct_dm_cap =
+        resolve_direct_dm_execution_capability(&bot.provider_id, Some(&bot.locality), false);
     let conn_state = effective_connector_state_for_bot(bot);
 
-    // Node where the bot is actively exposed for remote isolated Local Relay
+    // Node where the bot is actively exposed for autonomous collab / group Local Relay
     let relay_node = bot
         .execution_node_id
         .as_deref()
@@ -545,8 +649,35 @@ pub fn resolve_hub_bot_availability(
             }
         });
 
-    // Node for catalog & status visibility (covers `catalog_bot_keys`, `exposed_bot_keys`, or pinned `execution_node_id`)
-    let catalog_node = relay_node.or_else(|| {
+    // Node where the bot is actively exposed for human-initiated Direct DM Local Relay
+    let direct_dm_node = if supports_local_direct_dm_relay(&bot.provider_id) {
+        bot.execution_node_id
+            .as_deref()
+            .and_then(|nid| {
+                nodes.iter().find(|n| {
+                    n.node_id == nid
+                        && n.account_id == bot.route.account_id
+                        && (n.direct_dm_bot_keys.contains(&bot.route_key)
+                            || n.exposed_bot_keys.contains(&bot.route_key))
+                })
+            })
+            .or_else(|| {
+                if bot.execution_node_id.is_some() {
+                    None
+                } else {
+                    nodes.iter().find(|n| {
+                        n.account_id == bot.route.account_id
+                            && (n.direct_dm_bot_keys.iter().any(|k| k == &bot.route_key)
+                                || n.exposed_bot_keys.iter().any(|k| k == &bot.route_key))
+                    })
+                }
+            })
+    } else {
+        None
+    };
+
+    // Node for catalog & status visibility (covers `catalog_bot_keys`, `direct_dm_bot_keys`, `exposed_bot_keys`, or pinned `execution_node_id`)
+    let catalog_node = relay_node.or(direct_dm_node).or_else(|| {
         bot.execution_node_id
             .as_deref()
             .and_then(|nid| {
@@ -558,6 +689,7 @@ pub fn resolve_hub_bot_availability(
                 nodes.iter().find(|n| {
                     n.account_id == bot.route.account_id
                         && (n.catalog_bot_keys.iter().any(|k| k == &bot.route_key)
+                            || n.direct_dm_bot_keys.iter().any(|k| k == &bot.route_key)
                             || n.exposed_bot_keys.iter().any(|k| k == &bot.route_key))
                 })
             })
@@ -635,11 +767,42 @@ pub fn resolve_hub_bot_availability(
     });
 
     res.execution_capability = exec_cap.to_string();
+    res.direct_dm_execution_capability = direct_dm_cap.to_string();
+    res.auto_collab_execution_capability = exec_cap.to_string();
     res.connector_state = Some(conn_state.clone());
 
     if is_local && bot.enabled {
+        // Compute orthogonal Direct DM availability independently of auto-collab capability
+        if direct_dm_cap == "catalog_only_manual_bridge" {
+            res.direct_dm_available = false;
+            res.direct_dm_state = "catalog_only_manual_bridge".to_string();
+        } else if conn_state != "ready" {
+            res.direct_dm_available = false;
+            res.direct_dm_state = if conn_state == "auth_expired" || conn_state == "error" {
+                "degraded_error".to_string()
+            } else {
+                "unconnected".to_string()
+            };
+        } else if let Some(dn) = direct_dm_node {
+            let dn_fresh = now - dn.last_heartbeat_at_ms <= DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS
+                && dn.last_heartbeat_at_ms - now <= MAX_FUTURE_HEARTBEAT_SKEW_MS;
+            if dn.status == "online" && dn_fresh {
+                res.direct_dm_available = true;
+                res.direct_dm_state = "local_online".to_string();
+            } else if dn.status == "degraded" {
+                res.direct_dm_available = false;
+                res.direct_dm_state = "degraded_error".to_string();
+            } else {
+                res.direct_dm_available = false;
+                res.direct_dm_state = "waiting_local_node".to_string();
+            }
+        } else {
+            res.direct_dm_available = false;
+            res.direct_dm_state = "waiting_local_node".to_string();
+        }
+
         if exec_cap == "catalog_only_manual_bridge" {
-            // Unverified local providers NEVER report `is_available = true` for remote execution.
+            // Unverified local providers NEVER report `is_available = true` for remote auto-collab execution.
             res.state = "catalog_only_manual_bridge".to_string();
             res.is_available = false;
             res.is_healthy_normal = false;
@@ -687,7 +850,14 @@ pub fn resolve_hub_bot_availability(
                 }
             }
         }
+    } else if !bot.enabled {
+        res.direct_dm_available = false;
+        res.direct_dm_state = "revoked".to_string();
+    } else {
+        res.direct_dm_available = res.is_available;
+        res.direct_dm_state = res.state.clone();
     }
+    res.auto_collab_available = res.is_available;
 
     res
 }
