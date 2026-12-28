@@ -9,12 +9,18 @@ import { useBotStore } from '@/store/botStore'
 import { createEmptyScopedHubData, makeHubScopeKey, useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot, BotAccount } from '@/types'
+import { BotConnectionsSection } from './BotConnectionsSection'
 import { OverviewSection } from './OverviewSection'
 
 const runtime = vi.hoisted(() => ({ web: false }))
 vi.mock('@/lib/bridge', async (load) => ({
   ...(await load<typeof import('@/lib/bridge')>()),
   isPureWebBrowser: () => runtime.web
+}))
+// The avatar animation engine needs a real DOM.
+vi.mock('@/components/ui/GrokBotMark', async (load) => ({
+  ...(await load<typeof import('@/components/ui/GrokBotMark')>()),
+  GrokBotMark: () => null
 }))
 
 const HUB = 'hub-qa-overview'
@@ -144,5 +150,41 @@ describe('OverviewSection with Hub data', () => {
     act(() => root.render(element()))
     expect(text('overview-total-bots')).toBe('Total bots—')
     expect(text('overview-groups')).toBe('Hub group chats—')
+  })
+
+  it.each([['desktop', false], ['web', true]])('reports the same total as the Bot Connections list on %s', async (_name, web) => {
+    runtime.web = web
+    const [synced, cloud] = directory as [HubBotDirectoryItem, HubBotDirectoryItem]
+    directory = [
+      synced,
+      cloud,
+      // Same name as the others, still a separate Bot.
+      { ...cloud, routeKey: 'cloud-2', route: { ...cloud.route, botId: 'cloud-2' } },
+      { ...cloud, routeKey: 'disabled', route: { ...cloud.route, botId: 'disabled' }, enabled: false },
+      { ...cloud, routeKey: 'shared', route: { ...cloud.route, accountId: 'acct-other' } }
+    ]
+    const localOnly = { ...bot, id: 'bot-b', activeAccountId: 'acc-b', accountIds: ['acc-b'] } as Bot
+    const localAccounts = { ...accounts, 'acc-b': { ...accounts['acc-a'], id: 'acc-b', handle: 'qa-b' } }
+    useBotStore.setState(web ? { bots: [], accounts: {} } : { bots: [bot, localOnly], accounts: localAccounts })
+    setHub()
+
+    act(() => root.render(createElement(BotConnectionsSection, {
+      active: true,
+      tab: 'bot-connections',
+      accountsByPlatform: new Map(),
+      botsByAccountId: new Map(),
+      activity: { busy: false, setBusy: vi.fn(), setHint: vi.fn(), setError: vi.fn() },
+      credentialRevision: 0,
+      proxyPool: { pool: [], accountProxies: {}, refresh: vi.fn(), assignMuseProxies: vi.fn() } as never,
+      dot: { dotMetaMap: {}, refresh: vi.fn() },
+      onSelectTab: vi.fn()
+    })))
+    await settle()
+    const listed = findByTestId(container, 'settings-unified-bot-list')!.childNodes.length
+
+    act(() => root.render(element()))
+    await settle()
+    expect(listed).toBe(web ? 3 : 4)
+    expect(findByTestId(container, 'overview-total-bots')?.textContent).toContain(`Total bots${listed}`)
   })
 })

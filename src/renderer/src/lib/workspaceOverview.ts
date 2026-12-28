@@ -20,8 +20,8 @@ export interface WorkspaceHubDirectory {
 }
 
 /**
- * Single source of truth for "which Bots do I have", shared by the settings overview and the
- * Bot Connections list so both always report the same total.
+ * Which Bots the user has. Follows the same rules as the Bot Connections list; a test in
+ * `OverviewSection.hub.test.ts` renders both and compares their totals.
  *
  * Merges ONLY by the deterministic `localBotId -> routeKey` mapping, never by display name, and
  * leaves out disabled Bots and Bots other accounts shared with this one.
