@@ -527,16 +527,104 @@ export function makeHubScopeKey(hubId: string, accountId: string): string {
   return `${hubId}::${accountId}`
 }
 
+function shredDeletedMessage(msg: HubMessageView, deletedAtMs?: number, updatedAtMs?: number): HubMessageView {
+  return {
+    ...msg,
+    status: 'deleted',
+    text: '',
+    attachments: [],
+    references: [],
+    deletedAtMs: deletedAtMs ?? msg.deletedAtMs,
+    updatedAtMs: updatedAtMs !== undefined ? Math.max(msg.updatedAtMs, updatedAtMs) : msg.updatedAtMs
+  }
+}
+
+function reconcileSnapshotWithExistingMessage(
+  snap: HubMessageView,
+  existing: HubMessageView
+): HubMessageView {
+  // Strict conversation & tenant boundary guard: never merge across conversations or tenants.
+  if (existing.conversationId !== snap.conversationId) return snap
+  if (snap.tenantId && existing.tenantId && existing.tenantId !== snap.tenantId) return snap
+
+  // Terminal deletion is strictly irreversible: NEVER resurrect deleted text, attachments, or references.
+  if (snap.status === 'deleted') {
+    return shredDeletedMessage(
+      snap,
+      snap.deletedAtMs ?? existing.deletedAtMs,
+      Math.max(snap.updatedAtMs, existing.updatedAtMs)
+    )
+  }
+  if (existing.status === 'deleted') {
+    return {
+      ...snap,
+      version: Math.max(snap.version, existing.version),
+      status: 'deleted',
+      text: '',
+      attachments: [],
+      references: [],
+      deletedAtMs: existing.deletedAtMs,
+      updatedAtMs: Math.max(snap.updatedAtMs, existing.updatedAtMs)
+    }
+  }
+
+  // Authoritative monotonic version wins for active messages (protects newer WS edits from stale snapshots).
+  if (existing.version > snap.version) {
+    return {
+      ...existing,
+      tenantId: existing.tenantId || snap.tenantId,
+      authorDisplayName: existing.authorDisplayName ?? snap.authorDisplayName,
+      authorRoute: existing.authorRoute ?? snap.authorRoute,
+      replyToMessageId: existing.replyToMessageId ?? snap.replyToMessageId,
+      updatedAtMs: Math.max(existing.updatedAtMs, snap.updatedAtMs)
+    }
+  }
+  return snap
+}
+
 export function mergeSnapshotMessages(
   snapshotMessages: readonly HubMessageView[],
-  existingMessages: readonly HubMessageView[]
+  existingMessages: readonly HubMessageView[],
+  scope?: { readonly conversationId?: string; readonly tenantId?: string }
 ): readonly HubMessageView[] {
   if (existingMessages.length === 0) return snapshotMessages
-  const seenIds = new Set(snapshotMessages.map((m) => m.messageId))
-  const maxSnapshotSeq = snapshotMessages.reduce((max, m) => Math.max(max, m.seq), 0)
-  const newerLive = existingMessages.filter((m) => m.seq > maxSnapshotSeq && !seenIds.has(m.messageId))
-  if (newerLive.length === 0) return snapshotMessages
-  return [...snapshotMessages, ...newerLive].sort((a, b) => a.seq - b.seq || a.createdAtMs - b.createdAtMs)
+  const targetConvId = scope?.conversationId ?? snapshotMessages[0]?.conversationId
+  const targetTenantId = scope?.tenantId ?? snapshotMessages.find((m) => Boolean(m.tenantId))?.tenantId
+
+  const matchesScope = (m: HubMessageView): boolean => {
+    if (targetConvId && m.conversationId !== targetConvId) return false
+    if (targetTenantId && m.tenantId && m.tenantId !== targetTenantId) return false
+    return true
+  }
+
+  const existingById = new Map<string, HubMessageView>()
+  for (const existing of existingMessages) {
+    if (!matchesScope(existing)) continue
+    const prev = existingById.get(existing.messageId)
+    existingById.set(
+      existing.messageId,
+      prev ? reconcileSnapshotWithExistingMessage(prev, existing) : existing
+    )
+  }
+
+  const seenIds = new Set<string>()
+  const mergedSnapshot: HubMessageView[] = []
+  let maxSnapshotSeq = 0
+  for (const snap of snapshotMessages) {
+    seenIds.add(snap.messageId)
+    if (snap.seq > maxSnapshotSeq) maxSnapshotSeq = snap.seq
+    const existing = existingById.get(snap.messageId)
+    mergedSnapshot.push(existing ? reconcileSnapshotWithExistingMessage(snap, existing) : snap)
+  }
+
+  const newerLive: HubMessageView[] = []
+  for (const existing of existingById.values()) {
+    if (existing.seq > maxSnapshotSeq && !seenIds.has(existing.messageId)) {
+      newerLive.push(existing.status === 'deleted' ? shredDeletedMessage(existing) : existing)
+    }
+  }
+  if (newerLive.length === 0) return mergedSnapshot
+  return [...mergedSnapshot, ...newerLive].sort((a, b) => a.seq - b.seq || a.createdAtMs - b.createdAtMs)
 }
 
 export function createEmptyScopedHubData(hubId: string, accountId: string): ScopedHubData {
@@ -3265,17 +3353,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ev.payload['metadata'] && typeof ev.payload['metadata'] === 'object'
             ? (ev.payload['metadata'] as Record<string, unknown>)
             : undefined
-        nextMsgs = existingMsgs.map((m) =>
-          m.messageId === messageId
-            ? {
-                ...m,
-                text,
-                version,
-                ...(metadata ? { metadata } : {}),
-                updatedAtMs: ev.occurredAtMs
-              }
-            : m
-        )
+        nextMsgs = existingMsgs.map((m) => {
+          if (m.messageId !== messageId) return m
+          // Terminal deletion is irreversible; never resurrect deleted content or downgrade version.
+          if (m.status === 'deleted' || version < m.version) return m
+          return {
+            ...m,
+            text,
+            version,
+            ...(metadata ? { metadata } : {}),
+            updatedAtMs: Math.max(m.updatedAtMs, ev.occurredAtMs)
+          }
+        })
       } else if (ev.type === 'message.deleted') {
         const messageId = String(ev.payload['messageId'] ?? '')
         nextMsgs = existingMsgs.map((m) =>
@@ -3286,7 +3375,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 status: 'deleted',
                 attachments: [],
                 references: [],
-                deletedAtMs: ev.occurredAtMs
+                deletedAtMs: m.deletedAtMs ?? ev.occurredAtMs,
+                updatedAtMs: Math.max(m.updatedAtMs, ev.occurredAtMs)
               }
             : m
         )
@@ -6166,7 +6256,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                     ...prev.messagesByConversationId,
                     [effectiveActiveConvId]: mergeSnapshotMessages(
                       snapshot.messages,
-                      prev.messagesByConversationId[effectiveActiveConvId] ?? []
+                      prev.messagesByConversationId[effectiveActiveConvId] ?? [],
+                      { conversationId: effectiveActiveConvId, tenantId: session.tenantId }
                     )
                   }
                 }),
@@ -6477,7 +6568,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ...prev.messagesByConversationId,
             [conversationId]: mergeSnapshotMessages(
               snapshot.messages,
-              prev.messagesByConversationId[conversationId] ?? []
+              prev.messagesByConversationId[conversationId] ?? [],
+              { conversationId, tenantId: session.tenantId }
             )
           },
           cursorsByConversationId: {
@@ -7341,7 +7433,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           messagesByConversationId: {
             ...prev.messagesByConversationId,
             [conversationId]: (prev.messagesByConversationId[conversationId] ?? []).map((m) =>
-              m.messageId === messageId ? res.data : m
+              m.messageId === messageId ? reconcileSnapshotWithExistingMessage(res.data, m) : m
             )
           }
         }))
@@ -7364,7 +7456,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           messagesByConversationId: {
             ...prev.messagesByConversationId,
             [conversationId]: (prev.messagesByConversationId[conversationId] ?? []).map((m) =>
-              m.messageId === messageId ? res.data : m
+              m.messageId === messageId ? reconcileSnapshotWithExistingMessage(res.data, m) : m
             )
           }
         }))

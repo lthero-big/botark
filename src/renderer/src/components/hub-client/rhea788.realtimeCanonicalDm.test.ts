@@ -1013,4 +1013,332 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
     // Both settled -> openingDirectDm returns cleanly to false
     expect(useHubConnectionStore.getState().openingDirectDm).toBe(false)
   })
+
+  it('reconciles stale late snapshots against in-flight WS higher-version edits & terminal deletes without resurrecting deleted content or leaking across accounts', async () => {
+    const hubId = 'hub-r788-snap-race'
+    const ownerAccountId = 'acct-owner-iso'
+    const peerAccountId = 'acct-peer-iso'
+    const convId = 'conv_iso_snap_race'
+    const now = Date.now()
+    const ownerScopeKey = makeHubScopeKey(hubId, ownerAccountId)
+    const peerScopeKey = makeHubScopeKey(hubId, peerAccountId)
+
+    const m1v1 = {
+      tenantId: 't-owner',
+      messageId: 'msg-edit-1',
+      conversationId: convId,
+      seq: 1,
+      authorId: 'u-owner',
+      authorKind: 'human' as const,
+      authorDeviceId: 'dev-mac',
+      text: 'original-v1-text',
+      version: 1,
+      status: 'active' as const,
+      createdAtMs: now - 5_000,
+      updatedAtMs: now - 5_000
+    }
+    const m2v1 = {
+      tenantId: 't-owner',
+      messageId: 'msg-del-2',
+      conversationId: convId,
+      seq: 2,
+      authorId: 'u-owner',
+      authorKind: 'human' as const,
+      authorDeviceId: 'dev-mac',
+      text: 'retracted-secret-content',
+      version: 1,
+      status: 'active' as const,
+      attachments: [
+        {
+          attachmentId: 'att-del-1',
+          name: 'private.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 32,
+          sha256: 'abc123',
+          uploadedBy: 'u-owner',
+          createdAtMs: now - 4_000
+        }
+      ],
+      references: [
+        {
+          kind: 'message_ref' as const,
+          conversationId: convId,
+          messageId: 'msg-edit-1'
+        }
+      ],
+      createdAtMs: now - 4_000,
+      updatedAtMs: now - 4_000
+    }
+    const peerSentinelMsg = {
+      tenantId: 't-peer',
+      messageId: 'msg-peer-only',
+      conversationId: 'conv_peer_private',
+      seq: 99,
+      authorId: 'u-peer',
+      authorKind: 'human' as const,
+      authorDeviceId: 'dev-peer',
+      text: 'PEER-PRIVATE-SENTINEL',
+      version: 5,
+      status: 'active' as const,
+      createdAtMs: now,
+      updatedAtMs: now
+    }
+
+    // 1. Direct unit checks on mergeSnapshotMessages:
+    //    (a) Stale v1 snapshot MUST NOT overwrite higher-version edit OR resurrect deleted message
+    const liveEditedM1 = { ...m1v1, tenantId: '', version: 2, text: 'edited-v2-live', updatedAtMs: now - 1_000 }
+    const liveDeletedM2 = {
+      ...m2v1,
+      tenantId: '',
+      status: 'deleted' as const,
+      text: '',
+      attachments: [],
+      references: [],
+      deletedAtMs: now - 500,
+      updatedAtMs: now - 500
+    }
+    const mergedAfterStaleSnap = mergeSnapshotMessages(
+      [m1v1, m2v1],
+      [
+        liveEditedM1,
+        liveDeletedM2,
+        // Cross-conversation / cross-tenant messages MUST be rejected (zero cross-account pollution)
+        { ...m1v1, tenantId: 't-other', version: 99, text: 'CROSS-TENANT-POISON' },
+        { ...m2v1, conversationId: 'conv_other', version: 99, text: 'CROSS-CONV-POISON' },
+        peerSentinelMsg
+      ],
+      { conversationId: convId, tenantId: 't-owner' }
+    )
+    expect(mergedAfterStaleSnap.map((m) => m.messageId)).toEqual(['msg-edit-1', 'msg-del-2'])
+    expect(mergedAfterStaleSnap[0]).toMatchObject({
+      messageId: 'msg-edit-1',
+      tenantId: 't-owner',
+      version: 2,
+      text: 'edited-v2-live',
+      status: 'active'
+    })
+    expect(mergedAfterStaleSnap[1]).toMatchObject({
+      messageId: 'msg-del-2',
+      tenantId: 't-owner',
+      status: 'deleted',
+      text: '',
+      attachments: [],
+      references: [],
+      deletedAtMs: now - 500
+    })
+
+    //    (b) Genuinely newer snapshot (higher version edit OR server-side deletion) MUST advance/shred local state
+    const newerSnapM1 = { ...m1v1, version: 3, text: 'authoritative-v3-from-snap', updatedAtMs: now + 100 }
+    const newerSnapM2Deleted = {
+      ...m2v1,
+      status: 'deleted' as const,
+      text: '',
+      attachments: [],
+      references: [],
+      deletedAtMs: now + 100,
+      updatedAtMs: now + 100
+    }
+    const mergedNewerSnap = mergeSnapshotMessages(
+      [newerSnapM1, newerSnapM2Deleted],
+      [liveEditedM1, m2v1],
+      { conversationId: convId, tenantId: 't-owner' }
+    )
+    expect(mergedNewerSnap[0]).toMatchObject({ version: 3, text: 'authoritative-v3-from-snap', status: 'active' })
+    expect(mergedNewerSnap[1]).toMatchObject({ status: 'deleted', text: '', attachments: [], references: [] })
+
+    // 2. End-to-end store race: selectConversation starts stale snapshot fetch ->
+    //    WS delivers higher-version edit + delete + new append while snapshot is in flight ->
+    //    late stale snapshot resolves -> edited v2 preserved, deleted message NEVER resurrected,
+    //    stale out-of-order WS edit blocked, and peer account scope untouched.
+    let releaseStaleSnapshot!: () => void
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes(`/conversations/${convId}/snapshot`)) {
+        return new Promise<Response>((resolve) => {
+          releaseStaleSnapshot = () =>
+            resolve(
+              new Response(
+                JSON.stringify({
+                  ok: true,
+                  conversation: {
+                    tenantId: 't-owner',
+                    accountId: ownerAccountId,
+                    conversationId: convId,
+                    kind: 'dm',
+                    title: 'Grok',
+                    createdBy: 'u-owner',
+                    createdAtMs: now - 10_000,
+                    updatedAtMs: now - 4_000,
+                    latestSeq: 2,
+                    participants: []
+                  },
+                  messages: [m1v1, m2v1],
+                  resumeCursor: 'cur-stale-2'
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+              )
+            )
+        })
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      )
+    })
+
+    const origSelectConversation = useHubConnectionStore.getInitialState().selectConversation
+    useHubConnectionStore.setState({
+      profiles: [
+        {
+          id: 'prof-snap-race',
+          displayName: 'Synth Hub',
+          endpointUrl: 'https://hub.synth.invalid',
+          wsUrl: 'wss://hub.synth.invalid/api/hub/v1/ws',
+          hubId,
+          hubVersion: '0.1.0',
+          protocolVersion: '1',
+          minClientVersion: null,
+          compatibility: null,
+          latencyMs: 5,
+          serverTimeMs: now,
+          clockOffsetMs: 0,
+          tlsEnabled: true,
+          connectionState: 'connected',
+          lastError: null,
+          lastProbedAtMs: now,
+          accounts: [
+            {
+              accountId: ownerAccountId,
+              tenantId: 't-owner',
+              ownerId: 'u-owner',
+              deviceId: 'dev-web-race',
+              deviceName: 'Web',
+              deviceKeyFingerprint: 'fp-race',
+              sessionId: 'sess-race',
+              accessToken: 'tok',
+              refreshToken: 'ref',
+              accessExpiresAtMs: now + 3_600_000,
+              refreshExpiresAtMs: now + 86_400_000,
+              scopes: ['sync:write'],
+              pairedAtMs: now
+            }
+          ]
+        }
+      ],
+      activeProfileId: 'prof-snap-race',
+      activeAccountId: ownerAccountId,
+      wsStatus: 'connected',
+      scopedData: {
+        [ownerScopeKey]: {
+          ...createEmptyScopedHubData(hubId, ownerAccountId),
+          messagesByConversationId: { [convId]: [m1v1, m2v1] }
+        },
+        [peerScopeKey]: {
+          ...createEmptyScopedHubData(hubId, peerAccountId),
+          messagesByConversationId: { conv_peer_private: [peerSentinelMsg] }
+        }
+      },
+      selectConversation: origSelectConversation
+    })
+
+    // Start snapshot request while server still returns stale v1 active state
+    const selectPromise = useHubConnectionStore.getState().selectConversation(convId)
+    await vi.waitFor(() => expect(typeof releaseStaleSnapshot).toBe('function'))
+
+    // While snapshot HTTP is in flight, live WS delivers v2 edit on m1, delete on m2, and append m3
+    useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, ownerAccountId, {
+      conversationId: convId,
+      opaqueCursor: 'cur-3',
+      event: {
+        eventId: 'ev-edit-m1-v2',
+        conversationId: convId,
+        visibleSeq: 3,
+        type: 'message.edited',
+        actorId: 'u-owner',
+        occurredAtMs: now + 10,
+        payload: { messageId: 'msg-edit-1', text: 'edited-v2-in-flight', version: 2 }
+      }
+    })
+    useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, ownerAccountId, {
+      conversationId: convId,
+      opaqueCursor: 'cur-4',
+      event: {
+        eventId: 'ev-del-m2',
+        conversationId: convId,
+        visibleSeq: 4,
+        type: 'message.deleted',
+        actorId: 'u-owner',
+        occurredAtMs: now + 20,
+        payload: { messageId: 'msg-del-2' }
+      }
+    })
+    useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, ownerAccountId, {
+      conversationId: convId,
+      opaqueCursor: 'cur-5',
+      event: {
+        eventId: 'ev-create-m3',
+        conversationId: convId,
+        visibleSeq: 5,
+        type: 'message.created',
+        actorId: 'u-owner',
+        occurredAtMs: now + 30,
+        payload: { messageId: 'msg-new-3', text: 'appended-while-in-flight', authorKind: 'human', version: 1 }
+      }
+    })
+
+    // Late stale v1 snapshot resolves NOW
+    releaseStaleSnapshot()
+    await selectPromise
+
+    const finalMsgs =
+      useHubConnectionStore.getState().scopedData[ownerScopeKey]?.messagesByConversationId[convId] ?? []
+    expect(finalMsgs.map((m) => m.messageId)).toEqual(['msg-edit-1', 'msg-del-2', 'msg-new-3'])
+    expect(finalMsgs[0]).toMatchObject({ version: 2, text: 'edited-v2-in-flight', status: 'active' })
+    expect(finalMsgs[1]).toMatchObject({ status: 'deleted', text: '', attachments: [], references: [] })
+    expect(finalMsgs[2]).toMatchObject({ version: 1, text: 'appended-while-in-flight', status: 'active' })
+
+    // Out-of-order stale WS edit MUST NOT downgrade m1 or resurrect deleted m2
+    useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, ownerAccountId, {
+      conversationId: convId,
+      opaqueCursor: 'cur-6',
+      event: {
+        eventId: 'ev-stale-edit-m1',
+        conversationId: convId,
+        visibleSeq: 6,
+        type: 'message.edited',
+        actorId: 'u-owner',
+        occurredAtMs: now + 40,
+        payload: { messageId: 'msg-edit-1', text: 'stale-v1-replay', version: 1 }
+      }
+    })
+    useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, ownerAccountId, {
+      conversationId: convId,
+      opaqueCursor: 'cur-7',
+      event: {
+        eventId: 'ev-stale-edit-m2',
+        conversationId: convId,
+        visibleSeq: 7,
+        type: 'message.edited',
+        actorId: 'u-owner',
+        occurredAtMs: now + 50,
+        payload: { messageId: 'msg-del-2', text: 'MUST-NOT-RESURRECT', version: 2 }
+      }
+    })
+
+    const afterOutOfOrder =
+      useHubConnectionStore.getState().scopedData[ownerScopeKey]?.messagesByConversationId[convId] ?? []
+    expect(afterOutOfOrder[0]).toMatchObject({ version: 2, text: 'edited-v2-in-flight', status: 'active' })
+    expect(afterOutOfOrder[1]).toMatchObject({ status: 'deleted', text: '', attachments: [], references: [] })
+
+    // Peer account scope remains strictly isolated and untouched
+    expect(
+      useHubConnectionStore.getState().scopedData[peerScopeKey]?.messagesByConversationId['conv_peer_private']
+    ).toEqual([peerSentinelMsg])
+    expect(
+      useHubConnectionStore.getState().scopedData[peerScopeKey]?.messagesByConversationId[convId]
+    ).toBeUndefined()
+    fetchSpy.mockRestore()
+  })
 })
