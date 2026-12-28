@@ -120,4 +120,17 @@ describe.skipIf(!dom)('RHEA-781 DOM', () => {
     expect(document.querySelector('button')).toBeNull()
     await act(async () => app.unmount())
   })
+  it('maps mounted KaTeX to TeX without exposing blocked commands', async () => {
+    const { act, createElement } = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const { MarkdownText } = await import('@/components/chat/MarkdownText')
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const app = createRoot(root)
+    await act(async () => app.render(createElement(MarkdownText, {
+      text: 'Math $x^2$ and $\\href{javascript:alert(1)}{click}$'
+    })))
+    expect(root.querySelector('[data-markdown-copy]')?.getAttribute('data-markdown-copy')).toBe('x^2')
+    expect(root.innerHTML).not.toContain('javascript:')
+    await act(async () => app.unmount())
+  })
 })

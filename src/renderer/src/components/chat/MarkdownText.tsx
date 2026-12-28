@@ -398,29 +398,26 @@ function findBracketMathClose(text: string, from: number, closer: '\\)' | '\\]')
 function renderMathNode(tex: string, rawSource: string, displayMode: boolean, key: string, inlineContext: boolean): ReactNode {
   const html = renderKatexHtml(tex, displayMode)
   if (html === null) return rawSource
-  if (!displayMode) {
-    return (
-      <span
-        key={key}
-        className="inline-block max-w-full align-middle text-ink"
-        data-markdown-math="true" data-markdown-copy={tex} dangerouslySetInnerHTML={{ __html: html }}
-      />
-    )
-  }
-  if (inlineContext) {
-    return (
-      <span
-        key={key}
-        className="my-2 block overflow-x-auto py-1 text-ink"
-        data-markdown-math="true" data-markdown-copy={tex} dangerouslySetInnerHTML={{ __html: html }}
-      />
-    )
-  }
+  // Keep raw TeX out of static exports and never reintroduce blocked KaTeX
+  // commands into the copy/quote stream. Only mounted text needs the mapping.
+  const excluded = /\\(?:href|url|includegraphics|html\w*)\b|javascript\s*:/i.test(tex)
+  const Wrapper = displayMode && !inlineContext ? 'div' : 'span'
   return (
-    <div
+    <Wrapper
       key={key}
-      className="my-2.5 overflow-x-auto py-1 text-ink"
-      data-markdown-math="true" data-markdown-copy={tex} dangerouslySetInnerHTML={{ __html: html }}
+      className={!displayMode
+        ? 'inline-block max-w-full align-middle text-ink'
+        : inlineContext
+          ? 'my-2 block overflow-x-auto py-1 text-ink'
+          : 'my-2.5 overflow-x-auto py-1 text-ink'}
+      data-markdown-math="true"
+      data-quote-exclude={excluded || undefined}
+      ref={(node: HTMLElement | null) => {
+        if (!node) return
+        if (excluded) delete node.dataset.markdownCopy
+        else node.dataset.markdownCopy = tex
+      }}
+      dangerouslySetInnerHTML={{ __html: html }}
     />
   )
 }
