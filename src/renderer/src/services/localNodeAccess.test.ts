@@ -42,6 +42,13 @@ it('registers minimal data, joins A/B by tuple, gates mentions and discovery, an
   const bots = workspaceDirectory([...cloud, local, local, { ...local, tenantId: 'foreign' },
     { ...local, workspaceId: 'other' }, { ...local, visibilityScope: 'owner_only' }], policy, hubId, accountId, tenantId)
   expect(bots).toEqual([...cloud, local])
+  const inherited = { ...cloud[0]!, visibilityScope: undefined }
+  const visible = (b: HubBotDirectoryItem) => workspaceDirectory([b], policy, hubId, accountId, tenantId)
+  expect(visible(inherited)).toEqual([inherited])
+  expect(directoryLabel(inherited, [], true)).toContain('已共享')
+  expect(visible({ ...inherited, visibilityScope: 'owner_only' })).toEqual([])
+  expect(visible({ ...inherited, workspaceId: 'other' })).toEqual([])
+  expect(visible({ ...inherited, locality: 'desktop_local_node', executionNodeId: node.nodeId })).toEqual([])
   expect(workspaceDirectory([local], { ...policy, workspaceMode: 'isolated_account' }, hubId, accountId, tenantId)).toEqual([])
   expect(new Set(bots.map(b => directoryLabel(b, [node], true))).size).toBe(3)
   expect(relayReady(local, [node], false)).toBe(false)

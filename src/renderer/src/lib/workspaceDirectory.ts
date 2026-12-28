@@ -13,7 +13,10 @@ export function workspaceDirectory(bots: readonly HubBotDirectoryItem[], policy:
       bot.workspaceId === policy.workspaceId && bot.collaborationMode === 'shared_workspace'
     const own = bot.route.accountId === accountId
     const privateBot = own && bot.visibilityScope === 'owner_only' && !bot.workspaceId
-    const visibleShared = shared && bot.visibilityScope === 'shared_workspace'
+    // Rust cloud connectors inherit workspace visibility unless explicitly private.
+    const visibleShared = shared && (bot.locality === 'cloud_bot'
+      ? bot.visibilityScope !== 'owner_only'
+      : bot.visibilityScope === 'shared_workspace')
     if (!own && !visibleShared) continue
     if (bot.locality === 'desktop_local_node' && (!bot.executionNodeId || (!privateBot && !visibleShared))) continue
     unique.set(bot.routeKey, bot)
@@ -39,17 +42,27 @@ export function compatibleMembers(bots: readonly HubBotDirectoryItem[], accountI
     !bots.some(b => b.locality === 'desktop_local_node' && b.visibilityScope !== 'shared_workspace')
 }
 
-export function directoryLabel(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], connected: boolean) {
+export function directoryStatus(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], connected: boolean) {
   const node = directoryNode(bot, nodes)
   const local = bot.locality === 'desktop_local_node'
   const health = !connected || !node ? '节点待确认' : freshNode(node) ? '节点在线 · 心跳正常' :
     node.status === 'online' ? '心跳超时' : '节点离线'
   const login = { ready: '已登录就绪', login_required: '请在桌面登录', auth_expired: '登录过期', error: '连接异常', unknown: '登录未知' }
   const manual = local ? bot.providerId !== 'gemini-web' || bot.executionCapability !== 'remote_isolated_relay' : lacksIsolation(bot)
-  const channel = local ? [node?.displayName ?? '桌面', bot.executionNodeId?.slice(-6), health, login[bot.connectorState ?? 'unknown']].join(' · ') :
-    bot.executionCapability === 'private_gateway' || bot.effectiveLocality === 'hub_private_gateway' ? '私有网关' : '云端直连'
-  const status = manual ? '仅目录可见 · 官方 MCP 或手工桥接' :
-    relayReady(bot, nodes, connected) ? '可远程执行' : '不可执行 · 请检查连接与授权'
-  return [bot.accountAlias, bot.providerId, bot.route.accountId, bot.route.botId.slice(-8), channel, status,
-    bot.visibilityScope === 'shared_workspace' ? '已共享 · ' + bot.workspaceId : '仅本人跨端私有'].join(' · ')
+  const shared = bot.visibilityScope === 'shared_workspace' || (bot.locality === 'cloud_bot' &&
+    bot.visibilityScope !== 'owner_only' && bot.collaborationMode === 'shared_workspace' && !!bot.workspaceId)
+  return {
+    node: local ? [node?.displayName ?? '桌面', bot.executionNodeId?.slice(-6), health].filter(Boolean).join(' · ') : undefined,
+    connector: local ? login[bot.connectorState ?? 'unknown'] :
+      bot.executionCapability === 'private_gateway' || bot.effectiveLocality === 'hub_private_gateway' ? '私有网关' : '云端直连',
+    execution: manual ? '仅目录可见 · 官方 MCP 或手工桥接' :
+      relayReady(bot, nodes, connected) ? '可远程执行' : '不可执行 · 请检查连接与授权',
+    visibility: shared ? (bot.workspaceId ? '已共享 · ' + bot.workspaceId : '已共享') : '仅本人跨端私有'
+  }
+}
+
+export function directoryLabel(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], connected: boolean) {
+  const { node, connector, execution, visibility } = directoryStatus(bot, nodes, connected)
+  return [bot.accountAlias, bot.providerId, bot.route.accountId, bot.route.botId.slice(-8),
+    node, connector, execution, visibility].filter(Boolean).join(' · ')
 }

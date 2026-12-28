@@ -439,3 +439,89 @@ describe('RHEA-679 Finding 2: bot.updated WS projection & already-open HubGemini
     expect(getTextContent(inspector)).toContain('星辰架构师')
   })
 })
+
+describe('RHEA-762 private directory live changes', () => {
+  const store = useHubConnectionStore
+  const previous = store.getState()
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => {
+    store.setState(previous, true)
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  function setup() {
+    const { hubId, accountId, scopeKey } = makeFixture()
+    const active = () => store.getState().getActiveScopedData()!
+    const cloud = active().bots[0]!
+    const route = { hubId, accountId, providerId: 'gemini-web' as const, botId: 'mac' }
+    const routeKey = [hubId, route.providerId, accountId, route.botId].join('::')
+    const local: HubBotDirectoryItem = {
+      ...cloud, route, routeKey, providerId: route.providerId, locality: 'desktop_local_node',
+      visibilityScope: 'owner_only', executionNodeId: 'mac', connectorState: 'ready',
+      executionCapability: 'remote_isolated_relay'
+    }
+    const setBots = (bots: HubBotDirectoryItem[]) => store.setState({
+      scopedData: { [scopeKey]: { ...active(), bots } }
+    })
+    const sync = vi.fn(async () => {})
+    store.setState({ syncActiveHub: sync })
+    const emit = (type: string, version: number, patch: Record<string, unknown>) =>
+      store.getState().applyLiveWsEventForTest(hubId, accountId, {
+        conversationId: '__hub__', opaqueCursor: '',
+        event: { eventId: String(version), conversationId: '__hub__', visibleSeq: version,
+          type, actorId: accountId, occurredAtMs: Date.now(),
+          payload: { route, routeKey, configSeq: version, ...patch } }
+      })
+    return { cloud, local, active, setBots, emit, sync, accountId, hubId }
+  }
+
+  it('fetches new routes through the authorized snapshot and coalesces status and scope changes', async () => {
+    const { cloud, local, active, setBots, emit, sync } = setup()
+    sync.mockImplementationOnce(async () => setBots([cloud, local]))
+    emit('bot.updated', 3, { displayName: 'Mac', visibilityScope: 'owner_only' })
+    expect(active().bots).toEqual([cloud])
+    await vi.advanceTimersByTimeAsync(150)
+    expect(active().bots).toEqual([cloud, local])
+    emit('bot.updated', 4, { connectorState: 'auth_expired', executionCapability: 'catalog_only_manual_bridge',
+      visibilityScope: 'shared_workspace', workspaceId: 'ws_demo' })
+    expect(active().bots[1]).toMatchObject({ connectorState: 'auth_expired', executionCapability: 'catalog_only_manual_bridge',
+      visibilityScope: 'shared_workspace', workspaceId: 'ws_demo' })
+    emit('bot.updated', 5, { connectorState: 'ready', visibilityScope: 'owner_only' })
+    emit('bot.updated', 4, { connectorState: 'error' })
+    expect(active().bots[1]).toMatchObject({ connectorState: 'ready', visibilityScope: 'owner_only' })
+    expect(active().bots[1]?.workspaceId).toBeUndefined()
+    expect(sync).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(150)
+    expect(sync).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps owner routes and node bindings during scope narrowing and mode switches', async () => {
+    const { cloud, local, active, setBots, emit, sync, hubId, accountId } = setup()
+    const getStatus = vi.fn(async () => ({ hubId, accountId, exposedBotKeys: [local.routeKey] }))
+    vi.stubGlobal('window', { ...window, botark: { executionNode: { getStatus } } })
+    setBots([cloud, local])
+    emit('bot.revoked', 3, { reason: 'bot_scope_owner_only' })
+    expect(sync).toHaveBeenCalledOnce()
+    expect(active().bots).toEqual([cloud, local])
+    setBots([cloud, { ...local, visibilityScope: 'shared_workspace', workspaceId: 'ws_old' },
+      { ...cloud, route: { ...cloud.route, accountId: 'other' }, routeKey: 'foreign' }])
+    vi.spyOn(hubClient, 'updateWorkspaceMembership').mockImplementation(async (_, input) => ({
+      deduplicated: false,
+      policy: { hubId, accountId, tenantId: 'default', accountAlias: 'QA', providerId: 'gemini' as const, ownerId: 'qa',
+        collaborationMode: input.workspaceMode, workspaceMode: input.workspaceMode, workspaceId: input.workspaceId ?? undefined,
+        revision: 'v3', denied: [], updatedAtMs: Date.now() },
+      impact: { nextMode: input.workspaceMode, nextRevision: 'v3', revokedGroupConversationIds: [],
+        revokedDelegationIds: [], revokedGrantIds: [], closedStreamCount: 0, dmHistoryMigrated: false as const, credentialsIsolated: true as const }
+    }))
+    for (const mode of ['isolated_account', 'shared_workspace'] as const) {
+      const result = await store.getState().switchCollaborationMode(mode, mode === 'shared_workspace' ? 'ws_new' : undefined)
+      expect(result.ok).toBe(true)
+      expect(active().bots.map(b => b.routeKey)).toEqual([cloud.routeKey, local.routeKey])
+      expect(active().bots[1]?.visibilityScope).toBe('owner_only')
+      expect(active().bots[1]?.workspaceId).toBeUndefined()
+    }
+    expect(getStatus).not.toHaveBeenCalled()
+  })
+})

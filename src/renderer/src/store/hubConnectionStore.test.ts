@@ -223,11 +223,11 @@ describe('useHubConnectionStore real dual-Hub loopback integration', () => {
     if (!pairedA.ok) return
     expect(pairedA.accountId).toBe('work')
 
-    // Legacy preview lacks explicit visibilityScope. Only the owner route may enter the directory.
+    // Verify both duplicate-name Grok bots ("每日新闻推荐") are visible in shared_workspace
     const scopeA = useHubConnectionStore.getState().getActiveScopedData()!
     const newsBotsBefore = scopeA.bots.filter((b) => b.displayName === '每日新闻推荐')
-    expect(newsBotsBefore).toHaveLength(1)
-    expect(newsBotsBefore.map((b) => b.route.accountId).sort()).toEqual(['work'])
+    expect(newsBotsBefore).toHaveLength(2)
+    expect(newsBotsBefore.map((b) => b.route.accountId).sort()).toEqual(['home', 'work'])
 
     // 3. Refresh short-lived token via POST /api/hub/v1/sessions/refresh
     const tokenBefore = useHubConnectionStore.getState().getActiveSession()!.accessToken
@@ -304,7 +304,7 @@ describe('useHubConnectionStore real dual-Hub loopback integration', () => {
         )
     ).toBe(true)
 
-    // Isolation preserves the owner route.
+    // 7. Switch Hub A `work` account from `shared_workspace` -> `isolated_account` -> `home` duplicate bot disappears!
     const switchedMode = await useHubConnectionStore
       .getState()
       .switchCollaborationMode('isolated_account')

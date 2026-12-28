@@ -517,6 +517,14 @@ describe('RHEA-654 Unified Workspace & AC-7 Zero-Regression Verification', () =>
       expect(surface.textContent).toContain('手工桥接')
       expect(surface.textContent).toContain('节点在线')
     }
+    const summaries = findAll(sidebar, n => n.tagName === 'SUMMARY')
+    expect(summaries).toHaveLength(providers.length)
+    for (const summary of summaries) {
+      expect(summary.textContent).toContain('节点在线 · 心跳正常')
+      expect(summary.textContent).toContain('已登录就绪')
+      expect(summary.textContent).toContain('仅目录可见 · 官方 MCP 或手工桥接')
+      expect(summary.textContent).toContain('仅本人跨端私有')
+    }
     expect(sidebar.textContent).not.toContain('发起私聊或群聊')
     expect(findAll(drawerContainer, n => n.getAttribute('aria-label') === '工作区 ID')).toHaveLength(0)
   })

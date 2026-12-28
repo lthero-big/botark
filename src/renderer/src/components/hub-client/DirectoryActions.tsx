@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
 import { getOfficialHttpsUrl } from '@/lib/platformCapabilities'
-import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
+import { directoryStatus, relayReady } from '@/lib/workspaceDirectory'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 
@@ -42,13 +42,14 @@ export function SyncedBots({ query }: { query: string }) {
   return <section className="space-y-1 px-2 py-2 text-xs text-ink-secondary" aria-label="我的跨端 Bot">
     <h3 className="font-medium">我的跨端 Bot · {bots.length}</h3>
     {bots.map(b => {
-      const label = directoryLabel(b, scope.nodes, connected)
+      const status = directoryStatus(b, scope.nodes, connected)
       return <details key={b.routeKey} className="rounded-lg p-2 open:bg-surface">
         <summary className="cursor-pointer break-words text-ink">
           {b.displayName} · {b.providerId}
-          <span className="block text-[11px] text-ink-muted">{label.split(' · ').slice(4, 8).join(' · ')}</span>
+          <span className="block text-[11px] text-ink-muted">{status.node} · {status.connector}</span>
+          <span className="block break-all text-[11px]">{status.execution} · {status.visibility}</span>
         </summary>
-        <p className="my-2 break-all">{label}</p>
+        <p className="my-2 break-all">{b.accountAlias} · {b.route.accountId} · {b.route.botId.slice(-8)}</p>
         {relayReady(b, scope.nodes, connected) && <button type="button" className="mb-2 underline"
           onClick={() => open(true, b.routeKey)}>发起私聊或群聊</button>}
         <DirectoryActions bot={b} />

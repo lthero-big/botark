@@ -2190,6 +2190,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     if (bridge) void pruneLocalNode(bridge, hubId, accountId, key => key === routeKey).catch(() => undefined)
   }
 
+  const scheduleDirectorySync = (scopeKey: string) => {
+    const existingTimer = configSyncDebounceTimers.get(scopeKey)
+    if (existingTimer) clearTimeout(existingTimer)
+    const timer = setTimeout(() => {
+      configSyncDebounceTimers.delete(scopeKey)
+      if (get().wsStatus === 'revoked') return
+      if (get().getActiveScopeKey() !== scopeKey) return
+      void get().syncActiveHub()
+    }, 150)
+    configSyncDebounceTimers.set(scopeKey, timer)
+  }
+
   const applyLiveWsEvent = (
     hubId: string,
     accountId: string,
@@ -2211,11 +2223,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return
     }
 
-    if (/^(node\.|workspace\.|bot\.batch_)/.test(ev.type) && get().getActiveScopeKey() === scopeKey) {
-      void get().syncActiveHub()
-    }
     if (ev.type === 'bot.revoked') {
-      if (typeof ev.payload.routeKey === 'string') invalidateBot(hubId, accountId, ev.payload.routeKey)
+      const { route, routeKey, reason, revokedRouteKeys } = ev.payload
+      const narrowed = reason === 'bot_scope_owner_only' && route && typeof route === 'object' &&
+        'accountId' in route && route.accountId === accountId
+      if (!narrowed && typeof routeKey === 'string') invalidateBot(hubId, accountId, routeKey)
+      if (Array.isArray(revokedRouteKeys)) {
+        const revoked = new Set(revokedRouteKeys)
+        updateScopeData(hubId, accountId, prev => ({
+          ...prev, bots: prev.bots.filter(b => b.route.accountId === accountId || !revoked.has(b.routeKey))
+        }))
+      }
       if (get().getActiveScopeKey() === scopeKey) void get().syncActiveHub()
       return
     }
@@ -2252,15 +2270,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         void usePromptStore.getState().refreshFromHub()
         return
       }
-      const existingTimer = configSyncDebounceTimers.get(scopeKey)
-      if (existingTimer) clearTimeout(existingTimer)
-      const timer = setTimeout(() => {
-        configSyncDebounceTimers.delete(scopeKey)
-        if (get().wsStatus === 'revoked') return
-        if (get().getActiveScopeKey() !== scopeKey) return
-        void get().syncActiveHub()
-      }, 150)
-      configSyncDebounceTimers.set(scopeKey, timer)
+      scheduleDirectorySync(scopeKey)
       return
     }
 
@@ -2357,8 +2367,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         typeof ev.payload['previousDisplayName'] === 'string'
           ? ev.payload['previousDisplayName']
           : undefined
-      if (!displayName) return
-
       const routeKey = buildBotRouteKey(route)
       const entityKey = `bot:${routeKey}`
       const incomingVersion = readNumericVersion(
@@ -2372,6 +2380,28 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (incomingVersion !== undefined && incomingVersion <= appliedVersion) {
         return
       }
+
+      // Partial WS frames cannot establish authorization for a newly published route.
+      // Refresh from the scoped directory even if config.changed has the same sequence.
+      const currentBot = get().scopedData[scopeKey]?.bots.find(b => b.routeKey === routeKey)
+      if (!currentBot) {
+        scheduleDirectorySync(scopeKey)
+        return
+      }
+      const { connectorState, executionCapability, visibilityScope, workspaceId } = ev.payload
+      const status: Partial<HubBotDirectoryItem> = {
+        ...(connectorState === 'ready' || connectorState === 'login_required' || connectorState === 'auth_expired' ||
+          connectorState === 'unknown' || connectorState === 'error' ? { connectorState } : {}),
+        ...(executionCapability === 'remote_isolated_relay' || executionCapability === 'catalog_only_manual_bridge' ||
+          executionCapability === 'cloud_direct' || executionCapability === 'private_gateway' ? { executionCapability } : {}),
+        ...(visibilityScope === 'shared_workspace' || visibilityScope === 'owner_only' ? { visibilityScope } : {}),
+        ...(visibilityScope === 'owner_only' || workspaceId === null ? { workspaceId: undefined } :
+          typeof workspaceId === 'string' ? { workspaceId } : {})
+      }
+      const refreshAvailability =
+        (['connectorState', 'executionCapability', 'visibilityScope', 'workspaceId'] as const)
+          .some(field => field in status && status[field] !== currentBot[field]) ||
+        (typeof ev.payload.enabled === 'boolean' && ev.payload.enabled !== currentBot.enabled)
 
       // Advance local rename epoch so an older in-flight PATCH failure cannot overwrite newer WS truth
       const epochKey = `${scopeKey}::${routeKey}`
@@ -2415,7 +2445,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           : Date.now()
 
       updateScopeData(hubId, accountId, (prev) => {
-        const projected = projectBotRenameIntoScopedData(prev, route, displayName, {
+        const projected = projectBotRenameIntoScopedData(prev, route, displayName || currentBot.displayName, {
           previousDisplayName,
           localRenamedTitles
         })
@@ -2431,6 +2461,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           if (!matchesRoute) return b
           return {
             ...b,
+            ...status,
+            ...(refreshAvailability ? { availability: undefined } : {}),
             ...(payloadAvatar !== undefined ? { avatar: payloadAvatar } : {}),
             ...(payloadRole !== undefined ? { role: payloadRole } : {}),
             ...(payloadGroupId !== undefined ? { groupId: payloadGroupId } : {}),
@@ -2497,7 +2529,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
         return {
           ...projected,
-          bots: nextBots,
+          bots: nextBots.filter(b => b.routeKey !== routeKey || b.route.accountId === accountId ||
+            workspaceDirectory([b], prev.policy, hubId, accountId, b.tenantId).length > 0),
           connectors: nextConnectors,
           ...(incomingVersion !== undefined
             ? {
@@ -2514,20 +2547,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         activeBotRunsByConversationId: projectBotRenameIntoActiveRuns(
           st.activeBotRunsByConversationId,
           route,
-          displayName
+          displayName || currentBot.displayName
         )
       }))
 
       // Reuse 150ms debounced full sync so authoritative `systemInstruction` & directory state converge
-      const existingTimer = configSyncDebounceTimers.get(scopeKey)
-      if (existingTimer) clearTimeout(existingTimer)
-      const timer = setTimeout(() => {
-        configSyncDebounceTimers.delete(scopeKey)
-        if (get().wsStatus === 'revoked') return
-        if (get().getActiveScopeKey() !== scopeKey) return
-        void get().syncActiveHub()
-      }, 150)
-      configSyncDebounceTimers.set(scopeKey, timer)
+      scheduleDirectorySync(scopeKey)
       return
     }
 
@@ -5956,15 +5981,15 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             workspaceId: mode === 'shared_workspace' ? workspaceId : null
           })
         )
-        if (mode === 'isolated_account') {
-          directoryEpoch++
-          const bridge = globalThis.window?.botark?.executionNode
-          if (bridge) await pruneLocalNode(bridge, hubId, accountId, key =>
-            !get().getActiveScopedData()?.bots.some(b => b.routeKey === key && b.visibilityScope === 'owner_only'))
-        }
+        directoryEpoch++
         updateScopeData(hubId, accountId, (prev) => ({
           ...prev,
-          bots: prev.bots.filter(b => b.route.accountId === accountId && b.visibilityScope === 'owner_only'),
+          nodes: prev.nodes.filter(n => n.accountId === accountId),
+          bots: prev.bots.filter(b => b.route.accountId === accountId).map(b => {
+            if (b.locality !== 'desktop_local_node' ||
+                (mode === 'shared_workspace' && prev.policy?.workspaceId === res.policy.workspaceId)) return b
+            return { ...b, visibilityScope: 'owner_only' as const, workspaceId: undefined, collaborationMode: mode }
+          }),
           policy: res.policy,
           lastCollaborationImpact: res.impact
         }))
