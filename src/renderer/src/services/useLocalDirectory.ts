@@ -57,8 +57,12 @@ export function useLocalDirectory() {
     return [g.botId, g.localAccountId, g.providerId, g.displayName, g.groupId ?? '', g.selectedAgentId ?? '', g.connectorState]
   })))
 
+  // A new account has no policy, so also accept a finished sync. Before either, `scope.bots` is only
+  // a placeholder and every local Bot would look unpublished.
+  const directoryLoaded = Boolean(scope?.policy || scope?.lastSyncedAtMs)
+
   useEffect(() => {
-    if (!connected || !scope?.policy || !session?.deviceId || !window.botark?.executionNode) return
+    if (!connected || !scope || !directoryLoaded || !session?.deviceId || !window.botark?.executionNode) return
     const scopeKey = `${scope.hubId}::${scope.accountId}`
     const reconcile = async () => {
       const hub = useHubConnectionStore.getState()
@@ -113,7 +117,7 @@ export function useLocalDirectory() {
     const timer = setTimeout(() => void reconcile(), 250)
     const retry = setInterval(() => void reconcile(), 30_000)
     return () => { clearTimeout(timer); clearInterval(retry) }
-  }, [scope?.bots, scope?.policy, scope?.hubId, scope?.accountId, session?.deviceId, signature, connected, crossDeviceSyncEnabled])
+  }, [scope?.bots, scope?.policy, directoryLoaded, scope?.hubId, scope?.accountId, session?.deviceId, signature, connected, crossDeviceSyncEnabled])
 
   useEffect(() => {
     if (!scope?.nodes.length || !connected) return
