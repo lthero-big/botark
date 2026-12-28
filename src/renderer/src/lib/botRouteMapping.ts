@@ -57,6 +57,37 @@ export function resolveLocalBotForHubRoute(
   return bots.find((b) => b.id === localBotId)
 }
 
+/**
+ * Single-source-of-truth canonical DM routing predicate (`RHEA-788`):
+ * When the Hub is connected and a desktop local Bot is already registered & enabled in the
+ * current account's Hub directory on a platform that supports isolated direct DM relay
+ * (`grok`, `meta-muse`, `gemini-web`), Mac clicks and startup/reconnect restore MUST route
+ * directly to the canonical Hub DM (`POST /api/hub/v1/conversations/direct`) rather than
+ * forking into legacy local provider sessions (`legacyLocalMessages`).
+ *
+ * Unsupported platforms (e.g. `dot` Calpico) and unsynced local bots return `null` so they
+ * remain honestly on local chat without bypassing platform boundaries or uploading history.
+ */
+export function resolveCanonicalLocalDmTarget(input: {
+  readonly mappedRouteKey?: string | null
+  readonly hubAccountId?: string | null
+  readonly hubBots?: readonly HubBotDirectoryItem[] | null
+  readonly hubConnected: boolean
+}): HubBotDirectoryItem | null {
+  if (!input.hubConnected || !input.mappedRouteKey || !input.hubAccountId || !input.hubBots?.length) {
+    return null
+  }
+  const matched = input.hubBots.find(
+    (b) =>
+      b.routeKey === input.mappedRouteKey &&
+      b.enabled &&
+      b.route.accountId === input.hubAccountId
+  )
+  if (!matched) return null
+  if (!supportsLocalDirectDmRelay(matched.providerId)) return null
+  return matched
+}
+
 export function normalizeBotNameForDisambiguation(name: string): string {
   return name.trim().toLowerCase()
 }

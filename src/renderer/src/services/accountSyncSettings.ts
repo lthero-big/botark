@@ -2,11 +2,13 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
 export interface AccountSyncPreference {
-  /** Per `(hubId, accountId)` opt-in cross-device sync switch. Defaults strictly to `false` (`RHEA-768 P1-3`). */
+  /** Per `(hubId, accountId)` opt-in cross-device sync switch. Defaults strictly to `false` for fresh accounts (`RHEA-768 P1-3`). */
   readonly crossDeviceSyncEnabled: boolean
   /** Independent toggle for migrating legacy local DM history. Defaults strictly to `false` (zero default upload). */
   readonly legacyHistoryMigrationEnabled: boolean
-  /** Timestamp when the user explicitly confirmed cross-device sync (if any). */
+  /** True once the user explicitly toggled `crossDeviceSyncEnabled` so auto-upgrade never overrides manual opt-out. */
+  readonly userConfigured?: boolean
+  /** Timestamp when the user explicitly confirmed or migrated cross-device sync (if any). */
   readonly enabledAtMs?: number
 }
 
@@ -24,6 +26,12 @@ interface AccountSyncSettingsState {
   getPreference(hubId?: string | null, accountId?: string | null): AccountSyncPreference
   setCrossDeviceSyncEnabled(hubId: string, accountId: string, enabled: boolean): void
   setLegacyHistoryMigrationEnabled(hubId: string, accountId: string, enabled: boolean): void
+  /**
+   * Seamless upgrade for accounts that ALREADY had synced desktop local bots before `RHEA-788`:
+   * enables `crossDeviceSyncEnabled` once without ever touching `legacyHistoryMigrationEnabled`
+   * (always remains `false`) and without overriding an explicit user opt-out.
+   */
+  migrateSyncedAccountDefault(hubId: string, accountId: string, hasSyncedLocalBots: boolean): boolean
 }
 
 export const useAccountSyncSettingsStore = create<AccountSyncSettingsState>()(
@@ -44,6 +52,7 @@ export const useAccountSyncSettingsStore = create<AccountSyncSettingsState>()(
               [key]: {
                 ...prev,
                 crossDeviceSyncEnabled: enabled,
+                userConfigured: true,
                 ...(enabled ? { enabledAtMs: Date.now() } : {})
               }
             }
@@ -64,6 +73,30 @@ export const useAccountSyncSettingsStore = create<AccountSyncSettingsState>()(
             }
           }
         })
+      },
+      migrateSyncedAccountDefault(hubId, accountId, hasSyncedLocalBots) {
+        if (!hubId || !accountId || !hasSyncedLocalBots) return false
+        const key = makeAccountSyncScopeKey(hubId, accountId)
+        const prev = get().byScope[key]
+        if (prev?.userConfigured === true || prev?.crossDeviceSyncEnabled === true) {
+          return false
+        }
+        set((state) => {
+          const cur = state.byScope[key] ?? DEFAULT_PREF
+          if (cur.userConfigured === true || cur.crossDeviceSyncEnabled === true) return state
+          return {
+            byScope: {
+              ...state.byScope,
+              [key]: {
+                ...cur,
+                crossDeviceSyncEnabled: true,
+                legacyHistoryMigrationEnabled: cur.legacyHistoryMigrationEnabled ?? false,
+                enabledAtMs: Date.now()
+              }
+            }
+          }
+        })
+        return true
       }
     }),
     {

@@ -527,6 +527,18 @@ export function makeHubScopeKey(hubId: string, accountId: string): string {
   return `${hubId}::${accountId}`
 }
 
+export function mergeSnapshotMessages(
+  snapshotMessages: readonly HubMessageView[],
+  existingMessages: readonly HubMessageView[]
+): readonly HubMessageView[] {
+  if (existingMessages.length === 0) return snapshotMessages
+  const seenIds = new Set(snapshotMessages.map((m) => m.messageId))
+  const maxSnapshotSeq = snapshotMessages.reduce((max, m) => Math.max(max, m.seq), 0)
+  const newerLive = existingMessages.filter((m) => m.seq > maxSnapshotSeq && !seenIds.has(m.messageId))
+  if (newerLive.length === 0) return snapshotMessages
+  return [...snapshotMessages, ...newerLive].sort((a, b) => a.seq - b.seq || a.createdAtMs - b.createdAtMs)
+}
+
 export function createEmptyScopedHubData(hubId: string, accountId: string): ScopedHubData {
   return {
     hubId,
@@ -1234,6 +1246,7 @@ export interface HubConnectionStoreState {
   readonly wsManualDisconnected: boolean
   readonly wsLastRevokeReason: string | null
   readonly syncing: boolean
+  readonly openingDirectDm: boolean
   readonly activeBotRunsByConversationId: Record<string, readonly ActiveHubBotRun[]>
   readonly pendingSwitch: PendingSwitchRequest | null
   readonly pendingEndpointMigration: PendingEndpointMigration | null
@@ -3128,6 +3141,49 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return
     }
 
+    // Real-time inbox conversation creation (`conversation.created`) from another device on the same account
+    if (ev.type === 'conversation.created') {
+      const convKindRaw = typeof ev.payload['kind'] === 'string' ? ev.payload['kind'] : ''
+      const convKind: ConversationKind | null =
+        convKindRaw === 'dm' || convKindRaw === 'group' ? convKindRaw : null
+      if (!convKind || !frame.conversationId) {
+        return
+      }
+      const primaryBotRoute =
+        ev.payload['primaryBotRoute'] && typeof ev.payload['primaryBotRoute'] === 'object'
+          ? (ev.payload['primaryBotRoute'] as BotRouteTuple)
+          : undefined
+      if (primaryBotRoute && primaryBotRoute.hubId !== hubId) {
+        return
+      }
+      const title =
+        typeof ev.payload['title'] === 'string' && ev.payload['title'].trim()
+          ? ev.payload['title'].trim()
+          : frame.conversationId
+      updateScopeData(hubId, accountId, (prev) => {
+        if (prev.previews.some((p) => p.conversationId === frame.conversationId)) {
+          return prev
+        }
+        const preview: HubConversationPreview = {
+          conversationId: frame.conversationId,
+          kind: convKind,
+          surface: 'inbox',
+          title,
+          pinned: false,
+          lastVisibleSeq: 0,
+          unreadCount: 0,
+          lastActivityAtMs: ev.occurredAtMs,
+          ...(primaryBotRoute ? { primaryBotRoute } : {})
+        }
+        return {
+          ...prev,
+          previews: [preview, ...prev.previews]
+        }
+      })
+      scheduleDirectorySync(scopeKey)
+      return
+    }
+
     // Cross-Hub guard on message authorRoute if present
     if (
       ev.payload['authorRoute'] &&
@@ -3138,6 +3194,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return
     }
 
+    let needsConversationSync = false
+    const activeOwnerId = get().getActiveSession()?.ownerId
     updateScopeData(hubId, accountId, (prev) => {
       const nextCursors = {
         ...prev.cursorsByConversationId,
@@ -3169,32 +3227,34 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ? (ev.payload['references'] as HubMessageReference[])
           : undefined
         if (!existingMsgs.some((m) => m.messageId === messageId)) {
-          nextMsgs = [
-            ...existingMsgs,
-            {
-              tenantId: '',
-              messageId,
-              conversationId: frame.conversationId,
-              seq: ev.visibleSeq,
-              replyToMessageId:
-                typeof ev.payload['replyToMessageId'] === 'string'
-                  ? ev.payload['replyToMessageId']
-                  : undefined,
-              authorId: ev.actorId,
-              authorKind,
-              ...(authorDisplayName ? { authorDisplayName } : {}),
-              ...(authorRoute ? { authorRoute } : {}),
-              authorDeviceId: String(ev.payload['authorDeviceId'] ?? ''),
-              text,
-              version: Number(ev.payload['version'] ?? 1),
-              status: 'active',
-              ...(metadata ? { metadata } : {}),
-              ...(attachments && attachments.length > 0 ? { attachments } : {}),
-              ...(references && references.length > 0 ? { references } : {}),
-              createdAtMs: ev.occurredAtMs,
-              updatedAtMs: ev.occurredAtMs
-            }
-          ]
+          const incomingMsg: HubMessageView = {
+            tenantId: '',
+            messageId,
+            conversationId: frame.conversationId,
+            seq: ev.visibleSeq,
+            replyToMessageId:
+              typeof ev.payload['replyToMessageId'] === 'string'
+                ? ev.payload['replyToMessageId']
+                : undefined,
+            authorId: ev.actorId,
+            authorKind,
+            ...(authorDisplayName ? { authorDisplayName } : {}),
+            ...(authorRoute ? { authorRoute } : {}),
+            authorDeviceId: String(ev.payload['authorDeviceId'] ?? ''),
+            text,
+            version: Number(ev.payload['version'] ?? 1),
+            status: 'active',
+            ...(metadata ? { metadata } : {}),
+            ...(attachments && attachments.length > 0 ? { attachments } : {}),
+            ...(references && references.length > 0 ? { references } : {}),
+            createdAtMs: ev.occurredAtMs,
+            updatedAtMs: ev.occurredAtMs
+          }
+          const lastSeq = existingMsgs.length > 0 ? existingMsgs[existingMsgs.length - 1]!.seq : 0
+          nextMsgs =
+            ev.visibleSeq < lastSeq
+              ? [...existingMsgs, incomingMsg].sort((a, b) => a.seq - b.seq || a.createdAtMs - b.createdAtMs)
+              : [...existingMsgs, incomingMsg]
         }
       } else if (ev.type === 'message.edited') {
         const messageId = String(ev.payload['messageId'] ?? '')
@@ -3235,15 +3295,24 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         }
       }
 
+      const hasPreview = prev.previews.some((p) => p.conversationId === frame.conversationId)
+      if (!hasPreview && ev.type === 'message.created' && frame.conversationId) {
+        needsConversationSync = true
+      }
       const nextPreviews = prev.previews.map((p) => {
         if (p.conversationId !== frame.conversationId) return p
         if (ev.type === 'message.created') {
+          const isOtherConversation = prev.activeConversationId !== frame.conversationId
+          const isFromOtherActor = Boolean(activeOwnerId && ev.actorId !== activeOwnerId)
           return {
             ...p,
             lastVisibleSeq: Math.max(p.lastVisibleSeq, ev.visibleSeq),
             lastMessagePreview: String(ev.payload['text'] ?? '').slice(0, 120),
             lastMessageAuthor: ev.actorId,
-            lastActivityAtMs: ev.occurredAtMs
+            lastActivityAtMs: ev.occurredAtMs,
+            ...(isOtherConversation && isFromOtherActor
+              ? { unreadCount: (p.unreadCount ?? 0) + 1 }
+              : {})
           }
         }
         return p
@@ -3259,6 +3328,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         }
       }
     })
+    if (needsConversationSync) {
+      scheduleDirectorySync(scopeKey)
+    }
 
     // Drive real-lifecycle run phase transitions from authentic WS events
     const activeRuns = get().activeBotRunsByConversationId[frame.conversationId] ?? []
@@ -3316,6 +3388,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     wsManualDisconnected: false,
     wsLastRevokeReason: null,
     syncing: false,
+    openingDirectDm: false,
     activeBotRunsByConversationId: {},
     pendingSwitch: null,
     pendingEndpointMigration: null,
@@ -5829,6 +5902,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         return { ok: false, error: '尚未连接服务器' }
       }
       const routeKey = targetRouteKey ?? buildBotRouteKey(targetRoute)
+      set({ openingDirectDm: true })
       try {
         const res = await runAuthed((auth) =>
           openOrCreateDirectDm(auth, {
@@ -5865,6 +5939,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const code = err instanceof HubClientError ? err.code : undefined
         pushNotice('warning', error)
         return { ok: false, error, code }
+      } finally {
+        set({ openingDirectDm: false })
       }
     },
 
@@ -6085,7 +6161,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               : {
                   messagesByConversationId: {
                     ...prev.messagesByConversationId,
-                    [effectiveActiveConvId]: snapshot.messages
+                    [effectiveActiveConvId]: mergeSnapshotMessages(
+                      snapshot.messages,
+                      prev.messagesByConversationId[effectiveActiveConvId] ?? []
+                    )
                   }
                 }),
             cursorsByConversationId: {
@@ -6101,6 +6180,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 }
               : {})
           }))
+          if (activeWs && activeWsScope === activeScopeKeyForSync) {
+            activeWs.subscribe(effectiveActiveConvId, snapshot.resumeCursor)
+          }
         }
 
         // RHEA-698: Bind authoritative Rust Hub Prompt Template adapter when supported by Hub
@@ -6192,7 +6274,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           onReady: (frame) => {
             wsReconnectAttempt = 0
             set({ wsStatus: 'connected', wsManualDisconnected: false })
-            if (get().getActiveScopeKey() === scopeKey) void get().syncActiveHub()
+            if (get().getActiveScopeKey() === scopeKey) {
+              const latestActiveConvId = get().scopedData[scopeKey]?.activeConversationId
+              if (latestActiveConvId && latestActiveConvId !== targetConvId) {
+                const latestCursor = get().scopedData[scopeKey]?.cursorsByConversationId[latestActiveConvId]
+                activeWs?.subscribe(latestActiveConvId, latestCursor)
+              }
+              void get().syncActiveHub()
+            }
             updateAndPersist((st) => ({
               profiles: st.profiles.map((p) =>
                 p.id === profile.id && p.connectionState === 'offline'
@@ -6383,7 +6472,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           },
           messagesByConversationId: {
             ...prev.messagesByConversationId,
-            [conversationId]: snapshot.messages
+            [conversationId]: mergeSnapshotMessages(
+              snapshot.messages,
+              prev.messagesByConversationId[conversationId] ?? []
+            )
           },
           cursorsByConversationId: {
             ...prev.cursorsByConversationId,

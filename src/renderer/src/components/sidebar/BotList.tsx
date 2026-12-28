@@ -1,6 +1,4 @@
-import { buildLocalRouteMapping, findDuplicateBotDisplayNames, matchesUnifiedBotSearch, normalizeBotNameForDisambiguation, providerDisplayLabel, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
-import { supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
-import { useAccountSyncSettingsStore } from '@/services/accountSyncSettings'
+import { buildLocalRouteMapping, findDuplicateBotDisplayNames, matchesUnifiedBotSearch, normalizeBotNameForDisambiguation, providerDisplayLabel, resolveCanonicalLocalDmTarget, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
 import { UnifiedBotRow } from '@/components/unified-bot/UnifiedBotRow'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
@@ -260,19 +258,32 @@ const BotRow = memo(function BotRow({
     (s) => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected'
   )
   const openDirectDm = useHubConnectionStore((s) => s.openDirectDm)
-  const syncPref = useAccountSyncSettingsStore((s) => s.getPreference(hubScope?.hubId, hubScope?.accountId))
 
+  const canonicalHubBot = resolveCanonicalLocalDmTarget({
+    mappedRouteKey,
+    hubAccountId: hubScope?.accountId,
+    hubBots: hubScope?.bots,
+    hubConnected
+  })
   const matchedHubBot = mappedRouteKey
-    ? hubScope?.bots.find((b) => b.routeKey === mappedRouteKey && b.enabled)
+    ? hubScope?.bots.find((b) => b.routeKey === mappedRouteKey && b.enabled && b.route.accountId === hubScope.accountId)
     : undefined
   const activeHubConv =
     activeSurface === 'hub-conversation' && hubScope?.activeConversationId
       ? hubScope.conversationsById[hubScope.activeConversationId]
       : undefined
+  const activeHubPreview =
+    activeSurface === 'hub-conversation' && hubScope?.activeConversationId
+      ? hubScope.previews.find((p) => p.conversationId === hubScope.activeConversationId)
+      : undefined
+  const activeHubDmRoute =
+    activeHubConv?.kind === 'dm' || activeHubPreview?.kind === 'dm'
+      ? resolveDmPrimaryBotRoute(hubScope, activeHubPreview, activeHubConv)
+      : null
   const selectedViaHubDm = Boolean(
     matchedHubBot &&
-      activeHubConv?.kind === 'dm' &&
-      (activeHubConv.primaryBotRoute && buildBotRouteKey(activeHubConv.primaryBotRoute) === matchedHubBot.routeKey)
+      activeHubDmRoute &&
+      buildBotRouteKey(activeHubDmRoute) === matchedHubBot.routeKey
   )
   const selected = useBotStore(
     (s) =>
@@ -283,20 +294,30 @@ const BotRow = memo(function BotRow({
   )
   const selectBot = useBotStore((s) => s.selectBot)
   const handleSelect = (botId: string) => {
-    // Single-source-of-truth canonical DM (`RHEA-768 P0-1`): when cross-device sync is enabled,
-    // Hub is online, and the bot supports controlled isolated direct DM relay, open the canonical Hub DM.
-    if (
-      syncPref.crossDeviceSyncEnabled &&
-      hubConnected &&
-      matchedHubBot &&
-      supportsLocalDirectDmRelay(matchedHubBot.providerId)
-    ) {
-      useBotStore.setState({ settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
+    // Single-source-of-truth canonical DM (`RHEA-788`): whenever the Hub is connected and this
+    // local Bot is synced in the current account's directory on a direct-DM supported platform
+    // (`grok`, `meta-muse`, `gemini-web`), always route to the single canonical Hub DM.
+    if (canonicalHubBot) {
+      usePeerSelection.getState().clear()
+      useBotStore.setState({
+        selectedBotId: botId,
+        settingsOpen: false,
+        canvasOpen: false,
+        liveRunsOpen: false,
+        webSessionOpen: false,
+        webSessionTargetUrl: null
+      })
       setActiveSurface('hub-conversation')
       void openDirectDm({
-        targetRoute: matchedHubBot.route,
-        targetRouteKey: matchedHubBot.routeKey,
+        targetRoute: canonicalHubBot.route,
+        targetRouteKey: canonicalHubBot.routeKey,
         title: bot.name
+      }).then((res) => {
+        if (res.ok) {
+          setActiveSurface('hub-conversation')
+        } else {
+          selectBot(botId)
+        }
       })
       return
     }
@@ -972,7 +993,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
       <div className="flex min-h-0 w-full flex-1 flex-col items-center overflow-y-auto" onKeyDown={moveBetweenBotRows}>
         <div className="flex flex-col items-center gap-1.5 py-1">
           {pinnedBots.map((bot) => (
-            <BotRow key={bot.id} bot={bot} layout="collapsed" />
+            <BotRow key={bot.id} bot={bot} layout="collapsed" mappedRouteKey={localToRouteKey.get(bot.id)} />
           ))}
           {pinnedRooms.map((room) => (
             <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
@@ -999,7 +1020,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                     <div className="my-0.5 h-px w-5 rounded-full bg-ink/10" aria-hidden />
                   )}
                   {s.bots.map((bot) => (
-                    <BotRow key={bot.id} bot={bot} layout="collapsed" />
+                    <BotRow key={bot.id} bot={bot} layout="collapsed" mappedRouteKey={localToRouteKey.get(bot.id)} />
                   ))}
                   {s.localRooms.map((room) => (
                     <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
@@ -1094,7 +1115,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                       e.dataTransfer.setData(BOT_DRAG_MIME, bot.id)
                     }}
                   >
-                    <BotRow bot={bot} layout="pinned" />
+                    <BotRow bot={bot} layout="pinned" mappedRouteKey={localToRouteKey.get(bot.id)} />
                   </div>
                 ))}
                 {pinnedRooms.map((room) => (
@@ -1265,10 +1286,16 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                   const activeConv = hubScope.activeConversationId
                     ? hubScope.conversationsById[hubScope.activeConversationId]
                     : undefined
+                  const activePreview = hubScope.activeConversationId
+                    ? hubScope.previews.find((p) => p.conversationId === hubScope.activeConversationId)
+                    : undefined
+                  const activeRoute =
+                    activeConv?.kind === 'dm' || activePreview?.kind === 'dm'
+                      ? resolveDmPrimaryBotRoute(hubScope, activePreview, activeConv)
+                      : null
                   const isSelected =
                     activeSurface === 'hub-conversation' &&
-                    activeConv?.kind === 'dm' &&
-                    Boolean(activeConv.primaryBotRoute && buildBotRouteKey(activeConv.primaryBotRoute) === hb.routeKey) &&
+                    Boolean(activeRoute && buildBotRouteKey(activeRoute) === hb.routeKey) &&
                     !settingsOpen &&
                     !canvasOpen &&
                     !liveRunsOpen
