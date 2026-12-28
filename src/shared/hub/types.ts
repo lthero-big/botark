@@ -1,3 +1,4 @@
+import type { MessageTextQuoteSelector, QuoteSelectionStatus } from './quoteSelection'
 /**
  * Shared Hub Protocol & Domain Contracts (v1.1 — Post Adversarial & Mobile Review)
  *
@@ -1855,7 +1856,20 @@ export interface HubCompatibilityVerdict {
 /* Contract ID: rhea-736-message-permalink-and-cross-ref/v1                   */
 /* -------------------------------------------------------------------------- */
 
+/** Structural wire fields shared with HubMessageView. Each reference has its own ACL result. */
+export interface HubMessage {
+  readonly conversationId: string
+  readonly messageId: string
+  readonly version: number
+  readonly text: string
+  readonly status: 'active' | 'deleted'
+  readonly references?: readonly HubMessageReference[]
+}
+
 export interface HubMessageReference {
+  readonly selection?: MessageTextQuoteSelector | { exact: null; prefix: null; suffix: null } | null
+  readonly selectionStatus?: QuoteSelectionStatus
+  readonly resolvedSelection?: MessageTextQuoteSelector | null
   readonly sourceHubId: string
   readonly sourceConversationId: string
   readonly sourceMessageId: string
@@ -1876,6 +1890,8 @@ export interface ResolvedReferenceAttachment {
 }
 
 export interface ResolvedMessageReferencePreview {
+  readonly selectionStatus?: QuoteSelectionStatus
+  readonly resolvedSelection?: MessageTextQuoteSelector | null
   readonly hubId: string
   readonly conversationId: string
   readonly conversationTitle: string

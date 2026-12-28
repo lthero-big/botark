@@ -1582,6 +1582,9 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
         &format!("{}/conversations/{}/messages", api, grp_id),
         &tok_peer,
         json!({
+            "replyToMessageId": reply_msg_id,
+            "references": [{"sourceHubId": hub_id, "sourceConversationId": grp_id, "sourceMessageId": reply_msg_id,
+                "selection": {"version":1,"exact":"architecture recommendation","start":11,"end":38}}],
             "text": "@LocalMuse follow-up turn 2",
             "mentions": [cloud_qwen_route, local_muse_route]
         }),
@@ -1601,6 +1604,7 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
         json!({ "waitMs": 500, "exposedBotKeys": [rk_muse] }),
     )
     .await;
+    assert_eq!(cl_turn2["leases"][0]["authorizedExcerpts"], json!(["architecture recommendation"]));
     assert_eq!(cl_turn2["leases"][0]["sourceMessageId"], src_msg_id);
     let lease_turn2 = cl_turn2["leases"][0]["leaseId"].as_str().unwrap();
     let (st, comp2) = post_json(
