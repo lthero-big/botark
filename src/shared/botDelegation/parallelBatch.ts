@@ -3,9 +3,8 @@
  *
  * Pure isomorphic TypeScript definitions & UI/synthesis helpers (zero Node/Electron/DOM deps).
  * Shared across:
- * - `src/main/hubPrototype/autonomousDelegationTools.ts` (Hub tool engine)
- * - `src/main/mcp/friendNetworkTools.ts` (MCP Streamable HTTP tools for Codex / MCP clients)
- * - `src/main/hubPrototype/t1ToolCallingAdapter.ts` (T1 Gemini/Qwen/Doubao native function calling)
+ * - `rust/botark-hub/src/delegation.rs` (Rust Hub autonomous delegation engine)
+ * - `rust/botark-hub/src/friend_mcp.rs` (Rust Hub `/mcp/friends` Streamable HTTP MCP tools)
  * - `src/renderer/src/store/parallelDelegationStore.ts` (Frontend multi-batch Zustand store)
  * - `src/renderer/src/components/hub-client/ParallelDelegationBatchCard.tsx` (Inline + Inspector views)
  */

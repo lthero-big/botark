@@ -8,7 +8,7 @@
  * - `rust/botark-hub/src/{models,hub_state,delegation,context_governance,server}.rs`
  *
  * Pure shared type & constant declarations for Web/Desktop/Mobile clients.
- * Does NOT modify legacy TS Hub (`src/main/hubPrototype/`).
+ * Targets Rust Hub (`/api/hub/v1/collab/*`) as the sole backend authority.
  */
 
 import type { BotRouteTuple, ConversationKind, LightweightConversationPreview } from './types'
