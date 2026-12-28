@@ -239,7 +239,7 @@ impl TestHubHarness {
     }
 
     async fn create_shared_workspace(&self, owner_token: &str, name: &str, alias: &str) -> String {
-        let (st, v, txt) = self
+        let (st, _, txt) = self
             .post_json(
                 "/api/hub/v1/workspaces",
                 owner_token,
@@ -251,6 +251,7 @@ impl TestHubHarness {
             )
             .await;
         assert_eq!(st, 201, "create_shared_workspace failed: {}", txt);
+        let v: Value = serde_json::from_str(&txt).unwrap();
         v["workspace"]["workspaceId"]
             .as_str()
             .unwrap()
@@ -264,7 +265,7 @@ impl TestHubHarness {
         workspace_id: &str,
         alias: &str,
     ) {
-        let (st_i, inv_v, txt_i) = self
+        let (st_i, _, txt_i) = self
             .post_json(
                 &format!("/api/hub/v1/workspaces/{}/invites", workspace_id),
                 owner_token,
@@ -272,6 +273,7 @@ impl TestHubHarness {
             )
             .await;
         assert_eq!(st_i, 201, "workspace invite failed: {}", txt_i);
+        let inv_v: Value = serde_json::from_str(&txt_i).unwrap();
         let inv_id = inv_v["invite"]["inviteId"].as_str().unwrap();
         let inv_code = inv_v["inviteCode"].as_str().unwrap();
         let (st_a, _, txt_a) = self
