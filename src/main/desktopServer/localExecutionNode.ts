@@ -236,6 +236,26 @@ export class LocalExecutionNodeManager {
     return this.reportStatus('offline', reason)
   }
 
+  /**
+   * Immediately aborts any LocalRelayWorker polling the old origin with cached credentials
+   * when the bound Hub's endpointUrl changes, then re-heartbeats against the newly persisted
+   * endpoint if the node was enabled and online.
+   */
+  handleHubEndpointChanged(hubId: string): void {
+    const cleanHubId = hubId.trim()
+    if (!cleanHubId || this.hubId !== cleanHubId) return
+    this.relay?.stop()
+    this.clearTimer()
+    this.inFlight = null
+    if (this.enabled && this.status !== 'offline') {
+      this.status = 'offline'
+      this.offlineReason = 'hub_endpoint_changed'
+      this.emit()
+      this.scheduleTimer()
+      void this.heartbeatNow().catch(() => undefined)
+    }
+  }
+
   async stop(): Promise<void> {
     this.clearTimer()
     if (this.enabled && this.hubId && this.accountId && this.status !== 'offline') {
