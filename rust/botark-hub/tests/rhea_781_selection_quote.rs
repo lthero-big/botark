@@ -326,9 +326,26 @@ fn restricted_revoked_isolated_cross_hub_and_repeated_occurrences() {
         (err.status.as_u16(), err.code.as_str()),
         (404, "MESSAGE_UNAVAILABLE")
     );
+    let retry = |sender: &RequestContext| {
+        post(
+            sender,
+            "conv_target",
+            "msg_bob",
+            "question",
+            None,
+            Some(vec![r.clone()]),
+        )
+    };
+    assert!(!retry(&bob).unwrap().1);
+    assert_eq!(retry(&alice).unwrap_err().code, "IDEMPOTENCY_CONFLICT");
     hub.remove_participant(&alice, "conv_source", &bob.actor_id)
         .unwrap();
     deny(&bob, &r);
+    let (redacted, duplicate, _) = retry(&bob).unwrap();
+    assert!(duplicate);
+    let projected = &redacted.references[0];
+    assert_eq!(projected.selection_status.as_deref(), Some("unavailable"));
+    assert!(projected.selection.is_none() && projected.resolved_selection.is_none());
     assert_eq!(err.message, denied(r.clone()).message);
     let snapshot = hub.get_conversation_snapshot(&bob, "conv_target").unwrap();
     assert_eq!(
@@ -357,13 +374,148 @@ fn restricted_revoked_isolated_cross_hub_and_repeated_occurrences() {
         "msg_remote",
         "remote",
         None,
-        Some(vec![r]),
+        Some(vec![r.clone()]),
     )
     .unwrap()
     .0;
+    let (again, duplicate, _) = post(
+        &alice,
+        "conv_target",
+        "msg_remote",
+        "remote",
+        None,
+        Some(vec![r]),
+    )
+    .unwrap();
+    assert!(duplicate);
+    assert_eq!(again.references, remote.references);
     assert_eq!(
         remote.references[0].selection_status.as_deref(),
         Some("cross_hub")
     );
     assert!(!json!(remote).to_string().contains("FORGED"));
+}
+
+#[test]
+fn gfm_rendered_quotes_and_client_id_only_replay() {
+    let (hub, ctx) = setup();
+    let room = "conv_source";
+    hub.create_conversation(&ctx, Some(room), "dm", "GFM", vec![], None, None, None)
+        .unwrap();
+    let document =
+        "| A | B |\n|---|---|\n| 中文😀 | 目标 |\n\n~~old~~ new\n\n- [x] first\n- [ ] second";
+    hub.post_message_with_attachments_and_references(
+        &ctx,
+        room,
+        Some("msg_source"),
+        document,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    // Deliberately omit Idempotency-Key, as in an offline queue retry.
+    let send = |id: &str, r: MessageReference| {
+        hub.post_message_with_attachments_and_references(
+            &ctx,
+            room,
+            Some(id),
+            "question",
+            None,
+            None,
+            Some("msg_source".into()),
+            None,
+            None,
+            None,
+            Some(vec![r]),
+            None,
+            None,
+        )
+    };
+    let exact = "中文😀 目标";
+    for (id, excerpt) in [
+        ("msg_table", exact),
+        ("msg_row", "A B 中文😀"),
+        ("msg_strike", "old new"),
+        ("msg_tasks", "first second"),
+    ] {
+        let (msg, duplicate, _) = send(id, reference(excerpt)).unwrap();
+        assert!(!duplicate);
+        assert_eq!(
+            msg.references[0].resolved_selection.as_ref().unwrap().exact,
+            excerpt
+        );
+    }
+    let err = send("msg_forged", reference("中文😀 伪造")).unwrap_err();
+    assert_eq!(
+        (err.status.as_u16(), err.code.as_str()),
+        (400, "INVALID_QUOTE_SELECTION")
+    );
+    let retry = || {
+        let (msg, duplicate, _) = send("msg_table", reference(exact)).unwrap();
+        assert!(duplicate);
+        msg.references.into_iter().next().unwrap()
+    };
+    assert_eq!(retry().selection_status.as_deref(), Some("exact"));
+    hub.edit_message(&ctx, room, "msg_source", &format!("移动 {exact}"), 1, None)
+        .unwrap();
+    let updated = retry();
+    assert_eq!(
+        updated.selection_status.as_deref(),
+        Some("exact_after_edit")
+    );
+    let q = updated.resolved_selection.unwrap();
+    assert_eq!((q.source_version, q.start, q.end), (Some(2), 3, 10));
+    assert_eq!(
+        send("msg_table", reference("移动")).unwrap_err().code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+    let mut changed = reference(exact);
+    changed.source_message_id = "msg_tasks".into();
+    assert_eq!(
+        send("msg_table", changed).unwrap_err().code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+    let mut whole = reference(exact);
+    whole.selection = None;
+    assert_eq!(
+        send("msg_table", whole).unwrap_err().code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+
+    let verify_redaction = |status: &str| {
+        let r = retry();
+        assert_eq!(r.selection_status.as_deref(), Some(status));
+        assert!(r.selection.is_none() && r.resolved_selection.is_none());
+        assert!(!json!(r).to_string().contains(exact));
+    };
+    hub.edit_message(&ctx, room, "msg_source", "replacement", 2, None)
+        .unwrap();
+    verify_redaction("source_edited_unmatched");
+    assert_eq!(
+        send("msg_new", reference(exact)).unwrap_err().code,
+        "INVALID_QUOTE_SELECTION"
+    );
+    hub.delete_message(&ctx, room, "msg_source", None, None)
+        .unwrap();
+    verify_redaction("source_deleted");
+    assert_eq!(
+        send("msg_new", reference(exact)).unwrap_err().code,
+        "MESSAGE_UNAVAILABLE"
+    );
+    let snapshot = hub.get_conversation_snapshot(&ctx, room).unwrap();
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .filter(|m| m.message_id == "msg_table")
+            .count(),
+        1
+    );
 }
