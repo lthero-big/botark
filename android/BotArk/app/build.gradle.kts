@@ -182,10 +182,6 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
-    val fixture = providers.environmentVariable("BOTARK_HUB_FIXTURE")
-        .orElse(rootProject.file("../../src/main/hubPrototype").absolutePath)
-    val hub = file(fixture.get())
-    inputs.dir(hub)
     inputs.file("src/test/loopback.mjs")
-    environment("BOTARK_HUB_FIXTURE", hub.absolutePath)
+    inputs.file(rootProject.file("../../tests/rust-hub-compat/lib/rfc6455Client.mjs"))
 }
