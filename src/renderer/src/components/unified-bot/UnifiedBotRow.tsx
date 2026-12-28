@@ -13,6 +13,7 @@ export interface UnifiedBotRowProps {
   /** Rendered ONLY when duplicate names exist in the current list (`unslop-ui` / RHEA-768 P1-5). */
   readonly shortAlias?: string
   readonly showAlias?: boolean
+  readonly aliasTestId?: string
   /** Rendered ONLY for abnormal/unavailable states (`unslop-ui` #6). Normal online/private rows carry NO colored badge. */
   readonly exceptionReason?: string
   readonly exceptionTone?: 'warning' | 'error' | 'muted'
@@ -46,6 +47,7 @@ export function UnifiedBotRow({
   seed,
   shortAlias,
   showAlias = false,
+  aliasTestId,
   exceptionReason,
   exceptionTone = 'muted',
   selected = false,
@@ -125,7 +127,7 @@ export function UnifiedBotRow({
           )}
           {showAlias && shortAlias && (
             <span
-              data-testid="unified-bot-short-alias"
+              data-testid={aliasTestId ?? 'unified-bot-short-alias'}
               className="truncate text-[11.5px] font-normal text-ink-muted"
             >
               · {shortAlias}

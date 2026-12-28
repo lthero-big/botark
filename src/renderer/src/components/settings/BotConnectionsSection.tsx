@@ -1,8 +1,8 @@
 import { LocalBotAccess } from './LocalBotAccess'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, MoreHorizontal, Pencil, Pin, PinOff, Plus, Search, Trash2 } from 'lucide-react'
+import { ArrowLeft, MoreHorizontal, Pencil, Pin, PinOff, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
-import type { HubBotDirectoryItem } from '@shared/hub/types'
+import type { AccountCollaborationMode, HubBotDirectoryItem } from '@shared/hub/types'
 import { BotDetailDrawer } from '@/components/unified-bot/BotDetailDrawer'
 import { UnifiedBotRow } from '@/components/unified-bot/UnifiedBotRow'
 import { DsBotAccountsSettingsPanel } from '@/components/dsbot/DsBotAccountsSettingsPanel'
@@ -14,8 +14,14 @@ import { HermesAccountsSettingsPanel } from '@/components/hermes/HermesAccountsS
 import { OrcaAccountsSettingsPanel } from '@/components/orca/OrcaAccountsSettingsPanel'
 import { TodayAccountsSettingsPanel } from '@/components/today/TodayAccountsSettingsPanel'
 import { Button } from '@/components/ui/Button'
+import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { Select } from '@/components/ui/Select'
+import {
+  resolveAccountAlias,
+  resolveAccountHubDisplay,
+  resolveBotIdentity
+} from '@/lib/botIdentity'
 import {
   buildLocalRouteMapping,
   findDuplicateBotDisplayNames,
@@ -30,6 +36,7 @@ import { desktopCopy } from '@/lib/desktopCopy'
 import { useT } from '@/lib/i18n'
 import { platformIcon } from '@/lib/platformIcons'
 import { isGroupChatBot } from '@/lib/sidebarSections'
+import { DEFAULT_ACCOUNT_IDENTITY_META, useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
@@ -84,6 +91,8 @@ export function BotConnectionsSection({
   const moveBotToGroup = useBotStore((s) => s.moveBotToGroup)
   const togglePinBot = useBotStore((s) => s.togglePinBot)
   const removeBot = useBotStore((s) => s.removeBot)
+  const identityEntries = useAccountIdentityStore((s) => s.entries)
+  const updateAccountIdentity = useAccountIdentityStore((s) => s.updateAccountIdentity)
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
   const hubSession = useHubConnectionStore((s) => s.getActiveSession())
   const hubConnected = useHubConnectionStore(
@@ -139,6 +148,25 @@ export function BotConnectionsSection({
     readonly exceptionTone?: 'warning' | 'error' | 'muted'
   }
 
+  const identityMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof resolveBotIdentity>>()
+    for (const bot of bots) {
+      map.set(bot.id, resolveBotIdentity(bot, bots, accounts, identityEntries))
+    }
+    return map
+  }, [bots, accounts, identityEntries])
+
+  const allAccountList = useMemo(() => {
+    const map = new Map<string, BotAccount>()
+    for (const list of accountsByPlatform.values()) {
+      for (const acc of list) map.set(acc.id, acc)
+    }
+    for (const acc of Object.values(accounts)) {
+      if (!map.has(acc.id)) map.set(acc.id, acc)
+    }
+    return [...map.values()]
+  }, [accountsByPlatform, accounts])
+
   // Deterministic deduplicated list of ALL bots (local + Hub cloud/remote), ZERO duplicates (`RHEA-768 P0-4`).
   const unifiedBots = useMemo<UnifiedManageBot[]>(() => {
     const items: UnifiedManageBot[] = []
@@ -147,6 +175,7 @@ export function BotConnectionsSection({
 
     for (const bot of bots) {
       const acc = accounts[bot.activeAccountId]
+      const identity = identityMap.get(bot.id)
       const mappedRouteKey = localToRouteKey.get(bot.id)
       const matchedHub = mappedRouteKey ? hubByRouteKey.get(mappedRouteKey) : undefined
       if (matchedHub) claimedRouteKeys.add(matchedHub.routeKey)
@@ -170,7 +199,9 @@ export function BotConnectionsSection({
         key: matchedHub?.routeKey ?? `local:${bot.id}`,
         displayName: bot.name,
         platformId: bot.platformId,
-        shortAlias: matchedHub?.accountAlias || acc?.displayName || undefined,
+        shortAlias: identity?.isDuplicateName
+          ? desktopCopy('同名账号 · {0}', 'Duplicate · {0}', [identity.disambiguationBadge])
+          : matchedHub?.accountAlias || acc?.displayName || undefined,
         localBot: bot,
         localAccount: acc,
         hubBot: matchedHub,
@@ -198,7 +229,7 @@ export function BotConnectionsSection({
       }
     }
     return items
-  }, [bots, accounts, hubScope, hubConnected, localToRouteKey])
+  }, [bots, accounts, identityMap, hubScope, hubConnected, localToRouteKey])
 
   const duplicateNames = useMemo(
     () => findDuplicateBotDisplayNames(unifiedBots.map((b) => b.displayName)),
@@ -300,7 +331,7 @@ export function BotConnectionsSection({
         <>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-[17px] font-semibold tracking-tight text-ink">
-              {desktopCopy('Bot 与账号', 'Bots & Accounts')}
+              {tr('Bot Connections')}
             </h2>
             <Button size="sm" variant="primary" onClick={() => setAddBotOpen(true)}>
               <Plus className="size-3.5" />
@@ -312,7 +343,7 @@ export function BotConnectionsSection({
 
           <div className="flex flex-col gap-2.5">
             <h3 className="text-[13px] font-semibold text-ink-secondary">
-              {desktopCopy('全部 Bot', 'All bots')}
+              {tr('All bots')}
               <span className="ml-1.5 text-[11px] font-normal text-ink-muted tabular-nums">
                 {unifiedBots.length}
               </span>
@@ -475,87 +506,109 @@ export function BotConnectionsSection({
                               seed={item.hubBot?.routeKey ?? localBot?.id ?? item.key}
                               shortAlias={item.shortAlias}
                               showAlias={isDup}
+                              aliasTestId={localBot ? `settings-bot-disambiguate-${localBot.id}` : undefined}
                               exceptionReason={item.exceptionReason}
                               exceptionTone={item.exceptionTone}
                               showChevron
                               testId={`settings-unified-bot-${item.localBot?.id ?? item.hubBot?.route.botId ?? item.key}`}
                               onClick={() => setSelectedDetailKey(item.key)}
                               trailing={
-                                <Menu
-                                  open={openMenuKey === item.key}
-                                  onOpenChange={(open) => {
-                                    setOpenMenuKey(open ? item.key : null)
-                                    if (!open && localBot && confirmDeleteBotId === localBot.id) {
-                                      setConfirmDeleteBotId(null)
-                                    }
-                                  }}
+                                <div
+                                  className="flex shrink-0 items-center gap-1"
+                                  onClick={(e) => e.stopPropagation()}
                                 >
-                                  <MenuTrigger
-                                    aria-label={`${item.displayName} 更多操作`}
-                                    className="grid size-7 place-items-center rounded-lg text-ink-muted hover:bg-hover hover:text-ink"
+                                  {localBot && !groupChat && groups.length > 0 && (
+                                    <Select
+                                      size="xs"
+                                      variant="pill"
+                                      value={localBot.groupId}
+                                      onValueChange={(next) => moveBotToGroup(localBot.id, next)}
+                                      aria-label={desktopCopy('会话分组（仅本设备侧栏）', 'Session group (this device)')}
+                                      title={desktopCopy('会话分组（仅本设备侧栏）', 'Session group (this device)')}
+                                      className="max-w-32"
+                                      options={groups.map((g) => ({
+                                        value: g.id,
+                                        label: formatSessionGroupName(g.name)
+                                      }))}
+                                    />
+                                  )}
+                                  {localBot && (
+                                    <button
+                                      type="button"
+                                      title={tr('Rename bot')}
+                                      aria-label={tr('Rename bot')}
+                                      onClick={() => {
+                                        cancelRename.current = false
+                                        composingRename.current = false
+                                        setEditingBotId(localBot.id)
+                                        setEditingBotName(localBot.name)
+                                      }}
+                                      className="grid size-7 place-items-center rounded-lg text-ink-muted hover:bg-hover hover:text-ink"
+                                    >
+                                      <Pencil className="size-3.5" />
+                                    </button>
+                                  )}
+                                  <Menu
+                                    open={openMenuKey === item.key}
+                                    onOpenChange={(open) => {
+                                      setOpenMenuKey(open ? item.key : null)
+                                      if (!open && localBot && confirmDeleteBotId === localBot.id) {
+                                        setConfirmDeleteBotId(null)
+                                      }
+                                    }}
                                   >
-                                    <MoreHorizontal className="size-4" />
-                                  </MenuTrigger>
-                                  <MenuContent align="end" side="bottom" className="min-w-44">
-                                    <MenuItem onSelect={() => setSelectedDetailKey(item.key)}>
-                                      查看详情与诊断
-                                    </MenuItem>
-                                    {localBot && (
-                                      <>
-                                        <MenuItem
-                                          onSelect={() => {
-                                            cancelRename.current = false
-                                            composingRename.current = false
-                                            setEditingBotId(localBot.id)
-                                            setEditingBotName(localBot.name)
-                                          }}
-                                        >
-                                          <Pencil className="size-3.5" />
-                                          {tr('Rename bot')}
-                                        </MenuItem>
-                                        {!groupChat && groups.length > 0 && (
+                                    <MenuTrigger
+                                      aria-label={tr('More actions for {name}', { name: item.displayName })}
+                                      className="grid size-7 place-items-center rounded-lg text-ink-muted hover:bg-hover hover:text-ink"
+                                    >
+                                      <MoreHorizontal className="size-4" />
+                                    </MenuTrigger>
+                                    <MenuContent align="end" side="bottom" className="min-w-44">
+                                      <MenuItem onSelect={() => setSelectedDetailKey(item.key)}>
+                                        {desktopCopy('查看详情与诊断', 'View details & diagnostics')}
+                                      </MenuItem>
+                                      {localBot && (
+                                        <>
                                           <MenuItem
                                             onSelect={() => {
-                                              const idx = groups.findIndex((g) => g.id === localBot.groupId)
-                                              const nextGroup = groups[(idx + 1) % groups.length]
-                                              if (nextGroup) moveBotToGroup(localBot.id, nextGroup.id)
+                                              cancelRename.current = false
+                                              composingRename.current = false
+                                              setEditingBotId(localBot.id)
+                                              setEditingBotName(localBot.name)
                                             }}
                                           >
-                                            切换分组（当前：{formatSessionGroupName(groups.find((g) => g.id === localBot.groupId)?.name ?? '')}）
+                                            <Pencil className="size-3.5" />
+                                            {tr('Rename bot')}
                                           </MenuItem>
-                                        )}
-                                        <MenuItem onSelect={() => togglePinBot(localBot.id)}>
-                                          {localBot.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-                                          {localBot.pinned ? tr('Unpin') : tr('Pin')}
-                                        </MenuItem>
-                                        <MenuSeparator />
-                                        {confirmDeleteBotId === localBot.id ? (
+                                          {(!groupChat || localBot.pinned) && (
+                                            <MenuItem onSelect={() => togglePinBot(localBot.id)}>
+                                              {localBot.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+                                              {localBot.pinned ? tr('Unpin') : tr('Pin to sidebar')}
+                                            </MenuItem>
+                                          )}
+                                          <MenuSeparator />
                                           <MenuItem
                                             danger
-                                            onSelect={() => {
+                                            onSelect={(e) => {
+                                              if (confirmDeleteBotId !== localBot.id) {
+                                                e.preventDefault()
+                                                setConfirmDeleteBotId(localBot.id)
+                                                return
+                                              }
                                               removeBot(localBot.id)
                                               setConfirmDeleteBotId(null)
                                             }}
                                           >
                                             <Trash2 className="size-3.5" />
-                                            确认删除
+                                            {confirmDeleteBotId === localBot.id
+                                              ? tr('Click again to delete')
+                                              : tr('Delete bot')}
                                           </MenuItem>
-                                        ) : (
-                                          <MenuItem
-                                            danger
-                                            onSelect={(e) => {
-                                              e.preventDefault()
-                                              setConfirmDeleteBotId(localBot.id)
-                                            }}
-                                          >
-                                            <Trash2 className="size-3.5" />
-                                            删除 Bot
-                                          </MenuItem>
-                                        )}
-                                      </>
-                                    )}
-                                  </MenuContent>
-                                </Menu>
+                                        </>
+                                      )}
+                                    </MenuContent>
+                                  </Menu>
+                                </div>
                               }
                             />
                           )}
@@ -572,6 +625,93 @@ export function BotConnectionsSection({
             <h3 className="text-[13px] font-semibold text-ink-secondary">{tr('Platforms')}</h3>
             {platformCards}
           </div>
+
+          {allAccountList.length > 0 && (
+            <CollapsibleSection
+              id="settings:account-identity-isolation"
+              defaultOpen={false}
+              keepMounted
+              dataAttributes={{ 'data-settings-section': 'account-identity-isolation' }}
+              title={desktopCopy('高级：账号别名与协作空间隔离', 'Advanced: Account aliases & collaboration isolation')}
+              leading={<ShieldCheck className="size-4 text-status-online-ink" aria-hidden />}
+            >
+              <ul className="divide-y divide-line">
+                {allAccountList.map((account) => {
+                  const meta = identityEntries[account.id] ?? DEFAULT_ACCOUNT_IDENTITY_META
+                  const resolvedAlias = resolveAccountAlias(account, meta, account.id)
+                  const hubDisplay = resolveAccountHubDisplay(meta)
+                  const accountBots = botsByAccountId.get(account.id) ?? []
+                  return (
+                    <li
+                      key={account.id}
+                      data-account-identity-row={account.id}
+                      className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {platformIcon(account.platformId) && (
+                            <img
+                              src={platformIcon(account.platformId)}
+                              alt=""
+                              aria-hidden
+                              draggable={false}
+                              className="size-4 shrink-0 rounded-[4px] object-cover ring-1 ring-line"
+                            />
+                          )}
+                          <span className="text-[13.5px] font-medium text-ink">{resolvedAlias}</span>
+                          <span className="rounded bg-sunken px-1.5 py-0.2 text-[10.5px] text-ink-secondary">
+                            {desktopCopy('服务器：{0}', 'Server: {0}', [hubDisplay.hubLabel])}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 truncate text-[11.5px] text-ink-muted">
+                          {PLATFORM_LABELS[account.platformId]} · {desktopCopy('{0} 个 Bot', '{0} bots', [accountBots.length])}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          aria-label={desktopCopy('{0} 账号别名', 'Alias for {0}', [account.displayName || account.id])}
+                          placeholder={desktopCopy('账号别名…', 'Account alias…')}
+                          value={meta.alias ?? ''}
+                          onChange={(e) => updateAccountIdentity(account.id, { alias: e.target.value })}
+                          className="h-7 w-32 rounded-lg border border-line bg-canvas px-2 text-[12px] text-ink outline-none placeholder:text-ink-muted focus:border-accent-600"
+                        />
+                        <input
+                          type="text"
+                          aria-label={desktopCopy('{0} 所属服务器或节点名称', 'Server / node label for {0}', [account.displayName || account.id])}
+                          placeholder={desktopCopy('所属服务器…', 'Server / node…')}
+                          value={meta.hubLabel ?? ''}
+                          onChange={(e) =>
+                            updateAccountIdentity(account.id, {
+                              hubId: e.target.value.trim() ? e.target.value.trim().toLowerCase().replace(/\s+/g, '-') : undefined,
+                              hubLabel: e.target.value
+                            })
+                          }
+                          className="h-7 w-28 rounded-lg border border-line bg-canvas px-2 text-[12px] text-ink outline-none placeholder:text-ink-muted focus:border-accent-600"
+                        />
+                        <Select
+                          size="xs"
+                          variant="pill"
+                          value={meta.collaborationMode}
+                          onValueChange={(next) =>
+                            updateAccountIdentity(account.id, {
+                              collaborationMode: next as AccountCollaborationMode
+                            })
+                          }
+                          aria-label={desktopCopy('{0} 协作空间权限', 'Collaboration space for {0}', [account.displayName || account.id])}
+                          options={[
+                            { value: 'isolated_account', label: desktopCopy('隔离账号', 'Isolated account') },
+                            { value: 'shared_workspace', label: desktopCopy('共享协作空间', 'Shared space') }
+                          ]}
+                        />
+                      </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            </CollapsibleSection>
+          )}
         </>
       ) : (
         <>
