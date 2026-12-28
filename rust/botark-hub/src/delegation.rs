@@ -684,10 +684,23 @@ impl DelegationEngine {
                 )
             })?;
 
-        if !target_bot.enabled || !target_bot.accepts_delegation {
+        if !target_bot.enabled {
             return Err(HubError::new(
                 "DELEGATION_DENIED",
-                "Target bot is disabled or not accepting delegations",
+                "Target bot is disabled or revoked",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        if target_bot.locality == "desktop_local_node" {
+            crate::availability::require_remote_relay_capability(
+                &target_bot.provider_id,
+                Some(&target_bot.locality),
+            )?;
+        }
+        if !target_bot.accepts_delegation {
+            return Err(HubError::new(
+                "DELEGATION_DENIED",
+                "Target bot is not accepting delegations",
                 StatusCode::FORBIDDEN,
             ));
         }
@@ -849,6 +862,26 @@ impl DelegationEngine {
         let requires_desktop = catalog.is_none_or(|c| !c.can_enroll_in_hub)
             || target_bot.locality == "desktop_local_node";
         if requires_desktop {
+            crate::availability::require_remote_relay_capability(
+                &input.target_route.provider_id,
+                Some(&target_bot.locality),
+            )?;
+            let conn_state = crate::availability::effective_connector_state_for_bot(&target_bot);
+            if conn_state != "ready" {
+                let code = if conn_state == "auth_expired" {
+                    "PROVIDER_AUTH_EXPIRED"
+                } else {
+                    "CONNECTOR_NOT_READY"
+                };
+                return Err(HubError::new(
+                    code,
+                    format!(
+                        "Target local connector is not ready (connectorState={})",
+                        conn_state
+                    ),
+                    StatusCode::CONFLICT,
+                ));
+            }
             if redacted_count > 0 {
                 return Err(HubError::new(
                     "SECRET_REJECTED",
@@ -1365,7 +1398,8 @@ impl DelegationEngine {
                 .max_by_key(|c| (!c.revoked, c.updated_at_ms));
             let av = crate::availability::resolve_hub_bot_availability(&bot, &nodes, matched_conn, now);
             let ready = if av.effective_locality == "desktop_local_node" {
-                av.state == "local_online"
+                av.is_available
+                    && av.state == "local_online"
                     && hub.relay_online(ctx, &bot.route, bot.execution_node_id.as_deref())
             } else {
                 av.state == "cloud_ready"
@@ -1374,12 +1408,30 @@ impl DelegationEngine {
                 || !bot.enabled
                 || !bot.accepts_delegation
                 || bot.collaboration_mode == "isolated_account";
-            let closed_cap = crate::availability::capability(
+            let matched_node = bot
+                .execution_node_id
+                .as_deref()
+                .and_then(|nid| {
+                    nodes.iter().find(|n| {
+                        n.node_id == nid
+                            && n.account_id == bot.route.account_id
+                            && n.exposed_bot_keys.contains(&bot.route_key)
+                    })
+                })
+                .or_else(|| {
+                    nodes.iter().find(|n| {
+                        n.account_id == bot.route.account_id
+                            && n.exposed_bot_keys.contains(&bot.route_key)
+                    })
+                });
+            let closed_cap = crate::availability::capability_with_node_media(
                 &bot.provider_id,
                 &av.tier,
                 &av.effective_locality,
                 ready,
                 is_isolated_cap,
+                matched_node,
+                Some(&bot.route_key),
             );
             friends.push(json!({
                 "route": bot.route,
@@ -1390,7 +1442,12 @@ impl DelegationEngine {
                 "capabilities": bot.capabilities,
                 "onlineStatus": bot.online_status,
                 "locality": bot.locality,
+                "effectiveLocality": av.effective_locality,
                 "executionNodeId": bot.execution_node_id,
+                "nodeDisplayName": bot.node_display_name.clone().or_else(|| av.node_display_name.clone()),
+                "visibilityScope": bot.visibility_scope,
+                "connectorState": bot.connector_state,
+                "executionCapability": bot.execution_capability,
                 "collaborationMode": bot.collaboration_mode,
                 "workspaceId": bot.workspace_id,
                 "acceptsDelegation": bot.accepts_delegation,

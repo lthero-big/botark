@@ -1,4 +1,6 @@
-import { useState, type FormEvent } from 'react'
+import { WorkspaceBotSearch } from '@/components/hub/BotDirectoryPanel'
+import { directoryLabel, relayReady, compatibleMembers } from '@/lib/workspaceDirectory'
+import { useEffect, useState, type FormEvent } from 'react'
 import { Server, Shield, ShieldCheck, Users, X } from 'lucide-react'
 import type { BotRouteTuple, ConversationKind } from '@shared/hub/types'
 import { buildBotRouteKey } from '@shared/richMessage'
@@ -223,6 +225,19 @@ export function HubNewConversationDialog() {
   const [maxTurns, setMaxTurns] = useState(8)
   const [busy, setBusy] = useState(false)
 
+  const connected = useHubConnectionStore(s => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected')
+  const [query, setQuery] = useState('')
+  const initialMemberKey = useUnifiedSurfaceStore(s => s.initialMemberKey)
+  useEffect(() => {
+    if (!open) return
+    const initial = useHubConnectionStore.getState().getActiveScopedData()?.bots.find(b => b.routeKey === initialMemberKey)
+    setSelectedRoutes(initial ? [initial.route] : [])
+    setKind('group')
+    setQuery('')
+  }, [open, initialMemberKey])
+  useEffect(() => {
+    setSelectedRoutes(prev => prev.filter(r => activeScope?.bots.some(b => b.routeKey === buildBotRouteKey(r))))
+  }, [activeScope?.bots])
   if (!open || !activeScope) return null
 
   const handleSubmit = async (e: FormEvent) => {
@@ -258,7 +273,7 @@ export function HubNewConversationDialog() {
     >
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="w-full max-w-[480px] space-y-4 rounded-3xl border border-line bg-main p-5 shadow-dialog"
+        className="max-h-[90vh] w-full max-w-[480px] space-y-4 overflow-auto rounded-3xl border border-line bg-main p-5 shadow-dialog"
       >
         <div className="flex items-center justify-between">
           <h2 className="text-[15px] font-semibold text-ink">新建服务器会话</h2>
@@ -277,7 +292,7 @@ export function HubNewConversationDialog() {
             <button
               key={item}
               type="button"
-              onClick={() => setKind(item)}
+              onClick={() => { setKind(item); setSelectedRoutes(initialMemberKey ? selectedRoutes.slice(0, 1) : []) }}
               className={cn(
                 'press min-h-[38px] rounded-xl border text-[12.5px] font-medium',
                 kind === item
@@ -307,7 +322,12 @@ export function HubNewConversationDialog() {
             选择参与 Bot
           </span>
           <div className="max-h-[180px] space-y-1.5 overflow-y-auto rounded-xl border border-line bg-canvas p-2">
+            <WorkspaceBotSearch value={query} onChange={setQuery} />
             {activeScope.bots.map((bot) => {
+              const compatible = kind === 'dm' || compatibleMembers([bot, ...activeScope.bots.filter(b =>
+                selectedRoutes.some(r => buildBotRouteKey(r) === b.routeKey))], activeScope.accountId)
+              const label = compatible ? directoryLabel(bot, activeScope.nodes, connected) : '跨账号群聊不能包含仅本人可见的本机 Bot'
+              if (!(bot.displayName + label).toLowerCase().includes(query.trim().toLowerCase())) return null
               const key = buildBotRouteKey(bot.route)
               const checked = selectedRoutes.some((r) => buildBotRouteKey(r) === key)
               return (
@@ -318,18 +338,19 @@ export function HubNewConversationDialog() {
                   <span className="flex items-center gap-2 text-[12.5px] text-ink">
                     <input
                       type="checkbox"
+                      disabled={!checked && (!compatible || !relayReady(bot, activeScope.nodes, connected))}
                       checked={checked}
                       onChange={() =>
                         setSelectedRoutes((prev) =>
                           checked
                             ? prev.filter((r) => buildBotRouteKey(r) !== key)
-                            : [...prev, bot.route]
+                            : kind === 'dm' ? [bot.route] : [...prev, bot.route]
                         )
                       }
                     />
                     <span className="font-medium">{bot.displayName}</span>
                     <span className="rounded bg-sunken px-1.5 py-0.5 text-[10.5px] text-ink-muted">
-                      {bot.accountAlias} · {bot.route.providerId}
+                      <span className="break-all">{label}</span>
                     </span>
                   </span>
                 </label>
@@ -375,7 +396,7 @@ export function HubNewConversationDialog() {
           <Button type="button" variant="secondary" onClick={() => setOpen(false)}>
             取消
           </Button>
-          <Button type="submit" disabled={busy || !title.trim()}>
+          <Button type="submit" disabled={busy || !title.trim() || !selectedRoutes.length}>
             {busy ? '创建中…' : '创建会话'}
           </Button>
         </div>

@@ -100,28 +100,48 @@ class SecureVault(private val context: Context) {
         check(prefs.edit().remove(CACHE).remove("cachedAt").commit())
     }
 
-    internal fun savePendingOAuth(state: PendingOAuthState) {
+    internal fun savePendingOAuth(state: PendingOAuthState) = synchronized(pendingOAuthLock) {
         check(prefs.edit().putString(KEY_PENDING_OAUTH, json.encodeToString(state)).commit())
     }
 
-    internal fun loadPendingOAuth(nowMs: Long = System.currentTimeMillis()): PendingOAuthState? {
-        val raw = prefs.getString(KEY_PENDING_OAUTH, null) ?: return null
+    internal fun loadPendingOAuth(nowMs: Long = System.currentTimeMillis()): PendingOAuthState? =
+        synchronized(pendingOAuthLock) {
+            val raw = prefs.getString(KEY_PENDING_OAUTH, null) ?: return@synchronized null
+            val parsed = runCatching { json.decodeFromString<PendingOAuthState>(raw) }.getOrNull()
+            if (parsed == null || parsed.isExpired(nowMs)) {
+                check(prefs.edit().remove(KEY_PENDING_OAUTH).commit())
+                return@synchronized null
+            }
+            parsed
+        }
+
+    internal fun consumePendingOAuth(nowMs: Long = System.currentTimeMillis()): PendingOAuthState? =
+        synchronized(pendingOAuthLock) {
+            val raw = prefs.getString(KEY_PENDING_OAUTH, null) ?: return@synchronized null
+            check(prefs.edit().remove(KEY_PENDING_OAUTH).commit())
+            val parsed = runCatching { json.decodeFromString<PendingOAuthState>(raw) }.getOrNull()
+            parsed?.takeUnless { it.isExpired(nowMs) }
+        }
+
+    internal fun consumePendingOAuthIfMatches(
+        expectedAppState: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): PendingOAuthConsumeResult = synchronized(pendingOAuthLock) {
+        val raw = prefs.getString(KEY_PENDING_OAUTH, null)
+            ?: return@synchronized PendingOAuthConsumeResult.MissingOrExpired
         val parsed = runCatching { json.decodeFromString<PendingOAuthState>(raw) }.getOrNull()
         if (parsed == null || parsed.isExpired(nowMs)) {
-            clearPendingOAuth()
-            return null
+            check(prefs.edit().remove(KEY_PENDING_OAUTH).commit())
+            return@synchronized PendingOAuthConsumeResult.MissingOrExpired
         }
-        return parsed
-    }
-
-    internal fun consumePendingOAuth(nowMs: Long = System.currentTimeMillis()): PendingOAuthState? {
-        val raw = prefs.getString(KEY_PENDING_OAUTH, null) ?: return null
+        if (expectedAppState.isBlank() || !HubOAuthPkce.constantTimeEquals(parsed.appState, expectedAppState)) {
+            return@synchronized PendingOAuthConsumeResult.StateMismatch
+        }
         check(prefs.edit().remove(KEY_PENDING_OAUTH).commit())
-        val parsed = runCatching { json.decodeFromString<PendingOAuthState>(raw) }.getOrNull()
-        return parsed?.takeUnless { it.isExpired(nowMs) }
+        PendingOAuthConsumeResult.Matched(parsed)
     }
 
-    internal fun clearPendingOAuth() {
+    internal fun clearPendingOAuth() = synchronized(pendingOAuthLock) {
         check(prefs.edit().remove(KEY_PENDING_OAUTH).commit())
     }
 
@@ -131,10 +151,13 @@ class SecureVault(private val context: Context) {
             override fun load(): PendingOAuthState? = loadPendingOAuth(now())
             override fun consume(): PendingOAuthState? = consumePendingOAuth(now())
             override fun clear() = clearPendingOAuth()
+            override fun consumeIfMatches(expectedAppState: String, nowMs: Long): PendingOAuthConsumeResult =
+                consumePendingOAuthIfMatches(expectedAppState, nowMs)
         }
 
     companion object {
         private var opened: SharedPreferences? = null
+        private val pendingOAuthLock = Any()
         @Synchronized fun reset(context: Context) {
             opened = null
             context.deleteSharedPreferences(VAULT)

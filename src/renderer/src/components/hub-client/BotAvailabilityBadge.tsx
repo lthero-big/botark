@@ -77,6 +77,8 @@ export function BotAvailabilityBadge({
     return (
       <span
         data-testid={testId ?? `bot-availability-badge-${resolution.providerId}`}
+        data-execution-capability={resolution.executionCapability}
+        data-connector-state={resolution.connectorState}
         data-availability-state={resolution.state}
         data-dot-tone={dotTone}
         data-effective-locality={resolution.effectiveLocality}
@@ -122,6 +124,8 @@ export function BotAvailabilityBadge({
   return (
     <div
       data-testid={testId ?? `bot-availability-detail-${resolution.providerId}`}
+      data-execution-capability={resolution.executionCapability}
+      data-connector-state={resolution.connectorState}
       data-availability-state={resolution.state}
       data-effective-locality={resolution.effectiveLocality}
       className={cn(

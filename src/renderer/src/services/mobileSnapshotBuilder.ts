@@ -388,7 +388,8 @@ export function createMobileSnapshotBuilder(): (
           platformId: acc.platformId,
           displayName: acc.displayName,
           handle: acc.handle,
-          status: acc.status,
+          // Shipped v1 mobile clients use a closed 5-value enum; never report connecting as online.
+          status: acc.status === 'connecting' ? 'offline' : acc.status,
           statusDetail: acc.statusDetail
         }
       }

@@ -2,7 +2,8 @@ import { desktopLiveSocket } from './desktopLiveSocket'
 import type { GeminiModel, GeminiUsage } from '@shared/gemini'
 import {
   ALLOWED_HUB_PROXY_HEADERS,
-  type DesktopHubProxyMethod
+  type DesktopHubProxyMethod,
+  type DesktopServerSessionStatusView
 } from '@shared/desktopServerBridge'
 import {
   DESKTOP_VAULT_TOKEN_SENTINEL,
@@ -38,13 +39,28 @@ import type {
   AccountCollaborationMode,
   BotRouteTuple,
   ConversationKind,
+  ConversationMessagesPagination,
   HubAccountCollaborationPolicy,
   HubBotDirectoryItem,
   HubExecutionNodeStatus,
   HubHandshakeInfo,
   HubPlatformId,
+  MessageContextWindow,
+  HubMessageReference,
+  ResolvedMessageReferenceItem,
+  ResolvedMessageReferencePreview,
+  ResolvedReferenceAttachment,
   WorkspaceContactGrant
 } from '@shared/hub/types'
+
+export type {
+  ConversationMessagesPagination,
+  MessageContextWindow,
+  HubMessageReference,
+  ResolvedMessageReferenceItem,
+  ResolvedMessageReferencePreview,
+  ResolvedReferenceAttachment
+}
 
 export type {
   CancelCollabRunRequest,
@@ -79,7 +95,9 @@ export const WEB_HUB_CAPABILITIES = [
   'prompt-templates-v1',
   'export-v1',
   'relay-caps-v1',
-  'capability-negotiation-v1'
+  'capability-negotiation-v1',
+  'message_permalink_v1',
+  'cross_conversation_references_v1'
 ] as const
 
 export interface HubHealthCompatibility {
@@ -111,6 +129,7 @@ export interface HubHealthProbeResult {
   readonly tlsEnabled: boolean
   readonly replayProtection: boolean
   readonly userAuthEnabled: boolean
+  readonly publicOrigin?: string | null
   readonly compatibility: HubHealthCompatibility
   readonly handshake: HubHandshakeInfo
 }
@@ -431,10 +450,38 @@ export interface HubMessageView {
   readonly status: 'active' | 'deleted'
   readonly metadata?: Record<string, unknown>
   readonly attachments?: readonly HubAttachmentSummary[]
+  readonly references?: readonly HubMessageReference[]
   readonly createdAtMs: number
   readonly updatedAtMs: number
   readonly deletedAtMs?: number
   readonly deletedBy?: string
+}
+
+export interface HubMessageContextResponse {
+  readonly ok: boolean
+  readonly hubId: string
+  readonly conversationId: string
+  readonly conversationTitle: string
+  readonly conversationKind: ConversationKind | string
+  readonly targetMessageId: string
+  readonly targetSeq: number
+  readonly targetDeleted: boolean
+  readonly messages: readonly HubMessageView[]
+  readonly window: MessageContextWindow
+}
+
+export interface HubConversationMessagesPageResponse {
+  readonly ok: boolean
+  readonly hubId: string
+  readonly conversationId: string
+  readonly messages: readonly HubMessageView[]
+  readonly pagination: ConversationMessagesPagination
+}
+
+export interface HubResolveReferencesResponse {
+  readonly ok: boolean
+  readonly hubId: string
+  readonly results: readonly ResolvedMessageReferenceItem[]
 }
 
 export interface HubConversationSnapshot {
@@ -471,7 +518,8 @@ export interface HubBotRouteReceipt {
   readonly providerId: HubPlatformId
   readonly locality: 'cloud_bot' | 'desktop_local_node'
   readonly executionNodeId?: string
-  readonly deliveryStatus: 'routed_cloud' | 'routed_local_node' | 'node_offline_queueable'
+  readonly relayState?: string
+  readonly deliveryStatus: 'capability_restricted' | 'routed_cloud' | 'routed_local_node' | 'node_offline_queueable'
   readonly queueable: boolean
   readonly errorCode?: 'EXECUTION_NODE_OFFLINE'
   readonly errorMessage?: string
@@ -602,6 +650,10 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
       return '附件标识格式无效。'
     case 'ATTACHMENT_UNAUTHORIZED':
       return '无权访问或引用该附件（跨会话、跨账号或受限消息附件已隔离）。'
+    case 'MESSAGE_UNAVAILABLE':
+      return '消息不可用或无访问权限。'
+    case 'REFERENCE_BATCH_LIMIT_EXCEEDED':
+      return '单次引用解析数量超过上限，请稍后分批重试。'
     case 'STAGED_QUOTA_EXCEEDED':
       return '当前账号待发送附件草稿过多或总容量超限，请先发送或移除部分草稿附件。'
     case 'UPLOAD_CONCURRENCY_LIMIT':
@@ -646,6 +698,8 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
       return '请求过于频繁，请稍候几秒后再试。'
     case 'FULL_HISTORY_FORBIDDEN':
       return '安全边界禁止向好友转发完整人类私聊历史，请仅授权必要摘要或摘录。'
+    case 'WORKSPACE_MISMATCH':
+      return '目标不属于当前工作区。请在通讯录核对工作区 ID，并在 Bot 接入中重新授权。'
     case 'ISOLATED_ACCOUNT_DENIED':
       return '目标或发起账号处于隔离模式，无法发起跨账号协作。'
     case 'FRIEND_RELATIONSHIP_ISOLATED':
@@ -1065,6 +1119,12 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
       tlsEnabled: tested.tlsEnabled ?? normalized.endpointUrl.startsWith('https://'),
       replayProtection: tested.replayProtection !== false,
       userAuthEnabled: Boolean(tested.userAuthEnabled),
+      publicOrigin:
+        typeof handshake.publicOrigin === 'string'
+          ? handshake.publicOrigin
+          : handshake.publicOrigin === null
+            ? null
+            : undefined,
       compatibility,
       handshake
     }
@@ -1127,6 +1187,15 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
     ? (raw['negotiatedCapabilities'] as unknown[]).filter((v): v is string => typeof v === 'string')
     : undefined
 
+  const publicOrigin =
+    typeof handshake.publicOrigin === 'string'
+      ? handshake.publicOrigin
+      : typeof raw['publicOrigin'] === 'string'
+        ? raw['publicOrigin']
+        : handshake.publicOrigin === null || raw['publicOrigin'] === null
+          ? null
+          : undefined
+
   return {
     endpointUrl: normalized.endpointUrl,
     wsUrl,
@@ -1145,8 +1214,55 @@ export async function probeHubHealth(rawEndpointUrl: string): Promise<HubHealthP
     tlsEnabled: Boolean(raw['tlsEnabled']),
     replayProtection: raw['replayProtection'] !== false,
     userAuthEnabled,
+    ...(publicOrigin !== undefined ? { publicOrigin } : {}),
     compatibility,
     handshake
+  }
+}
+
+interface DesktopHubOAuthBridge {
+  start(hubId: string, provider: 'google' | 'github', invite?: string): Promise<
+    { ok: true; session: DesktopServerSessionStatusView; device: HubDeviceGrant } | { ok: false; errorCode: string }
+  >
+  cancel(hubId: string): Promise<void>
+}
+
+// Only the registered Hub ID, provider and optional invite cross into main. No renderer-supplied redirect URL.
+export async function loginWithDesktopOAuth(
+  hubId: string,
+  provider: 'google' | 'github',
+  signal?: AbortSignal,
+  invite?: string
+): Promise<HubUserLoginResult> {
+  const bridge = (globalThis as { window?: { desktopHubOAuth?: DesktopHubOAuthBridge } }).window?.desktopHubOAuth
+  if (!bridge || !getDesktopServerProfilesBridge()) {
+    throw new HubClientError(403, 'OAUTH_DISABLED', '桌面 OAuth 不可用。')
+  }
+  if (signal?.aborted) throw new HubClientError(400, 'OAUTH_CANCELLED', '登录已取消。')
+  const cancel = (): void => { void bridge.cancel(hubId).catch(() => undefined) }
+  signal?.addEventListener('abort', cancel, { once: true })
+  try {
+    const result = invite === undefined
+      ? await bridge.start(hubId, provider)
+      : await bridge.start(hubId, provider, invite)
+    if (signal?.aborted) throw new HubClientError(400, 'OAUTH_CANCELLED', '登录已取消。')
+    if (!result.ok) throw new HubClientError(403, result.errorCode, '桌面 OAuth 登录失败。')
+    const { session, device } = result
+    if (!device || !device.deviceId || device.deviceId !== session?.deviceId ||
+        !device.sessionId || device.sessionId !== session.sessionId || device.accountId !== session.accountId ||
+        !session?.hasSession || !session.encryptedAtRest || session.hubId !== hubId || !session.accountId) {
+      throw new HubClientError(502, 'INVALID_AUTH_RESPONSE', '未找到当前服务器的加密会话。')
+    }
+    markScopeVerifiedInDesktopVault(hubId, session.accountId)
+    return {
+      device,
+      accessExpiresAtMs: session.accessExpiresAtMs ?? device.accessExpiresAtMs,
+      refreshExpiresAtMs: session.refreshExpiresAtMs ?? device.refreshExpiresAtMs,
+      accessToken: DESKTOP_VAULT_TOKEN_SENTINEL,
+      refreshToken: DESKTOP_VAULT_TOKEN_SENTINEL
+    }
+  } finally {
+    signal?.removeEventListener('abort', cancel)
   }
 }
 
@@ -1907,6 +2023,7 @@ export async function postHubMessage(
     readonly replyToMessageId?: string
     readonly mentions?: readonly BotRouteTuple[]
     readonly attachmentIds?: readonly string[]
+    readonly references?: readonly HubMessageReference[]
     readonly idempotencyKey?: string
   }
 ): Promise<{
@@ -1932,7 +2049,96 @@ export async function postHubMessage(
         ...(input.attachmentIds && input.attachmentIds.length > 0
           ? { attachmentIds: input.attachmentIds }
           : {}),
+        ...(input.references && input.references.length > 0
+          ? { references: input.references }
+          : {}),
         idempotencyKey: idem
+      })
+    }
+  )
+}
+
+/**
+ * RHEA-736 Endpoint 1: Load a message context window around a target messageId.
+ * Returns `404 MESSAGE_UNAVAILABLE` uniformly across all unauthorized/non-existent cases.
+ */
+export async function fetchHubMessageContext(
+  auth: HubAuthParams,
+  conversationId: string,
+  messageId: string,
+  options?: { readonly before?: number; readonly after?: number }
+): Promise<HubMessageContextResponse> {
+  const params = new URLSearchParams()
+  if (typeof options?.before === 'number') {
+    params.set('before', String(Math.max(0, Math.min(100, Math.floor(options.before)))))
+  }
+  if (typeof options?.after === 'number') {
+    params.set('after', String(Math.max(0, Math.min(100, Math.floor(options.after)))))
+  }
+  const qs = params.toString()
+  const url = `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/context${qs ? `?${qs}` : ''}`
+  return requestAuthedJson<HubMessageContextResponse>(auth, url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${auth.accessToken}`,
+      'X-Client-Version': WEB_HUB_CLIENT_VERSION
+    }
+  })
+}
+
+/**
+ * RHEA-736 Endpoint 2: Bidirectional cursor pagination (`beforeSeq` or `afterSeq`, mutually exclusive).
+ */
+export async function fetchHubConversationMessagesPage(
+  auth: HubAuthParams,
+  conversationId: string,
+  options?: {
+    readonly beforeSeq?: number
+    readonly afterSeq?: number
+    readonly limit?: number
+  }
+): Promise<HubConversationMessagesPageResponse> {
+  const params = new URLSearchParams()
+  if (typeof options?.beforeSeq === 'number') {
+    params.set('beforeSeq', String(Math.max(0, Math.floor(options.beforeSeq))))
+  } else if (typeof options?.afterSeq === 'number') {
+    params.set('afterSeq', String(Math.max(0, Math.floor(options.afterSeq))))
+  }
+  if (typeof options?.limit === 'number') {
+    params.set('limit', String(Math.max(1, Math.min(100, Math.floor(options.limit)))))
+  }
+  const qs = params.toString()
+  const url = `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages${qs ? `?${qs}` : ''}`
+  return requestAuthedJson<HubConversationMessagesPageResponse>(auth, url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${auth.accessToken}`,
+      'X-Client-Version': WEB_HUB_CLIENT_VERSION
+    }
+  })
+}
+
+/**
+ * RHEA-736 Endpoint 3: Batch authorize-before-project cross-conversation reference resolution.
+ */
+export async function resolveHubMessageReferences(
+  auth: HubAuthParams,
+  references: readonly HubMessageReference[],
+  maxPreviewChars = 240
+): Promise<HubResolveReferencesResponse> {
+  return requestAuthedJson<HubResolveReferencesResponse>(
+    auth,
+    `${auth.endpointUrl}/api/hub/v1/messages/references/resolve`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      },
+      body: JSON.stringify({
+        references,
+        maxPreviewChars
       })
     }
   )
@@ -2182,17 +2388,18 @@ export async function ackHubCursor(
 }
 
 export async function fetchDirectoryBots(auth: HubAuthParams): Promise<HubBotDirectoryItem[]> {
-  const res = await requestAuthedJson<{ bots: HubBotDirectoryItem[] }>(auth, 
-    `${auth.endpointUrl}/api/hub/v1/directory/bots`,
-    {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${auth.accessToken}`,
-        'X-Client-Version': WEB_HUB_CLIENT_VERSION
-      }
-    }
-  )
-  return res.bots ?? []
+  const url = auth.endpointUrl + '/api/hub/v1/directory/bots'
+  const init = { method: 'GET', headers: { Authorization: 'Bearer ' + auth.accessToken, 'X-Client-Version': WEB_HUB_CLIENT_VERSION } }
+  try {
+    const res = await requestAuthedJson<{ bots: { bot: HubBotDirectoryItem; availability: HubBotDirectoryItem['availability'] }[] }>(
+      auth, url + '/availability', init)
+    return res.bots.map(({ bot, availability }) => ({ ...bot, availability }))
+  } catch (error) {
+    // Older servers only expose the base directory. Never synthesize local readiness.
+    if (!(error instanceof HubClientError) || error.status !== 404) throw error
+    const res = await requestAuthedJson<{ bots: HubBotDirectoryItem[] }>(auth, url, init)
+    return res.bots ?? []
+  }
 }
 
 export async function fetchExecutionNodes(
@@ -2217,6 +2424,8 @@ export async function dispatchToHubBots(
   input: {
     readonly targetRoutes: readonly BotRouteTuple[]
     readonly text?: string
+    readonly prompt?: string
+    readonly sourceMessageId?: string
     readonly failOnAllOffline?: boolean
   }
 ): Promise<{ receipts: readonly HubBotRouteReceipt[]; anyNodeOffline: boolean }> {
@@ -2784,6 +2993,10 @@ export function connectHubWebSocket(options: {
       }),
     ping: () => sendJson({ type: 'ping' }),
     close: (code = 1000, reason = 'client_close') => {
+      // Ignore a superseded desktop socket's late 4401 after a new login.
+      if (reason === 'client_switch_or_disconnect' && getDesktopServerProfilesBridge()) {
+        ws.onmessage = ws.onclose = ws.onerror = null
+      }
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close(code, reason)
       }
@@ -3708,4 +3921,72 @@ export async function exportHubConversation(
     truncated,
     limitBytes
   }
+}
+
+interface Invite {
+  inviteId: string
+  workspaceName: string
+  inviterDisplayName: string
+  targetUsername?: string
+  expiresAtMs: number
+}
+
+export interface WorkspaceList {
+  pendingInvites: Invite[]
+  workspaces: {
+    workspaceId: string
+    name: string
+    myRole: string
+    isActive: boolean
+    members: { accountId: string; username?: string; role: string }[]
+    pendingInvites: Invite[]
+  }[]
+}
+
+export type WorkspaceAction =
+  | { kind: 'create'; name: string }
+  | { kind: 'invite'; workspaceId: string; targetUsername: string }
+  | { kind: 'accept' | 'decline' | 'revoke'; inviteId: string }
+  | { kind: 'leave'; workspaceId: string }
+  | { kind: 'remove'; workspaceId: string; accountId: string }
+
+function directoryRequest<T>(auth: HubAuthParams, path: string, body?: object, method = body ? 'POST' : 'GET') {
+  return requestAuthedJson<T>(auth, auth.endpointUrl + '/api/hub/v1/' + path, {
+    method,
+    headers: { Authorization: 'Bearer ' + auth.accessToken, 'Content-Type': 'application/json',
+      ...(body ? buildReplayHeaders(auth.clockOffsetMs) : {}) },
+    body: JSON.stringify(body)
+  })
+}
+
+export function listWorkspaces(auth: HubAuthParams) {
+  return directoryRequest<WorkspaceList>(auth, 'workspaces')
+}
+
+export function manageWorkspace(auth: HubAuthParams, action: WorkspaceAction) {
+  const post = (suffix: string, body: object = {}) => directoryRequest(auth, 'workspaces' + suffix, body)
+  const id = encodeURIComponent
+  switch (action.kind) {
+    case 'create': return post('', { name: action.name, activate: false })
+    case 'invite': return post('/' + id(action.workspaceId) + '/invites', { targetUsername: action.targetUsername })
+    case 'remove': return post('/' + id(action.workspaceId) + '/members/' + id(action.accountId) + '/revoke')
+    case 'leave': return post('/' + id(action.workspaceId) + '/leave')
+    default: return post('/invites/' + id(action.inviteId) + '/' + action.kind, { activate: false })
+  }
+}
+
+export function registerLocalBots(auth: HubAuthParams, bots: readonly object[]) {
+  return directoryRequest<{ bots: HubBotDirectoryItem[]; failedCount: number }>(auth, 'directory/bots/batch', { bots, atomic: true })
+}
+
+export function patchLocalBot(auth: HubAuthParams, key: string, change: {
+  connectorState?: HubBotDirectoryItem['connectorState']
+  visibilityScope?: HubBotDirectoryItem['visibilityScope']
+  workspaceId?: string
+}) {
+  return directoryRequest(auth, 'directory/bots/' + encodeURIComponent(key), change, 'PATCH')
+}
+
+export function revokeLocalBots(auth: HubAuthParams, routeKeys: string[]) {
+  return directoryRequest(auth, 'directory/bots/batch-revoke', { routeKeys })
 }

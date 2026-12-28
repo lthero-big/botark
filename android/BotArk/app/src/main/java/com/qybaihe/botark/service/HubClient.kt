@@ -44,7 +44,8 @@ internal fun versionNumber(value: String): Long {
     val anchors: Map<String,String> = emptyMap(),
     val expanded: Map<String, Map<String, Boolean>> = emptyMap(),
     val user: HubAuthUser? = null,
-    val mustChangePassword: Boolean = false
+    val mustChangePassword: Boolean = false,
+    val publicOrigin: String? = null
 )
 
 internal open class HubRejected(val status: Int, val errorCode: String? = null, val errorMessage: String? = null) :
@@ -195,7 +196,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         private set(value) { snapshotFeed = value }
     private fun sharedRoom(room: String): Boolean {
         val conversation = state.history[room]?.get("conversation") as? JsonObject ?: return false
-        return conversation.string("conversationId") == room && isSharedGroup(conversation)
+        return conversation.string("conversationId") == room && isSharedGroup(conversation.string("kind"))
     }
 
     private val collaborationApi get() = CollabApi(profile,::sharedRoom) { path, body, key ->
@@ -323,7 +324,9 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         supportsWorkspace = compatible && (hello["capabilities"] as? JsonArray)
             ?.contains(JsonPrimitive(WORKSPACE_CAPABILITY)) == true
         val blocked = !compatible
-        if (state.blocked != blocked) save(state.copy(blocked = blocked))
+        val origin = if (compatible) trustedOrigin(hello.string("publicOrigin")) else null
+        if (state.blocked != blocked || state.publicOrigin != origin)
+            save(state.copy(blocked = blocked, publicOrigin = origin))
         return "${protocol ?: "未知协议"} · ${now() - start} ms" +
             if (compatible) "" else " · 身份或版本不兼容，需升级（最低 ${minimum ?: "未知"}）"
     }
@@ -727,7 +730,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     private fun pull(room: String, base: JsonObject): JsonObject {
         val conversation = base.getValue("conversation").jsonObject
-        checkResource(conversation, room, isSharedGroup(conversation))
+        checkResource(conversation, room, isSharedGroup(conversation.string("kind")))
         var view = base
         repeat(50) {
             val cursor = view.id("resumeCursor")
@@ -742,8 +745,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     // Rust returns the creator/uploader account on these resources, not the reader.
     // The response envelope and all writes remain bound to the authenticated account.
-    private fun isSharedGroup(conversation: JsonObject): Boolean =
-        conversation.string("kind") == "group" && profile.workspace != null &&
+    private fun isSharedGroup(kind: String?): Boolean =
+        kind == "group" && profile.workspace != null &&
             profile.revision.isNotBlank() && state.appliedRevision == profile.revision
 
     private fun checkResource(resource: JsonObject, room: String, sharedRead: Boolean) {
@@ -758,7 +761,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         if (build.runtime == "rust") {
             require(snap["ok"] == JsonPrimitive(true))
             val conversation = snap.getValue("conversation").jsonObject
-            checkResource(conversation, room, isSharedGroup(conversation))
+            checkResource(conversation, room, isSharedGroup(conversation.string("kind")))
             snap.id("resumeCursor")
         }
         val ids = mutableSetOf<String>()
@@ -803,20 +806,63 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         require(response["ok"] == JsonPrimitive(true))
         val attachment = response.getValue("attachment").jsonObject
         checkResource(attachment, room, sharedRead)
-        require(attachment.id("attachmentId").matches(Regex("[A-Za-z0-9_:-]+")))
+        require(stableId(attachment.id("attachmentId")))
         return attachment
+    }
+
+    @Synchronized fun messageWindow(link: MessageLink, previous: MessageWindow? = null,
+        earlier: Boolean = false): MessageWindow {
+        ensurePasswordReady()
+        require(state.grant != null && link.matches(state))
+        if (previous == null) probe()
+        require(!state.blocked && link.matches(state))
+        val suffix = if (previous == null) "/${link.message}/context?before=25&after=25" else {
+            val edge = if (earlier) previous.rows.first() else previous.rows.last()
+            val param = if (earlier) "beforeSeq" else "afterSeq"
+            "?$param=${edge.field("seq").toLong()}&limit=50"
+        }
+        return call("conversations/${link.room}/messages$suffix",token())
+            .readWindow(profile,link,previous,earlier)
+    }
+
+    @Synchronized fun resolveReference(ref: JsonObject): ReferencePreview {
+        ensurePasswordReady()
+        val link = MessageLink(ref.id("sourceConversationId"),ref.id("sourceMessageId"),ref.id("sourceHubId"),null)
+        require(!state.blocked && link.matches(state))
+        val files = ref["sourceAttachmentIds"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content }
+        require(files.size <= 10 && files.all(::stableId))
+        val pointer = buildJsonObject {
+            put("sourceHubId",profile.hubId)
+            put("sourceConversationId",link.room)
+            put("sourceMessageId",link.message)
+            putJsonArray("sourceAttachmentIds") { files.forEach { add(it) } }
+        }
+        return call("messages/references/resolve",token(),buildJsonObject {
+            putJsonArray("references") { add(pointer) }
+        }).readReference(profile,link,files)
+    }
+
+    @Synchronized fun referenceImage(ref: JsonObject, attachment: String): ByteArray {
+        require(state.grant?.attachmentRead == true)
+        val resolved = resolveReference(ref)
+        require(resolved.files.any { it.id("attachmentId") == attachment && it.string("mimeType") in imageTypes })
+        return fetchImage(resolved.link.room,attachment,isSharedGroup(resolved.conversationKind))
     }
 
     @Synchronized fun preview(room: String, id: String): ByteArray {
         ensurePasswordReady()
         check(!state.blocked && state.previews.any { it.jsonObject.field("conversationId") == room })
         if (state.grant?.attachmentRead != true) throw HubRejected(403)
-        require(id.matches(Regex("[A-Za-z0-9_:-]+")) && state.messages(room).any { row ->
+        require(stableId(id) && state.messages(room).any { row ->
             (row["attachments"] as? JsonArray).orEmpty().any { (it as? JsonObject)?.string("attachmentId") == id }
         })
         val conversation = state.history[room]?.get("conversation") as? JsonObject
-        val shared = conversation != null && isSharedGroup(conversation)
+        val shared = conversation != null && isSharedGroup(conversation.string("kind"))
         if (conversation != null && build.runtime == "rust") checkResource(conversation, room, shared)
+        return fetchImage(room,id,shared)
+    }
+
+    private fun fetchImage(room: String, id: String, shared: Boolean): ByteArray {
         val response = call("conversations/$room/attachments/$id",token())
         val attachment = checkedAttachment(response, room, sharedRead = shared)
         require(attachment.id("attachmentId") == id && attachment.id("mimeType") in imageTypes)

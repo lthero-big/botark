@@ -62,6 +62,7 @@ export class LocalExecutionNodeManager {
   private nodeId: string
   private displayName: string
   private readonly platform: 'mac' | 'windows' | 'linux'
+  private catalogBotKeys: string[] = []
   private exposedBotKeys: string[] = []
   private authorizedWorkspaceRoots: string[] = []
   private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS
@@ -97,6 +98,7 @@ export class LocalExecutionNodeManager {
       displayName: this.displayName,
       platform: this.platform,
       status: this.status,
+      catalogBotKeys: [...this.catalogBotKeys],
       exposedBotKeys: [...this.exposedBotKeys],
       authorizedWorkspaceRoots: [...this.authorizedWorkspaceRoots],
       relayActive: Boolean(this.relay?.isRunning()),
@@ -164,6 +166,7 @@ export class LocalExecutionNodeManager {
     this.accountId = nextAccountId
     if (input.nodeId?.trim()) this.nodeId = input.nodeId.trim()
     if (input.displayName?.trim()) this.displayName = input.displayName.trim()
+    this.catalogBotKeys = [...new Set(input.catalogBotKeys ?? input.exposedBotKeys ?? [])]
     if (Array.isArray(input.exposedBotKeys)) {
       this.exposedBotKeys = Array.from(
         new Set(input.exposedBotKeys.map((k) => k.trim()).filter(Boolean))
@@ -196,6 +199,7 @@ export class LocalExecutionNodeManager {
       return this.setOffline('disabled_by_user')
     }
 
+    this.inFlight = null
     this.scheduleTimer()
     return this.heartbeatNow()
   }
@@ -230,6 +234,26 @@ export class LocalExecutionNodeManager {
     this.inFlight = null
     this.emit()
     return this.reportStatus('offline', reason)
+  }
+
+  /**
+   * Immediately aborts any LocalRelayWorker polling the old origin with cached credentials
+   * when the bound Hub's endpointUrl changes, then re-heartbeats against the newly persisted
+   * endpoint if the node was enabled and online.
+   */
+  handleHubEndpointChanged(hubId: string): void {
+    const cleanHubId = hubId.trim()
+    if (!cleanHubId || this.hubId !== cleanHubId) return
+    this.relay?.stop()
+    this.clearTimer()
+    this.inFlight = null
+    if (this.enabled && this.status !== 'offline') {
+      this.status = 'offline'
+      this.offlineReason = 'hub_endpoint_changed'
+      this.emit()
+      this.scheduleTimer()
+      void this.heartbeatNow().catch(() => undefined)
+    }
   }
 
   async stop(): Promise<void> {
@@ -292,6 +316,7 @@ export class LocalExecutionNodeManager {
       displayName: this.displayName,
       platform: this.platform,
       status: desiredStatus,
+      catalogBotKeys: [...this.catalogBotKeys],
       exposedBotKeys: this.exposedBotKeys,
       offlineReason: desiredStatus === 'offline' ? (offlineReason ?? 'desktop_offline') : undefined,
       timeoutMs,
@@ -299,10 +324,18 @@ export class LocalExecutionNodeManager {
     }
     const result = await this.postStatus(params)
     if (target !== this.timer) return this.getStatus()
+    if (result.ok && (result.node.hubId !== this.hubId || result.node.accountId !== this.accountId ||
+        result.node.nodeId !== this.nodeId || profile.endpointUrl !== this.store.getProfile(this.hubId)?.endpointUrl)) {
+      this.clearTimer()
+      this.status = 'offline'
+      this.lastErrorCode = 'node_identity_mismatch'
+      this.emit()
+      return this.getStatus()
+    }
     if (this.enabled && this.timer && desiredStatus === 'online' && result.ok && result.node.status === 'online' &&
-        profile.endpointUrl === this.store.getProfile(this.hubId)?.endpointUrl && result.node.accountId === this.accountId &&
-        result.node.nodeId === this.nodeId) {
-      this.relay?.start(params, this.hubId, this.accountId)
+        Math.abs(this.now() - result.node.lastHeartbeatAtMs) <= 90_000 &&
+        this.exposedBotKeys.every(key => result.node.exposedBotKeys.includes(key))) {
+      this.relay?.start(params, this.hubId, this.accountId, secret.deviceId)
     } else {
       this.relay?.stop()
     }
@@ -369,15 +402,15 @@ export class LocalRelayWorker {
     return Boolean(this.timer)
   }
 
-  start(params: PostExecutionNodeStatusParams, hubId: string, accountId: string): void {
+  start(params: PostExecutionNodeStatusParams, hubId: string, accountId: string, deviceId?: string): void {
     this.params = params
-    if (this.timer || !this.adapters.size) return
+    if (this.timer || !this.adapters.size || !params.exposedBotKeys.length) return
     const poll = (): void => {
       if (!this.params || this.busy) return
       this.busy = true
       const controller = new AbortController()
       this.controller = controller
-      void this.consume(this.params, hubId, accountId, controller)
+      void this.consume(this.params, hubId, accountId, controller, deviceId)
         .catch(() => controller.abort())
         .finally(() => { this.busy = false })
     }
@@ -393,7 +426,7 @@ export class LocalRelayWorker {
     this.controller?.abort()
   }
 
-  private async consume(params: PostExecutionNodeStatusParams, hub: string, account: string, controller: AbortController): Promise<void> {
+  private async consume(params: PostExecutionNodeStatusParams, hub: string, account: string, controller: AbortController, deviceId?: string): Promise<void> {
     const { leases } = await this.post(params, 'claim', {
       maxJobs: 1, waitMs: 0, exposedBotKeys: params.exposedBotKeys, supportedProviders: [...this.adapters.keys()]
     })
@@ -402,6 +435,10 @@ export class LocalRelayWorker {
     const now = (params.now ?? Date.now)()
     const route = job.targetRoute
     const execute = this.adapters.get(route.providerId)
+    if (job.jobKind === 'group_chat_relay' && (job.nodeId !== params.nodeId || !deviceId ||
+        job.deviceId !== deviceId || job.targetRouteKey !== formatBotRouteKey(route))) return
+    if (!Number.isFinite(job.timeoutMs) || job.timeoutMs <= 0 ||
+        (job.jobKind && !['group_chat_relay', 'friend_collab'].includes(job.jobKind))) return
     if (!execute || !['meta-muse', 'grok', 'gemini-web', 'antigravity', 'hermes', 'hark'].includes(route.providerId) ||
         route.accountId !== account || route.hubId !== hub || !params.exposedBotKeys.includes(formatBotRouteKey(route)) ||
         job.includesFullHistory !== false || job.isolatedSessionMode !== 'fresh_session' ||

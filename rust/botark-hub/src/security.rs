@@ -1081,6 +1081,89 @@ pub fn assert_no_local_credential_upload(payload: &Value) -> HubResult<()> {
     visit(payload, 0, value_re)
 }
 
+/// Strict minimal-metadata guard for Bot directory registration/metadata & execution node status
+/// uploads (`RHEA-745` / `RHEA-750`).
+/// Enforces:
+/// 1. `assert_no_local_credential_upload` (cookies, Electron partitions, OSID, Noise keys, etc.)
+/// 2. Zero secret/credential/private-history/unauthorized-directory fields
+/// 3. `assert_no_secrets` across all string values
+pub fn assert_directory_minimal_metadata(payload: &Value) -> HubResult<()> {
+    assert_no_local_credential_upload(payload)?;
+
+    const FORBIDDEN_METADATA_KEYS: &[&str] = &[
+        "apiKey",
+        "api_key",
+        "secret",
+        "secrets",
+        "password",
+        "accessToken",
+        "access_token",
+        "authorization",
+        "privateKey",
+        "private_key",
+        "sessionToken",
+        "session_token",
+        "rawPrivateHistory",
+        "privateChatHistory",
+        "fullChatHistory",
+        "dmHistory",
+        "unauthorizedDirectory",
+        "unauthorizedBots",
+        "localDirectoryDump",
+    ];
+
+    fn visit_keys(node: &Value, depth: usize) -> HubResult<()> {
+        if depth > 8 {
+            return Ok(());
+        }
+        match node {
+            Value::Array(arr) => {
+                for item in arr {
+                    visit_keys(item, depth + 1)?;
+                }
+                Ok(())
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let is_empty = v.is_null()
+                        || v.as_str().is_some_and(|s| s.is_empty())
+                        || v.as_array().is_some_and(|a| a.is_empty());
+                    if !is_empty
+                        && FORBIDDEN_METADATA_KEYS
+                            .iter()
+                            .any(|fk| fk.eq_ignore_ascii_case(k))
+                    {
+                        return Err(HubError::with_details(
+                            "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN",
+                            format!(
+                                "Blocked upload of forbidden metadata/history/credential field \"{}\" to Hub directory",
+                                k
+                            ),
+                            StatusCode::FORBIDDEN,
+                            json!({
+                                "errorCode": "LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN",
+                                "field": k
+                            }),
+                        ));
+                    }
+                    visit_keys(v, depth + 1)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    visit_keys(payload, 0)?;
+    assert_no_secrets("", Some(payload)).map_err(|err| HubError {
+        code: "SECRET_REJECTED".to_string(),
+        message: err.message,
+        status: StatusCode::FORBIDDEN,
+        details: err.details,
+    })?;
+    Ok(())
+}
+
 pub fn is_valid_entity_id(value: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._:-]{1,128}$").unwrap());

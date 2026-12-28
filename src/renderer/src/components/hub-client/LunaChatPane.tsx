@@ -1,3 +1,4 @@
+import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
 import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import {
   useCallback,
@@ -49,7 +50,18 @@ import {
   type FriendCollabRun,
   type FriendCollabThread
 } from '@shared/hub/friendCollab'
-import type { BotRouteTuple } from '@shared/hub/types'
+import {
+  buildMessagePermalink,
+  buildMessageReferenceKey,
+  extractMessageReferencesFromText,
+  HIGHLIGHT_DURATION_MS,
+  isOfflineOrTemporaryMessage,
+  matchPermalinkProfile,
+  MAX_REFERENCES_PER_MESSAGE,
+  parseMessagePermalink,
+  shouldIncludeHubDisambiguationParam
+} from '@shared/hub/messagePermalink'
+import type { BotRouteTuple, HubMessageReference } from '@shared/hub/types'
 import {
   buildBotRouteKey,
   isSafeActionUrl,
@@ -140,6 +152,10 @@ import {
   type CollabAttachmentCandidate,
   type FetchCollabMediaBlobFn
 } from './CollabMediaAttachments'
+import {
+  ComposerReferencesStrip,
+  CrossConversationReferenceList
+} from './CrossConversationReferenceCard'
 import {
   ActiveCollabRunsStrip,
   CollabHistoryDrawer,
@@ -324,12 +340,17 @@ export function LunaChatPane({
 }: LunaChatPaneProps) {
   useDesktopLocale()
   const profile = useHubConnectionStore((s) => s.getActiveProfile())
+  const allProfiles = useHubConnectionStore((s) => s.profiles)
   const session = useHubConnectionStore((s) => s.getActiveSession())
   const scoped = useHubConnectionStore((s) => s.getActiveScopedData())
   const wsStatus = useHubConnectionStore((s) => s.wsStatus)
   const wsManualDisconnected = useHubConnectionStore((s) => s.wsManualDisconnected)
   const syncing = useHubConnectionStore((s) => s.syncing)
   const activeBotRunsByConversationId = useHubConnectionStore((s) => s.activeBotRunsByConversationId)
+  const navigationReturnStack = useHubConnectionStore((s) => s.navigationReturnStack)
+  const contextWindowsByScope = useHubConnectionStore((s) => s.contextWindowsByScope)
+  const resolvedReferencesByScope = useHubConnectionStore((s) => s.resolvedReferencesByScope)
+  const pendingPermalinkJump = useHubConnectionStore((s) => s.pendingPermalinkJump)
 
   const sendMessage = useHubConnectionStore((s) => s.sendMessage)
   const uploadAttachment = useHubConnectionStore((s) => s.uploadAttachment)
@@ -348,6 +369,16 @@ export function LunaChatPane({
   const cancelFriendCollabRun = useHubConnectionStore((s) => s.cancelFriendCollabRun)
   const retryFriendCollabRun = useHubConnectionStore((s) => s.retryFriendCollabRun)
   const setConversationCollabTopic = useHubConnectionStore((s) => s.setConversationCollabTopic)
+  const pushNavigationReturn = useHubConnectionStore((s) => s.pushNavigationReturn)
+  const popNavigationReturn = useHubConnectionStore((s) => s.popNavigationReturn)
+  const setPendingPermalinkJump = useHubConnectionStore((s) => s.setPendingPermalinkJump)
+  const setAmbiguousPermalinkPrompt = useHubConnectionStore((s) => s.setAmbiguousPermalinkPrompt)
+  const loadMessageContext = useHubConnectionStore((s) => s.loadMessageContext)
+  const loadMoreContextHistory = useHubConnectionStore((s) => s.loadMoreContextHistory)
+  const exitContextWindowMode = useHubConnectionStore((s) => s.exitContextWindowMode)
+  const resolveMessageReferences = useHubConnectionStore((s) => s.resolveMessageReferences)
+  const requestSwitchTarget = useHubConnectionStore((s) => s.requestSwitchTarget)
+  const showNotice = useHubConnectionStore((s) => s.showNotice)
   const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
   const globalReadingPrefs = useReadingPrefsStore((s) => s.global)
   const readingMessageOverrides = useReadingPrefsStore((s) => s.messageOverrides)
@@ -373,6 +404,7 @@ export function LunaChatPane({
   const [composerExpanded, setComposerExpanded] = useState(false)
   const [sending, setSending] = useState(false)
   const [selectedMentions, setSelectedMentions] = useState<BotRouteTuple[]>([])
+  const [draftReferences, setDraftReferences] = useState<readonly HubMessageReference[]>([])
   const [replyTarget, setReplyTarget] = useState<{ messageId: string; preview: string } | null>(null)
   const [editingMsg, setEditingMsg] = useState<{ messageId: string; version: number } | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -414,6 +446,8 @@ export function LunaChatPane({
   const [renderWindowSize, setRenderWindowSize] = useState(INITIAL_RENDER_WINDOW)
   const [returnOriginScrollTop, setReturnOriginScrollTop] = useState<number | null>(null)
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null)
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingReturnScrollRef = useRef<{ conversationId: string; scrollTop: number } | null>(null)
   const pendingPrependScrollHeightRef = useRef<number | null>(null)
   const prevMessageCountRef = useRef(0)
   const prevLastMessageTextLenRef = useRef(0)
@@ -758,8 +792,7 @@ export function LunaChatPane({
 
   // Item 3: Authorized bot route keys so `@` popover NEVER exposes isolated/revoked/disabled accounts
   const authorizedGroupRouteKeys = useMemo(() => {
-    if (!session || !scoped) return null
-    if (scoped.bots.length === 0) return null
+    if (!session || !scoped) return new Set<string>()
     const summary = resolveDiscoverableFriends({
       currentAccountId: session.accountId,
       policy: scoped.policy,
@@ -768,19 +801,15 @@ export function LunaChatPane({
     })
     const keys = new Set<string>()
     for (const f of summary.friends) {
-      if (f.canMention) keys.add(f.routeKey)
-    }
-    // Same-account participants explicitly registered in this group remain mentionable if not disabled
-    for (const p of conversationBots) {
-      if (!p.route) continue
-      const rk = buildBotRouteKey(p.route)
-      const dir = scoped.bots.find((b) => buildBotRouteKey(b.route) === rk)
-      if (!dir && p.route.accountId === session.accountId) {
-        keys.add(rk)
-      }
+      if (f.bot.visibilityScope === 'owner_only' && activeConv?.participants.some(p =>
+        (p.route?.accountId ?? p.accountId ?? session.accountId) !== session.accountId)) continue
+      if (f.canMention && relayReady(f.bot, scoped.nodes, wsStatus === 'connected' && profile?.connectionState === 'connected')) keys.add(f.routeKey)
     }
     return keys
-  }, [session, scoped, conversationBots])
+  }, [session, scoped, wsStatus, profile, activeConv])
+  useEffect(() => {
+    setSelectedMentions(prev => prev.filter(r => authorizedGroupRouteKeys.has(buildBotRouteKey(r))))
+  }, [authorizedGroupRouteKeys])
 
   const mentionCandidates = useMemo<GroupMentionCandidate[]>(() => {
     const kind = activeConv?.kind ?? activePreview?.kind ?? 'dm'
@@ -960,6 +989,19 @@ export function LunaChatPane({
     if (syncing && visibleTimeline.length === 0) return
 
     restoredConvKeyRef.current = draftKey
+    const scopeKey = hubScopeKey
+    const hasWindowOrJump = Boolean(
+      (scopeKey && activeConvId && contextWindowsByScope[scopeKey]?.[activeConvId]) ||
+        (pendingPermalinkJump && pendingPermalinkJump.conversationId === activeConvId)
+    )
+    if (hasWindowOrJump) {
+      isAtBottomRef.current = false
+      setIsAtBottom(false)
+      prevMessageCountRef.current = visibleTimeline.length
+      const lastEntry = visibleTimeline[visibleTimeline.length - 1]
+      prevLastMessageTextLenRef.current = lastEntry ? lastEntry.msg.text.length : 0
+      return
+    }
     const saved = getConversationReadingPosition(draftKey)
     if (!saved || saved.atBottom) {
       const bottom = Math.max(0, el.scrollHeight - el.clientHeight)
@@ -1033,20 +1075,40 @@ export function LunaChatPane({
     setRenderWindowSize((prev) => Math.min(visibleTimeline.length, prev + EXPAND_RENDER_STEP))
   }, [visibleTimeline.length])
 
-  const handleJumpToMessage = useCallback(
+  const activeContextWindow =
+    hubScopeKey && activeConvId
+      ? (contextWindowsByScope[hubScopeKey]?.[activeConvId] ?? null)
+      : null
+  const resolvedRefsForScope = useMemo(
+    () => (hubScopeKey ? (resolvedReferencesByScope[hubScopeKey] ?? {}) : {}),
+    [hubScopeKey, resolvedReferencesByScope]
+  )
+  const pairedHubIds = useMemo(
+    () =>
+      new Set(
+        allProfiles
+          .filter((p) => Boolean(p.hubId) && p.accounts.length > 0)
+          .map((p) => p.hubId!)
+      ),
+    [allProfiles]
+  )
+  const activeReturnEntry = useMemo(() => {
+    if (!profile?.hubId || navigationReturnStack.length === 0) return null
+    for (let i = navigationReturnStack.length - 1; i >= 0; i -= 1) {
+      const entry = navigationReturnStack[i]!
+      if (entry.hubId === profile.hubId) return entry
+    }
+    return null
+  }, [navigationReturnStack, profile?.hubId])
+
+  const focusAndHighlightMessage = useCallback(
     (targetMessageId: string) => {
-      const idx = visibleTimeline.findIndex((entry) => entry.msg.messageId === targetMessageId)
-      if (idx < 0) return
-      const el = timelineRef.current
-      if (el) {
-        setReturnOriginScrollTop(el.scrollTop)
-      }
-      const neededWindow = visibleTimeline.length - idx + 20
-      if (neededWindow > renderWindowSize) {
-        setRenderWindowSize(neededWindow)
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current)
+        highlightTimerRef.current = null
       }
       setHighlightedMsgId(targetMessageId)
-      requestAnimationFrame(() => {
+      const tryScroll = (attemptsLeft: number) => {
         const targetEl = timelineRef.current?.querySelector(
           `[data-testid="msg-${targetMessageId}"], [data-testid="long-msg-${targetMessageId}"]`
         ) as HTMLElement | null
@@ -1055,30 +1117,336 @@ export function LunaChatPane({
             block: 'center',
             behavior: prefersReducedMotion() ? 'auto' : 'smooth'
           })
+          return
+        }
+        if (attemptsLeft > 0) {
+          requestAnimationFrame(() => tryScroll(attemptsLeft - 1))
+        }
+      }
+      requestAnimationFrame(() => tryScroll(6))
+      highlightTimerRef.current = setTimeout(() => {
+        highlightTimerRef.current = null
+        setHighlightedMsgId((cur) => (cur === targetMessageId ? null : cur))
+      }, HIGHLIGHT_DURATION_MS)
+    },
+    []
+  )
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current)
+      }
+    }
+  }, [])
+
+  // Restore saved origin scrollTop after cross-conversation return switches back to the origin room
+  useEffect(() => {
+    const pending = pendingReturnScrollRef.current
+    if (!pending || pending.conversationId !== activeConvId) return
+    pendingReturnScrollRef.current = null
+    requestAnimationFrame(() => {
+      const el = timelineRef.current
+      if (!el) return
+      if (typeof el.scrollTo === 'function') {
+        try {
+          el.scrollTo({
+            top: pending.scrollTop,
+            behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+          })
+        } catch {
+          el.scrollTop = pending.scrollTop
+        }
+      } else {
+        el.scrollTop = pending.scrollTop
+      }
+    })
+  }, [activeConvId, visibleTimeline.length])
+
+  // Batch-resolve visible cross-conversation references & draft references on demand (live ACL)
+  useEffect(() => {
+    if (!hubScopeKey || !session) return
+    const missing: HubMessageReference[] = []
+    const seen = new Set<string>()
+    const collect = (ref: HubMessageReference) => {
+      const key = buildMessageReferenceKey(ref)
+      if (seen.has(key) || resolvedRefsForScope[key]) return
+      seen.add(key)
+      missing.push(ref)
+    }
+    for (const entry of renderedTimeline) {
+      if (entry.msg.references && entry.msg.references.length > 0) {
+        for (const ref of entry.msg.references) collect(ref)
+      }
+    }
+    for (const ref of draftReferences) collect(ref)
+    if (missing.length > 0) {
+      void resolveMessageReferences(missing)
+    }
+  }, [hubScopeKey, session, renderedTimeline, draftReferences, resolvedRefsForScope, resolveMessageReferences])
+
+  // Consume pending permalink jump targets delivered by App.tsx (URL load, login redirect, desktop deep link)
+  useEffect(() => {
+    if (!pendingPermalinkJump || !activeConvId || !profile?.hubId) return
+    if (pendingPermalinkJump.hubId && pendingPermalinkJump.hubId !== profile.hubId) return
+    const targetConvId = pendingPermalinkJump.conversationId
+    const targetMsgId = pendingPermalinkJump.messageId
+    setPendingPermalinkJump(null)
+
+    if (targetConvId === activeConvId) {
+      const idx = visibleTimeline.findIndex((entry) => entry.msg.messageId === targetMsgId)
+      if (idx >= 0) {
+        const neededWindow = visibleTimeline.length - idx + 20
+        if (neededWindow > renderWindowSize) setRenderWindowSize(neededWindow)
+        focusAndHighlightMessage(targetMsgId)
+        return
+      }
+    }
+    void loadMessageContext(targetConvId, targetMsgId).then((res) => {
+      if (res.ok) {
+        focusAndHighlightMessage(res.targetMessageId)
+      } else {
+        showNotice('warning', res.error)
+      }
+    })
+  }, [
+    pendingPermalinkJump,
+    activeConvId,
+    profile?.hubId,
+    visibleTimeline,
+    renderWindowSize,
+    setPendingPermalinkJump,
+    loadMessageContext,
+    focusAndHighlightMessage,
+    showNotice
+  ])
+
+  const handleJumpToMessage = useCallback(
+    (targetMessageId: string, targetConversationId?: string) => {
+      const destConvId = targetConversationId ?? activeConvId
+      if (!destConvId || !profile?.hubId) return
+      const el = timelineRef.current
+      const originScrollTop = el?.scrollTop ?? 0
+      const currentTitle =
+        activeConv?.title ??
+        scoped?.previews.find((p) => p.conversationId === activeConvId)?.title ??
+        activeConvId ??
+        ''
+
+      const pushOrigin = () => {
+        if (!activeConvId) return
+        if (destConvId === activeConvId && el) {
+          setReturnOriginScrollTop(originScrollTop)
+        }
+        pushNavigationReturn({
+          hubId: profile.hubId!,
+          profileId: profile.id,
+          conversationId: activeConvId,
+          conversationTitle: currentTitle,
+          scrollTop: originScrollTop
+        })
+      }
+
+      if (destConvId === activeConvId) {
+        const idx = visibleTimeline.findIndex((entry) => entry.msg.messageId === targetMessageId)
+        if (idx >= 0) {
+          pushOrigin()
+          const neededWindow = visibleTimeline.length - idx + 20
+          if (neededWindow > renderWindowSize) {
+            setRenderWindowSize(neededWindow)
+          }
+          focusAndHighlightMessage(targetMessageId)
+          return
+        }
+      }
+
+      // Far history (not in local memory window) OR cross-conversation jump: call Stage 2 /context
+      pushOrigin()
+      void loadMessageContext(destConvId, targetMessageId).then((res) => {
+        if (res.ok) {
+          focusAndHighlightMessage(res.targetMessageId)
+          if (typeof window !== 'undefined' && window.history?.replaceState) {
+            const includeHub = shouldIncludeHubDisambiguationParam(profile, allProfiles)
+            const nextPath = includeHub
+              ? `/c/${destConvId}/m/${res.targetMessageId}?hub=${profile.hubId}`
+              : `/c/${destConvId}/m/${res.targetMessageId}`
+            window.history.replaceState(null, '', nextPath)
+          }
+        } else {
+          popNavigationReturn()
+          showNotice('warning', res.error)
         }
       })
-      setTimeout(() => {
-        setHighlightedMsgId((cur) => (cur === targetMessageId ? null : cur))
-      }, 1800)
     },
-    [visibleTimeline, renderWindowSize]
+    [
+      activeConvId,
+      activeConv?.title,
+      scoped?.previews,
+      profile,
+      allProfiles,
+      visibleTimeline,
+      renderWindowSize,
+      pushNavigationReturn,
+      popNavigationReturn,
+      loadMessageContext,
+      focusAndHighlightMessage,
+      showNotice
+    ]
   )
 
   const handleReturnToOriginScroll = useCallback(() => {
+    const popped = popNavigationReturn()
     const el = timelineRef.current
-    const originTop = returnOriginScrollTop
+    const fallbackTop = returnOriginScrollTop
     setReturnOriginScrollTop(null)
-    if (!el || originTop === null) return
+
+    if (popped) {
+      if (popped.conversationId !== activeConvId) {
+        pendingReturnScrollRef.current = {
+          conversationId: popped.conversationId,
+          scrollTop: popped.scrollTop
+        }
+        void selectConversation(popped.conversationId)
+        return
+      }
+      if (activeContextWindow) {
+        pendingReturnScrollRef.current = {
+          conversationId: popped.conversationId,
+          scrollTop: popped.scrollTop
+        }
+        void exitContextWindowMode(popped.conversationId)
+        return
+      }
+      if (el) {
+        if (typeof el.scrollTo === 'function') {
+          try {
+            el.scrollTo({
+              top: popped.scrollTop,
+              behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+            })
+          } catch {
+            el.scrollTop = popped.scrollTop
+          }
+        } else {
+          el.scrollTop = popped.scrollTop
+        }
+      }
+      return
+    }
+
+    if (!el || fallbackTop === null) return
     if (typeof el.scrollTo === 'function') {
       try {
-        el.scrollTo({ top: originTop, behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+        el.scrollTo({ top: fallbackTop, behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
       } catch {
-        el.scrollTop = originTop
+        el.scrollTop = fallbackTop
       }
     } else {
-      el.scrollTop = originTop
+      el.scrollTop = fallbackTop
     }
-  }, [returnOriginScrollTop])
+  }, [
+    popNavigationReturn,
+    returnOriginScrollTop,
+    activeConvId,
+    activeContextWindow,
+    selectConversation,
+    exitContextWindowMode
+  ])
+
+  const handleLoadContextBefore = useCallback(() => {
+    if (!activeConvId || !activeContextWindow?.hasBefore || activeContextWindow.loadingBefore) return
+    const el = timelineRef.current
+    if (el) pendingPrependScrollHeightRef.current = el.scrollHeight
+    void loadMoreContextHistory(activeConvId, 'before').then(() => {
+      requestAnimationFrame(() => {
+        const curEl = timelineRef.current
+        const prevHeight = pendingPrependScrollHeightRef.current
+        if (curEl && prevHeight !== null) {
+          pendingPrependScrollHeightRef.current = null
+          const delta = curEl.scrollHeight - prevHeight
+          if (delta > 0) curEl.scrollTop += delta
+        }
+      })
+    })
+  }, [activeConvId, activeContextWindow, loadMoreContextHistory])
+
+  const handleLoadContextAfter = useCallback(() => {
+    if (!activeConvId || !activeContextWindow?.hasAfter || activeContextWindow.loadingAfter) return
+    void loadMoreContextHistory(activeConvId, 'after')
+  }, [activeConvId, activeContextWindow, loadMoreContextHistory])
+
+  const handleNavigatePermalinkHref = useCallback(
+    (href: string): boolean => {
+      const parsed = parseMessagePermalink(href, {
+        baseOrigin:
+          typeof window !== 'undefined' && window.location?.origin
+            ? window.location.origin
+            : undefined
+      })
+      if (!parsed.ok) return false
+      const matched = matchPermalinkProfile(parsed.target, allProfiles)
+      if (matched.status === 'matched') {
+        if (matched.profile.id === profile?.id) {
+          handleJumpToMessage(parsed.target.messageId, parsed.target.conversationId)
+          return true
+        }
+        if (matched.profile.accounts.length > 0) {
+          setPendingPermalinkJump({
+            hubId: matched.profile.hubId,
+            conversationId: parsed.target.conversationId,
+            messageId: parsed.target.messageId,
+            origin: parsed.target.origin
+          })
+          requestSwitchTarget(matched.profile.id, matched.profile.accounts[0]!.accountId)
+          return true
+        }
+        showNotice('warning', `目标消息位于「${matched.profile.displayName}」，请先登录对应 Hub。`)
+        return true
+      }
+      if (matched.status === 'ambiguous') {
+        setAmbiguousPermalinkPrompt({
+          parsed: parsed.target,
+          candidateProfileIds: matched.candidates.map((c) => c.id)
+        })
+        return true
+      }
+      showNotice(
+        'warning',
+        `该链接指向未连接的其他 Hub（${matched.targetLabel}），请先添加并登录对应 Hub。`
+      )
+      return true
+    },
+    [
+      allProfiles,
+      profile?.id,
+      handleJumpToMessage,
+      setPendingPermalinkJump,
+      requestSwitchTarget,
+      setAmbiguousPermalinkPrompt,
+      showNotice
+    ]
+  )
+
+  const handleSwitchHubFromCrossRef = useCallback(
+    (sourceHubId: string, ref: HubMessageReference) => {
+      const targetProfile = allProfiles.find((p) => p.hubId === sourceHubId)
+      if (!targetProfile) {
+        showNotice('warning', `该引用指向未配对的 Hub（${sourceHubId}），请先添加并登录对应 Hub。`)
+        return
+      }
+      if (targetProfile.accounts.length === 0) {
+        showNotice('warning', `请先登录「${targetProfile.displayName}」后再查看该跨 Hub 引用。`)
+        return
+      }
+      setPendingPermalinkJump({
+        hubId: sourceHubId,
+        conversationId: ref.sourceConversationId,
+        messageId: ref.sourceMessageId
+      })
+      requestSwitchTarget(targetProfile.id, targetProfile.accounts[0]!.accountId)
+    },
+    [allProfiles, setPendingPermalinkJump, requestSwitchTarget, showNotice]
+  )
 
   const handleTimelineScroll = useCallback(() => {
     const el = timelineRef.current
@@ -1094,12 +1462,32 @@ export function LunaChatPane({
     // Load older chunk on demand when scrolling near top of windowed history
     if (el.scrollTop <= 120 && windowStart > 0 && pendingPrependScrollHeightRef.current === null) {
       handleLoadOlderChunk()
+    } else if (
+      el.scrollTop <= 120 &&
+      windowStart === 0 &&
+      activeContextWindow?.hasBefore &&
+      !activeContextWindow.loadingBefore
+    ) {
+      handleLoadContextBefore()
+    }
+    if (
+      distanceFromBottom <= 120 &&
+      activeContextWindow?.hasAfter &&
+      !activeContextWindow.loadingAfter
+    ) {
+      handleLoadContextAfter()
     }
     saveConversationReadingPosition(draftKeyRef.current, {
       scrollTop: el.scrollTop,
       atBottom: atBottomNow
     })
-  }, [windowStart, handleLoadOlderChunk])
+  }, [
+    windowStart,
+    handleLoadOlderChunk,
+    activeContextWindow,
+    handleLoadContextBefore,
+    handleLoadContextAfter
+  ])
 
   const syncStatusMeta = useMemo((): { text: string; tone: 'attention' | 'error' | 'muted' } | null => {
     if (wsStatus === 'connected') return null
@@ -1498,9 +1886,28 @@ export function LunaChatPane({
   const handleComposerPaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
     if (!canWriteMessages || editingMsg) return
     const files = extractClipboardAttachmentFiles(e.clipboardData)
-    if (files.length === 0) return
-    e.preventDefault()
-    void enqueueDraftFiles(files)
+    if (files.length > 0) {
+      e.preventDefault()
+      void enqueueDraftFiles(files)
+      return
+    }
+    const pastedText = e.clipboardData?.getData?.('text/plain') ?? ''
+    if (pastedText) {
+      const extracted = extractMessageReferencesFromText(
+        pastedText,
+        allProfiles,
+        profile?.hubId ?? null,
+        MAX_REFERENCES_PER_MESSAGE
+      )
+      if (extracted.length > 0) {
+        setDraftReferences((prev) => {
+          const byKey = new Map<string, HubMessageReference>()
+          for (const item of prev) byKey.set(buildMessageReferenceKey(item), item)
+          for (const item of extracted) byKey.set(buildMessageReferenceKey(item), item)
+          return [...byKey.values()].slice(0, MAX_REFERENCES_PER_MESSAGE)
+        })
+      }
+    }
   }
 
   const handleComposerDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
@@ -1609,12 +2016,24 @@ export function LunaChatPane({
         // return an honest unsupported-media rejection.
         const hasExplicitCollabSubset =
           attachmentIds.length > 0 && collabAuthorizedAttachmentIds !== null
+        const inlineRefs = extractMessageReferencesFromText(
+          clean,
+          allProfiles,
+          profile?.hubId ?? null,
+          MAX_REFERENCES_PER_MESSAGE
+        )
+        const mergedRefMap = new Map<string, HubMessageReference>()
+        for (const r of draftReferences) mergedRefMap.set(buildMessageReferenceKey(r), r)
+        for (const r of inlineRefs) mergedRefMap.set(buildMessageReferenceKey(r), r)
+        const outgoingReferences = [...mergedRefMap.values()].slice(0, MAX_REFERENCES_PER_MESSAGE)
+
         const res = await sendMessage({
           conversationId: activeConvId,
           text: clean,
           replyToMessageId: replyTarget?.messageId,
           mentions: selectedMentions.length > 0 ? selectedMentions : undefined,
           attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+          references: outgoingReferences.length > 0 ? outgoingReferences : undefined,
           ...(hasExplicitCollabSubset
             ? { authorizedAttachmentIds: effectiveCollabAuthorizedIds }
             : {})
@@ -1627,6 +2046,7 @@ export function LunaChatPane({
           setCollabSelectorOpen(false)
           setCollabAuthorizedAttachmentIds(null)
           setReplyTarget(null)
+          setDraftReferences([])
           setSelectedMentions([])
           setComposerExpanded(false)
           if (textareaRef.current) {
@@ -1705,6 +2125,27 @@ export function LunaChatPane({
     }
     setCopiedId(id)
     setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1500)
+  }
+
+  const handleCopyMessageLink = (msg: HubMessageView) => {
+    const includeHub = shouldIncludeHubDisambiguationParam(profile, allProfiles)
+    const built = buildMessagePermalink({
+      publicOrigin: profile.publicOrigin,
+      endpointUrl: profile.endpointUrl,
+      hubId: profile.hubId,
+      conversationId: activeConvId,
+      messageId: msg.messageId,
+      seq: msg.seq,
+      includeHubParam: includeHub
+    })
+    if (!built.ok) {
+      showNotice('warning', built.message)
+      return
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(built.url).catch(() => undefined)
+    }
+    showNotice('success', '已复制消息链接')
   }
 
   const openMessageContextMenu = (
@@ -2508,6 +2949,16 @@ export function LunaChatPane({
                   <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
+                      disabled
+                      aria-disabled="true"
+                      data-testid={`outbox-copy-link-disabled-${item.idempotencyKey}`}
+                      title="消息尚未同步至 Hub，同步完成后可复制稳定链接"
+                      className="cursor-not-allowed rounded-lg border border-line px-2 py-1 text-[11px] text-ink-faint opacity-60"
+                    >
+                      复制链接
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         setEditingOutboxKey(item.idempotencyKey)
                         setEditingOutboxText(item.text)
@@ -2542,6 +2993,19 @@ export function LunaChatPane({
           data-rendered-count={renderedTimeline.length}
           data-total-count={visibleTimeline.length}
         >
+          {activeContextWindow?.hasBefore && windowStart === 0 && (
+            <div className="flex justify-center pb-1">
+              <button
+                type="button"
+                data-testid="load-context-before-btn"
+                disabled={Boolean(activeContextWindow.loadingBefore)}
+                onClick={handleLoadContextBefore}
+                className="rounded-full border border-line bg-surface px-3 py-1 text-[11.5px] font-medium text-ink-secondary hover:bg-hover hover:text-ink disabled:opacity-60"
+              >
+                {activeContextWindow.loadingBefore ? '正在加载更早历史…' : '加载更早历史'}
+              </button>
+            </div>
+          )}
           {windowStart > 0 && (
             <div className="flex justify-center pb-1">
               <button
@@ -2680,14 +3144,21 @@ export function LunaChatPane({
               }
 
               if (msg.status === 'deleted') {
+                const isDeletedTarget = highlightedMsgId === msg.messageId
                 return (
                   <div
                     key={msg.messageId}
                     data-testid={`msg-${msg.messageId}`}
-                    className="flex justify-center"
+                    data-permalink-highlighted={isDeletedTarget ? 'true' : undefined}
+                    className={cn(
+                      'flex justify-center rounded-xl py-0.5',
+                      isDeletedTarget && 'bg-accent-500/12 ring-2 ring-accent-500/50'
+                    )}
                   >
                     <span className="rounded-full bg-sunken px-3 py-1 text-[11.5px] text-ink-muted">
-                      {authorLabel} 撤回了一条消息
+                      {isDeletedTarget
+                        ? '原消息已删除，正文与附件已不可访问'
+                        : `${authorLabel} 撤回了一条消息`}
                     </span>
                   </div>
                 )
@@ -2780,8 +3251,17 @@ export function LunaChatPane({
                   globalPrefs: globalReadingPrefs,
                   messageOverride: readingMessageOverrides[readingMessageKey(activeConvId, msg.messageId)]
                 })
+                const longMsgUnsynced = isOfflineOrTemporaryMessage({
+                  messageId: msg.messageId,
+                  seq: msg.seq
+                })
                 const longActionCapabilities: MessageActionCapabilities = {
                   canCopy: parsed.markdown.trim().length > 0,
+                  canCopyLink: true,
+                  copyLinkDisabled: longMsgUnsynced,
+                  copyLinkDisabledReason: longMsgUnsynced
+                    ? '消息尚未同步至 Hub，同步完成后可复制稳定链接'
+                    : undefined,
                   canQuote: canWriteMessages,
                   canEdit: isOwn && canWriteMessages && msg.status === 'active',
                   canDelete: isOwn && canWriteMessages && msg.status === 'active',
@@ -2795,6 +3275,10 @@ export function LunaChatPane({
                     key={msg.messageId}
                     data-testid={`long-msg-${msg.messageId}`}
                     data-long-alignment={effectiveLongAlignment}
+                    data-permalink-highlighted={highlightedMsgId === msg.messageId ? 'true' : undefined}
+                    data-reduced-motion={
+                      highlightedMsgId === msg.messageId && prefersReducedMotion() ? 'true' : undefined
+                    }
                     onContextMenu={(e) => handleBubbleContextMenu(e, contextPayload)}
                     onPointerDown={(e) => handleBubblePointerDown(e, contextPayload)}
                     onPointerMove={handleBubblePointerMove}
@@ -2814,7 +3298,8 @@ export function LunaChatPane({
                               viewport !== 'mobile' &&
                                 (isWideLongCard ? 'max-w-[960px]' : 'max-w-[760px]')
                             ),
-                      isHighlightedLongTarget && 'bg-accent-500/10 p-1'
+                      isHighlightedLongTarget &&
+                        'bg-accent-500/12 p-1 ring-2 ring-accent-500/60'
                     )}
                   >
                     {!isOwn && isBotMessage && (
@@ -2837,6 +3322,19 @@ export function LunaChatPane({
                         isOwn && 'flex flex-col items-end'
                       )}
                     >
+                      {msg.references && msg.references.length > 0 && (
+                        <CrossConversationReferenceList
+                          references={msg.references}
+                          resolvedByKey={resolvedRefsForScope}
+                          auth={activeAuth}
+                          mine={isOwn}
+                          pairedHubIds={pairedHubIds}
+                          onJumpToReference={(ref) =>
+                            handleJumpToMessage(ref.sourceMessageId, ref.sourceConversationId)
+                          }
+                          onSwitchToHub={handleSwitchHubFromCrossRef}
+                        />
+                      )}
                       <LongMessageInlineView
                         route={resolvedRoute}
                         conversationId={activeConvId}
@@ -2858,8 +3356,16 @@ export function LunaChatPane({
                         externalAttachments={parsed.externalAttachments}
                         initialSearchQuery={searchQuery || undefined}
                         hideFooterActions
+                        onLinkClick={(href) => handleNavigatePermalinkHref(href)}
                         onInspectRoute={onToggleInspector}
                         onCopy={(text) => handleCopy(msg.messageId, text)}
+                        onCopyLink={() => handleCopyMessageLink(msg)}
+                        copyLinkDisabled={longMsgUnsynced}
+                        copyLinkDisabledReason={
+                          longMsgUnsynced
+                            ? '消息尚未同步至 Hub，同步完成后可复制稳定链接'
+                            : undefined
+                        }
                         onQuote={(snippet) =>
                           setReplyTarget({ messageId: msg.messageId, preview: snippet.slice(0, 80) })
                         }
@@ -2924,10 +3430,14 @@ export function LunaChatPane({
                     data-testid={`msg-${msg.messageId}`}
                     data-author-kind={isBotMessage ? 'bot' : 'human'}
                     data-bot-route-key={isBotMessage ? botSeed : undefined}
+                    data-permalink-highlighted={highlightedMsgId === msg.messageId ? 'true' : undefined}
+                    data-reduced-motion={
+                      highlightedMsgId === msg.messageId && prefersReducedMotion() ? 'true' : undefined
+                    }
                     className={cn(
                       'group flex gap-2.5 rounded-2xl transition-colors motion-reduce:transition-none',
                       isOwn ? 'flex-col items-end gap-1' : 'items-start',
-                      isHighlightedTarget && 'bg-accent-500/10 p-1'
+                      isHighlightedTarget && 'bg-accent-500/12 p-1 ring-2 ring-accent-500/60'
                     )}
                   >
                   {!isOwn && isBotMessage && (() => {
@@ -2947,7 +3457,7 @@ export function LunaChatPane({
                       </div>
                     )
                   })()}
-                  <div className={cn('flex min-w-0 flex-1 flex-col gap-1', isOwn ? 'items-end' : 'items-start')}>
+                  <div className={cn('flex min-w-0 flex-1 flex-col gap-1', isOwn ? 'w-full items-end' : 'items-start')}>
                     {/* Group-only speaker header (DM bubbles NEVER repeat opponent name or Gemini API noise) */}
                     {showGroupHeader && (
                       <div className="flex flex-wrap items-center gap-1.5 px-1 text-[11px] text-ink-muted">
@@ -2994,9 +3504,25 @@ export function LunaChatPane({
                           onJump={() => handleJumpToMessage(quotedMsg.messageId)}
                         />
                       )}
+                      {msg.references && msg.references.length > 0 && (
+                        <CrossConversationReferenceList
+                          references={msg.references}
+                          resolvedByKey={resolvedRefsForScope}
+                          auth={activeAuth}
+                          mine={isOwn}
+                          pairedHubIds={pairedHubIds}
+                          onJumpToReference={(ref) =>
+                            handleJumpToMessage(ref.sourceMessageId, ref.sourceConversationId)
+                          }
+                          onSwitchToHub={handleSwitchHubFromCrossRef}
+                        />
+                      )}
                       {msg.text.trim().length > 0 &&
                         (isBotMessage ? (
-                          <MarkdownText text={msg.text} />
+                          <MarkdownText
+                            text={msg.text}
+                            onLinkClick={(href) => handleNavigatePermalinkHref(href)}
+                          />
                         ) : (
                           <p className="whitespace-pre-wrap break-words">{msg.text}</p>
                         ))}
@@ -3019,6 +3545,11 @@ export function LunaChatPane({
                       copied={copiedId === msg.messageId}
                       capabilities={{
                         canCopy: msg.text.trim().length > 0,
+                        canCopyLink: true,
+                        copyLinkDisabled: isOfflineOrTemporaryMessage({
+                          messageId: msg.messageId,
+                          seq: msg.seq
+                        }),
                         canQuote: canWriteMessages,
                         canEdit: isOwn && canWriteMessages && msg.status === 'active',
                         canDelete: isOwn && canWriteMessages && msg.status === 'active',
@@ -3115,6 +3646,27 @@ export function LunaChatPane({
               })}
             </div>
           )}
+          {activeContextWindow?.hasAfter && (
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+              <button
+                type="button"
+                data-testid="load-context-after-btn"
+                disabled={Boolean(activeContextWindow.loadingAfter)}
+                onClick={handleLoadContextAfter}
+                className="rounded-full border border-line bg-surface px-3 py-1 text-[11.5px] font-medium text-ink-secondary hover:bg-hover hover:text-ink disabled:opacity-60"
+              >
+                {activeContextWindow.loadingAfter ? '正在加载更新历史…' : '加载更新历史'}
+              </button>
+              <button
+                type="button"
+                data-testid="exit-context-window-btn"
+                onClick={() => void exitContextWindowMode(activeConvId)}
+                className="rounded-full border border-line-strong bg-main px-3 py-1 text-[11.5px] font-medium text-ink hover:bg-hover"
+              >
+                回到最新消息
+              </button>
+            </div>
+          )}
           {visibleTimeline.length > 0 && (
             <ParallelDelegationInlineSlot
               conversationId={activeConvId}
@@ -3124,12 +3676,23 @@ export function LunaChatPane({
           )}
         </div>
 
-        {/* Item 4: Shared Floating Jump Controls (Return to Origin after Quote Jump + Direct Jump-to-Present) */}
+        {/* Item 4: Shared Floating Jump Controls (Return to Origin after Quote/Cross-Session Jump + Direct Jump-to-Present) */}
         <ScrollToBottomBar
           showScrollToBottom={!isAtBottom}
           unreadCount={unreadWhileScrolledUp}
-          onScrollToBottom={() => scrollTimelineToBottom(false)}
-          showReturnToOrigin={returnOriginScrollTop !== null}
+          onScrollToBottom={() =>
+            activeContextWindow
+              ? void exitContextWindowMode(activeConvId)
+              : scrollTimelineToBottom(false)
+          }
+          showReturnToOrigin={Boolean(activeReturnEntry) || returnOriginScrollTop !== null}
+          returnToOriginLabel={
+            activeReturnEntry
+              ? activeReturnEntry.conversationId === activeConvId
+                ? '返回原阅读位置'
+                : `返回 · ${activeReturnEntry.conversationTitle}`
+              : '返回原阅读位置'
+          }
           onReturnToOrigin={handleReturnToOriginScroll}
         />
       </div>
@@ -3190,6 +3753,7 @@ export function LunaChatPane({
               </div>
             ) : (
               mentionCandidates.map((cand, idx) => {
+                const entry = scoped.bots.find(b => b.routeKey === cand.routeKey)
                 const isHighlighted = idx === mentionCursor
                 const candPlatform: PlatformId = isKnownPlatformId(cand.route.providerId)
                   ? cand.route.providerId
@@ -3244,7 +3808,7 @@ export function LunaChatPane({
                         )}
                       </span>
                       <span className="block truncate text-[11px] text-ink-muted">
-                        {cand.accountAlias} · {cand.platformLabel}
+                        {entry && directoryLabel(entry, scoped.nodes, wsStatus === 'connected')}
                       </span>
                     </span>
                     {alreadyPicked && <Check className="size-3.5 shrink-0 text-accent-600" aria-hidden />}
@@ -3312,6 +3876,19 @@ export function LunaChatPane({
                 )
               })}
             </div>
+          )}
+
+          {!editingMsg && draftReferences.length > 0 && (
+            <ComposerReferencesStrip
+              references={draftReferences}
+              resolvedByKey={resolvedRefsForScope}
+              onRemove={(ref) => {
+                const targetKey = buildMessageReferenceKey(ref)
+                setDraftReferences((prev) =>
+                  prev.filter((item) => buildMessageReferenceKey(item) !== targetKey)
+                )
+              }}
+            />
           )}
 
           {(replyTarget || editingMsg) && (
@@ -3658,6 +4235,14 @@ export function LunaChatPane({
         y={msgContextMenu?.y ?? 0}
         capabilities={{
           canCopy: Boolean(msgContextMenu?.msg.text.trim().length),
+          canCopyLink: Boolean(msgContextMenu),
+          copyLinkDisabled: msgContextMenu
+            ? isOfflineOrTemporaryMessage({
+                messageId: msgContextMenu.msg.messageId,
+                seq: msgContextMenu.msg.seq
+              })
+            : true,
+          copyLinkDisabledReason: '消息尚未同步至 Hub，同步完成后可复制稳定链接',
           canQuote: canWriteMessages,
           canEdit: Boolean(
             msgContextMenu?.isOwn && canWriteMessages && msgContextMenu.msg.status === 'active'
@@ -3674,6 +4259,9 @@ export function LunaChatPane({
         onClose={() => setMsgContextMenu(null)}
         onCopy={() => {
           if (msgContextMenu) handleCopy(msgContextMenu.msg.messageId, msgContextMenu.msg.text)
+        }}
+        onCopyLink={() => {
+          if (msgContextMenu) handleCopyMessageLink(msgContextMenu.msg)
         }}
         onQuote={() => {
           if (!msgContextMenu) return

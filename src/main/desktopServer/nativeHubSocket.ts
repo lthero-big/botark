@@ -8,7 +8,44 @@ import type { DesktopServerProfileStore } from './serverProfileStore'
 import type { DesktopHubProxyService } from './hubProxyService'
 
 const outbound = new Set(['subscribe', 'config.sync', 'client.capabilities', 'message.send', 'ping'])
-const inbound = new Set(['config.synced', 'subscribed', 'event', 'ack', 'session.revoked'])
+const inbound = new Set(['config.synced', 'subscribed', 'event', 'ack', 'session.revoked', 'error'])
+const nonDestructiveRevocationReasons = new Set([
+  'membership_revoked',
+  'room_membership_revoked',
+  'account_isolated'
+])
+const accountRevocationReasons = new Set([
+  'user_disabled',
+  'device_revoked',
+  'force_logout',
+  'account_pending',
+  'token_revoked'
+])
+const accountRevocationErrorCodes = new Set(['USER_DISABLED', 'DEVICE_REVOKED'])
+
+function classifySessionRevokedCloseCode(frame: Record<string, unknown>): 4401 | 4403 {
+  const reason = typeof frame.reason === 'string' ? frame.reason.trim().toLowerCase() : ''
+  const code = typeof frame.code === 'string' ? frame.code.trim().toLowerCase() : ''
+  if (
+    (reason && nonDestructiveRevocationReasons.has(reason)) ||
+    (code && nonDestructiveRevocationReasons.has(code))
+  ) {
+    return 4403
+  }
+  if (
+    (!reason && !code) ||
+    (reason && accountRevocationReasons.has(reason)) ||
+    (code && accountRevocationReasons.has(code))
+  ) {
+    return 4401
+  }
+  return 4403
+}
+
+function isAccountRevocationErrorFrame(frame: Record<string, unknown>): boolean {
+  const code = typeof frame.code === 'string' ? frame.code.trim().toUpperCase() : ''
+  return accountRevocationErrorCodes.has(code)
+}
 const path = '/api/hub/v1/ws'
 const inactive = { ok: false, statusCode: 409, errorCode: 'SCOPE_NOT_ACTIVE', errorMessage: 'Inactive Hub scope' } as const
 const unauthenticated = { ok: false, statusCode: 401, errorCode: 'session_not_authenticated', errorMessage: 'Desktop session unavailable' } as const
@@ -73,7 +110,7 @@ export class NativeHubSocket {
   async prepare(
     ref: DesktopServerNamespaceRef,
     store: Pick<DesktopServerProfileStore, 'getActiveSelection' | 'getProfile' | 'getSessionStatus'>,
-    proxy: Pick<DesktopHubProxyService, 'issueWsTicket'>,
+    proxy: Pick<DesktopHubProxyService, 'issueWsTicket' | 'handleDesktopRevocation'>,
     emit: (event: DesktopSocketEvent) => void
   ) {
     const current = () => {
@@ -137,6 +174,10 @@ export class NativeHubSocket {
         clearInterval(timer)
         socket.terminate()
         agent?.destroy()
+        // A remote close can arrive without a session.revoked frame or a live renderer.
+        if (code === 4401 && session.sessionId && generation === this.generation) {
+          void proxy.handleDesktopRevocation(ref, session.sessionId, code).catch(() => undefined)
+        }
         emit({ id, code })
       }
       this.live = { id, ready: false, socket, stop }
@@ -147,7 +188,9 @@ export class NativeHubSocket {
         if (binary || socket.protocol !== 'botark-hub-v1') return stop(1006)
         try {
           const data = raw.toString()
-          const frame = JSON.parse(data)
+          const parsed = JSON.parse(data)
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return stop(1006)
+          const frame = parsed as Record<string, unknown>
           if (!this.live.ready) {
             if (!valid() || frame.type !== 'ws.ready' || frame.hubId !== ref.hubId ||
                 frame.accountId !== ref.accountId || frame.deviceId !== session.deviceId) return stop(1006)
@@ -157,9 +200,13 @@ export class NativeHubSocket {
           } else if (frame.type === 'pong') {
             awaitingPong = false
             return
-          } else if (!inbound.has(frame.type)) return
+          } else if (typeof frame.type !== 'string' || !inbound.has(frame.type)) return
           emit({ id, data })
-          if (frame.type === 'session.revoked') stop(4401)
+          if (frame.type === 'session.revoked') {
+            stop(classifySessionRevokedCloseCode(frame))
+          } else if (frame.type === 'error' && isAccountRevocationErrorFrame(frame)) {
+            stop(4401)
+          }
         } catch {
           stop(1006)
         }

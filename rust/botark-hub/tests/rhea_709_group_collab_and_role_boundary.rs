@@ -1259,24 +1259,41 @@ async fn rhea_709_security_acl_dedup_race_antiloop_and_revocation() {
     let tok_iso = login(&client, &base, "isolated", "Iso#Pass123").await;
     let hub_id = "hub-rhea709-test";
 
-    // Put main, peer1, peer2 in shared workspace `ws_shared` (iso stays isolated_account)
-    for (tok, alias) in [
-        (&tok_main, "Main"),
-        (&tok_p1, "Peer1"),
-        (&tok_p2, "Peer2"),
-    ] {
-        let (st, _) = post_json(
+    // Put main, peer1, peer2 in a real shared workspace via create + invite + accept (iso stays isolated_account)
+    let (st_ws, ws_body) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/workspaces", base),
+        &tok_main,
+        json!({ "name": "RHEA-709 Shared Workspace", "activate": true, "accountAlias": "Main" }),
+    )
+    .await;
+    assert_eq!(st_ws, 201, "{ws_body}");
+    let ws_id = ws_body["workspace"]["workspaceId"].as_str().unwrap();
+    for (tok, alias) in [(&tok_p1, "Peer1"), (&tok_p2, "Peer2")] {
+        let (st_inv, inv_body) = post_json(
             &client,
-            &format!("{}/api/hub/v1/accounts/policy", base),
+            &format!("{}/api/hub/v1/workspaces/{}/invites", base, ws_id),
+            &tok_main,
+            json!({ "singleUseCode": true }),
+        )
+        .await;
+        assert_eq!(st_inv, 201, "{inv_body}");
+        let (st_acc, acc_body) = post_json(
+            &client,
+            &format!(
+                "{}/api/hub/v1/workspaces/invites/{}/accept",
+                base,
+                inv_body["invite"]["inviteId"].as_str().unwrap()
+            ),
             tok,
             json!({
-                "collaborationMode": "shared_workspace",
-                "workspaceId": "ws_shared",
+                "inviteCode": inv_body["inviteCode"].as_str().unwrap(),
+                "activate": true,
                 "accountAlias": alias
             }),
         )
         .await;
-        assert_eq!(st, 200);
+        assert_eq!(st_acc, 200, "{acc_body}");
     }
 
     let (ep_a, reqs_a, _, _ha) = start_gemini_stub_with_opts(

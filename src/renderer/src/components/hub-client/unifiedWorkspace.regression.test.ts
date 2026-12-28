@@ -14,6 +14,8 @@ import {
 import { PLATFORM_INSPECTORS } from '@/components/info/platformInspector'
 import { InfoPanel } from '@/components/info/InfoPanel'
 import { HubConversationInspector } from '@/components/hub-client/HubConversationInspector'
+import { SyncedBots } from './DirectoryActions'
+import { LocalBotAccess } from '../settings/LocalBotAccess'
 import { HubOpsDrawer } from '@/components/hub-client/HubOpsDrawer'
 import {
   WebCloudConnectorStep,
@@ -493,5 +495,37 @@ describe('RHEA-654 Unified Workspace & AC-7 Zero-Regression Verification', () =>
     expect(findByTestId(settingsContainer, 'settings-nav-directory-collab')).toBeDefined()
     expect(settingsContainer.textContent).not.toContain('Mobile Sync')
     expect(settingsContainer.textContent).not.toContain('Peer Sync')
+
+    const providers = ['gemini-web','meta-muse','grok','dot','hark','antigravity','cue','today','orca'] as const
+    const bots = providers.map(providerId => {
+      const route = { hubId, accountId, botId: 'demo', providerId }
+      return { ...scoped.bots[1]!, executionNodeId: 'node-desktop-1', route, providerId, routeKey: [hubId, providerId, accountId, 'demo'].join('::'),
+        collaborationMode: 'isolated_account' as const, workspaceId: undefined, visibilityScope: 'owner_only' as const,
+        connectorState: 'ready' as const, executionCapability: 'catalog_only_manual_bridge' as const,
+        displayName: 'Demo ' + providerId }
+    })
+    act(() => useHubConnectionStore.setState({ scopedData: { [scopeKey]: {
+      ...createEmptyScopedHubData(hubId, accountId), bots,
+      policy: { ...scoped.policy, workspaceMode: 'isolated_account', collaborationMode: 'isolated_account', workspaceId: undefined },
+      nodes: [{ ...scoped.nodes[0]!, status: 'online', lastHeartbeatAtMs: Date.now(), catalogBotKeys: bots.map(b => b.routeKey) }]
+    } } }))
+    const sidebar = mount(createElement(SyncedBots, { query: '' }))
+    const access = mount(createElement(LocalBotAccess))
+    for (const surface of [sidebar, access, drawerContainer]) {
+      for (const id of providers) expect(surface.textContent).toContain('Demo ' + id)
+      expect(surface.textContent).toContain('仅本人跨端私有')
+      expect(surface.textContent).toContain('手工桥接')
+      expect(surface.textContent).toContain('节点在线')
+    }
+    const summaries = findAll(sidebar, n => n.tagName === 'SUMMARY')
+    expect(summaries).toHaveLength(providers.length)
+    for (const summary of summaries) {
+      expect(summary.textContent).toContain('节点在线 · 心跳正常')
+      expect(summary.textContent).toContain('已登录就绪')
+      expect(summary.textContent).toContain('仅目录可见 · 官方 MCP 或手工桥接')
+      expect(summary.textContent).toContain('仅本人跨端私有')
+    }
+    expect(sidebar.textContent).not.toContain('发起私聊或群聊')
+    expect(findAll(drawerContainer, n => n.getAttribute('aria-label') === '工作区 ID')).toHaveLength(0)
   })
 })

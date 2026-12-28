@@ -766,6 +766,7 @@ mod tests {
             title: "Audit Chat".into(),
             title_customized: true,
             primary_bot_route: None,
+            direct_dm_canonical: false,
             config_version: 1,
             created_by: "u1".into(),
             created_at_ms: 1,

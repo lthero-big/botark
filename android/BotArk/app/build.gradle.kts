@@ -81,6 +81,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
+        manifestPlaceholders["messageLinkHost"] = providers.gradleProperty("botarkMessageLinkHost").orElse("bots.lthero.com").get()
         applicationId = "com.qybaihe.botark"
         val legacy = providers.gradleProperty("allowInsecureLegacyLan").orNull == "I_ACCEPT_PLAINTEXT_RISK"
         manifestPlaceholders["legacyLan"] = legacy

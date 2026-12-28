@@ -44,7 +44,7 @@ internal fun ContentResolver.readUpload(uri: Uri, used: Long): Upload {
     return Upload(type,Base64.getEncoder().encodeToString(out.toByteArray()))
 }
 
-private fun thumbnail(bytes: ByteArray): android.graphics.Bitmap {
+internal fun thumbnail(bytes: ByteArray): android.graphics.Bitmap {
     val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true; inSampleSize = 1 }
     BitmapFactory.decodeByteArray(bytes,0,bytes.size,opts)
     require(opts.outWidth in 1..32768 && opts.outHeight in 1..32768)
@@ -57,7 +57,7 @@ private fun thumbnail(bytes: ByteArray): android.graphics.Bitmap {
 internal fun HubMessages(client: HubClient, state: HubState, room: String, busy: Boolean,
     limit: Int, autoFold: Boolean, runs: List<Collaboration>, writable: Boolean,
     change: ChangeCollab, open: (Topic) -> Unit, quote: (String) -> Unit, changed: () -> Unit,
-    failure: (Exception) -> Unit) {
+    navigate: (MessageLink) -> Unit, failure: (Exception) -> Unit) {
     val rows = remember(state.history[room]) { state.messages(room) }
     if (rows.isEmpty()) return
     val cards = remember(runs) { runs.groupBy { it.data.string("sourceMessageId") } }
@@ -102,17 +102,22 @@ internal fun HubMessages(client: HubClient, state: HubState, room: String, busy:
             if (id != null) DisposableEffect(id) { onDispose { shown.remove(id) } }
             row.string("replyToMessageId")?.let { original ->
                 val index = state.indexOfMessage(room,original)
-                if (index < 0) Text("引用原文未加载或不可见")
+                if (index < 0 && stableId(original) && stableId(room)) TextButton(onClick = {
+                    navigate(MessageLink(room,original,state.profile.hubId,null))
+                }) { Text("查看原文") }
+                else if (index < 0) Text(UNAVAILABLE_MESSAGE)
                 else TextButton(onClick = {
                     back = list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset
                     scope.launch { list.scrollToItem(index) }
                 }) { Text("↪ " + rows[index].displayBody().take(64),maxLines = 2) }
             }
-            Text(row.field("authorId") + " · " + if (full || id == null) body else body.take(limit) + "…",
+            LinkedBody(state,row,room,row.field("authorId") + " · " + if (full || id == null) body else body.take(limit) + "…",
+                navigate,
                 Modifier.onGloballyPositioned {
                     val bounds = it.boundsInWindow()
                     if (id != null) shown[id] = bounds.width > 0 && bounds.height >= minOf(it.size.height * .5f,48f)
                 })
+            if (row.string("status") != "deleted") ReferenceCards(client,row,navigate,changed)
             if ("richMessage" in row || "interactiveAction" in row) RichFallback(null)
             if (id != null && !row.protocolRow()) Row {
                 TextButton(enabled = !busy,onClick = { quote(id) }) { Text("引用") }

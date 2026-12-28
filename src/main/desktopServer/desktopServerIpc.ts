@@ -15,18 +15,26 @@ import {
 } from '@shared/desktopServerBridge'
 import { assertMainWindowMainFrameSender } from '../ipcSecurityGuard'
 import { stopMobileSyncServer } from '../mobileSync/mobileSyncIpc'
+import { authFailure, validDesktopInvite } from './desktopAuth'
 import { DesktopHubProxyService } from './hubProxyService'
 import { probeHubHealth } from './hubTransport'
-import { LocalExecutionNodeManager } from './localExecutionNode'
+import { geminiRelay } from './geminiRelay'
+import { LocalRelayWorker, LocalExecutionNodeManager } from './localExecutionNode'
 import { NativeHubSocket } from './nativeHubSocket'
 import { getDesktopNetworkPolicySnapshot } from './networkSecurity'
 import { DesktopServerProfileStore } from './serverProfileStore'
 
 let storeSingleton: DesktopServerProfileStore | null = null
+const relayAccounts = new Map<string, string>()
 let nodeManagerSingleton: LocalExecutionNodeManager | null = null
 let proxyServiceSingleton: DesktopHubProxyService | null = null
 const nativeSocket = new NativeHubSocket()
 let registered = false
+let pendingOAuth: { hubId: string; controller: AbortController } | undefined
+
+function cancelOAuth(hubId?: string): void {
+  if (!hubId || pendingOAuth?.hubId === hubId) pendingOAuth?.controller.abort()
+}
 
 export function getDesktopServerProfileStore(): DesktopServerProfileStore {
   if (!storeSingleton) {
@@ -41,6 +49,7 @@ export function getDesktopServerProfileStore(): DesktopServerProfileStore {
 export function getLocalExecutionNodeManager(): LocalExecutionNodeManager {
   if (!nodeManagerSingleton) {
     nodeManagerSingleton = new LocalExecutionNodeManager({
+      relay: new LocalRelayWorker(new Map([['gemini-web', geminiRelay(relayAccounts)]])),
       store: getDesktopServerProfileStore()
     })
   }
@@ -61,6 +70,7 @@ export function shouldAutoStartLegacyLanSync(): boolean {
 }
 
 export async function stopDesktopExecutionNode(): Promise<void> {
+  cancelOAuth()
   proxyServiceSingleton?.abortScope()
   nativeSocket.reset()
   if (nodeManagerSingleton) {
@@ -122,8 +132,18 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
       throw new TypeError('Invalid server profile upsert payload.')
     }
-    const result = await store.upsertProfile(rawInput as DesktopServerProfileUpsertInput)
-    if (result.ok) broadcastProfilesChanged(getMainWindow)
+    const input = rawInput as DesktopServerProfileUpsertInput
+    const cleanHubId = typeof input.hubId === 'string' ? input.hubId.trim() : ''
+    const prev = cleanHubId ? store.getProfile(cleanHubId) : undefined
+    const result = await store.upsertProfile(input)
+    if (result.ok) {
+      if (prev && result.profile && prev.endpointUrl !== result.profile.endpointUrl) {
+        cancelOAuth(result.profile.hubId)
+        proxyService.abortScope({ hubId: result.profile.hubId })
+        nodeManager.handleHubEndpointChanged(result.profile.hubId)
+      }
+      broadcastProfilesChanged(getMainWindow)
+    }
     return result
   })
 
@@ -131,6 +151,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     assertMainWindowSender(event)
     if (typeof hubId !== 'string') throw new TypeError('hubId must be a string.')
     const cleanHubId = hubId.trim()
+    cancelOAuth(cleanHubId)
     proxyService.abortScope({ hubId: cleanHubId })
     nativeSocket.reset({ hubId: cleanHubId })
     const activeNode = nodeManager.getStatus()
@@ -155,14 +176,16 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
         (nextInput.accountId !== undefined && prev.accountId !== nextInput.accountId))
 
     if (switching) {
+      cancelOAuth(prev.hubId ?? undefined)
       proxyService.abortScope({
         hubId: prev.hubId,
         ...(prev.accountId ? { accountId: prev.accountId } : {})
       })
       nativeSocket.reset()
       const activeNode = nodeManager.getStatus()
-      if (activeNode.hubId === prev.hubId && activeNode.status !== 'offline') {
+      if (activeNode.hubId === prev.hubId) {
         // setOffline stops the relay and local access synchronously. Only the old Hub report is remote.
+        relayAccounts.clear()
         void nodeManager.setOffline('switched_hub_or_account').catch(() => undefined)
       }
     }
@@ -235,15 +258,51 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       throw new TypeError('Invalid namespace reference.')
     }
     const ref = rawRef as DesktopServerNamespaceRef
+    cancelOAuth(ref.hubId.trim())
     proxyService.abortScope({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
     nativeSocket.reset({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
     const activeNode = nodeManager.getStatus()
     if (activeNode.hubId === ref.hubId.trim() && activeNode.accountId === ref.accountId.trim()) {
+      relayAccounts.clear()
       await nodeManager.setOffline('session_cleared')
     }
     const result = await store.clearSession(ref)
     broadcastProfilesChanged(getMainWindow)
     return result
+  })
+
+  ipcMain.handle('desktop-hub:oauth-start', async (event, hubId: unknown, provider: unknown, invite?: unknown) => {
+    assertMainWindowSender(event)
+    if (typeof hubId !== 'string' || !hubId.trim() || (provider !== 'google' && provider !== 'github')) {
+      return authFailure()
+    }
+    if (!validDesktopInvite(invite)) return authFailure('INVITE_INVALID')
+    if (pendingOAuth) return { ok: false, errorCode: 'OAUTH_IN_PROGRESS' }
+    const controller = new AbortController()
+    pendingOAuth = { hubId, controller }
+    const cancel = (): void => controller.abort()
+    event.sender.once('destroyed', cancel)
+    event.sender.once('did-start-loading', cancel)
+    try {
+      const result = await proxyService.startDesktopOAuth(hubId, provider, controller.signal, invite)
+      if (result.ok) {
+        if (!result.session || result.session.hubId !== hubId) return authFailure()
+        nativeSocket.reset(result.session)
+        broadcastProfilesChanged(getMainWindow)
+      }
+      return result
+    } catch {
+      return authFailure()
+    } finally {
+      event.sender.removeListener('destroyed', cancel)
+      event.sender.removeListener('did-start-loading', cancel)
+      pendingOAuth = undefined
+    }
+  })
+
+  ipcMain.handle('desktop-hub:oauth-cancel', (event, hubId: unknown) => {
+    assertMainWindowSender(event)
+    if (typeof hubId === 'string' && hubId) cancelOAuth(hubId)
   })
 
   ipcMain.handle(DESKTOP_SERVER_PROFILE_CHANNELS.proxyRequest, async (event, rawInput: unknown) => {
@@ -317,6 +376,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
         ? (rawInput as DesktopServerAbortScopeInput)
         : {}
+    cancelOAuth(input.hubId)
     const abortedCount = proxyService.abortScope(input)
     nativeSocket.reset(input)
     return { ok: true as const, abortedCount }
@@ -357,11 +417,36 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
       throw new TypeError('Invalid execution node config payload.')
     }
-    return nodeManager.configure(rawInput as DesktopExecutionNodeConfigInput)
+    const input = rawInput as DesktopExecutionNodeConfigInput
+    const active = store.getActiveSelection()
+    if (input.hubId !== active.hubId || input.accountId !== active.accountId) throw new Error('Inactive Hub account')
+    const keys = input.exposedBotKeys ?? []
+    const catalog = input.catalogBotKeys ?? keys
+    if (catalog.some(key => {
+      const parts = key.split('::')
+      return parts.length !== 4 || parts[0] !== active.hubId || parts[2] !== active.accountId
+    })) throw new Error('Invalid catalog scope')
+    const bindings = input.localBindings ?? (input.localBinding ? [input.localBinding] : [])
+    const next = new Map(relayAccounts)
+    for (const binding of bindings) {
+      if (!keys.includes(binding.routeKey) || !binding.localAccountId?.trim()) throw new Error('Invalid binding')
+      next.set(binding.routeKey, binding.localAccountId)
+    }
+    if (keys.some(key => !catalog.includes(key) || !next.has(key) ||
+        !key.startsWith(input.hubId + '::gemini-web::' + input.accountId + '::'))) {
+      throw new Error('Missing local execution grant')
+    }
+    for (const binding of bindings) relayAccounts.set(binding.routeKey, binding.localAccountId)
+    for (const key of relayAccounts.keys()) if (!keys.includes(key)) relayAccounts.delete(key)
+    return nodeManager.configure({ ...input, exposedBotKeys: keys })
   })
 
   ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.heartbeatNow, (event) => {
     assertMainWindowSender(event)
+    const active = store.getActiveSelection()
+    const node = nodeManager.getStatus()
+    if (!node.enabled || node.status === 'offline' || node.hubId !== active.hubId ||
+        node.accountId !== active.accountId) throw new Error('Reconfigure the active node before reconnecting')
     return nodeManager.heartbeatNow()
   })
 

@@ -1,6 +1,7 @@
 import { getEventBot } from './sessionEvents'
 import { adapterRegistry } from "@adapters/registry"
 import type { AdapterEvent, IncomingMessage, PlatformId } from "@adapters/types"
+import { resolveLocalAccountStatus } from "@shared/hub/localAccountStatus"
 import { useBotStore } from "@/store/botStore"
 import { useDsBotSecretsStore } from "@/store/dsBotSecretsStore"
 import { usePeerSelection } from "@/services/peerSelection"
@@ -91,7 +92,10 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       break
     }
     case "status":
-      store.setAccountStatus(event.accountId, event.status, event.detail)
+      store.setAccountStatus(event.accountId, event.status, event.detail, {
+        gatewayState: event.gatewayState,
+        runState: event.runState
+      })
       break
     case "message_delta": {
       const bot = getEventBot(store.bots, accountId, event.conversationId, event.sessionId)
@@ -120,10 +124,58 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       break
     }
     case "approvals":
-      if (event.pending.length > 0) store.setAccountStatus(event.accountId, "attention")
+      if (event.pending.length > 0) {
+        const current = store.accounts[event.accountId]
+        const resolved = current
+          ? resolveLocalAccountStatus({
+              platformId: current.platformId,
+              status: current.status,
+              statusDetail: current.statusDetail,
+              gatewayState: current.gatewayState,
+              runState: current.runState,
+              pending: current.pending
+            })
+          : undefined
+        if (resolved && !resolved.isReady) {
+          store.setAccountStatus(
+            event.accountId,
+            resolved.connectionStatus,
+            current?.statusDetail,
+            {
+              gatewayState: resolved.gatewayState,
+              runState: "awaiting_approval"
+            }
+          )
+        } else {
+          store.setAccountStatus(event.accountId, "attention", current?.statusDetail, {
+            gatewayState: "ready",
+            runState: "awaiting_approval"
+          })
+        }
+      }
       break
     case "login":
-      store.setAccountStatus(event.accountId, event.signedIn ? "online" : "offline")
+      if (!event.signedIn) {
+        store.setAccountStatus(event.accountId, "offline", undefined, {
+          gatewayState: "offline",
+          runState: "idle"
+        })
+      } else if (platformId === "meta-muse") {
+        // Muse gateway handshake completes asynchronously after cookie sign-in;
+        // never mark green/online until the authoritative Muse `status` event confirms ready.
+        const current = store.accounts[event.accountId]
+        if (!current || current.status === "offline" || current.status === "error") {
+          store.setAccountStatus(event.accountId, "connecting", "Connecting to Muse gateway…", {
+            gatewayState: "connecting",
+            runState: "idle"
+          })
+        }
+      } else {
+        store.setAccountStatus(event.accountId, "online", undefined, {
+          gatewayState: "ready",
+          runState: "idle"
+        })
+      }
       break
     case "activity": {
       const targets = store.bots.filter((bot) => bot.activeAccountId === accountId &&

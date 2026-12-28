@@ -864,21 +864,40 @@ async fn t1_t2_t3_t7_continuity_isolation_guards_and_legacy_lifecycle() {
     let (tok_b, _) = login_device(&client, &base, "bob", "BobPass123!", "BobWeb").await;
     let (tok_iso, _) = login_device(&client, &base, "charlie", "CharPass123!", "IsoWeb").await;
 
-    // Put acct_a and acct_b into shared_workspace ws-collab; acct_iso stays isolated_account
-    let _ = post_json(
+    // Put acct_a and acct_b into a real shared workspace via create + invite + accept; acct_iso stays isolated_account
+    let (st_ws, ws_body) = post_json(
         &client,
-        &format!("{}/api/hub/v1/accounts/policy", base),
+        &format!("{}/api/hub/v1/workspaces", base),
         &tok_a,
-        json!({ "workspaceMode": "shared_workspace", "workspaceId": "ws-collab", "accountAlias": "AliceAcct" }),
+        json!({ "name": "Collab Synth Workspace", "activate": true, "accountAlias": "AliceAcct" }),
     )
     .await;
-    let _ = post_json(
+    assert_eq!(st_ws, 201, "create workspace failed: {ws_body}");
+    let ws_id = ws_body["workspace"]["workspaceId"].as_str().unwrap();
+    let (st_inv, inv_body) = post_json(
         &client,
-        &format!("{}/api/hub/v1/accounts/policy", base),
-        &tok_b,
-        json!({ "workspaceMode": "shared_workspace", "workspaceId": "ws-collab", "accountAlias": "BobAcct" }),
+        &format!("{}/api/hub/v1/workspaces/{}/invites", base, ws_id),
+        &tok_a,
+        json!({ "singleUseCode": true }),
     )
     .await;
+    assert_eq!(st_inv, 201, "invite failed: {inv_body}");
+    let (st_acc, acc_body) = post_json(
+        &client,
+        &format!(
+            "{}/api/hub/v1/workspaces/invites/{}/accept",
+            base,
+            inv_body["invite"]["inviteId"].as_str().unwrap()
+        ),
+        &tok_b,
+        json!({
+            "inviteCode": inv_body["inviteCode"].as_str().unwrap(),
+            "activate": true,
+            "accountAlias": "BobAcct"
+        }),
+    )
+    .await;
+    assert_eq!(st_acc, 200, "accept failed: {acc_body}");
     let _ = post_json(
         &client,
         &format!("{}/api/hub/v1/accounts/policy", base),
@@ -1414,6 +1433,7 @@ async fn t1_t2_t3_t7_continuity_isolation_guards_and_legacy_lifecycle() {
             title: "Legacy Delegation Archive".into(),
             title_customized: false,
             primary_bot_route: None,
+            direct_dm_canonical: false,
             config_version: 0,
             created_by: alice_uid.clone(),
             created_at_ms: 1766000000000,

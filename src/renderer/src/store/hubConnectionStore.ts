@@ -1,3 +1,5 @@
+import { workspaceDirectory, relayReady, compatibleMembers } from '@/lib/workspaceDirectory'
+import { syncLocalNode, pruneLocalNode, type LocalGrant } from '@/services/localNodeAccess'
 import {
   clearPendingRefreshAttempt,
   createWebAuthTabCoordinator,
@@ -68,10 +70,12 @@ import {
   fetchConversationSnapshot,
   fetchConversationWorkspaces,
   fetchDirectoryBots,
-  fetchExecutionNodes,
+  fetchExecutionNodes, listWorkspaces, manageWorkspace, revokeLocalBots, patchLocalBot, type WorkspaceList, type WorkspaceAction,
   fetchHubAuthDevices,
   fetchHubAuthMe,
+  fetchHubConversationMessagesPage,
   fetchHubDelegations,
+  fetchHubMessageContext,
   fetchHubPromptTemplates,
   fetchWorkspaceContacts,
   AUTH_COOKIE_REFRESH_CAPABILITY,
@@ -83,6 +87,7 @@ import {
   issueHubWsTicket,
   listHubCloudConnectors,
   loginWithHubUser,
+  loginWithDesktopOAuth,
   logoutHubUser,
   normalizeServerUrl,
   patchHubConversation,
@@ -91,6 +96,7 @@ import {
   probeHubHealth,
   refreshHubSession,
   reopenCollabThread,
+  resolveHubMessageReferences,
   retryCollabRun,
   revokeHubAuthDevice,
   revokeHubDevice,
@@ -113,6 +119,7 @@ import {
   type HubConversationView,
   type HubDelegationView,
   type HubHealthCompatibility,
+  type HubHealthProbeResult,
   type HubManagedDevice,
   type HubManagedDeviceCounts,
   type HubRoomRelayPauseInfo,
@@ -120,10 +127,22 @@ import {
   type HubMessageView,
   type HubProjectedEvent,
   type HubRefreshTransport,
+  type HubMessageReference,
+  type ResolvedMessageReferenceItem,
   type WorkspaceOriginMetadata,
   type HubUserProfile,
   type LiveHubWsHandle
 } from '@/services/hubClient'
+import {
+  buildMessageReferenceKey,
+  CONTEXT_DEFAULT_AFTER,
+  CONTEXT_DEFAULT_BEFORE,
+  HISTORY_PAGE_LIMIT_DEFAULT,
+  MAX_RESOLVE_BATCH_SIZE,
+  normalizeControlledOrigin,
+  RETURN_STACK_MAX_DEPTH,
+  type ParsedMessagePermalink
+} from '@shared/hub/messagePermalink'
 import {
   projectBotRenameIntoActiveRuns,
   projectBotRenameIntoScopedData,
@@ -190,7 +209,7 @@ export interface PairedAccountSession {
   readonly refreshExpiresAtMs: number
   readonly scopes: readonly string[]
   readonly pairedAtMs: number
-  readonly authMode?: 'user_password' | 'pairing_token'
+  readonly authMode?: 'user_password' | 'pairing_token' | 'oauth'
   readonly refreshTransport?: HubRefreshTransport
   readonly csrfToken?: string
   readonly authState?: 'active' | 'reauth_required'
@@ -219,6 +238,12 @@ export interface HubServerProfile {
   readonly clockOffsetMs: number
   readonly tlsEnabled: boolean
   readonly userAuthEnabled?: boolean
+  /** Server-controlled canonical origin (`BOTARK_HUB_PUBLIC_ORIGIN`) from Hub `/health` or `/handshake`. */
+  readonly publicOrigin?: string | null
+  /** Reversible endpoint migration snapshot (non-secret metadata only). */
+  readonly previousEndpointUrl?: string | null
+  readonly previousDisplayName?: string | null
+  readonly endpointMigratedAtMs?: number | null
   readonly connectionState: ServerConnectionState
   readonly lastError: string | null
   readonly lastProbedAtMs: number | null
@@ -232,6 +257,7 @@ export interface OfflineOutboxItem {
   readonly text: string
   readonly replyToMessageId?: string
   readonly mentions?: readonly BotRouteTuple[]
+  readonly references?: readonly HubMessageReference[]
   readonly richEnvelopeId?: string
   readonly richActionSummary?: string
   readonly createdAtMs: number
@@ -257,6 +283,7 @@ export interface ScopedHubData {
   readonly cursorsByConversationId: Record<string, string>
   readonly relayStateByConversationId?: Record<string, HubRoomRelayState>
   readonly bots: readonly HubBotDirectoryItem[]
+  readonly workspaceList?: WorkspaceList
   readonly nodes: readonly HubExecutionNodeStatus[]
   readonly connectors?: readonly HubCloudConnectorView[]
   readonly policy: HubAccountCollaborationPolicy | null
@@ -297,10 +324,102 @@ export interface PendingSwitchRequest {
   readonly unsyncedCount: number
 }
 
+export type PendingEndpointMigrationMode =
+  | 'same_hub_add_conflict'
+  | 'edit_tls_downgrade'
+  | 'revert_tls_downgrade'
+
+export type PendingEndpointPublicOriginTrustSource =
+  | 'existing_verified'
+  | 'candidate_only'
+  | 'conflict'
+  | 'none'
+
+export interface PendingEndpointMigration {
+  readonly mode: PendingEndpointMigrationMode
+  readonly existingProfileId: string
+  readonly existingDisplayName: string
+  readonly existingEndpointUrl: string
+  readonly existingAccountCount: number
+  readonly hubId: string
+  readonly candidateDisplayName: string
+  readonly candidateEndpointUrl: string
+  /** Authoritative HTTPS `publicOrigin` attested by the existing trusted server, if known. */
+  readonly existingCanonicalPublicOrigin: string | null
+  /** HTTPS `publicOrigin` reported by the newly probed candidate endpoint, if any. */
+  readonly candidateCanonicalPublicOrigin: string | null
+  /** Trust provenance for `canonicalPublicOrigin` (never lets unauthenticated candidate override existing). */
+  readonly publicOriginTrustSource: PendingEndpointPublicOriginTrustSource
+  /** True when both existing and candidate declare conflicting HTTPS `publicOrigin` values. */
+  readonly publicOriginConflict: boolean
+  /** Trusted canonical HTTPS origin shown as canonical (`existing_verified` preferred; never an unverified 3rd-party redirect). */
+  readonly canonicalPublicOrigin: string | null
+  /** Default recommended endpoint (prefers `existing_verified` canonical HTTPS; never recommends TLS downgrade or conflicting unauthenticated redirect). */
+  readonly recommendedEndpointUrl: string | null
+  /** True when updating to `candidateEndpointUrl` would downgrade an existing HTTPS profile to cleartext HTTP. */
+  readonly candidateIsTlsDowngrade: boolean
+  /** Verified probe result for `candidateEndpointUrl`, if already probed. */
+  readonly probedCandidate: HubHealthProbeResult | null
+  readonly createdAtMs: number
+}
+
+export type SubmitServerEndpointResult =
+  | {
+      readonly ok: true
+      readonly outcome:
+        | 'created'
+        | 'updated'
+        | 'already_configured'
+        | 'same_hub_conflict'
+        | 'tls_downgrade_confirmation'
+      readonly profileId: string
+      readonly migration?: PendingEndpointMigration
+    }
+  | { readonly ok: false; readonly code?: string; readonly error: string }
+
 export interface HubNotice {
   readonly id: number
   readonly kind: 'info' | 'success' | 'warning' | 'error'
   readonly text: string
+}
+
+/** RHEA-736: Cross-conversation / far-history navigation return stack entry (max depth 10). */
+export interface NavigationReturnEntry {
+  readonly hubId: string
+  readonly profileId: string
+  readonly conversationId: string
+  readonly conversationTitle: string
+  readonly anchorMessageId?: string
+  readonly scrollTop: number
+  readonly pushedAtMs: number
+}
+
+/** RHEA-736: Ephemeral per-conversation windowed context state when jumping to far history. */
+export interface MessageContextWindowState {
+  readonly conversationId: string
+  readonly targetMessageId: string
+  readonly targetSeq: number
+  readonly targetDeleted: boolean
+  readonly firstSeq: number | null
+  readonly lastSeq: number | null
+  readonly hasBefore: boolean
+  readonly hasAfter: boolean
+  readonly latestVisibleSeq: number
+  readonly loadingBefore?: boolean
+  readonly loadingAfter?: boolean
+}
+
+export interface PermalinkJumpRequest {
+  readonly hubId?: string | null
+  readonly conversationId: string
+  readonly messageId: string
+  readonly origin?: string | null
+  readonly nonce: number
+}
+
+export interface AmbiguousPermalinkPrompt {
+  readonly parsed: ParsedMessagePermalink
+  readonly candidateProfileIds: readonly string[]
 }
 
 export type ActiveHubBotRunPhase = 'thinking' | 'replying' | 'consulting_friends'
@@ -367,6 +486,142 @@ function canonicalEndpointKey(rawUrl: string): string {
   return rawUrl.trim().replace(/\/+$/, '').toLowerCase()
 }
 
+function isHttpsEndpoint(rawUrl: string): boolean {
+  return canonicalEndpointKey(rawUrl).startsWith('https://')
+}
+
+export function resolveTrustedCanonicalPublicOrigin(
+  rawPublicOrigin: string | null | undefined
+): string | null {
+  const normalized = normalizeControlledOrigin(rawPublicOrigin)
+  if (!normalized) return null
+  return normalized.startsWith('https://') ? normalized : null
+}
+
+function hasDistinctNonEmptyAccounts(a: HubServerProfile, b: HubServerProfile): boolean {
+  if (a.accounts.length === 0 || b.accounts.length === 0) return false
+  const aIds = new Set(a.accounts.map((acc) => acc.accountId))
+  const bIds = new Set(b.accounts.map((acc) => acc.accountId))
+  if (aIds.size !== bIds.size) return true
+  for (const id of aIds) {
+    if (!bIds.has(id)) return true
+  }
+  return false
+}
+
+function buildPendingEndpointMigration(params: {
+  readonly mode: PendingEndpointMigrationMode
+  readonly existing: HubServerProfile
+  readonly candidateDisplayName: string
+  readonly candidateEndpointUrl: string
+  readonly probedCandidate: HubHealthProbeResult | null
+  readonly existingCanonicalOverride?: string | null
+}): PendingEndpointMigration {
+  const existingCanonicalPublicOrigin = resolveTrustedCanonicalPublicOrigin(
+    params.existingCanonicalOverride !== undefined
+      ? params.existingCanonicalOverride
+      : params.existing.publicOrigin
+  )
+  const candidateCanonicalPublicOrigin = resolveTrustedCanonicalPublicOrigin(
+    params.probedCandidate?.publicOrigin
+  )
+  const existingIsHttps = isHttpsEndpoint(params.existing.endpointUrl)
+  const candidateIsTlsDowngrade = existingIsHttps && !isHttpsEndpoint(params.candidateEndpointUrl)
+
+  let canonicalPublicOrigin: string | null = null
+  let publicOriginTrustSource: PendingEndpointPublicOriginTrustSource = 'none'
+  let publicOriginConflict = false
+
+  if (existingCanonicalPublicOrigin) {
+    canonicalPublicOrigin = existingCanonicalPublicOrigin
+    if (
+      candidateCanonicalPublicOrigin &&
+      canonicalEndpointKey(candidateCanonicalPublicOrigin) !==
+        canonicalEndpointKey(existingCanonicalPublicOrigin)
+    ) {
+      publicOriginConflict = true
+      publicOriginTrustSource = 'conflict'
+    } else {
+      publicOriginTrustSource = 'existing_verified'
+    }
+  } else if (
+    candidateCanonicalPublicOrigin &&
+    canonicalEndpointKey(candidateCanonicalPublicOrigin) ===
+      canonicalEndpointKey(params.candidateEndpointUrl)
+  ) {
+    // Only surface an unauthenticated candidate's publicOrigin when it self-identifies
+    // the exact candidate URL (never recommend a third-party redirect from an unverified /health).
+    canonicalPublicOrigin = candidateCanonicalPublicOrigin
+    publicOriginTrustSource = 'candidate_only'
+  }
+
+  const recommendedEndpointUrl =
+    publicOriginTrustSource === 'existing_verified' || publicOriginTrustSource === 'conflict'
+      ? existingCanonicalPublicOrigin
+      : candidateIsTlsDowngrade
+        ? null
+        : canonicalPublicOrigin ?? params.candidateEndpointUrl
+
+  return {
+    mode: params.mode,
+    existingProfileId: params.existing.id,
+    existingDisplayName: params.existing.displayName,
+    existingEndpointUrl: params.existing.endpointUrl,
+    existingAccountCount: params.existing.accounts.length,
+    hubId: params.probedCandidate?.hubId ?? params.existing.hubId ?? '',
+    candidateDisplayName: params.candidateDisplayName.trim() || params.existing.displayName,
+    candidateEndpointUrl: params.candidateEndpointUrl,
+    existingCanonicalPublicOrigin,
+    candidateCanonicalPublicOrigin,
+    publicOriginTrustSource,
+    publicOriginConflict,
+    canonicalPublicOrigin,
+    recommendedEndpointUrl,
+    candidateIsTlsDowngrade,
+    probedCandidate: params.probedCandidate,
+    createdAtMs: Date.now()
+  }
+}
+
+async function resolveAuthoritativeExistingPublicOrigin(
+  existing: HubServerProfile
+): Promise<string | null> {
+  const fromProfile = resolveTrustedCanonicalPublicOrigin(existing.publicOrigin)
+  if (fromProfile) return fromProfile
+  if (!existing.hubId) return null
+  try {
+    const reprobed = await probeHubHealth(existing.endpointUrl)
+    if (reprobed.hubId !== existing.hubId) return null
+    return resolveTrustedCanonicalPublicOrigin(reprobed.publicOrigin)
+  } catch {
+    return null
+  }
+}
+
+function transitionWebCookieAccountsOnEndpointChange(
+  accounts: readonly PairedAccountSession[],
+  nextEndpointUrl: string
+): { readonly accounts: PairedAccountSession[]; readonly transitionedAccountIds: string[] } {
+  const isWeb = !getDesktopServerProfilesBridge() && isOrdinaryWebBrowser()
+  if (!isWeb || isSameOriginEndpoint(nextEndpointUrl)) {
+    return { accounts: [...accounts], transitionedAccountIds: [] }
+  }
+  const transitionedAccountIds: string[] = []
+  const nextAccounts = accounts.map((acc) => {
+    if (acc.refreshTransport !== 'cookie') return acc
+    transitionedAccountIds.push(acc.accountId)
+    return {
+      ...acc,
+      accessToken: '',
+      refreshToken: '',
+      csrfToken: undefined,
+      authState: 'reauth_required' as const,
+      reauthReason: 'CROSS_ORIGIN_COOKIE_REAUTH_REQUIRED'
+    }
+  })
+  return { accounts: nextAccounts, transitionedAccountIds }
+}
+
 function mergeAccountSessions(
   base: readonly PairedAccountSession[],
   incoming: readonly PairedAccountSession[]
@@ -393,14 +648,17 @@ function scoreServerProfile(
   if (profile.id === activeProfileId) score += 100
   if (profile.accounts.length > 0) score += 50 + profile.accounts.length
   if (sameOriginKey && canonicalEndpointKey(profile.endpointUrl) === sameOriginKey) score += 20
+  if (isHttpsEndpoint(profile.endpointUrl)) score += 15
   if (profile.hubId) score += 10
   if (profile.connectionState === 'connected') score += 5
   return score
 }
 
 /**
- * Deduplicates server profiles by normalized `endpointUrl` and non-null `hubId` so there
- * is NEVER more than one entry for the same-origin server or same logical Hub instance.
+ * Deduplicates legacy duplicate server profiles safely:
+ * - Never auto-merges profiles that hold distinct non-empty account sets (RHEA-759).
+ * - Never downgrades TLS (`https://` -> `http://`) when collapsing duplicates (RHEA-759).
+ * - Preserves same-origin empty-duplicate cleanup (RHEA-658).
  */
 export function deduplicateServerProfiles(
   profiles: readonly HubServerProfile[],
@@ -414,8 +672,14 @@ export function deduplicateServerProfiles(
   const findMatchIndex = (candidate: HubServerProfile): number => {
     const candKey = canonicalEndpointKey(candidate.endpointUrl)
     return result.findIndex((existing) => {
+      if (hasDistinctNonEmptyAccounts(existing, candidate)) return false
       if (canonicalEndpointKey(existing.endpointUrl) === candKey) return true
-      if (candidate.hubId && existing.hubId && candidate.hubId === existing.hubId) return true
+      if (candidate.hubId && existing.hubId && candidate.hubId === existing.hubId) {
+        // Only auto-collapse different endpoints for the same Hub if at least one side
+        // has no accounts (legacy duplicate hygiene) so two populated profiles are never silently merged.
+        if (existing.accounts.length > 0 && candidate.accounts.length > 0) return false
+        return true
+      }
       return false
     })
   }
@@ -438,12 +702,15 @@ export function deduplicateServerProfiles(
     const primary = incomingScore > existingScore ? profile : existing
     const secondary = incomingScore > existingScore ? existing : profile
 
+    const primaryIsHttps = isHttpsEndpoint(primary.endpointUrl)
+    const secondaryIsHttps = isHttpsEndpoint(secondary.endpointUrl)
     const preferSameOriginEndpoint =
-      sameOriginKey && canonicalEndpointKey(secondary.endpointUrl) === sameOriginKey
-    const mergedEndpointUrl = preferSameOriginEndpoint
-      ? secondary.endpointUrl
-      : primary.endpointUrl
-    const mergedWsUrl = preferSameOriginEndpoint ? secondary.wsUrl : primary.wsUrl
+      Boolean(sameOriginKey && canonicalEndpointKey(secondary.endpointUrl) === sameOriginKey) &&
+      (!primaryIsHttps || secondaryIsHttps)
+    const preferSecondaryHttps = !primaryIsHttps && secondaryIsHttps && !preferSameOriginEndpoint
+    const useSecondaryEndpoint = preferSameOriginEndpoint || preferSecondaryHttps
+    const mergedEndpointUrl = useSecondaryEndpoint ? secondary.endpointUrl : primary.endpointUrl
+    const mergedWsUrl = useSecondaryEndpoint ? secondary.wsUrl : primary.wsUrl
     const mergedAccounts = mergeAccountSessions(secondary.accounts, primary.accounts)
 
     const merged: HubServerProfile = {
@@ -452,6 +719,7 @@ export function deduplicateServerProfiles(
       id: primary.id,
       endpointUrl: mergedEndpointUrl,
       wsUrl: mergedWsUrl,
+      tlsEnabled: mergedEndpointUrl.startsWith('https://'),
       hubId: primary.hubId ?? secondary.hubId,
       hubVersion: primary.hubVersion ?? secondary.hubVersion,
       hubRuntime: primary.hubRuntime ?? secondary.hubRuntime ?? null,
@@ -461,6 +729,11 @@ export function deduplicateServerProfiles(
       minClientVersion: primary.minClientVersion ?? secondary.minClientVersion,
       compatibility: primary.compatibility ?? secondary.compatibility,
       userAuthEnabled: Boolean(primary.userAuthEnabled || secondary.userAuthEnabled),
+      publicOrigin:
+        primary.publicOrigin !== undefined ? primary.publicOrigin : secondary.publicOrigin,
+      previousEndpointUrl: primary.previousEndpointUrl ?? secondary.previousEndpointUrl ?? null,
+      previousDisplayName: primary.previousDisplayName ?? secondary.previousDisplayName ?? null,
+      endpointMigratedAtMs: primary.endpointMigratedAtMs ?? secondary.endpointMigratedAtMs ?? null,
       accounts: mergedAccounts
     }
 
@@ -557,6 +830,12 @@ function isReauthRequiredError(err: HubClientError): boolean {
   if (err.status === 409 && err.code === 'COOKIE_REFRESH_DISABLED') return true
   if (err.status === 401 && err.code === 'REFRESH_COOKIE_MISSING') return true
   if (err.code === 'REFRESH_TOKEN_EXPIRED') return true
+  if (
+    err.code === 'CROSS_ORIGIN_COOKIE_REAUTH_REQUIRED' ||
+    err.code === 'REFRESH_TOKEN_MISSING'
+  ) {
+    return true
+  }
   return false
 }
 
@@ -854,6 +1133,10 @@ function teardownActiveWs(manual = true): void {
   }
 }
 
+type HubSignInInput =
+  | { username: string; password: string; deviceName: string }
+  | { provider: 'google' | 'github'; invite?: string; signal: AbortSignal; hubId: string; endpointUrl: string }
+
 export interface HubConnectionStoreState {
   readonly profiles: readonly HubServerProfile[]
   readonly activeProfileId: string | null
@@ -865,7 +1148,56 @@ export interface HubConnectionStoreState {
   readonly syncing: boolean
   readonly activeBotRunsByConversationId: Record<string, readonly ActiveHubBotRun[]>
   readonly pendingSwitch: PendingSwitchRequest | null
+  readonly pendingEndpointMigration: PendingEndpointMigration | null
   readonly notice: HubNotice | null
+  /** RHEA-736: In-memory cross-session / far-history return stack (never persisted). */
+  readonly navigationReturnStack: readonly NavigationReturnEntry[]
+  /** RHEA-736: Ephemeral per-scope message context windows (never persisted). */
+  readonly contextWindowsByScope: Record<string, Record<string, MessageContextWindowState>>
+  /** RHEA-736: Ephemeral per-scope resolved reference previews (never persisted; live ACL only). */
+  readonly resolvedReferencesByScope: Record<string, Record<string, ResolvedMessageReferenceItem>>
+  /** RHEA-736: Pending jump target for `LunaChatPane` to focus & highlight after routing/switch. */
+  readonly pendingPermalinkJump: PermalinkJumpRequest | null
+  /** RHEA-736: Multi-Hub origin disambiguation prompt (never auto-probes multiple hubs). */
+  readonly ambiguousPermalinkPrompt: AmbiguousPermalinkPrompt | null
+
+  // RHEA-736 Permalink, Context Pagination & Cross-Conversation Reference actions
+  readonly pushNavigationReturn: (entry: Omit<NavigationReturnEntry, 'pushedAtMs'>) => void
+  readonly popNavigationReturn: () => NavigationReturnEntry | null
+  readonly clearNavigationReturnStack: () => void
+  readonly setPendingPermalinkJump: (
+    target: Omit<PermalinkJumpRequest, 'nonce'> | null
+  ) => void
+  readonly setAmbiguousPermalinkPrompt: (prompt: AmbiguousPermalinkPrompt | null) => void
+  readonly loadMessageContext: (
+    conversationId: string,
+    messageId: string,
+    options?: { readonly before?: number; readonly after?: number }
+  ) => Promise<
+    | {
+        readonly ok: true
+        readonly conversationId: string
+        readonly targetMessageId: string
+        readonly targetSeq: number
+        readonly targetDeleted: boolean
+      }
+    | { readonly ok: false; readonly code?: string; readonly error: string }
+  >
+  readonly loadMoreContextHistory: (
+    conversationId: string,
+    direction: 'before' | 'after',
+    limit?: number
+  ) => Promise<{ readonly ok: boolean; readonly addedCount: number; readonly exitedWindow?: boolean }>
+  readonly exitContextWindowMode: (conversationId: string) => Promise<void>
+  readonly resolveMessageReferences: (
+    references: readonly HubMessageReference[],
+    maxPreviewChars?: number
+  ) => Promise<Record<string, ResolvedMessageReferenceItem>>
+  readonly invalidateResolvedReferencesForMessage: (
+    conversationId: string,
+    messageId: string
+  ) => void
+  readonly showNotice: (kind: HubNotice['kind'], text: string) => void
 
   // Active bot run lifecycle helpers
   readonly updateConversationActiveRun: (run: ActiveHubBotRun) => void
@@ -884,6 +1216,23 @@ export interface HubConnectionStoreState {
     readonly displayName: string
     readonly endpointUrl: string
   }) => { ok: true; profileId: string } | { ok: false; error: string }
+  readonly submitServerEndpoint: (input: {
+    readonly id?: string
+    readonly displayName: string
+    readonly endpointUrl: string
+  }) => Promise<SubmitServerEndpointResult>
+  readonly confirmPendingEndpointMigration: (options?: {
+    readonly targetEndpointUrl?: string
+    readonly allowExplicitLoopbackDowngrade?: boolean
+    readonly updateDisplayName?: boolean
+  }) => Promise<{ ok: true; profileId: string } | { ok: false; code?: string; error: string }>
+  readonly cancelPendingEndpointMigration: () => void
+  readonly requestRevertProfileEndpoint: (
+    profileId: string
+  ) => Promise<
+    | { ok: true; requiresConfirmation: boolean; profileId: string }
+    | { ok: false; code?: string; error: string }
+  >
   readonly deduplicateProfiles: () => void
   readonly removeProfile: (profileId: string) => void
   readonly probeProfile: (profileId: string) => Promise<{ ok: true } | { ok: false; error: string }>
@@ -891,6 +1240,7 @@ export interface HubConnectionStoreState {
     profileId: string,
     input: { readonly pairingToken: string; readonly deviceName: string }
   ) => Promise<{ ok: true; accountId: string; deviceId: string } | { ok: false; error: string }>
+  readonly signIn: (profileId: string, input: HubSignInInput) => ReturnType<HubConnectionStoreState['loginWithPassword']>
   readonly loginWithPassword: (
     profileId: string,
     input: { readonly username: string; readonly password: string; readonly deviceName: string }
@@ -930,6 +1280,13 @@ export interface HubConnectionStoreState {
   }>
 
   // Real data sync & messaging
+  readonly workspaceAction: (action: WorkspaceAction) => Promise<void>
+  readonly changeLocalGrant: (action:
+    | { kind: 'publish'; grants: LocalGrant[]; workspaceId?: string }
+    | { kind: 'reconcile'; grants: LocalGrant[] }
+    | { kind: 'scope'; keys: string[]; workspaceId?: string }
+    | { kind: 'revoke'; keys: string[] }
+  ) => Promise<void>
   readonly syncActiveHub: () => Promise<void>
   readonly connectActiveWs: (conversationId?: string) => Promise<void>
   readonly selectConversation: (conversationId: string) => Promise<void>
@@ -951,6 +1308,7 @@ export interface HubConnectionStoreState {
     readonly replyToMessageId?: string
     readonly mentions?: readonly BotRouteTuple[]
     readonly attachmentIds?: readonly string[]
+    readonly references?: readonly HubMessageReference[]
     /**
      * Explicit subset of current-turn attachmentIds authorized for Bot/collab execution
      * (`RHEA-731` / `RHEA-734`). When omitted, defaults to `attachmentIds`.
@@ -1790,6 +2148,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             }
 
             // Track 3: Standard legacy JSON refresh (Electron / cross-origin Web / disabled mode)
+            // Fail non-destructively if refreshToken is empty (e.g. Cookie-track session moved cross-origin)
+            // so we NEVER send an empty refreshToken that triggers a destructive 401 handleSessionRevoked.
+            if (!baseSession.refreshToken.trim()) {
+              const reason =
+                baseSession.refreshTransport === 'cookie'
+                  ? 'CROSS_ORIGIN_COOKIE_REAUTH_REQUIRED'
+                  : 'REFRESH_TOKEN_MISSING'
+              throw new HubClientError(
+                409,
+                reason,
+                '原有浏览器 Cookie 无法跨源复用，已安全保留草稿与离线待发消息，请重新验证身份。'
+              )
+            }
             const refreshed = await refreshHubSession(
               latestProfile.endpointUrl,
               latestProfile.clockOffsetMs,
@@ -2007,7 +2378,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     } catch (err) {
       if (
         err instanceof HubClientError &&
-        err.status !== 401 &&
+        (err.status !== 401 || err.code === 'USER_DISABLED' || err.code === 'DEVICE_REVOKED' ||
+          err.code === 'ACCOUNT_PENDING') &&
         isRevokedAuthError(err)
       ) {
         if (profile.hubId) {
@@ -2018,6 +2390,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (
         err instanceof HubClientError &&
         err.status === 401 &&
+        !isReauthRequiredError(err) &&
         err.code !== 'VAULT_SESSION_UNAVAILABLE' &&
         err.code !== 'SAFE_STORAGE_UNAVAILABLE' &&
         err.code !== 'REFRESH_COOKIE_MISSING' &&
@@ -2057,6 +2430,27 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     }
   }
 
+  let directoryEpoch = 0
+  let nodeBusy = false
+  const invalidateBot = (hubId: string, accountId: string, routeKey: string) => {
+    directoryEpoch++
+    updateScopeData(hubId, accountId, prev => ({ ...prev, bots: prev.bots.filter(b => b.routeKey !== routeKey) }))
+    const bridge = globalThis.window?.botark?.executionNode
+    if (bridge) void pruneLocalNode(bridge, hubId, accountId, key => key === routeKey).catch(() => undefined)
+  }
+
+  const scheduleDirectorySync = (scopeKey: string) => {
+    const existingTimer = configSyncDebounceTimers.get(scopeKey)
+    if (existingTimer) clearTimeout(existingTimer)
+    const timer = setTimeout(() => {
+      configSyncDebounceTimers.delete(scopeKey)
+      if (get().wsStatus === 'revoked') return
+      if (get().getActiveScopeKey() !== scopeKey) return
+      void get().syncActiveHub()
+    }, 150)
+    configSyncDebounceTimers.set(scopeKey, timer)
+  }
+
   const applyLiveWsEvent = (
     hubId: string,
     accountId: string,
@@ -2078,6 +2472,28 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return
     }
 
+    if (ev.type === 'bot.revoked') {
+      const { route, routeKey, reason, revokedRouteKeys } = ev.payload
+      const narrowed = reason === 'bot_scope_owner_only' && route && typeof route === 'object' &&
+        'accountId' in route && route.accountId === accountId
+      if (!narrowed && typeof routeKey === 'string') invalidateBot(hubId, accountId, routeKey)
+      if (Array.isArray(revokedRouteKeys)) {
+        const revoked = new Set(revokedRouteKeys)
+        updateScopeData(hubId, accountId, prev => ({
+          ...prev, bots: prev.bots.filter(b => b.route.accountId === accountId || !revoked.has(b.routeKey))
+        }))
+      }
+      if (get().getActiveScopeKey() === scopeKey) void get().syncActiveHub()
+      return
+    }
+    if (ev.type === 'group_relay.job_updated' && get().getActiveScopeKey() === scopeKey &&
+        get().getActiveScopedData()?.activeConversationId === frame.conversationId) {
+      const { state, targetDisplayName } = ev.payload
+      if (typeof state === 'string' && typeof targetDisplayName === 'string') {
+        pushNotice(state === 'completed' ? 'success' : 'warning', targetDisplayName + ' · 本地节点 · ' + state)
+      }
+    }
+
     // Rust Hub unified config invalidation (`config.changed` / `config.invalidated`)
     if (ev.type === 'config.changed' || ev.type === 'config.invalidated') {
       const incomingSeq = readNumericVersion(ev.payload, 'configSeq', 'seq', 'version')
@@ -2092,19 +2508,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           configSeq: Math.max(prev.configSeq ?? 0, incomingSeq)
         }))
       }
+      if (ev.payload.domain === 'node' && ev.payload.status === 'offline') {
+        directoryEpoch++
+        updateScopeData(hubId, accountId, prev => ({
+          ...prev,
+          nodes: prev.nodes.map(n => n.nodeId === ev.payload.nodeId ? { ...n, status: 'offline' as const } : n)
+        }))
+      }
       if (ev.payload['domain'] === 'prompt_templates') {
         void usePromptStore.getState().refreshFromHub()
         return
       }
-      const existingTimer = configSyncDebounceTimers.get(scopeKey)
-      if (existingTimer) clearTimeout(existingTimer)
-      const timer = setTimeout(() => {
-        configSyncDebounceTimers.delete(scopeKey)
-        if (get().wsStatus === 'revoked') return
-        if (get().getActiveScopeKey() !== scopeKey) return
-        void get().syncActiveHub()
-      }, 150)
-      configSyncDebounceTimers.set(scopeKey, timer)
+      scheduleDirectorySync(scopeKey)
       return
     }
 
@@ -2201,8 +2616,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         typeof ev.payload['previousDisplayName'] === 'string'
           ? ev.payload['previousDisplayName']
           : undefined
-      if (!displayName) return
-
       const routeKey = buildBotRouteKey(route)
       const entityKey = `bot:${routeKey}`
       const incomingVersion = readNumericVersion(
@@ -2216,6 +2629,28 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (incomingVersion !== undefined && incomingVersion <= appliedVersion) {
         return
       }
+
+      // Partial WS frames cannot establish authorization for a newly published route.
+      // Refresh from the scoped directory even if config.changed has the same sequence.
+      const currentBot = get().scopedData[scopeKey]?.bots.find(b => b.routeKey === routeKey)
+      if (!currentBot) {
+        scheduleDirectorySync(scopeKey)
+        return
+      }
+      const { connectorState, executionCapability, visibilityScope, workspaceId } = ev.payload
+      const status: Partial<HubBotDirectoryItem> = {
+        ...(connectorState === 'ready' || connectorState === 'login_required' || connectorState === 'auth_expired' ||
+          connectorState === 'unknown' || connectorState === 'error' ? { connectorState } : {}),
+        ...(executionCapability === 'remote_isolated_relay' || executionCapability === 'catalog_only_manual_bridge' ||
+          executionCapability === 'cloud_direct' || executionCapability === 'private_gateway' ? { executionCapability } : {}),
+        ...(visibilityScope === 'shared_workspace' || visibilityScope === 'owner_only' ? { visibilityScope } : {}),
+        ...(visibilityScope === 'owner_only' || workspaceId === null ? { workspaceId: undefined } :
+          typeof workspaceId === 'string' ? { workspaceId } : {})
+      }
+      const refreshAvailability =
+        (['connectorState', 'executionCapability', 'visibilityScope', 'workspaceId'] as const)
+          .some(field => field in status && status[field] !== currentBot[field]) ||
+        (typeof ev.payload.enabled === 'boolean' && ev.payload.enabled !== currentBot.enabled)
 
       // Advance local rename epoch so an older in-flight PATCH failure cannot overwrite newer WS truth
       const epochKey = `${scopeKey}::${routeKey}`
@@ -2259,7 +2694,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           : Date.now()
 
       updateScopeData(hubId, accountId, (prev) => {
-        const projected = projectBotRenameIntoScopedData(prev, route, displayName, {
+        const projected = projectBotRenameIntoScopedData(prev, route, displayName || currentBot.displayName, {
           previousDisplayName,
           localRenamedTitles
         })
@@ -2275,6 +2710,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           if (!matchesRoute) return b
           return {
             ...b,
+            ...status,
+            ...(refreshAvailability ? { availability: undefined } : {}),
             ...(payloadAvatar !== undefined ? { avatar: payloadAvatar } : {}),
             ...(payloadRole !== undefined ? { role: payloadRole } : {}),
             ...(payloadGroupId !== undefined ? { groupId: payloadGroupId } : {}),
@@ -2341,7 +2778,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
         return {
           ...projected,
-          bots: nextBots,
+          bots: nextBots.filter(b => b.routeKey !== routeKey || b.route.accountId === accountId ||
+            workspaceDirectory([b], prev.policy, hubId, accountId, b.tenantId).length > 0),
           connectors: nextConnectors,
           ...(incomingVersion !== undefined
             ? {
@@ -2358,20 +2796,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         activeBotRunsByConversationId: projectBotRenameIntoActiveRuns(
           st.activeBotRunsByConversationId,
           route,
-          displayName
+          displayName || currentBot.displayName
         )
       }))
 
       // Reuse 150ms debounced full sync so authoritative `systemInstruction` & directory state converge
-      const existingTimer = configSyncDebounceTimers.get(scopeKey)
-      if (existingTimer) clearTimeout(existingTimer)
-      const timer = setTimeout(() => {
-        configSyncDebounceTimers.delete(scopeKey)
-        if (get().wsStatus === 'revoked') return
-        if (get().getActiveScopeKey() !== scopeKey) return
-        void get().syncActiveHub()
-      }, 150)
-      configSyncDebounceTimers.set(scopeKey, timer)
+      scheduleDirectorySync(scopeKey)
       return
     }
 
@@ -2550,6 +2980,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const attachments = Array.isArray(ev.payload['attachments'])
           ? (ev.payload['attachments'] as HubAttachmentSummary[])
           : undefined
+        const references = Array.isArray(ev.payload['references'])
+          ? (ev.payload['references'] as HubMessageReference[])
+          : undefined
         if (!existingMsgs.some((m) => m.messageId === messageId)) {
           nextMsgs = [
             ...existingMsgs,
@@ -2572,6 +3005,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               status: 'active',
               ...(metadata ? { metadata } : {}),
               ...(attachments && attachments.length > 0 ? { attachments } : {}),
+              ...(references && references.length > 0 ? { references } : {}),
               createdAtMs: ev.occurredAtMs,
               updatedAtMs: ev.occurredAtMs
             }
@@ -2600,9 +3034,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const messageId = String(ev.payload['messageId'] ?? '')
         nextMsgs = existingMsgs.map((m) =>
           m.messageId === messageId
-            ? { ...m, text: '', status: 'deleted', deletedAtMs: ev.occurredAtMs }
+            ? {
+                ...m,
+                text: '',
+                status: 'deleted',
+                attachments: [],
+                references: [],
+                deletedAtMs: ev.occurredAtMs
+              }
             : m
         )
+        // Immediately scrub any cached cross-conversation reference preview pointing to the deleted message
+        if (messageId) {
+          get().invalidateResolvedReferencesForMessage(frame.conversationId, messageId)
+        }
       }
 
       const nextPreviews = prev.previews.map((p) => {
@@ -2688,7 +3133,390 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     syncing: false,
     activeBotRunsByConversationId: {},
     pendingSwitch: null,
+    pendingEndpointMigration: null,
     notice: null,
+    navigationReturnStack: [],
+    contextWindowsByScope: {},
+    resolvedReferencesByScope: {},
+    pendingPermalinkJump: null,
+    ambiguousPermalinkPrompt: null,
+
+    pushNavigationReturn: (entry) => {
+      set((state) => {
+        const top = state.navigationReturnStack[state.navigationReturnStack.length - 1]
+        if (
+          top &&
+          top.hubId === entry.hubId &&
+          top.conversationId === entry.conversationId &&
+          Math.abs(top.scrollTop - entry.scrollTop) < 8
+        ) {
+          return state
+        }
+        const next: NavigationReturnEntry[] = [
+          ...state.navigationReturnStack,
+          { ...entry, pushedAtMs: Date.now() }
+        ]
+        if (next.length > RETURN_STACK_MAX_DEPTH) {
+          next.splice(0, next.length - RETURN_STACK_MAX_DEPTH)
+        }
+        return { navigationReturnStack: next }
+      })
+    },
+
+    popNavigationReturn: () => {
+      const stack = get().navigationReturnStack
+      if (stack.length === 0) return null
+      const popped = stack[stack.length - 1]!
+      set({ navigationReturnStack: stack.slice(0, -1) })
+      return popped
+    },
+
+    clearNavigationReturnStack: () => set({ navigationReturnStack: [] }),
+
+    setPendingPermalinkJump: (target) => {
+      set({
+        pendingPermalinkJump: target ? { ...target, nonce: ++noticeSeq } : null
+      })
+    },
+
+    setAmbiguousPermalinkPrompt: (prompt) => set({ ambiguousPermalinkPrompt: prompt }),
+
+    showNotice: (kind, text) => pushNotice(kind, text),
+
+    loadMessageContext: async (conversationId, messageId, options) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) {
+        return { ok: false, error: '尚未连接服务器' }
+      }
+      if (session.mustChangePassword || session.user?.mustChangePassword) {
+        return { ok: false, error: '请先完成强制密码修改后再访问消息' }
+      }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+
+      try {
+        const resp = await runAuthed((auth) =>
+          fetchHubMessageContext(auth, conversationId, messageId, {
+            before: options?.before ?? CONTEXT_DEFAULT_BEFORE,
+            after: options?.after ?? CONTEXT_DEFAULT_AFTER
+          })
+        )
+        const sortedMessages = [...resp.messages].sort((a, b) => a.seq - b.seq)
+        updateScopeData(hubId, accountId, (prev) => {
+          const existingConv = prev.conversationsById[conversationId]
+          const existingPreview = prev.previews.find((p) => p.conversationId === conversationId)
+          const fallbackConv: HubConversationView = existingConv ?? {
+            tenantId: session.tenantId,
+            conversationId,
+            kind: resp.conversationKind === 'dm' ? 'dm' : 'group',
+            title: resp.conversationTitle || existingPreview?.title || conversationId,
+            participants: [],
+            latestSeq: resp.window.latestVisibleSeq,
+            createdAtMs: sortedMessages[0]?.createdAtMs ?? Date.now(),
+            updatedAtMs:
+              sortedMessages[sortedMessages.length - 1]?.updatedAtMs ?? Date.now()
+          }
+          return {
+            ...prev,
+            activeConversationId: conversationId,
+            conversationsById: {
+              ...prev.conversationsById,
+              [conversationId]: existingConv
+                ? {
+                    ...existingConv,
+                    title: resp.conversationTitle || existingConv.title,
+                    latestSeq: Math.max(existingConv.latestSeq, resp.window.latestVisibleSeq)
+                  }
+                : fallbackConv
+            },
+            messagesByConversationId: {
+              ...prev.messagesByConversationId,
+              [conversationId]: sortedMessages
+            }
+          }
+        })
+
+        set((st) => ({
+          contextWindowsByScope: {
+            ...st.contextWindowsByScope,
+            [scopeKey]: {
+              ...(st.contextWindowsByScope[scopeKey] ?? {}),
+              [conversationId]: {
+                conversationId,
+                targetMessageId: resp.targetMessageId,
+                targetSeq: resp.targetSeq,
+                targetDeleted: resp.targetDeleted,
+                firstSeq: resp.window.firstSeq,
+                lastSeq: resp.window.lastSeq,
+                hasBefore: resp.window.hasBefore,
+                hasAfter: resp.window.hasAfter,
+                latestVisibleSeq: resp.window.latestVisibleSeq,
+                loadingBefore: false,
+                loadingAfter: false
+              }
+            }
+          }
+        }))
+
+        return {
+          ok: true,
+          conversationId,
+          targetMessageId: resp.targetMessageId,
+          targetSeq: resp.targetSeq,
+          targetDeleted: resp.targetDeleted
+        }
+      } catch (err) {
+        const code = err instanceof HubClientError ? err.code : undefined
+        const friendly =
+          err instanceof HubClientError
+            ? err.code === 'MESSAGE_UNAVAILABLE'
+              ? '消息不可用或无访问权限'
+              : err.friendlyMessage
+            : '消息不可用或无访问权限'
+        return { ok: false, code, error: friendly }
+      }
+    },
+
+    loadMoreContextHistory: async (conversationId, direction, limit = HISTORY_PAGE_LIMIT_DEFAULT) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return { ok: false, addedCount: 0 }
+      const hubId = profile.hubId
+      const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+      const currentWin = get().contextWindowsByScope[scopeKey]?.[conversationId]
+      const currentMsgs = get().scopedData[scopeKey]?.messagesByConversationId[conversationId] ?? []
+
+      const anchorSeq =
+        direction === 'before'
+          ? (currentWin?.firstSeq ?? currentMsgs[0]?.seq ?? null)
+          : (currentWin?.lastSeq ?? currentMsgs[currentMsgs.length - 1]?.seq ?? null)
+      if (anchorSeq === null) return { ok: false, addedCount: 0 }
+      if (direction === 'before' && currentWin?.loadingBefore) return { ok: false, addedCount: 0 }
+      if (direction === 'after' && currentWin?.loadingAfter) return { ok: false, addedCount: 0 }
+
+      if (currentWin) {
+        set((st) => ({
+          contextWindowsByScope: {
+            ...st.contextWindowsByScope,
+            [scopeKey]: {
+              ...(st.contextWindowsByScope[scopeKey] ?? {}),
+              [conversationId]: {
+                ...currentWin,
+                loadingBefore: direction === 'before' ? true : currentWin.loadingBefore,
+                loadingAfter: direction === 'after' ? true : currentWin.loadingAfter
+              }
+            }
+          }
+        }))
+      }
+
+      try {
+        const resp = await runAuthed((auth) =>
+          fetchHubConversationMessagesPage(auth, conversationId, {
+            ...(direction === 'before' ? { beforeSeq: anchorSeq } : { afterSeq: anchorSeq }),
+            limit
+          })
+        )
+        let addedCount = 0
+        let mergedFirstSeq: number | null = currentWin?.firstSeq ?? null
+        let mergedLastSeq: number | null = currentWin?.lastSeq ?? null
+
+        updateScopeData(hubId, accountId, (prev) => {
+          const existing = prev.messagesByConversationId[conversationId] ?? []
+          const byId = new Map<string, HubMessageView>()
+          for (const m of existing) byId.set(m.messageId, m)
+          for (const m of resp.messages) {
+            if (!byId.has(m.messageId)) addedCount += 1
+            byId.set(m.messageId, m)
+          }
+          const merged = [...byId.values()].sort((a, b) => a.seq - b.seq)
+          mergedFirstSeq = merged[0]?.seq ?? null
+          mergedLastSeq = merged[merged.length - 1]?.seq ?? null
+          return {
+            ...prev,
+            messagesByConversationId: {
+              ...prev.messagesByConversationId,
+              [conversationId]: merged
+            }
+          }
+        })
+
+        const nextHasBefore =
+          direction === 'before'
+            ? resp.pagination.hasBefore
+            : (currentWin?.hasBefore ?? resp.pagination.hasBefore)
+        const nextHasAfter =
+          direction === 'after'
+            ? resp.pagination.hasAfter
+            : (currentWin?.hasAfter ?? resp.pagination.hasAfter)
+
+        // When scrolling forward reaches the live tail (`hasAfter === false`), merge seamlessly back to live mode
+        if (direction === 'after' && !nextHasAfter) {
+          set((st) => {
+            const scopeWins = { ...(st.contextWindowsByScope[scopeKey] ?? {}) }
+            delete scopeWins[conversationId]
+            return {
+              contextWindowsByScope: {
+                ...st.contextWindowsByScope,
+                [scopeKey]: scopeWins
+              }
+            }
+          })
+          return { ok: true, addedCount, exitedWindow: true }
+        }
+
+        set((st) => {
+          const base = st.contextWindowsByScope[scopeKey]?.[conversationId]
+          return {
+            contextWindowsByScope: {
+              ...st.contextWindowsByScope,
+              [scopeKey]: {
+                ...(st.contextWindowsByScope[scopeKey] ?? {}),
+                [conversationId]: {
+                  conversationId,
+                  targetMessageId: base?.targetMessageId ?? '',
+                  targetSeq: base?.targetSeq ?? 0,
+                  targetDeleted: base?.targetDeleted ?? false,
+                  firstSeq: mergedFirstSeq,
+                  lastSeq: mergedLastSeq,
+                  hasBefore: nextHasBefore,
+                  hasAfter: nextHasAfter,
+                  latestVisibleSeq: Math.max(
+                    base?.latestVisibleSeq ?? 0,
+                    resp.pagination.latestVisibleSeq
+                  ),
+                  loadingBefore: false,
+                  loadingAfter: false
+                }
+              }
+            }
+          }
+        })
+
+        return { ok: true, addedCount }
+      } catch {
+        if (currentWin) {
+          set((st) => {
+            const latest = st.contextWindowsByScope[scopeKey]?.[conversationId]
+            if (!latest) return st
+            return {
+              contextWindowsByScope: {
+                ...st.contextWindowsByScope,
+                [scopeKey]: {
+                  ...(st.contextWindowsByScope[scopeKey] ?? {}),
+                  [conversationId]: {
+                    ...latest,
+                    loadingBefore: false,
+                    loadingAfter: false
+                  }
+                }
+              }
+            }
+          })
+        }
+        return { ok: false, addedCount: 0 }
+      }
+    },
+
+    exitContextWindowMode: async (conversationId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session) return
+      const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+      set((st) => {
+        const scopeWins = { ...(st.contextWindowsByScope[scopeKey] ?? {}) }
+        delete scopeWins[conversationId]
+        return {
+          contextWindowsByScope: {
+            ...st.contextWindowsByScope,
+            [scopeKey]: scopeWins
+          }
+        }
+      })
+      await get().selectConversation(conversationId)
+    },
+
+    resolveMessageReferences: async (references, maxPreviewChars = 240) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session || references.length === 0) return {}
+      const scopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+
+      const deduped: HubMessageReference[] = []
+      const seen = new Set<string>()
+      for (const ref of references) {
+        const key = buildMessageReferenceKey(ref)
+        if (seen.has(key)) continue
+        seen.add(key)
+        deduped.push(ref)
+      }
+
+      const resolvedMap: Record<string, ResolvedMessageReferenceItem> = {}
+      for (let i = 0; i < deduped.length; i += MAX_RESOLVE_BATCH_SIZE) {
+        const chunk = deduped.slice(i, i + MAX_RESOLVE_BATCH_SIZE)
+        try {
+          const resp = await runAuthed((auth) =>
+            resolveHubMessageReferences(auth, chunk, maxPreviewChars)
+          )
+          for (const item of resp.results) {
+            const key = buildMessageReferenceKey(item.ref)
+            resolvedMap[key] = item
+          }
+        } catch {
+          for (const ref of chunk) {
+            const key = buildMessageReferenceKey(ref)
+            if (!resolvedMap[key]) {
+              resolvedMap[key] = {
+                ref,
+                status: 'unavailable',
+                reasonCode: 'MESSAGE_UNAVAILABLE'
+              }
+            }
+          }
+        }
+      }
+
+      if (Object.keys(resolvedMap).length > 0) {
+        set((st) => ({
+          resolvedReferencesByScope: {
+            ...st.resolvedReferencesByScope,
+            [scopeKey]: {
+              ...(st.resolvedReferencesByScope[scopeKey] ?? {}),
+              ...resolvedMap
+            }
+          }
+        }))
+      }
+
+      return resolvedMap
+    },
+
+    invalidateResolvedReferencesForMessage: (conversationId, messageId) => {
+      set((st) => {
+        let changed = false
+        const nextScopes: Record<string, Record<string, ResolvedMessageReferenceItem>> = {}
+        for (const [scopeKey, entries] of Object.entries(st.resolvedReferencesByScope)) {
+          let scopeChanged = false
+          const nextEntries: Record<string, ResolvedMessageReferenceItem> = {}
+          for (const [k, item] of Object.entries(entries)) {
+            if (
+              item.ref.sourceConversationId === conversationId &&
+              item.ref.sourceMessageId === messageId
+            ) {
+              scopeChanged = true
+              changed = true
+            } else {
+              nextEntries[k] = item
+            }
+          }
+          nextScopes[scopeKey] = scopeChanged ? nextEntries : entries
+        }
+        return changed ? { resolvedReferencesByScope: nextScopes } : st
+      })
+    },
 
     updateConversationActiveRun: (run) => {
       set((state) => {
@@ -2792,7 +3620,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   ...p,
                   displayName: cleanName,
                   endpointUrl: normalized.endpointUrl,
-                  wsUrl: normalized.wsUrl
+                  wsUrl: normalized.wsUrl,
+                  tlsEnabled: normalized.endpointUrl.startsWith('https://')
                 }
               : p
           )
@@ -2845,6 +3674,666 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return { ok: true, profileId: survivingId }
     },
 
+    submitServerEndpoint: async ({ id, displayName, endpointUrl }) => {
+      const normalized = normalizeServerUrl(endpointUrl)
+      if (!normalized.ok) {
+        return { ok: false, code: 'INVALID_URL', error: normalized.error }
+      }
+      const trimmedName = displayName.trim()
+      const targetKey = canonicalEndpointKey(normalized.endpointUrl)
+
+      const applyProbedFields = (
+        p: HubServerProfile,
+        result: HubHealthProbeResult,
+        nextName: string,
+        recordReversiblePrevious: boolean
+      ): { readonly profile: HubServerProfile; readonly cookieReauthCount: number } => {
+        const cookieTransition = recordReversiblePrevious
+          ? transitionWebCookieAccountsOnEndpointChange(p.accounts, result.endpointUrl)
+          : { accounts: [...p.accounts], transitionedAccountIds: [] }
+        const hasReauth = cookieTransition.accounts.some((a) => a.authState === 'reauth_required')
+        const cookieReauthNote =
+          cookieTransition.transitionedAccountIds.length > 0
+            ? '服务器已切换为跨源地址，原有同源 Cookie 刷新凭据无法跨源复用；已安全保留草稿与离线待发队列，请重新验证身份或直接访问新域名打开 Web 端。'
+            : null
+        return {
+          cookieReauthCount: cookieTransition.transitionedAccountIds.length,
+          profile: {
+            ...p,
+            displayName: nextName,
+            endpointUrl: result.endpointUrl,
+            wsUrl: result.wsUrl,
+            hubId: result.hubId,
+            hubVersion: result.hubVersion,
+            hubRuntime: result.hubRuntime ?? p.hubRuntime ?? null,
+            buildCommit: result.buildCommit ?? p.buildCommit ?? null,
+            hubUpdatedAt: result.hubUpdatedAt ?? p.hubUpdatedAt ?? null,
+            protocolVersion: result.protocolVersion,
+            minClientVersion: result.minClientVersion,
+            capabilities: [...result.capabilities],
+            ...(result.negotiatedCapabilities
+              ? { negotiatedCapabilities: [...result.negotiatedCapabilities] }
+              : {}),
+            compatibility: result.compatibility,
+            latencyMs: result.latencyMs,
+            serverTimeMs: result.serverTimeMs,
+            clockOffsetMs: result.clockOffsetMs,
+            tlsEnabled: result.tlsEnabled,
+            userAuthEnabled: result.userAuthEnabled,
+            ...(result.publicOrigin !== undefined ? { publicOrigin: result.publicOrigin } : {}),
+            ...(recordReversiblePrevious
+              ? {
+                  previousEndpointUrl: p.endpointUrl,
+                  previousDisplayName: p.displayName,
+                  endpointMigratedAtMs: Date.now()
+                }
+              : {}),
+            accounts: cookieTransition.accounts,
+            connectionState: hasReauth
+              ? ('reauth_required' as const)
+              : cookieTransition.accounts.length > 0
+                ? ('connected' as const)
+                : ('idle' as const),
+            lastError: cookieReauthNote ?? (hasReauth ? p.lastError : null),
+            lastProbedAtMs: Date.now()
+          }
+        }
+      }
+
+      const applyVerifiedEndpointUpdate = async (
+        existingId: string,
+        probed: HubHealthProbeResult,
+        nextName: string
+      ): Promise<{ ok: true; profileId: string } | { ok: false; code?: string; error: string }> => {
+        const liveExisting = get().profiles.find((p) => p.id === existingId)
+        if (!liveExisting) {
+          return { ok: false, code: 'PROFILE_NOT_FOUND', error: '服务器配置不存在' }
+        }
+        if (liveExisting.hubId && liveExisting.hubId !== probed.hubId) {
+          return {
+            ok: false,
+            code: 'DIFFERENT_HUB_ID',
+            error: `目标地址属于不同 Hub（实测 ${probed.hubId}，原配置 ${liveExisting.hubId}），为防止覆盖会话与跨 Hub 迁移密钥，已拒绝修改原配置；请作为新服务器独立添加。`
+          }
+        }
+        const endpointChanged =
+          canonicalEndpointKey(liveExisting.endpointUrl) !== canonicalEndpointKey(probed.endpointUrl)
+        const isActive = get().activeProfileId === liveExisting.id
+        const activeAcct = isActive ? get().activeAccountId : null
+
+        // Fail-closed ordering: commit desktop main-process upsert FIRST so any write failure
+        // leaves the existing live WebSocket, in-flight requests, and proxy origin map untouched.
+        if (getDesktopServerProfilesBridge()) {
+          const synced = await syncDesktopProfileToMain({
+            hubId: probed.hubId,
+            displayName: nextName,
+            endpointUrl: probed.endpointUrl,
+            ...(activeAcct ?? liveExisting.accounts[0]?.accountId
+              ? { activeAccountId: activeAcct ?? liveExisting.accounts[0]?.accountId }
+              : {})
+          })
+          if (!synced.ok) {
+            return {
+              ok: false,
+              code: 'DESKTOP_SYNC_FAILED',
+              error: synced.error ?? '无法将新服务器地址写入桌面安全存储，已保留原地址。'
+            }
+          }
+        }
+
+        if (endpointChanged && isActive) {
+          teardownActiveWs(false)
+          if (liveExisting.hubId) {
+            abortDesktopHubScope({ hubId: liveExisting.hubId })
+          }
+          for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+          activeRunAbortControllers.clear()
+        }
+
+        let cookieReauthCount = 0
+        updateAndPersist((st) => ({
+          profiles: st.profiles.map((p) => {
+            if (p.id !== liveExisting.id) return p
+            const applied = applyProbedFields(p, probed, nextName, endpointChanged)
+            cookieReauthCount = applied.cookieReauthCount
+            return applied.profile
+          }),
+          pendingEndpointMigration: null,
+          ...(endpointChanged && isActive ? { wsStatus: 'disconnected' as const } : {})
+        }))
+
+        if (endpointChanged && isActive && activeAcct) {
+          const updatedSession = get()
+            .profiles.find((p) => p.id === liveExisting.id)
+            ?.accounts.find((a) => a.accountId === activeAcct)
+          if (
+            updatedSession &&
+            updatedSession.authState !== 'reauth_required' &&
+            !updatedSession.mustChangePassword &&
+            !updatedSession.user?.mustChangePassword
+          ) {
+            await setDesktopActiveSelection({ hubId: probed.hubId, accountId: activeAcct })
+            try {
+              await get().syncActiveHub()
+            } catch {
+              /* syncActiveHub reports its own error state */
+            }
+            const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
+            await get().connectActiveWs(activeConvId)
+            pushNotice(
+              'success',
+              `已将服务器「${nextName}」地址更新为 ${probed.endpointUrl}，保留原账号会话并已重新连接（原地址已保留，可随时恢复）。`
+            )
+          } else if (cookieReauthCount > 0) {
+            pushNotice(
+              'warning',
+              `已将服务器「${nextName}」地址更新为 ${probed.endpointUrl}；原同源浏览器 Cookie 无法跨源复用，已安全保留草稿与离线待发消息，请重新验证身份或直接访问新域名。`
+            )
+          }
+        } else if (endpointChanged) {
+          pushNotice(
+            cookieReauthCount > 0 ? 'warning' : 'success',
+            cookieReauthCount > 0
+              ? `已将服务器「${nextName}」地址更新为 ${probed.endpointUrl}；原同源 Cookie 会话需在新地址重新验证（本地数据与待发队列已保留）。`
+              : `已将服务器「${nextName}」地址更新为 ${probed.endpointUrl}，原配置已保留以便随时恢复。`
+          )
+        }
+        return { ok: true, profileId: liveExisting.id }
+      }
+
+      // Branch 1: Editing an existing server profile
+      if (id) {
+        const existing = get().profiles.find((p) => p.id === id)
+        if (!existing) {
+          return { ok: false, code: 'PROFILE_NOT_FOUND', error: '服务器配置不存在' }
+        }
+        const nextName =
+          trimmedName ||
+          (existing.displayName === existing.endpointUrl
+            ? normalized.endpointUrl
+            : existing.displayName)
+        let probed: HubHealthProbeResult
+        try {
+          probed = await probeHubHealth(normalized.endpointUrl)
+        } catch (err) {
+          const msg =
+            err instanceof HubClientError
+              ? err.friendlyMessage
+              : '服务器探测失败，已保留原配置；请检查地址与网络状态。'
+          return { ok: false, code: err instanceof HubClientError ? err.code : 'PROBE_FAILED', error: msg }
+        }
+
+        if (existing.hubId && existing.hubId !== probed.hubId) {
+          return {
+            ok: false,
+            code: 'DIFFERENT_HUB_ID',
+            error: `目标地址属于不同 Hub（实测 ${probed.hubId}，原配置 ${existing.hubId}），为防止覆盖会话与跨 Hub 迁移密钥，已拒绝修改原配置；请改用「新增服务器」独立添加。`
+          }
+        }
+
+        const otherCollision = get().profiles.find(
+          (p) =>
+            p.id !== existing.id &&
+            (canonicalEndpointKey(p.endpointUrl) === targetKey ||
+              (Boolean(p.hubId) && p.hubId === probed.hubId))
+        )
+        if (otherCollision) {
+          return {
+            ok: false,
+            code: 'EXISTING_HUB_COLLISION',
+            error: `该地址对应的 Hub（${probed.hubId}）已存在于服务器「${otherCollision.displayName}」（${otherCollision.endpointUrl}）中；为防止自动合并不同账号或覆盖会话，已拒绝重复绑定。`
+          }
+        }
+
+        const isTlsDowngrade =
+          isHttpsEndpoint(existing.endpointUrl) && !isHttpsEndpoint(probed.endpointUrl)
+        if (isTlsDowngrade) {
+          const migration = buildPendingEndpointMigration({
+            mode: 'edit_tls_downgrade',
+            existing,
+            candidateDisplayName: nextName,
+            candidateEndpointUrl: probed.endpointUrl,
+            probedCandidate: probed
+          })
+          set({ pendingEndpointMigration: migration })
+          return {
+            ok: true,
+            outcome: 'tls_downgrade_confirmation',
+            profileId: existing.id,
+            migration
+          }
+        }
+
+        const applied = await applyVerifiedEndpointUpdate(existing.id, probed, nextName)
+        if (!applied.ok) return applied
+        return { ok: true, outcome: 'updated', profileId: applied.profileId }
+      }
+
+      // Branch 2: Adding a server — check exact normalized URL match first (supports same-domain multi-account)
+      const exactSameUrl = get().profiles.find(
+        (p) => canonicalEndpointKey(p.endpointUrl) === targetKey
+      )
+      if (exactSameUrl) {
+        let probed: HubHealthProbeResult
+        try {
+          probed = await probeHubHealth(normalized.endpointUrl)
+        } catch (err) {
+          const msg =
+            err instanceof HubClientError
+              ? err.friendlyMessage
+              : '服务器探测失败，已保留原配置；请检查地址与网络状态。'
+          return { ok: false, code: err instanceof HubClientError ? err.code : 'PROBE_FAILED', error: msg }
+        }
+        if (exactSameUrl.hubId && exactSameUrl.hubId !== probed.hubId) {
+          return {
+            ok: false,
+            code: 'DIFFERENT_HUB_ID',
+            error: `该地址当前返回的 Hub ID（${probed.hubId}）与本机已保存的（${exactSameUrl.hubId}）不一致，已阻止覆盖现有会话。`
+          }
+        }
+        const keepName =
+          exactSameUrl.displayName && exactSameUrl.displayName !== exactSameUrl.endpointUrl
+            ? exactSameUrl.displayName
+            : trimmedName || exactSameUrl.displayName || probed.endpointUrl
+        const applied = await applyVerifiedEndpointUpdate(exactSameUrl.id, probed, keepName)
+        if (!applied.ok) return applied
+        pushNotice(
+          'info',
+          `服务器地址 ${probed.endpointUrl} 已存在于「${keepName}」中，已保留现有账号会话；可直接在下方「登录 / 配对」登录同域名下的其他账号。`
+        )
+        return { ok: true, outcome: 'already_configured', profileId: exactSameUrl.id }
+      }
+
+      // Probe BEFORE mutating `profiles` so there is never a transient 2-card flicker or silent discard.
+      let probed: HubHealthProbeResult
+      try {
+        probed = await probeHubHealth(normalized.endpointUrl)
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError ? err.friendlyMessage : '服务器探测失败，请检查地址与网络状态。'
+        return { ok: false, code: err instanceof HubClientError ? err.code : 'PROBE_FAILED', error: msg }
+      }
+
+      // Detect same Hub ID on a different endpoint URL -> NEVER silently deduplicate or discard!
+      const sameHubExisting = get().profiles.find(
+        (p) => Boolean(p.hubId) && p.hubId === probed.hubId
+      )
+      if (sameHubExisting) {
+        const candidateDisplayName =
+          trimmedName ||
+          (sameHubExisting.displayName === sameHubExisting.endpointUrl
+            ? probed.endpointUrl
+            : sameHubExisting.displayName)
+        const existingAuthoritativeOrigin = await resolveAuthoritativeExistingPublicOrigin(
+          sameHubExisting
+        )
+        const migration = buildPendingEndpointMigration({
+          mode: 'same_hub_add_conflict',
+          existing: sameHubExisting,
+          candidateDisplayName,
+          candidateEndpointUrl: probed.endpointUrl,
+          probedCandidate: probed,
+          existingCanonicalOverride: existingAuthoritativeOrigin
+        })
+        set({ pendingEndpointMigration: migration })
+        return {
+          ok: true,
+          outcome: 'same_hub_conflict',
+          profileId: sameHubExisting.id,
+          migration
+        }
+      }
+
+      // Distinct Hub -> create new independent server profile atomically with verified probe metadata.
+      const profileId = `srv_${createIdempotencyKey('p').slice(-10)}`
+      const cleanName = trimmedName || probed.endpointUrl
+      const nextProfile: HubServerProfile = {
+        id: profileId,
+        displayName: cleanName,
+        endpointUrl: probed.endpointUrl,
+        wsUrl: probed.wsUrl,
+        hubId: probed.hubId,
+        hubVersion: probed.hubVersion,
+        hubRuntime: probed.hubRuntime ?? null,
+        buildCommit: probed.buildCommit ?? null,
+        hubUpdatedAt: probed.hubUpdatedAt ?? null,
+        protocolVersion: probed.protocolVersion,
+        minClientVersion: probed.minClientVersion,
+        capabilities: [...probed.capabilities],
+        ...(probed.negotiatedCapabilities
+          ? { negotiatedCapabilities: [...probed.negotiatedCapabilities] }
+          : {}),
+        compatibility: probed.compatibility,
+        latencyMs: probed.latencyMs,
+        serverTimeMs: probed.serverTimeMs,
+        clockOffsetMs: probed.clockOffsetMs,
+        tlsEnabled: probed.tlsEnabled,
+        userAuthEnabled: probed.userAuthEnabled,
+        ...(probed.publicOrigin !== undefined ? { publicOrigin: probed.publicOrigin } : {}),
+        connectionState: 'idle',
+        lastError: null,
+        lastProbedAtMs: Date.now(),
+        accounts: []
+      }
+      if (getDesktopServerProfilesBridge()) {
+        const synced = await syncDesktopProfileToMain({
+          hubId: probed.hubId,
+          displayName: cleanName,
+          endpointUrl: probed.endpointUrl
+        })
+        if (!synced.ok) {
+          return {
+            ok: false,
+            code: 'DESKTOP_SYNC_FAILED',
+            error: synced.error ?? '无法将新服务器写入桌面安全存储。'
+          }
+        }
+      }
+      updateAndPersist((st) => ({
+        profiles: [...st.profiles, nextProfile],
+        activeProfileId: st.activeProfileId ?? profileId,
+        pendingEndpointMigration: null
+      }))
+      return { ok: true, outcome: 'created', profileId }
+    },
+
+    confirmPendingEndpointMigration: async (options) => {
+      const pending = get().pendingEndpointMigration
+      if (!pending) {
+        return { ok: false, code: 'NO_PENDING_MIGRATION', error: '没有待确认的服务器地址迁移操作。' }
+      }
+      const existing = get().profiles.find((p) => p.id === pending.existingProfileId)
+      if (!existing) {
+        set({ pendingEndpointMigration: null })
+        return { ok: false, code: 'PROFILE_NOT_FOUND', error: '原服务器配置已不存在。' }
+      }
+
+      const rawTarget =
+        options?.targetEndpointUrl ??
+        pending.recommendedEndpointUrl ??
+        pending.candidateEndpointUrl
+      const normalized = normalizeServerUrl(rawTarget)
+      if (!normalized.ok) {
+        return { ok: false, code: 'INVALID_URL', error: normalized.error }
+      }
+
+      const isTlsDowngrade =
+        isHttpsEndpoint(existing.endpointUrl) && !isHttpsEndpoint(normalized.endpointUrl)
+      if (isTlsDowngrade) {
+        const allowExplicit =
+          options?.allowExplicitLoopbackDowngrade === true &&
+          normalized.isLoopback === true &&
+          pending.mode !== 'same_hub_add_conflict'
+        if (!allowExplicit) {
+          return {
+            ok: false,
+            code: 'TLS_DOWNGRADE_FORBIDDEN',
+            error: '为防止降级 TLS，拒绝将已启用的 HTTPS 服务器地址替换为明文 HTTP 地址。'
+          }
+        }
+      }
+
+      // Check target URL collision against any OTHER saved profile (prevents duplicate-domain shadowing).
+      const targetKey = canonicalEndpointKey(normalized.endpointUrl)
+      const otherCollision = get().profiles.find(
+        (p) => p.id !== existing.id && canonicalEndpointKey(p.endpointUrl) === targetKey
+      )
+      if (otherCollision) {
+        return {
+          ok: false,
+          code: 'EXISTING_HUB_COLLISION',
+          error: `目标地址 ${normalized.endpointUrl} 已被服务器「${otherCollision.displayName}」占用；为防止自动合并不同账号或遮蔽已有登录入口，已中止地址迁移。`
+        }
+      }
+
+      // If target is already equal to existing endpoint, simply dismiss without mutating.
+      if (canonicalEndpointKey(existing.endpointUrl) === targetKey) {
+        set({ pendingEndpointMigration: null })
+        pushNotice('info', `已保持服务器「${existing.displayName}」当前地址 ${existing.endpointUrl} 不变。`)
+        return { ok: true, profileId: existing.id }
+      }
+
+      let verifiedProbe: HubHealthProbeResult
+      if (
+        pending.probedCandidate &&
+        canonicalEndpointKey(pending.probedCandidate.endpointUrl) === targetKey &&
+        pending.probedCandidate.hubId === pending.hubId
+      ) {
+        verifiedProbe = pending.probedCandidate
+      } else {
+        try {
+          verifiedProbe = await probeHubHealth(normalized.endpointUrl)
+        } catch (err) {
+          const msg =
+            err instanceof HubClientError
+              ? err.friendlyMessage
+              : '目标地址连通性验证失败，已保留原服务器地址。'
+          return { ok: false, code: err instanceof HubClientError ? err.code : 'PROBE_FAILED', error: msg }
+        }
+      }
+
+      // Re-validate migration state & live profile after async probe (prevents resurrection after cancel/delete).
+      const livePending = get().pendingEndpointMigration
+      const liveExisting = get().profiles.find((p) => p.id === existing.id)
+      if (
+        livePending !== pending ||
+        !liveExisting ||
+        canonicalEndpointKey(liveExisting.endpointUrl) !== canonicalEndpointKey(existing.endpointUrl)
+      ) {
+        return {
+          ok: false,
+          code: 'MIGRATION_CANCELLED',
+          error: '地址迁移已取消或原服务器配置已变更，已中止更新。'
+        }
+      }
+
+      // Validate BOTH `liveExisting.hubId` and `pending.hubId` (covers unprobed edit_tls_downgrade cases).
+      const expectedHubId = liveExisting.hubId || pending.hubId
+      if (expectedHubId && verifiedProbe.hubId !== expectedHubId) {
+        return {
+          ok: false,
+          code: 'DIFFERENT_HUB_ID',
+          error: `目标地址返回的 Hub ID（${verifiedProbe.hubId}）与现有服务器（${expectedHubId}）不一致，已中止地址更新以防会话覆盖与密钥风险。`
+        }
+      }
+
+      const nextName =
+        options?.updateDisplayName === true
+          ? pending.candidateDisplayName
+          : liveExisting.displayName === liveExisting.endpointUrl
+            ? verifiedProbe.endpointUrl
+            : liveExisting.displayName
+      const isActive = get().activeProfileId === liveExisting.id
+      const activeAcct = isActive ? get().activeAccountId : null
+
+      // Fail-closed ordering: commit main-process `upsert` FIRST so failure leaves existing WS,
+      // in-flight requests, and proxy origin mappings completely intact.
+      if (getDesktopServerProfilesBridge()) {
+        const synced = await syncDesktopProfileToMain({
+          hubId: verifiedProbe.hubId,
+          displayName: nextName,
+          endpointUrl: verifiedProbe.endpointUrl,
+          ...(activeAcct ?? liveExisting.accounts[0]?.accountId
+            ? { activeAccountId: activeAcct ?? liveExisting.accounts[0]?.accountId }
+            : {})
+        })
+        if (!synced.ok) {
+          return {
+            ok: false,
+            code: 'DESKTOP_SYNC_FAILED',
+            error: synced.error ?? '无法将新服务器地址写入桌面安全存储，已保留原地址。'
+          }
+        }
+      }
+
+      if (isActive) {
+        teardownActiveWs(false)
+        if (liveExisting.hubId) {
+          abortDesktopHubScope({ hubId: liveExisting.hubId })
+        }
+        for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+        activeRunAbortControllers.clear()
+      }
+
+      let cookieReauthCount = 0
+      updateAndPersist((st) => ({
+        profiles: st.profiles.map((p) => {
+          if (p.id !== liveExisting.id) return p
+          const cookieTransition = transitionWebCookieAccountsOnEndpointChange(
+            p.accounts,
+            verifiedProbe.endpointUrl
+          )
+          cookieReauthCount = cookieTransition.transitionedAccountIds.length
+          const hasReauth = cookieTransition.accounts.some((a) => a.authState === 'reauth_required')
+          const cookieReauthNote =
+            cookieReauthCount > 0
+              ? '服务器已切换为跨源地址，原有同源 Cookie 刷新凭据无法跨源复用；已安全保留草稿与离线待发队列，请重新验证身份或直接访问新域名打开 Web 端。'
+              : null
+          return {
+            ...p,
+            displayName: nextName,
+            endpointUrl: verifiedProbe.endpointUrl,
+            wsUrl: verifiedProbe.wsUrl,
+            hubId: verifiedProbe.hubId,
+            hubVersion: verifiedProbe.hubVersion,
+            hubRuntime: verifiedProbe.hubRuntime ?? p.hubRuntime ?? null,
+            buildCommit: verifiedProbe.buildCommit ?? p.buildCommit ?? null,
+            hubUpdatedAt: verifiedProbe.hubUpdatedAt ?? p.hubUpdatedAt ?? null,
+            protocolVersion: verifiedProbe.protocolVersion,
+            minClientVersion: verifiedProbe.minClientVersion,
+            capabilities: [...verifiedProbe.capabilities],
+            ...(verifiedProbe.negotiatedCapabilities
+              ? { negotiatedCapabilities: [...verifiedProbe.negotiatedCapabilities] }
+              : {}),
+            compatibility: verifiedProbe.compatibility,
+            latencyMs: verifiedProbe.latencyMs,
+            serverTimeMs: verifiedProbe.serverTimeMs,
+            clockOffsetMs: verifiedProbe.clockOffsetMs,
+            tlsEnabled: verifiedProbe.tlsEnabled,
+            userAuthEnabled: verifiedProbe.userAuthEnabled,
+            ...(verifiedProbe.publicOrigin !== undefined
+              ? { publicOrigin: verifiedProbe.publicOrigin }
+              : {}),
+            previousEndpointUrl: p.endpointUrl,
+            previousDisplayName: p.displayName,
+            endpointMigratedAtMs: Date.now(),
+            accounts: cookieTransition.accounts,
+            connectionState: hasReauth
+              ? ('reauth_required' as const)
+              : cookieTransition.accounts.length > 0
+                ? ('connected' as const)
+                : ('idle' as const),
+            lastError: cookieReauthNote ?? (hasReauth ? p.lastError : null),
+            lastProbedAtMs: Date.now()
+          }
+        }),
+        pendingEndpointMigration: null,
+        ...(isActive ? { wsStatus: 'disconnected' as const } : {})
+      }))
+
+      if (isActive && activeAcct) {
+        const updatedSession = get()
+          .profiles.find((p) => p.id === liveExisting.id)
+          ?.accounts.find((a) => a.accountId === activeAcct)
+        if (
+          updatedSession &&
+          updatedSession.authState !== 'reauth_required' &&
+          !updatedSession.mustChangePassword &&
+          !updatedSession.user?.mustChangePassword
+        ) {
+          await setDesktopActiveSelection({ hubId: verifiedProbe.hubId, accountId: activeAcct })
+          try {
+            await get().syncActiveHub()
+          } catch {
+            /* syncActiveHub surfaces its own error */
+          }
+          const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
+          await get().connectActiveWs(activeConvId)
+          pushNotice(
+            'success',
+            `已将「${nextName}」的服务器地址更新为 ${verifiedProbe.endpointUrl}，原账号会话已保留并完成重连（原地址 ${liveExisting.endpointUrl} 已保留以便随时恢复）。`
+          )
+        } else if (cookieReauthCount > 0) {
+          pushNotice(
+            'warning',
+            `已将「${nextName}」的服务器地址更新为 ${verifiedProbe.endpointUrl}；原同源浏览器 Cookie 无法跨源复用，已安全保留草稿与离线待发消息，请重新验证身份或直接访问新域名。`
+          )
+        }
+      } else {
+        pushNotice(
+          cookieReauthCount > 0 ? 'warning' : 'success',
+          cookieReauthCount > 0
+            ? `已将「${nextName}」的服务器地址更新为 ${verifiedProbe.endpointUrl}；原同源 Cookie 会话需在新地址重新验证（本地数据与待发队列已保留）。`
+            : `已将「${nextName}」的服务器地址更新为 ${verifiedProbe.endpointUrl}（原地址 ${liveExisting.endpointUrl} 已保留以便随时恢复）。`
+        )
+      }
+
+      return { ok: true, profileId: liveExisting.id }
+    },
+
+    cancelPendingEndpointMigration: () => {
+      set({ pendingEndpointMigration: null })
+    },
+
+    requestRevertProfileEndpoint: async (profileId) => {
+      const profile = get().profiles.find((p) => p.id === profileId)
+      if (!profile) {
+        return { ok: false, code: 'PROFILE_NOT_FOUND', error: '服务器配置不存在' }
+      }
+      const prevUrl = profile.previousEndpointUrl?.trim()
+      if (!prevUrl) {
+        return { ok: false, code: 'NO_PREVIOUS_ENDPOINT', error: '该服务器没有可恢复的历史地址。' }
+      }
+      const normalized = normalizeServerUrl(prevUrl)
+      if (!normalized.ok) {
+        return { ok: false, code: 'INVALID_URL', error: normalized.error }
+      }
+      if (canonicalEndpointKey(profile.endpointUrl) === canonicalEndpointKey(normalized.endpointUrl)) {
+        return { ok: true, requiresConfirmation: false, profileId: profile.id }
+      }
+
+      let probed: HubHealthProbeResult
+      try {
+        probed = await probeHubHealth(normalized.endpointUrl)
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError
+            ? err.friendlyMessage
+            : '原服务器地址当前不可达，已保留现行地址。'
+        return { ok: false, code: err instanceof HubClientError ? err.code : 'PROBE_FAILED', error: msg }
+      }
+      if (profile.hubId && probed.hubId !== profile.hubId) {
+        return {
+          ok: false,
+          code: 'DIFFERENT_HUB_ID',
+          error: `原地址当前返回了不同的 Hub ID（${probed.hubId}），为安全起见已拒绝回退。`
+        }
+      }
+
+      const isTlsDowngrade =
+        isHttpsEndpoint(profile.endpointUrl) && !isHttpsEndpoint(probed.endpointUrl)
+      const migration = buildPendingEndpointMigration({
+        mode: 'revert_tls_downgrade',
+        existing: profile,
+        candidateDisplayName: profile.previousDisplayName ?? profile.displayName,
+        candidateEndpointUrl: probed.endpointUrl,
+        probedCandidate: probed
+      })
+
+      if (isTlsDowngrade) {
+        set({ pendingEndpointMigration: migration })
+        return { ok: true, requiresConfirmation: true, profileId: profile.id }
+      }
+
+      set({ pendingEndpointMigration: migration })
+      const confirmed = await get().confirmPendingEndpointMigration({
+        targetEndpointUrl: probed.endpointUrl,
+        updateDisplayName: Boolean(profile.previousDisplayName)
+      })
+      if (!confirmed.ok) return confirmed
+      return { ok: true, requiresConfirmation: false, profileId: confirmed.profileId }
+    },
+
     deduplicateProfiles: () => {
       updateAndPersist((st) => {
         const deduped = deduplicateServerProfiles(st.profiles, st.activeProfileId)
@@ -2889,6 +4378,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           activeAccountId: wasActive
             ? (fallbackProfile?.accounts[0]?.accountId ?? null)
             : st.activeAccountId,
+          pendingEndpointMigration:
+            st.pendingEndpointMigration?.existingProfileId === profileId
+              ? null
+              : st.pendingEndpointMigration,
           ...(wasActive ? { wsStatus: 'disconnected' as const } : {})
         }
       })
@@ -2912,6 +4405,61 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
       try {
         const result = await probeHubHealth(profile.endpointUrl)
+        const liveProfile = get().profiles.find((p) => p.id === profileId)
+        if (!liveProfile) return { ok: false, error: '服务器配置不存在' }
+
+        // Guard 1: Existing paired profile's endpoint now returns a different Hub ID -> fail closed.
+        if (liveProfile.hubId && liveProfile.hubId !== result.hubId) {
+          const msg = `探测到 Hub ID 不一致（预期 ${liveProfile.hubId}，实测 ${result.hubId}），已拒绝自动覆盖配置以防会话错配。`
+          updateAndPersist((st) => ({
+            profiles: st.profiles.map((p) =>
+              p.id === profileId
+                ? { ...p, connectionState: 'error', lastError: msg, lastProbedAtMs: Date.now() }
+                : p
+            )
+          }))
+          return { ok: false, error: msg }
+        }
+
+        // Guard 2: Only for newly added unauthenticated candidates (`accounts.length === 0`):
+        // if another existing profile already has the same Hub ID with a DIFFERENT endpoint,
+        // surface an explicit migration prompt instead of silently dropping or overwriting main process!
+        // Already-paired multi-account profiles (`accounts.length > 0`) MUST continue updating their own probe metadata.
+        const sameHubOther =
+          liveProfile.accounts.length === 0
+            ? get().profiles.find(
+                (p) =>
+                  p.id !== profileId &&
+                  Boolean(p.hubId) &&
+                  p.hubId === result.hubId &&
+                  canonicalEndpointKey(p.endpointUrl) !== canonicalEndpointKey(result.endpointUrl)
+              )
+            : undefined
+        if (sameHubOther) {
+          const existingAuthoritativeOrigin = await resolveAuthoritativeExistingPublicOrigin(
+            sameHubOther
+          )
+          const migration = buildPendingEndpointMigration({
+            mode: 'same_hub_add_conflict',
+            existing: sameHubOther,
+            candidateDisplayName: liveProfile.displayName,
+            candidateEndpointUrl: result.endpointUrl,
+            probedCandidate: result,
+            existingCanonicalOverride: existingAuthoritativeOrigin
+          })
+          updateAndPersist((st) => ({
+            profiles: st.profiles.filter((p) => p.id !== profileId),
+            activeProfileId:
+              st.activeProfileId === profileId ? sameHubOther.id : st.activeProfileId,
+            pendingEndpointMigration: migration
+          }))
+          pushNotice(
+            'warning',
+            `检测到 ${result.endpointUrl} 与现有服务器「${sameHubOther.displayName}」（${sameHubOther.endpointUrl}）属于同一 Hub（${result.hubId}），请在上方确认是否更新现有服务器地址。`
+          )
+          return { ok: true }
+        }
+
         updateAndPersist((st) => {
           const updated = st.profiles.map((p) =>
             p.id === profileId
@@ -2936,6 +4484,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   clockOffsetMs: result.clockOffsetMs,
                   tlsEnabled: result.tlsEnabled,
                   userAuthEnabled: result.userAuthEnabled,
+                  ...(result.publicOrigin !== undefined
+                    ? { publicOrigin: result.publicOrigin }
+                    : {}),
                   connectionState: p.accounts.some((a) => a.authState === 'reauth_required')
                     ? ('reauth_required' as const)
                     : p.accounts.length > 0
@@ -2954,11 +4505,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             activeProfileId: deduped.activeProfileId
           }
         })
-        void syncDesktopProfileToMain({
-          hubId: result.hubId,
-          displayName: profile.displayName,
-          endpointUrl: result.endpointUrl
-        })
+        const surviving =
+          get().profiles.find((p) => p.id === profileId) ??
+          get().profiles.find((p) => p.hubId === result.hubId)
+        if (surviving) {
+          void syncDesktopProfileToMain({
+            hubId: result.hubId,
+            displayName: surviving.displayName,
+            endpointUrl: surviving.endpointUrl
+          })
+        }
         return { ok: true }
       } catch (err) {
         const msg =
@@ -3161,7 +4717,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
-    loginWithPassword: async (profileId, { username, password, deviceName }) => {
+    loginWithPassword: (profileId, input) => get().signIn(profileId, input),
+    signIn: async (profileId, input) => {
       const probe = await get().probeProfile(profileId)
       if (!probe.ok) {
         return { ok: false, error: probe.error }
@@ -3171,6 +4728,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         return { ok: false, error: '无法读取服务器 Hub 标识，请重试连接探测。' }
       }
 
+      const oauth = 'provider' in input ? input : null
+      if (oauth && (oauth.signal.aborted || !getDesktopServerProfilesBridge() ||
+          oauth.hubId !== profile.hubId || oauth.endpointUrl !== profile.endpointUrl)) {
+        return { ok: false, error: '服务器已变更或登录已取消。' }
+      }
       try {
         if (getDesktopServerProfilesBridge()) {
           const synced = await syncDesktopProfileToMain({
@@ -3188,18 +4750,24 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           profile.endpointUrl,
           profile.capabilities
         )
-        const issued = await loginWithHubUser(
-          profile.endpointUrl,
-          profile.clockOffsetMs,
-          {
-            username,
-            password,
-            deviceName,
-            platform: getDesktopServerProfilesBridge() ? 'linux' : 'web',
-            ...(useCookieTrack ? { refreshTransport: 'cookie' as const } : {})
-          },
-          profile.hubId
-        )
+        const issued = 'provider' in input
+          ? await loginWithDesktopOAuth(profile.hubId, input.provider, input.signal, input.invite)
+          : await loginWithHubUser(
+              profile.endpointUrl,
+              profile.clockOffsetMs,
+              {
+                username: input.username,
+                password: input.password,
+                deviceName: input.deviceName,
+                platform: getDesktopServerProfilesBridge() ? 'linux' : 'web',
+                ...(useCookieTrack ? { refreshTransport: 'cookie' as const } : {})
+              },
+              profile.hubId
+            )
+        if (oauth && (oauth.signal.aborted || !get().profiles.some(p =>
+          p.id === profileId && p.hubId === oauth.hubId && p.endpointUrl === oauth.endpointUrl))) {
+          return { ok: false, error: '服务器已变更或登录已取消。' }
+        }
         const isCookieSession =
           useCookieTrack && issued.cookieRefreshActive === true && Boolean(issued.csrfToken?.trim())
         if (useCookieTrack && !isCookieSession) {
@@ -3240,7 +4808,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               : issued.device.refreshExpiresAtMs,
           scopes: issued.device.scopes,
           pairedAtMs: Date.now(),
-          authMode: 'user_password',
+          authMode: oauth ? 'oauth' : 'user_password',
           user: normalizedUser
         }
 
@@ -3331,7 +4899,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             normalizedUser?.email ||
             normalizedUser?.displayName ||
             normalizedUser?.username ||
-            username.trim() ||
+            ('username' in input ? input.username.trim() : '') ||
             session.accountId
           pushNotice('info', '检测到临时密码或首次强制改密要求，请完成密码修改后再进入工作区。')
           return {
@@ -3366,6 +4934,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         }
         const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
         await get().connectActiveWs(activeConvId)
+        if (oauth && (get().getActiveScopeKey() !== scopeKey ||
+            get().getActiveSession()?.sessionId !== storedSession.sessionId)) {
+          return { ok: false, error: '登录会话已变更或被撤销，请重新验证。' }
+        }
         const displayUser = normalizedUser?.displayName || normalizedUser?.username || session.accountId
         pushNotice(
           'success',
@@ -3378,6 +4950,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           user: normalizedUser
         }
       } catch (err) {
+        if (oauth) throw err
         const msg =
           err instanceof HubClientError
             ? err.friendlyMessage
@@ -3607,10 +5180,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       updateAndPersist((st) => {
         const nextScoped = { ...st.scopedData }
         delete nextScoped[key]
+        const nextRefs = { ...st.resolvedReferencesByScope }
+        delete nextRefs[key]
+        const nextWindows = { ...st.contextWindowsByScope }
+        delete nextWindows[key]
         return {
           wsStatus: 'disconnected',
           wsLastRevokeReason: null,
           activeBotRunsByConversationId: {},
+          resolvedReferencesByScope: nextRefs,
+          contextWindowsByScope: nextWindows,
+          navigationReturnStack: st.navigationReturnStack.filter((e) => e.hubId !== hubId),
           scopedData: nextScoped,
           profiles: st.profiles.map((p) => {
             if (p.id !== profile.id) return p
@@ -3952,6 +5532,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           wsManualDisconnected: false,
           wsLastRevokeReason: reason,
           activeBotRunsByConversationId: {},
+          resolvedReferencesByScope: Object.fromEntries(
+            Object.entries(st.resolvedReferencesByScope).filter(([k]) => k !== key)
+          ),
+          contextWindowsByScope: Object.fromEntries(
+            Object.entries(st.contextWindowsByScope).filter(([k]) => k !== key)
+          ),
+          navigationReturnStack: st.navigationReturnStack.filter((e) => e.hubId !== hubId),
           scopedData: nextScoped,
           profiles: st.profiles.map((p) =>
             p.hubId !== hubId
@@ -3986,6 +5573,54 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return desktopVaultHydrationPromise
     },
 
+    workspaceAction: async action => {
+      const key = get().getActiveScopeKey()
+      await runAuthed(auth => manageWorkspace(auth, action))
+      if (key === get().getActiveScopeKey()) await get().syncActiveHub()
+    },
+
+    changeLocalGrant: async action => {
+      const bridge = globalThis.window?.botark?.executionNode
+      const scope = get().getActiveScopedData()
+      const key = get().getActiveScopeKey()
+      if (!scope || !key || nodeBusy) throw new Error('Node unavailable')
+      const { hubId, accountId } = scope
+      const workspaceId = 'workspaceId' in action ? action.workspaceId : undefined
+      const active = () => get().getActiveScopeKey() === key && get().wsStatus === 'connected' &&
+        get().getActiveProfile()?.connectionState === 'connected' && (!workspaceId ||
+          (get().getActiveScopedData()?.policy?.workspaceMode === 'shared_workspace' &&
+           get().getActiveScopedData()?.policy?.workspaceId === workspaceId))
+      nodeBusy = true
+      let refresh = action.kind !== 'reconcile'
+      try {
+        await runAuthed(async (auth, profile, session) => {
+          if (!active() || profile.hubId !== hubId || session.accountId !== accountId) throw new Error('Session changed')
+          if ('keys' in action) {
+            const keys = action.keys
+            if (!keys.length || keys.some(k => !scope.bots.some(b => b.routeKey === k && b.route.accountId === accountId &&
+                b.locality === 'desktop_local_node' && b.tenantId === session.tenantId))) throw new Error('Wrong owner')
+            if (action.kind === 'scope') {
+              for (const k of keys) await patchLocalBot(auth, k, {
+                visibilityScope: workspaceId ? 'shared_workspace' : 'owner_only', workspaceId
+              })
+            } else {
+              await revokeLocalBots(auth, keys)
+              if (bridge) await pruneLocalNode(bridge, hubId, accountId, k => keys.includes(k))
+              for (const k of keys) invalidateBot(hubId, accountId, k)
+            }
+            return
+          }
+          if (!bridge) throw new Error('No desktop')
+          const changed = await syncLocalNode(bridge, auth, hubId, accountId, session.deviceId, action.grants, active,
+            action.kind === 'publish' ? { publish: true, workspaceId } : { publish: false, directory: scope.bots })
+          if (changed) refresh = true
+        })
+      } finally {
+        if (refresh && get().getActiveScopeKey() === key) await get().syncActiveHub()
+        nodeBusy = false
+      }
+    },
+
     syncActiveHub: async () => {
       if (getDesktopServerProfilesBridge()) {
         await ensureDesktopVaultHydrated()
@@ -3997,10 +5632,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const hubId = profile.hubId
       const accountId = session.accountId
 
+      const epoch = ++directoryEpoch
       set({ syncing: true })
       try {
         const shouldFetchUserAuth =
-          Boolean(profile.userAuthEnabled) || session.authMode === 'user_password'
+          Boolean(profile.userAuthEnabled) || session.authMode === 'user_password' || session.authMode === 'oauth'
         const [
           previews,
           bots,
@@ -4011,7 +5647,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           connectors,
           authMe,
           authDevicesRes,
-          collabProbe
+          collabProbe, workspaceList
         ] = await runAuthed(async (auth) =>
           Promise.all([
             fetchConversationPreviews(auth),
@@ -4039,23 +5675,43 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   return { supported: false as const, runs: [] as FriendCollabRun[], threads: [] as FriendCollabThread[] }
                 }
                 return null
-              })
+              }),
+            listWorkspaces(auth).catch(() => undefined)
           ])
         )
 
+        if (epoch !== directoryEpoch || get().getActiveScopeKey() !== makeHubScopeKey(hubId, accountId)) return
         const currentScoped = get().scopedData[makeHubScopeKey(hubId, accountId)]
+        const visible = workspaceDirectory(bots, policy, hubId, accountId, session.tenantId)
+        const scopedNodes = nodes.filter(n => n.hubId === hubId && n.tenantId === session.tenantId).flatMap(n => {
+          if (n.accountId === accountId) return [n]
+          const allowed = (key: string) => visible.some(b => b.routeKey === key && b.executionNodeId === n.nodeId &&
+            b.route.accountId === n.accountId && b.visibilityScope === 'shared_workspace')
+          const exposedBotKeys = n.exposedBotKeys.filter(allowed)
+          const catalogBotKeys = (n.catalogBotKeys ?? []).filter(allowed)
+          return exposedBotKeys.length || catalogBotKeys.length ? [{ ...n, exposedBotKeys, catalogBotKeys }] : []
+        })
         const existingConvId = currentScoped?.activeConversationId
         const nextActiveConvId =
           existingConvId && previews.some((p) => p.conversationId === existingConvId)
             ? existingConvId
             : (previews[0]?.conversationId ?? null)
 
-        updateScopeData(hubId, accountId, (prev) =>
-          reprojectScopedDataFromDirectory({
+        const activeScopeKeyForSync = makeHubScopeKey(hubId, accountId)
+        updateScopeData(hubId, accountId, (prev) => {
+          const liveConvId = prev.activeConversationId
+          const resolvedActiveConvId =
+            liveConvId &&
+            (previews.some((p) => p.conversationId === liveConvId) ||
+              Boolean(get().contextWindowsByScope[activeScopeKeyForSync]?.[liveConvId]))
+              ? liveConvId
+              : nextActiveConvId
+          return reprojectScopedDataFromDirectory({
             ...prev,
             previews,
-            bots,
-            nodes,
+            bots: visible,
+            workspaceList,
+            nodes: scopedNodes,
             connectors,
             policy,
             workspaceContacts,
@@ -4076,10 +5732,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   authDeviceAuditCount: authDevicesRes.auditEntryCount
                 }
               : {}),
-            activeConversationId: nextActiveConvId,
+            activeConversationId: resolvedActiveConvId,
             lastSyncedAtMs: Date.now()
           })
-        )
+        })
 
         if (authMe?.user) {
           updateAndPersist((st) => ({
@@ -4097,29 +5753,38 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           }))
         }
 
-        if (nextActiveConvId) {
+        const effectiveActiveConvId =
+          get().scopedData[activeScopeKeyForSync]?.activeConversationId ?? nextActiveConvId
+        if (effectiveActiveConvId) {
           const snapshot = await runAuthed((auth) =>
-            fetchConversationSnapshot(auth, nextActiveConvId)
+            fetchConversationSnapshot(auth, effectiveActiveConvId)
+          )
+          const inContextWindow = Boolean(
+            get().contextWindowsByScope[activeScopeKeyForSync]?.[effectiveActiveConvId]
           )
           updateScopeData(hubId, accountId, (prev) => ({
             ...prev,
             conversationsById: {
               ...prev.conversationsById,
-              [nextActiveConvId]: snapshot.conversation
+              [effectiveActiveConvId]: snapshot.conversation
             },
-            messagesByConversationId: {
-              ...prev.messagesByConversationId,
-              [nextActiveConvId]: snapshot.messages
-            },
+            ...(inContextWindow
+              ? {}
+              : {
+                  messagesByConversationId: {
+                    ...prev.messagesByConversationId,
+                    [effectiveActiveConvId]: snapshot.messages
+                  }
+                }),
             cursorsByConversationId: {
               ...prev.cursorsByConversationId,
-              [nextActiveConvId]: snapshot.resumeCursor
+              [effectiveActiveConvId]: snapshot.resumeCursor
             },
             ...(snapshot.relayState
               ? {
                   relayStateByConversationId: {
                     ...(prev.relayStateByConversationId ?? {}),
-                    [nextActiveConvId]: snapshot.relayState
+                    [effectiveActiveConvId]: snapshot.relayState
                   }
                 }
               : {})
@@ -4215,6 +5880,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           onReady: (frame) => {
             wsReconnectAttempt = 0
             set({ wsStatus: 'connected', wsManualDisconnected: false })
+            if (get().getActiveScopeKey() === scopeKey) void get().syncActiveHub()
             updateAndPersist((st) => ({
               profiles: st.profiles.map((p) =>
                 p.id === profile.id && p.connectionState === 'offline'
@@ -4371,6 +6037,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (session.mustChangePassword || session.user?.mustChangePassword) return
       const hubId = profile.hubId
       const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+
+      set((st) => {
+        const existingWins = st.contextWindowsByScope[scopeKey]
+        if (!existingWins?.[conversationId]) return st
+        const nextWins = { ...existingWins }
+        delete nextWins[conversationId]
+        return {
+          contextWindowsByScope: {
+            ...st.contextWindowsByScope,
+            [scopeKey]: nextWins
+          }
+        }
+      })
 
       updateScopeData(hubId, accountId, (prev) => ({
         ...prev,
@@ -4483,6 +6163,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       try {
         const botParticipants = botRoutes.map((route) => {
           const found = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))
+          if (!found || (found.locality === 'desktop_local_node' && found.visibilityScope !== 'shared_workspace' &&
+              botRoutes.some(r => r.accountId !== session.accountId)) ||
+              !relayReady(found, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected')) {
+            throw new HubClientError(403, 'WORKSPACE_MISMATCH', '请检查工作区授权、独立会话能力及节点心跳')
+          }
           return {
             participantId: `${route.providerId}_${route.accountId}_${route.botId}`,
             kind: 'bot' as const,
@@ -4567,12 +6252,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       replyToMessageId,
       mentions,
       attachmentIds,
+      references,
       authorizedAttachmentIds
     }) => {
       const cleanText = text.trim()
       const cleanAttachmentIds = (attachmentIds ?? []).filter(
         (id) => typeof id === 'string' && id.trim().length > 0
       )
+      const cleanReferences = (references ?? []).slice(0, 5)
       const explicitAuthorizedAttachmentIds =
         authorizedAttachmentIds !== undefined
           ? authorizedAttachmentIds.filter(
@@ -4646,11 +6333,35 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         targetRoutes = groupBotParticipants.map((p) => p.route)
       }
 
+      const members = scoped.bots.filter(b => groupBotParticipants.some(p => buildBotRouteKey(p.route) === b.routeKey))
+      if (!compatibleMembers(members, session.accountId) || targetRoutes.some(route => {
+        const bot = scoped.bots.find(b => b.routeKey === buildBotRouteKey(route))
+        return bot?.locality === 'desktop_local_node' &&
+          (!relayReady(bot, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected') ||
+           (bot.visibilityScope === 'owner_only' && conv?.participants.some(p =>
+             (p.route?.accountId ?? p.accountId ?? session.accountId) !== session.accountId)))
+      })) {
+        const error = '请检查私有范围、节点心跳与桌面登录。仅目录可见的 Bot 请手工桥接。'
+        pushNotice('warning', error)
+        return { ok: false, error }
+      }
+      if (conv?.kind === 'group' && targetRoutes.some(r => !scoped.bots.some(b => b.routeKey === buildBotRouteKey(r)))) {
+        pushNotice('error', '目标已撤权或不属于当前工作区，请刷新群成员')
+        return { ok: false, error: '目标未授权' }
+      }
+      if (conv?.kind === 'group' && targetRoutes.some(r => {
+        const bot = scoped.bots.find(b => b.routeKey === buildBotRouteKey(r))
+        return bot?.availability?.closedPlatformCollabCapability?.targetSupport?.isolatedSessionMode === 'none'
+      })) {
+        const error = '目标没有独立会话，请改用官方 MCP 或手工桥接'
+        pushNotice('warning', error)
+        return { ok: false, error }
+      }
       const offlineLocalRoutes = targetRoutes.filter((route) => {
         const dirBot = scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(route))
-        if (!dirBot || dirBot.locality !== 'desktop_local_node') return false
-        const node = scoped.nodes.find((n) => n.nodeId === dirBot.executionNodeId)
-        return !node || node.status !== 'online'
+        if (!dirBot) return conv?.kind === 'dm' // Check legacy private targets without publishing them.
+        if (dirBot.locality !== 'desktop_local_node') return false
+        return !relayReady(dirBot, scoped.nodes, get().wsStatus === 'connected' && profile.connectionState === 'connected')
       })
 
       if (offlineLocalRoutes.length > 0 && offlineLocalRoutes.length === targetRoutes.length) {
@@ -4659,7 +6370,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           await runAuthed((auth) =>
             dispatchToHubBots(auth, conversationId, {
               targetRoutes: offlineLocalRoutes,
-              text: cleanText,
               failOnAllOffline: true
             })
           )
@@ -4695,6 +6405,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             })
             return { ok: true, queued: true }
           }
+          return { ok: false, error: err instanceof HubClientError ? err.friendlyMessage : '无法确认目标授权' }
+        }
+        if (conv?.kind === 'dm' && !scoped.bots.some(b => b.routeKey === buildBotRouteKey(offlineLocalRoutes[0]!))) {
+          return { ok: false, error: '目标已不在授权目录中' }
         }
       }
 
@@ -4704,11 +6418,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           postHubMessage(auth, conversationId, {
             text: cleanText,
             replyToMessageId,
-            mentions,
+            mentions: conv?.kind === 'group' || members.some(b => b.locality === 'desktop_local_node') ? targetRoutes : mentions,
             ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
+            ...(cleanReferences.length > 0 ? { references: cleanReferences } : {}),
             idempotencyKey: idem
           })
         )
+        for (const receipt of posted.routingReceipts ?? []) {
+          if (receipt.locality === 'desktop_local_node') pushNotice(receipt.relayState ? 'success' : 'warning',
+            receipt.routeKey + ' · ' + (receipt.relayState ?? receipt.deliveryStatus))
+        }
         const previewSnippet =
           posted.data.text.trim() ||
           (posted.data.attachments && posted.data.attachments.length > 0
@@ -4745,12 +6464,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           (c) => !c.revoked && c.hasCredential !== false
         )
         const findConnectorForRoute = (route: BotRouteTuple): HubCloudConnectorView | undefined =>
+          scoped.bots.some(b => b.routeKey === buildBotRouteKey(route) && b.locality === 'cloud_bot') && route.hubId === hubId ?
           enrolledConnectors.find(
             (c) =>
               c.providerId === route.providerId &&
               c.accountId === route.accountId &&
               c.botId === route.botId
-          )
+          ) : undefined
         const resolveBotDisplayName = (route: BotRouteTuple, connector: HubCloudConnectorView): string =>
           conv?.participants.find((p) => p.route && buildBotRouteKey(p.route) === buildBotRouteKey(route))
             ?.displayName ??
@@ -4959,6 +6679,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 if (nextWaveRoutes.length === 0) break
                 const relayPrompt = nextPrompts.join('\n\n')
                 turnsUsed += nextWaveRoutes.length
+                for (const route of nextWaveRoutes) {
+                  const key = buildBotRouteKey(route)
+                  if (!get().getActiveScopedData()?.bots.some(b => b.routeKey === key && b.locality === 'desktop_local_node')) continue
+                  const sourceMessageId = relayContextByTarget[key]?.parentMessageId
+                  if (!sourceMessageId) continue
+                  await runAuthed(auth => dispatchToHubBots(auth, conversationId, { targetRoutes: [route], sourceMessageId }))
+                    .catch(() => pushNotice('warning', '本地接力失败，请检查授权与节点状态'))
+                }
                 const nextWaveRes = await executeTargetWave(
                   nextWaveRoutes,
                   relayPrompt,
@@ -5060,6 +6788,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               text: item.text,
               replyToMessageId: item.replyToMessageId,
               mentions: item.mentions,
+              ...(item.references && item.references.length > 0
+                ? { references: item.references }
+                : {}),
               idempotencyKey: item.idempotencyKey
             })
           )
@@ -5128,6 +6859,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             )
           }
         }))
+        get().invalidateResolvedReferencesForMessage(conversationId, messageId)
         pushNotice('info', '消息已撤回并执行服务端物理擦除。')
         return true
       } catch (err) {
@@ -5221,11 +6953,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const res = await runAuthed((auth) =>
           updateWorkspaceMembership(auth, {
             workspaceMode: mode,
-            workspaceId: mode === 'shared_workspace' ? (workspaceId ?? 'ws-boardroom-alpha') : null
+            workspaceId: mode === 'shared_workspace' ? workspaceId : null
           })
         )
+        directoryEpoch++
         updateScopeData(hubId, accountId, (prev) => ({
           ...prev,
+          nodes: prev.nodes.filter(n => n.accountId === accountId),
+          bots: prev.bots.filter(b => b.route.accountId === accountId).map(b => {
+            if (b.locality !== 'desktop_local_node' ||
+                (mode === 'shared_workspace' && prev.policy?.workspaceId === res.policy.workspaceId)) return b
+            return { ...b, visibilityScope: 'owner_only' as const, workspaceId: undefined, collaborationMode: mode }
+          }),
           policy: res.policy,
           lastCollaborationImpact: res.impact
         }))
@@ -5234,7 +6973,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           mode === 'isolated_account' ? 'warning' : 'success',
           mode === 'isolated_account'
             ? `已切换为「隔离账号」：撤权跨账号群聊 ${res.impact.revokedGroupConversationIds.length}、委派 ${res.impact.revokedDelegationIds.length}、联系人授权 ${res.impact.revokedGrantIds.length}，原私聊零迁移。`
-            : `已切换为「共享协作空间」（${res.policy.workspaceId ?? 'ws-boardroom-alpha'}），同空间授权账号 Bot 已按四元组可见。`
+            : `已切换为「共享协作空间」（${res.policy.workspaceId ?? ''}），同空间授权账号 Bot 已按四元组可见。`
         )
         return { ok: true, impact: res.impact }
       } catch (err) {

@@ -11,6 +11,7 @@ export interface UnifiedSurfaceState {
   /** On-demand modal drawer for low-frequency Server/Security or Bot Directory ops (never stacked in right aside). */
   readonly hubOpsDrawer: HubOpsDrawerTab
   /** On-demand New Hub DM/Group modal triggered from the unified sidebar. */
+  readonly initialMemberKey?: string
   readonly newHubConversationOpen: boolean
   /** On-demand Context Inspector drawer triggered from ChatHeader or LunaChatPane. */
   readonly contextInspectorOpen: boolean
@@ -19,7 +20,7 @@ export interface UnifiedSurfaceState {
   readonly setSidebarQuery: (query: string) => void
   readonly openHubOpsDrawer: (tab: Exclude<HubOpsDrawerTab, null>) => void
   readonly closeHubOpsDrawer: () => void
-  readonly setNewHubConversationOpen: (open: boolean) => void
+  readonly setNewHubConversationOpen: (open: boolean, initialMemberKey?: string) => void
   readonly setContextInspectorOpen: (open: boolean) => void
   readonly toggleContextInspector: () => void
 }
@@ -35,7 +36,7 @@ export const useUnifiedSurfaceStore = create<UnifiedSurfaceState>((set) => ({
   setSidebarQuery: (sidebarQuery) => set({ sidebarQuery }),
   openHubOpsDrawer: (hubOpsDrawer) => set({ hubOpsDrawer }),
   closeHubOpsDrawer: () => set({ hubOpsDrawer: null }),
-  setNewHubConversationOpen: (newHubConversationOpen) => set({ newHubConversationOpen }),
+  setNewHubConversationOpen: (newHubConversationOpen, initialMemberKey) => set({ newHubConversationOpen, initialMemberKey, ...(newHubConversationOpen ? { hubOpsDrawer: null } : {}) }),
   setContextInspectorOpen: (contextInspectorOpen) => set({ contextInspectorOpen }),
   toggleContextInspector: () => set((s) => ({ contextInspectorOpen: !s.contextInspectorOpen }))
 }))

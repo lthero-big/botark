@@ -285,7 +285,7 @@ function seedCookieProfile(
     csrfToken?: string
     accessExpiresAtMs?: number
     refreshExpiresAtMs?: number
-    authMode?: 'user_password' | 'pairing_token'
+    authMode?: 'user_password' | 'pairing_token' | 'oauth'
     userAuthEnabled?: boolean
   } = {}
 ): HubServerProfile {
@@ -904,6 +904,8 @@ describe('RHEA-710 Stage 2: Web HttpOnly Cookie dual-track client & negative vec
         refreshTransport: 'cookie',
         accessToken: '',
         refreshToken: '',
+        authMode: 'oauth',
+        userAuthEnabled: false,
         csrfToken: 'csrf1.cold.reload.sig',
         accessExpiresAtMs: Date.now() + 10 * 60_000
       })
@@ -931,6 +933,7 @@ describe('RHEA-710 Stage 2: Web HttpOnly Cookie dual-track client & negative vec
       })
 
       await useHubConnectionStore.getState().syncActiveHub()
+      expect(calls.some(c => c.url.endsWith('/auth/me'))).toBe(true)
       const refreshCall = calls.find((c) => c.url.endsWith('/auth/refresh'))!
       expect(refreshCall).toBeDefined()
       expect(refreshCall.credentials).toBe('same-origin')

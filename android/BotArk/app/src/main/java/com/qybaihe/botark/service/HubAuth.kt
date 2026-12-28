@@ -187,7 +187,8 @@ internal data class HubDiscoveryResult(
     val compatible: Boolean,
     val build: HubBuild,
     val methods: HubAuthMethods,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val publicOrigin: String? = null
 )
 
 @Serializable
@@ -227,11 +228,36 @@ internal data class PendingOAuthState(
     fun isExpired(nowMs: Long): Boolean = nowMs - createdAtMs !in 0L..PENDING_OAUTH_TTL_MS
 }
 
+internal sealed class PendingOAuthConsumeResult {
+    data class Matched(val state: PendingOAuthState) : PendingOAuthConsumeResult()
+    data object MissingOrExpired : PendingOAuthConsumeResult()
+    data object StateMismatch : PendingOAuthConsumeResult()
+}
+
 internal interface PendingOAuthStore {
     fun save(state: PendingOAuthState)
     fun load(): PendingOAuthState?
     fun consume(): PendingOAuthState?
     fun clear()
+
+    fun consumeIfMatches(expectedAppState: String, nowMs: Long): PendingOAuthConsumeResult = synchronized(this) {
+        val pending = load() ?: return@synchronized PendingOAuthConsumeResult.MissingOrExpired
+        if (pending.isExpired(nowMs)) {
+            clear()
+            return@synchronized PendingOAuthConsumeResult.MissingOrExpired
+        }
+        if (expectedAppState.isBlank() || !HubOAuthPkce.constantTimeEquals(pending.appState, expectedAppState)) {
+            return@synchronized PendingOAuthConsumeResult.StateMismatch
+        }
+        val consumed = consume() ?: return@synchronized PendingOAuthConsumeResult.MissingOrExpired
+        if (consumed.isExpired(nowMs)) {
+            return@synchronized PendingOAuthConsumeResult.MissingOrExpired
+        }
+        if (!HubOAuthPkce.constantTimeEquals(consumed.appState, expectedAppState)) {
+            return@synchronized PendingOAuthConsumeResult.StateMismatch
+        }
+        PendingOAuthConsumeResult.Matched(consumed)
+    }
 }
 
 internal data class OAuthCallbackPayload(
@@ -595,7 +621,8 @@ internal object HubAuthCoordinator {
             compatible = compatible,
             build = build,
             methods = methods,
-            latencyMs = (now() - start).coerceAtLeast(0L)
+            latencyMs = (now() - start).coerceAtLeast(0L),
+            publicOrigin = if (compatible) trustedOrigin(hello.string("publicOrigin")) else null
         )
     }
 
@@ -636,7 +663,7 @@ internal object HubAuthCoordinator {
         val discovery = discover(rawEndpointUrl, version, port, now, allowLoopback)
         check(discovery.compatible) { "服务器身份或协议版本不兼容，需升级（最低 ${discovery.minClientVersion.ifBlank { "未知" }}）" }
         val probe = probeProfile(discovery.endpointUrl)
-        val serverNow = now() + discovery.clockOffsetMs
+        val requestServerNow = now() + discovery.clockOffsetMs
         val response = port.requestAt(probe, "auth/login", null, buildJsonObject {
             put("username", trimmedId)
             if ('@' in trimmedId) put("email", trimmedId.lowercase())
@@ -649,13 +676,14 @@ internal object HubAuthCoordinator {
                 add("device:manage")
                 if (attachments) add("attachment:read")
             }
-        }, null, serverNow)
+        }, null, requestServerNow)
+        val responseServerNow = now() + discovery.clockOffsetMs
         return bindAuthSessionResponse(
             discovery = discovery,
             response = response,
             displayNameHint = displayNameHint,
             workspace = workspace,
-            serverNowMs = serverNow,
+            serverNowMs = responseServerNow,
             bindClient = bindClient
         )
     }
@@ -684,21 +712,22 @@ internal object HubAuthCoordinator {
         val discovery = discover(rawEndpointUrl, version, port, now, allowLoopback)
         check(discovery.compatible) { "服务器身份或协议版本不兼容，需升级（最低 ${discovery.minClientVersion.ifBlank { "未知" }}）" }
         val probe = probeProfile(discovery.endpointUrl)
-        val serverNow = now() + discovery.clockOffsetMs
+        val requestServerNow = now() + discovery.clockOffsetMs
         val regResponse = port.requestAt(probe, "auth/register", null, buildJsonObject {
             put("inviteToken", trimmedInvite)
             put("email", trimmedEmail)
             put("password", password)
             displayName.trim().takeIf { it.isNotEmpty() }?.let { put("displayName", it) }
             username?.trim()?.takeIf { it.isNotEmpty() }?.let { put("username", it) }
-        }, null, serverNow)
+        }, null, requestServerNow)
         if ("device" in regResponse && "accessToken" in regResponse) {
+            val responseServerNow = now() + discovery.clockOffsetMs
             return bindAuthSessionResponse(
                 discovery = discovery,
                 response = regResponse,
                 displayNameHint = displayName,
                 workspace = workspace,
-                serverNowMs = serverNow,
+                serverNowMs = responseServerNow,
                 bindClient = bindClient
             )
         }
@@ -777,15 +806,28 @@ internal object HubAuthCoordinator {
     ): HubClient {
         val payload = OAuthCallbackPayload.parse(rawUri)
             ?: throw HubAuthRejected(400, HubAuthErrorCode.OAUTH_STATE_INVALID, "OAUTH_STATE_INVALID", "无效的 OAuth 回调地址")
-        val pending = store.consume()
+        val checkNow = now()
         if (payload.rejectedForUnsafeTokenInUrl) {
+            // Only consume pending state when the unsafe callback carries our matching appState;
+            // forged unsafe-token Intents with wrong/missing state must not abort an in-flight login.
+            payload.appState?.takeIf { it.isNotBlank() }?.let { store.consumeIfMatches(it, checkNow) }
             throw HubAuthRejected(400, HubAuthErrorCode.OAUTH_UNSAFE_CALLBACK, "OAUTH_UNSAFE_CALLBACK", payload.errorDescription)
         }
-        if (pending == null || pending.isExpired(now())) {
-            throw HubAuthRejected(401, HubAuthErrorCode.OAUTH_STATE_INVALID, "OAUTH_STATE_INVALID", "OAuth 登录状态已过期或不存在，请重新发起")
-        }
-        if (payload.appState.isNullOrBlank() || !HubOAuthPkce.constantTimeEquals(pending.appState, payload.appState)) {
+        val incomingState = payload.appState
+        if (incomingState.isNullOrBlank()) {
+            val existing = store.load()
+            if (existing == null || existing.isExpired(checkNow)) {
+                if (existing != null) store.clear()
+                throw HubAuthRejected(401, HubAuthErrorCode.OAUTH_STATE_INVALID, "OAUTH_STATE_INVALID", "OAuth 登录状态已过期或不存在，请重新发起")
+            }
             throw HubAuthRejected(401, HubAuthErrorCode.OAUTH_STATE_INVALID, "OAUTH_STATE_INVALID", "OAuth state 校验失败，已拦截回调")
+        }
+        val pending = when (val consumed = store.consumeIfMatches(incomingState, checkNow)) {
+            is PendingOAuthConsumeResult.Matched -> consumed.state
+            PendingOAuthConsumeResult.MissingOrExpired ->
+                throw HubAuthRejected(401, HubAuthErrorCode.OAUTH_STATE_INVALID, "OAUTH_STATE_INVALID", "OAuth 登录状态已过期或不存在，请重新发起")
+            PendingOAuthConsumeResult.StateMismatch ->
+                throw HubAuthRejected(401, HubAuthErrorCode.OAUTH_STATE_INVALID, "OAUTH_STATE_INVALID", "OAuth state 校验失败，已拦截回调")
         }
         if (!payload.errorCode.isNullOrBlank()) {
             val mapped = canonicalizeAuthErrorCode(payload.errorCode, 403)
@@ -799,7 +841,7 @@ internal object HubAuthCoordinator {
             "服务器身份不匹配或版本不兼容"
         }
         val probe = probeProfile(discovery.endpointUrl)
-        val serverNow = now() + discovery.clockOffsetMs
+        val requestServerNow = now() + discovery.clockOffsetMs
         val response = port.requestAt(probe, "auth/oauth/exchange", null, buildJsonObject {
             put("exchangeCode", exchangeCode)
             put("appCodeVerifier", pending.appCodeVerifier)
@@ -812,13 +854,14 @@ internal object HubAuthCoordinator {
                 add("device:manage")
                 if (pending.requestAttachments) add("attachment:read")
             }
-        }, null, serverNow)
+        }, null, requestServerNow)
+        val responseServerNow = now() + discovery.clockOffsetMs
         return bindAuthSessionResponse(
             discovery = discovery,
             response = response,
             displayNameHint = pending.displayNameHint,
             workspace = pending.workspace,
-            serverNowMs = serverNow,
+            serverNowMs = responseServerNow,
             bindClient = bindClient
         )
     }
@@ -852,7 +895,8 @@ internal object HubAuthCoordinator {
             profile = profile,
             grant = grant,
             user = user,
-            mustChangePassword = mustChangePassword
+            mustChangePassword = mustChangePassword,
+            publicOrigin = discovery.publicOrigin
         )
         return bindClient(profile, state)
     }

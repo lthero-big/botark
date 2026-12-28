@@ -712,7 +712,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
         mobileSync.pushEvent({
           type: 'status',
           accountId: event.accountId,
-          status: event.status,
+          status: event.status === 'connecting' ? 'offline' : event.status,
           detail: event.detail
         })
         break

@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { ArrowLeft, CheckCircle2, Eye, EyeOff, ShieldCheck, Ticket } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
+import { getDesktopServerProfilesBridge } from '@/services/desktopHubVaultBridge'
 import {
   buildOAuthStartUrl,
   defaultHubAdminClient,
@@ -24,13 +25,25 @@ export interface InviteActivationViewProps {
   readonly defaultDeviceName?: string
   readonly client?: Pick<HubAdminApiClient, 'previewInvite' | 'activateInvite'>
   readonly onActivated?: (result: HubLoginCredentialsResult) => void
-  readonly onOAuthActivate?: (provider: HubOAuthProvider, startUrl: string) => void
+  readonly onOAuthActivate?: (provider: HubOAuthProvider, invite: string) => void | Promise<void>
   readonly onBackToLogin?: () => void
   readonly className?: string
 }
 
 const MIN_PASSWORD_LENGTH = 10
 const MAX_PASSWORD_LENGTH = 128
+
+function isElectronDesktopBridge(): boolean {
+  if (typeof window === 'undefined') return false
+  if (getDesktopServerProfilesBridge()) return true
+  const w = window as unknown as {
+    electron?: unknown
+    api?: { serverProfiles?: unknown }
+    desktopHubOAuth?: unknown
+    botark?: unknown
+  }
+  return Boolean(w.electron || w.api?.serverProfiles || w.desktopHubOAuth || w.botark)
+}
 
 function formatExpirySummary(expiresAtMs: number): string {
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) return '有限期有效'
@@ -157,13 +170,26 @@ export function InviteActivationView({
     }
   }
 
-  const handleOAuthClick = (provider: HubOAuthProvider) => {
+  const desktopOAuthUnsupported = isElectronDesktopBridge() && !onOAuthActivate
+
+  const handleOAuthClick = async (provider: HubOAuthProvider) => {
+    if (onOAuthActivate) {
+      setBusy(true)
+      setFormError(null)
+      try {
+        await onOAuthActivate(provider, token)
+      } catch (caught) {
+        setFormError(extractAuthErrorFromUnknown(caught))
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
     const startUrl = buildOAuthStartUrl(endpointUrl, provider, {
       mode: 'invite',
       inviteToken: token
     })
-    if (onOAuthActivate) {
-      onOAuthActivate(provider, startUrl)
+    if (isElectronDesktopBridge()) {
       return
     }
     if (typeof window !== 'undefined' && window.location) {
@@ -395,8 +421,20 @@ export function InviteActivationView({
                   </form>
                 )}
 
-                {/* OAuth Activation: STRICTLY rendered only when backend enables OAuth */}
-                {preview.oauthProviders.length > 0 && (
+                {/* OAuth Activation: STRICTLY rendered only when backend enables OAuth.
+                    In Electron desktop mode without a main-process onOAuthActivate handler,
+                    fail closed (hide buttons, block window.location.assign, guide to email+password). */}
+                {preview.oauthProviders.length > 0 && desktopOAuthUnsupported && (
+                  <div
+                    data-testid="invite-desktop-oauth-unsupported"
+                    role="note"
+                    className="rounded-xl border border-line bg-canvas px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-secondary"
+                  >
+                    当前桌面端暂不支持通过外部网页跳转绑定外部账号，请使用上方邮箱与密码完成邀请激活。
+                  </div>
+                )}
+
+                {preview.oauthProviders.length > 0 && !desktopOAuthUnsupported && (
                   <div
                     data-testid="invite-oauth-section"
                     role="group"

@@ -641,11 +641,16 @@ export class DesktopServerProfileStore {
   }
 
   async clearSession(
-    ref: DesktopServerNamespaceRef
+    ref: DesktopServerNamespaceRef,
+    expectedSessionId?: string
   ): Promise<{ ok: true; namespaceKey: HubAccountNamespaceKey }> {
     return this.withLock(async () => {
       const namespaceKey = makeHubAccountNamespace(ref.hubId, ref.accountId)
       const store = this.readCredentialStore()
+      if (expectedSessionId !== undefined &&
+          (await this.readSessionSecretForMain(ref))?.sessionId !== expectedSessionId) {
+        return { ok: true as const, namespaceKey }
+      }
       if (Object.hasOwn(store, namespaceKey)) {
         delete store[namespaceKey]
         await this.writeCredentialStore(store)

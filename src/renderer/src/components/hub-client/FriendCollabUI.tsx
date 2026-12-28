@@ -1,3 +1,4 @@
+import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   Activity,
@@ -791,6 +792,8 @@ export function CollabHistoryDrawer({
     return convThreads.filter((t) => t.status === filterTab)
   }, [convThreads, filterTab])
 
+  const [targetQuery, setTargetQuery] = useState('')
+  const connected = useHubConnectionStore(s => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected')
   const availableBots = useMemo(() => scoped?.bots ?? [], [scoped?.bots])
   const activeTopic = scoped?.activeTopicByConversationId?.[sourceConversationId] ?? null
 
@@ -834,13 +837,13 @@ export function CollabHistoryDrawer({
       setCallerRouteKey(defaultCallerKey)
     }
     const effectiveCaller = callerRouteKey || defaultCallerKey
-    if (!targetRouteKey || targetRouteKey === effectiveCaller) {
+    if (!targetQuery && (!targetRouteKey || targetRouteKey === effectiveCaller)) {
       const firstOther = availableBots.find(
         (b) => buildBotRouteKey(b.route) !== effectiveCaller
       )
       setTargetRouteKey(firstOther ? buildBotRouteKey(firstOther.route) : '')
     }
-  }, [newTopicOpen, defaultCallerRoute, availableBots, callerRouteKey, targetRouteKey])
+  }, [newTopicOpen, defaultCallerRoute, availableBots, callerRouteKey, targetRouteKey, targetQuery])
 
   const loadDetail = useCallback(
     async (threadId: string) => {
@@ -913,8 +916,9 @@ export function CollabHistoryDrawer({
     setCreateTopicError(null)
     const callerBot = availableBots.find((b) => buildBotRouteKey(b.route) === callerRouteKey)
     const targetBot = availableBots.find((b) => buildBotRouteKey(b.route) === targetRouteKey)
-    const callerRoute = callerBot?.route ?? defaultCallerRoute
-    if (!callerRoute || !targetBot) {
+    const callerRoute = callerBot?.route
+    if (!callerRoute || !targetBot || !targetBot.acceptsDelegation ||
+        !relayReady(targetBot, scoped?.nodes ?? [], connected)) {
       setCreateTopicError('请选择发起方 Bot 与目标好友 Bot')
       return
     }
@@ -1011,6 +1015,9 @@ export function CollabHistoryDrawer({
             <p className="text-[12px] font-medium text-ink">
               开启独立协作主题（与旧主题上下文严格隔离）
             </p>
+            <input aria-label="搜索目标好友" placeholder="名称、账号、路由、能力" value={targetQuery}
+              onChange={e => { setTargetQuery(e.target.value); setTargetRouteKey('') }}
+              className="w-full rounded-lg border border-line bg-main p-2 text-xs" />
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <label className="space-y-1">
                 <span className="block text-[11px] text-ink-muted">发起方 Bot</span>
@@ -1024,7 +1031,7 @@ export function CollabHistoryDrawer({
                     const rk = buildBotRouteKey(b.route)
                     return (
                       <option key={rk} value={rk}>
-                        {b.displayName} ({b.accountAlias})
+                        {b.displayName} · {directoryLabel(b, scoped?.nodes ?? [], connected)}
                       </option>
                     )
                   })}
@@ -1038,13 +1045,15 @@ export function CollabHistoryDrawer({
                   onChange={(e) => setTargetRouteKey(e.target.value)}
                   className="h-9 w-full rounded-xl border border-line bg-main px-2.5 text-[12px] text-ink"
                 >
+                  <option value="">选择授权目标</option>
                   {availableBots
+                    .filter(b => (b.displayName + directoryLabel(b, scoped?.nodes ?? [], connected)).toLowerCase().includes(targetQuery.toLowerCase()))
                     .filter((b) => buildBotRouteKey(b.route) !== callerRouteKey)
                     .map((b) => {
                       const rk = buildBotRouteKey(b.route)
                       return (
-                        <option key={rk} value={rk}>
-                          {b.displayName} ({b.accountAlias})
+                        <option key={rk} value={rk} disabled={!b.acceptsDelegation || !relayReady(b, scoped?.nodes ?? [], connected)}>
+                          {b.displayName} · {directoryLabel(b, scoped?.nodes ?? [], connected)}
                         </option>
                       )
                     })}

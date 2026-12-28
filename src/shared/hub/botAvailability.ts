@@ -16,6 +16,7 @@ import type {
   HubBotDirectoryItem,
   HubExecutionNodeStatus
 } from './types.ts'
+import type { ProviderGatewayState } from './localAccountStatus.ts'
 
 export type BotPlatformTier = 'T1' | 'T2' | 'T3' | 'T4'
 
@@ -74,6 +75,13 @@ export interface BotAvailabilityInput {
   readonly locality?: EffectiveExecutionLocality | BotExecutionLocality
   /** Real provider account / cloud connector auth state (never fabricated). */
   readonly providerAuthState: ProviderAuthState
+  /**
+   * Optional live provider gateway / transport readiness (RHEA-743).
+   * When provided and NOT `'ready'`, the bot MUST NOT resolve to green `cloud_ready`
+   * or `local_online` even if `providerAuthState === 'authenticated'` and the desktop node is online.
+   */
+  readonly gatewayState?: ProviderGatewayState
+  readonly gatewayDetail?: string
   /** T2 platforms (e.g. Grok / Dot / Codex) default to `false` until official OAuth is verified. */
   readonly officialOAuthVerified?: boolean
   /** Execution node health status (only relevant when `effectiveLocality === 'desktop_local_node'`). */
@@ -92,6 +100,8 @@ export interface BotAvailabilityInput {
 }
 
 export interface BotAvailabilityResolution {
+  readonly connectorState?: HubBotDirectoryItem['connectorState']
+  readonly executionCapability?: HubBotDirectoryItem['executionCapability']
   readonly closedPlatformCollabCapability?: ClosedPlatformCollabCapability
   readonly state: BotAvailabilityState
   readonly providerId: string
@@ -299,6 +309,74 @@ export function resolveBotAvailability(input: BotAvailabilityInput): BotAvailabi
     }
   }
 
+  // Axis 3.5: Live provider gateway readiness (RHEA-743).
+  // Even when authenticated and local desktop node is online, a connecting/reconnecting
+  // or errored provider gateway MUST NEVER report green `cloud_ready` or `local_online`.
+  if (input.gatewayState === 'connecting' || input.gatewayState === 'reconnecting') {
+    const isReconnecting = input.gatewayState === 'reconnecting'
+    return {
+      ...base,
+      state: 'waiting_local_node',
+      dotTone: 'attention',
+      isAvailable: false,
+      isHealthyNormal: false,
+      label: isReconnecting ? '网关重连中' : '等待网关连接',
+      compactLabel: isReconnecting ? '重连中' : '连接中',
+      detail:
+        input.gatewayDetail ||
+        input.errorMessage ||
+        (isReconnecting
+          ? '正在重新连接平台网关，连接确认前暂不标记为可用。'
+          : '正在等待平台网关就绪，连接确认后将自动切换为可用。'),
+      errorCode:
+        input.errorCode ||
+        (isReconnecting ? 'PROVIDER_GATEWAY_RECONNECTING' : 'PROVIDER_GATEWAY_CONNECTING'),
+      recoveryAction: 'retry',
+      recoveryLabel: '重新连接',
+      recoveryHint: '请等待网关握手完成，如长时间停留可检查代理或网络后点击重试。'
+    }
+  }
+
+  if (input.gatewayState === 'error') {
+    return {
+      ...base,
+      state: 'degraded_error',
+      dotTone: 'error',
+      isAvailable: false,
+      isHealthyNormal: false,
+      label: '网关异常',
+      compactLabel: '连接异常',
+      detail:
+        input.gatewayDetail ||
+        input.errorMessage ||
+        '平台网关连接失败或超时，请检查代理与网络状态后重试。',
+      errorCode: input.errorCode || 'PROVIDER_GATEWAY_ERROR',
+      recoveryAction: 'retry',
+      recoveryLabel: '诊断并重试',
+      recoveryHint: '检查本机网络、代理配置与平台会话状态后重新连接。'
+    }
+  }
+
+  if (input.gatewayState === 'offline' || input.gatewayState === 'awaiting_auth') {
+    return {
+      ...base,
+      state: 'unconnected',
+      dotTone: 'offline',
+      isAvailable: false,
+      isHealthyNormal: false,
+      label: input.gatewayState === 'awaiting_auth' ? '需重新登录' : '离线',
+      compactLabel: input.gatewayState === 'awaiting_auth' ? '待登录' : '离线',
+      detail:
+        input.gatewayDetail ||
+        input.errorMessage ||
+        '平台会话当前未连接，请重新登录或手动重连。',
+      errorCode: input.errorCode,
+      recoveryAction: 'configure',
+      recoveryLabel: isCloudExecution ? '配置连接器' : '去桌面端登录',
+      recoveryHint: '完成平台登录后将重新建立网关连接。'
+    }
+  }
+
   // Axis 4: Authenticated — branch strictly on effective execution locality
   if (isCloudExecution) {
     // Orthogonal guarantee: T1/T3 cloud connectors stay `cloud_ready` EVEN IF local desktop node is offline!
@@ -441,7 +519,7 @@ export function resolveHubBotAvailability(input: {
     providerAuthState = 'authenticated'
   }
 
-  return resolveBotAvailability({
+  const resolved = resolveBotAvailability({
     providerId: bot.providerId,
     tier,
     locality: bot.locality,
@@ -457,6 +535,30 @@ export function resolveHubBotAvailability(input: {
     errorCode,
     errorMessage
   })
+  if (bot.locality !== 'desktop_local_node' || !bot.executionCapability) return resolved
+  if (localRelayReady(bot, nodes, nowMs)) return { ...resolved, connectorState: bot.connectorState, executionCapability: bot.executionCapability }
+  const manual = bot.providerId !== 'gemini-web' || bot.executionCapability !== 'remote_isolated_relay'
+  const label = manual ? '仅目录可见 · 手工桥接' : bot.connectorState !== 'ready' ? '请在桌面重新登录' : '等待本地节点'
+  return { ...resolved, connectorState: bot.connectorState, executionCapability: bot.executionCapability,
+    isAvailable: false, isHealthyNormal: false, dotTone: 'offline', state: 'waiting_local_node',
+    label, compactLabel: label, detail: label, recoveryAction: 'none', recoveryLabel: undefined }
+}
+
+export function directoryNode(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[]) {
+  return nodes.find(n => n.nodeId === bot.executionNodeId && n.accountId === bot.route.accountId &&
+    n.tenantId === bot.tenantId && n.hubId === bot.route.hubId)
+}
+
+export function freshNode(node?: HubExecutionNodeStatus, now = Date.now()) {
+  return node?.status === 'online' && now - node.lastHeartbeatAtMs <= DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS &&
+    node.lastHeartbeatAtMs - now <= MAX_FUTURE_HEARTBEAT_SKEW_MS
+}
+
+export function localRelayReady(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], now = Date.now()) {
+  const node = directoryNode(bot, nodes)
+  return bot.enabled && bot.providerId === 'gemini-web' && bot.executionCapability === 'remote_isolated_relay' &&
+    bot.connectorState === 'ready' && bot.availability?.isAvailable === true &&
+    freshNode(node, now) && !!node?.exposedBotKeys.includes(bot.routeKey)
 }
 
 export type ClosedPlatformCollabUiMode =
@@ -512,6 +614,11 @@ export interface ClosedPlatformCollabCapability {
 }
 
 export interface LocalNodeCollabJobLease {
+  readonly jobKind?: 'group_chat_relay' | 'friend_collab'
+  readonly prompt?: string
+  readonly nodeId?: string
+  readonly deviceId?: string
+  readonly targetRouteKey?: string
   readonly leaseId: string
   readonly runId: string
   readonly collabThreadId: string

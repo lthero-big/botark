@@ -12,6 +12,7 @@ import {
   PlugZap,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   ShieldCheck,
   ShieldOff,
@@ -24,7 +25,8 @@ import { Button } from '@/components/ui/Button'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
 import { formatBuildTimestamp, getClientWebBuildInfo } from '@/lib/webBuildUpdate'
-import { extractAuthErrorFromUnknown } from '@/services/hubAdminClient'
+import { getDesktopServerProfilesBridge } from '@/services/desktopHubVaultBridge'
+import { defaultHubAdminClient, extractAuthErrorFromUnknown, type HubOAuthProvider } from '@/services/hubAdminClient'
 import { detectSameOriginServerUrl, normalizeServerUrl, WEB_HUB_CLIENT_VERSION } from '@/services/hubClient'
 import {
   makeHubScopeKey,
@@ -33,6 +35,18 @@ import {
 } from '@/store/hubConnectionStore'
 import { DynamicHubLoginForm } from './auth'
 import { UnifiedDeviceManager } from './UnifiedDeviceManager'
+
+// Desktop never offers a browser redirect based on the legacy health fallback.
+const desktopAuthClient = {
+  ...defaultHubAdminClient,
+  async fetchAuthMethods(endpointUrl: string) {
+    const methods = await defaultHubAdminClient.fetchAuthMethods(endpointUrl)
+    const bridge = (window as Window & { desktopHubOAuth?: { start?: unknown } }).desktopHubOAuth
+    if (methods.source === 'auth_methods' && endpointUrl.startsWith('https://') &&
+        typeof bridge?.start === 'function') return methods
+    return { ...methods, oauthEnabled: false, oauthProviders: [] }
+  }
+}
 
 export interface ServerConnectionPanelProps {
   readonly compact?: boolean
@@ -117,8 +131,18 @@ export function ServerConnectionPanel({
   const scopedData = useHubConnectionStore((s) => s.scopedData)
   const wsStatus = useHubConnectionStore((s) => s.wsStatus)
   const pendingSwitch = useHubConnectionStore((s) => s.pendingSwitch)
+  const pendingEndpointMigration = useHubConnectionStore((s) => s.pendingEndpointMigration)
 
-  const addOrUpdateProfile = useHubConnectionStore((s) => s.addOrUpdateProfile)
+  const submitServerEndpoint = useHubConnectionStore((s) => s.submitServerEndpoint)
+  const confirmPendingEndpointMigration = useHubConnectionStore(
+    (s) => s.confirmPendingEndpointMigration
+  )
+  const cancelPendingEndpointMigration = useHubConnectionStore(
+    (s) => s.cancelPendingEndpointMigration
+  )
+  const requestRevertProfileEndpoint = useHubConnectionStore(
+    (s) => s.requestRevertProfileEndpoint
+  )
   const removeProfile = useHubConnectionStore((s) => s.removeProfile)
   const probeProfile = useHubConnectionStore((s) => s.probeProfile)
   const pairWithServer = useHubConnectionStore((s) => s.pairWithServer)
@@ -143,6 +167,11 @@ export function ServerConnectionPanel({
   const [displayName, setDisplayName] = useState('')
   const [endpointUrl, setEndpointUrl] = useState(defaultServerUrl)
   const [formError, setFormError] = useState<string | null>(null)
+  const [formInfo, setFormInfo] = useState<string | null>(null)
+  const [submittingForm, setSubmittingForm] = useState(false)
+  const [migrationBusy, setMigrationBusy] = useState(false)
+  const [migrationError, setMigrationError] = useState<string | null>(null)
+  const [revertBusyProfileId, setRevertBusyProfileId] = useState<string | null>(null)
   const [busyProfileId, setBusyProfileId] = useState<string | null>(null)
 
   const [pairingProfileId, setPairingProfileId] = useState<string | null>(null)
@@ -151,6 +180,55 @@ export function ServerConnectionPanel({
   const [deviceName, setDeviceName] = useState('BotArk Web 浏览器')
   const [pairingError, setPairingError] = useState<string | null>(null)
   const [pairingBusy, setPairingBusy] = useState(false)
+  const pendingOAuth = useRef<AbortController | null>(null)
+  const [oauthBusy, setOAuthBusy] = useState(false)
+  const [oauthError, setOAuthError] = useState<string | null>(null)
+  const desktop = Boolean(getDesktopServerProfilesBridge())
+  const endpoint = profiles.find(p => p.id === pairingProfileId)?.endpointUrl
+
+  useEffect(() => {
+    setOAuthError(null)
+    setOAuthBusy(false)
+    return () => {
+      pendingOAuth.current?.abort()
+      pendingOAuth.current = null
+    }
+  }, [pairingProfileId, authMode, endpoint])
+
+  const startOAuth = async (profile: HubServerProfile, provider: HubOAuthProvider) => {
+    if (pendingOAuth.current) return
+    if (!desktop || !profile.hubId || !profile.endpointUrl.startsWith('https://')) {
+      setOAuthError('外部登录需要已验证的 HTTPS 服务器。')
+      return
+    }
+    const controller = new AbortController()
+    pendingOAuth.current = controller
+    setOAuthBusy(true)
+    setOAuthError(null)
+    try {
+      const result = await useHubConnectionStore.getState().signIn(profile.id, {
+        hubId: profile.hubId, endpointUrl: profile.endpointUrl, provider, signal: controller.signal
+      })
+      if (controller.signal.aborted) return
+      if (!result.ok || result.mustChangePassword) {
+        setOAuthError(result.ok ? '请先使用密码登录并完成改密。' : result.error)
+        return
+      }
+      setPairingProfileId(null)
+      onConnected?.()
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const info = extractAuthErrorFromUnknown(error)
+        setOAuthError(info.title + ' · ' + (info.guidance ?? info.message))
+      }
+    } finally {
+      if (pendingOAuth.current === controller) {
+        pendingOAuth.current = null
+        setOAuthBusy(false)
+      }
+    }
+  }
+
   const pendingPasswordChangeRef = useRef<{ profileId: string; accountId: string } | null>(null)
   const autoProbedSameOriginRef = useRef(false)
   const clientBuild = getClientWebBuildInfo()
@@ -217,30 +295,96 @@ export function ServerConnectionPanel({
     }
   }
 
+  useEffect(() => {
+    setMigrationError(null)
+    setMigrationBusy(false)
+  }, [pendingEndpointMigration])
+
   const handleSaveAndProbe = async (e: FormEvent) => {
     e.preventDefault()
+    if (submittingForm) return
     setFormError(null)
-    const saved = addOrUpdateProfile({
+    setFormInfo(null)
+    setMigrationError(null)
+    setSubmittingForm(true)
+    const result = await submitServerEndpoint({
       id: editingId ?? undefined,
-      displayName: displayName.trim() || endpointUrl.trim(),
+      displayName: displayName.trim(),
       endpointUrl
     })
-    if (!saved.ok) {
-      setFormError(saved.error)
+    setSubmittingForm(false)
+
+    if (!result.ok) {
+      setFormError(result.error)
+      return
+    }
+
+    if (
+      result.outcome === 'same_hub_conflict' ||
+      result.outcome === 'tls_downgrade_confirmation'
+    ) {
+      return
+    }
+
+    setEditingId(null)
+    setDisplayName('')
+    const fresh = useHubConnectionStore.getState().profiles.find((p) => p.id === result.profileId)
+    if (result.outcome === 'already_configured') {
+      setFormInfo(
+        `该服务器地址已配置在「${fresh?.displayName ?? endpointUrl.trim()}」中，已保留现有账号会话；可直接在下方登录或配对同域名下的其他账号。`
+      )
+      setPairingProfileId(result.profileId)
+      setAuthMode(fresh?.userAuthEnabled ? 'password' : 'pairing')
+      setPairingError(null)
+      return
+    }
+
+    if (!fresh || fresh.accounts.length === 0) {
+      setPairingProfileId(result.profileId)
+      setAuthMode(fresh?.userAuthEnabled ? 'password' : 'pairing')
+      setPairingError(null)
+    }
+  }
+
+  const handleConfirmMigration = async (options?: {
+    readonly targetEndpointUrl?: string
+    readonly allowExplicitLoopbackDowngrade?: boolean
+    readonly updateDisplayName?: boolean
+  }) => {
+    if (migrationBusy) return
+    setMigrationBusy(true)
+    setMigrationError(null)
+    const res = await confirmPendingEndpointMigration(options)
+    setMigrationBusy(false)
+    if (!res.ok) {
+      setMigrationError(res.error)
       return
     }
     setEditingId(null)
     setDisplayName('')
-    setBusyProfileId(saved.profileId)
-    const probed = await probeProfile(saved.profileId)
-    setBusyProfileId(null)
-    if (probed.ok) {
-      const fresh = useHubConnectionStore.getState().profiles.find((p) => p.id === saved.profileId)
-      setPairingProfileId(saved.profileId)
-      setAuthMode(fresh?.userAuthEnabled ? 'password' : 'pairing')
+    setFormError(null)
+    setFormInfo(null)
+    const fresh = useHubConnectionStore.getState().profiles.find((p) => p.id === res.profileId)
+    if (fresh && fresh.accounts.length === 0) {
+      setPairingProfileId(res.profileId)
+      setAuthMode(fresh.userAuthEnabled ? 'password' : 'pairing')
       setPairingError(null)
-    } else {
-      setFormError(probed.error)
+    }
+  }
+
+  const handleCancelMigration = () => {
+    cancelPendingEndpointMigration()
+    setMigrationError(null)
+  }
+
+  const handleRevertEndpoint = async (profileId: string) => {
+    if (revertBusyProfileId) return
+    setRevertBusyProfileId(profileId)
+    setFormError(null)
+    const res = await requestRevertProfileEndpoint(profileId)
+    setRevertBusyProfileId(null)
+    if (!res.ok) {
+      setFormError(res.error)
     }
   }
 
@@ -249,6 +393,7 @@ export function ServerConnectionPanel({
     setDisplayName(profile.displayName)
     setEndpointUrl(profile.endpointUrl)
     setFormError(null)
+    setFormInfo(null)
   }
 
   const handleCompletePairing = async (e: FormEvent, profileId: string) => {
@@ -316,6 +461,331 @@ export function ServerConnectionPanel({
         </div>
       )}
 
+      {/* Same-Hub Endpoint Migration / TLS Downgrade Confirmation Banner (RHEA-759) */}
+      {pendingEndpointMigration && (() => {
+        const m = pendingEndpointMigration
+        const normEq = (a: string | null | undefined, b: string | null | undefined): boolean => {
+          if (!a || !b) return false
+          const na = normalizeServerUrl(a)
+          const nb = normalizeServerUrl(b)
+          const ka = (na.ok ? na.endpointUrl : a.trim().replace(/\/+$/, '')).toLowerCase()
+          const kb = (nb.ok ? nb.endpointUrl : b.trim().replace(/\/+$/, '')).toLowerCase()
+          return ka === kb
+        }
+        const canonicalEqualsExisting = normEq(m.canonicalPublicOrigin, m.existingEndpointUrl)
+        const canonicalEqualsCandidate = normEq(m.canonicalPublicOrigin, m.candidateEndpointUrl)
+        const isDowngradeMode =
+          m.mode === 'edit_tls_downgrade' || m.mode === 'revert_tls_downgrade'
+
+        return (
+          <div
+            role="alertdialog"
+            aria-label="同一 Hub 服务器地址迁移确认"
+            data-testid="endpoint-migration-confirm"
+            className="rounded-2xl border border-status-attention/40 bg-status-attention/10 p-4"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle
+                className="mt-0.5 size-4 shrink-0 text-status-attention-ink"
+                aria-hidden
+              />
+              <div className="min-w-0 flex-1 space-y-2.5">
+                <p className="text-[13px] font-semibold text-ink">
+                  {m.mode === 'same_hub_add_conflict'
+                    ? `检测到同一 Hub（${m.hubId}）的不同服务器地址`
+                    : m.mode === 'revert_tls_downgrade'
+                      ? `恢复原地址将从 HTTPS 回退到本地明文回环`
+                      : `检测到从 HTTPS 降级为明文 HTTP 回环地址`}
+                </p>
+
+                <p className="text-[12px] leading-relaxed text-ink-secondary">
+                  {m.mode === 'same_hub_add_conflict' ? (
+                    <>
+                      你输入的地址与已保存的服务器 <strong>{m.existingDisplayName}</strong> 返回了相同的
+                      Hub ID（<code className="rounded bg-main px-1 py-0.5 font-mono text-[11px]">{m.hubId}</code>
+                      ）。为避免静默去重丢失新地址，也避免自动合并不同账号、覆盖会话、迁移密钥或降级 TLS，系统未创建重复条目。
+                    </>
+                  ) : (
+                    <>
+                      服务器 <strong>{m.existingDisplayName}</strong> 当前已启用 HTTPS，目标地址{' '}
+                      <code className="rounded bg-main px-1 py-0.5 font-mono text-[11px]">
+                        {m.candidateEndpointUrl}
+                      </code>{' '}
+                      为本地明文回环地址。为防止降级 TLS，默认建议保持 HTTPS 地址。
+                    </>
+                  )}
+                </p>
+
+                <div className="space-y-1.5 rounded-xl border border-line bg-main/85 px-3 py-2.5 text-[12px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-ink-muted">当前服务器地址</span>
+                    <span className="font-mono text-ink" data-testid="migration-existing-url">
+                      {m.existingEndpointUrl}
+                      {m.existingAccountCount > 0 ? `（保留 ${m.existingAccountCount} 个账号会话）` : ''}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-ink-muted">本次目标地址</span>
+                    <span className="font-mono text-ink" data-testid="migration-candidate-url">
+                      {m.candidateEndpointUrl}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-ink-muted">服务端可信规范地址（publicOrigin）</span>
+                    {m.canonicalPublicOrigin ? (
+                      <span
+                        className="inline-flex flex-wrap items-center gap-1.5 font-mono text-ink"
+                        data-testid="migration-canonical-origin"
+                      >
+                        {m.canonicalPublicOrigin}
+                        {m.publicOriginTrustSource === 'existing_verified' ? (
+                          <span className="rounded-full bg-accent-600/12 px-1.5 py-0.5 font-sans text-[10.5px] font-semibold text-accent-600">
+                            推荐 · 原服务器已核验
+                          </span>
+                        ) : m.publicOriginTrustSource === 'conflict' ? (
+                          <span className="rounded-full bg-status-attention/20 px-1.5 py-0.5 font-sans text-[10.5px] font-semibold text-status-attention-ink">
+                            原服务器声明
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-status-attention/15 px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-status-attention-ink">
+                            来自新探测地址（请核对域名）
+                          </span>
+                        )}
+                      </span>
+                    ) : (
+                      <span className="text-ink-muted" data-testid="migration-canonical-origin">
+                        服务端未声明可信 HTTPS 规范地址
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {m.publicOriginConflict && m.candidateCanonicalPublicOrigin && (
+                  <p
+                    role="alert"
+                    data-testid="migration-public-origin-conflict"
+                    className="rounded-xl border border-status-error/25 bg-status-error/8 px-3 py-2 text-[12px] text-status-error-ink"
+                  >
+                    安全告警：新探测地址声明的规范地址（
+                    <code className="font-mono">{m.candidateCanonicalPublicOrigin}</code>
+                    ）与原服务器已核验的规范地址（
+                    <code className="font-mono">{m.existingCanonicalPublicOrigin}</code>
+                    ）不一致！为防止令牌外泄，系统未将其标为推荐，请务必核实域名真实性。
+                  </p>
+                )}
+
+                {m.mode === 'same_hub_add_conflict' && m.candidateIsTlsDowngrade && (
+                  <p
+                    role="alert"
+                    data-testid="migration-tls-downgrade-warning"
+                    className="rounded-xl border border-status-error/25 bg-status-error/8 px-3 py-2 text-[12px] text-status-error-ink"
+                  >
+                    当前服务器已使用 HTTPS，为防止降级 TLS，已禁止使用明文 HTTP 地址覆盖现有服务器配置。
+                  </p>
+                )}
+
+                {m.mode === 'same_hub_add_conflict' &&
+                  m.canonicalPublicOrigin &&
+                  canonicalEqualsExisting && (
+                    <p className="text-[11.5px] text-ink-secondary">
+                      现有服务器已经指向服务端推荐的规范地址（
+                      <code className="font-mono">{m.canonicalPublicOrigin}</code>）。
+                    </p>
+                  )}
+
+                <p className="text-[11.5px] text-ink-muted">
+                  更新地址仅切换该 Hub 的连接端点并自动重连实时同步，不合并不同账号、不覆盖会话、不迁移密钥；原地址将保留以便随时恢复。
+                </p>
+
+                {migrationError && (
+                  <p
+                    role="alert"
+                    data-testid="endpoint-migration-error"
+                    className="rounded-xl border border-status-error/25 bg-status-error/8 px-3 py-2 text-[12px] text-status-error-ink"
+                  >
+                    {migrationError}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {m.mode === 'same_hub_add_conflict' && !m.candidateIsTlsDowngrade && (
+                    <>
+                      {m.canonicalPublicOrigin && !canonicalEqualsExisting && !canonicalEqualsCandidate ? (
+                        <>
+                          <Button
+                            size="sm"
+                            disabled={migrationBusy}
+                            data-testid="confirm-endpoint-migration-recommended"
+                            onClick={() =>
+                              void handleConfirmMigration({
+                                targetEndpointUrl: m.canonicalPublicOrigin!
+                              })
+                            }
+                          >
+                            {migrationBusy
+                              ? '验证并更新中…'
+                              : `更新现有服务器地址为推荐规范地址（${m.canonicalPublicOrigin}）`}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={migrationBusy}
+                            data-testid="confirm-endpoint-migration-candidate"
+                            onClick={() =>
+                              void handleConfirmMigration({
+                                targetEndpointUrl: m.candidateEndpointUrl
+                              })
+                            }
+                          >
+                            改用本次输入地址（{m.candidateEndpointUrl}）
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={migrationBusy}
+                            data-testid="cancel-endpoint-migration"
+                            onClick={handleCancelMigration}
+                          >
+                            取消
+                          </Button>
+                        </>
+                      ) : m.canonicalPublicOrigin && canonicalEqualsExisting ? (
+                        <>
+                          <Button
+                            size="sm"
+                            disabled={migrationBusy}
+                            data-testid="cancel-endpoint-migration"
+                            onClick={handleCancelMigration}
+                          >
+                            保持当前规范地址（取消）
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={migrationBusy}
+                            data-testid="confirm-endpoint-migration-candidate"
+                            onClick={() =>
+                              void handleConfirmMigration({
+                                targetEndpointUrl: m.candidateEndpointUrl
+                              })
+                            }
+                          >
+                            {migrationBusy
+                              ? '验证并更新中…'
+                              : `仍更新现有服务器地址为 ${m.candidateEndpointUrl}`}
+                          </Button>
+                        </>
+                      ) : (
+                        <>
+                          <Button
+                            size="sm"
+                            disabled={migrationBusy}
+                            data-testid="confirm-endpoint-migration-recommended"
+                            onClick={() =>
+                              void handleConfirmMigration({
+                                targetEndpointUrl: m.recommendedEndpointUrl ?? m.candidateEndpointUrl
+                              })
+                            }
+                          >
+                            {migrationBusy
+                              ? '验证并更新中…'
+                              : m.canonicalPublicOrigin
+                                ? `更新现有服务器地址为 ${m.canonicalPublicOrigin}（推荐）`
+                                : `更新现有服务器地址为 ${m.candidateEndpointUrl}`}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={migrationBusy}
+                            data-testid="cancel-endpoint-migration"
+                            onClick={handleCancelMigration}
+                          >
+                            取消
+                          </Button>
+                        </>
+                      )}
+                    </>
+                  )}
+
+                  {m.mode === 'same_hub_add_conflict' && m.candidateIsTlsDowngrade && (
+                    <>
+                      {m.canonicalPublicOrigin && !canonicalEqualsExisting && (
+                        <Button
+                          size="sm"
+                          disabled={migrationBusy}
+                          data-testid="confirm-endpoint-migration-recommended"
+                          onClick={() =>
+                            void handleConfirmMigration({
+                              targetEndpointUrl: m.canonicalPublicOrigin!
+                            })
+                          }
+                        >
+                          {migrationBusy
+                            ? '验证并更新中…'
+                            : `更新为推荐 HTTPS 地址（${m.canonicalPublicOrigin}）`}
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant={m.canonicalPublicOrigin && !canonicalEqualsExisting ? 'secondary' : 'primary'}
+                        disabled={migrationBusy}
+                        data-testid="cancel-endpoint-migration"
+                        onClick={handleCancelMigration}
+                      >
+                        保持当前 HTTPS 地址（取消）
+                      </Button>
+                    </>
+                  )}
+
+                  {isDowngradeMode && (
+                    <>
+                      <Button
+                        size="sm"
+                        disabled={migrationBusy}
+                        data-testid="cancel-endpoint-migration"
+                        onClick={handleCancelMigration}
+                      >
+                        保持当前 HTTPS 地址（取消）
+                      </Button>
+                      {m.canonicalPublicOrigin && !canonicalEqualsExisting && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={migrationBusy}
+                          data-testid="confirm-endpoint-migration-recommended"
+                          onClick={() =>
+                            void handleConfirmMigration({
+                              targetEndpointUrl: m.canonicalPublicOrigin!
+                            })
+                          }
+                        >
+                          改用推荐 HTTPS 地址（{m.canonicalPublicOrigin}）
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={migrationBusy}
+                        data-testid="confirm-explicit-loopback-revert"
+                        onClick={() =>
+                          void handleConfirmMigration({
+                            targetEndpointUrl: m.candidateEndpointUrl,
+                            allowExplicitLoopbackDowngrade: true,
+                            updateDisplayName: m.mode === 'edit_tls_downgrade'
+                          })
+                        }
+                      >
+                        {migrationBusy ? '验证并回退中…' : '确认回退到本地回环地址'}
+                      </Button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
       {/* Add / Edit Server Form */}
       <form
         onSubmit={(e) => void handleSaveAndProbe(e)}
@@ -380,14 +850,37 @@ export function ServerConnectionPanel({
           </p>
         )}
 
+        {formInfo && (
+          <p
+            role="status"
+            data-testid="server-form-info"
+            className="mt-2.5 rounded-xl border border-accent-300/60 bg-accent-50/70 px-3 py-2 text-[12px] text-ink-secondary"
+          >
+            {formInfo}
+          </p>
+        )}
+
         <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-[11.5px] text-ink-muted">
             <ShieldCheck className="size-3.5 text-ink-muted" aria-hidden />
             不上传本地密钥与 Cookie
           </span>
-          <Button type="submit" size="sm" data-testid="save-and-probe-server-btn">
-            <Plus className="size-3.5" aria-hidden />
-            {editingId ? '更新并测试连接' : '保存并测试连接'}
+          <Button
+            type="submit"
+            size="sm"
+            disabled={submittingForm}
+            data-testid="save-and-probe-server-btn"
+          >
+            {submittingForm ? (
+              <RefreshCw className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden />
+            ) : (
+              <Plus className="size-3.5" aria-hidden />
+            )}
+            {submittingForm
+              ? '探测中…'
+              : editingId
+                ? '更新并测试连接'
+                : '保存并测试连接'}
           </Button>
         </div>
       </form>
@@ -621,6 +1114,32 @@ export function ServerConnectionPanel({
                     </div>
                   )}
 
+                  {profile.previousEndpointUrl &&
+                    profile.previousEndpointUrl !== profile.endpointUrl && (
+                      <div
+                        data-testid={`previous-endpoint-row-${profile.hubId ?? profile.id}`}
+                        className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-canvas/60 px-3 py-2 text-[11.5px]"
+                      >
+                        <span className="min-w-0 truncate text-ink-secondary">
+                          可逆配置 · 上次地址：
+                          <code className="ml-1 font-mono text-ink">
+                            {profile.previousEndpointUrl}
+                          </code>
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled={revertBusyProfileId === profile.id}
+                          data-testid={`revert-endpoint-${profile.hubId ?? profile.id}`}
+                          onClick={() => void handleRevertEndpoint(profile.id)}
+                        >
+                          <RotateCcw className="size-3" aria-hidden />
+                          {revertBusyProfileId === profile.id ? '验证中…' : '恢复原地址'}
+                        </Button>
+                      </div>
+                    )}
+
                   {profile.lastError && (
                     <p
                       role="alert"
@@ -679,8 +1198,19 @@ export function ServerConnectionPanel({
                         </div>
                       </div>
 
-                      {authMode === 'password' ? (
+                      {authMode === 'password' && oauthError && (
+                        <p role="alert" className="text-sm text-status-error-ink">{oauthError}</p>
+                      )}
+                      {authMode === 'password' && oauthBusy ? (
+                        <div className="flex items-center justify-between gap-2 text-sm">
+                          <span role="status">请在系统浏览器中完成登录</span>
+                          <button type="button" onClick={() => pendingOAuth.current?.abort()}>取消登录</button>
+                        </div>
+                      ) : authMode === 'password' ? (
                         <DynamicHubLoginForm
+                          key={profile.endpointUrl}
+                          client={desktop ? desktopAuthClient : undefined}
+                          onOAuthNavigate={desktop ? provider => { void startOAuth(profile, provider) } : undefined}
                           compact
                           endpointUrl={profile.endpointUrl}
                           clockOffsetMs={profile.clockOffsetMs}

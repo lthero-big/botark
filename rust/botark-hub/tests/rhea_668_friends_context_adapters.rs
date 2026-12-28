@@ -126,27 +126,58 @@ async fn rhea_668_relationships_autonomous_dm_context_memory_offline_replay_and_
     let tok_partner = login(&client, &base, "partner", "Part#Pass123").await;
     let tok_iso = login(&client, &base, "isolated", "Iso#Pass123").await;
 
-    // 1. Configure shared_workspace for main + partner; keep isolated in isolated_account
-    for (tok, alias) in [(&tok_main, "Main"), (&tok_partner, "Partner")] {
-        let mut r = client
-            .post(format!("{}/api/hub/v1/accounts/policy", base))
-            .bearer_auth(tok);
-        for (k, v) in replay_headers() {
-            r = r.header(k, v);
-        }
-        assert_eq!(
-            r.json(&json!({
-                "workspaceMode": "shared_workspace",
-                "workspaceId": "ws-rhea668",
-                "accountAlias": alias
-            }))
+    // 1. Create a real shared workspace for main + invite/accept partner; keep isolated in isolated_account
+    let mut create_ws = client
+        .post(format!("{}/api/hub/v1/workspaces", base))
+        .bearer_auth(&tok_main);
+    for (k, v) in replay_headers() {
+        create_ws = create_ws.header(k, v);
+    }
+    let ws_resp = create_ws
+        .json(&json!({ "name": "RHEA-668 Synth Workspace", "activate": true, "accountAlias": "Main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_resp.status(), 201);
+    let ws_id = ws_resp.json::<Value>().await.unwrap()["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut inv_req = client
+        .post(format!("{}/api/hub/v1/workspaces/{}/invites", base, ws_id))
+        .bearer_auth(&tok_main);
+    for (k, v) in replay_headers() {
+        inv_req = inv_req.header(k, v);
+    }
+    let inv_resp = inv_req
+        .json(&json!({ "singleUseCode": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inv_resp.status(), 201);
+    let inv_body = inv_resp.json::<Value>().await.unwrap();
+    let inv_id = inv_body["invite"]["inviteId"].as_str().unwrap();
+    let inv_code = inv_body["inviteCode"].as_str().unwrap();
+
+    let mut acc_req = client
+        .post(format!(
+            "{}/api/hub/v1/workspaces/invites/{}/accept",
+            base, inv_id
+        ))
+        .bearer_auth(&tok_partner);
+    for (k, v) in replay_headers() {
+        acc_req = acc_req.header(k, v);
+    }
+    assert_eq!(
+        acc_req
+            .json(&json!({ "inviteCode": inv_code, "activate": true, "accountAlias": "Partner" }))
             .send()
             .await
             .unwrap()
             .status(),
-            200
-        );
-    }
+        200
+    );
 
     // Register bots: Main Gemini, Partner QwenFriend, Partner Offline Grok (T2), Isolated SecretBot
     let reg_bot = |tok: String, body: Value| {
@@ -174,7 +205,7 @@ async fn rhea_668_relationships_autonomous_dm_context_memory_offline_replay_and_
     .await;
     reg_bot(
         tok_partner.clone(),
-        json!({ "providerId": "grok", "botId": "grok-offline-c", "displayName": "GrokOffline", "locality": "desktop_local_node", "executionNodeId": "node-partner-mac", "onlineStatus": "offline", "acceptsDelegation": true, "enabled": true }),
+        json!({ "providerId": "gemini-web", "botId": "grok-offline-c", "displayName": "GrokOffline", "locality": "desktop_local_node", "executionNodeId": "node-partner-mac", "onlineStatus": "offline", "connectorState": "ready", "acceptsDelegation": true, "enabled": true }),
     )
     .await;
     reg_bot(

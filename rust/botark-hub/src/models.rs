@@ -755,6 +755,8 @@ pub struct HubConversation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_bot_route: Option<BotRouteTuple>,
     #[serde(default)]
+    pub direct_dm_canonical: bool,
+    #[serde(default)]
     pub config_version: u64,
     pub created_by: String,
     pub created_at_ms: i64,
@@ -1556,13 +1558,29 @@ pub struct HubBotDirectoryItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
     pub locality: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_locality: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_dm_capability: Option<String>,
     pub online_status: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
     pub accepts_delegation: bool,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstoned_at_ms: Option<i64>,
     pub disambiguation_label: String,
 }
 
@@ -1631,6 +1649,10 @@ pub struct HubExecutionNodeStatus {
     pub status: String,
     #[serde(default)]
     pub exposed_bot_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_dm_bot_keys: Vec<String>,
+    #[serde(default)]
+    pub catalog_bot_keys: Vec<String>,
     pub last_heartbeat_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offline_reason: Option<String>,
@@ -1649,14 +1671,226 @@ pub struct HubBotRouteReceipt {
     pub account_alias: String,
     pub provider_id: String,
     pub locality: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_locality: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_display_name: Option<String>,
     pub delivery_status: String,
     pub queueable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_queue_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queueable_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_platform_collab_capability: Option<Value>,
+}
+
+/// Orthogonal purpose classification for pull-only Local Relay jobs (`RHEA-767` / `RHEA-769` P1-2).
+/// Prevents autonomous background collaboration / MCP / delegation from piggybacking on Direct DM relay.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayJobPurpose {
+    DirectDm,
+    GroupChatRelay,
+    AutoFriendCollab,
+}
+
+impl Default for RelayJobPurpose {
+    fn default() -> Self {
+        Self::GroupChatRelay
+    }
+}
+
+impl RelayJobPurpose {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DirectDm => "direct_dm",
+            Self::GroupChatRelay => "group_chat_relay",
+            Self::AutoFriendCollab => "auto_friend_collab",
+        }
+    }
+}
+
+/// Hard ceiling (15 minutes) for explicit user-confirmed cancellable offline queuing (`RHEA-769` P0-3).
+pub const MAX_OFFLINE_QUEUE_TTL_MS: i64 = 900_000;
+pub const DEFAULT_OFFLINE_QUEUE_TTL_MS: i64 = 900_000;
+
+/// Explicit offline queue policy for Local Relay dispatch / DM sends (`RHEA-769` P0-3).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OfflineQueuePolicy {
+    FailClosed,
+    QueueCancellable,
+}
+
+impl Default for OfflineQueuePolicy {
+    fn default() -> Self {
+        Self::FailClosed
+    }
+}
+
+impl OfflineQueuePolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FailClosed => "fail_closed",
+            Self::QueueCancellable => "queue_cancellable",
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> crate::error::HubResult<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("fail_closed") => Ok(Self::FailClosed),
+            Some("queue_cancellable") => Ok(Self::QueueCancellable),
+            Some(other) => Err(crate::error::HubError::invalid_input(format!(
+                "Unsupported offlineQueuePolicy: {} (expected fail_closed or queue_cancellable)",
+                other
+            ))),
+        }
+    }
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Hybrid group-chat & Direct DM pull-only Local Relay job state machine (`RHEA-745` / `RHEA-750` / `RHEA-769`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupRelayJobState {
+    Queued,
+    QueuedOffline,
+    Claimed,
+    Running,
+    WaitingApproval,
+    Completed,
+    RevokedCancelled,
+    Cancelled,
+    NodeOffline,
+    Failed,
+    Timeout,
+}
+
+impl GroupRelayJobState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::QueuedOffline => "queued_offline",
+            Self::Claimed => "claimed",
+            Self::Running => "running",
+            Self::WaitingApproval => "waiting_approval",
+            Self::Completed => "completed",
+            Self::RevokedCancelled => "revoked_cancelled",
+            Self::Cancelled => "cancelled",
+            Self::NodeOffline => "node_offline",
+            Self::Failed => "failed",
+            Self::Timeout => "timeout",
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed
+                | Self::RevokedCancelled
+                | Self::Cancelled
+                | Self::NodeOffline
+                | Self::Failed
+                | Self::Timeout
+        )
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.is_terminal()
+    }
+}
+
+/// Persisted hybrid group-chat & Direct DM Local Relay job (`RHEA-745` / `RHEA-750` / `RHEA-769`).
+/// Pull-only: desktop execution node claims via `POST /api/hub/v1/nodes/{node}/collab-jobs/claim`
+/// with explicit `jobPurpose`, `isolatedSessionMode = "fresh_session"`, and
+/// `includesFullHistory = false`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRelayJobRecord {
+    pub job_id: String,
+    pub tenant_id: String,
+    pub conversation_id: String,
+    #[serde(default)]
+    pub job_purpose: RelayJobPurpose,
+    #[serde(default = "default_true_bool")]
+    pub initiated_by_human: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_queue_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<String>,
+    pub source_actor_id: String,
+    pub source_account_id: String,
+    pub source_device_id: String,
+    pub target_route: BotRouteTuple,
+    pub target_route_key: String,
+    pub target_display_name: String,
+    pub target_account_alias: String,
+    pub execution_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_display_name: Option<String>,
+    pub isolated_session_mode: String,
+    pub includes_full_history: bool,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_excerpts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prefix: Option<String>,
+    pub dedup_key: String,
+    pub state: GroupRelayJobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_approval_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_state: Option<GroupRelayJobState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation_outcome: Option<String>,
+    pub timeout_ms: u64,
+    pub deadline_at_ms: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2801,6 +3035,83 @@ pub struct PersistedCollabRunInternal {
     pub prompt_for_friend: Option<String>,
 }
 
+/// Real server-authoritative shared workspace membership record (`RHEA-760` / `RHEA-763`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubWorkspaceMemberRecord {
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// `"owner"` | `"admin"` | `"member"`
+    pub role: String,
+    /// `"active"` | `"revoked"` | `"left"`
+    pub status: String,
+    pub joined_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invited_by_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_at_ms: Option<i64>,
+}
+
+/// Persisted server-authoritative shared workspace (`RHEA-760` / `RHEA-763`).
+/// Workspace IDs are server-generated (`ws_<24 hex>`); clients may never join an arbitrary ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubWorkspaceRecord {
+    pub workspace_id: String,
+    pub tenant_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub owner_account_id: String,
+    pub created_by_actor_id: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub members: Vec<HubWorkspaceMemberRecord>,
+}
+
+/// Persisted shared workspace invite (`RHEA-760` / `RHEA-763`).
+/// Single-use invite codes are persisted strictly as SHA-256 hashes (`invite_code_sha256`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubWorkspaceInviteRecord {
+    pub invite_id: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub tenant_id: String,
+    pub inviter_account_id: String,
+    pub inviter_actor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inviter_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_username: Option<String>,
+    /// `"member"` | `"admin"`
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_code_sha256: Option<String>,
+    /// `"pending"` | `"accepted"` | `"declined"` | `"revoked"` | `"expired"`
+    pub status: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_by_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responded_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by_account_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventLogSnapshot {
@@ -2839,6 +3150,10 @@ pub struct EventLogSnapshot {
     pub delegations: Vec<HubDelegationRecord>,
     #[serde(default)]
     pub workspace_grants: Vec<WorkspaceContactGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_workspaces: Vec<HubWorkspaceRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_invites: Vec<HubWorkspaceInviteRecord>,
     #[serde(default)]
     pub delegation_guard_state: PersistedDelegationGuardState,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -2849,6 +3164,8 @@ pub struct EventLogSnapshot {
     pub collab_threads: Vec<FriendCollabThread>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collab_runs: Vec<FriendCollabRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_relay_jobs: Vec<GroupRelayJobRecord>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub collab_thread_memories: HashMap<String, CollabThreadMemory>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -2887,11 +3204,14 @@ impl Default for EventLogSnapshot {
             execution_nodes: Vec::new(),
             delegations: Vec::new(),
             workspace_grants: Vec::new(),
+            shared_workspaces: Vec::new(),
+            workspace_invites: Vec::new(),
             delegation_guard_state: PersistedDelegationGuardState::default(),
             bot_cursors: HashMap::new(),
             room_memories: HashMap::new(),
             collab_threads: Vec::new(),
             collab_runs: Vec::new(),
+            group_relay_jobs: Vec::new(),
             collab_thread_memories: HashMap::new(),
             collab_dedup_ledger: HashMap::new(),
             collab_run_internals: HashMap::new(),

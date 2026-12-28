@@ -40,7 +40,7 @@ test('desktop WS uses a scoped single-use handle, validates ready and reconnects
     assert(typeof address === 'object' && address)
     const endpointUrl = 'http://127.0.0.1:' + address.port
     const ref = { hubId: 'qa-hub', accountId: 'qa-account' }
-    const identity = { ...ref, deviceId: 'qa-device' }
+    const identity = { ...ref, deviceId: 'qa-device', sessionId: 'qa-session' }
     let authenticated = true
     let loopback = true
     const store = {
@@ -49,7 +49,9 @@ test('desktop WS uses a scoped single-use handle, validates ready and reconnects
       getSessionStatus: async () => ({ hasSession: authenticated, ...identity })
     } as unknown as Parameters<typeof client.prepare>[1]
     let issued = 0
+    const revocations: unknown[] = []
     const proxy = {
+      handleDesktopRevocation: async (...args: unknown[]) => { revocations.push(args) },
       issueWsTicket: async () => ({
         ok: true as const, ticket: 'qa_' + ++issued, ticketId: 'fake',
         expiresAtMs: Date.now() + 30000, wsOrigin: endpointUrl.replace('http:', 'ws:'),
@@ -104,6 +106,7 @@ test('desktop WS uses a scoped single-use handle, validates ready and reconnects
     peer.send('{"type":"session.revoked"}')
     await waitFor(4)
     assert.deepEqual(events[3], { id, code: 4401 })
+    assert.deepEqual(revocations, [[ref, identity.sessionId, 4401]])
     assert(!client.command({ action: 'send', id, data: '{"type":"ping"}' }))
     const next = await open()
     client.sessionRefreshed(identity)
@@ -125,6 +128,156 @@ test('desktop WS uses a scoped single-use handle, validates ready and reconnects
     const pending = client.prepare(ref, store, proxy, emit)
     client.reset()
     assert(!(await pending).ok)
+  } finally {
+    client.reset()
+    for (const peer of server.clients) peer.terminate()
+    server.close()
+  }
+})
+
+test('desktop WS differentiates 4403 room/isolation revocations from 4401 account revocations and handles error frames', async () => {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  const client = new NativeHubSocket()
+  try {
+    await once(server, 'listening')
+    const address = server.address()
+    assert(typeof address === 'object' && address)
+    const endpointUrl = 'http://127.0.0.1:' + address.port
+    const ref = { hubId: 'qa-hub', accountId: 'qa-account' }
+    const identity = { ...ref, deviceId: 'qa-device', sessionId: 'qa-session' }
+    const store = {
+      getActiveSelection: () => ref,
+      getProfile: () => ({ endpointUrl, allowIsolatedLoopback: true }),
+      getSessionStatus: async () => ({ hasSession: true, ...identity })
+    } as unknown as Parameters<typeof client.prepare>[1]
+    let issued = 0
+    const revocations: unknown[] = []
+    const proxy = {
+      handleDesktopRevocation: async (...args: unknown[]) => {
+        revocations.push(args)
+      },
+      issueWsTicket: async () => ({
+        ok: true as const,
+        ticket: 'qa_rev_' + ++issued,
+        ticketId: 'fake',
+        expiresAtMs: Date.now() + 30000,
+        wsOrigin: endpointUrl.replace('http:', 'ws:'),
+        wsPath: '/api/hub/v1/ws'
+      })
+    }
+    const events: DesktopSocketEvent[] = []
+    const emit = (event: DesktopSocketEvent) => events.push(event)
+    const waitFor = async (count: number) => {
+      for (let i = 0; events.length < count && i < 100; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      assert.equal(events.length, count)
+    }
+
+    const openReady = async () => {
+      const prepared = await client.prepare(ref, store, proxy, emit)
+      assert(prepared.ok)
+      const connected = once(server, 'connection')
+      assert(client.command({ action: 'open', id: prepared.id }))
+      const [peer] = await connected
+      const before = events.length
+      peer.send(JSON.stringify({ type: 'ws.ready', ...identity }))
+      await waitFor(before + 1)
+      return { id: prepared.id, peer }
+    }
+
+    // 1. membership_revoked -> 4403, MUST NOT revoke safeStorage
+    {
+      const { id, peer } = await openReady()
+      const before = events.length
+      const frame = JSON.stringify({
+        type: 'session.revoked',
+        reason: 'membership_revoked',
+        code: 'room_membership_revoked',
+        conversationId: 'conv-1'
+      })
+      peer.send(frame)
+      await waitFor(before + 2)
+      assert.deepEqual(events[before], { id, data: frame })
+      assert.deepEqual(events[before + 1], { id, code: 4403 })
+      assert.equal(revocations.length, 0)
+    }
+
+    // 2. account_isolated -> 4403, MUST NOT revoke safeStorage
+    {
+      const { id, peer } = await openReady()
+      const before = events.length
+      const frame = JSON.stringify({
+        type: 'session.revoked',
+        reason: 'account_isolated',
+        code: 'account_isolated',
+        conversationId: 'conv-2'
+      })
+      peer.send(frame)
+      await waitFor(before + 2)
+      assert.deepEqual(events[before], { id, data: frame })
+      assert.deepEqual(events[before + 1], { id, code: 4403 })
+      assert.equal(revocations.length, 0)
+    }
+
+    // 3. Unrecognized session.revoked reason -> fail-closed 4403 without wiping safeStorage
+    {
+      const { id, peer } = await openReady()
+      const before = events.length
+      const frame = JSON.stringify({
+        type: 'session.revoked',
+        reason: 'unrecognized_scope_event',
+        code: 'unrecognized_scope_event'
+      })
+      peer.send(frame)
+      await waitFor(before + 2)
+      assert.deepEqual(events[before], { id, data: frame })
+      assert.deepEqual(events[before + 1], { id, code: 4403 })
+      assert.equal(revocations.length, 0)
+    }
+
+    // 4. Ordinary error frame & unknown frame type -> error emitted only, socket stays open, no revocation
+    {
+      const { id, peer } = await openReady()
+      const before = events.length
+      peer.send(JSON.stringify({ type: 'unknown.privilege.grant', scopes: ['admin:*'] }))
+      const errFrame = JSON.stringify({ type: 'error', code: 'INVALID_INPUT', message: 'Bad frame' })
+      peer.send(errFrame)
+      await waitFor(before + 1)
+      assert.deepEqual(events[before], { id, data: errFrame })
+      assert.equal(revocations.length, 0)
+      const ping = once(peer, 'message')
+      assert(client.command({ action: 'send', id, data: '{"type":"ping"}' }))
+      assert.equal((await ping)[0].toString(), '{"type":"ping"}')
+    }
+
+    // 5. Account/device-level session.revoked -> 4401 single-scope revocation
+    for (const reason of ['user_disabled', 'device_revoked', 'force_logout', 'account_pending', 'token_revoked']) {
+      const { id, peer } = await openReady()
+      const before = events.length
+      const prevRevocations: number = revocations.length
+      const frame = JSON.stringify({ type: 'session.revoked', reason, code: reason })
+      peer.send(frame)
+      await waitFor(before + 2)
+      assert.deepEqual(events[before], { id, data: frame })
+      assert.deepEqual(events[before + 1], { id, code: 4401 })
+      assert.equal(revocations.length, prevRevocations + 1)
+      assert.deepEqual(revocations[prevRevocations], [ref, identity.sessionId, 4401])
+    }
+
+    // 6. error frame with USER_DISABLED / DEVICE_REVOKED -> emits error then 4401 single-scope revocation
+    for (const code of ['USER_DISABLED', 'DEVICE_REVOKED']) {
+      const { id, peer } = await openReady()
+      const before = events.length
+      const prevRevocations: number = revocations.length
+      const frame = JSON.stringify({ type: 'error', code, message: 'Account revoked' })
+      peer.send(frame)
+      await waitFor(before + 2)
+      assert.deepEqual(events[before], { id, data: frame })
+      assert.deepEqual(events[before + 1], { id, code: 4401 })
+      assert.equal(revocations.length, prevRevocations + 1)
+      assert.deepEqual(revocations[prevRevocations], [ref, identity.sessionId, 4401])
+    }
   } finally {
     client.reset()
     for (const peer of server.clients) peer.terminate()

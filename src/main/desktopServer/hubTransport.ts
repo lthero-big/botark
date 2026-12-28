@@ -325,7 +325,12 @@ function parseHandshakeInfo(body: Record<string, unknown>): HubHandshakeInfo | n
       ? { capabilities: candidate['capabilities'].map(String) }
       : {}),
     ...(typeof candidate['wsPath'] === 'string' ? { wsPath: candidate['wsPath'] } : {}),
-    ...(typeof candidate['serverTimeMs'] === 'number' ? { serverTimeMs: candidate['serverTimeMs'] } : {})
+    ...(typeof candidate['serverTimeMs'] === 'number' ? { serverTimeMs: candidate['serverTimeMs'] } : {}),
+    ...(typeof candidate['publicOrigin'] === 'string'
+      ? { publicOrigin: candidate['publicOrigin'] }
+      : candidate['publicOrigin'] === null
+        ? { publicOrigin: null }
+        : {})
   }
 }
 
@@ -532,6 +537,7 @@ export interface PostExecutionNodeStatusParams {
   readonly displayName: string
   readonly platform: 'mac' | 'windows' | 'linux'
   readonly status: ExecutionNodeOnlineStatus
+  readonly catalogBotKeys?: readonly string[]
   readonly exposedBotKeys: readonly string[]
   readonly offlineReason?: string
   readonly timeoutMs?: number
@@ -569,6 +575,7 @@ export async function postExecutionNodeStatus(
         displayName: params.displayName,
         platform: params.platform,
         status: params.status,
+        catalogBotKeys: params.catalogBotKeys ?? params.exposedBotKeys,
         exposedBotKeys: [...params.exposedBotKeys],
         ...(params.offlineReason ? { offlineReason: params.offlineReason } : {})
       },

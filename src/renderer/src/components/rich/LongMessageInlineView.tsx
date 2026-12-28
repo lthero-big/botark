@@ -20,6 +20,7 @@ import {
   EyeOff,
   ImageOff,
   Info,
+  Link2,
   ListTree,
   Maximize2,
   Search,
@@ -106,6 +107,9 @@ export interface LongMessageInlineViewProps {
   }) => void
   readonly onInspectRoute?: () => void
   readonly onCopy?: (text: string) => void
+  readonly onCopyLink?: () => void
+  readonly copyLinkDisabled?: boolean
+  readonly copyLinkDisabledReason?: string
   readonly onQuote?: (snippet: string) => void
   readonly onShare?: (messageId: string) => void
   readonly onOpenNativeSession?: (fallback: NativeWebFallback) => void
@@ -207,6 +211,9 @@ function LongMessageInlineViewInner({
   onOpenCanvas,
   onInspectRoute,
   onCopy,
+  onCopyLink,
+  copyLinkDisabled = false,
+  copyLinkDisabledReason,
   onQuote,
   onShare,
   onOpenNativeSession,
@@ -243,6 +250,7 @@ function LongMessageInlineViewInner({
   const [searchQuery, setSearchQuery] = useState(initialSearchQuery)
   const [tocOpen, setTocOpen] = useState(false)
   const [copiedAll, setCopiedAll] = useState(false)
+  const [copiedLink, setCopiedLink] = useState(false)
   const [approvedMediaIds, setApprovedMediaIds] = useState<ReadonlySet<string>>(new Set())
   const articleRef = useRef<HTMLElement>(null)
 
@@ -505,6 +513,44 @@ function LongMessageInlineViewInner({
                 )}
               </button>
             )}
+            {onCopyLink && (
+              <button
+                type="button"
+                data-testid="long-msg-copy-link"
+                disabled={copyLinkDisabled}
+                aria-disabled={copyLinkDisabled ? 'true' : undefined}
+                title={
+                  copyLinkDisabled
+                    ? (copyLinkDisabledReason ??
+                        desktopCopy(
+                          '消息尚未同步至 Hub，同步完成后可复制稳定链接',
+                          'Sync to Hub before copying a stable link'
+                        ))
+                    : desktopCopy('复制此消息的稳定链接', 'Copy stable link to this message')
+                }
+                onClick={() => {
+                  if (copyLinkDisabled) return
+                  onCopyLink()
+                  setCopiedLink(true)
+                  setTimeout(() => setCopiedLink(false), 1500)
+                }}
+                className={cn(
+                  controlPillCls,
+                  copyLinkDisabled && 'cursor-not-allowed opacity-50'
+                )}
+              >
+                {copiedLink ? (
+                  <Check className="size-3 text-status-online" aria-hidden />
+                ) : (
+                  <Link2 className="size-3" aria-hidden />
+                )}
+                <span>
+                  {copiedLink
+                    ? desktopCopy('已复制链接', 'Link copied')
+                    : desktopCopy('复制链接', 'Copy link')}
+                </span>
+              </button>
+            )}
             {onOpenCanvas && (
               <button
                 type="button"
@@ -631,6 +677,44 @@ function LongMessageInlineViewInner({
             >
               {desktopCopy('展开完整长文（共 {0} 字）', 'Expand full text ({0} chars)', [markdown.length])}
             </Button>
+            {onCopyLink && (
+              <button
+                type="button"
+                data-testid="long-msg-copy-link"
+                disabled={copyLinkDisabled}
+                aria-disabled={copyLinkDisabled ? 'true' : undefined}
+                title={
+                  copyLinkDisabled
+                    ? (copyLinkDisabledReason ??
+                        desktopCopy(
+                          '消息尚未同步至 Hub，同步完成后可复制稳定链接',
+                          'Sync to Hub before copying a stable link'
+                        ))
+                    : desktopCopy('复制此消息的稳定链接', 'Copy stable link to this message')
+                }
+                onClick={() => {
+                  if (copyLinkDisabled) return
+                  onCopyLink()
+                  setCopiedLink(true)
+                  setTimeout(() => setCopiedLink(false), 1500)
+                }}
+                className={cn(
+                  controlPillCls,
+                  copyLinkDisabled && 'cursor-not-allowed opacity-50'
+                )}
+              >
+                {copiedLink ? (
+                  <Check className="size-3 text-status-online" aria-hidden />
+                ) : (
+                  <Link2 className="size-3" aria-hidden />
+                )}
+                <span>
+                  {copiedLink
+                    ? desktopCopy('已复制链接', 'Link copied')
+                    : desktopCopy('复制链接', 'Copy link')}
+                </span>
+              </button>
+            )}
             {onOpenCanvas && (
               <Button
                 size="sm"
@@ -700,7 +784,45 @@ function LongMessageInlineViewInner({
                   </button>
                 )}
               </div>
-              {onOpenCanvas && (
+              {onCopyLink && (
+              <button
+                type="button"
+                data-testid="long-msg-copy-link"
+                disabled={copyLinkDisabled}
+                aria-disabled={copyLinkDisabled ? 'true' : undefined}
+                title={
+                  copyLinkDisabled
+                    ? (copyLinkDisabledReason ??
+                        desktopCopy(
+                          '消息尚未同步至 Hub，同步完成后可复制稳定链接',
+                          'Sync to Hub before copying a stable link'
+                        ))
+                    : desktopCopy('复制此消息的稳定链接', 'Copy stable link to this message')
+                }
+                onClick={() => {
+                  if (copyLinkDisabled) return
+                  onCopyLink()
+                  setCopiedLink(true)
+                  setTimeout(() => setCopiedLink(false), 1500)
+                }}
+                className={cn(
+                  controlPillCls,
+                  copyLinkDisabled && 'cursor-not-allowed opacity-50'
+                )}
+              >
+                {copiedLink ? (
+                  <Check className="size-3 text-status-online" aria-hidden />
+                ) : (
+                  <Link2 className="size-3" aria-hidden />
+                )}
+                <span>
+                  {copiedLink
+                    ? desktopCopy('已复制链接', 'Link copied')
+                    : desktopCopy('复制链接', 'Copy link')}
+                </span>
+              </button>
+            )}
+            {onOpenCanvas && (
                 <button
                   type="button"
                   onClick={() => onOpenCanvas({ messageId, title: articleTitle, markdown })}
@@ -822,6 +944,46 @@ function LongMessageInlineViewInner({
               >
                 {copiedAll ? <Check className="size-3 text-status-online" /> : <Copy className="size-3" />}
                 <span>{copiedAll ? desktopCopy('已复制', 'Copied') : desktopCopy('复制', 'Copy')}</span>
+              </button>
+            )}
+            {onCopyLink && (
+              <button
+                type="button"
+                data-testid="long-msg-footer-copy-link"
+                disabled={copyLinkDisabled}
+                aria-disabled={copyLinkDisabled ? 'true' : undefined}
+                title={
+                  copyLinkDisabled
+                    ? (copyLinkDisabledReason ??
+                        desktopCopy(
+                          '消息尚未同步至 Hub，同步完成后可复制稳定链接',
+                          'Sync to Hub before copying a stable link'
+                        ))
+                    : desktopCopy('复制消息链接', 'Copy message link')
+                }
+                onClick={() => {
+                  if (copyLinkDisabled) return
+                  onCopyLink()
+                  setCopiedLink(true)
+                  setTimeout(() => setCopiedLink(false), 1500)
+                }}
+                className={cn(
+                  'inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40',
+                  copyLinkDisabled
+                    ? 'cursor-not-allowed opacity-50'
+                    : 'hover:bg-hover hover:text-ink'
+                )}
+              >
+                {copiedLink ? (
+                  <Check className="size-3 text-status-online" aria-hidden />
+                ) : (
+                  <Link2 className="size-3" aria-hidden />
+                )}
+                <span>
+                  {copiedLink
+                    ? desktopCopy('已复制链接', 'Link copied')
+                    : desktopCopy('复制消息链接', 'Copy message link')}
+                </span>
               </button>
             )}
             {onQuote && (

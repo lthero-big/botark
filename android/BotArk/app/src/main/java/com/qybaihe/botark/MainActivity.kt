@@ -62,7 +62,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.service.BotArkDeepLink
+import com.qybaihe.botark.service.HubOAuthPkce
 import com.qybaihe.botark.service.LocalNotificationPoster
+import com.qybaihe.botark.service.LockedDeepLinkDecision
+import com.qybaihe.botark.service.LockedDeepLinkGate
 import com.qybaihe.botark.service.VisibleScreen
 import com.qybaihe.botark.service.classifyBotArkDeepLink
 import com.qybaihe.botark.ui.screens.AddBotPickerSheet
@@ -101,6 +104,14 @@ class MainActivity : ComponentActivity() {
     private var unlocked = false
     private var locked by mutableStateOf(false)
     private var auth: android.os.CancellationSignal? = null
+    private val lockedDeepLinkGate = LockedDeepLinkGate<Intent>(
+        oauthStateMatcher = { incomingState ->
+            runCatching {
+                val pending = com.qybaihe.botark.service.SecureVault(application).loadPendingOAuth()
+                pending != null && HubOAuthPkce.constantTimeEquals(pending.appState, incomingState)
+            }.getOrDefault(false)
+        }
+    )
 
     override fun onStop() {
         if (unlocked && android.os.Build.VERSION.SDK_INT >= 30 &&
@@ -122,7 +133,25 @@ class MainActivity : ComponentActivity() {
             .setTitle("解锁 BotArk").setAllowedAuthenticators(flags).build()
             .authenticate(signal, mainExecutor, object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult) {
-                    if (auth === signal && !signal.isCanceled) locked = false
+                    if (auth === signal && !signal.isCanceled) {
+                        locked = false
+                        lockedDeepLinkGate.consumeOnUnlockSucceeded()?.let { pendingIntent ->
+                            setIntent(pendingIntent)
+                            handleIncomingIntent(pendingIntent)
+                        }
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (auth === signal) {
+                        lockedDeepLinkGate.onUnlockCancelledOrFailed()
+                    }
+                }
+
+                override fun onAuthenticationFailed() {
+                    if (auth === signal) {
+                        lockedDeepLinkGate.onUnlockCancelledOrFailed()
+                    }
                 }
             })
     }
@@ -131,6 +160,7 @@ class MainActivity : ComponentActivity() {
 
     private val navReducer = NotificationNavReducer()
     private val navEventState = mutableStateOf<NotificationNavEvent?>(null)
+    private val messageEvent = mutableStateOf<Pair<Long, String>?>(null)
     private val oauthCallbackState = mutableStateOf<Pair<Long, String>?>(null)
     private val notifPermissionGranted = mutableStateOf(false)
 
@@ -159,6 +189,7 @@ class MainActivity : ComponentActivity() {
                     android.app.AlertDialog.Builder(this)
                         .setMessage("确认永久删除本机加密数据？")
                         .setPositiveButton("删除并重新配对") { _, _ ->
+                            lockedDeepLinkGate.clear()
                             com.qybaihe.botark.ui.screens.HubDirectory.reset()
                             com.qybaihe.botark.service.SecureVault.reset(application)
                             intent = android.content.Intent()
@@ -175,7 +206,7 @@ class MainActivity : ComponentActivity() {
         notificationPoster.ensureChannels()
         notifPermissionGranted.value = notificationPoster.hasPermission()
         lifecycle.addObserver(foregroundObserver)
-        if (!locked) handleIncomingIntent(intent)
+        dispatchOrQueueIntent(intent)
 
         setContent {
             BotArkTheme {
@@ -186,6 +217,8 @@ class MainActivity : ComponentActivity() {
                 } else BotArkRoot(
                     viewModel = viewModel,
                     navEvent = navEventState.value,
+                    messageEvent = messageEvent.value,
+                    consumeMessage = { messageEvent.value = null },
                     oauthCallbackEvent = oauthCallbackState.value,
                     onConsumeOAuthCallback = { oauthCallbackState.value = null },
                     notificationPermissionGranted = notifPermissionGranted.value,
@@ -197,22 +230,58 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (!unlocked || locked) return
-        setIntent(intent)
-        handleIncomingIntent(intent)
+        dispatchOrQueueIntent(intent)
     }
 
     override fun onDestroy() {
+        auth?.cancel()
+        auth = null
+        lockedDeepLinkGate.clear()
         lifecycle.removeObserver(foregroundObserver)
         super.onDestroy()
+    }
+
+    private fun dispatchOrQueueIntent(intent: Intent?) {
+        if (intent == null) return
+        if (isMessageIntent(intent)) {
+            if (unlocked) {
+                setIntent(intent)
+                handleIncomingIntent(intent)
+            }
+            return
+        }
+        val result = lockedDeepLinkGate.onIncoming(
+            rawUri = intent.dataString,
+            payload = intent,
+            vaultUnlocked = unlocked,
+            appLocked = locked
+        )
+        if (result.decision == LockedDeepLinkDecision.DISPATCH_NOW && result.payload != null) {
+            setIntent(result.payload)
+            handleIncomingIntent(result.payload)
+        }
     }
 
     private fun emitNav(tab: String?, botId: String? = null, roomId: String? = null) {
         navReducer.reduce(tab, botId, roomId)?.let { navEventState.value = it }
     }
 
+    private fun isMessageIntent(intent: Intent): Boolean {
+        if (intent.action != Intent.ACTION_VIEW) return false
+        val data = intent.data ?: return false
+        return when (data.scheme?.lowercase()) {
+            "https" -> true
+            "botark" -> data.host == "c"
+            else -> false
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if (isMessageIntent(intent)) {
+            messageEvent.value = System.nanoTime() to intent.dataString.orEmpty().take(2049)
+            return
+        }
         val data = intent.data
         when (val link = classifyBotArkDeepLink(data?.toString())) {
             is BotArkDeepLink.Pair -> viewModel.pair(link.rawUri)
@@ -296,6 +365,8 @@ private fun RequestNotificationPermissionEffect(
 private fun BotArkRoot(
     viewModel: BotArkViewModel,
     navEvent: NotificationNavEvent?,
+    messageEvent: Pair<Long, String>?,
+    consumeMessage: () -> Unit,
     oauthCallbackEvent: Pair<Long, String>?,
     onConsumeOAuthCallback: () -> Unit,
     notificationPermissionGranted: Boolean,
@@ -358,8 +429,8 @@ private fun BotArkRoot(
         activeBotId = event.target.botId
         activeRoomId = event.target.roomId
     }
-    LaunchedEffect(oauthCallbackEvent) {
-        if (oauthCallbackEvent != null) {
+    LaunchedEffect(oauthCallbackEvent, messageEvent) {
+        if (oauthCallbackEvent != null || messageEvent != null) {
             activeBotId = null
             activeRoomId = null
             expandHub = true
@@ -463,6 +534,7 @@ private fun BotArkRoot(
                 MainTab.SYNC -> SyncSettingsScreen(
                     expandHub = expandHub,
                     state = state,
+                    messageEvent = messageEvent, consumeMessage = consumeMessage,
                     pendingOAuthCallbackUri = oauthCallbackEvent?.second,
                     onConsumeOAuthCallback = onConsumeOAuthCallback,
                     onReconnect = { viewModel.reconnectDesktop() },

@@ -1,3 +1,4 @@
+import { LocalBotAccess } from './LocalBotAccess'
 import { useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Lock, LogOut, MoreHorizontal, Pencil, Pin, PinOff, Plus, RefreshCw, Search, ShieldCheck, Trash2, Users } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
@@ -194,6 +195,7 @@ export function BotConnectionsSection({
             </Button>
           </div>
 
+          <LocalBotAccess />
           <div className="flex flex-col gap-2.5">
             <h3 className="text-[13px] font-semibold text-ink-secondary">{tr('Platforms')}</h3>
             {platformCards}
@@ -511,9 +513,9 @@ export function BotConnectionsSection({
               id="settings:account-identity-isolation"
               defaultOpen={false}
               dataAttributes={{ 'data-settings-section': 'account-identity-isolation' }}
-              title={desktopCopy('高级：账号别名、所属服务器与协作空间', 'Advanced: Account aliases, server & collaboration space')}
+              title={desktopCopy('高级：本地分组与权限（不会注册到 Hub）', 'Advanced: Account aliases, server & collaboration space')}
               subtitle={desktopCopy(
-                '区分会话分组（侧栏展示）、协作空间（跨号授权）与所属服务器/节点；技术 ID 默认折叠。',
+                '仅修改本机标签。跨端同步与工作区授权请使用上方目录。',
                 'Separate sidebar groups, collaboration permissions, and server/node ownership; technical IDs stay tucked away.'
               )}
               leading={<ShieldCheck className="size-4 text-status-online-ink" aria-hidden />}
