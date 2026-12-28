@@ -20,8 +20,7 @@ export interface WorkspaceHubDirectory {
 }
 
 /**
- * Which Bots the user has. Follows the same rules as the Bot Connections list; a test in
- * `OverviewSection.hub.test.ts` renders both and compares their totals.
+ * Which Bots the user has. The overview, the settings badge and the Bot Connections list all use it.
  *
  * Merges ONLY by the deterministic `localBotId -> routeKey` mapping, never by display name, and
  * leaves out disabled Bots and Bots other accounts shared with this one.
@@ -122,16 +121,18 @@ export function countHubGroups(previews: readonly HubConversationPreview[]): num
  * Where the overview numbers come from:
  * - `loading`: not known yet, show a placeholder rather than 0
  * - `live`: Hub connected
+ * - `syncing`: Hub connected and a refresh is running, still showing the last synced numbers
  * - `stale`: Hub disconnected, showing the last synced numbers
  * - `local`: this computer only
  * - `signed-out`: browser without a server session, so there is nothing to count
  */
-export type WorkspaceOverviewSource = 'loading' | 'live' | 'stale' | 'local' | 'signed-out'
+export type WorkspaceOverviewSource = 'loading' | 'live' | 'syncing' | 'stale' | 'local' | 'signed-out'
 
 export function resolveOverviewSource(input: {
   readonly isWeb: boolean
   readonly hasHubSession: boolean
   readonly hubConnected: boolean
+  readonly hubSyncing: boolean
   readonly wsStatus: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'revoked'
   readonly lastSyncedAtMs: number | null
   readonly routeMappingReady: boolean
@@ -144,5 +145,6 @@ export function resolveOverviewSource(input: {
   }
   // Counting before the mapping resolves would count every synced local Bot twice.
   if (!input.routeMappingReady) return 'loading'
-  return input.hubConnected ? 'live' : 'stale'
+  if (!input.hubConnected) return 'stale'
+  return input.hubSyncing ? 'syncing' : 'live'
 }

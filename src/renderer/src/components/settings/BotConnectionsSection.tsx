@@ -1,5 +1,5 @@
 import { LocalBotAccess } from './LocalBotAccess'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { ArrowLeft, MoreHorizontal, Pencil, Pin, PinOff, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import type { AccountCollaborationMode, HubBotDirectoryItem } from '@shared/hub/types'
@@ -23,7 +23,6 @@ import {
   resolveBotIdentity
 } from '@/lib/botIdentity'
 import {
-  buildLocalRouteMapping,
   findDuplicateBotDisplayNames,
   matchesUnifiedBotSearch,
   normalizeBotNameForDisambiguation,
@@ -36,6 +35,7 @@ import { desktopCopy } from '@/lib/desktopCopy'
 import { useT } from '@/lib/i18n'
 import { platformIcon } from '@/lib/platformIcons'
 import { isGroupChatBot } from '@/lib/sidebarSections'
+import { mergeWorkspaceBots } from '@/lib/workspaceOverview'
 import { DEFAULT_ACCOUNT_IDENTITY_META, useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
@@ -56,6 +56,7 @@ import {
   platformSettingsEntryForTab
 } from './settingsTabs'
 import type { SettingsActivity, SettingsTab } from './SettingsView'
+import { useWorkspaceOverview } from './useWorkspaceOverview'
 
 interface BotConnectionsSectionProps {
   active: boolean
@@ -94,7 +95,7 @@ export function BotConnectionsSection({
   const identityEntries = useAccountIdentityStore((s) => s.entries)
   const updateAccountIdentity = useAccountIdentityStore((s) => s.updateAccountIdentity)
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
-  const hubSession = useHubConnectionStore((s) => s.getActiveSession())
+  const { known, counts, latestRouteKeys, routesFailed, retryRoutes } = useWorkspaceOverview()
   const hubConnected = useHubConnectionStore(
     (s) => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected'
   )
@@ -109,31 +110,8 @@ export function BotConnectionsSection({
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null)
   const [confirmDeleteBotId, setConfirmDeleteBotId] = useState<string | null>(null)
   const [selectedDetailKey, setSelectedDetailKey] = useState<string | null>(null)
-  const [localToRouteKey, setLocalToRouteKey] = useState<ReadonlyMap<string, string>>(new Map())
   const cancelRename = useRef(false)
   const composingRename = useRef(false)
-
-  useEffect(() => {
-    if (!hubScope || !hubSession?.deviceId) {
-      setLocalToRouteKey(new Map())
-      return
-    }
-    let stale = false
-    void buildLocalRouteMapping(
-      hubScope.hubId,
-      hubScope.accountId,
-      hubSession.deviceId,
-      bots,
-      accounts
-    )
-      .then((res) => {
-        if (!stale) setLocalToRouteKey(res.localBotIdToRouteKey)
-      })
-      .catch(() => undefined)
-    return () => {
-      stale = true
-    }
-  }, [hubScope?.hubId, hubScope?.accountId, hubSession?.deviceId, bots, accounts])
 
   interface UnifiedManageBot {
     readonly key: string
@@ -169,20 +147,25 @@ export function BotConnectionsSection({
 
   // Deterministic deduplicated list of ALL bots (local + Hub cloud/remote), ZERO duplicates (`RHEA-768 P0-4`).
   const unifiedBots = useMemo<UnifiedManageBot[]>(() => {
-    const items: UnifiedManageBot[] = []
-    const claimedRouteKeys = new Set<string>()
-    const hubByRouteKey = new Map((hubScope?.bots ?? []).map((b) => [b.routeKey, b]))
-
-    for (const bot of bots) {
-      const acc = accounts[bot.activeAccountId]
-      const identity = identityMap.get(bot.id)
-      const mappedRouteKey = localToRouteKey.get(bot.id)
-      const matchedHub = mappedRouteKey ? hubByRouteKey.get(mappedRouteKey) : undefined
-      if (matchedHub) claimedRouteKeys.add(matchedHub.routeKey)
-      const isOnline = isOnlineStatus(acc?.status)
-      const summary = matchedHub
-        ? summarizeHubBotAvailability(matchedHub, hubScope?.nodes ?? [], hubConnected, 'directory')
+    return mergeWorkspaceBots({ bots, accounts, hub: hubScope, localToRouteKey: latestRouteKeys }).map((entry) => {
+      const { key, platformId, localBot: bot, localAccount: acc, hubBot } = entry
+      const summary = hubBot
+        ? summarizeHubBotAvailability(hubBot, hubScope?.nodes ?? [], hubConnected, 'directory')
         : null
+      if (!bot) {
+        return {
+          key,
+          displayName: hubBot!.displayName,
+          platformId,
+          shortAlias: hubBot!.accountAlias || undefined,
+          hubBot,
+          isOnline: summary!.isHealthyNormal,
+          exceptionReason: summary!.isHealthyNormal ? undefined : summary!.shortReason,
+          exceptionTone: summary!.exceptionTone
+        }
+      }
+      const identity = identityMap.get(bot.id)
+      const isOnline = isOnlineStatus(acc?.status)
       const exceptionReason = !isOnline
         ? acc?.status === 'error'
           ? '连接异常'
@@ -195,41 +178,22 @@ export function BotConnectionsSection({
           ? 'error'
           : 'warning'
         : summary?.exceptionTone
-      items.push({
-        key: matchedHub?.routeKey ?? `local:${bot.id}`,
+      return {
+        key,
         displayName: bot.name,
-        platformId: bot.platformId,
+        platformId,
         shortAlias: identity?.isDuplicateName
           ? desktopCopy('同名账号 · {0}', 'Duplicate · {0}', [identity.disambiguationBadge])
-          : matchedHub?.accountAlias || acc?.displayName || undefined,
+          : hubBot?.accountAlias || acc?.displayName || undefined,
         localBot: bot,
         localAccount: acc,
-        hubBot: matchedHub,
+        hubBot,
         isOnline,
         exceptionReason,
         exceptionTone
-      })
-    }
-
-    if (hubScope) {
-      for (const hb of hubScope.bots) {
-        if (!hb.enabled || hb.route.accountId !== hubScope.accountId) continue
-        if (claimedRouteKeys.has(hb.routeKey)) continue
-        const summary = summarizeHubBotAvailability(hb, hubScope.nodes, hubConnected, 'directory')
-        items.push({
-          key: hb.routeKey,
-          displayName: hb.displayName,
-          platformId: hb.providerId as PlatformId,
-          shortAlias: hb.accountAlias || undefined,
-          hubBot: hb,
-          isOnline: summary.isHealthyNormal,
-          exceptionReason: summary.isHealthyNormal ? undefined : summary.shortReason,
-          exceptionTone: summary.exceptionTone
-        })
       }
-    }
-    return items
-  }, [bots, accounts, identityMap, hubScope, hubConnected, localToRouteKey])
+    })
+  }, [bots, accounts, identityMap, hubScope, hubConnected, latestRouteKeys])
 
   const duplicateNames = useMemo(
     () => findDuplicateBotDisplayNames(unifiedBots.map((b) => b.displayName)),
@@ -257,8 +221,10 @@ export function BotConnectionsSection({
     [unifiedBots, selectedDetailKey]
   )
 
-  const botCounts = new Map<PlatformId, number>()
-  for (const bot of unifiedBots) botCounts.set(bot.platformId, (botCounts.get(bot.platformId) ?? 0) + 1)
+  // No number is better than one that counts synced Bots twice.
+  const totalLabel = known ? String(counts.total) : '—'
+  const withCount = (label: string, id: PlatformId) =>
+    known ? `${label} (${counts.byPlatform.get(id)?.total ?? 0})` : label
 
   const showingPlatform = isPlatformSettingsTab(tab)
   const activePlatform = platformSettingsEntryForTab(tab)
@@ -344,9 +310,21 @@ export function BotConnectionsSection({
           <div className="flex flex-col gap-2.5">
             <h3 className="text-[13px] font-semibold text-ink-secondary">
               {tr('All bots')}
-              <span className="ml-1.5 text-[11px] font-normal text-ink-muted tabular-nums">
-                {unifiedBots.length}
+              <span
+                className="ml-1.5 text-[11px] font-normal text-ink-muted tabular-nums"
+                data-testid="settings-unified-bot-count"
+              >
+                {totalLabel}
               </span>
+              {!known && routesFailed && (
+                <button
+                  type="button"
+                  className="ml-2 text-[11px] font-normal text-accent-600 hover:underline"
+                  onClick={retryRoutes}
+                >
+                  {desktopCopy('没能核对数量，重试', 'Couldn’t check the count. Retry')}
+                </button>
+              )}
             </h3>
 
             {selectedDetailItem ? (
@@ -414,21 +392,21 @@ export function BotConnectionsSection({
                       onValueChange={(next) => setPlatformFilter(next)}
                       className="min-w-36"
                       options={[
-                        { value: 'all', label: tr('All platforms ({count})', { count: unifiedBots.length }) },
-                        { value: 'meta-muse', label: `Meta Muse (${botCounts.get('meta-muse') ?? 0})` },
-                        { value: 'dot', label: `ChatGPT Dot (${botCounts.get('dot') ?? 0})` },
-                        { value: 'grok', label: `Grok Bot (${botCounts.get('grok') ?? 0})` },
-                        { value: 'hark', label: `Hark Pro (${botCounts.get('hark') ?? 0})` },
-                        { value: 'hermes', label: `Hermes (${botCounts.get('hermes') ?? 0})` },
-                        { value: 'antigravity', label: `Antigravity (${botCounts.get('antigravity') ?? 0})` },
-                        { value: 'cue', label: `Cue (${botCounts.get('cue') ?? 0})` },
-                        { value: 'gemini', label: `Gemini API Key (${botCounts.get('gemini') ?? 0})` },
-                        { value: 'qwen', label: `Qwen API Key (${botCounts.get('qwen') ?? 0})` },
-                        { value: 'doubao', label: `Doubao API Key (${botCounts.get('doubao') ?? 0})` },
-                        { value: 'gemini-web', label: `Gemini Web (${botCounts.get('gemini-web') ?? 0})` },
-                        { value: 'ds-bot', label: `DS Bot (${botCounts.get('ds-bot') ?? 0})` },
-                        { value: 'orca', label: `Orca (${botCounts.get('orca') ?? 0})` },
-                        { value: 'today', label: `${PLATFORM_LABELS.today} (${botCounts.get('today') ?? 0})` }
+                        { value: 'all', label: tr('All platforms ({count})', { count: totalLabel }) },
+                        { value: 'meta-muse', label: withCount('Meta Muse', 'meta-muse') },
+                        { value: 'dot', label: withCount('ChatGPT Dot', 'dot') },
+                        { value: 'grok', label: withCount('Grok Bot', 'grok') },
+                        { value: 'hark', label: withCount('Hark Pro', 'hark') },
+                        { value: 'hermes', label: withCount('Hermes', 'hermes') },
+                        { value: 'antigravity', label: withCount('Antigravity', 'antigravity') },
+                        { value: 'cue', label: withCount('Cue', 'cue') },
+                        { value: 'gemini', label: withCount('Gemini API Key', 'gemini') },
+                        { value: 'qwen', label: withCount('Qwen API Key', 'qwen') },
+                        { value: 'doubao', label: withCount('Doubao API Key', 'doubao') },
+                        { value: 'gemini-web', label: withCount('Gemini Web', 'gemini-web') },
+                        { value: 'ds-bot', label: withCount('DS Bot', 'ds-bot') },
+                        { value: 'orca', label: withCount('Orca', 'orca') },
+                        { value: 'today', label: withCount(PLATFORM_LABELS.today, 'today') }
                       ]}
                     />
                     <Select

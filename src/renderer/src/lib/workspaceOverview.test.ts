@@ -152,11 +152,13 @@ describe('countHubGroups', () => {
 
 describe('resolveOverviewSource', () => {
   const base = {
-    isWeb: false, hasHubSession: true, hubConnected: true, wsStatus: 'connected' as const,
+    isWeb: false, hasHubSession: true, hubConnected: true, hubSyncing: false, wsStatus: 'connected' as const,
     lastSyncedAtMs: NOW, routeMappingReady: true
   }
   it.each([
     ['live data', {}, 'live'],
+    ['refresh running', { hubSyncing: true }, 'syncing'],
+    ['refresh running while disconnected', { hubConnected: false, hubSyncing: true }, 'stale'],
     ['mapping pending', { routeMappingReady: false }, 'loading'],
     ['first sync pending', { lastSyncedAtMs: null }, 'loading'],
     ['disconnected after a sync', { hubConnected: false, wsStatus: 'reconnecting' as const }, 'stale'],

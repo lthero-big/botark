@@ -1,25 +1,19 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { Cable, Plus, RefreshCw } from 'lucide-react'
 import { ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
-import { buildLocalRouteMapping } from '@/lib/botRouteMapping'
 import { isPureWebBrowser } from '@/lib/bridge'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { formatListTime } from '@/lib/format'
 import { useT } from '@/lib/i18n'
 import { platformIcon } from '@/lib/platformIcons'
-import {
-  countHubGroups,
-  countWorkspaceBots,
-  mergeWorkspaceBots,
-  resolveOverviewSource
-} from '@/lib/workspaceOverview'
+import { countHubGroups } from '@/lib/workspaceOverview'
 import { NEW_ROOM_ID } from '@/rooms/roomExport'
 import { useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
-import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { PLATFORM_LABELS } from './PlatformAccountsSection'
 import { PLATFORM_SETTINGS_ENTRIES } from './settingsTabs'
+import { useWorkspaceOverview } from './useWorkspaceOverview'
 
 interface OverviewSectionProps {
   active: boolean
@@ -28,41 +22,9 @@ interface OverviewSectionProps {
   onReconnectOffline: () => void
 }
 
-const NO_ROUTES: ReadonlyMap<string, string> = new Map()
 const PLACEHOLDER = '—'
-
-/** `localBotId -> routeKey` for the current scope, or `null` while it is still being computed. */
-function useLocalRouteKeys(): ReadonlyMap<string, string> | null {
-  const bots = useBotStore((s) => s.bots)
-  const accounts = useBotStore((s) => s.accounts)
-  const hubId = useHubConnectionStore((s) => s.getActiveScopedData()?.hubId)
-  const accountId = useHubConnectionStore((s) => s.getActiveScopedData()?.accountId)
-  const deviceId = useHubConnectionStore((s) => s.getActiveSession()?.deviceId)
-  // Only these fields feed the route key, so unrelated Bot updates never flash the placeholder.
-  const signature = JSON.stringify([
-    hubId, accountId, deviceId, bots.map((b) => [b.id, b.activeAccountId, b.platformId])
-  ])
-  const [resolved, setResolved] = useState<{ signature: string; map: ReadonlyMap<string, string> } | null>(null)
-  const needsMapping = Boolean(hubId && accountId && deviceId && bots.length > 0)
-
-  useEffect(() => {
-    if (!needsMapping || !hubId || !accountId || !deviceId) return
-    let stale = false
-    void buildLocalRouteMapping(hubId, accountId, deviceId, bots, accounts)
-      .then((res) => {
-        if (!stale) setResolved({ signature, map: res.localBotIdToRouteKey })
-      })
-      .catch(() => undefined)
-    return () => {
-      stale = true
-    }
-    // `signature` covers every field of `bots` and `accounts` that affects the mapping.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signature, needsMapping])
-
-  if (!needsMapping) return NO_ROUTES
-  return resolved?.signature === signature ? resolved.map : null
-}
+/** Routine refreshes take a moment every minute or so; only mention data older than that. */
+const SYNC_NOTE_AFTER_MS = 120_000
 
 function KpiCard({ label, note, testId, children }: {
   label: string
@@ -87,56 +49,34 @@ function OverviewContent({ poolCount, busy, onReconnectOffline }: OverviewSectio
   useDesktopLocale()
   const tr = useT()
   const isWeb = isPureWebBrowser()
-  const bots = useBotStore((s) => s.bots)
   const accounts = useBotStore((s) => s.accounts)
   const roomCount = useRooms((s) => s.rooms.length)
   const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
   const selectBot = useBotStore((s) => s.selectBot)
-  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
-  const hasHubSession = useHubConnectionStore((s) => Boolean(s.getActiveProfile()?.hubId && s.getActiveSession()))
-  const wsStatus = useHubConnectionStore((s) => s.wsStatus)
-  const hubConnected = useHubConnectionStore(
-    (s) => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected'
-  )
-  const routeKeys = useLocalRouteKeys()
-
-  const lastSyncedAtMs = hubScope?.lastSyncedAtMs ?? null
-  const source = resolveOverviewSource({
-    isWeb,
-    hasHubSession,
-    hubConnected,
-    wsStatus,
-    lastSyncedAtMs,
-    routeMappingReady: routeKeys !== null
-  })
-  const usesHub = source === 'live' || source === 'stale'
-  const known = usesHub || source === 'local'
-
-  const entries = useMemo(
-    () => mergeWorkspaceBots({
-      bots,
-      accounts,
-      hub: usesHub ? hubScope : null,
-      localToRouteKey: routeKeys ?? NO_ROUTES
-    }),
-    [bots, accounts, usesHub, hubScope, routeKeys]
-  )
-  // While disconnected, judge heartbeats as of the last sync so the last known numbers stay put.
-  const asOf = source === 'stale' && lastSyncedAtMs !== null ? lastSyncedAtMs : Date.now()
-  const counts = countWorkspaceBots(entries, usesHub ? hubScope?.nodes ?? [] : [], asOf)
+  const {
+    source, known, usesHub, counts, hubScope, hasHubSession, lastSyncedAtMs, routesFailed, retryRoutes
+  } = useWorkspaceOverview()
   const hubGroupCount = usesHub ? countHubGroups(hubScope?.previews ?? []) : 0
   const showHubGroups = isWeb || source !== 'local'
 
+  const unmatched = source === 'loading' && routesFailed
   const sourceNote =
     source === 'stale' && lastSyncedAtMs !== null
       ? desktopCopy('服务器未连接，显示 {0} 的数据', 'Server disconnected. Showing data from {0}', [
           formatListTime(lastSyncedAtMs)
         ])
-      : source === 'signed-out'
-        ? desktopCopy('连接服务器后显示你的 Bot', 'Connect to a server to see your bots')
-        : source === 'local' && hasHubSession
-          ? desktopCopy('服务器未连接，仅统计此电脑', 'Server disconnected. Counting this computer only')
-          : undefined
+      : source === 'syncing' && lastSyncedAtMs !== null && Date.now() - lastSyncedAtMs > SYNC_NOTE_AFTER_MS
+        ? desktopCopy('正在同步，显示 {0} 的数据', 'Syncing. Showing data from {0}', [formatListTime(lastSyncedAtMs)])
+        : unmatched
+          ? desktopCopy(
+              '没能核对此电脑与服务器上的 Bot，暂不显示数量',
+              'Couldn’t match the bots on this computer with the server, so counts are hidden'
+            )
+          : source === 'signed-out'
+            ? desktopCopy('连接服务器后显示你的 Bot', 'Connect to a server to see your bots')
+            : source === 'local' && hasHubSession
+              ? desktopCopy('服务器未连接，仅统计此电脑', 'Server disconnected. Counting this computer only')
+              : undefined
 
   return (
     <div className="flex flex-col gap-4 animate-veil-in" data-testid="settings-overview" data-overview-source={source}>
@@ -145,6 +85,11 @@ function OverviewContent({ poolCount, busy, onReconnectOffline }: OverviewSectio
           <h2 className="text-[17px] font-semibold tracking-tight text-ink">{tr('Overview')}</h2>
           {sourceNote && (
             <p className="mt-0.5 text-[12px] text-ink-muted" data-testid="overview-source-note">{sourceNote}</p>
+          )}
+          {unmatched && (
+            <Button size="sm" variant="secondary" className="mt-1.5" data-testid="overview-retry" onClick={retryRoutes}>
+              {tr('Retry')}
+            </Button>
           )}
         </div>
         {!isWeb && (
