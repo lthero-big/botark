@@ -2,14 +2,18 @@ import { directoryNode, freshNode, localDirectDmRelayReady, localRelayReady, sup
 import type { HubBotDirectoryItem, HubAccountCollaborationPolicy, HubExecutionNodeStatus } from '@shared/hub/types'
 import { formatBotRouteKey } from '@shared/hub/types'
 
+/**
+ * Bots this account may see. An account without a policy record counts as isolated, as on the Hub:
+ * it sees its own Bots only. A policy for another Hub, tenant or account hides everything.
+ */
 export function workspaceDirectory(bots: readonly HubBotDirectoryItem[], policy: HubAccountCollaborationPolicy | null,
   hubId: string, accountId: string, tenantId: string) {
   const unique = new Map<string, HubBotDirectoryItem>()
-  if (!policy || policy.hubId !== hubId || policy.tenantId !== tenantId || policy.accountId !== accountId) return []
+  if (policy && (policy.hubId !== hubId || policy.tenantId !== tenantId || policy.accountId !== accountId)) return []
   for (const bot of bots) {
     if (!bot.enabled || bot.route.hubId !== hubId || bot.tenantId !== tenantId ||
         bot.route.providerId !== bot.providerId || formatBotRouteKey(bot.route) !== bot.routeKey) continue
-    const shared = policy.workspaceMode === 'shared_workspace' && policy.workspaceId &&
+    const shared = policy?.workspaceMode === 'shared_workspace' && policy.workspaceId &&
       bot.workspaceId === policy.workspaceId && bot.collaborationMode === 'shared_workspace'
     const own = bot.route.accountId === accountId
     const privateBot = own && bot.visibilityScope === 'owner_only' && !bot.workspaceId

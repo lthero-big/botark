@@ -1,4 +1,5 @@
 import { buildLocalRouteMapping, findDuplicateBotDisplayNames, matchesUnifiedBotSearch, normalizeBotNameForDisambiguation, providerDisplayLabel, resolveCanonicalDmNavigationOutcome, resolveCanonicalLocalDmTarget, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
+import { HubBotAvatarDialog } from '@/components/unified-bot/HubBotAvatarDialog'
 import { UnifiedBotRow } from '@/components/unified-bot/UnifiedBotRow'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
@@ -9,7 +10,6 @@ import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/b
 import { buildBotRouteKey } from '@shared/richMessage'
 import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
 import { BotAvatar } from '@/components/ui/Avatar'
-import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { ArkProjectStackSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { InlineEdit } from '@/components/ui/InlineEdit'
@@ -21,7 +21,6 @@ import {
 } from '@/lib/botDisplayName'
 import {
   getHubBotAppearance,
-  setHubBotAppearance,
   useHubBotAppearanceVersion
 } from '@/lib/hubBotAppearance'
 import {
@@ -707,25 +706,12 @@ const HubConversationRow = memo(function HubConversationRow({
       rowRef={rowRef}
       rootRef={rootRef}
     />
-    {syntheticEditorBot && (
-      <BotAvatarEditorDialog
+    {syntheticEditorBot && avatarEditorOpen && (
+      <HubBotAvatarDialog
         bot={syntheticEditorBot}
-        open={avatarEditorOpen}
-        onOpenChange={setAvatarEditorOpen}
-        onSaveAvatar={(avatar) =>
-          setHubBotAppearance(
-            scopeKey,
-            botSeed,
-            avatar === undefined ? { clearAvatar: true } : { avatar }
-          )
-        }
-        onSaveCharacter={({ shape, color }) =>
-          setHubBotAppearance(scopeKey, botSeed, {
-            clearAvatar: true,
-            avatarShape: shape,
-            avatarColor: color
-          })
-        }
+        scopeKey={scopeKey}
+        routeKey={botSeed}
+        onClose={() => setAvatarEditorOpen(false)}
       />
     )}
     </>

@@ -42,6 +42,10 @@ export interface Bot {
   name: string
   /** True once the user renamed this bot; platform roster sync must not rename it back. */
   nameLocked?: boolean
+  /** True while the name is one received from a Hub rather than typed here; such a name never overwrites a Hub's. */
+  nameFromHub?: boolean
+  /** Same as `nameFromHub`, for the built-in avatar. */
+  avatarFromHub?: boolean
   emoji: string
   /** Optional photo (data URL); replaces the animated bot character. */
   avatar?: string
@@ -49,6 +53,12 @@ export interface Bot {
   avatarShape?: string
   /** Grok Bot-style animated character color (`blue`, `violet`, `green`, …). */
   avatarColor?: string
+  /**
+   * True once the user (here or through the Hub) chose the character; platform roster sync must not change it back.
+   * False when the platform supplied it. Missing on Bots saved before this marker existed, until the first roster
+   * refresh settles it (`rosterAvatarPatch`).
+   */
+  avatarLocked?: boolean
   description: string
   platformId: PlatformId
   groupId: string

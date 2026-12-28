@@ -6,6 +6,8 @@
  * sidebar right-click menu immediately updates Sidebar, Chat Header, Timeline, and Inspector.
  */
 import { useSyncExternalStore } from 'react'
+import type { HubBotDirectoryItem } from '@shared/hub/types'
+import { clearBotSettingsBaseline } from './botSettingsBaseline'
 
 export interface HubBotAppearanceOverride {
   readonly avatar?: string
@@ -52,12 +54,37 @@ function writeAll(next: Record<string, Record<string, HubBotAppearanceOverride>>
   for (const listener of listeners) listener()
 }
 
-export function getHubBotAppearance(
+/** Built-in avatars from the Hub directory, kept in memory only. */
+let directory: Record<string, Record<string, HubBotAppearanceOverride>> = {}
+
+export function setDirectoryBotAvatars(scopeKey: string, bots: readonly HubBotDirectoryItem[]): void {
+  const next: Record<string, HubBotAppearanceOverride> = {}
+  for (const { routeKey, avatar } of bots) {
+    if (avatar?.kind === 'preset') next[routeKey] = { avatarShape: avatar.value, avatarColor: avatar.color }
+  }
+  if (JSON.stringify(directory[scopeKey] ?? {}) === JSON.stringify(next)) return
+  directory = { ...directory, [scopeKey]: next }
+  version += 1
+  for (const listener of listeners) listener()
+}
+
+/** What this device saved itself, before the directory avatar is applied. */
+export function getSavedHubBotAppearance(
   scopeKey: string | null | undefined,
   routeKey: string | null | undefined
 ): HubBotAppearanceOverride | undefined {
   if (!scopeKey || !routeKey) return undefined
   return readAll()[scopeKey]?.[routeKey]
+}
+
+/** The directory's built-in avatar wins over one saved here; a picture uploaded here still covers both. */
+export function getHubBotAppearance(
+  scopeKey: string | null | undefined,
+  routeKey: string | null | undefined
+): HubBotAppearanceOverride | undefined {
+  const saved = getSavedHubBotAppearance(scopeKey, routeKey)
+  const shared = scopeKey && routeKey ? directory[scopeKey]?.[routeKey] : undefined
+  return shared ? { ...saved, ...shared } : saved
 }
 
 export function setHubBotAppearance(
@@ -84,6 +111,9 @@ export function setHubBotAppearance(
 }
 
 export function clearHubBotAppearanceForScope(scopeKey: string): void {
+  clearBotSettingsBaseline(scopeKey)
+  const { [scopeKey]: _directory, ...otherScopes } = directory
+  directory = otherScopes
   const all = readAll()
   if (!Object.prototype.hasOwnProperty.call(all, scopeKey)) return
   const next = { ...all }
@@ -106,6 +136,7 @@ export function clearHubBotAppearanceForScope(scopeKey: string): void {
 
 export function clearHubBotAppearanceForTests(): void {
   cache = {}
+  directory = {}
   version += 1
   if (typeof window !== 'undefined' && window.localStorage) {
     try {

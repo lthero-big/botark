@@ -3,8 +3,6 @@ import type { DesktopExecutionNodeStatusView } from '@shared/desktopServerBridge
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
 import { useAccountSyncSettingsStore } from '@/services/accountSyncSettings'
-import { localGrant } from '@/services/localNodeAccess'
-import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 
 /**
@@ -18,14 +16,11 @@ import { useHubConnectionStore } from '@/store/hubConnectionStore'
  */
 export function LocalBotAccess() {
   const bridge = globalThis.window?.botark?.executionNode
-  const bots = useBotStore((s) => s.bots)
-  const accounts = useBotStore((s) => s.accounts)
   const session = useHubConnectionStore((s) => s.getActiveSession())
   const scope = useHubConnectionStore((s) => s.getActiveScopedData())
   const connected = useHubConnectionStore(
     (s) => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected'
   )
-  const changeLocalGrant = useHubConnectionStore((s) => s.changeLocalGrant)
   const syncActiveHub = useHubConnectionStore((s) => s.syncActiveHub)
 
   const syncPref = useAccountSyncSettingsStore((s) =>
@@ -69,15 +64,12 @@ export function LocalBotAccess() {
 
   const handleToggleCrossDeviceSync = (nextEnabled: boolean) => {
     setCrossDeviceSyncEnabled(scope.hubId, scope.accountId, nextEnabled)
-    if (nextEnabled && bridge && connected && bots.length > 0) {
-      const grants = bots.map((b) => localGrant(b, accounts[b.activeAccountId]))
-      void runAction(
-        () => changeLocalGrant({ kind: 'publish', grants }),
-        '已启用本人账号跨端同步，后续改动自动增量同步'
-      )
-    } else if (!nextEnabled) {
-      setNotice('已关闭自动增量同步，既有已同步目录保持不变')
-    }
+    // `useLocalDirectory` publishes the missing Bots; publishing all of them here would reset newer web edits.
+    setNotice(
+      nextEnabled
+        ? '已启用本人账号跨端同步，后续改动自动增量同步'
+        : '已关闭自动增量同步，既有已同步目录保持不变'
+    )
   }
 
   const nodeOffline = Boolean(currentNode && currentNode.status !== 'online')
@@ -100,11 +92,11 @@ export function LocalBotAccess() {
           </div>
           {!syncPref.crossDeviceSyncEnabled && existingSyncedLocalCount > 0 ? (
             <p className="mt-0.5 text-[11.5px] text-ink-muted">
-              当前账号已保留 {existingSyncedLocalCount} 个已同步 Bot；开启后将自动增量同步新增、改名与分组（凭据留在本地）。
+              当前账号已保留 {existingSyncedLocalCount} 个已同步 Bot；开启后将自动同步新增、名称与内置头像（凭据留在本地）。
             </p>
           ) : (
             <p className="mt-0.5 text-[11.5px] text-ink-muted">
-              凭据留在本地设备，仅同步名称、平台、分组与受控直聊状态。
+              凭据和上传的图片留在本地设备，仅同步名称、内置头像、平台与受控直聊状态。
             </p>
           )}
         </div>

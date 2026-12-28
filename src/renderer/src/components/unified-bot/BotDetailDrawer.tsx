@@ -4,12 +4,17 @@ import type { PlatformId } from '@adapters/types'
 import type { HubBotDirectoryItem, HubExecutionNodeStatus } from '@shared/hub/types'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
+import { useBotSettingsBaselineVersion } from '@/lib/botSettingsBaseline'
 import { providerDisplayLabel } from '@/lib/botRouteMapping'
+import { getHubBotAppearance, useHubBotAppearanceVersion } from '@/lib/hubBotAppearance'
 import { getOfficialHttpsUrl } from '@/lib/platformCapabilities'
 import { directoryStatus } from '@/lib/workspaceDirectory'
+import { useAccountSyncSettingsStore } from '@/services/accountSyncSettings'
+import { botNameFits, findBotSettingsConflicts, resolveBotSettingsConflict } from '@/services/botSettingsSync'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import type { Bot, BotAccount } from '@/types'
+import { HubBotSettingsEditor, saveErrorText, useCanRenameHubBots } from './HubBotSettingsEditor'
 
 export interface BotDetailDrawerProps {
   readonly hubBot?: HubBotDirectoryItem
@@ -46,7 +51,17 @@ export function BotDetailDrawer({
   const [busy, setBusy] = useState(false)
   const [statusNotice, setStatusNotice] = useState('')
 
-  const displayName = hubBot?.displayName ?? localBot?.name ?? 'Bot'
+  const [editingKey, setEditingKey] = useState<string>()
+  const scopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
+  const canRename = useCanRenameHubBots()
+  const syncEnabled = useAccountSyncSettingsStore(
+    (s) => s.getPreference(scope?.hubId, scope?.accountId).crossDeviceSyncEnabled
+  )
+  useBotSettingsBaselineVersion()
+  useHubBotAppearanceVersion()
+  const appearance = getHubBotAppearance(scopeKey, hubBot?.routeKey)
+
+  const displayName = localBot?.name ?? hubBot?.displayName ?? 'Bot'
   const platformId = (hubBot?.providerId ?? localBot?.platformId ?? 'grok') as PlatformId
   const seed = hubBot?.routeKey ?? localBot?.id ?? displayName
   const officialUrl =
@@ -58,6 +73,23 @@ export function BotDetailDrawer({
   const isOwnerLocal =
     Boolean(hubBot && scope && hubBot.locality === 'desktop_local_node' && hubBot.route.accountId === scope.accountId)
   const isPrivateOnly = hubBot?.visibilityScope === 'owner_only'
+
+  // `localBot` is paired with `hubBot` by exact route key only (`buildLocalRouteMapping`).
+  const syncedPair = isOwnerLocal && syncEnabled && scopeKey && hubBot && localBot ? { scopeKey, hubBot, bot: localBot } : null
+  const conflicts = syncedPair ? findBotSettingsConflicts(syncedPair.scopeKey, syncedPair.bot, syncedPair.hubBot) : {}
+
+  const resolveConflict = async (field: 'name' | 'avatar', keep: 'hub' | 'mine') => {
+    if (!syncedPair) return
+    setBusy(true)
+    setStatusNotice('')
+    const result = await resolveBotSettingsConflict({ ...syncedPair, field, keep })
+    setBusy(false)
+    setStatusNotice(
+      result.status === 'saved' ? '已保存你的选择'
+        : result.status === 'conflict' ? '云端刚刚又有变化，请重新选择'
+          : saveErrorText(result)
+    )
+  }
 
   const runAction = async (fn: () => Promise<void>, okText: string) => {
     setBusy(true)
@@ -88,7 +120,15 @@ export function BotDetailDrawer({
           >
             <ArrowLeft className="size-4" aria-hidden />
           </button>
-          <BotAvatar emoji="" seed={seed} platformId={platformId} size="sm" />
+          <BotAvatar
+            emoji=""
+            seed={seed}
+            avatar={localBot ? localBot.avatar : appearance?.avatar}
+            avatarShape={localBot ? localBot.avatarShape : appearance?.avatarShape}
+            avatarColor={localBot ? localBot.avatarColor : appearance?.avatarColor}
+            platformId={platformId}
+            size="sm"
+          />
           <div className="min-w-0">
             <h3 className="truncate text-[14px] font-semibold text-ink">{displayName}</h3>
             <p className="truncate text-[11.5px] text-ink-muted">
@@ -98,6 +138,76 @@ export function BotDetailDrawer({
           </div>
         </div>
       </div>
+
+      {(conflicts.name || conflicts.avatar) && (
+        <div data-testid="bot-settings-conflict" className="flex flex-col gap-3 rounded-xl border border-line bg-canvas/70 p-3 text-[12px]">
+          {(['name', 'avatar'] as const).map((field) => {
+            if (!conflicts[field]) return null
+            return (
+              <div key={field} className="flex flex-col gap-2">
+                <p className="font-medium text-ink">
+                  {field === 'name' ? '这台电脑和云端的名称不同' : '这台电脑和云端的头像不同'}
+                </p>
+                <dl className="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-1.5 text-ink-secondary">
+                  {(['hub', 'mine'] as const).map((side) => (
+                    <div key={side} className="contents">
+                      <dt className="text-ink-muted">{side === 'hub' ? '云端' : '这台电脑'}</dt>
+                      <dd className="min-w-0 truncate text-ink">
+                        {field === 'name' ? conflicts.name![side] : (
+                          <BotAvatar
+                            emoji=""
+                            seed={seed}
+                            avatarShape={conflicts.avatar![side].shape}
+                            avatarColor={conflicts.avatar![side].color}
+                            platformId={platformId}
+                            size="sm"
+                          />
+                        )}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    disabled={busy}
+                    data-testid={`bot-settings-conflict-${field}-hub`}
+                    onClick={() => void resolveConflict(field, 'hub')}
+                  >
+                    用云端的
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={busy || !connected || (field === 'name' && !canRename)}
+                    data-testid={`bot-settings-conflict-${field}-mine`}
+                    onClick={() => void resolveConflict(field, 'mine')}
+                  >
+                    用这台电脑的
+                  </Button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {syncedPair && !botNameFits(syncedPair.bot.name) && (
+        <p role="status" className="text-[12px] text-ink-secondary">
+          名称超过约 40 个汉字，只保存在这台电脑，未同步到其他设备。
+        </p>
+      )}
+
+      {isOwnerLocal && hubBot && !localBot && editingKey === hubBot.routeKey && (
+        <HubBotSettingsEditor
+          key={hubBot.routeKey}
+          hubBot={hubBot}
+          connected={connected}
+          onClose={(saved) => {
+            setEditingKey(undefined)
+            setStatusNotice(saved ? '已保存' : '')
+          }}
+        />
+      )}
 
       {/* Primary actions */}
       <div className="flex flex-wrap items-center gap-2">
@@ -132,6 +242,20 @@ export function BotDetailDrawer({
             打开对话
           </Button>
         ) : null}
+
+        {isOwnerLocal && hubBot && !localBot && editingKey !== hubBot.routeKey && (
+          <Button
+            size="sm"
+            variant="secondary"
+            data-testid="bot-detail-edit-hub-bot"
+            onClick={() => {
+              setStatusNotice('')
+              setEditingKey(hubBot.routeKey)
+            }}
+          >
+            {canRename ? '编辑名称和头像' : '编辑头像'}
+          </Button>
+        )}
 
         {officialUrl && (
           <a
