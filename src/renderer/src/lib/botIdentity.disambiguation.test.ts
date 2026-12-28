@@ -200,8 +200,26 @@ describe('AC-8A multi-account duplicate-name 4-tuple disambiguation across deskt
         onSelect: () => {}
       })
     )
-    expect(findByTestId(sidebarA, 'sidebar-disambiguate-bot_news_work')?.textContent).toContain('研发主号 · 生产 Hub')
-    expect(findByTestId(sidebarB, 'sidebar-disambiguate-bot_news_personal')?.textContent).toContain('个人实验号 · 家用 Hub')
+    const disambigA = findByTestId(sidebarA, 'sidebar-disambiguate-bot_news_work')
+    const disambigB = findByTestId(sidebarB, 'sidebar-disambiguate-bot_news_personal')
+    expect(disambigA?.textContent).toContain('研发主号 · 生产 Hub')
+    expect(disambigB?.textContent).toContain('个人实验号 · 家用 Hub')
+    // RHEA-770 unslop-ui #6: duplicate aliases render as muted plain text (zero warning yellow pill)
+    expect(disambigA?.getAttribute('class') ?? '').not.toContain('bg-status-attention')
+    expect(disambigA?.getAttribute('class') ?? '').toContain('text-ink-muted')
+    // Healthy cloud bot in sidebar carries ZERO colored exec badge
+    const cloudBot: Bot = { ...DUPLICATE_BOT_A, id: 'bot_cloud_healthy', name: 'Gemini API', platformId: 'gemini' }
+    const sidebarCloud = mount(
+      createElement(BotListItem, {
+        bot: cloudBot,
+        status: 'online',
+        last: undefined,
+        typing: false,
+        selected: false,
+        onSelect: () => {}
+      })
+    )
+    expect(Boolean(findByTestId(sidebarCloud, 'sidebar-exec-badge-bot_cloud_healthy'))).toBe(false)
 
     const multiAccountBot: Bot = {
       ...DUPLICATE_BOT_A,

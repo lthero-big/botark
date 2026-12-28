@@ -2903,7 +2903,7 @@ export function LunaChatPane({
         />
       )}
 
-      {/* Explicit 503 EXECUTION_NODE_OFFLINE Alert Banner */}
+      {/* Explicit Execution Node Offline Alert Banner */}
       {activeAlert && (
         <div
           role="alert"
@@ -2914,8 +2914,8 @@ export function LunaChatPane({
             <MonitorOff className="mt-0.5 size-4 shrink-0 text-status-error-ink" aria-hidden />
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded bg-status-error px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-white">
-                  503 EXECUTION_NODE_OFFLINE
+                <span className="rounded-md bg-status-error/15 px-1.5 py-0.5 text-[11px] font-medium text-status-error-ink">
+                  节点离线
                 </span>
                 <span className="text-[12.5px] font-semibold text-ink">
                   本地执行节点「{activeAlert.nodeName}」离线
@@ -2948,7 +2948,7 @@ export function LunaChatPane({
                       conversationId: activeAlert.conversationId,
                       text: activeAlert.pendingText,
                       mentions: [activeAlert.route],
-                      reason: `503 EXECUTION_NODE_OFFLINE（节点 ${activeAlert.nodeName} 离线排队）`
+                      reason: `本地执行节点「${activeAlert.nodeName}」离线排队`
                     })
                     updateDraft('')
                   }}

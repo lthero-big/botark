@@ -7733,7 +7733,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               occurredAtMs: Date.now()
             }
           }))
-          pushNotice('warning', `503 EXECUTION_NODE_OFFLINE：${err.friendlyMessage}`)
+          pushNotice('warning', `执行节点离线：${err.friendlyMessage}`)
           return { ok: false, error: err.friendlyMessage, code: 'EXECUTION_NODE_OFFLINE' }
         }
         const msg = err instanceof HubClientError ? err.friendlyMessage : '派发测试失败'

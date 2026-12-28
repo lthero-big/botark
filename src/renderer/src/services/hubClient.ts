@@ -685,7 +685,7 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
     case 'REPLAY_DETECTED':
       return '请求时间戳超出防重放窗口或检测到重复序号，请重新测试连接以校准服务器时钟偏移。'
     case 'EXECUTION_NODE_OFFLINE':
-      return rawMessage || '目标桌面本地执行节点当前离线（503 EXECUTION_NODE_OFFLINE），可加入离线待发队列或改派云端 Bot。'
+      return rawMessage || '目标桌面本地执行节点当前离线，可加入离线待发队列或改派云端 Bot。'
     case 'AMBIGUOUS_NAME_ROUTING_FORBIDDEN':
       return '禁止仅按名称路由同名 Bot，请明确选择带账号标识的四元组目标。'
     case 'SECRET_REJECTED':
