@@ -689,6 +689,8 @@ export function humanizeHubError(code: string, rawMessage: string, status: numbe
       return rawMessage || '目标桌面本地执行节点当前离线，可加入离线待发队列或改派云端 Bot。'
     case 'AMBIGUOUS_NAME_ROUTING_FORBIDDEN':
       return '禁止仅按名称路由同名 Bot，请明确选择带账号标识的四元组目标。'
+    case 'LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN':
+      return '内容包含本机凭据，请移除后再发送。'
     case 'SECRET_REJECTED':
       return '出于隐私保护，消息中包含疑似密钥/Token/Cookie，已被服务器拒绝同步。'
     case 'VERSION_CONFLICT':
@@ -2115,17 +2117,17 @@ export async function postHubMessage(
   )
 }
 
+interface RelayCancellation {
+  readonly state?: string
+  readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
+}
+
 export async function cancelHubRelayJob(
   auth: HubAuthParams,
   conversationId: string,
   jobId: string
-): Promise<{
-  readonly ok: boolean
-  readonly state?: string
-  readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
-}> {
-  type Receipt = { state?: string; cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled' }
-  const response = await requestAuthedJson<Receipt & { ok: boolean; job?: Receipt }>(
+): Promise<RelayCancellation & { readonly ok: boolean }> {
+  const response = await requestAuthedJson<RelayCancellation & { ok: boolean; job?: RelayCancellation }>(
     auth,
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/relay-jobs/${encodeURIComponent(jobId)}/cancel`,
     {
@@ -4061,7 +4063,7 @@ export function manageWorkspace(auth: HubAuthParams, action: WorkspaceAction) {
 }
 
 function rejectLocalCredentials(text: string): void {
-  if (containsLocalSecret(text)) {
+  if (containsLocalSecret(text) || /"(?:cookies?|electronPartition|accessToken|refreshToken|privateKey|apiKey|storageState)"\s*:/i.test(text)) {
     throw new HubClientError(403, 'LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN', '内容包含本机凭据，请移除后再发送。')
   }
 }
@@ -4071,7 +4073,7 @@ export async function registerLocalBots(auth: HubAuthParams, bots: readonly obje
   return directoryRequest<{ bots: HubBotDirectoryItem[]; failedCount: number }>(auth, 'directory/bots/batch', { bots, atomic: true })
 }
 
-export function patchLocalBot(auth: HubAuthParams, key: string, change: {
+export async function patchLocalBot(auth: HubAuthParams, key: string, change: {
   displayName?: string
   avatar?: { kind: string; value: string; color?: string } | null
   role?: string | null
@@ -4081,6 +4083,7 @@ export function patchLocalBot(auth: HubAuthParams, key: string, change: {
   visibilityScope?: HubBotDirectoryItem['visibilityScope']
   workspaceId?: string
 }) {
+  rejectLocalCredentials(JSON.stringify(change))
   return directoryRequest(auth, 'directory/bots/' + encodeURIComponent(key), change, 'PATCH')
 }
 

@@ -24,6 +24,7 @@ vi.mock('../../src/main/muse-native', () => ({
   unwrapMuseResult: (x) => x,
   MuseGatewayError: class extends Error {},
   streamChat: async (_, __, input, update, { signal }) => {
+    submit(input.sessionId, input.text)
     input.onAck()
     update({ text: preview, done: false })
     return answer(input.sessionId, signal)
@@ -33,6 +34,7 @@ vi.mock('../../src/main/gemini-web/geminiWebClient', () => ({
   probeGeminiWebSession: async () => ({ signedIn: true }),
   sendAndStreamGeminiWebMessage: async (p) => {
     const sessionId = p.sessionId ?? 'iso-gemini-web'
+    submit(sessionId, p.text)
     p.onEvent({ type: 'accepted', sessionId })
     p.onEvent({ type: 'stream', sessionId, text: preview, done: false })
     const { text } = await answer(sessionId, p.isolated.signal)
@@ -45,6 +47,12 @@ const nodeId = 'mac-wire-ci'
 const providers = ['grok', 'meta-muse', 'gemini-web']
 const interruptions = []
 const sends = []
+const histories = new Map([['desktop-primary', ['private history sentinel']]])
+function submit(session = 'desktop-primary', text) {
+  const history = histories.get(session) ?? []
+  history.push(text)
+  histories.set(session, history)
+}
 let preview, reply, hold
 async function answer(session, signal) {
   sends.push(session)
@@ -67,7 +75,13 @@ function adapters(store) {
     [
       'grok',
       grokRelay(store, store, {
-        getClient: async () => ({ unary: request, sendUserMessage: async () => ({ ok: true }) }),
+        getClient: async () => ({
+          unary: request,
+          sendUserMessage: async ({ sessionId, text }) => {
+            submit(sessionId, text)
+            return { ok: true }
+          },
+        }),
         watchReply: async (_, p) => {
           p.onDelta({ text: preview, done: false })
           return answer(p.sessionId, p.signal)
@@ -178,6 +192,7 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
     const { accountId } = owner
     expect(mac.accountId).toBe(accountId)
     expect(peer.accountId).not.toBe(accountId)
+    expect(peer.device.tenantId).toBe(owner.device.tenantId)
     expect(mac.device.deviceId).not.toBe(owner.device.deviceId)
     const store = new DesktopServerProfileStore({
       userDataDir: join(dir, 'desktop'),
@@ -286,12 +301,16 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       const { ticket } = await web.issueHubWsTicket(auth)
       const events = [],
         subscribed = []
-      let ready = false
+      let ready = false,
+        synchronized = false
       const socket = web.connectHubWebSocket({
         ticket,
         wsUrl: endpointUrl.replace('http', 'ws') + '/api/hub/v1/ws',
         onReady: () => {
           ready = true
+        },
+        onConfigSynced: () => {
+          synchronized = true
         },
         onSubscribed: (frame) => subscribed.push(frame.conversationId),
         onEvent: (frame) => {
@@ -304,6 +323,10 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       await wait(() => expect(ready).toBe(true))
       return {
         events,
+        async barrier() {
+          socket.syncConfig(0)
+          await wait(() => expect(synchronized).toBe(true))
+        },
         async subscribe(id) {
           socket.subscribe(id)
           await wait(() => expect(subscribed).toContain(id))
@@ -400,6 +423,12 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
         expect(sends.filter((s) => s === 'iso-' + p)).toHaveLength(round)
       }
     }
+    expect(histories.get('desktop-primary')).toEqual(['private history sentinel'])
+    for (const p of providers) {
+      expect(histories.get('iso-' + p)).toHaveLength(2)
+      expect(histories.get('iso-' + p)[1]).not.toContain('question 1')
+    }
+    expect(JSON.stringify(leases)).not.toContain('private history sentinel')
     console.log('2 two-device continuation, ephemeral WS and dedup passed')
     // Drop the worker after the Hub acknowledged acceptance. The recovering
     // node can report a timeout but must never send another provider request.
@@ -422,6 +451,8 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
     await wait(() =>
       expect(uiJobs()?.[ids[0]]?.find((j) => j.jobId === stalled.jobId)?.state).toBe('timeout'),
     )
+    expect(interruptions).toEqual(['InterruptGrokBotAgentRun'])
+    const beforeCancel = interruptions.length
     console.log('3 accepted timeout passed')
     for (const [i, p] of providers.entries()) {
       const l = await running(i, 'cancel ' + p)
@@ -431,7 +462,7 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       expect(done.res.cancellationOutcome).toBe(i === 2 ? 'local_wait_aborted' : 'remote_interrupted')
       expect((await raw(path(l, 'complete'), mac, late, 409)).code).toBe('RUN_ALREADY_TERMINAL')
     }
-    expect(interruptions).toEqual(['InterruptGrokBotAgentRun', 'chat.cancel'])
+    expect(interruptions.slice(beforeCancel)).toEqual(['InterruptGrokBotAgentRun', 'chat.cancel'])
     expect(sends).toHaveLength(10)
     console.log('4 cancellation passed')
     hold = false
@@ -467,8 +498,10 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
     expect((await jobs(2)).find((j) => j.jobId === revoked.jobId).state).toBe('revoked_cancelled')
     expect((await raw(path(revoked, 'complete'), mac, late, 403)).code).toBe('COLLAB_PERMISSION_REVOKED')
     await wait(() => expect(live.events.some((e) => e.type === 'bot.revoked')).toBe(true))
-    console.log('6 in-flight revocation passed')
     worker.stop()
+    await other.barrier()
+    expect(JSON.stringify(other.events)).not.toContain(keys[2])
+    console.log('6 in-flight revocation passed')
     hold = false
     await expect(open(peer, 0)).rejects.toMatchObject({ status: 403, code: 'ISOLATED_ACCOUNT_DENIED' })
     expect((await raw('directory/bots', peer)).bots).toHaveLength(0)
