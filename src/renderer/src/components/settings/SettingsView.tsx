@@ -367,7 +367,6 @@ export function SettingsView() {
 
                 <OverviewSection
                   active={settingsTab === 'overview'}
-                  accountsByPlatform={accountsByPlatform}
                   poolCount={proxyPool.pool.length}
                   busy={busy}
                   onReconnectOffline={() => void handleReconnectAll(true)}
