@@ -176,18 +176,20 @@ public actor HubApiClient {
 
     // MARK: - 2A. Account Auth Discovery, Password/Invite Login, Forced Password Change & OAuth Exchange
 
-    /// Discovers Hub identity, protocol compatibility, clock offset, and auth methods (`/health` + `/auth/methods`)
-    /// BEFORE a local `(hubId, accountId)` domain exists so users can sign in with only Hub URL + credentials.
-    public static func discoverServer(
-        endpointUrl: String,
-        allowLoopbackHttp: Bool = false,
-        session: URLSession? = nil,
-        clientVersion: String = HubProtocolConstants.clientVersion,
-        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
-    ) async throws -> HubDiscoveredServer {
-        let baseURL = try HubTransportSecurity.validateEndpointURL(endpointUrl, allowLoopback: allowLoopbackHttp)
-        let activeSession = session ?? HubTransportSecurity.makeSecureSession()
+    private struct AuthHealthProbeResult: Sendable {
+        let serverInfo: HubServerInfo
+        let healthMethods: HubAuthMethodsInfo
+        let clockOffsetMs: Int64
+    }
 
+    private static func probeHealthForAuth(
+        baseURL: URL,
+        allowLoopbackHttp: Bool,
+        expectedHubId: String?,
+        clientVersion: String,
+        session: URLSession,
+        nowMs: @escaping @Sendable () -> Int64
+    ) async throws -> AuthHealthProbeResult {
         let startMs = nowMs()
         let healthJson = try await unauthenticatedRequest(
             baseURL: baseURL,
@@ -197,7 +199,7 @@ public actor HubApiClient {
             queryItems: [URLQueryItem(name: "clientVersion", value: clientVersion)],
             body: nil,
             extraHeaders: ["X-Client-Version": clientVersion],
-            session: activeSession,
+            session: session,
             serverNowMs: startMs
         )
         let endMs = nowMs()
@@ -213,6 +215,9 @@ public actor HubApiClient {
               HubProfile.isValidIdentifier(serverHubId)
         else {
             throw HubClientError.malformedResponse("Missing or invalid hubId in /health")
+        }
+        if let expectedHubId, serverHubId != expectedHubId {
+            throw HubClientError.hubIdentityMismatch(expected: expectedHubId, actual: serverHubId)
         }
         let minVerString = (healthJson["minClientVersion"] as? String) ?? "unknown"
         guard let minVer = HubSemVer(parsing: minVerString),
@@ -243,37 +248,13 @@ public actor HubApiClient {
         let healthOAuth = HubOAuthProvider.normalizeList(
             healthAuthObj?["oauthProviders"] ?? healthJson["oauthProviders"]
         )
-
-        var resolvedMethods = HubAuthMethodsInfo(
+        let healthMethods = HubAuthMethodsInfo(
             passwordEnabled: true,
             selfRegistrationEnabled: healthSelfReg,
             registrationPolicy: healthPolicy,
             oauthProviders: healthOAuth,
             source: "health_fallback"
         )
-
-        do {
-            let methodsJson = try await unauthenticatedRequest(
-                baseURL: baseURL,
-                allowLoopbackHttp: allowLoopbackHttp,
-                path: "auth/methods",
-                method: "GET",
-                queryItems: [],
-                body: nil,
-                extraHeaders: ["X-Client-Version": clientVersion],
-                session: activeSession,
-                serverNowMs: serverTimeMs
-            )
-            resolvedMethods = parseAuthMethods(from: methodsJson, fallback: resolvedMethods)
-        } catch let error as HubClientError {
-            // Older Hub baselines without `/auth/methods` fall back safely to `/health` auth block.
-            if case .httpRejected(let status, _, _) = error, status == 404 || status == 405 || status == 501 {
-                // Keep health fallback.
-            } else {
-                throw error
-            }
-        }
-
         let capabilities = (healthJson["capabilities"] as? [Any])?.compactMap { $0 as? String } ?? []
         let publicOrigin = (healthJson["publicOrigin"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let serverInfo = HubServerInfo(
@@ -288,6 +269,73 @@ public actor HubApiClient {
             wsPath: (healthJson["wsPath"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/api/hub/v1/ws",
             serverTimeMs: serverTimeMs,
             publicOrigin: publicOrigin,
+            selfRegistrationEnabled: healthMethods.selfRegistrationEnabled,
+            registrationPolicy: healthMethods.registrationPolicy,
+            oauthProviders: healthMethods.oauthProviders
+        )
+        return AuthHealthProbeResult(
+            serverInfo: serverInfo,
+            healthMethods: healthMethods,
+            clockOffsetMs: offsetFromStart
+        )
+    }
+
+    /// Discovers Hub identity, protocol compatibility, clock offset, and auth methods (`/health` + `/auth/methods`)
+    /// BEFORE a local `(hubId, accountId)` domain exists so users can sign in with only Hub URL + credentials.
+    public static func discoverServer(
+        endpointUrl: String,
+        allowLoopbackHttp: Bool = false,
+        session: URLSession? = nil,
+        clientVersion: String = HubProtocolConstants.clientVersion,
+        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    ) async throws -> HubDiscoveredServer {
+        let baseURL = try HubTransportSecurity.validateEndpointURL(endpointUrl, allowLoopback: allowLoopbackHttp)
+        let activeSession = session ?? HubTransportSecurity.makeSecureSession()
+
+        let probed = try await probeHealthForAuth(
+            baseURL: baseURL,
+            allowLoopbackHttp: allowLoopbackHttp,
+            expectedHubId: nil,
+            clientVersion: clientVersion,
+            session: activeSession,
+            nowMs: nowMs
+        )
+
+        var resolvedMethods = probed.healthMethods
+        do {
+            let methodsJson = try await unauthenticatedRequest(
+                baseURL: baseURL,
+                allowLoopbackHttp: allowLoopbackHttp,
+                path: "auth/methods",
+                method: "GET",
+                queryItems: [],
+                body: nil,
+                extraHeaders: ["X-Client-Version": clientVersion],
+                session: activeSession,
+                serverNowMs: nowMs() + probed.clockOffsetMs
+            )
+            resolvedMethods = parseAuthMethods(from: methodsJson, fallback: resolvedMethods)
+        } catch let error as HubClientError {
+            // Older Hub baselines without `/auth/methods` fall back safely to `/health` auth block.
+            if case .httpRejected(let status, _, _) = error, status == 404 || status == 405 || status == 501 {
+                // Keep health fallback.
+            } else {
+                throw error
+            }
+        }
+
+        let serverInfo = HubServerInfo(
+            runtime: probed.serverInfo.runtime,
+            hubId: probed.serverInfo.hubId,
+            hubVersion: probed.serverInfo.hubVersion,
+            buildCommit: probed.serverInfo.buildCommit,
+            builtAt: probed.serverInfo.builtAt,
+            protocolVersion: probed.serverInfo.protocolVersion,
+            minClientVersion: probed.serverInfo.minClientVersion,
+            capabilities: probed.serverInfo.capabilities,
+            wsPath: probed.serverInfo.wsPath,
+            serverTimeMs: probed.serverInfo.serverTimeMs,
+            publicOrigin: probed.serverInfo.publicOrigin,
             selfRegistrationEnabled: resolvedMethods.selfRegistrationEnabled,
             registrationPolicy: resolvedMethods.registrationPolicy,
             oauthProviders: resolvedMethods.oauthProviders
@@ -297,7 +345,82 @@ public actor HubApiClient {
             endpointUrl: endpointUrl.trimmingCharacters(in: .whitespacesAndNewlines),
             allowLoopbackHttp: allowLoopbackHttp,
             serverInfo: serverInfo,
-            authMethods: resolvedMethods
+            authMethods: resolvedMethods,
+            clockOffsetMs: probed.clockOffsetMs
+        )
+    }
+
+    /// Previews and validates an admin invite token via `GET /api/hub/v1/auth/invites/:token`.
+    /// Maps `INVITE_INVALID`, `INVITE_EXPIRED`, `INVITE_EXHAUSTED`, `INVITE_REVOKED`, and `RATE_LIMITED`
+    /// into structured restricted errors before launching password registration or OAuth browser sessions.
+    @discardableResult
+    public static func previewInvite(
+        discovered: HubDiscoveredServer,
+        inviteToken: String,
+        session: URLSession? = nil,
+        clientVersion: String = HubProtocolConstants.clientVersion,
+        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    ) async throws -> HubInvitePreview {
+        let cleanInvite = inviteToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanInvite.isEmpty,
+              cleanInvite != ".",
+              cleanInvite != "..",
+              !cleanInvite.contains("/"),
+              !cleanInvite.contains("\\"),
+              !cleanInvite.contains("?"),
+              !cleanInvite.contains("#"),
+              !cleanInvite.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+        else {
+            throw HubClientError.authRestricted(
+                HubAuthErrorDescriptor.describe(rawCode: "INVITE_INVALID")
+            )
+        }
+        let baseURL = try HubTransportSecurity.validateEndpointURL(
+            discovered.endpointUrl,
+            allowLoopback: discovered.allowLoopbackHttp
+        )
+        let activeSession = session ?? HubTransportSecurity.makeSecureSession()
+
+        let response = try await unauthenticatedRequest(
+            baseURL: baseURL,
+            allowLoopbackHttp: discovered.allowLoopbackHttp,
+            path: "auth/invites/\(cleanInvite)",
+            method: "GET",
+            queryItems: [],
+            body: nil,
+            extraHeaders: ["X-Client-Version": clientVersion],
+            session: activeSession,
+            serverNowMs: nowMs() + discovered.clockOffsetMs
+        )
+
+        let valid = (response["valid"] as? Bool) ?? true
+        let status = (response["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "valid"
+        if !valid {
+            let normalizedStatus = status.lowercased()
+            let mappedRawCode: String
+            switch normalizedStatus {
+            case "expired", "invite_expired":
+                mappedRawCode = "INVITE_EXPIRED"
+            case "exhausted", "invite_exhausted":
+                mappedRawCode = "INVITE_EXHAUSTED"
+            case "revoked", "invite_revoked":
+                mappedRawCode = "INVITE_REVOKED"
+            default:
+                mappedRawCode = (response["code"] as? String) ?? "INVITE_INVALID"
+            }
+            throw HubClientError.authRestricted(
+                HubAuthErrorDescriptor.describe(rawCode: mappedRawCode)
+            )
+        }
+
+        return HubInvitePreview(
+            valid: true,
+            status: status,
+            role: HubUserRole(wireValue: response["role"] as? String),
+            uses: staticIntValue(response["uses"]) ?? 0,
+            maxUses: staticIntValue(response["maxUses"]) ?? 1,
+            expiresAtMs: staticInt64Value(response["expiresAtMs"]),
+            oauthProviders: HubOAuthProvider.normalizeList(response["oauthProviders"])
         )
     }
 
@@ -345,6 +468,7 @@ public actor HubApiClient {
             payload["tenantId"] = tenantId.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
+        let requestServerNow = nowMs() + discovered.clockOffsetMs
         let response = try await unauthenticatedRequest(
             baseURL: baseURL,
             allowLoopbackHttp: discovered.allowLoopbackHttp,
@@ -354,8 +478,9 @@ public actor HubApiClient {
             body: payload,
             extraHeaders: ["X-Client-Version": clientVersion],
             session: activeSession,
-            serverNowMs: discovered.serverInfo.serverTimeMs
+            serverNowMs: requestServerNow
         )
+        let responseServerNow = nowMs() + discovered.clockOffsetMs
 
         return try persistAuthenticatedLogin(
             response: response,
@@ -366,7 +491,7 @@ public actor HubApiClient {
             displayNameOverride: displayName,
             fallbackScopes: requestedScopes,
             store: store,
-            serverNowMs: discovered.serverInfo.serverTimeMs
+            serverNowMs: responseServerNow
         )
     }
 
@@ -384,7 +509,8 @@ public actor HubApiClient {
         includeAttachmentRead: Bool = false,
         store: HubDomainStore,
         session: URLSession? = nil,
-        clientVersion: String = HubProtocolConstants.clientVersion
+        clientVersion: String = HubProtocolConstants.clientVersion,
+        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     ) async throws -> HubInviteRegisterResult {
         let cleanInvite = inviteToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanInvite.isEmpty else {
@@ -419,6 +545,7 @@ public actor HubApiClient {
             payload["displayName"] = displayName
         }
 
+        let requestServerNow = nowMs() + discovered.clockOffsetMs
         let response = try await unauthenticatedRequest(
             baseURL: baseURL,
             allowLoopbackHttp: discovered.allowLoopbackHttp,
@@ -428,7 +555,7 @@ public actor HubApiClient {
             body: payload,
             extraHeaders: ["X-Client-Version": clientVersion],
             session: activeSession,
-            serverNowMs: discovered.serverInfo.serverTimeMs
+            serverNowMs: requestServerNow
         )
 
         // If backend issued device session directly in register response, bind domain immediately.
@@ -436,6 +563,7 @@ public actor HubApiClient {
            response["accessToken"] is String,
            response["refreshToken"] is String
         {
+            let responseServerNow = nowMs() + discovered.clockOffsetMs
             let loginResult = try persistAuthenticatedLogin(
                 response: response,
                 expectedHubId: discovered.serverInfo.hubId,
@@ -445,7 +573,7 @@ public actor HubApiClient {
                 displayNameOverride: nil,
                 fallbackScopes: requestedScopes,
                 store: store,
-                serverNowMs: discovered.serverInfo.serverTimeMs
+                serverNowMs: responseServerNow
             )
             return HubInviteRegisterResult(
                 user: loginResult.user,
@@ -487,7 +615,26 @@ public actor HubApiClient {
             requestedScopes.append(HubProtocolConstants.attachmentReadScope)
         }
 
-        let serverNow = serverInfo?.serverTimeMs ?? nowMs()
+        let resolvedClockOffsetMs: Int64
+        var resolvedServerInfo = serverInfo
+        let skewLimit = HubProtocolConstants.maxClockSkewMs
+        if let pendingOffset = pending.clockOffsetMs, (-skewLimit...skewLimit).contains(pendingOffset) {
+            resolvedClockOffsetMs = pendingOffset
+        } else {
+            let probed = try await probeHealthForAuth(
+                baseURL: baseURL,
+                allowLoopbackHttp: pending.allowLoopbackHttp,
+                expectedHubId: pending.hubId,
+                clientVersion: clientVersion,
+                session: activeSession,
+                nowMs: nowMs
+            )
+            resolvedClockOffsetMs = probed.clockOffsetMs
+            if resolvedServerInfo == nil {
+                resolvedServerInfo = probed.serverInfo
+            }
+        }
+
         let payload: [String: Any] = [
             "provider": pending.provider.rawValue,
             "exchangeCode": verification.exchangeCode,
@@ -498,6 +645,7 @@ public actor HubApiClient {
             "requestedScopes": requestedScopes
         ]
 
+        let requestServerNow = nowMs() + resolvedClockOffsetMs
         let response = try await unauthenticatedRequest(
             baseURL: baseURL,
             allowLoopbackHttp: pending.allowLoopbackHttp,
@@ -507,19 +655,20 @@ public actor HubApiClient {
             body: payload,
             extraHeaders: ["X-Client-Version": clientVersion],
             session: activeSession,
-            serverNowMs: serverNow
+            serverNowMs: requestServerNow
         )
+        let responseServerNow = nowMs() + resolvedClockOffsetMs
 
         return try persistAuthenticatedLogin(
             response: response,
             expectedHubId: pending.hubId,
             endpointUrl: pending.endpointUrl,
             allowLoopbackHttp: pending.allowLoopbackHttp,
-            serverInfo: serverInfo,
+            serverInfo: resolvedServerInfo,
             displayNameOverride: displayName,
             fallbackScopes: requestedScopes,
             store: store,
-            serverNowMs: serverNow
+            serverNowMs: responseServerNow
         )
     }
 
@@ -697,6 +846,16 @@ public actor HubApiClient {
             throw HubClientError.notAuthenticated
         }
 
+        // Calibrate clock offset before sending the mutating password-change request so
+        // `X-Hub-Timestamp` lands inside Rust Hub's ±60s replay window even on a fresh client
+        // created right after `MUST_CHANGE_PASSWORD` login.
+        if clockOffsetMs == nil {
+            _ = try await probe()
+        }
+        if state.blocked {
+            throw HubClientError.hubBlocked(state.blockReason ?? "Incompatible Hub")
+        }
+
         // Only refresh preemptively when NOT in MUST_CHANGE_PASSWORD gate and the access token is near expiry.
         // Rust Hub's `/sessions/refresh` rejects `must_change_password` sessions with 403 MUST_CHANGE_PASSWORD,
         // and wrong `currentPassword` returns 401 UNAUTHORIZED — NEVER enter an automatic 401 -> refresh -> retry loop.
@@ -726,7 +885,8 @@ public actor HubApiClient {
                 scopedConversationId: nil
             )
         } catch HubClientError.unauthorized {
-            // Preserve the active session grant so the user can retry immediately with the correct current password.
+            // Only generic 401 UNAUTHORIZED (wrong currentPassword) maps to INVALID_CREDENTIALS;
+            // `REPLAY_DETECTED`, `TOKEN_EXPIRED`, `USER_DISABLED`, and `DEVICE_REVOKED` propagate distinctly.
             throw HubClientError.authRestricted(
                 HubAuthErrorDescriptor.describe(
                     rawCode: "INVALID_CREDENTIALS",
@@ -1041,6 +1201,14 @@ public actor HubApiClient {
         if let n = raw as? Int { return Int64(n) }
         if let n = raw as? NSNumber { return n.int64Value }
         if let s = raw as? String, let n = Int64(s) { return n }
+        return nil
+    }
+
+    private static func staticIntValue(_ raw: Any?) -> Int? {
+        if let n = raw as? Int { return n }
+        if let n = raw as? Int64 { return Int(n) }
+        if let n = raw as? NSNumber { return n.intValue }
+        if let s = raw as? String, let n = Int(s) { return n }
         return nil
     }
 
@@ -3407,7 +3575,7 @@ public actor HubApiClient {
         if error is CancellationError { return true }
         if let hubError = error as? HubClientError {
             switch hubError {
-            case .unauthorized, .deviceRevoked, .membershipRevoked,
+            case .unauthorized, .replayDetected, .tokenExpired, .deviceRevoked, .membershipRevoked,
                  .hubIdentityMismatch, .unsafeEndpoint, .notAuthenticated,
                  .hubBlocked, .clientVersionUnsupported, .incompatibleProtocol,
                  .clockSkewExceeded, .policyConfirmationMismatch:
@@ -3469,8 +3637,8 @@ public actor HubApiClient {
                 maxResponseBytes: maxResponseBytes,
                 scopedConversationId: scopedConversationId
             )
-        } catch HubClientError.unauthorized {
-            // Normal 401 / 4401: preserve credentials and perform ONE refresh rotation before retrying.
+        } catch HubClientError.unauthorized, HubClientError.tokenExpired {
+            // Normal 401 / 4401 or TOKEN_EXPIRED: preserve credentials and perform ONE refresh rotation before retrying.
             let rotated = try await validAccessToken(forceRefresh: true)
             return try await rawRequest(
                 path: path,
@@ -3608,7 +3776,11 @@ public actor HubApiClient {
         }
 
         // Explicit device/credential revocation always clears ONLY current (hubId, accountId) domain.
-        if lowerCode == "device_revoked" || lowerCode == "credential_revoked" {
+        if lowerCode == "device_revoked"
+            || lowerCode == "credential_revoked"
+            || lowerCode == "force_logout"
+            || lowerCode == "token_revoked"
+        {
             if state.grant != nil {
                 invalidateCurrentDomainCredentials(
                     restriction: HubAuthErrorDescriptor.describe(rawCode: code ?? "DEVICE_REVOKED")
@@ -3633,7 +3805,7 @@ public actor HubApiClient {
             throw HubClientError.authRestricted(structuredAuth)
         }
 
-        // 401 / 4401 handling differs strictly by endpoint.
+        // 401 / 4401 handling differs strictly by endpoint and reason code.
         if http.statusCode == 401 || http.statusCode == 4401 {
             if isPairingEndpoint {
                 throw HubClientError.invalidPairing
@@ -3641,6 +3813,12 @@ public actor HubApiClient {
             if isRefreshEndpoint {
                 invalidateCurrentDomainCredentials()
                 throw HubClientError.deviceRevoked(code: code ?? "refresh_unauthorized")
+            }
+            if lowerCode == "replay_detected" {
+                throw HubClientError.replayDetected(message: message)
+            }
+            if lowerCode == "token_expired" {
+                throw HubClientError.tokenExpired(message: message)
             }
             throw HubClientError.unauthorized
         }

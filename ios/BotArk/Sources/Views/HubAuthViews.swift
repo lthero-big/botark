@@ -416,10 +416,58 @@ struct HubAuthSignInSheet: View {
                 )
             }
 
-            SecureField("管理员邀请码 (hubinv_...)", text: $inviteToken)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .textFieldStyle(.roundedBorder)
+            HStack(spacing: 8) {
+                SecureField("管理员邀请码 (hubinv_...)", text: $inviteToken)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: inviteToken) { _, _ in
+                        hubStore.clearInvitePreview()
+                    }
+
+                Button {
+                    localError = nil
+                    Task {
+                        _ = await hubStore.previewInvite(
+                            discovered: discovered,
+                            inviteToken: inviteToken
+                        )
+                    }
+                } label: {
+                    Text("预检")
+                        .font(ArkFont.semibold(12))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                        .background(ArkTheme.obsidian, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(
+                    hubStore.isBusy
+                        || inviteToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+
+            if let preview = hubStore.invitePreview, preview.valid {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(ArkTheme.emerald)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("邀请码有效 · 角色：\(preview.role == .admin ? "管理员" : "成员") · 剩余次数：\(preview.remainingUses)/\(preview.maxUses)")
+                            .font(ArkFont.medium(11.5))
+                            .foregroundStyle(.primary)
+                        if let expiresAtMs = preview.expiresAtMs {
+                            let expiry = Date(timeIntervalSince1970: TimeInterval(expiresAtMs) / 1000)
+                            Text("有效期至：\(expiry.formatted(date: .abbreviated, time: .shortened))")
+                                .font(ArkFont.regular(10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .background(ArkTheme.emerald.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
 
             TextField("邮箱", text: $inviteEmail)
                 .textInputAutocapitalization(.never)
@@ -494,11 +542,16 @@ struct HubAuthSignInSheet: View {
             ForEach(HubAuthViewLogic.visibleOAuthProviders(for: discovered.authMethods)) { provider in
                 Button {
                     localError = nil
+                    let trimmedInvite = inviteToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if mode == .invite && trimmedInvite.isEmpty {
+                        localError = "请先输入管理员邀请码并预检有效性，再使用外部 OAuth 激活。"
+                        return
+                    }
                     Task {
                         let result = await hubStore.signInWithOAuth(
                             discovered: discovered,
                             provider: provider,
-                            inviteToken: mode == .invite ? inviteToken : nil,
+                            inviteToken: mode == .invite ? trimmedInvite : nil,
                             deviceName: deviceName,
                             includeAttachmentRead: includeAttachmentRead
                         )
