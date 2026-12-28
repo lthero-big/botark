@@ -96,7 +96,7 @@ import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { IconButton } from '@/components/ui/IconButton'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { useGlide } from '@/hooks/useGlide'
-import { isElectron } from '@/lib/bridge'
+import { isElectron, isPureWebBrowser } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { getOfficialHttpsUrl } from '@/lib/platformCapabilities'
 import { getBotAccounts } from '@/lib/selectors'
@@ -116,17 +116,40 @@ import {
 } from './platformInspector'
 import { t } from '@/lib/i18n'
 
+function findMatchedHubBot(
+  bot: Bot,
+  hubScope: ReturnType<ReturnType<typeof useHubConnectionStore.getState>['getActiveScopedData']>
+) {
+  if (!hubScope) return undefined
+  return (
+    hubScope.bots.find((entry) => entry.routeKey === bot.id || entry.route.botId === bot.id) ??
+    hubScope.bots.find(
+      (entry) => entry.providerId === bot.platformId && entry.route.accountId === bot.activeAccountId
+    )
+  )
+}
+
+/**
+ * Pure guard for hiding desktop-local credential/login forms and desktop IPC panels
+ * inside right-side `InfoPanel` (`RHEA-773` Defect #3 · zero-credential Web boundary).
+ */
+export function shouldHideDesktopLocalInfoControls(params: {
+  readonly isWebRuntime?: boolean
+  readonly matchedHubLocality?: 'cloud_bot' | 'desktop_local_node'
+  readonly hasLocalStoreBot: boolean
+}): boolean {
+  const webRuntime = params.isWebRuntime ?? isPureWebBrowser()
+  if (webRuntime) return true
+  return params.matchedHubLocality === 'desktop_local_node' && !params.hasLocalStoreBot
+}
+
 function resolveInspectorBotAvailability(
   bot: Bot,
   account: BotAccount | undefined,
   hubScope: ReturnType<ReturnType<typeof useHubConnectionStore.getState>['getActiveScopedData']>
 ) {
   const hubNodes = hubScope?.nodes ?? []
-  const matchedHubBot = hubScope?.bots.find(
-    (entry) =>
-      entry.routeKey === bot.id ||
-      (entry.providerId === bot.platformId && entry.route.accountId === bot.activeAccountId)
-  )
+  const matchedHubBot = findMatchedHubBot(bot, hubScope)
   if (matchedHubBot) {
     return resolveHubBotAvailability({
       bot: matchedHubBot,
@@ -154,7 +177,15 @@ function resolveInspectorBotAvailability(
 }
 
 /** Compact header row: avatar (click: appearance editor), name (click: rename), orthogonal status & platform. */
-function BotHero({ bot, account }: { bot: Bot; account?: BotAccount }) {
+function BotHero({
+  bot,
+  account,
+  readOnlyRemote = false
+}: {
+  bot: Bot
+  account?: BotAccount
+  readOnlyRemote?: boolean
+}) {
   const renameBot = useBotStore((s) => s.renameBot)
   const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
   const typing = useBotStore((s) => s.typing[bot.id] === true)
@@ -228,54 +259,24 @@ function BotHero({ bot, account }: { bot: Bot; account?: BotAccount }) {
           />
           <span className="truncate text-ink-muted">· {inspector.displayName}</span>
         </div>
-        {hubScope && (() => {
-          const matched = hubScope.bots.find(
-            (entry) =>
-              entry.routeKey === bot.id ||
-              entry.route.botId === bot.id ||
-              (entry.providerId === bot.platformId && entry.route.accountId === bot.activeAccountId)
-          )
-          const route = matched?.route ?? {
-            hubId: hubScope.hubId,
-            providerId: bot.platformId,
-            accountId: bot.activeAccountId,
-            botId: bot.id
-          }
-          return (
-            <dl
-              data-testid="info-panel-bot-tuple"
-              className="mt-2 space-y-0.5 rounded-lg bg-sunken/70 px-2.5 py-1.5 font-mono text-[10.5px] leading-4 text-ink-muted"
-            >
-              <div className="truncate" title={`hubId: ${route.hubId}`}>
-                <dt className="inline text-ink-faint">hubId: </dt>
-                <dd className="inline text-ink-secondary">{route.hubId}</dd>
-              </div>
-              <div className="truncate" title={`providerId: ${route.providerId}`}>
-                <dt className="inline text-ink-faint">providerId: </dt>
-                <dd className="inline text-ink-secondary">{route.providerId}</dd>
-              </div>
-              <div className="truncate" title={`accountId: ${route.accountId}`}>
-                <dt className="inline text-ink-faint">accountId: </dt>
-                <dd className="inline text-ink-secondary">{route.accountId}</dd>
-              </div>
-              <div className="truncate" title={`botId: ${route.botId}`}>
-                <dt className="inline text-ink-faint">botId: </dt>
-                <dd className="inline text-ink-secondary">{route.botId}</dd>
-              </div>
-            </dl>
-          )
-        })()}
       </div>
       <div className="flex shrink-0 items-center gap-0.5">
         <IconButton
           label={desktopCopy('该 Bot 独立设置', 'Bot settings')}
-          onClick={() => setSettingsOpen(true, defaultSettingsTabForPlatform(bot.platformId))}
+          onClick={() =>
+            setSettingsOpen(
+              true,
+              readOnlyRemote ? 'bot-connections' : defaultSettingsTabForPlatform(bot.platformId)
+            )
+          }
         >
           <Settings2 />
         </IconButton>
-        <IconButton label={t('Rename')} onClick={() => setEditing(true)}>
-          <Pencil />
-        </IconButton>
+        {!readOnlyRemote && (
+          <IconButton label={t('Rename')} onClick={() => setEditing(true)}>
+            <Pencil />
+          </IconButton>
+        )}
       </div>
     </div>
   )
@@ -425,6 +426,8 @@ function OpenInfoPanel({
   const [storeActiveAccount, ...storeAccounts] = useBotStore(
     useShallow((s) => [s.accounts[bot.activeAccountId], ...getBotAccounts(bot, s.accounts)] as const)
   )
+  const hasLocalStoreBot = useBotStore((s) => s.bots.some((b) => b.id === bot.id))
+  const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
   const activeAccount = storeActiveAccount ?? overrideAccount
   const accounts = storeAccounts.length > 0 ? storeAccounts : overrideAccount ? [overrideAccount] : []
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
@@ -432,12 +435,26 @@ function OpenInfoPanel({
   const openHubOpsDrawer = useUnifiedSurfaceStore((s) => s.openHubOpsDrawer)
   const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const matchedHubBot = findMatchedHubBot(bot, hubScope)
+  const hideDesktopLocalControls = shouldHideDesktopLocalInfoControls({
+    matchedHubLocality: matchedHubBot?.locality,
+    hasLocalStoreBot
+  })
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false)
   const coordinationRoomId = useRooms((s) => s.rooms.find((r) => r.coordinatorId === bot.id)?.id)
   const inspector = getPlatformInspector(bot.platformId)
-  const activeTab = resolveInspectorTab(bot.platformId, requestedTab)
+  const activeTab = hideDesktopLocalControls ? 'overview' : resolveInspectorTab(bot.platformId, requestedTab)
   const activeTabLabel = inspector.tabs.find((item) => item.id === activeTab)?.label ?? 'Overview'
   const officialUrl = getOfficialHttpsUrl(bot.platformId)
   const availability = resolveInspectorBotAvailability(bot, activeAccount, hubScope)
+  const diagnosticRoute = hubScope
+    ? matchedHubBot?.route ?? {
+        hubId: hubScope.hubId,
+        providerId: bot.platformId,
+        accountId: bot.activeAccountId,
+        botId: bot.id
+      }
+    : null
 
   return (
     <>
@@ -453,16 +470,109 @@ function OpenInfoPanel({
       </PaneHeader>
 
       <div className="min-h-0 flex-1 overflow-y-auto pb-4">
-        <BotHero key={bot.id} bot={bot} account={activeAccount} />
-        <Tabs
-          tabs={inspector.tabs}
-          platformKey={bot.platformId}
-          tab={activeTab}
-          onChange={setTab}
-        />
+        <BotHero key={bot.id} bot={bot} account={activeAccount} readOnlyRemote={hideDesktopLocalControls} />
+        {!hideDesktopLocalControls && (
+          <Tabs
+            tabs={inspector.tabs}
+            platformKey={bot.platformId}
+            tab={activeTab}
+            onChange={setTab}
+          />
+        )}
 
         <div key={`${bot.id}:${activeTab}`} className="animate-veil-in">
-          {activeTab === 'overview' ? (
+          {hideDesktopLocalControls ? (
+            <Section title={desktopCopy('执行位置与同步', 'Execution & Sync')}>
+              <div className="space-y-2.5 text-[12px]" data-testid="info-panel-remote-summary">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-ink-muted">{desktopCopy('执行状态', 'Availability')}</span>
+                  <BotAvailabilityBadge resolution={availability} variant="inline" />
+                </div>
+                <p className="text-[11.5px] leading-relaxed text-ink-secondary">{availability.detail}</p>
+                <p className="rounded-lg bg-sunken/70 px-2.5 py-2 text-[11px] leading-relaxed text-ink-muted">
+                  {desktopCopy(
+                    '平台登录态与凭据仅保存在授权桌面节点，Web 端不采集或上传本机 Cookie / Token。',
+                    'Platform sessions stay on the authorized desktop execution node. Web never collects or uploads local cookies or tokens.'
+                  )}
+                </p>
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(true, 'bot-connections')}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface px-2 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
+                  >
+                    <Settings2 className="size-3" aria-hidden />
+                    {desktopCopy('Bot 详情', 'Bot details')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openHubOpsDrawer('server')}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface px-2 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
+                  >
+                    <Server className="size-3" aria-hidden />
+                    {desktopCopy('节点与同步', 'Sync & nodes')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openHubOpsDrawer('directory')}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface px-2 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
+                  >
+                    <Users className="size-3" aria-hidden />
+                    {desktopCopy('通讯录/委派', 'Directory')}
+                  </button>
+                  {officialUrl && (
+                    <a
+                      href={officialUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface px-2 text-[11px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
+                    >
+                      <ExternalLink className="size-3" aria-hidden />
+                      {desktopCopy('官方原生网页', 'Official web')}
+                    </a>
+                  )}
+                </div>
+                {diagnosticRoute && (
+                  <div className="border-t border-line/70 pt-2">
+                    <button
+                      type="button"
+                      data-testid="info-panel-diagnostics-toggle"
+                      aria-expanded={diagnosticsExpanded}
+                      onClick={() => setDiagnosticsExpanded((v) => !v)}
+                      className="text-[11px] font-medium text-ink-muted hover:text-ink"
+                    >
+                      {diagnosticsExpanded
+                        ? desktopCopy('收起技术诊断信息', 'Hide technical diagnostics')
+                        : desktopCopy('查看技术诊断信息', 'Show technical diagnostics')}
+                    </button>
+                    {diagnosticsExpanded && (
+                      <dl
+                        data-testid="info-panel-bot-tuple"
+                        className="mt-2 space-y-0.5 rounded-lg bg-sunken/70 px-2.5 py-1.5 font-mono text-[10.5px] leading-4 text-ink-muted"
+                      >
+                        <div className="truncate" title={`hubId: ${diagnosticRoute.hubId}`}>
+                          <dt className="inline text-ink-faint">hubId: </dt>
+                          <dd className="inline text-ink-secondary">{diagnosticRoute.hubId}</dd>
+                        </div>
+                        <div className="truncate" title={`providerId: ${diagnosticRoute.providerId}`}>
+                          <dt className="inline text-ink-faint">providerId: </dt>
+                          <dd className="inline text-ink-secondary">{diagnosticRoute.providerId}</dd>
+                        </div>
+                        <div className="truncate" title={`accountId: ${diagnosticRoute.accountId}`}>
+                          <dt className="inline text-ink-faint">accountId: </dt>
+                          <dd className="inline text-ink-secondary">{diagnosticRoute.accountId}</dd>
+                        </div>
+                        <div className="truncate" title={`botId: ${diagnosticRoute.botId}`}>
+                          <dt className="inline text-ink-faint">botId: </dt>
+                          <dd className="inline text-ink-secondary">{diagnosticRoute.botId}</dd>
+                        </div>
+                      </dl>
+                    )}
+                  </div>
+                )}
+              </div>
+            </Section>
+          ) : activeTab === 'overview' ? (
             <>
               <Section title={desktopCopy("协作调度", "Collaboration")}>
                 <label className="flex items-center gap-2 text-[13px]">
@@ -590,9 +700,47 @@ function OpenInfoPanel({
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-ink-secondary">{availability.detail}</p>
                   {hubProfile?.hubId && (
-                    <p className="truncate font-mono text-[10.5px] text-ink-muted">
-                      Hub: {hubProfile.displayName} ({hubProfile.hubId})
+                    <p className="truncate text-[11px] text-ink-muted">
+                      {desktopCopy('服务器：', 'Hub: ')}{hubProfile.displayName}
                     </p>
+                  )}
+                  {diagnosticRoute && (
+                    <div className="pt-0.5">
+                      <button
+                        type="button"
+                        data-testid="info-panel-diagnostics-toggle"
+                        aria-expanded={diagnosticsExpanded}
+                        onClick={() => setDiagnosticsExpanded((v) => !v)}
+                        className="text-[11px] font-medium text-ink-muted hover:text-ink"
+                      >
+                        {diagnosticsExpanded
+                          ? desktopCopy('收起技术诊断信息', 'Hide technical diagnostics')
+                          : desktopCopy('查看技术诊断信息', 'Show technical diagnostics')}
+                      </button>
+                      {diagnosticsExpanded && (
+                        <dl
+                          data-testid="info-panel-bot-tuple"
+                          className="mt-1.5 space-y-0.5 rounded-lg bg-sunken/70 px-2.5 py-1.5 font-mono text-[10.5px] leading-4 text-ink-muted"
+                        >
+                          <div className="truncate" title={`hubId: ${diagnosticRoute.hubId}`}>
+                            <dt className="inline text-ink-faint">hubId: </dt>
+                            <dd className="inline text-ink-secondary">{diagnosticRoute.hubId}</dd>
+                          </div>
+                          <div className="truncate" title={`providerId: ${diagnosticRoute.providerId}`}>
+                            <dt className="inline text-ink-faint">providerId: </dt>
+                            <dd className="inline text-ink-secondary">{diagnosticRoute.providerId}</dd>
+                          </div>
+                          <div className="truncate" title={`accountId: ${diagnosticRoute.accountId}`}>
+                            <dt className="inline text-ink-faint">accountId: </dt>
+                            <dd className="inline text-ink-secondary">{diagnosticRoute.accountId}</dd>
+                          </div>
+                          <div className="truncate" title={`botId: ${diagnosticRoute.botId}`}>
+                            <dt className="inline text-ink-faint">botId: </dt>
+                            <dd className="inline text-ink-secondary">{diagnosticRoute.botId}</dd>
+                          </div>
+                        </dl>
+                      )}
+                    </div>
                   )}
                   <div className="flex flex-wrap gap-1.5 pt-0.5">
                     {officialUrl && (
