@@ -527,6 +527,106 @@ export function makeHubScopeKey(hubId: string, accountId: string): string {
   return `${hubId}::${accountId}`
 }
 
+function shredDeletedMessage(msg: HubMessageView, deletedAtMs?: number, updatedAtMs?: number): HubMessageView {
+  return {
+    ...msg,
+    status: 'deleted',
+    text: '',
+    attachments: [],
+    references: [],
+    deletedAtMs: deletedAtMs ?? msg.deletedAtMs,
+    updatedAtMs: updatedAtMs !== undefined ? Math.max(msg.updatedAtMs, updatedAtMs) : msg.updatedAtMs
+  }
+}
+
+function reconcileSnapshotWithExistingMessage(
+  snap: HubMessageView,
+  existing: HubMessageView
+): HubMessageView {
+  // Strict conversation & tenant boundary guard: never merge across conversations or tenants.
+  if (existing.conversationId !== snap.conversationId) return snap
+  if (snap.tenantId && existing.tenantId && existing.tenantId !== snap.tenantId) return snap
+
+  // Terminal deletion is strictly irreversible: NEVER resurrect deleted text, attachments, or references.
+  if (snap.status === 'deleted') {
+    return shredDeletedMessage(
+      snap,
+      snap.deletedAtMs ?? existing.deletedAtMs,
+      Math.max(snap.updatedAtMs, existing.updatedAtMs)
+    )
+  }
+  if (existing.status === 'deleted') {
+    return {
+      ...snap,
+      version: Math.max(snap.version, existing.version),
+      status: 'deleted',
+      text: '',
+      attachments: [],
+      references: [],
+      deletedAtMs: existing.deletedAtMs,
+      updatedAtMs: Math.max(snap.updatedAtMs, existing.updatedAtMs)
+    }
+  }
+
+  // Authoritative monotonic version wins for active messages (protects newer WS edits from stale snapshots).
+  if (existing.version > snap.version) {
+    return {
+      ...existing,
+      tenantId: existing.tenantId || snap.tenantId,
+      authorDisplayName: existing.authorDisplayName ?? snap.authorDisplayName,
+      authorRoute: existing.authorRoute ?? snap.authorRoute,
+      replyToMessageId: existing.replyToMessageId ?? snap.replyToMessageId,
+      updatedAtMs: Math.max(existing.updatedAtMs, snap.updatedAtMs)
+    }
+  }
+  return snap
+}
+
+export function mergeSnapshotMessages(
+  snapshotMessages: readonly HubMessageView[],
+  existingMessages: readonly HubMessageView[],
+  scope?: { readonly conversationId?: string; readonly tenantId?: string }
+): readonly HubMessageView[] {
+  if (existingMessages.length === 0) return snapshotMessages
+  const targetConvId = scope?.conversationId ?? snapshotMessages[0]?.conversationId
+  const targetTenantId = scope?.tenantId ?? snapshotMessages.find((m) => Boolean(m.tenantId))?.tenantId
+
+  const matchesScope = (m: HubMessageView): boolean => {
+    if (targetConvId && m.conversationId !== targetConvId) return false
+    if (targetTenantId && m.tenantId && m.tenantId !== targetTenantId) return false
+    return true
+  }
+
+  const existingById = new Map<string, HubMessageView>()
+  for (const existing of existingMessages) {
+    if (!matchesScope(existing)) continue
+    const prev = existingById.get(existing.messageId)
+    existingById.set(
+      existing.messageId,
+      prev ? reconcileSnapshotWithExistingMessage(prev, existing) : existing
+    )
+  }
+
+  const seenIds = new Set<string>()
+  const mergedSnapshot: HubMessageView[] = []
+  let maxSnapshotSeq = 0
+  for (const snap of snapshotMessages) {
+    seenIds.add(snap.messageId)
+    if (snap.seq > maxSnapshotSeq) maxSnapshotSeq = snap.seq
+    const existing = existingById.get(snap.messageId)
+    mergedSnapshot.push(existing ? reconcileSnapshotWithExistingMessage(snap, existing) : snap)
+  }
+
+  const newerLive: HubMessageView[] = []
+  for (const existing of existingById.values()) {
+    if (existing.seq > maxSnapshotSeq && !seenIds.has(existing.messageId)) {
+      newerLive.push(existing.status === 'deleted' ? shredDeletedMessage(existing) : existing)
+    }
+  }
+  if (newerLive.length === 0) return mergedSnapshot
+  return [...mergedSnapshot, ...newerLive].sort((a, b) => a.seq - b.seq || a.createdAtMs - b.createdAtMs)
+}
+
 export function createEmptyScopedHubData(hubId: string, accountId: string): ScopedHubData {
   return {
     hubId,
@@ -1203,6 +1303,7 @@ export function mergeCollabThreadUpdate(
 }
 
 let wsGeneration = 0
+let openingDirectDmInFlightCount = 0
 function teardownActiveWs(manual = true): void {
   wsGeneration++
   wsManualClosed = manual
@@ -1234,6 +1335,7 @@ export interface HubConnectionStoreState {
   readonly wsManualDisconnected: boolean
   readonly wsLastRevokeReason: string | null
   readonly syncing: boolean
+  readonly openingDirectDm: boolean
   readonly activeBotRunsByConversationId: Record<string, readonly ActiveHubBotRun[]>
   readonly pendingSwitch: PendingSwitchRequest | null
   readonly pendingEndpointMigration: PendingEndpointMigration | null
@@ -3128,6 +3230,49 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return
     }
 
+    // Real-time inbox conversation creation (`conversation.created`) from another device on the same account
+    if (ev.type === 'conversation.created') {
+      const convKindRaw = typeof ev.payload['kind'] === 'string' ? ev.payload['kind'] : ''
+      const convKind: ConversationKind | null =
+        convKindRaw === 'dm' || convKindRaw === 'group' ? convKindRaw : null
+      if (!convKind || !frame.conversationId) {
+        return
+      }
+      const primaryBotRoute =
+        ev.payload['primaryBotRoute'] && typeof ev.payload['primaryBotRoute'] === 'object'
+          ? (ev.payload['primaryBotRoute'] as BotRouteTuple)
+          : undefined
+      if (primaryBotRoute && primaryBotRoute.hubId !== hubId) {
+        return
+      }
+      const title =
+        typeof ev.payload['title'] === 'string' && ev.payload['title'].trim()
+          ? ev.payload['title'].trim()
+          : frame.conversationId
+      updateScopeData(hubId, accountId, (prev) => {
+        if (prev.previews.some((p) => p.conversationId === frame.conversationId)) {
+          return prev
+        }
+        const preview: HubConversationPreview = {
+          conversationId: frame.conversationId,
+          kind: convKind,
+          surface: 'inbox',
+          title,
+          pinned: false,
+          lastVisibleSeq: 0,
+          unreadCount: 0,
+          lastActivityAtMs: ev.occurredAtMs,
+          ...(primaryBotRoute ? { primaryBotRoute } : {})
+        }
+        return {
+          ...prev,
+          previews: [preview, ...prev.previews]
+        }
+      })
+      scheduleDirectorySync(scopeKey)
+      return
+    }
+
     // Cross-Hub guard on message authorRoute if present
     if (
       ev.payload['authorRoute'] &&
@@ -3138,6 +3283,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return
     }
 
+    let needsConversationSync = false
+    const activeOwnerId = get().getActiveSession()?.ownerId
     updateScopeData(hubId, accountId, (prev) => {
       const nextCursors = {
         ...prev.cursorsByConversationId,
@@ -3169,32 +3316,34 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ? (ev.payload['references'] as HubMessageReference[])
           : undefined
         if (!existingMsgs.some((m) => m.messageId === messageId)) {
-          nextMsgs = [
-            ...existingMsgs,
-            {
-              tenantId: '',
-              messageId,
-              conversationId: frame.conversationId,
-              seq: ev.visibleSeq,
-              replyToMessageId:
-                typeof ev.payload['replyToMessageId'] === 'string'
-                  ? ev.payload['replyToMessageId']
-                  : undefined,
-              authorId: ev.actorId,
-              authorKind,
-              ...(authorDisplayName ? { authorDisplayName } : {}),
-              ...(authorRoute ? { authorRoute } : {}),
-              authorDeviceId: String(ev.payload['authorDeviceId'] ?? ''),
-              text,
-              version: Number(ev.payload['version'] ?? 1),
-              status: 'active',
-              ...(metadata ? { metadata } : {}),
-              ...(attachments && attachments.length > 0 ? { attachments } : {}),
-              ...(references && references.length > 0 ? { references } : {}),
-              createdAtMs: ev.occurredAtMs,
-              updatedAtMs: ev.occurredAtMs
-            }
-          ]
+          const incomingMsg: HubMessageView = {
+            tenantId: '',
+            messageId,
+            conversationId: frame.conversationId,
+            seq: ev.visibleSeq,
+            replyToMessageId:
+              typeof ev.payload['replyToMessageId'] === 'string'
+                ? ev.payload['replyToMessageId']
+                : undefined,
+            authorId: ev.actorId,
+            authorKind,
+            ...(authorDisplayName ? { authorDisplayName } : {}),
+            ...(authorRoute ? { authorRoute } : {}),
+            authorDeviceId: String(ev.payload['authorDeviceId'] ?? ''),
+            text,
+            version: Number(ev.payload['version'] ?? 1),
+            status: 'active',
+            ...(metadata ? { metadata } : {}),
+            ...(attachments && attachments.length > 0 ? { attachments } : {}),
+            ...(references && references.length > 0 ? { references } : {}),
+            createdAtMs: ev.occurredAtMs,
+            updatedAtMs: ev.occurredAtMs
+          }
+          const lastSeq = existingMsgs.length > 0 ? existingMsgs[existingMsgs.length - 1]!.seq : 0
+          nextMsgs =
+            ev.visibleSeq < lastSeq
+              ? [...existingMsgs, incomingMsg].sort((a, b) => a.seq - b.seq || a.createdAtMs - b.createdAtMs)
+              : [...existingMsgs, incomingMsg]
         }
       } else if (ev.type === 'message.edited') {
         const messageId = String(ev.payload['messageId'] ?? '')
@@ -3204,17 +3353,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ev.payload['metadata'] && typeof ev.payload['metadata'] === 'object'
             ? (ev.payload['metadata'] as Record<string, unknown>)
             : undefined
-        nextMsgs = existingMsgs.map((m) =>
-          m.messageId === messageId
-            ? {
-                ...m,
-                text,
-                version,
-                ...(metadata ? { metadata } : {}),
-                updatedAtMs: ev.occurredAtMs
-              }
-            : m
-        )
+        nextMsgs = existingMsgs.map((m) => {
+          if (m.messageId !== messageId) return m
+          // Terminal deletion is irreversible; never resurrect deleted content or downgrade version.
+          if (m.status === 'deleted' || version < m.version) return m
+          return {
+            ...m,
+            text,
+            version,
+            ...(metadata ? { metadata } : {}),
+            updatedAtMs: Math.max(m.updatedAtMs, ev.occurredAtMs)
+          }
+        })
       } else if (ev.type === 'message.deleted') {
         const messageId = String(ev.payload['messageId'] ?? '')
         nextMsgs = existingMsgs.map((m) =>
@@ -3225,7 +3375,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 status: 'deleted',
                 attachments: [],
                 references: [],
-                deletedAtMs: ev.occurredAtMs
+                deletedAtMs: m.deletedAtMs ?? ev.occurredAtMs,
+                updatedAtMs: Math.max(m.updatedAtMs, ev.occurredAtMs)
               }
             : m
         )
@@ -3235,15 +3386,24 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         }
       }
 
+      const hasPreview = prev.previews.some((p) => p.conversationId === frame.conversationId)
+      if (!hasPreview && ev.type === 'message.created' && frame.conversationId) {
+        needsConversationSync = true
+      }
       const nextPreviews = prev.previews.map((p) => {
         if (p.conversationId !== frame.conversationId) return p
         if (ev.type === 'message.created') {
+          const isOtherConversation = prev.activeConversationId !== frame.conversationId
+          const isFromOtherActor = Boolean(activeOwnerId && ev.actorId !== activeOwnerId)
           return {
             ...p,
             lastVisibleSeq: Math.max(p.lastVisibleSeq, ev.visibleSeq),
             lastMessagePreview: String(ev.payload['text'] ?? '').slice(0, 120),
             lastMessageAuthor: ev.actorId,
-            lastActivityAtMs: ev.occurredAtMs
+            lastActivityAtMs: ev.occurredAtMs,
+            ...(isOtherConversation && isFromOtherActor
+              ? { unreadCount: (p.unreadCount ?? 0) + 1 }
+              : {})
           }
         }
         return p
@@ -3259,6 +3419,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         }
       }
     })
+    if (needsConversationSync) {
+      scheduleDirectorySync(scopeKey)
+    }
 
     // Drive real-lifecycle run phase transitions from authentic WS events
     const activeRuns = get().activeBotRunsByConversationId[frame.conversationId] ?? []
@@ -3316,6 +3479,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     wsManualDisconnected: false,
     wsLastRevokeReason: null,
     syncing: false,
+    openingDirectDm: false,
     activeBotRunsByConversationId: {},
     pendingSwitch: null,
     pendingEndpointMigration: null,
@@ -5829,6 +5993,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         return { ok: false, error: '尚未连接服务器' }
       }
       const routeKey = targetRouteKey ?? buildBotRouteKey(targetRoute)
+      openingDirectDmInFlightCount += 1
+      set({ openingDirectDm: true })
       try {
         const res = await runAuthed((auth) =>
           openOrCreateDirectDm(auth, {
@@ -5865,6 +6031,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         const code = err instanceof HubClientError ? err.code : undefined
         pushNotice('warning', error)
         return { ok: false, error, code }
+      } finally {
+        openingDirectDmInFlightCount = Math.max(0, openingDirectDmInFlightCount - 1)
+        set({ openingDirectDm: openingDirectDmInFlightCount > 0 })
       }
     },
 
@@ -6085,7 +6254,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               : {
                   messagesByConversationId: {
                     ...prev.messagesByConversationId,
-                    [effectiveActiveConvId]: snapshot.messages
+                    [effectiveActiveConvId]: mergeSnapshotMessages(
+                      snapshot.messages,
+                      prev.messagesByConversationId[effectiveActiveConvId] ?? [],
+                      { conversationId: effectiveActiveConvId, tenantId: session.tenantId }
+                    )
                   }
                 }),
             cursorsByConversationId: {
@@ -6101,6 +6274,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 }
               : {})
           }))
+          if (activeWs && activeWsScope === activeScopeKeyForSync) {
+            activeWs.subscribe(effectiveActiveConvId, snapshot.resumeCursor)
+          }
         }
 
         // RHEA-698: Bind authoritative Rust Hub Prompt Template adapter when supported by Hub
@@ -6192,7 +6368,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           onReady: (frame) => {
             wsReconnectAttempt = 0
             set({ wsStatus: 'connected', wsManualDisconnected: false })
-            if (get().getActiveScopeKey() === scopeKey) void get().syncActiveHub()
+            if (get().getActiveScopeKey() === scopeKey) {
+              const latestActiveConvId = get().scopedData[scopeKey]?.activeConversationId
+              if (latestActiveConvId && latestActiveConvId !== targetConvId) {
+                const latestCursor = get().scopedData[scopeKey]?.cursorsByConversationId[latestActiveConvId]
+                activeWs?.subscribe(latestActiveConvId, latestCursor)
+              }
+              void get().syncActiveHub()
+            }
             updateAndPersist((st) => ({
               profiles: st.profiles.map((p) =>
                 p.id === profile.id && p.connectionState === 'offline'
@@ -6383,7 +6566,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           },
           messagesByConversationId: {
             ...prev.messagesByConversationId,
-            [conversationId]: snapshot.messages
+            [conversationId]: mergeSnapshotMessages(
+              snapshot.messages,
+              prev.messagesByConversationId[conversationId] ?? [],
+              { conversationId, tenantId: session.tenantId }
+            )
           },
           cursorsByConversationId: {
             ...prev.cursorsByConversationId,
@@ -7246,7 +7433,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           messagesByConversationId: {
             ...prev.messagesByConversationId,
             [conversationId]: (prev.messagesByConversationId[conversationId] ?? []).map((m) =>
-              m.messageId === messageId ? res.data : m
+              m.messageId === messageId ? reconcileSnapshotWithExistingMessage(res.data, m) : m
             )
           }
         }))
@@ -7269,7 +7456,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           messagesByConversationId: {
             ...prev.messagesByConversationId,
             [conversationId]: (prev.messagesByConversationId[conversationId] ?? []).map((m) =>
-              m.messageId === messageId ? res.data : m
+              m.messageId === messageId ? reconcileSnapshotWithExistingMessage(res.data, m) : m
             )
           }
         }))

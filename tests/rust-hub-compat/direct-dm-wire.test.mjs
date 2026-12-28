@@ -315,8 +315,13 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
         onSubscribed: (frame) => subscribed.push(frame.conversationId),
         onEvent: (frame) => {
           events.push(frame.event)
-          if (auth === owner && frame.event.type === 'group_relay.job_updated')
+          if (auth === owner && (
+            frame.event.type === 'group_relay.job_updated' ||
+            frame.event.type === 'conversation.created' ||
+            frame.event.type === 'message.created'
+          )) {
             useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, frame)
+          }
         },
       })
       sockets.push(socket)
@@ -334,6 +339,7 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       }
     }
     const live = await listen(owner),
+      macLive = await listen(mac),
       other = await listen(peer)
     const ids = []
     const open = (auth, i) => web.openOrCreateDirectDm(auth, { targetRouteKey: keys[i] })
@@ -368,21 +374,39 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       return response
     })
     for (const [i, p] of providers.entries()) {
-      const id = (await open(owner, i)).conversation.conversationId
+      // Round 1 starts from Mac creating/opening the canonical DM while Web WS is ALREADY open
+      // WITHOUT prior subscribe(id) or page refresh (`RHEA-788` no-refresh bidirectional sync).
+      const id = (await open(mac, i)).conversation.conversationId
       ids.push(id)
-      expect((await open(mac, i)).conversation.conversationId).toBe(id)
+      await wait(() =>
+        expect(
+          live.events.some((e) => e.type === 'conversation.created' && e.conversationId === id),
+        ).toBe(true),
+      )
+      expect((await open(owner, i)).conversation.conversationId).toBe(id)
       expect(statuses.slice(-2)).toEqual([201, 200])
-      await live.subscribe(id)
       for (const round of [1, 2]) {
         preview = 'draft-' + p + round
         reply = 'answer-' + p + round
         const options = { idempotencyKey: 'wire-' + p + '-turn-' + round }
-        const auth = round === 1 ? owner : mac
+        const auth = round === 1 ? mac : owner
+        const remoteObserver = round === 1 ? live : macLive
         const posted = await send(i, 'question ' + round, options, auth)
         expect(await send(i, 'question ' + round, options, auth)).toMatchObject({
           deduplicated: true,
           data: { messageId: posted.data.messageId },
         })
+        await wait(() =>
+          expect(
+            remoteObserver.events.some(
+              (e) =>
+                e.type === 'message.created' &&
+                e.conversationId === id &&
+                e.payload.messageId === posted.data.messageId &&
+                e.payload.text === 'question ' + round,
+            ),
+          ).toBe(true),
+        )
         const l = await claimed(posted)
         expect(l).toMatchObject({
           conversationId: id,
@@ -409,11 +433,22 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
         ).toBe(false)
         await wait(() =>
           expect(
-            live.events.some(
+            remoteObserver.events.some(
               (e) =>
                 e.type === 'group_relay.job_updated' &&
+                e.conversationId === id &&
                 e.payload.transient &&
                 e.payload.progressPreview === preview,
+            ),
+          ).toBe(true),
+        )
+        await wait(() =>
+          expect(
+            remoteObserver.events.some(
+              (e) =>
+                e.type === 'message.created' &&
+                e.conversationId === id &&
+                e.payload.text === reply,
             ),
           ).toBe(true),
         )
@@ -422,7 +457,26 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
         expect((await open(owner, i)).providerSessionId).toBe('iso-' + p)
         expect(sends.filter((s) => s === 'iso-' + p)).toHaveLength(round)
       }
+      // Verify Web store accumulated exactly 4 unique messages (2 user + 2 bot) with zero duplicates
+      const syncedMsgs =
+        useHubConnectionStore.getState().scopedData[makeHubScopeKey(hubId, accountId)]
+          ?.messagesByConversationId[id] ?? []
+      expect(syncedMsgs.map((m) => m.text)).toEqual([
+        'question 1',
+        'answer-' + p + '1',
+        'question 2',
+        'answer-' + p + '2',
+      ])
     }
+    await other.barrier()
+    expect(
+      other.events.some(
+        (e) =>
+          e.type === 'conversation.created' ||
+          e.type === 'message.created' ||
+          e.type === 'group_relay.job_updated',
+      ),
+    ).toBe(false)
     expect(histories.get('desktop-primary')).toEqual(['private history sentinel'])
     for (const p of providers) {
       expect(histories.get('iso-' + p)).toHaveLength(2)

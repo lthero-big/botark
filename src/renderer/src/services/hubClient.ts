@@ -2997,6 +2997,20 @@ export function connectHubWebSocket(options: {
     return new WebSocket(url.toString(), ['botark-hub-v1', `botark-ticket.${options.ticket}`])
   })()
   let revokedNotified = false
+  const pendingFrames: string[] = []
+  const flushPendingFrames = () => {
+    if (ws.readyState !== WebSocket.OPEN || pendingFrames.length === 0) return
+    while (pendingFrames.length > 0 && ws.readyState === WebSocket.OPEN) {
+      const next = pendingFrames.shift()
+      if (next !== undefined) ws.send(next)
+    }
+  }
+
+  if ('onopen' in ws) {
+    ;(ws as WebSocket).onopen = () => {
+      flushPendingFrames()
+    }
+  }
 
   ws.onmessage = (ev: { data: unknown }) => {
     if (typeof ev.data !== 'string') return
@@ -3008,6 +3022,7 @@ export function connectHubWebSocket(options: {
     }
     const type = typeof frame['type'] === 'string' ? frame['type'] : ''
     if (type === 'ws.ready') {
+      flushPendingFrames()
       options.onReady?.(frame)
     } else if (type === 'config.synced') {
       options.onConfigSynced?.(frame)
@@ -3055,8 +3070,11 @@ export function connectHubWebSocket(options: {
   }
 
   const sendJson = (payload: Record<string, unknown>) => {
+    const serialized = JSON.stringify(payload)
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload))
+      ws.send(serialized)
+    } else if (ws.readyState === WebSocket.CONNECTING && pendingFrames.length < 32) {
+      pendingFrames.push(serialized)
     }
   }
 

@@ -1,5 +1,5 @@
 import { useLocalDirectory } from '@/services/useLocalDirectory'
-import { buildLocalRouteMapping, resolveLocalBotForHubRoute } from '@/lib/botRouteMapping'
+import { buildLocalRouteMapping, resolveCanonicalDmNavigationOutcome, resolveCanonicalLocalDmTarget, resolveLocalBotForHubRoute } from '@/lib/botRouteMapping'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { mountWebE2eHarness } from './lib/webE2eHarnessGate'
 import { desktopCopy } from '@/lib/desktopCopy'
@@ -95,6 +95,7 @@ export default function App() {
   const settingsOpen = useBotStore((s) => s.settingsOpen)
   const canvasOpen = useBotStore((s) => s.canvasOpen)
   const liveRunsOpen = useBotStore((s) => s.liveRunsOpen)
+  const webSessionOpen = useBotStore((s) => s.webSessionOpen)
   const addBotOpen = useBotStore((s) => s.addBotOpen)
   const onboardingOpen = useBotStore((s) => s.onboardingOpen)
   const libraryOpen = usePromptStore((s) => s.libraryOpen)
@@ -121,6 +122,7 @@ export default function App() {
   const activeHubAccountId = useHubConnectionStore((s) => s.activeAccountId)
   const hubScopedData = useHubConnectionStore((s) => s.scopedData)
   const wsStatus = useHubConnectionStore((s) => s.wsStatus)
+  const openingDirectDm = useHubConnectionStore((s) => s.openingDirectDm)
   const wsLastRevokeReason = useHubConnectionStore((s) => s.wsLastRevokeReason)
   const hubNotice = useHubConnectionStore((s) => s.notice)
   const pendingPermalinkJump = useHubConnectionStore((s) => s.pendingPermalinkJump)
@@ -153,9 +155,11 @@ export default function App() {
   const activeHubConvKind = activeHubConv?.kind ?? activeHubPreview?.kind
 
   const accounts = useBotStore((s) => s.accounts)
+  const [localBotIdToRouteKey, setLocalBotIdToRouteKey] = useState<ReadonlyMap<string, string>>(new Map())
   const [routeKeyToLocalBotId, setRouteKeyToLocalBotId] = useState<ReadonlyMap<string, string>>(new Map())
   useEffect(() => {
     if (!activeHubProfile?.hubId || !activeHubSession?.accountId || !activeHubSession?.deviceId) {
+      setLocalBotIdToRouteKey(new Map())
       setRouteKeyToLocalBotId(new Map())
       return
     }
@@ -167,10 +171,124 @@ export default function App() {
       bots,
       accounts
     ).then((res) => {
-      if (!cancelled) setRouteKeyToLocalBotId(res.routeKeyToLocalBotId)
+      if (!cancelled) {
+        setLocalBotIdToRouteKey(res.localBotIdToRouteKey)
+        setRouteKeyToLocalBotId(res.routeKeyToLocalBotId)
+      }
     }).catch(() => undefined)
     return () => { cancelled = true }
   }, [activeHubProfile?.hubId, activeHubSession?.accountId, activeHubSession?.deviceId, bots, accounts])
+
+  // Startup restore & WS reconnect promotion (`RHEA-788`):
+  // When Mac restores a previously selected local Bot (or Hub WS reconnects after directory alignment)
+  // and that Bot is synced in the current account's Hub directory on a direct-DM supported platform
+  // (`grok`, `meta-muse`, `gemini-web`), seamlessly switch into the single canonical Hub DM view
+  // so new messages never fork into legacy local provider sessions (`legacyLocalMessages`).
+  const hubConnected =
+    wsStatus === 'connected' && activeHubProfile?.connectionState === 'connected'
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const promotionSeqRef = useRef(0)
+  const lastPromotedCanonicalKeyRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!hubConnected || !activeHubScope) {
+      lastPromotedCanonicalKeyRef.current = null
+      return
+    }
+    if (
+      activeSurface !== 'bot' ||
+      settingsOpen ||
+      canvasOpen ||
+      liveRunsOpen ||
+      webSessionOpen ||
+      creatingPeerRoom ||
+      Boolean(selectedPeerRoomId) ||
+      Boolean(selectedPeerId) ||
+      roomSelected ||
+      Boolean(pendingPermalinkJump) ||
+      !selectedBotId
+    ) {
+      return
+    }
+    const localBot = bots.find((b) => b.id === selectedBotId)
+    if (!localBot) return
+    const mappedRouteKey = localBotIdToRouteKey.get(localBot.id)
+    const canonicalTarget = resolveCanonicalLocalDmTarget({
+      mappedRouteKey,
+      hubAccountId: activeHubScope.accountId,
+      hubBots: activeHubScope.bots,
+      hubConnected
+    })
+    if (!canonicalTarget) return
+    const scopeKey = `${activeHubScope.hubId}::${activeHubScope.accountId}`
+    const promotionKey = `${scopeKey}::${localBot.id}::${canonicalTarget.routeKey}`
+    if (lastPromotedCanonicalKeyRef.current === promotionKey) return
+    lastPromotedCanonicalKeyRef.current = promotionKey
+
+    const reqSeq = ++promotionSeqRef.current
+    const expectedBotId = localBot.id
+    const initialHubConvId = activeHubScope.activeConversationId ?? null
+    setActiveSurface('hub-conversation')
+    void useHubConnectionStore
+      .getState()
+      .openDirectDm({
+        targetRoute: canonicalTarget.route,
+        targetRouteKey: canonicalTarget.routeKey
+      })
+      .then((res) => {
+        const curBot = useBotStore.getState()
+        const curHub = useHubConnectionStore.getState()
+        const curPeer = usePeerSelection.getState()
+        const overlayActive =
+          curBot.settingsOpen ||
+          curBot.canvasOpen ||
+          curBot.liveRunsOpen ||
+          curBot.webSessionOpen ||
+          curPeer.creatingRoom ||
+          Boolean(curPeer.selectedRoomId) ||
+          Boolean(curPeer.selectedPeerId)
+        const outcome = resolveCanonicalDmNavigationOutcome({
+          ok: res.ok,
+          mounted: mountedRef.current,
+          isLatestRequest: promotionSeqRef.current === reqSeq,
+          expectedScopeKey: scopeKey,
+          currentScopeKey: curHub.getActiveScopeKey(),
+          expectedLocalBotId: expectedBotId,
+          currentLocalBotId: curBot.selectedBotId,
+          initialHubConvId,
+          currentHubConvId: curHub.getActiveScopedData()?.activeConversationId ?? null,
+          hasOtherInFlightOpen: curHub.openingDirectDm,
+          overlayActive
+        })
+        if (outcome === 'hub-conversation') {
+          useUnifiedSurfaceStore.getState().setActiveSurface('hub-conversation')
+        } else if (outcome === 'bot') {
+          useUnifiedSurfaceStore.getState().setActiveSurface('bot')
+        }
+      })
+  }, [
+    hubConnected,
+    activeHubScope,
+    activeSurface,
+    settingsOpen,
+    canvasOpen,
+    liveRunsOpen,
+    webSessionOpen,
+    creatingPeerRoom,
+    selectedPeerRoomId,
+    selectedPeerId,
+    roomSelected,
+    pendingPermalinkJump,
+    selectedBotId,
+    bots,
+    localBotIdToRouteKey,
+    setActiveSurface
+  ])
 
   // When a Hub DM Bot is open, resolve a real Bot descriptor deterministically via
   // `localBotId ↔ routeKey` mapping (NEVER falling back to `displayName` matching — RHEA-768 P0-4).
@@ -293,11 +411,12 @@ export default function App() {
     if (
       activeSurface === 'hub-conversation' &&
       !pendingPermalinkJump &&
+      !openingDirectDm &&
       (!activeHubScope || !activeHubConvId)
     ) {
       setActiveSurface('bot')
     }
-  }, [activeSurface, pendingPermalinkJump, activeHubScope, activeHubConvId, setActiveSurface])
+  }, [activeSurface, pendingPermalinkJump, openingDirectDm, activeHubScope, activeHubConvId, setActiveSurface])
 
   const closeHubOpsDrawer = useUnifiedSurfaceStore((s) => s.closeHubOpsDrawer)
   const handledInitialPermalinkRef = useRef<string | null>(null)

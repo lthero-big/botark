@@ -22,7 +22,21 @@ export function useLocalDirectory() {
   const syncPref = useAccountSyncSettingsStore(s =>
     s.getPreference(scope?.hubId, scope?.accountId)
   )
+  const migrateSyncedAccountDefault = useAccountSyncSettingsStore(s => s.migrateSyncedAccountDefault)
   const crossDeviceSyncEnabled = syncPref.crossDeviceSyncEnabled
+
+  // Seamless upgrade (`RHEA-788`): accounts with existing synced desktop local bots automatically
+  // upgrade `crossDeviceSyncEnabled` to `true` once (unless explicitly opted out), while keeping
+  // `legacyHistoryMigrationEnabled` strictly `false` (zero default upload of old local DMs).
+  useEffect(() => {
+    if (!connected || !scope) return
+    const hasExistingSyncedLocalBots = scope.bots.some(
+      (b) => b.enabled && b.locality === 'desktop_local_node' && b.route.accountId === scope.accountId
+    )
+    if (hasExistingSyncedLocalBots) {
+      migrateSyncedAccountDefault(scope.hubId, scope.accountId, true)
+    }
+  }, [connected, scope?.hubId, scope?.accountId, scope?.bots, migrateSyncedAccountDefault])
 
   // Track previously observed `(botId -> routeKey)` ONLY after an enabled steady-state snapshot,
   // so explicit local deletions or sub-account switches emit a single targeted tombstone.
