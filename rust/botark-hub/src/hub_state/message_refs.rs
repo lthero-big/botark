@@ -280,6 +280,10 @@ impl HubEngine {
             assert_no_secrets("", Some(&serialized))?;
             // Output fields are never trusted. Defer text checks until after opaque ACL.
             item.selection = raw.selection.clone();
+            if raw.selection.is_none() && raw.selection_status.is_some() {
+                // A redacted pointer must never silently become a full-message quote.
+                item.selection_status = Some("unavailable".into());
+            }
             cleaned.push(item);
         }
         Ok(cleaned)
@@ -308,10 +312,10 @@ impl HubEngine {
                 &r.source_conversation_id,
                 &r.source_message_id,
             )?;
+            if r.is_selection() && src_msg.status != "active" {
+                return Err(HubError::message_unavailable());
+            }
             if let Some(q) = &mut r.selection {
-                if src_msg.status != "active" {
-                    return Err(HubError::message_unavailable());
-                }
                 for value in [&q.exact, &q.prefix, &q.suffix] {
                     assert_no_secrets(value, None)?;
                 }

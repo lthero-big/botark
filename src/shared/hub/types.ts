@@ -1867,7 +1867,7 @@ export interface HubMessage {
 }
 
 export interface HubMessageReference {
-  readonly selection?: MessageTextQuoteSelector | null
+  readonly selection?: MessageTextQuoteSelector | { exact: null; prefix: null; suffix: null } | null
   readonly selectionStatus?: QuoteSelectionStatus
   readonly resolvedSelection?: MessageTextQuoteSelector | null
   readonly sourceHubId: string

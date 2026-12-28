@@ -877,20 +877,50 @@ pub struct MessageTextQuoteSelector {
     pub source_version: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageReference {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "deserialize_quote")]
     pub selection: Option<MessageTextQuoteSelector>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_selection: Option<MessageTextQuoteSelector>,
     pub source_hub_id: String,
     pub source_conversation_id: String,
     pub source_message_id: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub source_attachment_ids: Vec<String>,
+}
+
+// Round-trip a redaction through encrypted storage without retaining a selector.
+fn deserialize_quote<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<MessageTextQuoteSelector>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() || value == json!({"exact": null, "prefix": null, "suffix": null}) {
+        return Ok(None);
+    }
+    serde_json::from_value(value).map(Some).map_err(serde::de::Error::custom)
+}
+
+impl Serialize for MessageReference {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("sourceHubId", &self.source_hub_id)?;
+        map.serialize_entry("sourceConversationId", &self.source_conversation_id)?;
+        map.serialize_entry("sourceMessageId", &self.source_message_id)?;
+        if !self.source_attachment_ids.is_empty() {
+            map.serialize_entry("sourceAttachmentIds", &self.source_attachment_ids)?;
+        }
+        if let Some(q) = &self.selection {
+            map.serialize_entry("selection", q)?;
+        } else if self.selection_status.is_some() {
+            map.serialize_entry("selection", &json!({"exact": null, "prefix": null, "suffix": null}))?;
+        }
+        if let Some(status) = &self.selection_status {
+            map.serialize_entry("selectionStatus", status)?;
+            map.serialize_entry("resolvedSelection", &self.resolved_selection)?;
+        }
+        map.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -177,6 +177,10 @@ fn markdown_edit_delete_replay_and_cloud_scope() {
         Some("source_deleted")
     );
     assert!(current().selection.is_none());
+    assert_eq!(
+        json!(current())["selection"],
+        json!({"exact":null, "prefix":null, "suffix":null})
+    );
     assert!(!json!(hub
         .resolve_message_references(&ctx, &[r.clone()], None)
         .unwrap())
@@ -187,7 +191,29 @@ fn markdown_edit_delete_replay_and_cloud_scope() {
 #[test]
 fn restricted_revoked_isolated_cross_hub_and_repeated_occurrences() {
     let (hub, alice) = setup();
-    let bob = actor(&hub, "tenant_one", "acct_alpha", "user_bobby");
+    let bob = actor(&hub, "tenant_one", "acct_bob", "user_bobby");
+    let ws = hub
+        .create_shared_workspace(&alice, "Quotes", None, true, Some("alice"))
+        .unwrap();
+    let invite = hub
+        .create_workspace_invite(
+            &alice,
+            ws["workspace"]["workspaceId"].as_str().unwrap(),
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+        )
+        .unwrap();
+    hub.accept_workspace_invite(
+        &bob,
+        invite["invite"]["inviteId"].as_str().unwrap(),
+        invite["inviteCode"].as_str(),
+        true,
+        Some("bob"),
+    )
+    .unwrap();
     let other = actor(&hub, "tenant_one", "acct_other", "user_other");
     let foreign = actor(&hub, "tenant_two", "acct_foreign", "user_foreign");
     for room in ["conv_source", "conv_target"] {
@@ -249,6 +275,32 @@ fn restricted_revoked_isolated_cross_hub_and_repeated_occurrences() {
     .unwrap();
     let mut hidden = r.clone();
     hidden.source_message_id = "msg_hidden".into();
+    // A human can quote this source. The group bot cannot see the human-only selection.
+    post(
+        &alice,
+        "conv_source",
+        "msg_private_quote",
+        "question",
+        None,
+        Some(vec![hidden.clone()]),
+    )
+    .unwrap();
+    let pkg = hub
+        .context_governance
+        .compile_turn_for_bot_with_scope(
+            &hub,
+            &alice,
+            "conv_source",
+            "hub-alpha::grok::acct_alpha::bot",
+            "Assistant",
+            "grok",
+            Some("question"),
+            None,
+            Some("msg_private_quote"),
+            Some("msg_hidden"),
+        )
+        .unwrap();
+    assert!(!pkg.effective_user_prompt.contains("[Selected text]"));
     let deny = |ctx: &RequestContext, r: &MessageReference| {
         let v = resolve(ctx, r);
         assert_eq!(v["ref"]["selectionStatus"], "unavailable");
