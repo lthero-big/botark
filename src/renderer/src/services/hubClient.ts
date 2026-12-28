@@ -1,3 +1,4 @@
+import { containsLocalSecret } from '@shared/hub/localCredential'
 import { desktopLiveSocket } from './desktopLiveSocket'
 import type { GeminiModel, GeminiUsage } from '@shared/gemini'
 import {
@@ -2084,6 +2085,7 @@ export async function postHubMessage(
   routingReceipts?: readonly HubBotRouteReceipt[]
   relayJobs?: readonly HubRelayJobReceipt[]
 }> {
+  rejectLocalCredentials(input.text)
   const idem = input.idempotencyKey ?? createIdempotencyKey('msg')
   return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -2122,7 +2124,8 @@ export async function cancelHubRelayJob(
   readonly state?: string
   readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
 }> {
-  return requestAuthedJson(
+  type Receipt = { state?: string; cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled' }
+  const response = await requestAuthedJson<Receipt & { ok: boolean; job?: Receipt }>(
     auth,
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/relay-jobs/${encodeURIComponent(jobId)}/cancel`,
     {
@@ -2136,6 +2139,8 @@ export async function cancelHubRelayJob(
       body: JSON.stringify({})
     }
   )
+  const { state, cancellationOutcome } = response.job ?? response
+  return { ok: response.ok, state, cancellationOutcome }
 }
 
 /**
@@ -4055,7 +4060,14 @@ export function manageWorkspace(auth: HubAuthParams, action: WorkspaceAction) {
   }
 }
 
-export function registerLocalBots(auth: HubAuthParams, bots: readonly object[]) {
+function rejectLocalCredentials(text: string): void {
+  if (containsLocalSecret(text)) {
+    throw new HubClientError(403, 'LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN', '内容包含本机凭据，请移除后再发送。')
+  }
+}
+
+export async function registerLocalBots(auth: HubAuthParams, bots: readonly object[]) {
+  rejectLocalCredentials(JSON.stringify(bots))
   return directoryRequest<{ bots: HubBotDirectoryItem[]; failedCount: number }>(auth, 'directory/bots/batch', { bots, atomic: true })
 }
 

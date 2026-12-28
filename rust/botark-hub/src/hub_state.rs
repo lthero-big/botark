@@ -6708,6 +6708,14 @@ impl HubEngine {
                 Some("SECRET_REJECTED"),
             );
             let _ = self.persist_security_state(&mut inner);
+            if inner.event_log.conversations.iter().any(|c| {
+                c.tenant_id == ctx.tenant_id
+                    && c.account_id == ctx.account_id
+                    && c.conversation_id == conversation_id
+                    && c.direct_dm_canonical
+            }) {
+                return Err(HubError { status: axum::http::StatusCode::FORBIDDEN, ..e });
+            }
             return Err(e);
         }
 
