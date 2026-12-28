@@ -298,7 +298,14 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       code: 'EXECUTION_NODE_MISMATCH',
     })
     const directory = await web.fetchDirectoryBots(owner)
-    expect(directory.find((b) => b.routeKey === keys[0])).toMatchObject({ ...patch, displayName: 'New' })
+    const { groupId: pushedGroup, ...accepted } = patch
+    const listed = directory.find((b) => b.routeKey === keys[0])
+    expect(listed).toMatchObject({ ...accepted, displayName: 'New' })
+    // This client does not declare `bot-group-sync-v1` yet, so the Hub ignores its group and shows
+    // the value to the reporting device only.
+    expect(listed.groupId).toBeUndefined()
+    const onMac = await web.fetchDirectoryBots(mac)
+    expect(onMac.find((b) => b.routeKey === keys[0]).groupId).toBe(pushedGroup)
     expect(directory.find((b) => b.routeKey === keys[3])).toMatchObject({
       directDmCapability: 'catalog_only_manual_bridge',
     })
