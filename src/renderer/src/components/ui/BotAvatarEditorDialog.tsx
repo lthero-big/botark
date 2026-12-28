@@ -1,5 +1,5 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Sparkles } from 'lucide-react'
 import { Dialog } from '@/components/ui/Dialog'
 import { Button } from '@/components/ui/Button'
@@ -27,6 +27,9 @@ interface BotAvatarEditorDialogProps {
   /** Optional persistence hooks when customizing a Hub-synced Bot (instead of local `botStore`). */
   onSaveAvatar?: (avatar: string | undefined) => void
   onSaveCharacter?: (character: { shape: string; color: string }) => void
+  /** Shown under the upload button, e.g. where the picture is stored. */
+  photoNote?: string
+  footer?: ReactNode
 }
 
 /**
@@ -39,7 +42,9 @@ export function BotAvatarEditorDialog({
   open,
   onOpenChange,
   onSaveAvatar,
-  onSaveCharacter
+  onSaveCharacter,
+  photoNote,
+  footer
 }: BotAvatarEditorDialogProps) {
   useDesktopLocale()
   const t = useT()
@@ -299,8 +304,10 @@ export function BotAvatarEditorDialog({
               </Button>
             )}
           </div>
+          {photoNote && <p className="text-center text-[11.5px] text-ink-muted">{photoNote}</p>}
         </div>
       )}
+      {footer}
       {avatarError && <p className="mt-2 text-center text-[12px] text-status-error" role="alert">{avatarError}</p>}
     </Dialog>
   )

@@ -97,7 +97,9 @@ import { IconButton } from '@/components/ui/IconButton'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { useGlide } from '@/hooks/useGlide'
 import { isElectron, isPureWebBrowser } from '@/lib/bridge'
+import { HubBotSettingsEditor, useCanRenameHubBots } from '@/components/unified-bot/HubBotSettingsEditor'
 import { cn } from '@/lib/cn'
+import { getHubBotAppearance, useHubBotAppearanceVersion } from '@/lib/hubBotAppearance'
 import { getOfficialHttpsUrl } from '@/lib/platformCapabilities'
 import { getBotAccounts } from '@/lib/selectors'
 import { shortcutLabel } from '@/lib/shortcuts'
@@ -141,6 +143,20 @@ export function shouldHideDesktopLocalInfoControls(params: {
   const webRuntime = params.isWebRuntime ?? isPureWebBrowser()
   if (webRuntime) return true
   return params.matchedHubLocality === 'desktop_local_node' && !params.hasLocalStoreBot
+}
+
+/**
+ * The current account's own desktop Bot this panel shows, matched by its full route only. Editing must
+ * not use the platform + account fallback of `findMatchedHubBot`: it could change another Bot.
+ */
+export function findEditableHubBot(
+  bot: Pick<Bot, 'id' | 'platformId' | 'activeAccountId'>,
+  hubScope: ReturnType<ReturnType<typeof useHubConnectionStore.getState>['getActiveScopedData']>
+) {
+  return hubScope?.bots.find((entry) =>
+    entry.enabled && entry.locality === 'desktop_local_node' && entry.route.accountId === hubScope.accountId &&
+    (entry.routeKey === bot.id || (entry.route.botId === bot.id &&
+      entry.providerId === bot.platformId && entry.route.accountId === bot.activeAccountId)))
 }
 
 function resolveInspectorBotAvailability(
@@ -192,6 +208,14 @@ function BotHero({
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
   const [editing, setEditing] = useState(false)
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
+  const editableHubBot = readOnlyRemote ? findEditableHubBot(bot, hubScope) : undefined
+  const canRenameHubBot = useCanRenameHubBots()
+  const hubConnected = useHubConnectionStore(
+    (s) => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected'
+  )
+  const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
+  useHubBotAppearanceVersion()
+  const look = (editableHubBot && getHubBotAppearance(hubScopeKey, editableHubBot.routeKey)) ?? bot
   const inspector = getPlatformInspector(bot.platformId)
   const availability = resolveInspectorBotAvailability(bot, account, hubScope)
   const localStatus = resolveLocalAccountStatus({
@@ -214,21 +238,22 @@ function BotHero({
         : 'offline'
 
   return (
+    <>
     <div className="flex items-center gap-3 px-4 pb-3" data-testid="info-panel-bot-hero">
       <button
         type="button"
-        onClick={() => setAvatarEditorOpen(true)}
+        onClick={() => (editableHubBot ? setEditing(true) : setAvatarEditorOpen(true))}
         aria-label={t('Bot appearance')}
         title={t('Bot appearance')}
         className="press-icon shrink-0 rounded-full"
       >
-        <span key={`${bot.avatar ?? 'mark'}:${bot.avatarShape ?? ''}:${bot.avatarColor ?? ''}`} className="inline-flex animate-mark-pop">
+        <span key={`${look.avatar ?? 'mark'}:${look.avatarShape ?? ''}:${look.avatarColor ?? ''}`} className="inline-flex animate-mark-pop">
           <BotAvatar
             emoji={bot.emoji}
-            seed={bot.id}
-            avatar={bot.avatar}
-            avatarShape={bot.avatarShape}
-            avatarColor={bot.avatarColor}
+            seed={editableHubBot?.routeKey ?? bot.id}
+            avatar={look.avatar}
+            avatarShape={look.avatarShape}
+            avatarColor={look.avatarColor}
             platformId={bot.platformId}
             status={avatarStatus}
             isWorking={availability.isAvailable && typing}
@@ -240,7 +265,7 @@ function BotHero({
       </button>
       <BotAvatarEditorDialog bot={bot} open={avatarEditorOpen} onOpenChange={setAvatarEditorOpen} />
       <div className="min-w-0 flex-1">
-        {editing ? (
+        {editing && !editableHubBot ? (
           <InlineEdit
             value={bot.name}
             label={t('Bot name')}
@@ -272,13 +297,24 @@ function BotHero({
         >
           <Settings2 />
         </IconButton>
-        {!readOnlyRemote && (
+        {(!readOnlyRemote || (editableHubBot && canRenameHubBot)) && (
           <IconButton label={t('Rename')} onClick={() => setEditing(true)}>
             <Pencil />
           </IconButton>
         )}
       </div>
     </div>
+    {editing && editableHubBot && (
+      <div className="px-4 pb-3">
+        <HubBotSettingsEditor
+          key={editableHubBot.routeKey}
+          hubBot={editableHubBot}
+          connected={hubConnected}
+          onClose={() => setEditing(false)}
+        />
+      </div>
+    )}
+    </>
   )
 }
 

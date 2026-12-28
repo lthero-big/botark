@@ -91,6 +91,12 @@ export const AUTH_COOKIE_REFRESH_CAPABILITY = 'auth-cookie-refresh-v1' as const
 
 export type HubRefreshTransport = 'json' | 'cookie'
 
+/**
+ * The Hub protects names a user set from older desktops. Sent on directory reads, it only selects
+ * which name is returned; writing one still needs `userEdit` in the request body.
+ */
+export const BOT_USER_FIELDS_CAPABILITY = 'bot-user-fields-v1' as const
+
 export const WEB_HUB_CAPABILITIES = [
   'workspace-contacts/1',
   'collab-runs-v1',
@@ -99,7 +105,8 @@ export const WEB_HUB_CAPABILITIES = [
   'relay-caps-v1',
   'capability-negotiation-v1',
   'message_permalink_v1',
-  'cross_conversation_references_v1'
+  'cross_conversation_references_v1',
+  BOT_USER_FIELDS_CAPABILITY
 ] as const
 
 export interface HubHealthCompatibility {
@@ -2484,7 +2491,11 @@ export async function ackHubCursor(
 
 export async function fetchDirectoryBots(auth: HubAuthParams): Promise<HubBotDirectoryItem[]> {
   const url = auth.endpointUrl + '/api/hub/v1/directory/bots'
-  const init = { method: 'GET', headers: { Authorization: 'Bearer ' + auth.accessToken, 'X-Client-Version': WEB_HUB_CLIENT_VERSION } }
+  const init = { method: 'GET', headers: {
+    Authorization: 'Bearer ' + auth.accessToken,
+    'X-Client-Version': WEB_HUB_CLIENT_VERSION,
+    'X-Hub-Capabilities': WEB_HUB_CAPABILITIES.join(',')
+  } }
   try {
     const res = await requestAuthedJson<{ bots: { bot: HubBotDirectoryItem; availability: HubBotDirectoryItem['availability'] }[] }>(
       auth, url + '/availability', init)
@@ -4099,7 +4110,7 @@ export async function registerLocalBots(auth: HubAuthParams, bots: readonly obje
   return directoryRequest<{ bots: HubBotDirectoryItem[]; failedCount: number }>(auth, 'directory/bots/batch', { bots, atomic: true })
 }
 
-export async function patchLocalBot(auth: HubAuthParams, key: string, change: {
+export interface LocalBotPatch {
   displayName?: string
   avatar?: { kind: string; value: string; color?: string } | null
   role?: string | null
@@ -4108,9 +4119,19 @@ export async function patchLocalBot(auth: HubAuthParams, key: string, change: {
   connectorState?: HubBotDirectoryItem['connectorState']
   visibilityScope?: HubBotDirectoryItem['visibilityScope']
   workspaceId?: string
-}) {
+  /** The user made this rename themselves. Automatic sync must not set it for platform-supplied names. */
+  userEdit?: boolean
+}
+
+export interface LocalBotPatchResult {
+  readonly bot?: HubBotDirectoryItem
+  /** The Hub stored the name as user-set, so older desktops cannot change it back. */
+  readonly nameProtected?: boolean
+}
+
+export async function patchLocalBot(auth: HubAuthParams, key: string, change: LocalBotPatch) {
   rejectLocalCredentials(JSON.stringify(change))
-  return directoryRequest(auth, 'directory/bots/' + encodeURIComponent(key), change, 'PATCH')
+  return directoryRequest<LocalBotPatchResult>(auth, 'directory/bots/' + encodeURIComponent(key), change, 'PATCH')
 }
 
 export function tombstoneLocalBot(auth: HubAuthParams, key: string, callerNodeId: string) {

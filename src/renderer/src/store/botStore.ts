@@ -1877,7 +1877,8 @@ export const useBotStore = create<BotHubState>()(
     setBotCharacter: (botId, character) =>
       patchBot(botId, (b) => ({
         avatarShape: character.shape ?? b.avatarShape,
-        avatarColor: character.color ?? b.avatarColor
+        avatarColor: character.color ?? b.avatarColor,
+        avatarLocked: true
       })),
 
     removeBot: async (botId) => {
@@ -2853,8 +2854,8 @@ export const useBotStore = create<BotHubState>()(
         ...botBefore,
         selectedAgentId: trimmed,
         ...(prevAgentId && changed ? { activeSessionId: undefined } : {}),
-        ...(matchedAgent?.avatarShape ? { avatarShape: matchedAgent.avatarShape } : {}),
-        ...(matchedAgent?.avatarColor ? { avatarColor: matchedAgent.avatarColor } : {}),
+        ...(matchedAgent?.avatarShape && !botBefore.avatarLocked ? { avatarShape: matchedAgent.avatarShape } : {}),
+        ...(matchedAgent?.avatarColor && !botBefore.avatarLocked ? { avatarColor: matchedAgent.avatarColor } : {}),
         ...(botBefore.name === 'Grok Bot' && matchedAgent?.name ? { name: matchedAgent.name } : {})
       }, nextIsGroup)
       if (!shallow(botBefore, nextBot)) {
@@ -3310,8 +3311,8 @@ export const useBotStore = create<BotHubState>()(
                 ? disambiguateGrokBotName(nextBots, agent.name, otherGrokNames, accountSuffix)
                 : prev.name,
             description: agent.description ?? prev.description,
-            ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
-            ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
+            ...(agent.avatarShape && !prev.avatarLocked ? { avatarShape: agent.avatarShape } : {}),
+            ...(agent.avatarColor && !prev.avatarLocked ? { avatarColor: agent.avatarColor } : {})
           }, agent.isGroup === true)
           adapter.bindConversationAgent?.(prev.id, agent.id, accountId)
         } else {
@@ -3336,8 +3337,8 @@ export const useBotStore = create<BotHubState>()(
             name: agent.name && !prev.nameLocked ? disambiguateGrokBotName(nextBots, agent.name, otherGrokNames, accountSuffix) : prev.name,
             selectedAgentId: agent.id,
             description: agent.description ?? prev.description,
-            ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
-            ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
+            ...(agent.avatarShape && !prev.avatarLocked ? { avatarShape: agent.avatarShape } : {}),
+            ...(agent.avatarColor && !prev.avatarLocked ? { avatarColor: agent.avatarColor } : {})
           }, agent.isGroup === true)
           botsToHydrate.push({ botId: prev.id, agentId: agent.id })
         } else {
@@ -3546,8 +3547,8 @@ export const useBotStore = create<BotHubState>()(
                 ? disambiguateDsBotName(nextBots, agent.name, otherDsNames, accountSuffix)
                 : prev.name,
             description: agent.description ?? prev.description,
-            ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
-            ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
+            ...(agent.avatarShape && !prev.avatarLocked ? { avatarShape: agent.avatarShape } : {}),
+            ...(agent.avatarColor && !prev.avatarLocked ? { avatarColor: agent.avatarColor } : {})
           }, agent.isGroup === true || agent.id.startsWith('room:'))
           adapter.bindConversationAgent?.(prev.id, agent.id, accountId)
         } else {
@@ -3573,8 +3574,8 @@ export const useBotStore = create<BotHubState>()(
               : prev.name,
             selectedAgentId: agent.id,
             description: agent.description ?? prev.description,
-            ...(agent.avatarShape ? { avatarShape: agent.avatarShape } : {}),
-            ...(agent.avatarColor ? { avatarColor: agent.avatarColor } : {})
+            ...(agent.avatarShape && !prev.avatarLocked ? { avatarShape: agent.avatarShape } : {}),
+            ...(agent.avatarColor && !prev.avatarLocked ? { avatarColor: agent.avatarColor } : {})
           }, agent.isGroup === true || agent.id.startsWith('room:'))
           botsToHydrate.push({ botId: prev.id, agentId: agent.id })
         } else {
