@@ -17,9 +17,22 @@ vi.mock('../../src/renderer/src/components/ui/GrokBotMark', async (load) => ({ .
 const CAPABILITY = 'bot-group-sync-v1'
 const hubId = 'hub-groups-ci'
 const dir = mkdtempSync(join(tmpdir(), 'groups-wire-'))
-let proc, endpointUrl, capabilities, mac, web, keys
+const sockets = []
+let proc, endpointUrl, capabilities, mac, web, keys, hubPassword
 
-async function raw(path, auth, body, method = body ? 'POST' : 'GET') {
+function createIsolatedStorage() {
+  const store = new Map()
+  return {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => { store.set(key, String(value)) },
+    removeItem: (key) => { store.delete(key) },
+    clear: () => { store.clear() },
+    key: (index) => [...store.keys()][index] ?? null,
+    get length() { return store.size },
+  }
+}
+
+async function raw(path, auth, body, method = body ? 'POST' : 'GET', extraHeaders = {}) {
   const res = await fetch(endpointUrl + '/api/hub/v1/' + path, {
     method,
     headers: {
@@ -27,6 +40,7 @@ async function raw(path, auth, body, method = body ? 'POST' : 'GET') {
       'X-Hub-Timestamp': String(Date.now()),
       'X-Hub-Nonce': randomBytes(16).toString('hex'),
       ...(auth ? { Authorization: 'Bearer ' + auth.accessToken } : {}),
+      ...extraHeaders,
     },
     body: body && JSON.stringify(body),
   })
@@ -35,45 +49,11 @@ async function raw(path, auth, body, method = body ? 'POST' : 'GET') {
   return result
 }
 
-/** Both copies share `window`, so the desktop shell is only present while the Mac runs. Only the Mac syncs links. */
+/** Each client gets its own isolated localStorage, and the desktop shell is only present while the Mac runs. */
 async function createClient(platform, credentials) {
   vi.resetModules()
-  const root = '../../src/renderer/src/'
-  const [api, sync, actions, { useBotStore }, hubStore, { useAccountSyncSettingsStore }, access] = await Promise.all([
-    import(root + 'services/hubClient.ts'),
-    import(root + 'services/botGroupSync.ts'),
-    import(root + 'services/botGroups.ts'),
-    import(root + 'store/botStore.ts'),
-    import(root + 'store/hubConnectionStore.ts'),
-    import(root + 'services/accountSyncSettings.ts'),
-    import(root + 'services/localNodeAccess.ts'),
-  ])
-  const session = await api.loginWithHubUser(endpointUrl, 0, { ...credentials, platform, deviceName: platform })
-  const { accountId, deviceId } = session.device
-  const scopeKey = hubStore.makeHubScopeKey(hubId, accountId)
-  const hub = hubStore.useHubConnectionStore
+  const storage = createIsolatedStorage()
   const isMac = platform === 'mac'
-  const ids = isMac ? ['a', 'b', 'c'] : []
-  useBotStore.setState({
-    groups: isMac ? [{ id: 'g-work', name: 'Workspace' }, { id: 'g-home', name: 'Home' }] : [{ id: 'g-work', name: 'Workspace' }],
-    bots: ids.map((id) => ({
-      id, name: id, emoji: '', description: '', platformId: 'gemini-web', groupId: id === 'c' ? 'g-home' : 'g-work',
-      accountIds: ['acc-' + id], activeAccountId: 'acc-' + id, memory: [], notes: '', createdAt: 1, unread: 0,
-    })),
-    accounts: Object.fromEntries(ids.map((id) => ['acc-' + id, { id: 'acc-' + id, platformId: 'gemini-web', displayName: id, handle: id, status: 'online' }])),
-  })
-  hub.setState({
-    profiles: [{
-      id: platform, displayName: 'Groups', endpointUrl, wsUrl: endpointUrl.replace('http', 'ws') + '/api/hub/v1/ws', hubId,
-      hubVersion: '0', protocolVersion: '1', minClientVersion: null, compatibility: null, latencyMs: 1,
-      serverTimeMs: Date.now(), clockOffsetMs: 0, tlsEnabled: false, connectionState: 'connected', lastError: null,
-      lastProbedAtMs: Date.now(), capabilities,
-      accounts: [{ ...session.device, accessToken: session.accessToken, refreshToken: session.refreshToken, scopes: ['sync:write'], pairedAtMs: Date.now() }],
-    }],
-    activeProfileId: platform, activeAccountId: accountId, wsStatus: 'connected',
-    scopedData: { [scopeKey]: hubStore.createEmptyScopedHubData(hubId, accountId) },
-  })
-  useAccountSyncSettingsStore.getState().setCrossDeviceSyncEnabled(hubId, accountId, true)
   let status = { nodeId: '', exposedBotKeys: [], status: 'offline', enabled: false }
   const shell = {
     executionNode: {
@@ -82,17 +62,60 @@ async function createClient(platform, credentials) {
     },
   }
   const run = async (work) => {
+    const prevGlobalStorage = globalThis.localStorage
+    const prevWindowStorage = window.localStorage
+    globalThis.localStorage = storage
+    window.localStorage = storage
     if (isMac) window.botark = shell
     else delete window.botark
     try {
       return await work()
     } finally {
+      globalThis.localStorage = prevGlobalStorage
+      window.localStorage = prevWindowStorage
       delete window.botark
     }
   }
+  const root = '../../src/renderer/src/'
+  const [api, sync, actions, { useBotStore }, hubStore, { useAccountSyncSettingsStore }, access] = await run(() => Promise.all([
+    import(root + 'services/hubClient.ts'),
+    import(root + 'services/botGroupSync.ts'),
+    import(root + 'services/botGroups.ts'),
+    import(root + 'store/botStore.ts'),
+    import(root + 'store/hubConnectionStore.ts'),
+    import(root + 'services/accountSyncSettings.ts'),
+    import(root + 'services/localNodeAccess.ts'),
+  ]))
+  const session = await api.loginWithHubUser(endpointUrl, 0, { ...credentials, platform, deviceName: platform })
+  const { accountId, deviceId } = session.device
+  const scopeKey = hubStore.makeHubScopeKey(hubId, accountId)
+  const hub = hubStore.useHubConnectionStore
+  const ids = isMac ? ['a', 'b', 'c'] : []
+  await run(async () => {
+    useBotStore.setState({
+      groups: isMac ? [{ id: 'g-work', name: 'Workspace' }, { id: 'g-home', name: 'Home' }] : [{ id: 'g-work', name: 'Workspace' }],
+      bots: ids.map((id) => ({
+        id, name: id, emoji: '', description: '', platformId: 'gemini-web', groupId: id === 'c' ? 'g-home' : 'g-work',
+        accountIds: ['acc-' + id], activeAccountId: 'acc-' + id, memory: [], notes: '', createdAt: 1, unread: 0,
+      })),
+      accounts: Object.fromEntries(ids.map((id) => ['acc-' + id, { id: 'acc-' + id, platformId: 'gemini-web', displayName: id, handle: id, status: 'online' }])),
+    })
+    hub.setState({
+      profiles: [{
+        id: platform, displayName: 'Groups', endpointUrl, wsUrl: endpointUrl.replace('http', 'ws') + '/api/hub/v1/ws', hubId,
+        hubVersion: '0', protocolVersion: '1', minClientVersion: null, compatibility: null, latencyMs: 1,
+        serverTimeMs: Date.now(), clockOffsetMs: 0, tlsEnabled: false, connectionState: 'connected', lastError: null,
+        lastProbedAtMs: Date.now(), capabilities,
+        accounts: [{ ...session.device, accessToken: session.accessToken, refreshToken: session.refreshToken, scopes: ['sync:write'], pairedAtMs: Date.now() }],
+      }],
+      activeProfileId: platform, activeAccountId: accountId, wsStatus: 'connected',
+      scopedData: { [scopeKey]: hubStore.createEmptyScopedHubData(hubId, accountId) },
+    })
+    useAccountSyncSettingsStore.getState().setCrossDeviceSyncEnabled(hubId, accountId, true)
+  })
   const state = () => hub.getState().getActiveScopedData()
   return {
-    session, useBotStore, access, api, run, hub: () => hub.getState(), state,
+    session, useBotStore, access, api, run, storage, hub: () => hub.getState(), state,
     auth: { endpointUrl, accessToken: session.accessToken, clockOffsetMs: 0, hubId, accountId },
     act: (name, ...args) => run(async () => {
       await hub.getState().syncActiveHub()
@@ -113,7 +136,7 @@ async function createClient(platform, credentials) {
 
 /** The groups as another client reads them. */
 async function onHub() {
-  await web.hub().syncActiveHub()
+  await web.run(() => web.hub().syncActiveHub())
   const { botGroups, bots } = web.state()
   return {
     names: botGroups.map((g) => g.name),
@@ -146,6 +169,7 @@ beforeAll(async () => {
     username: 'groups_ci', password: 'GroupsAdminPass!2026', deviceName: 'setup', platform: 'linux',
   })
   const password = 'RotatedGroupsPass!2026'
+  hubPassword = password
   await raw('auth/password/change', first, { currentPassword: 'GroupsAdminPass!2026', newPassword: password })
   const { probeHubHealth } = await import('../../src/renderer/src/services/hubClient')
   capabilities = (await probeHubHealth(endpointUrl)).capabilities
@@ -165,6 +189,7 @@ beforeAll(async () => {
 }, 60_000)
 
 afterAll(async () => {
+  for (const socket of sockets) socket.close()
   if (proc && proc.exitCode === null) {
     const exited = once(proc, 'exit')
     proc.kill('SIGTERM')
@@ -187,6 +212,9 @@ it('the Mac uploads its groups once', async () => {
   const hub = await onHub()
   expect(hub.names).toEqual(['Workspace', 'Home'])
   expect(['a', 'b', 'c'].map(hub.groupOf)).toEqual(['Workspace', 'Workspace', 'Home'])
+  // Verify mac and web localStorage remain isolated.
+  expect(mac.storage.getItem('botark.hub.botGroupLinks.v1')).toBeTruthy()
+  expect(web.storage.getItem('botark.hub.botGroupLinks.v1')).toBeNull()
 })
 
 it('repeating a creation returns the same group', async () => {
@@ -215,11 +243,68 @@ it('moves, renames and order travel both ways', async () => {
   expect(hub.groupOf('b')).toBe('From web')
 })
 
-it('an older Mac pushing its local group changes nothing', async () => {
+it('an older Mac pushing its local group changes nothing, echoes back to stop looping, and keeps configSeq stable', async () => {
+  const oldMac = await raw('auth/login', null, {
+    username: 'groups_ci', password: hubPassword, deviceName: 'old-mac', platform: 'mac',
+  })
   const before = await onHub()
-  await raw('directory/bots/' + encodeURIComponent(keys.a), mac.session, { groupId: 'g-work' }, 'PATCH')
+  const seqBefore = (await raw('config/events?afterConfigSeq=0', web.session)).latestConfigSeq
+  await raw('directory/bots/' + encodeURIComponent(keys.a), oldMac, { groupId: 'g-work' }, 'PATCH')
   const after = await onHub()
   expect(after.groupOf('a')).toBe(before.groupOf('a'))
+  const seqAfter = (await raw('config/events?afterConfigSeq=0', web.session)).latestConfigSeq
+  expect(seqAfter).toBe(seqBefore)
+  // The legacy device reads back its own reported local group so it stops resending in a loop.
+  const oldDirectory = await raw('directory/bots', oldMac)
+  expect(oldDirectory.bots.find((b) => b.routeKey === keys.a)?.groupId).toBe('g-work')
+})
+
+it('live WebSocket config.changed (bot_group) and bot.updated refresh the client in real time', async () => {
+  await onHub()
+  const { ticket } = await web.api.issueHubWsTicket(web.auth)
+  const events = []
+  let ready = false
+  const socket = web.api.connectHubWebSocket({
+    ticket,
+    wsUrl: endpointUrl.replace('http', 'ws') + '/api/hub/v1/ws',
+    onReady: () => { ready = true },
+    onEvent: (frame) => {
+      events.push(frame.event)
+      void web.run(() => web.hub().applyLiveWsEventForTest(hubId, web.session.device.accountId, frame))
+    },
+  })
+  sockets.push(socket)
+  try {
+    await vi.waitFor(() => expect(ready).toBe(true), { timeout: 5000 })
+
+    // Create a group from Mac and verify Web receives config.changed (bot_group) and refreshes botGroups via WS.
+    const { group: liveGroup } = await mac.api.createHubBotGroup(mac.auth, { name: 'LiveWS' })
+    await web.run(() =>
+      vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'config.changed' && e.payload?.domain === 'bot_group')).toBe(true)
+        expect(web.state().botGroups?.some((g) => g.groupId === liveGroup.groupId && g.name === 'LiveWS')).toBe(true)
+      }, { timeout: 5000 })
+    )
+
+    // Move Bot a into LiveWS and verify Web receives bot.updated over WS and updates its directory state live.
+    await mac.api.patchLocalBot(mac.auth, keys.a, { groupId: liveGroup.groupId })
+    await web.run(() =>
+      vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'bot.updated' && e.payload?.groupId === liveGroup.groupId)).toBe(true)
+        expect(web.state().bots.find((b) => b.routeKey === keys.a)?.groupId).toBe(liveGroup.groupId)
+      }, { timeout: 5000 })
+    )
+
+    // Clean up LiveWS so subsequent tests see the expected two groups.
+    await mac.api.deleteHubBotGroup(mac.auth, liveGroup.groupId)
+    await web.run(() =>
+      vi.waitFor(() => {
+        expect(web.state().botGroups?.some((g) => g.groupId === liveGroup.groupId)).toBe(false)
+      }, { timeout: 5000 })
+    )
+  } finally {
+    socket.close()
+  }
 })
 
 it('deleting on the web moves the Bots on both sides', async () => {

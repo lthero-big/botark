@@ -14,7 +14,7 @@ import { resolveDmPrimaryBotRoute } from '@/lib/botDisplayName'
 import {
   forgetAgreedGroupValues, getBotGroupLinks, setAgreedGroupOrder, setBotGroupLink, type BotGroupLink
 } from '@/lib/botGroupLinks'
-import { getBotSettingsBaseline, setBotSettingsBaseline } from '@/lib/botSettingsBaseline'
+import { forgetAgreedBotGroups, getBotSettingsBaseline, setBotSettingsBaseline } from '@/lib/botSettingsBaseline'
 import { getLocalHubConversationGroupIds, setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { useHubConnectionStore, type ScopedHubData } from '@/store/hubConnectionStore'
@@ -203,8 +203,9 @@ export async function syncBotGroups(deviceId: string): Promise<void> {
   running = true
   const { scopeKey } = target
   try {
-    // Another account's names and order must not look like edits made for this one.
+    // Another account's names, order and Bot group assignments must not look like edits made for this one.
     forgetAgreedGroupValues((key) => key !== scopeKey)
+    forgetAgreedBotGroups((key) => key !== scopeKey)
     for (let round = 0; round < 12; round += 1) {
       const hub = useHubConnectionStore.getState()
       if (!isOnline(scopeKey) || hub.botGroupsReadFor !== scopeKey) return
@@ -295,11 +296,13 @@ async function syncRound(scopeKey: string, mac: boolean, deviceId: string): Prom
     // Deleted elsewhere. Bots that are only on this Mac move along instead of disappearing.
     if (hubGroups.length) {
       const receiving = hubGroups.map((g) => localGroupIdOf(scopeKey, g.groupId)).find((id) => id && !links()[id]?.deleting)
-      for (const [localId, link] of Object.entries(links())) {
-        if (!link.hubId || onHub.has(link.hubId)) continue
-        useBotStore.getState().removeGroup(localId, receiving)
-        flushWorkspacePersistence()
-        setBotGroupLink(scopeKey, localId, null)
+      if (receiving) {
+        for (const [localId, link] of Object.entries(links())) {
+          if (!link.hubId || onHub.has(link.hubId)) continue
+          useBotStore.getState().removeGroup(localId, receiving)
+          flushWorkspacePersistence()
+          if (!localGroups().some((g) => g.id === localId)) setBotGroupLink(scopeKey, localId, null)
+        }
       }
     }
   }
@@ -466,7 +469,9 @@ async function syncDeletions(scopeKey: string, onHub: ReadonlyMap<string, HubBot
   if (!deleting.length) return false
   // The Hub keeps at least one group, so the one that receives the Bots has to exist there first.
   if (deleting.length === onHub.size) {
-    const receiving = localGroups().find((g) => !links[g.id])
+    const candidates = localGroups().filter((g) => !links[g.id] && !g.fromHub)
+    const bots = useBotStore.getState().bots
+    const receiving = candidates.find((g) => bots.some((b) => b.groupId === g.id)) ?? candidates[0]
     if (receiving && await upload(scopeKey, receiving.id, receiving.name)) return true
   }
   let sent = false
@@ -488,7 +493,7 @@ async function syncDeletions(scopeKey: string, onHub: ReadonlyMap<string, HubBot
       }
     }
     if (localGroups().some((g) => g.id === localId)) useBotStore.getState().removeGroup(localId)
-    setBotGroupLink(scopeKey, localId, null)
+    if (!localGroups().some((g) => g.id === localId)) setBotGroupLink(scopeKey, localId, null)
     sent = true
   }
   return sent

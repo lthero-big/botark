@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { stage4aLocalStorage } from '@/components/chat/_stage4aTestDom'
 import { getBotGroupLinks } from '@/lib/botGroupLinks'
+import { getBotSettingsBaseline, setBotSettingsBaseline } from '@/lib/botSettingsBaseline'
 import { buildLocalRouteMapping } from '@/lib/botRouteMapping'
 import { getLocalHubConversationGroupId, setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
 import { useBotStore } from '@/store/botStore'
@@ -522,6 +523,23 @@ describe('the last group', () => {
     expect(groupOf('c')).toBe('Home')
     expect(getBotGroupLinks(SCOPE).groups['l-Home']?.deleting).toBeUndefined()
   })
+
+  it('does not resurrect a concurrently deleted group or delete the remote survivor when both sides delete the last two groups (P0-3)', async () => {
+    await setup()
+    setGroups('G1', 'G2')
+    put({ a: 'G1', b: 'G2', c: 'G2' })
+    await pass()
+    expect(hub.names()).toEqual(['G1', 'G2'])
+
+    await removeBotGroup('l-G1')
+    hub.remove(hub.groups.find((g) => g.name === 'G2')!.groupId)
+
+    await pass()
+    expect(hub.names()).toEqual(['G1'])
+    expect(localNames()).toEqual(['G1'])
+    expect(['a', 'b', 'c'].map((id) => hub.groupOf(keys[id]!))).toEqual(['G1', 'G1', 'G1'])
+    expect(['a', 'b', 'c'].map(groupOf)).toEqual(['G1', 'G1', 'G1'])
+  })
 })
 
 describe('accounts and older Hubs', () => {
@@ -579,6 +597,158 @@ describe('accounts and older Hubs', () => {
     await pass()
     expect(hub.names()).toEqual(['Work'])
     expect(localNames()).toEqual(['Work'])
+  })
+
+  it('never uploads a hidden fromHub group from another account when deleting the last Hub group (P0-1)', async () => {
+    await setup()
+    const secret = hub.group('Secret A')
+    hub.move(keys.a!, secret)
+    await pass()
+    const secretGroup = useBotStore.getState().groups.find((g) => g.name === 'Secret A')!
+    expect(secretGroup.fromHub).toBe(true)
+
+    // Case 1: Secret A (fromHub) precedes an unlinked non-fromHub local group when deleting the last Hub group.
+    use('b')
+    const hubBCloud = `${HUB_B}::gemini-web::acct-b::cloud`
+    hubB.bots.push({ ...hubB.bots[0]!, routeKey: hubBCloud, displayName: 'Cloud B', locality: 'cloud_bot',
+      executionNodeId: undefined, route: { hubId: HUB_B, providerId: 'gemini-web', accountId: 'acct-b', botId: 'cloud' } })
+    hubB.move(hubBCloud, hubB.group('Cloud B'))
+    useBotStore.setState({
+      bots: [],
+      groups: [secretGroup, { id: 'l-Other', name: 'Other' }]
+    })
+    await pass()
+    expect(hubB.names()).toEqual(['Cloud B'])
+    hubB.writes = []
+    await removeBotGroup(localId('Cloud B'))
+    await pass()
+    expect(hubB.names()).toEqual(['Other'])
+    expect(hubB.writes.join('\n')).not.toContain('Secret A')
+
+    // Case 2: No other non-fromHub local group exists when deleting the last Hub group on Account B.
+    await setup()
+    const secret2 = hub.group('Secret A')
+    hub.move(keys.a!, secret2)
+    await pass()
+    const secretGroup2 = useBotStore.getState().groups.find((g) => g.name === 'Secret A')!
+    use('b')
+    useBotStore.setState((s) => ({
+      groups: [secretGroup2, { id: 'l-Work', name: 'Work' }, { id: 'l-Temp', name: 'Temp' }],
+      bots: s.bots.map((b) => ({ ...b, groupId: b.id === 'c' ? 'l-Temp' : 'l-Work', groupFromHub: undefined }))
+    }))
+    await pass()
+    expect(hubB.names()).toEqual(['Work', 'Temp'])
+    hubB.remove(hubB.groups.find((g) => g.name === 'Temp')!.groupId)
+    hubB.writes = []
+    await removeBotGroup('l-Work')
+    await pass()
+    expect(hubB.names()).toEqual(['Work'])
+    expect(hubB.writes.join('\n')).not.toContain('Secret A')
+  })
+
+  it('does not leak a local move or new group from account B back to account A on direct switch (P0-2)', async () => {
+    await setup()
+    setGroups('Work', 'Home')
+    put({ c: 'Home' })
+    await pass()
+    setBotSettingsBaseline(SCOPE, keys.a!, { name: 'a', avatar: 'star/red' })
+    const baselineVersionA = getBotSettingsBaseline(SCOPE, keys.a!)?.configVersion
+    expect(getBotSettingsBaseline(SCOPE, keys.a!)?.group).toBe(hub.groups[0]!.groupId)
+
+    use('b')
+    await pass()
+    expect(hubB.names()).toEqual(['Work', 'Home'])
+    // Baseline name/avatar/configVersion for Account A stay intact, only group is forgotten.
+    expect(getBotSettingsBaseline(SCOPE, keys.a!)).toMatchObject({ name: 'a', avatar: 'star/red', configVersion: baselineVersionA })
+    expect(getBotSettingsBaseline(SCOPE, keys.a!)?.group).toBeUndefined()
+
+    // Local moveBotToGroup on Account B then direct switch back to Account A: zero writes to Hub A.
+    useBotStore.getState().moveBotToGroup('a', 'l-Home')
+    await pass()
+    expect(hubB.groupOf(keysB.a!)).toBe('Home')
+
+    use('a')
+    hub.writes = []
+    await pass()
+    expect(hub.writes).toEqual([])
+    expect(hub.groupOf(keys.a!)).toBe('Work')
+    expect(groupOf('a')).toBe('Work')
+
+    // Local addBotGroup + moveBotToGroup on Account B then direct switch back to Account A: zero leak to Hub A.
+    use('b')
+    await pass()
+    await addBotGroup('OnlyForB')
+    useBotStore.getState().moveBotToGroup('a', localId('OnlyForB'))
+    await pass()
+    expect(hubB.names()).toContain('OnlyForB')
+    expect(hubB.groupOf(keysB.a!)).toBe('OnlyForB')
+
+    use('a')
+    hub.writes = []
+    await pass()
+    expect(hub.writes).toEqual([])
+    expect(hub.names()).toEqual(['Work', 'Home'])
+    expect(hub.groupOf(keys.a!)).toBe('Work')
+    expect(groupOf('a')).toBe('Work')
+  })
+})
+
+describe('reconnect, auth lifecycle and stale snapshot guard (P1-1)', () => {
+  it('clears botGroupsReadFor on disconnect, failed sync, reauth, revoke and logout, preventing stale reorder overwrite', async () => {
+    await setup()
+    setGroups('Work', 'Home', 'Third')
+    put({ b: 'Home', c: 'Third' })
+    await pass()
+    expect(useHubConnectionStore.getState().botGroupsReadFor).toBe(SCOPE)
+
+    // Disconnect clears botGroupsReadFor so a reconnect before syncActiveHub cannot overwrite Hub order.
+    useHubConnectionStore.getState().disconnectActive()
+    expect(useHubConnectionStore.getState().botGroupsReadFor).toBeNull()
+
+    const hubId = (name: string) => hub.groups.find((g) => g.name === name)!.groupId
+    hub.order([hubId('Third'), hubId('Home'), hubId('Work')])
+    await reorderBotGroup('l-Home', 'l-Work')
+    useHubConnectionStore.setState((s) => ({
+      wsStatus: 'connected',
+      profiles: s.profiles.map((p) => (p.id === 'profile' ? { ...p, connectionState: 'connected' } : p))
+    }))
+    hub.writes = []
+    await syncBotGroups(DEVICE)
+    expect(hub.writes).toEqual([])
+    expect(hub.names()).toEqual(['Third', 'Home', 'Work'])
+
+    // Once syncActiveHub completes, Mac adopts Hub's concurrent order.
+    await pass()
+    expect(useHubConnectionStore.getState().botGroupsReadFor).toBe(SCOPE)
+    expect(localNames()).toEqual(['Third', 'Home', 'Work'])
+    expect(hub.names()).toEqual(['Third', 'Home', 'Work'])
+
+    // Whole syncActiveHub failure clears botGroupsReadFor.
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', async () => { throw new TypeError('network down') })
+    await refresh()
+    expect(useHubConnectionStore.getState().botGroupsReadFor).toBeNull()
+    vi.stubGlobal('fetch', realFetch)
+
+    // Reauth clears botGroupsReadFor.
+    await refresh()
+    expect(useHubConnectionStore.getState().botGroupsReadFor).toBe(SCOPE)
+    useHubConnectionStore.getState().handleReauthRequired(HUB, ACCOUNT, 'expired')
+    expect(useHubConnectionStore.getState().botGroupsReadFor).toBeNull()
+
+    // Revoke clears botGroupsReadFor.
+    await setup()
+    await refresh()
+    expect(useHubConnectionStore.getState().botGroupsReadFor).toBe(SCOPE)
+    useHubConnectionStore.getState().handleSessionRevoked(HUB, ACCOUNT, 'device_revoked')
+    expect(useHubConnectionStore.getState().botGroupsReadFor).toBeNull()
+
+    // Logout clears botGroupsReadFor.
+    await setup()
+    await refresh()
+    expect(useHubConnectionStore.getState().botGroupsReadFor).toBe(SCOPE)
+    await useHubConnectionStore.getState().logoutCurrentUser()
+    expect(useHubConnectionStore.getState().botGroupsReadFor).toBeNull()
   })
 })
 

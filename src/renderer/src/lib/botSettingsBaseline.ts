@@ -63,6 +63,25 @@ export function setBotSettingsBaseline(scopeKey: string, routeKey: string, patch
   })
 }
 
+/** Forget agreed group assignments for matching scopes while keeping name, avatar and configVersion. */
+export function forgetAgreedBotGroups(matches: (scopeKey: string) => boolean): void {
+  const all = readAll()
+  const stale = Object.keys(all).filter(
+    (key) => matches(key) && Object.values(all[key]!).some((entry) => entry.group !== undefined)
+  )
+  if (!stale.length) return
+  const next: Scoped = { ...all }
+  for (const key of stale) {
+    const kept: Record<string, BotSettingsBaseline> = {}
+    for (const [routeKey, { group: _group, ...rest }] of Object.entries(all[key]!)) {
+      if (Object.keys(rest).length) kept[routeKey] = rest
+    }
+    if (Object.keys(kept).length) next[key] = kept
+    else delete next[key]
+  }
+  writeAll(next)
+}
+
 /** Forget routes that are about to be published again, or a whole scope on logout and revoke. */
 export function clearBotSettingsBaseline(scopeKey: string, routeKeys?: readonly string[]): void {
   const all = readAll()
