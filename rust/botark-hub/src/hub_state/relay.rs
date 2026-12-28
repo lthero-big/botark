@@ -5,6 +5,14 @@ use std::time::Duration;
 use FriendCollabRunState as S;
 
 const LEASE_MS: i64 = 35_000;
+pub(crate) const RELAY_PROGRESS_WS_THROTTLE_MS: i64 = 500;
+pub(crate) const MAX_PROGRESS_PREVIEW_CHARS: usize = 200;
+const ALLOWED_CANCELLATION_OUTCOMES: &[&str] = &[
+    "queued_cancelled",
+    "remote_interrupted",
+    "local_wait_aborted",
+    "revoked_cancelled",
+];
 
 #[derive(Debug, Clone)]
 pub(crate) struct RelayAttachmentGrant {
@@ -59,7 +67,7 @@ impl HubEngine {
         route: &BotRouteTuple,
         node: Option<&str>,
     ) -> bool {
-        if !crate::availability::is_verified_local_relay_provider(&route.provider_id) {
+        if !crate::availability::supports_local_auto_collab_relay(&route.provider_id) {
             return false;
         }
         let inner = self.inner.read().unwrap();
@@ -140,7 +148,7 @@ impl HubEngine {
         route: &BotRouteTuple,
         attachments: &[CollabMediaRefSummary],
     ) -> HubResult<bool> {
-        if !crate::availability::is_verified_local_relay_provider(&route.provider_id) {
+        if !crate::availability::supports_local_auto_collab_relay(&route.provider_id) {
             return Ok(false);
         }
         let inner = self.inner.read().unwrap();
@@ -372,15 +380,30 @@ impl HubEngine {
         nid: &str,
         body: &Value,
     ) -> HubResult<Vec<Value>> {
-        let keys = body["exposedBotKeys"]
-            .as_array()
-            .ok_or_else(|| HubError::invalid_input("exposedBotKeys required"))?;
+        let exposed_keys_opt = body.get("exposedBotKeys").and_then(|v| v.as_array());
+        let direct_dm_keys_opt = body.get("directDmBotKeys").and_then(|v| v.as_array());
+        if exposed_keys_opt.is_none() && direct_dm_keys_opt.is_none() {
+            return Err(HubError::invalid_input(
+                "exposedBotKeys or directDmBotKeys required",
+            ));
+        }
+        let empty_vec: Vec<Value> = Vec::new();
+        let keys = exposed_keys_opt.unwrap_or(&empty_vec);
+        let direct_dm_keys = direct_dm_keys_opt.unwrap_or(&empty_vec);
         let limit = body["maxJobs"].as_u64().unwrap_or(1).clamp(1, 4) as usize;
         let mut jobs = self.relay.lock().unwrap();
         let node = self.relay_node(ctx, nid)?;
         if keys.iter().any(|key| {
             !key.as_str()
                 .is_some_and(|s| node.exposed_bot_keys.iter().any(|k| k == s))
+        }) {
+            return Err(denied("NODE_LEASE_MISMATCH"));
+        }
+        if direct_dm_keys.iter().any(|key| {
+            !key.as_str().is_some_and(|s| {
+                node.direct_dm_bot_keys.iter().any(|k| k == s)
+                    || node.exposed_bot_keys.iter().any(|k| k == s)
+            })
         }) {
             return Err(denied("NODE_LEASE_MISMATCH"));
         }
@@ -510,7 +533,15 @@ impl HubEngine {
         drop(jobs);
 
         if leases.len() < limit {
-            let group_leases = self.claim_group_relay_jobs(ctx, nid, &node, keys, body, limit - leases.len())?;
+            let group_leases = self.claim_group_relay_jobs(
+                ctx,
+                nid,
+                &node,
+                keys,
+                direct_dm_keys,
+                body,
+                limit - leases.len(),
+            )?;
             leases.extend(group_leases);
         }
         Ok(leases)
@@ -1270,9 +1301,57 @@ impl HubEngine {
         event_log: &mut EventLogSnapshot,
         at_ms: i64,
     ) -> usize {
-        let mut interrupted: Vec<(String, String, String, serde_json::Map<String, Value>)> =
+        let mut transitioned: Vec<(String, String, String, serde_json::Map<String, Value>)> =
             Vec::new();
+        let enabled_bot_keys: HashSet<(String, String)> = event_log
+            .bots
+            .iter()
+            .filter(|b| b.enabled)
+            .map(|b| (b.tenant_id.clone(), b.route_key.clone()))
+            .collect();
         for job in &mut event_log.group_relay_jobs {
+            if job.state == GroupRelayJobState::QueuedOffline {
+                let expired = job.expires_at_ms.is_some_and(|exp| exp <= at_ms)
+                    || job.deadline_at_ms <= at_ms;
+                let bot_still_enabled = enabled_bot_keys
+                    .contains(&(job.tenant_id.clone(), job.target_route_key.clone()));
+                if expired {
+                    job.state = GroupRelayJobState::Timeout;
+                    job.error_code = Some("OFFLINE_QUEUE_TTL_EXPIRED".to_string());
+                    job.error_message = Some(
+                        "Queued offline relay job expired before execution node came online."
+                            .to_string(),
+                    );
+                    job.completed_at_ms = Some(at_ms);
+                    job.updated_at_ms = at_ms;
+                    let payload = Self::build_group_relay_job_ws_payload(job);
+                    transitioned.push((
+                        job.tenant_id.clone(),
+                        job.conversation_id.clone(),
+                        job.source_actor_id.clone(),
+                        payload,
+                    ));
+                } else if !bot_still_enabled {
+                    job.state = GroupRelayJobState::RevokedCancelled;
+                    job.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
+                    job.error_message = Some(
+                        "Queued offline relay job revoked before Hub startup recovery."
+                            .to_string(),
+                    );
+                    job.cancellation_outcome = Some("revoked_cancelled".to_string());
+                    job.completed_at_ms = Some(at_ms);
+                    job.updated_at_ms = at_ms;
+                    let payload = Self::build_group_relay_job_ws_payload(job);
+                    transitioned.push((
+                        job.tenant_id.clone(),
+                        job.conversation_id.clone(),
+                        job.source_actor_id.clone(),
+                        payload,
+                    ));
+                }
+                // Unexpired and non-revoked QueuedOffline jobs are PRESERVED across Hub restart!
+                continue;
+            }
             if job.state.is_active() {
                 job.state = GroupRelayJobState::Failed;
                 job.error_code = Some("HUB_RESTART_INTERRUPTED".to_string());
@@ -1283,7 +1362,7 @@ impl HubEngine {
                 job.completed_at_ms = Some(at_ms);
                 job.updated_at_ms = at_ms;
                 let payload = Self::build_group_relay_job_ws_payload(job);
-                interrupted.push((
+                transitioned.push((
                     job.tenant_id.clone(),
                     job.conversation_id.clone(),
                     job.source_actor_id.clone(),
@@ -1291,8 +1370,8 @@ impl HubEngine {
                 ));
             }
         }
-        let count = interrupted.len();
-        for (tenant_id, conv_id, actor_id, payload) in interrupted {
+        let count = transitioned.len();
+        for (tenant_id, conv_id, actor_id, payload) in transitioned {
             event_log.latest_log_seq += 1;
             let conv_seq = event_log
                 .conversations
@@ -1319,11 +1398,46 @@ impl HubEngine {
         count
     }
 
+    pub(crate) fn expire_stale_queued_offline_jobs_locked(
+        inner: &mut HubInner,
+        tenant_id: &str,
+        now: i64,
+    ) -> Vec<HubEvent> {
+        let mut expired_jobs: Vec<GroupRelayJobRecord> = Vec::new();
+        for job in &mut inner.event_log.group_relay_jobs {
+            if job.tenant_id != tenant_id || job.state != GroupRelayJobState::QueuedOffline {
+                continue;
+            }
+            if job.expires_at_ms.is_some_and(|exp| exp <= now) || job.deadline_at_ms <= now {
+                job.state = GroupRelayJobState::Timeout;
+                job.error_code = Some("OFFLINE_QUEUE_TTL_EXPIRED".to_string());
+                job.error_message = Some(
+                    "Queued offline relay job expired before execution node came online."
+                        .to_string(),
+                );
+                job.completed_at_ms = Some(now);
+                job.updated_at_ms = now;
+                expired_jobs.push(job.clone());
+            }
+        }
+        let mut events = Vec::with_capacity(expired_jobs.len());
+        for job in &expired_jobs {
+            events.push(Self::append_group_relay_job_event_locked(
+                inner,
+                job,
+                "hub-offline-ttl",
+                now,
+            ));
+        }
+        events
+    }
+
     pub(crate) fn build_group_relay_job_ws_payload(
         job: &GroupRelayJobRecord,
     ) -> serde_json::Map<String, Value> {
         let mut m = serde_json::Map::new();
         m.insert("jobKind".into(), json!("group_chat_relay"));
+        m.insert("jobPurpose".into(), json!(job.job_purpose.as_str()));
         m.insert("jobId".into(), json!(job.job_id));
         m.insert("runId".into(), json!(job.job_id));
         m.insert("conversationId".into(), json!(job.conversation_id));
@@ -1340,7 +1454,20 @@ impl HubEngine {
         m.insert("isolatedSessionMode".into(), json!(job.isolated_session_mode));
         m.insert("includesFullHistory".into(), json!(job.includes_full_history));
         m.insert("state".into(), json!(job.state.as_str()));
+        m.insert("status".into(), json!(job.state.as_str()));
         m.insert("isActive".into(), json!(job.state.is_active()));
+        if let Some(ref oqp) = job.offline_queue_policy {
+            m.insert("offlineQueuePolicy".into(), json!(oqp));
+        }
+        if let Some(exp) = job.expires_at_ms {
+            m.insert("expiresAtMs".into(), json!(exp));
+        }
+        if let Some(acc) = job.accepted_at_ms {
+            m.insert("acceptedAtMs".into(), json!(acc));
+        }
+        if let Some(ref co) = job.cancellation_outcome {
+            m.insert("cancellationOutcome".into(), json!(co));
+        }
         if let Some(ref lid) = job.lease_id {
             m.insert("leaseId".into(), json!(lid));
         }
@@ -1402,6 +1529,10 @@ impl HubEngine {
         source_message_id: Option<&str>,
         reply_to_message_id: Option<&str>,
         timeout_ms: u64,
+        job_purpose: RelayJobPurpose,
+        initiated_by_human: bool,
+        offline_queue_policy: OfflineQueuePolicy,
+        offline_queue_ttl_ms: i64,
         now: i64,
     ) -> HubResult<(GroupRelayJobRecord, Option<HubEvent>)> {
         let clean_prompt = prompt.trim();
@@ -1409,8 +1540,60 @@ impl HubEngine {
             return Err(HubError::invalid_input("Group relay prompt cannot be empty"));
         }
         assert_no_secrets(clean_prompt, None)?;
-        crate::availability::require_isolation(&bot.provider_id)?;
-        crate::availability::require_remote_relay_capability(&bot.provider_id, Some(&bot.locality))?;
+
+        let conv_opt = inner
+            .event_log
+            .conversations
+            .iter()
+            .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+            .cloned();
+
+        match job_purpose {
+            RelayJobPurpose::DirectDm => {
+                if !initiated_by_human {
+                    return Err(HubError::new(
+                        "DIRECT_DM_AUTOMATION_FORBIDDEN",
+                        "Direct DM relay jobs may only be initiated by human messages, never delegation/MCP/background automation",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+                let is_dm_conv = conv_opt.as_ref().is_some_and(|c| c.kind == "dm");
+                let is_internal_collab_or_delegation = inner
+                    .event_log
+                    .collab_threads
+                    .iter()
+                    .any(|t| t.tenant_id == ctx.tenant_id && t.backing_conversation_id == conversation_id)
+                    || inner.event_log.delegations.iter().any(|d| {
+                        d.tenant_id == ctx.tenant_id && d.delegation_conversation_id == conversation_id
+                    });
+                if !is_dm_conv || is_internal_collab_or_delegation {
+                    return Err(HubError::new(
+                        "DIRECT_DM_AUTOMATION_FORBIDDEN",
+                        "Direct DM relay jobs require a canonical human DM conversation",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+                crate::availability::require_direct_dm_relay_capability(
+                    &bot.provider_id,
+                    Some(&bot.locality),
+                )?;
+            }
+            RelayJobPurpose::GroupChatRelay | RelayJobPurpose::AutoFriendCollab => {
+                crate::availability::require_isolation(&bot.provider_id)?;
+                crate::availability::require_remote_relay_capability(
+                    &bot.provider_id,
+                    Some(&bot.locality),
+                )?;
+                if job_purpose == RelayJobPurpose::AutoFriendCollab && !bot.accepts_delegation {
+                    return Err(HubError::new(
+                        "COLLAB_PERMISSION_REVOKED",
+                        "Target bot does not accept autonomous background collaboration",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+            }
+        }
+
         let conn_state = crate::availability::effective_connector_state_for_bot(bot);
         if conn_state != "ready" {
             let code = if conn_state == "auth_expired" {
@@ -1424,19 +1607,21 @@ impl HubEngine {
                 StatusCode::CONFLICT,
             ));
         }
-        if let Some(conv) = inner
-            .event_log
-            .conversations
-            .iter()
-            .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
-            .cloned()
-        {
-            Self::authorize_bot_target_in_conversation_locked(inner, ctx, &conv, bot)?;
+        if let Some(ref conv) = conv_opt {
+            Self::authorize_bot_target_in_conversation_locked(inner, ctx, conv, bot)?;
         } else {
             Self::authorize_bot_target_locked(inner, ctx, bot)?;
         }
 
-        let node = Self::find_matching_node_for_bot_locked(inner, &ctx.tenant_id, bot)
+        let matched_node = match job_purpose {
+            RelayJobPurpose::DirectDm => {
+                Self::find_matching_node_for_direct_dm_bot_locked(inner, &ctx.tenant_id, bot)
+            }
+            RelayJobPurpose::GroupChatRelay | RelayJobPurpose::AutoFriendCollab => {
+                Self::find_matching_node_for_bot_locked(inner, &ctx.tenant_id, bot)
+            }
+        };
+        let online_node = matched_node
             .filter(|n| {
                 n.status == "online"
                     && now - n.last_heartbeat_at_ms <= DEFAULT_DESKTOP_NODE_TTL_MS
@@ -1444,19 +1629,89 @@ impl HubEngine {
                         || Self::ensure_device_active_locked(inner, &ctx.tenant_id, &n.device_id, true)
                             .is_ok())
             })
-            .cloned()
-            .ok_or_else(|| {
-                HubError::new(
-                    "EXECUTION_NODE_OFFLINE",
-                    "Target desktop execution node is offline or heartbeat expired",
-                    StatusCode::SERVICE_UNAVAILABLE,
+            .cloned();
+
+        let (initial_state, execution_node_id, node_display_name, expires_at_ms, deadline_at_ms) =
+            if let Some(node) = online_node {
+                (
+                    GroupRelayJobState::Queued,
+                    node.node_id,
+                    Some(node.display_name),
+                    None,
+                    now + timeout_ms as i64,
                 )
-            })?;
+            } else {
+                match offline_queue_policy {
+                    OfflineQueuePolicy::FailClosed => {
+                        return Err(HubError::new(
+                            "EXECUTION_NODE_OFFLINE",
+                            "Target desktop execution node is offline or heartbeat expired",
+                            StatusCode::SERVICE_UNAVAILABLE,
+                        ));
+                    }
+                    OfflineQueuePolicy::QueueCancellable => {
+                        if !(1_000..=MAX_OFFLINE_QUEUE_TTL_MS).contains(&offline_queue_ttl_ms) {
+                            return Err(HubError::invalid_input(format!(
+                                "offlineQueueTtlMs must be between 1000 and {} ms",
+                                MAX_OFFLINE_QUEUE_TTL_MS
+                            )));
+                        }
+                        let offline_node = matched_node
+                            .or_else(|| {
+                                Self::find_catalog_node_for_bot_locked(inner, &ctx.tenant_id, bot)
+                            })
+                            .or_else(|| {
+                                bot.execution_node_id.as_deref().and_then(|nid| {
+                                    inner.event_log.execution_nodes.iter().find(|n| {
+                                        n.tenant_id == ctx.tenant_id
+                                            && n.node_id == nid
+                                            && n.account_id == bot.route.account_id
+                                    })
+                                })
+                            });
+                        if let Some(n) = offline_node {
+                            if !n.device_id.is_empty() {
+                                Self::ensure_device_active_locked(
+                                    inner,
+                                    &ctx.tenant_id,
+                                    &n.device_id,
+                                    true,
+                                )?;
+                            }
+                        }
+                        let target_node_id = offline_node
+                            .map(|n| n.node_id.clone())
+                            .or_else(|| bot.execution_node_id.clone())
+                            .ok_or_else(|| {
+                                HubError::new(
+                                    "EXECUTION_NODE_OFFLINE",
+                                    "Target bot has no bound execution node for offline queueing",
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                )
+                            })?;
+                        let ndn = offline_node
+                            .map(|n| n.display_name.clone())
+                            .or_else(|| bot.node_display_name.clone());
+                        let exp = now + offline_queue_ttl_ms;
+                        (
+                            GroupRelayJobState::QueuedOffline,
+                            target_node_id,
+                            ndn,
+                            Some(exp),
+                            exp,
+                        )
+                    }
+                }
+            };
 
         let dedup_anchor = source_message_id.unwrap_or(clean_prompt);
         let dedup_key = sha256_hex(&format!(
-            "group_relay:{}:{}:{}:{}",
-            ctx.tenant_id, conversation_id, dedup_anchor, bot.route_key
+            "group_relay:{}:{}:{}:{}:{}",
+            ctx.tenant_id,
+            conversation_id,
+            job_purpose.as_str(),
+            dedup_anchor,
+            bot.route_key
         ));
         if source_message_id.is_some() {
             if let Some(existing) = inner.event_log.group_relay_jobs.iter().find(|j| {
@@ -1492,19 +1747,26 @@ impl HubEngine {
             }
         }
 
-        let conv_title = inner
-            .event_log
-            .conversations
-            .iter()
-            .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
+        let conv_title = conv_opt
+            .as_ref()
             .map(|c| c.title.clone())
             .unwrap_or_else(|| "Group".to_string());
-        let system_prefix = format!(
-            "You are {} ({}) replying inside hybrid group conversation \"{}\". Operate strictly inside an isolated fresh session; do not reference or pollute private DM threads.",
-            bot.display_name, bot.provider_id, conv_title
-        );
+        let system_prefix = match job_purpose {
+            RelayJobPurpose::DirectDm => format!(
+                "You are {} ({}) replying in a direct 1-on-1 BotArk conversation. Operate strictly inside this dedicated isolated cross-device session and continue the conversation directly without mixing unrelated local history.",
+                bot.display_name, bot.provider_id
+            ),
+            RelayJobPurpose::GroupChatRelay => format!(
+                "You are {} ({}) replying inside hybrid group conversation \"{}\". Operate strictly inside an isolated fresh session; do not reference or pollute private DM threads.",
+                bot.display_name, bot.provider_id, conv_title
+            ),
+            RelayJobPurpose::AutoFriendCollab => format!(
+                "You are {} ({}) fulfilling an isolated friend collaboration turn. Operate strictly inside an isolated fresh session without mixing private DM history.",
+                bot.display_name, bot.provider_id
+            ),
+        };
 
-        let existing_group_cursor_sid = {
+        let existing_cursor_sid = {
             let ck = format!("{}::{}::{}", ctx.tenant_id, conversation_id, bot.route_key);
             inner
                 .event_log
@@ -1517,6 +1779,10 @@ impl HubEngine {
             job_id: format!("grj_{}", generate_uuid_v7(now)),
             tenant_id: ctx.tenant_id.clone(),
             conversation_id: conversation_id.to_string(),
+            job_purpose,
+            initiated_by_human,
+            offline_queue_policy: Some(offline_queue_policy.as_str().to_string()),
+            expires_at_ms,
             source_message_id: source_message_id.map(String::from),
             source_actor_id: ctx.actor_id.clone(),
             source_account_id: ctx.account_id.clone(),
@@ -1525,15 +1791,15 @@ impl HubEngine {
             target_route_key: bot.route_key.clone(),
             target_display_name: bot.display_name.clone(),
             target_account_alias: bot.account_alias.clone(),
-            execution_node_id: node.node_id.clone(),
-            node_display_name: Some(node.display_name.clone()),
+            execution_node_id,
+            node_display_name,
             isolated_session_mode: "fresh_session".to_string(),
             includes_full_history: false,
             prompt: clean_prompt.to_string(),
             authorized_excerpts: excerpts,
             system_prefix: Some(system_prefix),
             dedup_key,
-            state: GroupRelayJobState::Queued,
+            state: initial_state,
             lease_id: None,
             lease_binding: None,
             lease_expires_at_ms: None,
@@ -1543,13 +1809,13 @@ impl HubEngine {
             accepted_at_ms: None,
             platform_approval_ref: None,
             resume_state: None,
-            provider_session_id: existing_group_cursor_sid,
+            provider_session_id: existing_cursor_sid,
             reply_message_id: None,
             error_code: None,
             error_message: None,
             cancellation_outcome: None,
             timeout_ms,
-            deadline_at_ms: now + timeout_ms as i64,
+            deadline_at_ms,
             created_at_ms: now,
             updated_at_ms: now,
             completed_at_ms: None,
@@ -1577,6 +1843,7 @@ impl HubEngine {
             }
             if pred(job) {
                 job.state = GroupRelayJobState::RevokedCancelled;
+                job.cancellation_outcome = Some("revoked_cancelled".to_string());
                 job.error_code = Some(error_code.to_string());
                 job.error_message = Some(error_message.to_string());
                 job.completed_at_ms = Some(now);
@@ -1609,6 +1876,11 @@ impl HubEngine {
             .iter()
             .enumerate()
             .filter_map(|(i, job)| {
+                // RHEA-769 P0-3: NEVER kill unclaimed `QueuedOffline` jobs when a node goes offline!
+                // They terminate ONLY on TTL expiry, user cancellation, or route revocation.
+                if job.state == GroupRelayJobState::QueuedOffline {
+                    return None;
+                }
                 if job.tenant_id == tenant_id
                     && job.state.is_active()
                     && (job.claimed_node_id.as_deref() == Some(node_id)
@@ -1664,10 +1936,45 @@ impl HubEngine {
         };
         if !bot.enabled
             || crate::availability::no_isolated_session(&bot.provider_id)
-            || !crate::availability::is_verified_local_relay_provider(&bot.provider_id)
             || crate::availability::effective_connector_state_for_bot(bot) != "ready"
         {
             return Err("COLLAB_PERMISSION_REVOKED");
+        }
+        // RHEA-769 P1-2: Strict orthogonal capability & purpose boundary enforcement
+        match job.job_purpose {
+            RelayJobPurpose::DirectDm => {
+                if !job.initiated_by_human {
+                    return Err("DIRECT_DM_AUTOMATION_FORBIDDEN");
+                }
+                if !crate::availability::supports_local_direct_dm_relay(&bot.provider_id) {
+                    return Err("COLLAB_PERMISSION_REVOKED");
+                }
+                let Some(conv) = inner.event_log.conversations.iter().find(|c| {
+                    c.tenant_id == job.tenant_id && c.conversation_id == job.conversation_id
+                }) else {
+                    return Err("COLLAB_PERMISSION_REVOKED");
+                };
+                if conv.kind != "dm" {
+                    return Err("DIRECT_DM_AUTOMATION_FORBIDDEN");
+                }
+                let is_internal_collab_or_delegation = inner.event_log.collab_threads.iter().any(|t| {
+                    t.tenant_id == job.tenant_id && t.backing_conversation_id == job.conversation_id
+                }) || inner.event_log.delegations.iter().any(|d| {
+                    d.tenant_id == job.tenant_id
+                        && d.delegation_conversation_id == job.conversation_id
+                });
+                if is_internal_collab_or_delegation {
+                    return Err("DIRECT_DM_AUTOMATION_FORBIDDEN");
+                }
+            }
+            RelayJobPurpose::GroupChatRelay | RelayJobPurpose::AutoFriendCollab => {
+                if !crate::availability::supports_local_auto_collab_relay(&bot.provider_id) {
+                    return Err("COLLAB_PERMISSION_REVOKED");
+                }
+                if job.job_purpose == RelayJobPurpose::AutoFriendCollab && !bot.accepts_delegation {
+                    return Err("COLLAB_PERMISSION_REVOKED");
+                }
+            }
         }
         if bot.visibility_scope.as_deref() == Some("owner_only") {
             if let Some(conv) = inner.event_log.conversations.iter().find(|c| {
@@ -1722,12 +2029,14 @@ impl HubEngine {
         Ok(bot.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn claim_group_relay_jobs(
         &self,
         ctx: &RequestContext,
         nid: &str,
         node: &HubExecutionNodeStatus,
         keys: &[Value],
+        direct_dm_keys: &[Value],
         body: &Value,
         limit: usize,
     ) -> HubResult<Vec<Value>> {
@@ -1750,39 +2059,72 @@ impl HubEngine {
                 break;
             }
             let snap = inner.event_log.group_relay_jobs[idx].clone();
-            if snap.tenant_id != ctx.tenant_id || snap.state != GroupRelayJobState::Queued {
+            if snap.tenant_id != ctx.tenant_id
+                || !matches!(
+                    snap.state,
+                    GroupRelayJobState::Queued | GroupRelayJobState::QueuedOffline
+                )
+            {
                 continue;
             }
-            if snap.deadline_at_ms <= now {
+            let is_queued_offline = snap.state == GroupRelayJobState::QueuedOffline;
+            let expired = if is_queued_offline {
+                snap.expires_at_ms.is_some_and(|exp| exp <= now) || snap.deadline_at_ms <= now
+            } else {
+                snap.deadline_at_ms <= now
+            };
+            if expired {
                 let job = &mut inner.event_log.group_relay_jobs[idx];
                 job.state = GroupRelayJobState::Timeout;
-                job.error_code = Some("UPSTREAM_TIMEOUT".to_string());
+                job.error_code = Some(
+                    if is_queued_offline {
+                        "OFFLINE_QUEUE_TTL_EXPIRED"
+                    } else {
+                        "UPSTREAM_TIMEOUT"
+                    }
+                    .to_string(),
+                );
                 job.completed_at_ms = Some(now);
                 job.updated_at_ms = now;
                 let updated = job.clone();
                 pending_events.push(Self::append_group_relay_job_event_locked(
                     &mut inner,
                     &updated,
-                    "hub-timeout",
+                    if is_queued_offline {
+                        "hub-offline-ttl"
+                    } else {
+                        "hub-timeout"
+                    },
                     now,
                 ));
                 dirty = true;
                 continue;
             }
+            let rk_json = json!(snap.target_route_key);
+            let key_authorized_for_purpose = match snap.job_purpose {
+                RelayJobPurpose::DirectDm => {
+                    (direct_dm_keys.contains(&rk_json) || keys.contains(&rk_json))
+                        && (node.direct_dm_bot_keys.contains(&snap.target_route_key)
+                            || node.exposed_bot_keys.contains(&snap.target_route_key))
+                }
+                RelayJobPurpose::GroupChatRelay | RelayJobPurpose::AutoFriendCollab => {
+                    keys.contains(&rk_json) && node.exposed_bot_keys.contains(&snap.target_route_key)
+                }
+            };
             if snap.target_route.account_id != ctx.account_id
                 || snap.execution_node_id != nid
-                || !keys.contains(&json!(snap.target_route_key))
-                || !node.exposed_bot_keys.contains(&snap.target_route_key)
+                || !key_authorized_for_purpose
                 || body["supportedProviders"]
                     .as_array()
                     .is_some_and(|a| !a.contains(&json!(snap.target_route.provider_id)))
             {
                 continue;
             }
-            if Self::verify_group_relay_job_live_acl_locked(&inner, &snap).is_err() {
+            if let Err(err_code) = Self::verify_group_relay_job_live_acl_locked(&inner, &snap) {
                 let job = &mut inner.event_log.group_relay_jobs[idx];
                 job.state = GroupRelayJobState::RevokedCancelled;
-                job.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
+                job.cancellation_outcome = Some("revoked_cancelled".to_string());
+                job.error_code = Some(err_code.to_string());
                 job.error_message =
                     Some("Permission revoked before execution node claimed job".to_string());
                 job.completed_at_ms = Some(now);
@@ -1805,8 +2147,23 @@ impl HubEngine {
                 ctx.device_id, nid, lease_id, snap.target_route_key
             ));
 
-            let lease_payload = json!({
+            // Always pick up the freshest canonical providerSessionId from bot_cursors at claim time
+            let latest_provider_session_id = {
+                let ck = format!(
+                    "{}::{}::{}",
+                    ctx.tenant_id, snap.conversation_id, snap.target_route_key
+                );
+                inner
+                    .event_log
+                    .bot_cursors
+                    .get(&ck)
+                    .and_then(|c| c.provider_session_id.clone())
+                    .or(snap.provider_session_id.clone())
+            };
+
+            let mut lease_payload = json!({
                 "jobKind": "group_chat_relay",
+                "jobPurpose": snap.job_purpose.as_str(),
                 "jobId": snap.job_id,
                 "runId": snap.job_id,
                 "leaseId": lease_id,
@@ -1823,10 +2180,13 @@ impl HubEngine {
                 "prompt": snap.prompt,
                 "authorizedExcerpts": snap.authorized_excerpts,
                 "systemPrefix": snap.system_prefix.clone().unwrap_or_default(),
-                "providerSessionId": snap.provider_session_id,
+                "providerSessionId": latest_provider_session_id,
                 "dedupKey": snap.dedup_key,
                 "timeoutMs": snap.timeout_ms
             });
+            if let Some(exp) = snap.expires_at_ms {
+                lease_payload["expiresAtMs"] = json!(exp);
+            }
             if check_payload(&lease_payload).is_err() {
                 let job = &mut inner.event_log.group_relay_jobs[idx];
                 job.state = GroupRelayJobState::Failed;
@@ -1853,6 +2213,10 @@ impl HubEngine {
                 job.claimed_node_id = Some(nid.to_string());
                 job.claimed_device_id = Some(ctx.device_id.clone());
                 job.claimed_at_ms = Some(now);
+                job.provider_session_id = latest_provider_session_id;
+                if is_queued_offline {
+                    job.deadline_at_ms = now + job.timeout_ms as i64;
+                }
                 job.updated_at_ms = now;
                 job.clone()
             };
@@ -1896,6 +2260,8 @@ impl HubEngine {
             Value,
             InternalBotAuthor,
             String,
+            RelayJobPurpose,
+            Option<i64>,
         )> = {
             let mut inner = self.inner.write().unwrap();
             let idx = inner
@@ -1922,12 +2288,14 @@ impl HubEngine {
                     return Ok(json!({
                         "ok": true,
                         "jobKind": "group_chat_relay",
+                        "jobPurpose": snap.job_purpose.as_str(),
                         "jobId": snap.job_id,
                         "runId": snap.job_id,
                         "runState": "revoked_cancelled",
                         "cancelRequested": true,
                         "revoked": true,
-                        "cancelReason": "COLLAB_PERMISSION_REVOKED"
+                        "cancelReason": "COLLAB_PERMISSION_REVOKED",
+                        "persisted": false
                     }));
                 }
                 return Err(denied("COLLAB_PERMISSION_REVOKED"));
@@ -1937,12 +2305,14 @@ impl HubEngine {
                     return Ok(json!({
                         "ok": true,
                         "jobKind": "group_chat_relay",
+                        "jobPurpose": snap.job_purpose.as_str(),
                         "jobId": snap.job_id,
                         "runId": snap.job_id,
                         "runState": "cancelled",
                         "cancelRequested": true,
                         "revoked": false,
-                        "cancelReason": "USER_CANCELLED"
+                        "cancelReason": "USER_CANCELLED",
+                        "persisted": false
                     }));
                 }
                 if body["outcome"] != "cancelled" {
@@ -1961,17 +2331,22 @@ impl HubEngine {
             // Anti-TOCTOU live permission re-check BEFORE node status check so revocations always report COLLAB_PERMISSION_REVOKED
             let bot = match Self::verify_group_relay_job_live_acl_locked(&inner, &snap) {
                 Ok(b) => b,
-                Err(_) => {
+                Err(err_code) => {
                     let updated = {
                         let job = &mut inner.event_log.group_relay_jobs[idx];
                         job.state = GroupRelayJobState::RevokedCancelled;
-                        job.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
+                        job.cancellation_outcome = Some("revoked_cancelled".to_string());
+                        job.error_code = Some(err_code.to_string());
                         job.error_message =
                             Some("Bot or workspace collaboration permission revoked".to_string());
                         job.completed_at_ms = Some(now);
                         job.updated_at_ms = now;
                         job.clone()
                     };
+                    self.relay_progress_throttle
+                        .lock()
+                        .unwrap()
+                        .remove(&snap.job_id);
                     let ev = Self::append_group_relay_job_event_locked(
                         &mut inner,
                         &updated,
@@ -1984,27 +2359,69 @@ impl HubEngine {
                         return Ok(json!({
                             "ok": true,
                             "jobKind": "group_chat_relay",
+                            "jobPurpose": snap.job_purpose.as_str(),
                             "jobId": snap.job_id,
                             "runId": snap.job_id,
                             "runState": "revoked_cancelled",
                             "cancelRequested": true,
                             "revoked": true,
-                            "cancelReason": "COLLAB_PERMISSION_REVOKED"
+                            "cancelReason": err_code
                         }));
                     }
-                    return Err(denied("COLLAB_PERMISSION_REVOKED"));
+                    return Err(denied(err_code));
                 }
             };
 
+            let node_still_exposes_bot = match snap.job_purpose {
+                RelayJobPurpose::DirectDm => {
+                    node.direct_dm_bot_keys.contains(&snap.target_route_key)
+                        || node.exposed_bot_keys.contains(&snap.target_route_key)
+                }
+                RelayJobPurpose::GroupChatRelay | RelayJobPurpose::AutoFriendCollab => {
+                    node.exposed_bot_keys.contains(&snap.target_route_key)
+                }
+            };
             if node.status != "online"
                 || now - node.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS
-                || !node.exposed_bot_keys.contains(&snap.target_route_key)
+                || !node_still_exposes_bot
             {
                 return Err(denied("NODE_LEASE_MISMATCH"));
             }
 
+            let accepted = body["acceptedAtMs"].as_i64().filter(|n| *n > 0);
+
             if !complete {
-                let accepted = body["acceptedAtMs"].as_i64().filter(|n| *n > 0);
+                let progress_preview: Option<String> = match body.get("progressPreview") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let raw = v.as_str().ok_or_else(|| {
+                            HubError::invalid_input("progressPreview must be a string")
+                        })?;
+                        assert_no_secrets(raw, None).map_err(|_| denied("SECRET_REJECTED"))?;
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.chars().take(MAX_PROGRESS_PREVIEW_CHARS).collect())
+                        }
+                    }
+                };
+                let progress_phase: Option<String> = match body.get("progressPhase") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let raw = v.as_str().ok_or_else(|| {
+                            HubError::invalid_input("progressPhase must be a string")
+                        })?;
+                        assert_no_secrets(raw, None).map_err(|_| denied("SECRET_REJECTED"))?;
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.chars().take(64).collect())
+                        }
+                    }
+                };
+
                 let (next_state, approval_ref) = match body["phase"].as_str() {
                     Some("dispatching") => {
                         if snap.state == GroupRelayJobState::Running {
@@ -2040,6 +2457,16 @@ impl HubEngine {
                         "Invalid relay resume",
                     ));
                 }
+
+                let next_accepted_at_ms = snap
+                    .accepted_at_ms
+                    .or(accepted)
+                    .or_else(|| (next_state == GroupRelayJobState::Running).then_some(now));
+                let state_changed = next_state != snap.state;
+                let accepted_latched = snap.accepted_at_ms.is_none() && next_accepted_at_ms.is_some();
+                let approval_ref_changed = approval_ref != snap.platform_approval_ref;
+                let needs_persist = state_changed || accepted_latched || approval_ref_changed;
+
                 let updated = {
                     let job = &mut inner.event_log.group_relay_jobs[idx];
                     if next_state == GroupRelayJobState::WaitingApproval
@@ -2049,36 +2476,128 @@ impl HubEngine {
                     }
                     job.state = next_state;
                     job.platform_approval_ref = approval_ref;
-                    job.accepted_at_ms = job
-                        .accepted_at_ms
-                        .or(accepted)
-                        .or_else(|| (next_state == GroupRelayJobState::Running).then_some(now));
+                    job.accepted_at_ms = next_accepted_at_ms;
                     job.lease_expires_at_ms = Some(now + LEASE_MS);
                     job.updated_at_ms = now;
                     job.clone()
                 };
-                let ev = Self::append_group_relay_job_event_locked(
-                    &mut inner,
-                    &updated,
-                    &ctx.device_id,
-                    now,
-                );
-                self.persist_event_log(&inner)?;
-                self.broadcast_event_locked(&inner, &ev);
-                return Ok(json!({
+
+                let mut ws_broadcast = false;
+                let mut throttled = false;
+
+                if needs_persist {
+                    // Durable state transition / acceptedAtMs latch -> persist to event_log (never stores streaming preview!)
+                    let ev = Self::append_group_relay_job_event_locked(
+                        &mut inner,
+                        &updated,
+                        &ctx.device_id,
+                        now,
+                    );
+                    self.persist_event_log(&inner)?;
+                    if progress_preview.is_some() || progress_phase.is_some() {
+                        let mut ws_ev = ev.clone();
+                        if let Some(ref pp) = progress_preview {
+                            ws_ev.payload.insert("progressPreview".into(), json!(pp));
+                        }
+                        if let Some(ref ph) = progress_phase {
+                            ws_ev.payload.insert("progressPhase".into(), json!(ph));
+                        }
+                        self.relay_progress_throttle
+                            .lock()
+                            .unwrap()
+                            .insert(updated.job_id.clone(), now);
+                        self.broadcast_event_locked(&inner, &ws_ev);
+                    } else {
+                        self.broadcast_event_locked(&inner, &ev);
+                    }
+                    ws_broadcast = true;
+                } else if progress_preview.is_some() || progress_phase.is_some() {
+                    // RHEA-769 P2-2: Streaming progress heartbeat is strictly in-memory transient WS
+                    // with >= 500ms throttling and ZERO `persist_event_log(&inner)` writes!
+                    let should_emit = {
+                        let mut guard = self.relay_progress_throttle.lock().unwrap();
+                        let last = guard.get(&updated.job_id).copied();
+                        if last.is_none_or(|ts| now - ts >= RELAY_PROGRESS_WS_THROTTLE_MS) {
+                            guard.insert(updated.job_id.clone(), now);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_emit {
+                        let conv_seq = inner
+                            .event_log
+                            .conversations
+                            .iter()
+                            .find(|c| {
+                                c.tenant_id == updated.tenant_id
+                                    && c.conversation_id == updated.conversation_id
+                            })
+                            .map(|c| c.latest_seq)
+                            .unwrap_or(0);
+                        let mut payload = Self::build_group_relay_job_ws_payload(&updated);
+                        payload.insert("transient".into(), json!(true));
+                        if let Some(ref pp) = progress_preview {
+                            payload.insert("progressPreview".into(), json!(pp));
+                        }
+                        if let Some(ref ph) = progress_phase {
+                            payload.insert("progressPhase".into(), json!(ph));
+                        }
+                        let ephemeral_ev = HubEvent {
+                            event_id: format!("evt_ephemeral_{}", generate_uuid_v7(now)),
+                            tenant_id: updated.tenant_id.clone(),
+                            log_seq: inner.event_log.latest_log_seq,
+                            conversation_id: updated.conversation_id.clone(),
+                            conversation_seq: conv_seq,
+                            event_type: "group_relay.job_updated".to_string(),
+                            actor_id: updated.source_actor_id.clone(),
+                            device_id: ctx.device_id.clone(),
+                            occurred_at_ms: now,
+                            idempotency_key: None,
+                            visibility: MessageVisibility::All,
+                            content_slot_id: None,
+                            payload,
+                        };
+                        self.broadcast_event_locked(&inner, &ephemeral_ev);
+                        ws_broadcast = true;
+                    } else {
+                        throttled = true;
+                    }
+                }
+
+                let mut resp = json!({
                     "ok": true,
                     "jobKind": "group_chat_relay",
+                    "jobPurpose": updated.job_purpose.as_str(),
                     "jobId": updated.job_id,
                     "runId": updated.job_id,
                     "leaseExpiresAtMs": now + LEASE_MS,
                     "runState": updated.state.as_str(),
                     "waitingOn": if updated.state == GroupRelayJobState::WaitingApproval { "approval" } else { "running" },
                     "cancelRequested": false,
-                    "revoked": false
-                }));
+                    "revoked": false,
+                    "acceptedAtMs": updated.accepted_at_ms,
+                    "persisted": needs_persist,
+                    "wsBroadcast": ws_broadcast,
+                    "throttled": throttled
+                });
+                if let Some(ref pp) = progress_preview {
+                    resp["progressPreview"] = json!(pp);
+                    resp["progressPreviewLength"] = json!(pp.chars().count());
+                }
+                if let Some(ref ph) = progress_phase {
+                    resp["progressPhase"] = json!(ph);
+                }
+                return Ok(resp);
             }
 
-            // Completion handling
+            // Completion handling (clean up transient progress throttle entry)
+            self.relay_progress_throttle
+                .lock()
+                .unwrap()
+                .remove(&snap.job_id);
+            let final_accepted_at_ms = snap.accepted_at_ms.or(accepted);
+
             match body["outcome"].as_str() {
                 Some("completed") => {
                     if snap.state == GroupRelayJobState::WaitingApproval {
@@ -2123,8 +2642,14 @@ impl HubEngine {
                         author_display_name: bot.display_name.clone(),
                         author_route: snap.target_route.clone(),
                     };
-                    let completion_meta = json!({
-                        "kind": "group_local_relay_reply",
+                    let reply_kind = if snap.job_purpose == RelayJobPurpose::DirectDm {
+                        "direct_dm_local_relay_reply"
+                    } else {
+                        "group_local_relay_reply"
+                    };
+                    let mut completion_meta = json!({
+                        "kind": reply_kind,
+                        "jobPurpose": snap.job_purpose.as_str(),
                         "executionLocality": "desktop_local_node",
                         "executionNodeId": nid,
                         "nodeDisplayName": node.display_name,
@@ -2137,6 +2662,9 @@ impl HubEngine {
                         "includesFullHistory": false,
                         "providerSessionId": sid
                     });
+                    if let Some(acc) = final_accepted_at_ms {
+                        completion_meta["acceptedAtMs"] = json!(acc);
+                    }
                     Some((
                         source_ctx,
                         snap.job_id.clone(),
@@ -2145,18 +2673,28 @@ impl HubEngine {
                         completion_meta,
                         bot_author,
                         sid.to_string(),
+                        snap.job_purpose,
+                        final_accepted_at_ms,
                     ))
                 }
                 Some("cancelled") => {
                     let outcome = body["cancellationOutcome"]
                         .as_str()
-                        .unwrap_or("local_wait_aborted")
-                        .to_string();
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("local_wait_aborted");
+                    if !ALLOWED_CANCELLATION_OUTCOMES.contains(&outcome) {
+                        return Err(HubError::invalid_input(format!(
+                            "Unsupported cancellationOutcome: {}",
+                            outcome
+                        )));
+                    }
                     let updated = {
                         let job = &mut inner.event_log.group_relay_jobs[idx];
                         job.state = GroupRelayJobState::Cancelled;
-                        job.cancellation_outcome = Some(outcome.clone());
-                        job.completed_at_ms = Some(now);
+                        job.cancellation_outcome = Some(outcome.to_string());
+                        job.accepted_at_ms = job.accepted_at_ms.or(accepted);
+                        job.completed_at_ms = job.completed_at_ms.or(Some(now));
                         job.updated_at_ms = now;
                         job.clone()
                     };
@@ -2171,10 +2709,12 @@ impl HubEngine {
                     return Ok(json!({
                         "ok": true,
                         "jobKind": "group_chat_relay",
+                        "jobPurpose": updated.job_purpose.as_str(),
                         "jobId": updated.job_id,
                         "runId": updated.job_id,
                         "state": "cancelled",
-                        "cancellationOutcome": outcome
+                        "cancellationOutcome": outcome,
+                        "acceptedAtMs": updated.accepted_at_ms
                     }));
                 }
                 Some("failed") | Some("auth_expired") | Some("timeout") => {
@@ -2194,6 +2734,7 @@ impl HubEngine {
                         } else {
                             GroupRelayJobState::Failed
                         };
+                        job.accepted_at_ms = job.accepted_at_ms.or(accepted);
                         job.error_code = Some(err_code.to_string());
                         job.error_message = body
                             .get("errorMessage")
@@ -2214,19 +2755,30 @@ impl HubEngine {
                     return Ok(json!({
                         "ok": true,
                         "jobKind": "group_chat_relay",
+                        "jobPurpose": updated.job_purpose.as_str(),
                         "jobId": updated.job_id,
                         "runId": updated.job_id,
                         "state": updated.state.as_str(),
-                        "errorCode": err_code
+                        "errorCode": err_code,
+                        "acceptedAtMs": updated.accepted_at_ms
                     }));
                 }
                 _ => return Err(HubError::invalid_input("Unknown outcome")),
             }
         };
 
-        // Write back the real group message OUTSIDE inner write lock (preserves lock order!)
-        let Some((source_ctx, job_id, conv_id, safe_reply, completion_meta, bot_author, sid)) =
-            writeback_plan
+        // Write back the real message OUTSIDE inner write lock (preserves lock order!)
+        let Some((
+            source_ctx,
+            job_id,
+            conv_id,
+            safe_reply,
+            completion_meta,
+            bot_author,
+            sid,
+            job_purpose,
+            final_accepted_at_ms,
+        )) = writeback_plan
         else {
             return Err(HubError::internal("Missing writeback plan"));
         };
@@ -2240,7 +2792,7 @@ impl HubEngine {
             &bot_author,
         )?;
 
-        let (target_route, target_route_key) = {
+        let (target_route, target_route_key, latched_accepted) = {
             let mut inner = self.inner.write().unwrap();
             let idx = inner
                 .event_log
@@ -2253,6 +2805,7 @@ impl HubEngine {
                 job.state = GroupRelayJobState::Completed;
                 job.reply_message_id = Some(msg.message_id.clone());
                 job.provider_session_id = Some(sid.clone());
+                job.accepted_at_ms = job.accepted_at_ms.or(final_accepted_at_ms);
                 job.completed_at_ms = Some(now);
                 job.updated_at_ms = now;
                 job.clone()
@@ -2268,6 +2821,11 @@ impl HubEngine {
                 .get(&cursor_key)
                 .map(|c| c.provider_session_generation)
                 .unwrap_or(1);
+            let cursor_scope = if job_purpose == RelayJobPurpose::DirectDm {
+                "direct_dm_local_relay"
+            } else {
+                "group_local_relay"
+            };
             inner.event_log.bot_cursors.insert(
                 cursor_key,
                 BotConversationCursor {
@@ -2277,7 +2835,7 @@ impl HubEngine {
                     last_processed_message_id: Some(msg.message_id.clone()),
                     thread_cursors: None,
                     provider_session_id: Some(sid.clone()),
-                    provider_session_scope: Some("group_local_relay".to_string()),
+                    provider_session_scope: Some(cursor_scope.to_string()),
                     provider_session_generation: existing_gen,
                     session_mode: "stateful".to_string(),
                     brief_version_seen: None,
@@ -2295,12 +2853,17 @@ impl HubEngine {
             );
             self.persist_event_log(&inner)?;
             self.broadcast_event_locked(&inner, &ev);
-            (updated.target_route, updated.target_route_key)
+            (
+                updated.target_route,
+                updated.target_route_key,
+                updated.accepted_at_ms,
+            )
         };
 
         Ok(json!({
             "ok": true,
             "jobKind": "group_chat_relay",
+            "jobPurpose": job_purpose.as_str(),
             "jobId": job_id,
             "runId": job_id,
             "conversationId": conv_id,
@@ -2311,7 +2874,8 @@ impl HubEngine {
             "targetRouteKey": target_route_key,
             "executionNodeId": nid,
             "nodeDisplayName": node.display_name,
-            "providerSessionIdBound": sid
+            "providerSessionIdBound": sid,
+            "acceptedAtMs": latched_accepted
         }))
     }
 
@@ -2320,7 +2884,8 @@ impl HubEngine {
         ctx: &RequestContext,
         conversation_id: &str,
     ) -> HubResult<Vec<GroupRelayJobRecord>> {
-        let inner = self.inner.read().unwrap();
+        let now = now_ms();
+        let mut inner = self.inner.write().unwrap();
         Self::require_active_participant(
             &inner,
             &ctx.tenant_id,
@@ -2328,6 +2893,13 @@ impl HubEngine {
             &ctx.actor_id,
             &ctx.account_id,
         )?;
+        let expired_evs = Self::expire_stale_queued_offline_jobs_locked(&mut inner, &ctx.tenant_id, now);
+        if !expired_evs.is_empty() {
+            self.persist_event_log(&inner)?;
+            for ev in &expired_evs {
+                self.broadcast_event_locked(&inner, ev);
+            }
+        }
         Ok(inner
             .event_log
             .group_relay_jobs
@@ -2346,13 +2918,22 @@ impl HubEngine {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
-        let (_, caller) = Self::require_active_participant(
-            &inner,
-            &ctx.tenant_id,
-            conversation_id,
-            &ctx.actor_id,
-            &ctx.account_id,
-        )?;
+        let caller_role = {
+            let (_, caller) = Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            caller.role.clone()
+        };
+        let expired_evs = Self::expire_stale_queued_offline_jobs_locked(&mut inner, &ctx.tenant_id, now);
+        if !expired_evs.is_empty() {
+            for ev in &expired_evs {
+                self.broadcast_event_locked(&inner, ev);
+            }
+        }
         let idx = inner
             .event_log
             .group_relay_jobs
@@ -2366,16 +2947,23 @@ impl HubEngine {
         let snap = inner.event_log.group_relay_jobs[idx].clone();
         if snap.source_actor_id != ctx.actor_id
             && snap.target_route.account_id != ctx.account_id
-            && caller.role != "owner"
-            && caller.role != "admin"
+            && caller_role != "owner"
+            && caller_role != "admin"
         {
             return Err(HubError::forbidden(
                 "Only the caller, bot owner, or room admin may cancel this relay job",
             ));
         }
         if snap.state.is_terminal() {
+            if !expired_evs.is_empty() {
+                self.persist_event_log(&inner)?;
+            }
             return Ok(snap);
         }
+        self.relay_progress_throttle
+            .lock()
+            .unwrap()
+            .remove(&snap.job_id);
         let updated = {
             let job = &mut inner.event_log.group_relay_jobs[idx];
             let was_claimed = job.claimed_at_ms.is_some();

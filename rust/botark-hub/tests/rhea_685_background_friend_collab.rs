@@ -1433,6 +1433,7 @@ async fn t1_t2_t3_t7_continuity_isolation_guards_and_legacy_lifecycle() {
             title: "Legacy Delegation Archive".into(),
             title_customized: false,
             primary_bot_route: None,
+            direct_dm_canonical: false,
             config_version: 0,
             created_by: alice_uid.clone(),
             created_at_ms: 1766000000000,

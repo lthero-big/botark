@@ -1467,6 +1467,62 @@ impl HubEngine {
                 crate::availability::normalize_connector_state(conn_state).map_err(&wrap_err)?;
                 crate::availability::validate_requested_execution_capability(req_cap)
                     .map_err(&wrap_err)?;
+                if let Some(av) = item.get("avatar") {
+                    crate::connectors::parse_and_validate_bot_avatar(av).map_err(&wrap_err)?;
+                }
+                if let Some(rv) = item.get("role") {
+                    if !rv.is_null() {
+                        let Some(s) = rv.as_str() else {
+                            return Err(wrap_err(HubError::invalid_input(
+                                "role must be a string or null",
+                            )));
+                        };
+                        assert_no_secrets(s, None).map_err(&wrap_err)?;
+                    }
+                }
+                if let Some(gv) = item.get("groupId") {
+                    if !gv.is_null() {
+                        let Some(s) = gv.as_str() else {
+                            return Err(wrap_err(HubError::invalid_input(
+                                "groupId must be a string or null",
+                            )));
+                        };
+                        assert_no_secrets(s, None).map_err(&wrap_err)?;
+                    }
+                }
+                if let Some(expected_cv) = item
+                    .get("expectedConfigVersion")
+                    .or_else(|| item.get("baseConfigVersion"))
+                    .and_then(|v| v.as_u64())
+                {
+                    let rk = format!(
+                        "{}::{}::{}::{}",
+                        self.config.hub_id, provider_id, ctx.account_id, bid
+                    );
+                    if let Some(existing) = inner
+                        .event_log
+                        .bots
+                        .iter()
+                        .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == rk)
+                    {
+                        if existing.config_version > expected_cv {
+                            return Err(HubError::with_details(
+                                "CONFIG_VERSION_CONFLICT",
+                                format!(
+                                    "Batch item [{}] ({}): stale configVersion {} cannot overwrite newer configVersion {}",
+                                    idx, bid, expected_cv, existing.config_version
+                                ),
+                                StatusCode::CONFLICT,
+                                json!({
+                                    "itemIndex": idx,
+                                    "routeKey": rk,
+                                    "expectedConfigVersion": expected_cv,
+                                    "currentConfigVersion": existing.config_version
+                                }),
+                            ));
+                        }
+                    }
+                }
 
                 match vis_scope {
                     None | Some("owner_only") => {
@@ -1543,7 +1599,21 @@ impl HubEngine {
                     .filter_map(|x| x.as_str().map(String::from))
                     .collect()
             });
-            let res = self.register_bot_full(
+            let role_patch: Option<Option<&str>> = match item.get("role") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => Some(v.as_str()),
+            };
+            let group_id_patch: Option<Option<&str>> = match item.get("groupId") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => Some(v.as_str()),
+            };
+            let expected_cv = item
+                .get("expectedConfigVersion")
+                .or_else(|| item.get("baseConfigVersion"))
+                .and_then(|v| v.as_u64());
+            let res = self.register_bot_with_metadata(
                 ctx,
                 item.get("providerId")
                     .and_then(|v| v.as_str())
@@ -1564,6 +1634,10 @@ impl HubEngine {
                 item.get("executionCapability")
                     .or_else(|| item.get("channelMode"))
                     .and_then(|v| v.as_str()),
+                item.get("avatar"),
+                role_patch,
+                group_id_patch,
+                expected_cv,
             );
             match res {
                 Ok((bot, cfg_seq)) => {
@@ -1633,6 +1707,17 @@ impl HubEngine {
         route_keys: &[String],
         reason_opt: Option<&str>,
     ) -> HubResult<Value> {
+        self.batch_revoke_bot_directory_entries_with_options(ctx, route_keys, reason_opt, None, false)
+    }
+
+    pub fn batch_revoke_bot_directory_entries_with_options(
+        &self,
+        ctx: &RequestContext,
+        route_keys: &[String],
+        reason_opt: Option<&str>,
+        caller_node_id_opt: Option<&str>,
+        is_tombstone: bool,
+    ) -> HubResult<Value> {
         let mut unique_keys: Vec<String> = Vec::new();
         for raw in route_keys {
             let clean = raw.trim();
@@ -1658,10 +1743,23 @@ impl HubEngine {
         let reason = reason_opt
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("bot_directory_batch_revoked");
+            .unwrap_or(if is_tombstone {
+                "bot_directory_batch_tombstoned"
+            } else {
+                "bot_directory_batch_revoked"
+            });
         assert_no_secrets(reason, None)?;
+        let clean_caller_node_id = caller_node_id_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(cnid) = clean_caller_node_id {
+            if !is_valid_entity_id(cnid) {
+                return Err(HubError::invalid_input("Invalid callerNodeId / executionNodeId"));
+            }
+            assert_no_secrets(cnid, None)?;
+        }
 
-        // Atomic pre-validation of existence & ownership BEFORE mutating any bot
+        // Atomic pre-validation of existence, ownership & node binding BEFORE mutating any bot
         {
             let inner = self.inner.read().unwrap();
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
@@ -1680,6 +1778,27 @@ impl HubEngine {
                         rk
                     )));
                 }
+                if (is_tombstone || clean_caller_node_id.is_some())
+                    && bot.locality == "desktop_local_node"
+                {
+                    let Some(cnid) = clean_caller_node_id else {
+                        return Err(HubError::new(
+                            "EXECUTION_NODE_MISMATCH",
+                            "Explicit tombstone of desktop_local_node bots requires callerNodeId / executionNodeId",
+                            StatusCode::FORBIDDEN,
+                        ));
+                    };
+                    if bot.execution_node_id.as_deref() != Some(cnid) {
+                        return Err(HubError::new(
+                            "EXECUTION_NODE_MISMATCH",
+                            format!(
+                                "Tombstone caller executionNodeId does not match bot's bound executionNodeId: {}",
+                                rk
+                            ),
+                            StatusCode::FORBIDDEN,
+                        ));
+                    }
+                }
             }
         }
 
@@ -1692,7 +1811,13 @@ impl HubEngine {
         let mut last_cfg_seq = 0u64;
 
         for rk in &unique_keys {
-            let res = self.revoke_bot_directory_entry(ctx, rk, Some(reason))?;
+            let res = self.revoke_bot_directory_entry_with_options(
+                ctx,
+                rk,
+                Some(reason),
+                clean_caller_node_id,
+                is_tombstone,
+            )?;
             if let Some(arr) = res["prunedNodeIds"].as_array() {
                 for n in arr.iter().filter_map(|v| v.as_str()) {
                     pruned_node_set.insert(n.to_string());

@@ -1052,6 +1052,7 @@ mod tests {
             title: "Board".into(),
             title_customized: true,
             primary_bot_route: None,
+            direct_dm_canonical: false,
             config_version: 1,
             created_by: "user-1".into(),
             created_at_ms: 1,

@@ -1584,11 +1584,13 @@ async fn test_legacy_stale_account_policy_blocked_in_collab_and_shared_registrat
                 visibility_scope: Some("shared_workspace".to_string()),
                 connector_state: None,
                 execution_capability: Some("cloud_direct".to_string()),
+                direct_dm_capability: Some("cloud_direct".to_string()),
                 online_status: "online".to_string(),
                 capabilities: vec!["reasoning".to_string()],
                 accepts_delegation: true,
                 enabled: true,
                 revoked_at_ms: None,
+                tombstoned_at_ms: None,
                 disambiguation_label: dn.to_string(),
             });
         }
