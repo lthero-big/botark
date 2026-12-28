@@ -1,3 +1,5 @@
+import { canSelectMessage, localRevision, localSource } from '@/lib/localQuote'
+import { focusChatMessage } from './MessageList'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useCallback, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
@@ -994,6 +996,7 @@ export const MessageBubble = memo(function MessageBubble({
   )
 
   const handleBubbleContextMenu = useCallback((e: ReactMouseEvent) => {
+    if (window.getSelection?.()?.isCollapsed === false) return
     e.preventDefault()
     e.stopPropagation()
     setContextMenu({ x: e.clientX, y: e.clientY })
@@ -1047,6 +1050,17 @@ export const MessageBubble = memo(function MessageBubble({
     )
   }
 
+  const quoteVersion = !isStreaming && canSelectMessage(message) ? localRevision(message.text) : undefined
+  const source = useBotStore(s => localSource(s.messages[message.botId], message))
+  const stale = message.replySelection && (!source?.text || localRevision(source.text) !== message.replySelection.sourceVersion)
+  const quoteBlock = message.replyQuote && (
+    <UnifiedQuoteBlock
+      preview={stale ? (source?.text ? '原消息已更改，无法定位原选区' : '原消息不可访问') : message.replyQuote}
+      mine={mine}
+      onJump={source?.text ? () => focusChatMessage(message.botId, source.id, stale ? undefined : message.replySelection) : undefined}
+    />
+  )
+
   const quoteReplyMessage = () => {
     const entryId = message.id.replace(/^grok_(u_)?/, '')
     const rawSnippet = (message.text || '').replace(/\s+/g, ' ').trim()
@@ -1098,7 +1112,7 @@ export const MessageBubble = memo(function MessageBubble({
       {/* 0. Quoted message snippet outside bubble only when rendering a long-form card or media-only message */}
       {message.replyQuote && (isLongMarkdownReport || !message.text) && (
         <div className={cn('max-w-[78%]', mine && 'self-end')}>
-          <UnifiedQuoteBlock preview={message.replyQuote} mine={mine} />
+          {quoteBlock}
         </div>
       )}
 
@@ -1132,6 +1146,7 @@ export const MessageBubble = memo(function MessageBubble({
             botIdentity={longBotIdentity}
             conversationKind="dm"
             isStreaming={isStreaming}
+            quoteVersion={quoteVersion}
             readingDisplayState={longDisplayState}
             showInlineToc={globalReadingPrefs.showInlineToc}
             suppressWorkspaceImages={media.length > 0}
@@ -1170,9 +1185,10 @@ export const MessageBubble = memo(function MessageBubble({
             onPointerUp={clearLongPress}
             onPointerCancel={clearLongPress}
           >
-            {message.replyQuote && (
-              <UnifiedQuoteBlock preview={message.replyQuote} mine={mine} />
-            )}
+            {quoteBlock}
+            <div tabIndex={quoteVersion ? 0 : undefined}
+              data-quote-source-message-id={quoteVersion ? message.id : undefined}
+              data-quote-version={quoteVersion}>
             {mine ? (
               <p className="whitespace-pre-wrap break-words">{message.text}</p>
             ) : (
@@ -1183,6 +1199,7 @@ export const MessageBubble = memo(function MessageBubble({
                 onFileLinkClick={handleFileLinkClick}
               />
             )}
+            </div>
           </UnifiedMessageBubbleFrame>
         ))}
 

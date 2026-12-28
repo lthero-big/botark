@@ -1,0 +1,11 @@
+[data-quote-source-message-id] {
+  -webkit-user-select: text;
+  user-select: text;
+}
+::highlight(botark-quote-target) {
+  background-color: color-mix(in srgb, Highlight 32%, transparent);
+}
+[data-quote-source-message-id]:focus-visible {
+  outline: 2px solid var(--color-accent-600);
+  outline-offset: 4px;
+}

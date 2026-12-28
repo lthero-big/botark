@@ -76,6 +76,7 @@ export interface LongMessageInlineViewProps {
   readonly botIdentity?: BotIdentityBadge
   readonly conversationKind?: 'dm' | 'group' | 'delegation'
   readonly showFullIdentityHeader?: boolean
+  readonly quoteVersion?: number
   readonly isStreaming?: boolean
   readonly viewport?: 'desktop' | 'mobile'
   readonly policy?: LongMessageDisplayPolicy
@@ -191,6 +192,7 @@ function LongMessageInlineViewInner({
   botIdentity,
   conversationKind = 'dm',
   showFullIdentityHeader = false,
+  quoteVersion,
   isStreaming = false,
   viewport = 'desktop',
   policy,
@@ -747,7 +749,10 @@ function LongMessageInlineViewInner({
             </div>
           )}
 
-          <div data-full-inline-body className={cn('text-ink', fontSizeCls)}>
+          <div data-full-inline-body
+            tabIndex={!isStreaming && !copyLinkDisabled && quoteVersion ? 0 : undefined}
+            data-quote-source-message-id={!isStreaming && !copyLinkDisabled && quoteVersion ? messageId : undefined}
+            data-quote-version={quoteVersion} className={cn('text-ink', fontSizeCls)}>
             <MarkdownText
               text={markdown}
               searchQuery={searchQuery}
@@ -989,7 +994,7 @@ function LongMessageInlineViewInner({
             {onQuote && (
               <button
                 type="button"
-                onClick={() => onQuote(markdown.slice(0, 140))}
+                onClick={() => onQuote(markdown)}
                 className="inline-flex min-h-[28px] items-center gap-1 rounded-md px-2 py-1 hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/40"
               >
                 <CornerDownRight className="size-3" />

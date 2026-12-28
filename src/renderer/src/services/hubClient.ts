@@ -1,3 +1,4 @@
+import { MAX_RESOLVE_BATCH_SIZE } from '@shared/hub/messagePermalink'
 import { containsLocalSecret } from '@shared/hub/localCredential'
 import { desktopLiveSocket } from './desktopLiveSocket'
 import type { GeminiModel, GeminiUsage } from '@shared/gemini'
@@ -2088,6 +2089,13 @@ export async function postHubMessage(
   relayJobs?: readonly HubRelayJobReceipt[]
 }> {
   rejectLocalCredentials(input.text)
+  for (const { selection } of input.references ?? []) {
+    if (selection?.exact) {
+      rejectLocalCredentials(selection.exact)
+      rejectLocalCredentials(selection.prefix)
+      rejectLocalCredentials(selection.suffix)
+    }
+  }
   const idem = input.idempotencyKey ?? createIdempotencyKey('msg')
   return requestAuthedJson(auth, 
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -4161,4 +4169,38 @@ export function reorderHubBotGroups(
 
 export function deleteHubBotGroup(auth: HubAuthParams, groupId: string) {
   return directoryRequest<{ ok: boolean }>(auth, 'bot-groups/' + encodeURIComponent(groupId), undefined, 'DELETE')
+}
+
+// Resolve mounted quotes together, preserving request order even when two
+// selections point to the same message. Never cache excerpts under message IDs.
+type QuoteRequest = { ref: HubMessageReference; finish: (item?: ResolvedMessageReferenceItem) => void }
+const quoteBatches = new WeakMap<HubAuthParams, QuoteRequest[]>()
+export function resolveSelection(auth: HubAuthParams, ref: HubMessageReference) {
+  return new Promise<ResolvedMessageReferenceItem | undefined>((finish) => {
+    const pending = quoteBatches.get(auth)
+    if (pending) {
+      pending.push({ ref, finish })
+      return
+    }
+    const batch: QuoteRequest[] = [{ ref, finish }]
+    quoteBatches.set(auth, batch)
+    queueMicrotask(async () => {
+      quoteBatches.delete(auth)
+      while (batch.length) {
+        const chunk = batch.splice(0, MAX_RESOLVE_BATCH_SIZE)
+        const response = await resolveHubMessageReferences(auth, chunk.map(({ ref }) => ({
+          sourceHubId: ref.sourceHubId,
+          sourceConversationId: ref.sourceConversationId,
+          sourceMessageId: ref.sourceMessageId,
+          selection: ref.selection
+        }))).catch(() => undefined)
+        chunk.forEach(({ ref, finish }, index) => {
+          const item = response?.results?.[index]
+          finish(item?.ref.sourceHubId === ref.sourceHubId &&
+            item.ref.sourceConversationId === ref.sourceConversationId &&
+            item.ref.sourceMessageId === ref.sourceMessageId ? item : undefined)
+        })
+      }
+    })
+  })
 }
