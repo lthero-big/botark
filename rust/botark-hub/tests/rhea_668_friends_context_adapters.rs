@@ -205,7 +205,7 @@ async fn rhea_668_relationships_autonomous_dm_context_memory_offline_replay_and_
     .await;
     reg_bot(
         tok_partner.clone(),
-        json!({ "providerId": "grok", "botId": "grok-offline-c", "displayName": "GrokOffline", "locality": "desktop_local_node", "executionNodeId": "node-partner-mac", "onlineStatus": "offline", "acceptsDelegation": true, "enabled": true }),
+        json!({ "providerId": "gemini-web", "botId": "grok-offline-c", "displayName": "GrokOffline", "locality": "desktop_local_node", "executionNodeId": "node-partner-mac", "onlineStatus": "offline", "connectorState": "ready", "acceptsDelegation": true, "enabled": true }),
     )
     .await;
     reg_bot(
