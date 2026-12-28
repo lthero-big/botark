@@ -132,8 +132,18 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
       throw new TypeError('Invalid server profile upsert payload.')
     }
-    const result = await store.upsertProfile(rawInput as DesktopServerProfileUpsertInput)
-    if (result.ok) broadcastProfilesChanged(getMainWindow)
+    const input = rawInput as DesktopServerProfileUpsertInput
+    const cleanHubId = typeof input.hubId === 'string' ? input.hubId.trim() : ''
+    const prev = cleanHubId ? store.getProfile(cleanHubId) : undefined
+    const result = await store.upsertProfile(input)
+    if (result.ok) {
+      if (prev && result.profile && prev.endpointUrl !== result.profile.endpointUrl) {
+        cancelOAuth(result.profile.hubId)
+        proxyService.abortScope({ hubId: result.profile.hubId })
+        nodeManager.handleHubEndpointChanged(result.profile.hubId)
+      }
+      broadcastProfilesChanged(getMainWindow)
+    }
     return result
   })
 

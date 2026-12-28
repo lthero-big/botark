@@ -91,6 +91,11 @@ export function registerDesktopProxyEndpoint(
   const origin = normalizeOrigin(endpointUrl)
   if (!origin || !hubId.trim()) return
   const cleanHubId = hubId.trim()
+  for (const [existingOrigin, mappedHubId] of Array.from(endpointToHubId.entries())) {
+    if (mappedHubId === cleanHubId && existingOrigin !== origin) {
+      endpointToHubId.delete(existingOrigin)
+    }
+  }
   endpointToHubId.set(origin, cleanHubId)
   if (accountId?.trim()) {
     activeAccountByHubId.set(cleanHubId, accountId.trim())
@@ -164,7 +169,6 @@ export async function syncDesktopProfileToMain(
   const hubId = profile.hubId?.trim()
   if (!hubId) return { ok: true }
 
-  registerDesktopProxyEndpoint(hubId, profile.endpointUrl, profile.activeAccountId)
   try {
     const res = await bridge.upsert({
       hubId,
@@ -175,7 +179,11 @@ export async function syncDesktopProfileToMain(
       ...(profile.activeAccountId ? { activeAccountId: profile.activeAccountId } : {}),
       ...(profile.deviceId ? { deviceId: profile.deviceId } : {})
     })
-    return res.ok ? { ok: true } : { ok: false, error: res.message ?? res.code }
+    if (res.ok) {
+      registerDesktopProxyEndpoint(hubId, profile.endpointUrl, profile.activeAccountId)
+      return { ok: true }
+    }
+    return { ok: false, error: res.message ?? res.code }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }

@@ -190,3 +190,80 @@ it('closes the old native connection synchronously before broadcasting an OAuth 
     server.close()
   }
 })
+
+it('RHEA-759: changing a Hub endpointUrl via upsert closes old NativeHubSocket, aborts old-origin proxy scope, and notifies LocalExecutionNodeManager', async () => {
+  const {
+    getDesktopHubProxyService,
+    getDesktopServerProfileStore,
+    getLocalExecutionNodeManager
+  } = await import('./desktopServerIpc')
+  const store = getDesktopServerProfileStore()
+  const proxy = getDesktopHubProxyService()
+  const nodeManager = getLocalExecutionNodeManager()
+  const ref = { hubId: 'migrate-hub', accountId: 'acct-migrate' }
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  try {
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing loopback listener')
+    const oldEndpointUrl = 'http://127.0.0.1:' + address.port
+    const newEndpointUrl = 'https://migrated.example.test'
+    await store.upsertProfile({
+      hubId: ref.hubId,
+      endpointUrl: oldEndpointUrl,
+      displayName: 'Migrate Hub',
+      allowIsolatedLoopback: true
+    })
+    await store.saveSessionCredential({
+      ...ref,
+      deviceId: 'dev-stable-1',
+      sessionId: 'sess-stable-1',
+      deviceKeyFingerprint: 'fp-stable-1',
+      accessToken: 'synthetic-stable-1',
+      accessExpiresAtMs: Date.now() + 60000,
+      scopes: ['sync:read']
+    })
+    await store.setActiveSelection(ref)
+    vi.spyOn(proxy, 'issueWsTicket').mockResolvedValue({
+      ok: true,
+      ticketId: 't_mig',
+      ticket: 'mock_ticket_mig',
+      expiresAtMs: Date.now() + 60000,
+      wsOrigin: oldEndpointUrl.replace('http:', 'ws:'),
+      wsPath: '/api/hub/v1/ws'
+    })
+    const ticket = (await handlers.get(DESKTOP_SERVER_PROFILE_CHANNELS.issueWsTicket)!(
+      validEvent,
+      ref
+    )) as { id: string }
+    const connected = once(server, 'connection')
+    const command = handlers.get(DESKTOP_SERVER_PROFILE_CHANNELS.socket)!
+    expect(command(validEvent, { id: ticket.id, action: 'open' })).toBe(true)
+    const [peer] = await connected
+    const closed = once(peer, 'close')
+
+    const abortSpy = vi.spyOn(proxy, 'abortScope')
+    const nodeChangeSpy = vi.spyOn(nodeManager, 'handleHubEndpointChanged')
+    const upsertHandler = handlers.get(DESKTOP_SERVER_PROFILE_CHANNELS.upsert)!
+    const upsertRes = await upsertHandler(validEvent, {
+      hubId: ref.hubId,
+      displayName: 'Migrate Hub',
+      endpointUrl: newEndpointUrl
+    })
+    expect((upsertRes as { ok: boolean }).ok).toBe(true)
+    await closed
+    expect(abortSpy).toHaveBeenCalledWith({ hubId: ref.hubId })
+    expect(nodeChangeSpy).toHaveBeenCalledWith(ref.hubId)
+    expect(command(validEvent, { id: ticket.id, action: 'send', data: '{"type":"ping"}' })).toBe(false)
+    // Device ID & encrypted session credential remain continuous under hubId::accountId!
+    expect(await store.getSessionStatus(ref)).toMatchObject({
+      hasSession: true,
+      deviceId: 'dev-stable-1',
+      sessionId: 'sess-stable-1'
+    })
+  } finally {
+    vi.restoreAllMocks()
+    for (const peer of server.clients) peer.terminate()
+    server.close()
+  }
+})

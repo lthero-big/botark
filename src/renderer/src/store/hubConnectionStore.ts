@@ -119,6 +119,7 @@ import {
   type HubConversationView,
   type HubDelegationView,
   type HubHealthCompatibility,
+  type HubHealthProbeResult,
   type HubManagedDevice,
   type HubManagedDeviceCounts,
   type HubRoomRelayPauseInfo,
@@ -138,6 +139,7 @@ import {
   CONTEXT_DEFAULT_BEFORE,
   HISTORY_PAGE_LIMIT_DEFAULT,
   MAX_RESOLVE_BATCH_SIZE,
+  normalizeControlledOrigin,
   RETURN_STACK_MAX_DEPTH,
   type ParsedMessagePermalink
 } from '@shared/hub/messagePermalink'
@@ -238,6 +240,10 @@ export interface HubServerProfile {
   readonly userAuthEnabled?: boolean
   /** Server-controlled canonical origin (`BOTARK_HUB_PUBLIC_ORIGIN`) from Hub `/health` or `/handshake`. */
   readonly publicOrigin?: string | null
+  /** Reversible endpoint migration snapshot (non-secret metadata only). */
+  readonly previousEndpointUrl?: string | null
+  readonly previousDisplayName?: string | null
+  readonly endpointMigratedAtMs?: number | null
   readonly connectionState: ServerConnectionState
   readonly lastError: string | null
   readonly lastProbedAtMs: number | null
@@ -317,6 +323,59 @@ export interface PendingSwitchRequest {
   readonly toLabel: string
   readonly unsyncedCount: number
 }
+
+export type PendingEndpointMigrationMode =
+  | 'same_hub_add_conflict'
+  | 'edit_tls_downgrade'
+  | 'revert_tls_downgrade'
+
+export type PendingEndpointPublicOriginTrustSource =
+  | 'existing_verified'
+  | 'candidate_only'
+  | 'conflict'
+  | 'none'
+
+export interface PendingEndpointMigration {
+  readonly mode: PendingEndpointMigrationMode
+  readonly existingProfileId: string
+  readonly existingDisplayName: string
+  readonly existingEndpointUrl: string
+  readonly existingAccountCount: number
+  readonly hubId: string
+  readonly candidateDisplayName: string
+  readonly candidateEndpointUrl: string
+  /** Authoritative HTTPS `publicOrigin` attested by the existing trusted server, if known. */
+  readonly existingCanonicalPublicOrigin: string | null
+  /** HTTPS `publicOrigin` reported by the newly probed candidate endpoint, if any. */
+  readonly candidateCanonicalPublicOrigin: string | null
+  /** Trust provenance for `canonicalPublicOrigin` (never lets unauthenticated candidate override existing). */
+  readonly publicOriginTrustSource: PendingEndpointPublicOriginTrustSource
+  /** True when both existing and candidate declare conflicting HTTPS `publicOrigin` values. */
+  readonly publicOriginConflict: boolean
+  /** Trusted canonical HTTPS origin shown as canonical (`existing_verified` preferred; never an unverified 3rd-party redirect). */
+  readonly canonicalPublicOrigin: string | null
+  /** Default recommended endpoint (prefers `existing_verified` canonical HTTPS; never recommends TLS downgrade or conflicting unauthenticated redirect). */
+  readonly recommendedEndpointUrl: string | null
+  /** True when updating to `candidateEndpointUrl` would downgrade an existing HTTPS profile to cleartext HTTP. */
+  readonly candidateIsTlsDowngrade: boolean
+  /** Verified probe result for `candidateEndpointUrl`, if already probed. */
+  readonly probedCandidate: HubHealthProbeResult | null
+  readonly createdAtMs: number
+}
+
+export type SubmitServerEndpointResult =
+  | {
+      readonly ok: true
+      readonly outcome:
+        | 'created'
+        | 'updated'
+        | 'already_configured'
+        | 'same_hub_conflict'
+        | 'tls_downgrade_confirmation'
+      readonly profileId: string
+      readonly migration?: PendingEndpointMigration
+    }
+  | { readonly ok: false; readonly code?: string; readonly error: string }
 
 export interface HubNotice {
   readonly id: number
@@ -427,6 +486,142 @@ function canonicalEndpointKey(rawUrl: string): string {
   return rawUrl.trim().replace(/\/+$/, '').toLowerCase()
 }
 
+function isHttpsEndpoint(rawUrl: string): boolean {
+  return canonicalEndpointKey(rawUrl).startsWith('https://')
+}
+
+export function resolveTrustedCanonicalPublicOrigin(
+  rawPublicOrigin: string | null | undefined
+): string | null {
+  const normalized = normalizeControlledOrigin(rawPublicOrigin)
+  if (!normalized) return null
+  return normalized.startsWith('https://') ? normalized : null
+}
+
+function hasDistinctNonEmptyAccounts(a: HubServerProfile, b: HubServerProfile): boolean {
+  if (a.accounts.length === 0 || b.accounts.length === 0) return false
+  const aIds = new Set(a.accounts.map((acc) => acc.accountId))
+  const bIds = new Set(b.accounts.map((acc) => acc.accountId))
+  if (aIds.size !== bIds.size) return true
+  for (const id of aIds) {
+    if (!bIds.has(id)) return true
+  }
+  return false
+}
+
+function buildPendingEndpointMigration(params: {
+  readonly mode: PendingEndpointMigrationMode
+  readonly existing: HubServerProfile
+  readonly candidateDisplayName: string
+  readonly candidateEndpointUrl: string
+  readonly probedCandidate: HubHealthProbeResult | null
+  readonly existingCanonicalOverride?: string | null
+}): PendingEndpointMigration {
+  const existingCanonicalPublicOrigin = resolveTrustedCanonicalPublicOrigin(
+    params.existingCanonicalOverride !== undefined
+      ? params.existingCanonicalOverride
+      : params.existing.publicOrigin
+  )
+  const candidateCanonicalPublicOrigin = resolveTrustedCanonicalPublicOrigin(
+    params.probedCandidate?.publicOrigin
+  )
+  const existingIsHttps = isHttpsEndpoint(params.existing.endpointUrl)
+  const candidateIsTlsDowngrade = existingIsHttps && !isHttpsEndpoint(params.candidateEndpointUrl)
+
+  let canonicalPublicOrigin: string | null = null
+  let publicOriginTrustSource: PendingEndpointPublicOriginTrustSource = 'none'
+  let publicOriginConflict = false
+
+  if (existingCanonicalPublicOrigin) {
+    canonicalPublicOrigin = existingCanonicalPublicOrigin
+    if (
+      candidateCanonicalPublicOrigin &&
+      canonicalEndpointKey(candidateCanonicalPublicOrigin) !==
+        canonicalEndpointKey(existingCanonicalPublicOrigin)
+    ) {
+      publicOriginConflict = true
+      publicOriginTrustSource = 'conflict'
+    } else {
+      publicOriginTrustSource = 'existing_verified'
+    }
+  } else if (
+    candidateCanonicalPublicOrigin &&
+    canonicalEndpointKey(candidateCanonicalPublicOrigin) ===
+      canonicalEndpointKey(params.candidateEndpointUrl)
+  ) {
+    // Only surface an unauthenticated candidate's publicOrigin when it self-identifies
+    // the exact candidate URL (never recommend a third-party redirect from an unverified /health).
+    canonicalPublicOrigin = candidateCanonicalPublicOrigin
+    publicOriginTrustSource = 'candidate_only'
+  }
+
+  const recommendedEndpointUrl =
+    publicOriginTrustSource === 'existing_verified' || publicOriginTrustSource === 'conflict'
+      ? existingCanonicalPublicOrigin
+      : candidateIsTlsDowngrade
+        ? null
+        : canonicalPublicOrigin ?? params.candidateEndpointUrl
+
+  return {
+    mode: params.mode,
+    existingProfileId: params.existing.id,
+    existingDisplayName: params.existing.displayName,
+    existingEndpointUrl: params.existing.endpointUrl,
+    existingAccountCount: params.existing.accounts.length,
+    hubId: params.probedCandidate?.hubId ?? params.existing.hubId ?? '',
+    candidateDisplayName: params.candidateDisplayName.trim() || params.existing.displayName,
+    candidateEndpointUrl: params.candidateEndpointUrl,
+    existingCanonicalPublicOrigin,
+    candidateCanonicalPublicOrigin,
+    publicOriginTrustSource,
+    publicOriginConflict,
+    canonicalPublicOrigin,
+    recommendedEndpointUrl,
+    candidateIsTlsDowngrade,
+    probedCandidate: params.probedCandidate,
+    createdAtMs: Date.now()
+  }
+}
+
+async function resolveAuthoritativeExistingPublicOrigin(
+  existing: HubServerProfile
+): Promise<string | null> {
+  const fromProfile = resolveTrustedCanonicalPublicOrigin(existing.publicOrigin)
+  if (fromProfile) return fromProfile
+  if (!existing.hubId) return null
+  try {
+    const reprobed = await probeHubHealth(existing.endpointUrl)
+    if (reprobed.hubId !== existing.hubId) return null
+    return resolveTrustedCanonicalPublicOrigin(reprobed.publicOrigin)
+  } catch {
+    return null
+  }
+}
+
+function transitionWebCookieAccountsOnEndpointChange(
+  accounts: readonly PairedAccountSession[],
+  nextEndpointUrl: string
+): { readonly accounts: PairedAccountSession[]; readonly transitionedAccountIds: string[] } {
+  const isWeb = !getDesktopServerProfilesBridge() && isOrdinaryWebBrowser()
+  if (!isWeb || isSameOriginEndpoint(nextEndpointUrl)) {
+    return { accounts: [...accounts], transitionedAccountIds: [] }
+  }
+  const transitionedAccountIds: string[] = []
+  const nextAccounts = accounts.map((acc) => {
+    if (acc.refreshTransport !== 'cookie') return acc
+    transitionedAccountIds.push(acc.accountId)
+    return {
+      ...acc,
+      accessToken: '',
+      refreshToken: '',
+      csrfToken: undefined,
+      authState: 'reauth_required' as const,
+      reauthReason: 'CROSS_ORIGIN_COOKIE_REAUTH_REQUIRED'
+    }
+  })
+  return { accounts: nextAccounts, transitionedAccountIds }
+}
+
 function mergeAccountSessions(
   base: readonly PairedAccountSession[],
   incoming: readonly PairedAccountSession[]
@@ -453,14 +648,17 @@ function scoreServerProfile(
   if (profile.id === activeProfileId) score += 100
   if (profile.accounts.length > 0) score += 50 + profile.accounts.length
   if (sameOriginKey && canonicalEndpointKey(profile.endpointUrl) === sameOriginKey) score += 20
+  if (isHttpsEndpoint(profile.endpointUrl)) score += 15
   if (profile.hubId) score += 10
   if (profile.connectionState === 'connected') score += 5
   return score
 }
 
 /**
- * Deduplicates server profiles by normalized `endpointUrl` and non-null `hubId` so there
- * is NEVER more than one entry for the same-origin server or same logical Hub instance.
+ * Deduplicates legacy duplicate server profiles safely:
+ * - Never auto-merges profiles that hold distinct non-empty account sets (RHEA-759).
+ * - Never downgrades TLS (`https://` -> `http://`) when collapsing duplicates (RHEA-759).
+ * - Preserves same-origin empty-duplicate cleanup (RHEA-658).
  */
 export function deduplicateServerProfiles(
   profiles: readonly HubServerProfile[],
@@ -474,8 +672,14 @@ export function deduplicateServerProfiles(
   const findMatchIndex = (candidate: HubServerProfile): number => {
     const candKey = canonicalEndpointKey(candidate.endpointUrl)
     return result.findIndex((existing) => {
+      if (hasDistinctNonEmptyAccounts(existing, candidate)) return false
       if (canonicalEndpointKey(existing.endpointUrl) === candKey) return true
-      if (candidate.hubId && existing.hubId && candidate.hubId === existing.hubId) return true
+      if (candidate.hubId && existing.hubId && candidate.hubId === existing.hubId) {
+        // Only auto-collapse different endpoints for the same Hub if at least one side
+        // has no accounts (legacy duplicate hygiene) so two populated profiles are never silently merged.
+        if (existing.accounts.length > 0 && candidate.accounts.length > 0) return false
+        return true
+      }
       return false
     })
   }
@@ -498,12 +702,15 @@ export function deduplicateServerProfiles(
     const primary = incomingScore > existingScore ? profile : existing
     const secondary = incomingScore > existingScore ? existing : profile
 
+    const primaryIsHttps = isHttpsEndpoint(primary.endpointUrl)
+    const secondaryIsHttps = isHttpsEndpoint(secondary.endpointUrl)
     const preferSameOriginEndpoint =
-      sameOriginKey && canonicalEndpointKey(secondary.endpointUrl) === sameOriginKey
-    const mergedEndpointUrl = preferSameOriginEndpoint
-      ? secondary.endpointUrl
-      : primary.endpointUrl
-    const mergedWsUrl = preferSameOriginEndpoint ? secondary.wsUrl : primary.wsUrl
+      Boolean(sameOriginKey && canonicalEndpointKey(secondary.endpointUrl) === sameOriginKey) &&
+      (!primaryIsHttps || secondaryIsHttps)
+    const preferSecondaryHttps = !primaryIsHttps && secondaryIsHttps && !preferSameOriginEndpoint
+    const useSecondaryEndpoint = preferSameOriginEndpoint || preferSecondaryHttps
+    const mergedEndpointUrl = useSecondaryEndpoint ? secondary.endpointUrl : primary.endpointUrl
+    const mergedWsUrl = useSecondaryEndpoint ? secondary.wsUrl : primary.wsUrl
     const mergedAccounts = mergeAccountSessions(secondary.accounts, primary.accounts)
 
     const merged: HubServerProfile = {
@@ -512,6 +719,7 @@ export function deduplicateServerProfiles(
       id: primary.id,
       endpointUrl: mergedEndpointUrl,
       wsUrl: mergedWsUrl,
+      tlsEnabled: mergedEndpointUrl.startsWith('https://'),
       hubId: primary.hubId ?? secondary.hubId,
       hubVersion: primary.hubVersion ?? secondary.hubVersion,
       hubRuntime: primary.hubRuntime ?? secondary.hubRuntime ?? null,
@@ -523,6 +731,9 @@ export function deduplicateServerProfiles(
       userAuthEnabled: Boolean(primary.userAuthEnabled || secondary.userAuthEnabled),
       publicOrigin:
         primary.publicOrigin !== undefined ? primary.publicOrigin : secondary.publicOrigin,
+      previousEndpointUrl: primary.previousEndpointUrl ?? secondary.previousEndpointUrl ?? null,
+      previousDisplayName: primary.previousDisplayName ?? secondary.previousDisplayName ?? null,
+      endpointMigratedAtMs: primary.endpointMigratedAtMs ?? secondary.endpointMigratedAtMs ?? null,
       accounts: mergedAccounts
     }
 
@@ -619,6 +830,12 @@ function isReauthRequiredError(err: HubClientError): boolean {
   if (err.status === 409 && err.code === 'COOKIE_REFRESH_DISABLED') return true
   if (err.status === 401 && err.code === 'REFRESH_COOKIE_MISSING') return true
   if (err.code === 'REFRESH_TOKEN_EXPIRED') return true
+  if (
+    err.code === 'CROSS_ORIGIN_COOKIE_REAUTH_REQUIRED' ||
+    err.code === 'REFRESH_TOKEN_MISSING'
+  ) {
+    return true
+  }
   return false
 }
 
@@ -931,6 +1148,7 @@ export interface HubConnectionStoreState {
   readonly syncing: boolean
   readonly activeBotRunsByConversationId: Record<string, readonly ActiveHubBotRun[]>
   readonly pendingSwitch: PendingSwitchRequest | null
+  readonly pendingEndpointMigration: PendingEndpointMigration | null
   readonly notice: HubNotice | null
   /** RHEA-736: In-memory cross-session / far-history return stack (never persisted). */
   readonly navigationReturnStack: readonly NavigationReturnEntry[]
@@ -998,6 +1216,23 @@ export interface HubConnectionStoreState {
     readonly displayName: string
     readonly endpointUrl: string
   }) => { ok: true; profileId: string } | { ok: false; error: string }
+  readonly submitServerEndpoint: (input: {
+    readonly id?: string
+    readonly displayName: string
+    readonly endpointUrl: string
+  }) => Promise<SubmitServerEndpointResult>
+  readonly confirmPendingEndpointMigration: (options?: {
+    readonly targetEndpointUrl?: string
+    readonly allowExplicitLoopbackDowngrade?: boolean
+    readonly updateDisplayName?: boolean
+  }) => Promise<{ ok: true; profileId: string } | { ok: false; code?: string; error: string }>
+  readonly cancelPendingEndpointMigration: () => void
+  readonly requestRevertProfileEndpoint: (
+    profileId: string
+  ) => Promise<
+    | { ok: true; requiresConfirmation: boolean; profileId: string }
+    | { ok: false; code?: string; error: string }
+  >
   readonly deduplicateProfiles: () => void
   readonly removeProfile: (profileId: string) => void
   readonly probeProfile: (profileId: string) => Promise<{ ok: true } | { ok: false; error: string }>
@@ -1913,6 +2148,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             }
 
             // Track 3: Standard legacy JSON refresh (Electron / cross-origin Web / disabled mode)
+            // Fail non-destructively if refreshToken is empty (e.g. Cookie-track session moved cross-origin)
+            // so we NEVER send an empty refreshToken that triggers a destructive 401 handleSessionRevoked.
+            if (!baseSession.refreshToken.trim()) {
+              const reason =
+                baseSession.refreshTransport === 'cookie'
+                  ? 'CROSS_ORIGIN_COOKIE_REAUTH_REQUIRED'
+                  : 'REFRESH_TOKEN_MISSING'
+              throw new HubClientError(
+                409,
+                reason,
+                '原有浏览器 Cookie 无法跨源复用，已安全保留草稿与离线待发消息，请重新验证身份。'
+              )
+            }
             const refreshed = await refreshHubSession(
               latestProfile.endpointUrl,
               latestProfile.clockOffsetMs,
@@ -2142,6 +2390,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (
         err instanceof HubClientError &&
         err.status === 401 &&
+        !isReauthRequiredError(err) &&
         err.code !== 'VAULT_SESSION_UNAVAILABLE' &&
         err.code !== 'SAFE_STORAGE_UNAVAILABLE' &&
         err.code !== 'REFRESH_COOKIE_MISSING' &&
@@ -2884,6 +3133,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     syncing: false,
     activeBotRunsByConversationId: {},
     pendingSwitch: null,
+    pendingEndpointMigration: null,
     notice: null,
     navigationReturnStack: [],
     contextWindowsByScope: {},
@@ -3370,7 +3620,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                   ...p,
                   displayName: cleanName,
                   endpointUrl: normalized.endpointUrl,
-                  wsUrl: normalized.wsUrl
+                  wsUrl: normalized.wsUrl,
+                  tlsEnabled: normalized.endpointUrl.startsWith('https://')
                 }
               : p
           )
@@ -3423,6 +3674,666 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return { ok: true, profileId: survivingId }
     },
 
+    submitServerEndpoint: async ({ id, displayName, endpointUrl }) => {
+      const normalized = normalizeServerUrl(endpointUrl)
+      if (!normalized.ok) {
+        return { ok: false, code: 'INVALID_URL', error: normalized.error }
+      }
+      const trimmedName = displayName.trim()
+      const targetKey = canonicalEndpointKey(normalized.endpointUrl)
+
+      const applyProbedFields = (
+        p: HubServerProfile,
+        result: HubHealthProbeResult,
+        nextName: string,
+        recordReversiblePrevious: boolean
+      ): { readonly profile: HubServerProfile; readonly cookieReauthCount: number } => {
+        const cookieTransition = recordReversiblePrevious
+          ? transitionWebCookieAccountsOnEndpointChange(p.accounts, result.endpointUrl)
+          : { accounts: [...p.accounts], transitionedAccountIds: [] }
+        const hasReauth = cookieTransition.accounts.some((a) => a.authState === 'reauth_required')
+        const cookieReauthNote =
+          cookieTransition.transitionedAccountIds.length > 0
+            ? '服务器已切换为跨源地址，原有同源 Cookie 刷新凭据无法跨源复用；已安全保留草稿与离线待发队列，请重新验证身份或直接访问新域名打开 Web 端。'
+            : null
+        return {
+          cookieReauthCount: cookieTransition.transitionedAccountIds.length,
+          profile: {
+            ...p,
+            displayName: nextName,
+            endpointUrl: result.endpointUrl,
+            wsUrl: result.wsUrl,
+            hubId: result.hubId,
+            hubVersion: result.hubVersion,
+            hubRuntime: result.hubRuntime ?? p.hubRuntime ?? null,
+            buildCommit: result.buildCommit ?? p.buildCommit ?? null,
+            hubUpdatedAt: result.hubUpdatedAt ?? p.hubUpdatedAt ?? null,
+            protocolVersion: result.protocolVersion,
+            minClientVersion: result.minClientVersion,
+            capabilities: [...result.capabilities],
+            ...(result.negotiatedCapabilities
+              ? { negotiatedCapabilities: [...result.negotiatedCapabilities] }
+              : {}),
+            compatibility: result.compatibility,
+            latencyMs: result.latencyMs,
+            serverTimeMs: result.serverTimeMs,
+            clockOffsetMs: result.clockOffsetMs,
+            tlsEnabled: result.tlsEnabled,
+            userAuthEnabled: result.userAuthEnabled,
+            ...(result.publicOrigin !== undefined ? { publicOrigin: result.publicOrigin } : {}),
+            ...(recordReversiblePrevious
+              ? {
+                  previousEndpointUrl: p.endpointUrl,
+                  previousDisplayName: p.displayName,
+                  endpointMigratedAtMs: Date.now()
+                }
+              : {}),
+            accounts: cookieTransition.accounts,
+            connectionState: hasReauth
+              ? ('reauth_required' as const)
+              : cookieTransition.accounts.length > 0
+                ? ('connected' as const)
+                : ('idle' as const),
+            lastError: cookieReauthNote ?? (hasReauth ? p.lastError : null),
+            lastProbedAtMs: Date.now()
+          }
+        }
+      }
+
+      const applyVerifiedEndpointUpdate = async (
+        existingId: string,
+        probed: HubHealthProbeResult,
+        nextName: string
+      ): Promise<{ ok: true; profileId: string } | { ok: false; code?: string; error: string }> => {
+        const liveExisting = get().profiles.find((p) => p.id === existingId)
+        if (!liveExisting) {
+          return { ok: false, code: 'PROFILE_NOT_FOUND', error: '服务器配置不存在' }
+        }
+        if (liveExisting.hubId && liveExisting.hubId !== probed.hubId) {
+          return {
+            ok: false,
+            code: 'DIFFERENT_HUB_ID',
+            error: `目标地址属于不同 Hub（实测 ${probed.hubId}，原配置 ${liveExisting.hubId}），为防止覆盖会话与跨 Hub 迁移密钥，已拒绝修改原配置；请作为新服务器独立添加。`
+          }
+        }
+        const endpointChanged =
+          canonicalEndpointKey(liveExisting.endpointUrl) !== canonicalEndpointKey(probed.endpointUrl)
+        const isActive = get().activeProfileId === liveExisting.id
+        const activeAcct = isActive ? get().activeAccountId : null
+
+        // Fail-closed ordering: commit desktop main-process upsert FIRST so any write failure
+        // leaves the existing live WebSocket, in-flight requests, and proxy origin map untouched.
+        if (getDesktopServerProfilesBridge()) {
+          const synced = await syncDesktopProfileToMain({
+            hubId: probed.hubId,
+            displayName: nextName,
+            endpointUrl: probed.endpointUrl,
+            ...(activeAcct ?? liveExisting.accounts[0]?.accountId
+              ? { activeAccountId: activeAcct ?? liveExisting.accounts[0]?.accountId }
+              : {})
+          })
+          if (!synced.ok) {
+            return {
+              ok: false,
+              code: 'DESKTOP_SYNC_FAILED',
+              error: synced.error ?? '无法将新服务器地址写入桌面安全存储，已保留原地址。'
+            }
+          }
+        }
+
+        if (endpointChanged && isActive) {
+          teardownActiveWs(false)
+          if (liveExisting.hubId) {
+            abortDesktopHubScope({ hubId: liveExisting.hubId })
+          }
+          for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+          activeRunAbortControllers.clear()
+        }
+
+        let cookieReauthCount = 0
+        updateAndPersist((st) => ({
+          profiles: st.profiles.map((p) => {
+            if (p.id !== liveExisting.id) return p
+            const applied = applyProbedFields(p, probed, nextName, endpointChanged)
+            cookieReauthCount = applied.cookieReauthCount
+            return applied.profile
+          }),
+          pendingEndpointMigration: null,
+          ...(endpointChanged && isActive ? { wsStatus: 'disconnected' as const } : {})
+        }))
+
+        if (endpointChanged && isActive && activeAcct) {
+          const updatedSession = get()
+            .profiles.find((p) => p.id === liveExisting.id)
+            ?.accounts.find((a) => a.accountId === activeAcct)
+          if (
+            updatedSession &&
+            updatedSession.authState !== 'reauth_required' &&
+            !updatedSession.mustChangePassword &&
+            !updatedSession.user?.mustChangePassword
+          ) {
+            await setDesktopActiveSelection({ hubId: probed.hubId, accountId: activeAcct })
+            try {
+              await get().syncActiveHub()
+            } catch {
+              /* syncActiveHub reports its own error state */
+            }
+            const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
+            await get().connectActiveWs(activeConvId)
+            pushNotice(
+              'success',
+              `已将服务器「${nextName}」地址更新为 ${probed.endpointUrl}，保留原账号会话并已重新连接（原地址已保留，可随时恢复）。`
+            )
+          } else if (cookieReauthCount > 0) {
+            pushNotice(
+              'warning',
+              `已将服务器「${nextName}」地址更新为 ${probed.endpointUrl}；原同源浏览器 Cookie 无法跨源复用，已安全保留草稿与离线待发消息，请重新验证身份或直接访问新域名。`
+            )
+          }
+        } else if (endpointChanged) {
+          pushNotice(
+            cookieReauthCount > 0 ? 'warning' : 'success',
+            cookieReauthCount > 0
+              ? `已将服务器「${nextName}」地址更新为 ${probed.endpointUrl}；原同源 Cookie 会话需在新地址重新验证（本地数据与待发队列已保留）。`
+              : `已将服务器「${nextName}」地址更新为 ${probed.endpointUrl}，原配置已保留以便随时恢复。`
+          )
+        }
+        return { ok: true, profileId: liveExisting.id }
+      }
+
+      // Branch 1: Editing an existing server profile
+      if (id) {
+        const existing = get().profiles.find((p) => p.id === id)
+        if (!existing) {
+          return { ok: false, code: 'PROFILE_NOT_FOUND', error: '服务器配置不存在' }
+        }
+        const nextName =
+          trimmedName ||
+          (existing.displayName === existing.endpointUrl
+            ? normalized.endpointUrl
+            : existing.displayName)
+        let probed: HubHealthProbeResult
+        try {
+          probed = await probeHubHealth(normalized.endpointUrl)
+        } catch (err) {
+          const msg =
+            err instanceof HubClientError
+              ? err.friendlyMessage
+              : '服务器探测失败，已保留原配置；请检查地址与网络状态。'
+          return { ok: false, code: err instanceof HubClientError ? err.code : 'PROBE_FAILED', error: msg }
+        }
+
+        if (existing.hubId && existing.hubId !== probed.hubId) {
+          return {
+            ok: false,
+            code: 'DIFFERENT_HUB_ID',
+            error: `目标地址属于不同 Hub（实测 ${probed.hubId}，原配置 ${existing.hubId}），为防止覆盖会话与跨 Hub 迁移密钥，已拒绝修改原配置；请改用「新增服务器」独立添加。`
+          }
+        }
+
+        const otherCollision = get().profiles.find(
+          (p) =>
+            p.id !== existing.id &&
+            (canonicalEndpointKey(p.endpointUrl) === targetKey ||
+              (Boolean(p.hubId) && p.hubId === probed.hubId))
+        )
+        if (otherCollision) {
+          return {
+            ok: false,
+            code: 'EXISTING_HUB_COLLISION',
+            error: `该地址对应的 Hub（${probed.hubId}）已存在于服务器「${otherCollision.displayName}」（${otherCollision.endpointUrl}）中；为防止自动合并不同账号或覆盖会话，已拒绝重复绑定。`
+          }
+        }
+
+        const isTlsDowngrade =
+          isHttpsEndpoint(existing.endpointUrl) && !isHttpsEndpoint(probed.endpointUrl)
+        if (isTlsDowngrade) {
+          const migration = buildPendingEndpointMigration({
+            mode: 'edit_tls_downgrade',
+            existing,
+            candidateDisplayName: nextName,
+            candidateEndpointUrl: probed.endpointUrl,
+            probedCandidate: probed
+          })
+          set({ pendingEndpointMigration: migration })
+          return {
+            ok: true,
+            outcome: 'tls_downgrade_confirmation',
+            profileId: existing.id,
+            migration
+          }
+        }
+
+        const applied = await applyVerifiedEndpointUpdate(existing.id, probed, nextName)
+        if (!applied.ok) return applied
+        return { ok: true, outcome: 'updated', profileId: applied.profileId }
+      }
+
+      // Branch 2: Adding a server — check exact normalized URL match first (supports same-domain multi-account)
+      const exactSameUrl = get().profiles.find(
+        (p) => canonicalEndpointKey(p.endpointUrl) === targetKey
+      )
+      if (exactSameUrl) {
+        let probed: HubHealthProbeResult
+        try {
+          probed = await probeHubHealth(normalized.endpointUrl)
+        } catch (err) {
+          const msg =
+            err instanceof HubClientError
+              ? err.friendlyMessage
+              : '服务器探测失败，已保留原配置；请检查地址与网络状态。'
+          return { ok: false, code: err instanceof HubClientError ? err.code : 'PROBE_FAILED', error: msg }
+        }
+        if (exactSameUrl.hubId && exactSameUrl.hubId !== probed.hubId) {
+          return {
+            ok: false,
+            code: 'DIFFERENT_HUB_ID',
+            error: `该地址当前返回的 Hub ID（${probed.hubId}）与本机已保存的（${exactSameUrl.hubId}）不一致，已阻止覆盖现有会话。`
+          }
+        }
+        const keepName =
+          exactSameUrl.displayName && exactSameUrl.displayName !== exactSameUrl.endpointUrl
+            ? exactSameUrl.displayName
+            : trimmedName || exactSameUrl.displayName || probed.endpointUrl
+        const applied = await applyVerifiedEndpointUpdate(exactSameUrl.id, probed, keepName)
+        if (!applied.ok) return applied
+        pushNotice(
+          'info',
+          `服务器地址 ${probed.endpointUrl} 已存在于「${keepName}」中，已保留现有账号会话；可直接在下方「登录 / 配对」登录同域名下的其他账号。`
+        )
+        return { ok: true, outcome: 'already_configured', profileId: exactSameUrl.id }
+      }
+
+      // Probe BEFORE mutating `profiles` so there is never a transient 2-card flicker or silent discard.
+      let probed: HubHealthProbeResult
+      try {
+        probed = await probeHubHealth(normalized.endpointUrl)
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError ? err.friendlyMessage : '服务器探测失败，请检查地址与网络状态。'
+        return { ok: false, code: err instanceof HubClientError ? err.code : 'PROBE_FAILED', error: msg }
+      }
+
+      // Detect same Hub ID on a different endpoint URL -> NEVER silently deduplicate or discard!
+      const sameHubExisting = get().profiles.find(
+        (p) => Boolean(p.hubId) && p.hubId === probed.hubId
+      )
+      if (sameHubExisting) {
+        const candidateDisplayName =
+          trimmedName ||
+          (sameHubExisting.displayName === sameHubExisting.endpointUrl
+            ? probed.endpointUrl
+            : sameHubExisting.displayName)
+        const existingAuthoritativeOrigin = await resolveAuthoritativeExistingPublicOrigin(
+          sameHubExisting
+        )
+        const migration = buildPendingEndpointMigration({
+          mode: 'same_hub_add_conflict',
+          existing: sameHubExisting,
+          candidateDisplayName,
+          candidateEndpointUrl: probed.endpointUrl,
+          probedCandidate: probed,
+          existingCanonicalOverride: existingAuthoritativeOrigin
+        })
+        set({ pendingEndpointMigration: migration })
+        return {
+          ok: true,
+          outcome: 'same_hub_conflict',
+          profileId: sameHubExisting.id,
+          migration
+        }
+      }
+
+      // Distinct Hub -> create new independent server profile atomically with verified probe metadata.
+      const profileId = `srv_${createIdempotencyKey('p').slice(-10)}`
+      const cleanName = trimmedName || probed.endpointUrl
+      const nextProfile: HubServerProfile = {
+        id: profileId,
+        displayName: cleanName,
+        endpointUrl: probed.endpointUrl,
+        wsUrl: probed.wsUrl,
+        hubId: probed.hubId,
+        hubVersion: probed.hubVersion,
+        hubRuntime: probed.hubRuntime ?? null,
+        buildCommit: probed.buildCommit ?? null,
+        hubUpdatedAt: probed.hubUpdatedAt ?? null,
+        protocolVersion: probed.protocolVersion,
+        minClientVersion: probed.minClientVersion,
+        capabilities: [...probed.capabilities],
+        ...(probed.negotiatedCapabilities
+          ? { negotiatedCapabilities: [...probed.negotiatedCapabilities] }
+          : {}),
+        compatibility: probed.compatibility,
+        latencyMs: probed.latencyMs,
+        serverTimeMs: probed.serverTimeMs,
+        clockOffsetMs: probed.clockOffsetMs,
+        tlsEnabled: probed.tlsEnabled,
+        userAuthEnabled: probed.userAuthEnabled,
+        ...(probed.publicOrigin !== undefined ? { publicOrigin: probed.publicOrigin } : {}),
+        connectionState: 'idle',
+        lastError: null,
+        lastProbedAtMs: Date.now(),
+        accounts: []
+      }
+      if (getDesktopServerProfilesBridge()) {
+        const synced = await syncDesktopProfileToMain({
+          hubId: probed.hubId,
+          displayName: cleanName,
+          endpointUrl: probed.endpointUrl
+        })
+        if (!synced.ok) {
+          return {
+            ok: false,
+            code: 'DESKTOP_SYNC_FAILED',
+            error: synced.error ?? '无法将新服务器写入桌面安全存储。'
+          }
+        }
+      }
+      updateAndPersist((st) => ({
+        profiles: [...st.profiles, nextProfile],
+        activeProfileId: st.activeProfileId ?? profileId,
+        pendingEndpointMigration: null
+      }))
+      return { ok: true, outcome: 'created', profileId }
+    },
+
+    confirmPendingEndpointMigration: async (options) => {
+      const pending = get().pendingEndpointMigration
+      if (!pending) {
+        return { ok: false, code: 'NO_PENDING_MIGRATION', error: '没有待确认的服务器地址迁移操作。' }
+      }
+      const existing = get().profiles.find((p) => p.id === pending.existingProfileId)
+      if (!existing) {
+        set({ pendingEndpointMigration: null })
+        return { ok: false, code: 'PROFILE_NOT_FOUND', error: '原服务器配置已不存在。' }
+      }
+
+      const rawTarget =
+        options?.targetEndpointUrl ??
+        pending.recommendedEndpointUrl ??
+        pending.candidateEndpointUrl
+      const normalized = normalizeServerUrl(rawTarget)
+      if (!normalized.ok) {
+        return { ok: false, code: 'INVALID_URL', error: normalized.error }
+      }
+
+      const isTlsDowngrade =
+        isHttpsEndpoint(existing.endpointUrl) && !isHttpsEndpoint(normalized.endpointUrl)
+      if (isTlsDowngrade) {
+        const allowExplicit =
+          options?.allowExplicitLoopbackDowngrade === true &&
+          normalized.isLoopback === true &&
+          pending.mode !== 'same_hub_add_conflict'
+        if (!allowExplicit) {
+          return {
+            ok: false,
+            code: 'TLS_DOWNGRADE_FORBIDDEN',
+            error: '为防止降级 TLS，拒绝将已启用的 HTTPS 服务器地址替换为明文 HTTP 地址。'
+          }
+        }
+      }
+
+      // Check target URL collision against any OTHER saved profile (prevents duplicate-domain shadowing).
+      const targetKey = canonicalEndpointKey(normalized.endpointUrl)
+      const otherCollision = get().profiles.find(
+        (p) => p.id !== existing.id && canonicalEndpointKey(p.endpointUrl) === targetKey
+      )
+      if (otherCollision) {
+        return {
+          ok: false,
+          code: 'EXISTING_HUB_COLLISION',
+          error: `目标地址 ${normalized.endpointUrl} 已被服务器「${otherCollision.displayName}」占用；为防止自动合并不同账号或遮蔽已有登录入口，已中止地址迁移。`
+        }
+      }
+
+      // If target is already equal to existing endpoint, simply dismiss without mutating.
+      if (canonicalEndpointKey(existing.endpointUrl) === targetKey) {
+        set({ pendingEndpointMigration: null })
+        pushNotice('info', `已保持服务器「${existing.displayName}」当前地址 ${existing.endpointUrl} 不变。`)
+        return { ok: true, profileId: existing.id }
+      }
+
+      let verifiedProbe: HubHealthProbeResult
+      if (
+        pending.probedCandidate &&
+        canonicalEndpointKey(pending.probedCandidate.endpointUrl) === targetKey &&
+        pending.probedCandidate.hubId === pending.hubId
+      ) {
+        verifiedProbe = pending.probedCandidate
+      } else {
+        try {
+          verifiedProbe = await probeHubHealth(normalized.endpointUrl)
+        } catch (err) {
+          const msg =
+            err instanceof HubClientError
+              ? err.friendlyMessage
+              : '目标地址连通性验证失败，已保留原服务器地址。'
+          return { ok: false, code: err instanceof HubClientError ? err.code : 'PROBE_FAILED', error: msg }
+        }
+      }
+
+      // Re-validate migration state & live profile after async probe (prevents resurrection after cancel/delete).
+      const livePending = get().pendingEndpointMigration
+      const liveExisting = get().profiles.find((p) => p.id === existing.id)
+      if (
+        livePending !== pending ||
+        !liveExisting ||
+        canonicalEndpointKey(liveExisting.endpointUrl) !== canonicalEndpointKey(existing.endpointUrl)
+      ) {
+        return {
+          ok: false,
+          code: 'MIGRATION_CANCELLED',
+          error: '地址迁移已取消或原服务器配置已变更，已中止更新。'
+        }
+      }
+
+      // Validate BOTH `liveExisting.hubId` and `pending.hubId` (covers unprobed edit_tls_downgrade cases).
+      const expectedHubId = liveExisting.hubId || pending.hubId
+      if (expectedHubId && verifiedProbe.hubId !== expectedHubId) {
+        return {
+          ok: false,
+          code: 'DIFFERENT_HUB_ID',
+          error: `目标地址返回的 Hub ID（${verifiedProbe.hubId}）与现有服务器（${expectedHubId}）不一致，已中止地址更新以防会话覆盖与密钥风险。`
+        }
+      }
+
+      const nextName =
+        options?.updateDisplayName === true
+          ? pending.candidateDisplayName
+          : liveExisting.displayName === liveExisting.endpointUrl
+            ? verifiedProbe.endpointUrl
+            : liveExisting.displayName
+      const isActive = get().activeProfileId === liveExisting.id
+      const activeAcct = isActive ? get().activeAccountId : null
+
+      // Fail-closed ordering: commit main-process `upsert` FIRST so failure leaves existing WS,
+      // in-flight requests, and proxy origin mappings completely intact.
+      if (getDesktopServerProfilesBridge()) {
+        const synced = await syncDesktopProfileToMain({
+          hubId: verifiedProbe.hubId,
+          displayName: nextName,
+          endpointUrl: verifiedProbe.endpointUrl,
+          ...(activeAcct ?? liveExisting.accounts[0]?.accountId
+            ? { activeAccountId: activeAcct ?? liveExisting.accounts[0]?.accountId }
+            : {})
+        })
+        if (!synced.ok) {
+          return {
+            ok: false,
+            code: 'DESKTOP_SYNC_FAILED',
+            error: synced.error ?? '无法将新服务器地址写入桌面安全存储，已保留原地址。'
+          }
+        }
+      }
+
+      if (isActive) {
+        teardownActiveWs(false)
+        if (liveExisting.hubId) {
+          abortDesktopHubScope({ hubId: liveExisting.hubId })
+        }
+        for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
+        activeRunAbortControllers.clear()
+      }
+
+      let cookieReauthCount = 0
+      updateAndPersist((st) => ({
+        profiles: st.profiles.map((p) => {
+          if (p.id !== liveExisting.id) return p
+          const cookieTransition = transitionWebCookieAccountsOnEndpointChange(
+            p.accounts,
+            verifiedProbe.endpointUrl
+          )
+          cookieReauthCount = cookieTransition.transitionedAccountIds.length
+          const hasReauth = cookieTransition.accounts.some((a) => a.authState === 'reauth_required')
+          const cookieReauthNote =
+            cookieReauthCount > 0
+              ? '服务器已切换为跨源地址，原有同源 Cookie 刷新凭据无法跨源复用；已安全保留草稿与离线待发队列，请重新验证身份或直接访问新域名打开 Web 端。'
+              : null
+          return {
+            ...p,
+            displayName: nextName,
+            endpointUrl: verifiedProbe.endpointUrl,
+            wsUrl: verifiedProbe.wsUrl,
+            hubId: verifiedProbe.hubId,
+            hubVersion: verifiedProbe.hubVersion,
+            hubRuntime: verifiedProbe.hubRuntime ?? p.hubRuntime ?? null,
+            buildCommit: verifiedProbe.buildCommit ?? p.buildCommit ?? null,
+            hubUpdatedAt: verifiedProbe.hubUpdatedAt ?? p.hubUpdatedAt ?? null,
+            protocolVersion: verifiedProbe.protocolVersion,
+            minClientVersion: verifiedProbe.minClientVersion,
+            capabilities: [...verifiedProbe.capabilities],
+            ...(verifiedProbe.negotiatedCapabilities
+              ? { negotiatedCapabilities: [...verifiedProbe.negotiatedCapabilities] }
+              : {}),
+            compatibility: verifiedProbe.compatibility,
+            latencyMs: verifiedProbe.latencyMs,
+            serverTimeMs: verifiedProbe.serverTimeMs,
+            clockOffsetMs: verifiedProbe.clockOffsetMs,
+            tlsEnabled: verifiedProbe.tlsEnabled,
+            userAuthEnabled: verifiedProbe.userAuthEnabled,
+            ...(verifiedProbe.publicOrigin !== undefined
+              ? { publicOrigin: verifiedProbe.publicOrigin }
+              : {}),
+            previousEndpointUrl: p.endpointUrl,
+            previousDisplayName: p.displayName,
+            endpointMigratedAtMs: Date.now(),
+            accounts: cookieTransition.accounts,
+            connectionState: hasReauth
+              ? ('reauth_required' as const)
+              : cookieTransition.accounts.length > 0
+                ? ('connected' as const)
+                : ('idle' as const),
+            lastError: cookieReauthNote ?? (hasReauth ? p.lastError : null),
+            lastProbedAtMs: Date.now()
+          }
+        }),
+        pendingEndpointMigration: null,
+        ...(isActive ? { wsStatus: 'disconnected' as const } : {})
+      }))
+
+      if (isActive && activeAcct) {
+        const updatedSession = get()
+          .profiles.find((p) => p.id === liveExisting.id)
+          ?.accounts.find((a) => a.accountId === activeAcct)
+        if (
+          updatedSession &&
+          updatedSession.authState !== 'reauth_required' &&
+          !updatedSession.mustChangePassword &&
+          !updatedSession.user?.mustChangePassword
+        ) {
+          await setDesktopActiveSelection({ hubId: verifiedProbe.hubId, accountId: activeAcct })
+          try {
+            await get().syncActiveHub()
+          } catch {
+            /* syncActiveHub surfaces its own error */
+          }
+          const activeConvId = get().getActiveScopedData()?.activeConversationId ?? undefined
+          await get().connectActiveWs(activeConvId)
+          pushNotice(
+            'success',
+            `已将「${nextName}」的服务器地址更新为 ${verifiedProbe.endpointUrl}，原账号会话已保留并完成重连（原地址 ${liveExisting.endpointUrl} 已保留以便随时恢复）。`
+          )
+        } else if (cookieReauthCount > 0) {
+          pushNotice(
+            'warning',
+            `已将「${nextName}」的服务器地址更新为 ${verifiedProbe.endpointUrl}；原同源浏览器 Cookie 无法跨源复用，已安全保留草稿与离线待发消息，请重新验证身份或直接访问新域名。`
+          )
+        }
+      } else {
+        pushNotice(
+          cookieReauthCount > 0 ? 'warning' : 'success',
+          cookieReauthCount > 0
+            ? `已将「${nextName}」的服务器地址更新为 ${verifiedProbe.endpointUrl}；原同源 Cookie 会话需在新地址重新验证（本地数据与待发队列已保留）。`
+            : `已将「${nextName}」的服务器地址更新为 ${verifiedProbe.endpointUrl}（原地址 ${liveExisting.endpointUrl} 已保留以便随时恢复）。`
+        )
+      }
+
+      return { ok: true, profileId: liveExisting.id }
+    },
+
+    cancelPendingEndpointMigration: () => {
+      set({ pendingEndpointMigration: null })
+    },
+
+    requestRevertProfileEndpoint: async (profileId) => {
+      const profile = get().profiles.find((p) => p.id === profileId)
+      if (!profile) {
+        return { ok: false, code: 'PROFILE_NOT_FOUND', error: '服务器配置不存在' }
+      }
+      const prevUrl = profile.previousEndpointUrl?.trim()
+      if (!prevUrl) {
+        return { ok: false, code: 'NO_PREVIOUS_ENDPOINT', error: '该服务器没有可恢复的历史地址。' }
+      }
+      const normalized = normalizeServerUrl(prevUrl)
+      if (!normalized.ok) {
+        return { ok: false, code: 'INVALID_URL', error: normalized.error }
+      }
+      if (canonicalEndpointKey(profile.endpointUrl) === canonicalEndpointKey(normalized.endpointUrl)) {
+        return { ok: true, requiresConfirmation: false, profileId: profile.id }
+      }
+
+      let probed: HubHealthProbeResult
+      try {
+        probed = await probeHubHealth(normalized.endpointUrl)
+      } catch (err) {
+        const msg =
+          err instanceof HubClientError
+            ? err.friendlyMessage
+            : '原服务器地址当前不可达，已保留现行地址。'
+        return { ok: false, code: err instanceof HubClientError ? err.code : 'PROBE_FAILED', error: msg }
+      }
+      if (profile.hubId && probed.hubId !== profile.hubId) {
+        return {
+          ok: false,
+          code: 'DIFFERENT_HUB_ID',
+          error: `原地址当前返回了不同的 Hub ID（${probed.hubId}），为安全起见已拒绝回退。`
+        }
+      }
+
+      const isTlsDowngrade =
+        isHttpsEndpoint(profile.endpointUrl) && !isHttpsEndpoint(probed.endpointUrl)
+      const migration = buildPendingEndpointMigration({
+        mode: 'revert_tls_downgrade',
+        existing: profile,
+        candidateDisplayName: profile.previousDisplayName ?? profile.displayName,
+        candidateEndpointUrl: probed.endpointUrl,
+        probedCandidate: probed
+      })
+
+      if (isTlsDowngrade) {
+        set({ pendingEndpointMigration: migration })
+        return { ok: true, requiresConfirmation: true, profileId: profile.id }
+      }
+
+      set({ pendingEndpointMigration: migration })
+      const confirmed = await get().confirmPendingEndpointMigration({
+        targetEndpointUrl: probed.endpointUrl,
+        updateDisplayName: Boolean(profile.previousDisplayName)
+      })
+      if (!confirmed.ok) return confirmed
+      return { ok: true, requiresConfirmation: false, profileId: confirmed.profileId }
+    },
+
     deduplicateProfiles: () => {
       updateAndPersist((st) => {
         const deduped = deduplicateServerProfiles(st.profiles, st.activeProfileId)
@@ -3467,6 +4378,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           activeAccountId: wasActive
             ? (fallbackProfile?.accounts[0]?.accountId ?? null)
             : st.activeAccountId,
+          pendingEndpointMigration:
+            st.pendingEndpointMigration?.existingProfileId === profileId
+              ? null
+              : st.pendingEndpointMigration,
           ...(wasActive ? { wsStatus: 'disconnected' as const } : {})
         }
       })
@@ -3490,6 +4405,61 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
       try {
         const result = await probeHubHealth(profile.endpointUrl)
+        const liveProfile = get().profiles.find((p) => p.id === profileId)
+        if (!liveProfile) return { ok: false, error: '服务器配置不存在' }
+
+        // Guard 1: Existing paired profile's endpoint now returns a different Hub ID -> fail closed.
+        if (liveProfile.hubId && liveProfile.hubId !== result.hubId) {
+          const msg = `探测到 Hub ID 不一致（预期 ${liveProfile.hubId}，实测 ${result.hubId}），已拒绝自动覆盖配置以防会话错配。`
+          updateAndPersist((st) => ({
+            profiles: st.profiles.map((p) =>
+              p.id === profileId
+                ? { ...p, connectionState: 'error', lastError: msg, lastProbedAtMs: Date.now() }
+                : p
+            )
+          }))
+          return { ok: false, error: msg }
+        }
+
+        // Guard 2: Only for newly added unauthenticated candidates (`accounts.length === 0`):
+        // if another existing profile already has the same Hub ID with a DIFFERENT endpoint,
+        // surface an explicit migration prompt instead of silently dropping or overwriting main process!
+        // Already-paired multi-account profiles (`accounts.length > 0`) MUST continue updating their own probe metadata.
+        const sameHubOther =
+          liveProfile.accounts.length === 0
+            ? get().profiles.find(
+                (p) =>
+                  p.id !== profileId &&
+                  Boolean(p.hubId) &&
+                  p.hubId === result.hubId &&
+                  canonicalEndpointKey(p.endpointUrl) !== canonicalEndpointKey(result.endpointUrl)
+              )
+            : undefined
+        if (sameHubOther) {
+          const existingAuthoritativeOrigin = await resolveAuthoritativeExistingPublicOrigin(
+            sameHubOther
+          )
+          const migration = buildPendingEndpointMigration({
+            mode: 'same_hub_add_conflict',
+            existing: sameHubOther,
+            candidateDisplayName: liveProfile.displayName,
+            candidateEndpointUrl: result.endpointUrl,
+            probedCandidate: result,
+            existingCanonicalOverride: existingAuthoritativeOrigin
+          })
+          updateAndPersist((st) => ({
+            profiles: st.profiles.filter((p) => p.id !== profileId),
+            activeProfileId:
+              st.activeProfileId === profileId ? sameHubOther.id : st.activeProfileId,
+            pendingEndpointMigration: migration
+          }))
+          pushNotice(
+            'warning',
+            `检测到 ${result.endpointUrl} 与现有服务器「${sameHubOther.displayName}」（${sameHubOther.endpointUrl}）属于同一 Hub（${result.hubId}），请在上方确认是否更新现有服务器地址。`
+          )
+          return { ok: true }
+        }
+
         updateAndPersist((st) => {
           const updated = st.profiles.map((p) =>
             p.id === profileId
@@ -3535,11 +4505,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             activeProfileId: deduped.activeProfileId
           }
         })
-        void syncDesktopProfileToMain({
-          hubId: result.hubId,
-          displayName: profile.displayName,
-          endpointUrl: result.endpointUrl
-        })
+        const surviving =
+          get().profiles.find((p) => p.id === profileId) ??
+          get().profiles.find((p) => p.hubId === result.hubId)
+        if (surviving) {
+          void syncDesktopProfileToMain({
+            hubId: result.hubId,
+            displayName: surviving.displayName,
+            endpointUrl: surviving.endpointUrl
+          })
+        }
         return { ok: true }
       } catch (err) {
         const msg =

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { LocalRelayWorker, type IsolatedExecutor } from './localExecutionNode'
+import { LocalExecutionNodeManager, LocalRelayWorker, type IsolatedExecutor } from './localExecutionNode'
 import type { PostExecutionNodeStatusParams, postCollabJob } from './hubTransport'
 
 const params: PostExecutionNodeStatusParams = {
@@ -67,4 +67,87 @@ it('never uploads a local partition or cookie from an adapter reply', async () =
   worker.stop()
   expect(post).toHaveBeenCalledWith(params, 'complete', { outcome: 'failed' }, 'njl_001')
   expect(JSON.stringify(post.mock.calls)).not.toContain('synthetic-cookie')
+})
+
+it('RHEA-759: handleHubEndpointChanged stops old-origin LocalRelayWorker immediately and re-heartbeats to new endpointUrl', async () => {
+  let currentEndpoint = 'http://127.0.0.1:18852'
+  const postedEndpoints: string[] = []
+  const relayPolledEndpoints: string[] = []
+  const relay = new LocalRelayWorker(
+    new Map([['meta-muse', async () => ({ outcome: 'failed' })]]),
+    async (p) => {
+      relayPolledEndpoints.push(p.endpointUrl)
+      return { leases: [] }
+    }
+  )
+  const manager = new LocalExecutionNodeManager({
+    relay,
+    store: {
+      getProfile: (hubId: string) =>
+        hubId === 'hub-mig'
+          ? {
+              hubId: 'hub-mig',
+              displayName: 'Hub',
+              kind: 'standalone_hub',
+              endpointUrl: currentEndpoint,
+              domain: 'hub.local',
+              allowIsolatedLoopback: currentEndpoint.startsWith('http://127.0.0.1'),
+              pairingSource: 'manual',
+              connectionState: 'connected',
+              createdAtMs: 1,
+              updatedAtMs: 1
+            }
+          : undefined,
+      readSessionSecretForMain: async () => ({
+        hubId: 'hub-mig',
+        accountId: 'acct',
+        namespaceKey: 'hub-mig::acct',
+        deviceId: 'dev_1',
+        deviceKeyFingerprint: 'fp_1',
+        sessionId: 'sess_1',
+        accessToken: 'synthetic_tok',
+        accessExpiresAtMs: Date.now() + 60_000,
+        scopes: ['sync:read'],
+        updatedAtMs: 1
+      })
+    } as never,
+    postStatus: async (p) => {
+      postedEndpoints.push(p.endpointUrl)
+      return {
+        ok: true,
+        latencyMs: 5,
+        node: {
+          hubId: 'hub-mig',
+          accountId: 'acct',
+          tenantId: 'tenant_1',
+          ownerId: 'owner_1',
+          nodeId: p.nodeId,
+          displayName: p.displayName,
+          platform: p.platform,
+          status: p.status,
+          exposedBotKeys: [...p.exposedBotKeys],
+          lastHeartbeatAtMs: Date.now()
+        }
+      }
+    }
+  })
+
+  await manager.configure({
+    hubId: 'hub-mig',
+    accountId: 'acct',
+    enabled: true,
+    exposedBotKeys: ['hub-mig::meta-muse::acct::bot']
+  })
+  expect(relay.isRunning()).toBe(true)
+  expect(postedEndpoints).toEqual(['http://127.0.0.1:18852'])
+  expect(relayPolledEndpoints).toEqual(['http://127.0.0.1:18852'])
+
+  // Migrate endpointUrl and notify node manager
+  currentEndpoint = 'https://bots.example.test'
+  manager.handleHubEndpointChanged('hub-mig')
+  // Wait for immediate re-heartbeat to settle
+  await vi.waitFor(() => expect(postedEndpoints).toContain('https://bots.example.test'))
+  await vi.waitFor(() => expect(relayPolledEndpoints).toContain('https://bots.example.test'))
+  // Cleanup timer
+  await manager.stop()
 })
