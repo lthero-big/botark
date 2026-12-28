@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Ephemeral Isolated Rust Hub Dual-Stack Parity Runner for `verify-hub-parity.mjs` (RHEA-630 / RHEA-672).
+ * Ephemeral Isolated Rust Hub Protocol & Security Regression Runner for `verify-hub-parity.mjs`
+ * (RHEA-630 / RHEA-672 / RHEA-764 Rust-only backend).
  *
- * Symmetric to `tests/rust-hub-compat/run-ts-baseline.mjs`:
- * - Picks a free random loopback port on `127.0.0.1` (NEVER touches 18841/18842 or 18851/18852).
- * - Uses a freshly created temporary directory with `0700` perms (NEVER touches `/srv/botark-rust-hub-lab/` or `/srv/botark-hub-lab/`).
+ * - Picks a free random loopback port on `127.0.0.1` (NEVER touches fixed ports 18851/18852).
+ * - Uses a freshly created temporary directory with `0700` perms (NEVER touches `/srv/botark-*`).
  * - Starts the compiled `botark-hub` binary with synthetic master key, bootstrap token, and test credentials.
- * - Executes `tests/rust-hub-compat/verify-hub-parity.mjs` (19/19 dual-stack parity checks).
+ * - Executes `tests/rust-hub-compat/verify-hub-parity.mjs` (19/19 Rust protocol & security checks).
  * - Always terminates the temporary Rust Hub child process and removes the temporary directory in `finally`.
  *
  * Usage:

@@ -4,12 +4,11 @@
 
 ## 从仓库根目录准备
 
-使用 Linux/macOS、Node 22.22 或 24、JDK 17/21、Android SDK 35、已有独立测试 debug.keystore 和 USB 授权的空白测试设备。不要在装有正式版的设备上覆盖或卸载。先核对 [基线 CI](https://github.com/lthero-big/botark/actions/runs/51925392114) 的 SHA 和五项 completed/success，未满足就停止构建。首次使用需提前准备依赖和 SDK。默认自动加载仓库 Hub，只有验证其他可信源码目录时才指定绝对路径 BOTARK_HUB_FIXTURE。
+使用 Linux/macOS、Node 22.22 或 24、JDK 17/21、Android SDK 35、已有独立测试 debug.keystore 和 USB 授权的空白测试设备。不要在装有正式版的设备上覆盖或卸载。先核对 [基线 CI](https://github.com/lthero-big/botark/actions/runs/51925392114) 的 SHA 和五项 completed/success，未满足就停止构建。首次使用需提前准备依赖和 SDK。JVM `LoopbackHubTest` 通过仓库内置的 `android/BotArk/app/src/test/loopback.mjs` 独立回环协议夹具运行（旧 `BOTARK_HUB_FIXTURE` / TS `hubPrototype` 已于 `RHEA-764` 退役）。
 
 ```bash
 set -eu
 test -s "$HOME/.android/debug.keystore"
-unset BOTARK_HUB_FIXTURE
 (cd android/BotArk && ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --max-workers=1 -Dorg.gradle.jvmargs="-Xmx1250m -XX:ActiveProcessorCount=2 -XX:+UseSerialGC")
 apk=android/BotArk/app/build/outputs/apk/debug/app-debug.apk
 "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk"
@@ -18,12 +17,14 @@ adb devices -l
 
 核对 v2 为 true，检查 `android/BotArk/app/build/test-results/testDebugUnitTest/TEST-*.xml`，至少 112 例且失败、错误、跳过均为零，LoopbackHubTest 五例均执行。Debug 验签只用于本轮联调。
 
-## 双 Hub 与 USB 回环
+## 双 Hub 与 USB 回环（Rust Hub 唯一后端）
 
-终端一使用普通用户，确保 18741/18742 空闲。前台运行，不重定向或录屏，终端输出的一次性码仅手动输入手机。随机临时目录分开保存 a/b，退出即销毁，进程被强杀时单独清理本次遗留目录。启动失败不可沿用端口上的其他服务。
+旧 `docs/verification/android-hubs.mjs`（依赖已退役的 TS `hubPrototype`）已于 `RHEA-764` 移除。真机 USB 回环验证请使用独立编译的 Rust `botark-hub` 二进制在随机临时目录启动隔离回环实例（严禁触碰 `/srv/botark-rust-hub-lab` 或公网端口 `18851/18852`）：
 
 ```bash
-node --experimental-strip-types docs/verification/android-hubs.mjs
+# 示例：启动隔离 Rust Hub 实例（分别使用独立临时 data-dir 与合成 master key）
+BOTARK_HUB_ID=a BOTARK_HUB_MASTER_KEY="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" \
+  botark-hub serve --host 127.0.0.1 --port 18741 --data-dir "$(mktemp -d)"
 ```
 
 终端二从仓库根执行。Linux 用 ss，macOS 可用 `lsof -nP -iTCP:18741 -iTCP:18742 -sTCP:LISTEN`。确认仅有当前 Node 在 127.0.0.1 的两个端口监听。若有通配地址、已有同端口 reverse、设备身份不符或已装同包名，停止。只在专用测试机开启 USB 调试。

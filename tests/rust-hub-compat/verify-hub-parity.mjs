@@ -44,8 +44,8 @@ import {
   ALLOWED_AUDIT_ACTIONS,
   ALLOWED_AUDIT_REASONS,
   assertSafeBindPolicy
-} from '../../src/main/hubPrototype/security.ts'
-import { connectRfc6455WebSocket } from '../../src/main/hubPrototype/wsTransport.ts'
+} from './lib/securityContract.mjs'
+import { connectRfc6455WebSocket } from './lib/rfc6455Client.mjs'
 import { resolveBotAvailability } from '../../src/shared/hub/botAvailability.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
