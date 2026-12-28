@@ -19,6 +19,7 @@ public struct HubPendingOAuthSession: Codable, Equatable, Sendable {
     public let appCodeVerifier: String
     public let appCodeChallenge: String
     public let inviteToken: String?
+    public let clockOffsetMs: Int64?
     public let createdAtMs: Int64
     public let expiresAtMs: Int64
 
@@ -31,6 +32,7 @@ public struct HubPendingOAuthSession: Codable, Equatable, Sendable {
         appCodeVerifier: String,
         appCodeChallenge: String,
         inviteToken: String? = nil,
+        clockOffsetMs: Int64? = nil,
         createdAtMs: Int64,
         expiresAtMs: Int64
     ) {
@@ -42,6 +44,7 @@ public struct HubPendingOAuthSession: Codable, Equatable, Sendable {
         self.appCodeVerifier = appCodeVerifier
         self.appCodeChallenge = appCodeChallenge
         self.inviteToken = inviteToken
+        self.clockOffsetMs = clockOffsetMs
         self.createdAtMs = createdAtMs
         self.expiresAtMs = expiresAtMs
     }
@@ -284,6 +287,7 @@ public final class HubOAuthCoordinator: @unchecked Sendable {
             appCodeVerifier: verifier,
             appCodeChallenge: challenge,
             inviteToken: (cleanInvite?.isEmpty == false) ? cleanInvite : nil,
+            clockOffsetMs: discovered.clockOffsetMs,
             createdAtMs: now,
             expiresAtMs: now + Self.pendingSessionTTLMs
         )

@@ -188,29 +188,37 @@ public enum HubWsFrameParser {
             return .ignored
 
         case "session.revoked":
-            guard (frame["terminateStreams"] as? Bool) == true else {
+            if (frame["terminateStreams"] as? Bool) == false {
                 return .disconnected(reason: "invalid_revocation_frame")
             }
-            let reason = (frame["reason"] as? String)?.lowercased() ?? ""
+            let rawReason = (frame["reason"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            let rawCode = (frame["code"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            let reason = rawReason.isEmpty ? rawCode : rawReason
             switch reason {
             case "user_disabled", "account_disabled":
                 return .userDisabled(reason: reason)
-            case "device_revoked", "credential_revoked":
+            case "device_revoked", "credential_revoked", "force_logout", "token_revoked", "account_pending":
                 return .deviceRevoked(reason: reason)
-            case "membership_revoked":
+            case "membership_revoked", "room_membership_revoked", "account_isolated":
                 return .membershipRevoked(reason: reason)
             default:
                 return .disconnected(reason: reason.isEmpty ? "session_revoked" : reason)
             }
 
         case "error":
-            let code = (frame["code"] as? String)?.uppercased() ?? ""
+            let code = (frame["code"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased() ?? ""
             switch code {
             case "USER_DISABLED", "ACCOUNT_DISABLED":
                 return .userDisabled(reason: "user_disabled")
-            case "DEVICE_REVOKED":
-                return .deviceRevoked(reason: "device_revoked")
-            case "FORBIDDEN", "MEMBERSHIP_REVOKED":
+            case "DEVICE_REVOKED", "CREDENTIAL_REVOKED", "FORCE_LOGOUT", "TOKEN_REVOKED", "ACCOUNT_PENDING":
+                return .deviceRevoked(reason: code.lowercased())
+            case "FORBIDDEN", "MEMBERSHIP_REVOKED", "ROOM_MEMBERSHIP_REVOKED", "ACCOUNT_ISOLATED":
                 return .membershipRevoked(reason: code.lowercased())
             default:
                 return .disconnected(reason: code.isEmpty ? "ws_error" : code.lowercased())
@@ -225,13 +233,16 @@ public enum HubWsFrameParser {
         let lowerReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         switch closeCode {
         case 4401:
-            if lowerReason == "user_disabled" || lowerReason == "account_disabled" {
+            switch lowerReason {
+            case "user_disabled", "account_disabled":
                 return .userDisabled(reason: lowerReason)
-            }
-            if lowerReason == "device_revoked" || lowerReason == "credential_revoked" {
+            case "device_revoked", "credential_revoked", "force_logout", "token_revoked", "account_pending":
                 return .deviceRevoked(reason: lowerReason)
+            case "membership_revoked", "room_membership_revoked", "account_isolated":
+                return .membershipRevoked(reason: lowerReason)
+            default:
+                return .disconnected(reason: "ws_4401_\(lowerReason.isEmpty ? "unauthorized" : lowerReason)")
             }
-            return .disconnected(reason: "ws_4401_\(lowerReason.isEmpty ? "unauthorized" : lowerReason)")
         case 4403:
             return .membershipRevoked(reason: lowerReason.isEmpty ? "membership_revoked" : lowerReason)
         default:

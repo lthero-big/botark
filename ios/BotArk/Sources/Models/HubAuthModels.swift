@@ -294,7 +294,7 @@ public enum HubAuthErrorCode: String, Codable, CaseIterable, Hashable, Sendable 
             return .inviteExhausted
         case "invite_revoked":
             return .inviteRevoked
-        case "device_revoked", "credential_revoked":
+        case "device_revoked", "credential_revoked", "force_logout", "token_revoked":
             return .deviceRevoked
         case "oauth_disabled", "oauth_provider_disabled", "external_auth_disabled":
             return .oauthDisabled
@@ -643,22 +643,57 @@ public struct HubPasswordChangeResult: Equatable, Sendable {
     }
 }
 
+public struct HubInvitePreview: Codable, Equatable, Sendable {
+    public let valid: Bool
+    public let status: String
+    public let role: HubUserRole
+    public let uses: Int
+    public let maxUses: Int
+    public let expiresAtMs: Int64?
+    public let oauthProviders: [HubOAuthProvider]
+
+    public var remainingUses: Int {
+        max(0, maxUses - uses)
+    }
+
+    public init(
+        valid: Bool,
+        status: String = "valid",
+        role: HubUserRole = .member,
+        uses: Int = 0,
+        maxUses: Int = 1,
+        expiresAtMs: Int64? = nil,
+        oauthProviders: [HubOAuthProvider] = []
+    ) {
+        self.valid = valid
+        self.status = status
+        self.role = role
+        self.uses = uses
+        self.maxUses = maxUses
+        self.expiresAtMs = expiresAtMs
+        self.oauthProviders = oauthProviders
+    }
+}
+
 public struct HubDiscoveredServer: Equatable, Sendable {
     public let endpointUrl: String
     public let allowLoopbackHttp: Bool
     public let serverInfo: HubServerInfo
     public let authMethods: HubAuthMethodsInfo
+    public let clockOffsetMs: Int64
 
     public init(
         endpointUrl: String,
         allowLoopbackHttp: Bool,
         serverInfo: HubServerInfo,
-        authMethods: HubAuthMethodsInfo
+        authMethods: HubAuthMethodsInfo,
+        clockOffsetMs: Int64 = 0
     ) {
         self.endpointUrl = endpointUrl
         self.allowLoopbackHttp = allowLoopbackHttp
         self.serverInfo = serverInfo
         self.authMethods = authMethods
+        self.clockOffsetMs = clockOffsetMs
     }
 }
 

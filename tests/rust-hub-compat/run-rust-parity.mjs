@@ -181,6 +181,21 @@ async function main() {
     console.log('[run-rust-parity] Cleanup complete.')
   }
 
+  // Rust Hub Verify: serialize the two real processes and propagate either failure.
+  if (exitCode === 0) {
+    exitCode = await new Promise((resolveExit, rejectExit) => {
+      const wire = spawn(process.execPath, [
+        join(REPO_ROOT, 'node_modules/vitest/vitest.mjs'), 'run',
+        '--config', join(__dirname, 'vitest.config.mts')
+      ], {
+        cwd: REPO_ROOT,
+        env: { ...process.env, BOTARK_RUST_HUB_BIN: binPath },
+        stdio: 'inherit'
+      })
+      wire.once('error', rejectExit)
+      wire.once('exit', code => resolveExit(code ?? 1))
+    })
+  }
   process.exit(exitCode)
 }
 
