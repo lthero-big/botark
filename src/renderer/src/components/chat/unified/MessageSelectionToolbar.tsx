@@ -146,7 +146,7 @@ export function MessageSelectionToolbar({
     const fresh = readSelection(scope.current, target.range)
     set(null)
     if (!fresh || fresh.id !== target.id || fresh.selection.exact !== target.selection.exact) return
-    if (copy) void navigator.clipboard.writeText(fresh.selection.exact)
+    if (copy) void navigator.clipboard?.writeText?.(fresh.selection.exact)?.catch(() => {})
     else {
       window.getSelection()?.removeAllRanges()
       onQuote(fresh.id, fresh.selection)
@@ -156,6 +156,7 @@ export function MessageSelectionToolbar({
     <div
       ref={bar}
       role="group"
+      data-selection-toolbar="true"
       aria-label={desktopCopy('所选文字', 'Selected text')}
       onPointerDown={(e) => e.preventDefault()}
       className="fixed z-[100] flex gap-1 rounded-xl border border-line bg-surface p-1 text-sm text-ink shadow-soft"
@@ -179,9 +180,21 @@ export function MessageSelectionToolbar({
   )
 }
 
-export function QuoteDraft({ text, cancel }: { text: string; cancel: () => void }) {
+const QUOTE_ESCAPE_BLOCKING_OVERLAYS =
+  '[data-selection-toolbar="true"], [role="menu"], [role="dialog"], [role="listbox"], [aria-modal="true"], [data-testid="hub-search-bar"]'
+
+export function QuoteDraft({
+  text,
+  cancel,
+  scopeRef
+}: {
+  text: string
+  cancel: () => void
+  scopeRef?: RefObject<HTMLElement | null>
+}) {
   const [open, toggle] = useState(false)
   const [more, setMore] = useState(false)
+  const container = useRef<HTMLDivElement>(null)
   const body = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const el = body.current!
@@ -192,17 +205,23 @@ export function QuoteDraft({ text, cancel }: { text: string; cancel: () => void 
   }, [text])
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (!e.isComposing && e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        cancel()
-      }
+      if (e.isComposing || e.defaultPrevented || e.key !== 'Escape') return
+      const active = document.activeElement
+      const inScope =
+        active instanceof Node &&
+        Boolean(container.current?.contains(active) || scopeRef?.current?.contains(active))
+      if (!inScope || document.querySelector(QUOTE_ESCAPE_BLOCKING_OVERLAYS)) return
+      e.preventDefault()
+      cancel()
     }
-    document.addEventListener('keydown', key, true)
-    return () => document.removeEventListener('keydown', key, true)
-  }, [cancel])
+    document.addEventListener('keydown', key)
+    return () => document.removeEventListener('keydown', key)
+  }, [cancel, scopeRef])
   return (
-    <div className="mb-2 flex min-w-0 items-start gap-1 rounded-xl border border-line bg-sunken/50 p-2 text-[13px] leading-5 text-ink-secondary">
+    <div
+      ref={container}
+      className="mb-2 flex min-w-0 items-start gap-1 rounded-xl border border-line bg-sunken/50 p-2 text-[13px] leading-5 text-ink-secondary"
+    >
       <div
         ref={body}
         className={

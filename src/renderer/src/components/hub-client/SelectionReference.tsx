@@ -70,7 +70,7 @@ export function SelectionReference({
         onJump={
           cross
             ? switchHub
-            : status === 'source_edited_unmatched'
+            : status === 'source_edited_unmatched' && source?.status !== 'deleted'
               ? () => jump({ ...reference, resolvedSelection: null })
               : undefined
         }

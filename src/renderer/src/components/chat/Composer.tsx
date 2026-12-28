@@ -277,6 +277,7 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
     void draft.revalidate()
   }, [bot.platformId, draft])
   const [dragging, setDragging] = useState(false)
+  const composerBoxRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const replyTarget = useBotStore((s) => s.replyingTo[bot.id])
@@ -405,11 +406,6 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (prompts.handleKey(event)) return
-    if (event.key === 'Escape' && replyTarget) {
-      event.preventDefault()
-      setReplyTarget(bot.id, null)
-      return
-    }
     // Respect IME composition (e.g. Chinese/Japanese input) before sending.
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
       if (canQueue) {
@@ -464,6 +460,7 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
         )}
 
         <div
+          ref={composerBoxRef}
           onDragOver={(event) => {
             if (event.dataTransfer.types.includes('Files')) {
               event.preventDefault()
@@ -480,7 +477,13 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
           )}
         >
           {prompts.menu}
-          {replyTarget && <QuoteDraft text={replyTarget.quote} cancel={() => setReplyTarget(bot.id, null)} />}
+          {replyTarget && (
+            <QuoteDraft
+              text={replyTarget.quote}
+              cancel={() => setReplyTarget(bot.id, null)}
+              scopeRef={composerBoxRef}
+            />
+          )}
           {attachments.length > 0 && (
             <ul className="flex flex-wrap gap-1.5 px-1 pt-0.5 pb-1.5" aria-label={t('Attachments')}>
               {attachments.map(({ file, status, reason }) => {

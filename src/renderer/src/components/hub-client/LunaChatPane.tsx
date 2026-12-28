@@ -465,6 +465,7 @@ export function LunaChatPane({
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null)
 
+  const composerFormRef = useRef<HTMLFormElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
@@ -1130,7 +1131,18 @@ export function LunaChatPane({
         if (targetEl && typeof targetEl.scrollIntoView === 'function') {
           if (selection && timelineRef.current) {
             revealQuote(targetEl, timelineRef.current, selection, () => {
-              targetEl.scrollIntoView({ block: 'center' })
+              setHighlightedMsgId(targetMessageId)
+              if (highlightTimerRef.current !== null) {
+                clearTimeout(highlightTimerRef.current)
+              }
+              highlightTimerRef.current = setTimeout(() => {
+                highlightTimerRef.current = null
+                setHighlightedMsgId((cur) => (cur === targetMessageId ? null : cur))
+              }, HIGHLIGHT_DURATION_MS)
+              targetEl.scrollIntoView({
+                block: 'center',
+                behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+              })
               showNotice('warning', '无法定位原选区')
             })
             return
@@ -3470,7 +3482,7 @@ export function LunaChatPane({
                         conversationId={activeConvId}
                         messageId={msg.messageId}
                         markdown={parsed.markdown}
-                        quoteVersion={msg.version}
+                        quoteVersion={selectable ? msg.version : undefined}
                         botIdentity={identity}
                         conversationKind={convKind}
                         viewport={viewport}
@@ -4055,7 +4067,7 @@ export function LunaChatPane({
           </div>
         )}
 
-        <form onSubmit={(e) => void handleSubmit(e)} data-testid="chat-composer-form">
+        <form ref={composerFormRef} onSubmit={(e) => void handleSubmit(e)} data-testid="chat-composer-form">
           {promptSlash.menu}
 
           {/* Hidden unified file picker for attachments */}
@@ -4128,7 +4140,11 @@ export function LunaChatPane({
           )}
 
           {replyTarget && !editingMsg && (
-            <QuoteDraft text={replyTarget.preview} cancel={() => setReplyTarget(null)} />
+            <QuoteDraft
+              text={replyTarget.preview}
+              cancel={() => setReplyTarget(null)}
+              scopeRef={composerFormRef}
+            />
           )}
           {editingMsg && (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-line bg-main px-3 py-1.5 text-[11.5px] text-ink-secondary">

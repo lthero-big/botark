@@ -2,7 +2,7 @@ import { MessageSelectionToolbar } from './unified/MessageSelectionToolbar'
 import { revealQuote } from '@/lib/selectionAnchor'
 import type { MessageTextQuoteSelector } from '@shared/hub/quoteSelection'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ChevronUp } from 'lucide-react'
+import { ChevronUp, X } from 'lucide-react'
 import type { DsBotSecretRequestView } from '@shared/ipc'
 import { DsBotSecretRequestCard } from '@/components/dsbot/DsBotSecretCard'
 import { planDsBotSecretPlacements } from '@/components/dsbot/dsBotSecretPlacement'
@@ -190,6 +190,11 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
   const [visibleCount, setVisibleCount] = useState(WINDOW_SIZE)
   const quoteFocus = useRef<MessageTextQuoteSelector | undefined>(undefined)
   const [quoteError, setQuoteError] = useState(false)
+  useEffect(() => {
+    if (!quoteError) return
+    const timer = setTimeout(() => setQuoteError(false), 4000)
+    return () => clearTimeout(timer)
+  }, [quoteError])
   const [focusMessageId, setFocusMessageId] = useState<string>()
   const focusIndex = useMemo(
     () => focusMessageId ? messages.findIndex((message) => message.id === focusMessageId) : -1,
@@ -386,7 +391,26 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
         })
         window.dispatchEvent(new CustomEvent('bothub:focus-composer'))
       }} />
-      {quoteError && <button type="button" onClick={() => setQuoteError(false)}>无法定位原选区 ×</button>}
+      {quoteError && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="quote-locate-error"
+          className="pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center px-4"
+        >
+          <div className="pointer-events-auto inline-flex items-center gap-2 rounded-xl border border-line bg-surface px-3 py-1.5 text-xs text-ink-secondary shadow-soft">
+            <span>无法定位原选区</span>
+            <button
+              type="button"
+              onClick={() => setQuoteError(false)}
+              aria-label={t('Dismiss')}
+              className="rounded-md p-0.5 text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <X className="size-3.5" aria-hidden />
+            </button>
+          </div>
+        </div>
+      )}
       <div
         ref={scrollRef}
         onScroll={(event) => updateScrollState(event.currentTarget)}

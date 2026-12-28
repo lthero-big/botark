@@ -415,7 +415,7 @@ function renderMathNode(tex: string, rawSource: string, displayMode: boolean, ke
       ref={(node: HTMLElement | null) => {
         if (!node) return
         if (excluded) delete node.dataset.markdownCopy
-        else node.dataset.markdownCopy = tex
+        else node.dataset.markdownCopy = rawSource
       }}
       dangerouslySetInnerHTML={{ __html: html }}
     />

@@ -157,7 +157,7 @@ export function UnifiedQuoteBlock({
   useDesktopLocale()
   const content = (
     <>
-      <CornerDownRight className="size-3 shrink-0 text-accent-600" aria-hidden />
+      <CornerDownRight className="mt-0.5 size-3 shrink-0 text-accent-600" aria-hidden />
       <span className="max-h-24 min-w-0 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
         {preview}
       </span>
@@ -165,7 +165,7 @@ export function UnifiedQuoteBlock({
   )
 
   const baseCls = cn(
-    'mb-1.5 flex w-full max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1 text-left text-[11.5px] text-ink-secondary',
+    'mb-1.5 flex w-full max-w-full items-start gap-1.5 rounded-lg px-2.5 py-1 text-left text-[11.5px] text-ink-secondary',
     mine
       ? 'bg-black/[0.05] dark:bg-white/[0.08]'
       : 'bg-sunken/80',

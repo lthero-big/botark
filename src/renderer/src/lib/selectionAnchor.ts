@@ -85,7 +85,10 @@ export function quoteRange(root: HTMLElement, q: MessageTextQuoteSelector) {
   else range.setEnd(b.node, end - b.start)
   return range
 }
+const MAX_REVEAL_FRAMES = 8
 let clearHighlight: (() => void) | undefined
+let revealToken = 0
+let revealFrame = 0
 export function revealQuote(
   row: HTMLElement,
   view: HTMLElement,
@@ -93,62 +96,81 @@ export function revealQuote(
   miss: () => void
 ) {
   clearHighlight?.()
-  if (!row.querySelector('[data-sensitive-guard]'))
-    row.querySelector<HTMLButtonElement>('[data-toggle-collapse][aria-expanded="false"]')?.click()
-  requestAnimationFrame(() => {
-    if (!row.isConnected) return
-    const root = row.querySelector<HTMLElement>(source)
-    const range = root && quoteRange(root, q)
-    if (!range) return miss()
-    const box = view.getBoundingClientRect()
-    const rect = range.getBoundingClientRect()
-    view.scrollBy({
-      top: rect.top - box.top - Math.max(8, (box.height - rect.height) / 2),
-      behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-        ? 'instant'
-        : 'smooth'
-    })
-    const key = 'botark-quote-target'
-    const layer = document.createElement('div')
-    function draw() {
-      const bounds = view.getBoundingClientRect()
-      layer.replaceChildren()
-      for (const r of range!.getClientRects()) {
-        const left = Math.max(bounds.left, r.left),
-          top = Math.max(bounds.top, r.top)
-        const width = Math.min(bounds.right, r.right) - left,
-          height = Math.min(bounds.bottom, r.bottom) - top
-        if (width <= 0 || height <= 0) continue
-        const mark = document.createElement('div')
-        mark.style.cssText =
-          'position:fixed;pointer-events:none;z-index:20;background:Highlight;opacity:.28;left:' +
-          left +
-          'px;top:' +
-          top +
-          'px;width:' +
-          width +
-          'px;height:' +
-          height +
-          'px'
-        layer.append(mark)
+  if (revealFrame) {
+    cancelAnimationFrame(revealFrame)
+    revealFrame = 0
+  }
+  const token = ++revealToken
+  const toggle = !row.querySelector('[data-sensitive-guard]')
+    ? row.querySelector<HTMLButtonElement>('[data-toggle-collapse][aria-expanded="false"]')
+    : null
+  toggle?.click()
+  const needsWait = Boolean(toggle)
+  function attempt(framesLeft: number) {
+    revealFrame = requestAnimationFrame(() => {
+      revealFrame = 0
+      if (token !== revealToken || !row.isConnected) return
+      const root = row.querySelector<HTMLElement>(source)
+      const range = root && quoteRange(root, q)
+      if (!range) {
+        if (framesLeft > 0 && (needsWait || !root)) {
+          attempt(framesLeft - 1)
+          return
+        }
+        miss()
+        return
       }
-    }
-    if (globalThis.CSS?.highlights && typeof Highlight !== 'undefined')
-      CSS.highlights.set(key, new Highlight(range))
-    else {
-      document.body.append(layer)
-      draw()
-      window.addEventListener('scroll', draw, true)
-      window.addEventListener('resize', draw)
-    }
-    const timer = setTimeout(() => clearHighlight?.(), 2200)
-    clearHighlight = () => {
-      clearTimeout(timer)
-      globalThis.CSS?.highlights?.delete(key)
-      layer.remove()
-      window.removeEventListener('scroll', draw, true)
-      window.removeEventListener('resize', draw)
-      clearHighlight = undefined
-    }
-  })
+      const box = view.getBoundingClientRect()
+      const rect = range.getBoundingClientRect()
+      view.scrollBy({
+        top: rect.top - box.top - Math.max(8, (box.height - rect.height) / 2),
+        behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+          ? 'instant'
+          : 'smooth'
+      })
+      const key = 'botark-quote-target'
+      const layer = document.createElement('div')
+      function draw() {
+        const bounds = view.getBoundingClientRect()
+        layer.replaceChildren()
+        for (const r of range!.getClientRects()) {
+          const left = Math.max(bounds.left, r.left),
+            top = Math.max(bounds.top, r.top)
+          const width = Math.min(bounds.right, r.right) - left,
+            height = Math.min(bounds.bottom, r.bottom) - top
+          if (width <= 0 || height <= 0) continue
+          const mark = document.createElement('div')
+          mark.style.cssText =
+            'position:fixed;pointer-events:none;z-index:20;background:Highlight;opacity:.28;left:' +
+            left +
+            'px;top:' +
+            top +
+            'px;width:' +
+            width +
+            'px;height:' +
+            height +
+            'px'
+          layer.append(mark)
+        }
+      }
+      if (globalThis.CSS?.highlights && typeof Highlight !== 'undefined')
+        CSS.highlights.set(key, new Highlight(range))
+      else {
+        document.body.append(layer)
+        draw()
+        window.addEventListener('scroll', draw, true)
+        window.addEventListener('resize', draw)
+      }
+      const timer = setTimeout(() => clearHighlight?.(), 2200)
+      clearHighlight = () => {
+        clearTimeout(timer)
+        globalThis.CSS?.highlights?.delete(key)
+        layer.remove()
+        window.removeEventListener('scroll', draw, true)
+        window.removeEventListener('resize', draw)
+        clearHighlight = undefined
+      }
+    })
+  }
+  attempt(MAX_REVEAL_FRAMES - 1)
 }
