@@ -2,7 +2,9 @@ import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useBotStore } from '@/store/botStore'
-import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { createEmptyScopedHubData, useHubConnectionStore } from '@/store/hubConnectionStore'
+import { setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
+import { BOT_GROUP_SYNC_CAPABILITY } from './hubClient'
 import { createTestHub, localBot, seedBaseline, testDoc, trackAsyncWork, ACCOUNT, HUB, SCOPE, USER_FIELDS_CAPABILITY } from './_botSettingsTestHub'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import { findBotSettingsConflicts } from './botSettingsSync'
@@ -289,5 +291,30 @@ describe.each([['', 0], [' with slow route digests', 3]])('RHEA-791 1a: Mac dire
       act(() => root!.unmount())
       vi.restoreAllMocks()
     }
+  })
+})
+
+describe('RHEA-795 P1-1: web directoryLoaded guard', () => {
+  it('does not run web botGroupSync before first syncActiveHub completes (directoryLoaded is false)', async () => {
+    const hub = await createTestHub({ capabilities: [BOT_GROUP_SYNC_CAPABILITY], desktop: false })
+    useBotStore.setState({ groups: [{ id: 'l-Chats', name: 'Chats' }] })
+    setLocalHubConversationGroupId(SCOPE, 'dm-1', 'l-Chats')
+    useHubConnectionStore.setState({
+      wsStatus: 'connected',
+      botGroupsReadFor: SCOPE,
+      scopedData: {
+        [SCOPE]: {
+          ...createEmptyScopedHubData(HUB, ACCOUNT),
+          policy: null,
+          lastSyncedAtMs: null,
+          previews: [{
+            conversationId: 'dm-1', kind: 'dm', title: 'Cloud', lastActivityAtMs: 1, unreadCount: 0, lastMessagePreview: ''
+          }]
+        } as never
+      }
+    })
+    await mount()
+    await advance(300)
+    expect(hub.requests.filter((r) => r.method === 'POST' && r.url.includes('/bot-groups'))).toEqual([])
   })
 })

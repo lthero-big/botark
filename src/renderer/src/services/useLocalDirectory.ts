@@ -135,14 +135,14 @@ export function useLocalDirectory() {
     const timer = setTimeout(() => void reconcile(), 250)
     const retry = setInterval(() => void reconcile(), 30_000)
     return () => { clearTimeout(timer); clearInterval(retry) }
-  }, [scope?.bots, scope?.policy, directoryLoaded, scope?.hubId, scope?.accountId, session?.deviceId, signature, groupSignature, groupLinksVersion, conversationPrefsVersion, groupsRead, connected, crossDeviceSyncEnabled])
+  }, [scope?.bots, scope?.botGroups, scope?.policy, directoryLoaded, scope?.hubId, scope?.accountId, session?.deviceId, signature, groupSignature, groupLinksVersion, conversationPrefsVersion, groupsRead, connected, crossDeviceSyncEnabled])
 
   // The web has no local Bots; it only uploads groups its conversations already used.
   useEffect(() => {
-    if (!connected || !groupsRead || !crossDeviceSyncEnabled || !session?.deviceId || window.botark?.executionNode) return
+    if (!connected || !directoryLoaded || !groupsRead || !crossDeviceSyncEnabled || !session?.deviceId || window.botark?.executionNode) return
     const timer = setTimeout(() => void syncBotGroups(session.deviceId), 250)
     return () => clearTimeout(timer)
-  }, [scope?.bots, scope?.botGroups, groupsRead, groupLinksVersion, conversationPrefsVersion, session?.deviceId, connected, crossDeviceSyncEnabled])
+  }, [scope?.bots, scope?.botGroups, directoryLoaded, groupsRead, groupLinksVersion, conversationPrefsVersion, session?.deviceId, connected, crossDeviceSyncEnabled])
 
   useEffect(() => {
     if (!scope?.nodes.length || !connected) return

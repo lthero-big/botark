@@ -837,6 +837,7 @@ export type SidebarKindFilter = 'all' | 'dm' | 'group'
 
 export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter }) {
   useDesktopLocale()
+  useHubBotAppearanceVersion()
   const view = useBotGroups()
   const { groups } = view
   const shared = Boolean(view.target)
@@ -1041,7 +1042,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
     return view.groupIdOf(bot?.route.accountId === hubScope?.accountId ? bot?.groupId : undefined)
   }, [dmRouteKey, hubBotDirByRouteKey, view, hubScope?.accountId])
 
-  const renderHubConvLi = (conv: (typeof hubRows)[number]) => {
+  const renderHubConv = (conv: (typeof hubRows)[number], layout: 'expanded' | 'collapsed') => {
     if (!hubScope) return null
     const fullConv = hubScope.conversationsById[conv.conversationId]
     const primaryBotParticipant = fullConv?.participants.find((p) => p.kind === 'bot')
@@ -1078,30 +1079,48 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
       !liveRunsOpen
 
     return (
-      <li key={conv.conversationId}>
-        <HubConversationRow
-          conv={conv}
-          scopeKey={activeScopeKey}
-          effectiveTitle={conv.effectiveTitle}
-          pinned={conv.effectivePinned}
-          canManageConversation={canManageHubConversations}
-          selected={selected}
-          layout="expanded"
-          platformId={platformId}
-          routeKey={routeKey}
-          hubBot={conv.kind === 'dm' && dirEntry?.route.accountId === hubScope.accountId ? dirEntry : undefined}
-          availability={availability}
-          activeRuns={activeBotRunsByConversationId[conv.conversationId] ?? EMPTY_HUB_RUNS}
-          onOpen={openHubConversation}
-        />
-      </li>
+      <HubConversationRow
+        key={conv.conversationId}
+        conv={conv}
+        scopeKey={activeScopeKey}
+        effectiveTitle={conv.effectiveTitle}
+        pinned={conv.effectivePinned}
+        canManageConversation={canManageHubConversations}
+        selected={selected}
+        layout={layout}
+        platformId={platformId}
+        routeKey={routeKey}
+        hubBot={conv.kind === 'dm' && dirEntry?.route.accountId === hubScope.accountId ? dirEntry : undefined}
+        availability={availability}
+        activeRuns={activeBotRunsByConversationId[conv.conversationId] ?? EMPTY_HUB_RUNS}
+        onOpen={openHubConversation}
+      />
     )
   }
 
-  const renderRemoteBotLi = (hb: HubBotDirectoryItem) => {
-    if (!hubScope) return null
-    const summary = summarizeHubBotAvailability(hb, hubScope.nodes, hubConnected, 'direct_dm')
-    const isDup = remoteDuplicateNames.has(normalizeBotNameForDisambiguation(hb.displayName))
+  const renderHubConvLi = (conv: (typeof hubRows)[number]) => {
+    const row = renderHubConv(conv, 'expanded')
+    return row ? <li key={conv.conversationId}>{row}</li> : null
+  }
+
+  const openRemoteBot = (hb: HubBotDirectoryItem) => {
+    usePeerSelection.getState().clear()
+    useBotStore.setState({
+      settingsOpen: false,
+      canvasOpen: false,
+      liveRunsOpen: false,
+      webSessionOpen: false,
+      webSessionTargetUrl: null
+    })
+    setActiveSurface('hub-conversation')
+    void openDirectDm({
+      targetRoute: hb.route,
+      targetRouteKey: hb.routeKey
+    })
+  }
+
+  const isRemoteBotSelected = (hb: HubBotDirectoryItem) => {
+    if (!hubScope) return false
     const activeConv = hubScope.activeConversationId
       ? hubScope.conversationsById[hubScope.activeConversationId]
       : undefined
@@ -1112,12 +1131,57 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
       activeConv?.kind === 'dm' || activePreview?.kind === 'dm'
         ? resolveDmPrimaryBotRoute(hubScope, activePreview, activeConv)
         : null
-    const isSelected =
+    return (
       activeSurface === 'hub-conversation' &&
       Boolean(activeRoute && buildBotRouteKey(activeRoute) === hb.routeKey) &&
       !settingsOpen &&
       !canvasOpen &&
       !liveRunsOpen
+    )
+  }
+
+  const renderCollapsedRemoteBot = (hb: HubBotDirectoryItem) => {
+    if (!hubScope) return null
+    const summary = summarizeHubBotAvailability(hb, hubScope.nodes, hubConnected, 'direct_dm')
+    const appearance = getHubBotAppearance(activeScopeKey, hb.routeKey)
+    const avatarStatus = summary.isHealthyNormal
+      ? 'online'
+      : summary.exceptionTone === 'error'
+        ? 'error'
+        : 'offline'
+    return (
+      <SidebarRow
+        key={hb.routeKey}
+        layout="collapsed"
+        selected={isRemoteBotSelected(hb)}
+        menuOpen={false}
+        renaming={false}
+        title={hb.displayName}
+        titleAttr={hb.displayName}
+        rowTestId={`sidebar-remote-bot-${hb.route.botId}`}
+        avatar={
+          <BotAvatar
+            emoji=""
+            seed={hb.routeKey}
+            avatar={appearance?.avatar}
+            avatarShape={appearance?.avatarShape}
+            avatarColor={appearance?.avatarColor}
+            platformId={hb.providerId as PlatformId}
+            status={avatarStatus}
+            size="md"
+            ringClassName="ring-canvas"
+          />
+        }
+        onClick={() => openRemoteBot(hb)}
+      />
+    )
+  }
+
+  const renderRemoteBotLi = (hb: HubBotDirectoryItem) => {
+    if (!hubScope) return null
+    const summary = summarizeHubBotAvailability(hb, hubScope.nodes, hubConnected, 'direct_dm')
+    const isDup = remoteDuplicateNames.has(normalizeBotNameForDisambiguation(hb.displayName))
+    const isSelected = isRemoteBotSelected(hb)
     return (
       <li key={hb.routeKey}>
         <UnifiedBotRow
@@ -1133,21 +1197,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
           selected={isSelected}
           testId={`sidebar-remote-bot-${hb.route.botId}`}
           trailing={shared && groups.length > 1 ? <RemoteBotMenu view={view} bot={hb} /> : undefined}
-          onClick={() => {
-            usePeerSelection.getState().clear()
-            useBotStore.setState({
-              settingsOpen: false,
-              canvasOpen: false,
-              liveRunsOpen: false,
-              webSessionOpen: false,
-              webSessionTargetUrl: null
-            })
-            setActiveSurface('hub-conversation')
-            void openDirectDm({
-              targetRoute: hb.route,
-              targetRouteKey: hb.routeKey
-            })
-          }}
+          onClick={() => openRemoteBot(hb)}
         />
       </li>
     )
@@ -1241,9 +1291,10 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
 
   // Compact Rail Mode (Grok Bot `isCollapsed`)
   if (sidebarCollapsed) {
-    const hasUnpinned = sections.some(
-      (s) => s.bots.length + s.localRooms.length + s.peerRooms.length + s.archivedPeerRooms.length > 0
-    )
+    const sectionTotal = (s: (typeof sections)[number]) =>
+      s.bots.length + s.dms.length + s.remoteBots.length + s.localRooms.length + s.peerRooms.length + s.archivedPeerRooms.length
+    const hasUnpinned = sections.some((s) => sectionTotal(s) > 0)
+    const visibleSections = sections.filter((s) => !collapsed[s.group.id] && sectionTotal(s) > 0)
     return (
       <div className="flex min-h-0 w-full flex-1 flex-col items-center overflow-y-auto" onKeyDown={moveBetweenBotRows}>
         <div className="flex flex-col items-center gap-1.5 py-1">
@@ -1264,41 +1315,37 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
           {pinnedCount > 0 && hasUnpinned && (
             <div className="my-1 h-px w-6 rounded-full bg-ink/10" aria-hidden />
           )}
-          {sections
-            .filter((s) => !collapsed[s.group.id])
-            .map((s, idx) => {
-              const total = s.bots.length + s.localRooms.length + s.peerRooms.length + s.archivedPeerRooms.length
-              if (total === 0) return null
-              return (
-                <div key={s.group.id} className="flex flex-col items-center gap-1">
-                  {idx > 0 && total > 0 && (
-                    <div className="my-0.5 h-px w-5 rounded-full bg-ink/10" aria-hidden />
-                  )}
-                  {s.bots.map((bot) => (
-                    <BotRow key={bot.id} bot={bot} layout="collapsed" mappedRouteKey={localToRouteKey.get(bot.id)} />
-                  ))}
-                  {s.localRooms.map((room) => (
-                    <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
-                  ))}
-                  {s.peerRooms.map((room) => (
-                    <PeerRoomSidebarItem
-                      key={`peer:${room.roomId}`}
-                      room={room}
-                      transcript={peerState?.roomTranscripts[room.roomId]}
-                      layout="collapsed"
-                    />
-                  ))}
-                  {s.archivedPeerRooms.map((room) => (
-                    <PeerRoomSidebarItem
-                      key={`peer-archived:${room.roomId}`}
-                      room={room}
-                      transcript={peerState?.roomTranscripts[room.roomId]}
-                      layout="collapsed"
-                    />
-                  ))}
-                </div>
-              )
-            })}
+          {visibleSections.map((s, idx) => (
+            <div key={s.group.id} className="flex flex-col items-center gap-1">
+              {idx > 0 && (
+                <div className="my-0.5 h-px w-5 rounded-full bg-ink/10" aria-hidden />
+              )}
+              {s.bots.map((bot) => (
+                <BotRow key={bot.id} bot={bot} layout="collapsed" mappedRouteKey={localToRouteKey.get(bot.id)} />
+              ))}
+              {s.dms.map((conv) => renderHubConv(conv, 'collapsed'))}
+              {s.remoteBots.map(renderCollapsedRemoteBot)}
+              {s.localRooms.map((room) => (
+                <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
+              ))}
+              {s.peerRooms.map((room) => (
+                <PeerRoomSidebarItem
+                  key={`peer:${room.roomId}`}
+                  room={room}
+                  transcript={peerState?.roomTranscripts[room.roomId]}
+                  layout="collapsed"
+                />
+              ))}
+              {s.archivedPeerRooms.map((room) => (
+                <PeerRoomSidebarItem
+                  key={`peer-archived:${room.roomId}`}
+                  room={room}
+                  transcript={peerState?.roomTranscripts[room.roomId]}
+                  layout="collapsed"
+                />
+              ))}
+            </div>
+          ))}
           <div className="mt-1 flex flex-col items-center gap-1 border-t border-ink/[0.06] pt-1.5">
             <button
               type="button"

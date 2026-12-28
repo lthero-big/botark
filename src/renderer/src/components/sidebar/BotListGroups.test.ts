@@ -35,13 +35,17 @@ const preview = (conversationId: string, kind: 'dm' | 'group', title: string, un
   ...(botId ? { primaryBotRoute: route(botId) } : {})
 })
 
-async function render(input: { capabilities?: string[] } = {}) {
+async function render(input: { capabilities?: string[]; sidebarCollapsed?: boolean } = {}) {
   const base = await createTestHub({ capabilities: input.capabilities ?? ['bot-group-sync-v1'], desktop: false })
   const bot = (botId: string, displayName: string, groupId?: string) => ({
     ...base.item, route: route(botId), routeKey: key(botId), displayName, groupId, locality: 'cloud_bot', executionNodeId: undefined
   }) as unknown as HubBotDirectoryItem
   useAccountSyncSettingsStore.getState().setCrossDeviceSyncEnabled(HUB, ACCOUNT, true)
-  useBotStore.setState({ groups: [{ id: 'g-work', name: 'Workspace' }], collapsedGroups: {} })
+  useBotStore.setState({
+    groups: [{ id: 'g-work', name: 'Workspace' }],
+    collapsedGroups: {},
+    sidebarCollapsed: input.sidebarCollapsed ?? false
+  })
   useHubConnectionStore.setState({
     scopedData: {
       [SCOPE]: {
@@ -72,6 +76,7 @@ const has = (within: Node | undefined, id: string) => Boolean(within && findByTe
 beforeEach(() => { stage4aLocalStorage.clear(); usePrefsStore.setState({ locale: 'zh' }) })
 afterEach(async () => {
   await act(async () => root?.unmount())
+  useBotStore.setState({ sidebarCollapsed: false })
   useUnifiedSurfaceStore.setState({ sidebarQuery: '' })
   vi.unstubAllGlobals()
 })
@@ -123,5 +128,32 @@ describe('sidebar with shared groups', () => {
     expect(has(findByTestId(container, 'sidebar-hub-conversations'), 'hub-conv-row-dm-1')).toBe(true)
     expect(has(findByTestId(container, 'sidebar-unified-remote-bots'), 'sidebar-remote-bot-silent')).toBe(true)
     expect(section('g-work')).toBeDefined()
+  })
+
+  it('shows cloud Bots and Hub DMs in collapsed rail mode and opens them on click (P1-2)', async () => {
+    await render({ sidebarCollapsed: true })
+    const dmRow = findByTestId(container, 'hub-conv-row-dm-1')
+    const dmUnknownRow = findByTestId(container, 'hub-conv-row-dm-x')
+    const silentBot = findByTestId(container, 'sidebar-remote-bot-silent')
+    const looseBot = findByTestId(container, 'sidebar-remote-bot-loose')
+    expect(dmRow).toBeDefined()
+    expect(dmUnknownRow).toBeDefined()
+    expect(silentBot).toBeDefined()
+    expect(looseBot).toBeDefined()
+
+    const selectConversation = vi.fn(async () => undefined)
+    const openDirectDm = vi.fn(async () => ({ ok: true as const, conversationId: 'dm-silent' }))
+    await act(async () => {
+      useHubConnectionStore.setState({ selectConversation: selectConversation as never, openDirectDm: openDirectDm as never })
+    })
+
+    await clickNode(findByTestId(container, 'hub-conv-row-dm-1')!)
+    expect(selectConversation).toHaveBeenCalledWith('dm-1')
+
+    await clickNode(findByTestId(container, 'sidebar-remote-bot-silent')!)
+    expect(openDirectDm).toHaveBeenCalledWith({
+      targetRoute: route('silent'),
+      targetRouteKey: key('silent')
+    })
   })
 })
