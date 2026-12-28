@@ -2211,7 +2211,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return
     }
 
-    if (/^(node\.|workspace\.|bot\.(updated|batch_))/.test(ev.type) && get().getActiveScopeKey() === scopeKey) {
+    if (/^(node\.|workspace\.|bot\.batch_)/.test(ev.type) && get().getActiveScopeKey() === scopeKey) {
       void get().syncActiveHub()
     }
     if (ev.type === 'bot.revoked') {

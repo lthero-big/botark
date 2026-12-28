@@ -148,8 +148,8 @@ export interface DesktopServerProfilesChangedEvent {
 }
 
 export interface DesktopExecutionNodeConfigInput {
-  /** IPC only. Never serialized to the Hub. */
   readonly catalogBotKeys?: readonly string[]
+  /** IPC only. Never serialized to the Hub. */
   readonly localBindings?: readonly { routeKey: string; localAccountId: string }[]
   readonly localBinding?: { routeKey: string; localAccountId: string }
   readonly hubId: string

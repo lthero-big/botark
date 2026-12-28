@@ -36,7 +36,7 @@ it('registers minimal data, joins A/B by tuple, gates mentions and discovery, an
   vi.stubGlobal('fetch', fetch)
   await syncLocalNode(bridge, auth, hubId, accountId, 'device', [{ botId: 'private-id', displayName: 'Ada',
     providerId: 'gemini-web', connectorState: 'ready', localAccountId: 'private-partition' }], () => true, { publish: true, workspaceId })
-  const cloud = ['A','B'].map(id => ({ ...local, providerId: 'gemini' as const, locality: 'cloud_bot' as const,
+  const cloud = ['A','B'].map(id => ({ ...local, executionCapability: 'cloud_direct' as const, providerId: 'gemini' as const, locality: 'cloud_bot' as const,
     executionNodeId: undefined, route: { ...local.route, accountId: id, providerId: 'gemini' as const },
     routeKey: [hubId, 'gemini', id, local.route.botId].join('::') }))
   const bots = workspaceDirectory([...cloud, local, local, { ...local, tenantId: 'foreign' },

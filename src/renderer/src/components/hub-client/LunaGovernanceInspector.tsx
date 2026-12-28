@@ -14,7 +14,7 @@ import {
   UserCheck,
   Users
 } from 'lucide-react'
-import { resolveHubBotAvailability } from '@shared/hub/botAvailability'
+import { resolveHubBotAvailability, freshNode } from '@shared/hub/botAvailability'
 import type { BotIdentityBadge } from '@shared/richMessage'
 import { BotAvailabilityBadge } from './BotAvailabilityBadge'
 import { formatHeartbeatAge, formatNodePlatformLabel } from '@/components/add-bot/CloudConnectorPanel'
@@ -308,13 +308,13 @@ export function LunaGovernanceInspector({
                               · {formatNodePlatformLabel(node.platform, node.displayName)}
                             </span>
                           </span>
-                          {node.status === 'online' ? (
+                          {wsStatus === 'connected' && freshNode(node) ? (
                             <span className="rounded-full bg-status-online/12 px-2 py-0.5 text-[10.5px] font-medium text-status-online-ink">
                               在线 · 心跳 {formatHeartbeatAge(node.lastHeartbeatAtMs)}
                             </span>
                           ) : (
                             <span className="rounded-full bg-status-error/12 px-2 py-0.5 text-[10.5px] font-medium text-status-error-ink">
-                              离线 · {formatHeartbeatAge(node.lastHeartbeatAtMs)}
+                              {wsStatus === 'connected' ? '离线' : '待确认'} · {formatHeartbeatAge(node.lastHeartbeatAtMs)}
                             </span>
                           )}
                         </div>

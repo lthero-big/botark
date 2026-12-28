@@ -73,7 +73,14 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
     catalog.add(routeKey)
     if (!mode.publish && bot.connectorState !== grant.connectorState) {
       check()
-      await patchLocalBot(auth, routeKey, { connectorState: grant.connectorState })
+      try {
+        await patchLocalBot(auth, routeKey, { connectorState: grant.connectorState })
+      } catch (error) {
+        if (same && current.exposedBotKeys.includes(routeKey) && grant.connectorState !== 'ready' && active()) {
+          await pruneLocalNode(bridge, hubId, accountId, key => key === routeKey)
+        }
+        throw error
+      }
       changed = true
     }
     exposed.delete(routeKey)

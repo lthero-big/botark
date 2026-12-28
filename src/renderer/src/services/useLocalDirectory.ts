@@ -6,6 +6,15 @@ import { localGrant } from './localNodeAccess'
 export function useLocalDirectory() {
   const scope = useHubConnectionStore(s => s.getActiveScopedData())
   const connected = useHubConnectionStore(s => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected')
+  useEffect(() => {
+    const bridge = globalThis.window?.botark?.executionNode
+    if (!connected || !bridge || !scope) return
+    void bridge.getStatus().then(node => {
+      if (node.hubId === scope.hubId && node.accountId === scope.accountId && node.enabled &&
+          node.status === 'online') return bridge.heartbeatNow()
+      return undefined
+    }).catch(() => undefined)
+  }, [scope?.hubId, scope?.accountId, connected])
   const signature = useBotStore(s => JSON.stringify(s.bots.map(b => {
     const g = localGrant(b, s.accounts[b.activeAccountId])
     return [g.botId, g.localAccountId, g.providerId, g.connectorState]
