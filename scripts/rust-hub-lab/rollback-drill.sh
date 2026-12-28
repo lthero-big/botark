@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
-# Non-destructive Synthetic Migration & One-Click Rollback Drill (RHEA-630).
+# Non-destructive Synthetic Migration & One-Click Rollback Drill (RHEA-630 / RHEA-764).
 #
 # Guarantees:
-# 1. NEVER writes to `/srv/botark-hub-lab/**` (live TS lab is strictly untouched).
-# 2. Optionally performs a READ-ONLY HTTP GET health probe against TS (`127.0.0.1:18842/health`)
-#    to confirm live TS remains healthy before & after the drill.
+# 1. NEVER writes to `/srv/botark-hub-lab/**` (retired TS lab directory remains untouched until ops cleanup).
+# 2. Runs purely against Rust Hub backups/data by default (legacy TS 18842 probe is disabled by default).
 # 3. Executes full cycle inside an isolated staging directory:
 #    backup -> migrate/restore -> verify decryption & counts -> simulate target corruption ->
 #    rollback from verified backup -> re-verify SHA-256, 0700/0600, decryption & audit integrity.
 #
 # Usage:
 #   rollback-drill.sh --source-dir <enc-data-dir> [--work-dir <tmp-dir>] [--env-file <env>] \
-#     [--hub-id <hubId>] [--ts-health-url http://127.0.0.1:18842/health] [--skip-ts-probe]
+#     [--hub-id <hubId>]
 set -euo pipefail
 umask 0077
 
@@ -21,7 +20,7 @@ WORK_DIR=""
 ENV_FILE=""
 HUB_ID="${BOTARK_HUB_ID:-}"
 TS_HEALTH_URL="http://127.0.0.1:18842/health"
-SKIP_TS_PROBE="false"
+SKIP_TS_PROBE="true"
 CLEANUP_WORK_DIR="false"
 
 while [[ $# -gt 0 ]]; do
@@ -143,4 +142,4 @@ for fname in event-log.json content-slots.json security-state.json users-state.j
 done
 
 probe_ts_readonly
-echo "[rollback-drill] ALL ROLLBACK DRILL CHECKS PASSED (zero data/audit loss, live TS untouched)"
+echo "[rollback-drill] ALL ROLLBACK DRILL CHECKS PASSED (zero data/audit loss)"
