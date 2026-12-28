@@ -79,6 +79,8 @@ import {
   reorderHubBotGroups,
   revokeLocalBots,
   patchLocalBot,
+  type LocalBotPatch,
+  type LocalBotPatchResult,
   type HubBotGroupRecord,
   type WorkspaceList,
   type WorkspaceAction,
@@ -1471,6 +1473,8 @@ export interface HubConnectionStoreState {
 
   // Real data sync & messaging
   readonly workspaceAction: (action: WorkspaceAction) => Promise<void>
+  /** Patch one of the current account's own desktop Bots. Does not refresh the directory. */
+  readonly patchOwnLocalBot: (routeKey: string, change: LocalBotPatch) => Promise<LocalBotPatchResult>
   readonly changeLocalGrant: (action:
     | { kind: 'publish'; grants: LocalGrant[]; workspaceId?: string }
     | { kind: 'reconcile'; grants: LocalGrant[]; syncMetadata?: boolean }
@@ -5926,6 +5930,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const key = get().getActiveScopeKey()
       await runAuthed(auth => manageWorkspace(auth, action))
       if (key === get().getActiveScopeKey()) await get().syncActiveHub()
+    },
+
+    patchOwnLocalBot: async (routeKey, change) => {
+      const key = get().getActiveScopeKey()
+      const scope = get().getActiveScopedData()
+      return runAuthed((auth, profile, session) => {
+        const owned = scope?.bots.some(b => b.routeKey === routeKey && b.route.accountId === session.accountId &&
+          b.locality === 'desktop_local_node' && b.tenantId === session.tenantId)
+        if (!scope || !owned || get().getActiveScopeKey() !== key || profile.hubId !== scope.hubId ||
+            session.accountId !== scope.accountId) throw new Error('Wrong owner')
+        return patchLocalBot(auth, routeKey, change)
+      })
     },
 
     changeLocalGrant: async action => {

@@ -3,7 +3,9 @@ import { ChevronRight } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { cn } from '@/lib/cn'
+import { getHubBotAppearance, useHubBotAppearanceVersion } from '@/lib/hubBotAppearance'
 import { platformIcon } from '@/lib/platformIcons'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 
 export interface UnifiedBotRowProps {
   readonly id: string
@@ -63,6 +65,9 @@ export function UnifiedBotRow({
   ariaChecked,
   className
 }: UnifiedBotRowProps) {
+  useHubBotAppearanceVersion()
+  const scopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
+  const appearance = getHubBotAppearance(scopeKey, routeKey)
   const iconSrc = showPlatformIcon ? platformIcon(platformId) : undefined
   const isInteractive = Boolean(onClick) && !disabled
   const avatarStatus =
@@ -106,6 +111,9 @@ export function UnifiedBotRow({
       <BotAvatar
         emoji=""
         seed={seed}
+        avatar={appearance?.avatar}
+        avatarShape={appearance?.avatarShape}
+        avatarColor={appearance?.avatarColor}
         platformId={platformId}
         status={avatarStatus}
         size="sm"

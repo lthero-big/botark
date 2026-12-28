@@ -1,7 +1,10 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
+import { clearBotSettingsBaseline } from '@/lib/botSettingsBaseline'
+import { setDirectoryBotAvatars } from '@/lib/hubBotAppearance'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
+import { syncLocalBotSettings } from './botSettingsSync'
 import { localGrant, localRoutes } from './localNodeAccess'
 
 /**
@@ -11,9 +14,9 @@ import { localGrant, localRoutes } from './localNodeAccess'
  * - Cross-device sync switch is persisted per `(hubId, accountId)` and defaults to `false`.
  * - NEVER silently publishes new local bots while disabled.
  * - NEVER performs startup diff-based batch deletion (protects existing 9 synced bots).
- * - When enabled, incrementally publishes newly added bots and syncs displayName/group/connector
- *   changes with `expectedConfigVersion` conflict protection; single-entry tombstones are issued
- *   ONLY when the user explicitly deletes a bot or switches its sub-account.
+ * - When enabled, incrementally publishes newly added bots and syncs names and built-in avatars both
+ *   ways (`botSettingsSync`, RHEA-791 1a); single-entry tombstones are issued ONLY when the user
+ *   explicitly deletes a bot or switches its sub-account. Groups are not synced until 1b.
  */
 export function useLocalDirectory() {
   const scope = useHubConnectionStore(s => s.getActiveScopedData())
@@ -24,6 +27,10 @@ export function useLocalDirectory() {
   )
   const migrateSyncedAccountDefault = useAccountSyncSettingsStore(s => s.migrateSyncedAccountDefault)
   const crossDeviceSyncEnabled = syncPref.crossDeviceSyncEnabled
+
+  useLayoutEffect(() => {
+    if (scope) setDirectoryBotAvatars(`${scope.hubId}::${scope.accountId}`, scope.bots)
+  }, [scope?.hubId, scope?.accountId, scope?.bots])
 
   // Seamless upgrade (`RHEA-788`): accounts with existing synced desktop local bots automatically
   // upgrade `crossDeviceSyncEnabled` to `true` once (unless explicitly opted out), while keeping
@@ -54,7 +61,8 @@ export function useLocalDirectory() {
 
   const signature = useBotStore(s => JSON.stringify(s.bots.map(b => {
     const g = localGrant(b, s.accounts[b.activeAccountId])
-    return [g.botId, g.localAccountId, g.providerId, g.displayName, g.groupId ?? '', g.selectedAgentId ?? '', g.connectorState]
+    return [g.botId, g.localAccountId, g.providerId, g.displayName, g.groupId ?? '', g.selectedAgentId ?? '', g.connectorState,
+      b.avatarShape ?? '', b.avatarColor ?? '', b.avatarLocked ?? false]
   })))
 
   // A new account has no policy, so also accept a finished sync. Before either, `scope.bots` is only
@@ -73,6 +81,8 @@ export function useLocalDirectory() {
 
       if (crossDeviceSyncEnabled) {
         const computed = await localRoutes(scope.hubId, scope.accountId, session.deviceId, grants)
+        // Switched off meanwhile: the effect has already scheduled a pass for the new setting.
+        if (!useAccountSyncSettingsStore.getState().getPreference(scope.hubId, scope.accountId).crossDeviceSyncEnabled) return
         const currentMap = new Map(computed.routes.map(r => [r.grant.botId, r.routeKey]))
         const prev = trackedRoutesRef.current
         if (prev && prev.scopeKey === scopeKey) {
@@ -97,22 +107,20 @@ export function useLocalDirectory() {
             .filter(b => b.locality === 'desktop_local_node' && b.route.accountId === scope.accountId)
             .map(b => b.routeKey)
         )
-        const unpublished = computed.routes
-          .filter(r => !existingKeys.has(r.routeKey))
-          .map(r => r.grant)
+        const unpublished = computed.routes.filter(r => !existingKeys.has(r.routeKey))
         if (unpublished.length > 0) {
-          await hub.changeLocalGrant({ kind: 'publish', grants: unpublished }).catch(() => undefined)
+          // The Hub entry starts over, so an earlier agreed value no longer says anything about it.
+          clearBotSettingsBaseline(scopeKey, unpublished.map(r => r.routeKey))
+          await hub.changeLocalGrant({ kind: 'publish', grants: unpublished.map(r => r.grant) }).catch(() => undefined)
           return
         }
       }
 
-      await hub.changeLocalGrant({
-        kind: 'reconcile',
-        grants,
-        syncMetadata: crossDeviceSyncEnabled
-      }).catch(() => {
+      // Connector state only: names and avatars go through the three-way comparison below.
+      await hub.changeLocalGrant({ kind: 'reconcile', grants, syncMetadata: false }).catch(() => {
         // A concurrent grant or failed node heartbeat is retried on the next snapshot.
       })
+      if (crossDeviceSyncEnabled) await syncLocalBotSettings(session.deviceId)
     }
     const timer = setTimeout(() => void reconcile(), 250)
     const retry = setInterval(() => void reconcile(), 30_000)

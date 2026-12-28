@@ -139,7 +139,7 @@ describe('bot name locking', () => {
     ...(selectedAgentId ? { selectedAgentId } : {})
   })
 
-  function stubRosters(rosters: Record<string, Array<{ id: string; name: string; isGroup?: boolean }>>) {
+  function stubRosters(rosters: Record<string, Array<{ id: string; name: string; isGroup?: boolean; avatarShape?: string; avatarColor?: string }>>) {
     vi.stubGlobal('window', {
       electron: {
         cue: {
@@ -223,6 +223,49 @@ describe('bot name locking', () => {
     expect(names['bot-grok-placeholder']).toBe('My Grok Placeholder')
     expect(names['bot-ds']).toBe('My DS Placeholder')
     expect(names['bot-ds-exact']).toBe('My DS')
+  })
+
+  it.each(['grok', 'ds-bot'] as const)('keeps a %s avatar chosen before the marker existed and settles the rest', async (platformId) => {
+    const acc = { ...connected(platformId, 'acc-roster'), handle: 'work' }
+    const make = (id: string, agentId: string, patch: Partial<Bot>) =>
+      ({ ...makePlatformBot(id, platformId, acc.id, id, agentId), ...patch })
+    useBotStore.setState({
+      accounts: { [acc.id]: acc },
+      bots: [
+        make('chosen', 'agent-1', { avatarShape: 'egg', avatarColor: 'blue' }),
+        make('platform', 'agent-2', { avatarShape: 'sparkle', avatarColor: 'violet' }),
+        make('unset', 'agent-3', {})
+      ]
+    })
+    const refresh = async (avatarShape: string) => {
+      vi.restoreAllMocks()
+      stubRosters({ [acc.id]: ['agent-1', 'agent-2', 'agent-3', 'agent-new']
+        .map((id) => ({ id, name: id, avatarShape, avatarColor: 'violet' })) })
+      if (platformId === 'grok') await store().syncGrokAccountBots(acc.id)
+      else await store().syncDsBotAccountBots(acc.id)
+      return Object.fromEntries(store().bots.map((b) => [b.selectedAgentId, [b.avatarShape, b.avatarColor, b.avatarLocked]]))
+    }
+    const chosen = ['egg', 'blue', true]
+    // The second refresh: later platform changes reach only the Bots the user did not customize.
+    for (const shape of ['sparkle', 'star']) {
+      const platform = [shape, 'violet', false]
+      expect(await refresh(shape)).toEqual({
+        'agent-1': chosen, 'agent-2': platform, 'agent-3': platform, 'agent-new': platform
+      })
+    }
+  })
+
+  it('keeps a user-locked "Grok Bot" name when the Bot switches agent', () => {
+    const acc = connected('grok', 'acc-grok')
+    stubRosters({ [acc.id]: [{ id: 'grok-1', name: 'Editor' }, { id: 'grok-2', name: 'Writer' }] })
+    for (const [lock, expected] of [[true, 'Grok Bot'], [false, 'Writer']] as const) {
+      useBotStore.setState({
+        accounts: { [acc.id]: acc }, bots: [makePlatformBot('bot-grok', 'grok', acc.id, 'Grok', 'grok-1')]
+      })
+      store().renameBot('bot-grok', 'Grok Bot', { lock })
+      store().setSelectedAgent('bot-grok', 'grok-2')
+      expect(store().bots[0]).toMatchObject({ name: expected, nameLocked: lock, selectedAgentId: 'grok-2' })
+    }
   })
 
   it('keeps programmatic renames unlocked so roster sync still upgrades generic names', async () => {
