@@ -205,8 +205,87 @@ describe('Gemini Web session probing', () => {
 
   it('classifies HTTP 429 as rate-limited without exhausting authuser candidates', async () => {
     fetchRpc.mockResolvedValueOnce(new Response('Slow down', { status: 429 }))
-    await expect(probeGeminiWebSession('acct')).resolves.toMatchObject({ signedIn: false, reason: 'rate-limited' })
+    await expect(probeGeminiWebSession('acct')).resolves.toMatchObject({
+      signedIn: false,
+      reason: 'rate-limited',
+      gatewayState: 'error',
+      connectorState: 'error',
+      diagnosticCode: 'RATE_LIMITED',
+      httpStatus: 429
+    })
     expect(fetchRpc).toHaveBeenCalledOnce()
+  })
+
+  it('RHEA-789: exposes redacted diagnosticCode, gatewayState, and connectorState across ready/awaiting_auth/auth_expired/error states and short-circuits CookieMismatch', async () => {
+    // 1. ready
+    fetchRpc.mockResolvedValueOnce(withUrl(htmlResponse(APP_HTML), `${GEMINI_WEB_ORIGIN}/app`))
+    await expect(probeGeminiWebSession('acct')).resolves.toMatchObject({
+      signedIn: true,
+      gatewayState: 'ready',
+      connectorState: 'ready',
+      diagnosticCode: 'OK',
+      httpStatus: 200
+    })
+
+    // 2. no-cookies -> awaiting_auth + login_required (NOT auth_expired)
+    getCookies.mockResolvedValue([{ name: 'NID', value: 'anon' }])
+    const noCookies = await probeGeminiWebSession('acct')
+    expect(noCookies).toMatchObject({
+      signedIn: false,
+      reason: 'no-cookies',
+      gatewayState: 'awaiting_auth',
+      connectorState: 'login_required',
+      diagnosticCode: 'NO_SIGNING_COOKIES'
+    })
+    getCookies.mockResolvedValue([
+      { name: 'SAPISID', value: 'fixture-sapisid' },
+      { name: '__Secure-1PSID', value: 'fixture-1psid' }
+    ])
+
+    // 3. CookieMismatch -> short-circuits on first candidate with auth_expired
+    fetchRpc.mockReset()
+    fetchRpc.mockResolvedValueOnce(new Response(null, {
+      status: 302,
+      headers: { location: 'https://accounts.google.com/CookieMismatch' }
+    }))
+    const mismatch = await probeGeminiWebSession('acct')
+    expect(mismatch).toMatchObject({
+      signedIn: false,
+      reason: 'unauthorized',
+      gatewayState: 'awaiting_auth',
+      connectorState: 'auth_expired',
+      diagnosticCode: 'COOKIE_MISMATCH',
+      redirectKind: 'cookie-mismatch',
+      httpStatus: 401
+    })
+    expect(fetchRpc).toHaveBeenCalledOnce()
+
+    // 4. Timeout -> error + TIMEOUT
+    fetchRpc.mockReset()
+    const timeoutErr = new DOMException('timed out', 'TimeoutError')
+    fetchRpc.mockRejectedValueOnce(timeoutErr)
+    const timedOut = await probeGeminiWebSession('acct')
+    expect(timedOut).toMatchObject({
+      signedIn: false,
+      reason: 'network',
+      gatewayState: 'error',
+      connectorState: 'error',
+      diagnosticCode: 'TIMEOUT'
+    })
+
+    // 5. Proxy failure -> error + PROXY_ERROR (zero cookie values leaked)
+    fetchRpc.mockReset()
+    fetchRpc.mockRejectedValueOnce(new Error('net::ERR_PROXY_CONNECTION_FAILED'))
+    const proxyFail = await probeGeminiWebSession('acct')
+    expect(proxyFail).toMatchObject({
+      signedIn: false,
+      reason: 'network',
+      gatewayState: 'error',
+      connectorState: 'error',
+      diagnosticCode: 'PROXY_ERROR'
+    })
+    expect(JSON.stringify(proxyFail)).not.toContain('fixture-sapisid')
+    expect(JSON.stringify(proxyFail)).not.toContain('fixture-1psid')
   })
 })
 

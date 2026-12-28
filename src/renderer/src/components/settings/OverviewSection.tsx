@@ -1,75 +1,147 @@
+import type { ReactNode } from 'react'
 import { Cable, Plus, RefreshCw } from 'lucide-react'
-import type { PlatformId } from '@adapters/types'
 import { ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
+import { isPureWebBrowser } from '@/lib/bridge'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { formatListTime } from '@/lib/format'
 import { useT } from '@/lib/i18n'
 import { platformIcon } from '@/lib/platformIcons'
+import { countHubGroups } from '@/lib/workspaceOverview'
 import { NEW_ROOM_ID } from '@/rooms/roomExport'
 import { useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
-import type { BotAccount } from '@/types'
-import { isOnlineStatus, PLATFORM_LABELS } from './PlatformAccountsSection'
+import { PLATFORM_LABELS } from './PlatformAccountsSection'
 import { PLATFORM_SETTINGS_ENTRIES } from './settingsTabs'
+import { useWorkspaceOverview } from './useWorkspaceOverview'
 
 interface OverviewSectionProps {
   active: boolean
-  accountsByPlatform: ReadonlyMap<PlatformId, BotAccount[]>
   poolCount: number
   busy: boolean
   onReconnectOffline: () => void
 }
 
-export function OverviewSection({
-  active, accountsByPlatform, poolCount, busy, onReconnectOffline
-}: OverviewSectionProps) {
+const PLACEHOLDER = '—'
+/** Routine refreshes take a moment every minute or so; only mention data older than that. */
+const SYNC_NOTE_AFTER_MS = 120_000
+
+function KpiCard({ label, note, testId, children }: {
+  label: string
+  note?: string
+  testId: string
+  children: ReactNode
+}) {
+  return (
+    <div className="rounded-2xl border border-line bg-surface px-4 py-3 shadow-hairline" data-testid={testId}>
+      <p className="text-[11.5px] text-ink-muted">{label}</p>
+      {children}
+      {note && <p className="mt-0.5 text-[11px] text-ink-muted">{note}</p>}
+    </div>
+  )
+}
+
+export function OverviewSection(props: OverviewSectionProps) {
+  return props.active ? <OverviewContent {...props} /> : null
+}
+
+function OverviewContent({ poolCount, busy, onReconnectOffline }: OverviewSectionProps) {
+  useDesktopLocale()
   const tr = useT()
-  const bots = useBotStore((s) => s.bots)
+  const isWeb = isPureWebBrowser()
   const accounts = useBotStore((s) => s.accounts)
-  const roomCount = useRooms((s) => active ? s.rooms.length : 0)
+  const roomCount = useRooms((s) => s.rooms.length)
   const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
   const selectBot = useBotStore((s) => s.selectBot)
+  const {
+    source, known, usesHub, counts, hubScope, hasHubSession, lastSyncedAtMs, routesFailed, retryRoutes
+  } = useWorkspaceOverview()
+  const hubGroupCount = usesHub ? countHubGroups(hubScope?.previews ?? []) : 0
+  const showHubGroups = isWeb || source !== 'local'
 
-  if (!active) return null
-
-  const allAccounts = Object.values(accounts)
-  const onlineAccountsCount = allAccounts.filter((account) => isOnlineStatus(account.status)).length
+  const unmatched = source === 'loading' && routesFailed
+  const sourceNote =
+    source === 'stale' && lastSyncedAtMs !== null
+      ? desktopCopy('服务器未连接，显示 {0} 的数据', 'Server disconnected. Showing data from {0}', [
+          formatListTime(lastSyncedAtMs)
+        ])
+      : source === 'syncing' && lastSyncedAtMs !== null && Date.now() - lastSyncedAtMs > SYNC_NOTE_AFTER_MS
+        ? desktopCopy('正在同步，显示 {0} 的数据', 'Syncing. Showing data from {0}', [formatListTime(lastSyncedAtMs)])
+        : unmatched
+          ? desktopCopy(
+              '没能核对此电脑与服务器上的 Bot，暂不显示数量',
+              'Couldn’t match the bots on this computer with the server, so counts are hidden'
+            )
+          : source === 'signed-out'
+            ? desktopCopy('连接服务器后显示你的 Bot', 'Connect to a server to see your bots')
+            : source === 'local' && hasHubSession
+              ? desktopCopy('服务器未连接，仅统计此电脑', 'Server disconnected. Counting this computer only')
+              : undefined
 
   return (
-    <div className="flex flex-col gap-4 animate-veil-in">
+    <div className="flex flex-col gap-4 animate-veil-in" data-testid="settings-overview" data-overview-source={source}>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-[17px] font-semibold tracking-tight text-ink">{tr('Overview')}</h2>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={busy || allAccounts.length === 0}
-            onClick={onReconnectOffline}
-          >
-            <RefreshCw className="size-3.5" /> {tr('Reconnect offline accounts')}
-          </Button>
+        <div className="min-w-0">
+          <h2 className="text-[17px] font-semibold tracking-tight text-ink">{tr('Overview')}</h2>
+          {sourceNote && (
+            <p className="mt-0.5 text-[12px] text-ink-muted" data-testid="overview-source-note">{sourceNote}</p>
+          )}
+          {unmatched && (
+            <Button size="sm" variant="secondary" className="mt-1.5" data-testid="overview-retry" onClick={retryRoutes}>
+              {tr('Retry')}
+            </Button>
+          )}
         </div>
+        {!isWeb && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || Object.keys(accounts).length === 0}
+              onClick={onReconnectOffline}
+            >
+              <RefreshCw className="size-3.5" /> {tr('Reconnect offline accounts')}
+            </Button>
+          </div>
+        )}
       </div>
 
       {/* Clean Minimalist KPI Strip */}
-      <div className="grid grid-cols-4 gap-3">
-        <div className="rounded-2xl border border-line bg-surface px-4 py-3 shadow-hairline">
-          <p className="text-[11.5px] text-ink-muted">{tr('Total bots')}</p>
-          <p className="mt-1 text-[22px] font-semibold tabular-nums text-ink">{bots.length}</p>
-        </div>
-        <div className="rounded-2xl border border-line bg-surface px-4 py-3 shadow-hairline">
-          <p className="text-[11.5px] text-ink-muted">{tr('Online accounts')}</p>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <KpiCard
+          label={tr('Total bots')}
+          testId="overview-total-bots"
+          note={!isWeb && usesHub && counts.localOnly > 0
+            ? desktopCopy('其中 {0} 个仅在此电脑', '{0} only on this computer', [counts.localOnly])
+            : undefined}
+        >
+          <p className="mt-1 text-[22px] font-semibold tabular-nums text-ink">{known ? counts.total : PLACEHOLDER}</p>
+        </KpiCard>
+        <KpiCard label={desktopCopy('已连接 Bot', 'Connected bots')} testId="overview-connected-bots">
           <p className="mt-1 text-[22px] font-semibold tabular-nums text-status-online-ink">
-            {onlineAccountsCount} <span className="text-[13px] font-normal text-ink-muted">/ {allAccounts.length}</span>
+            {known ? (
+              <>{counts.connected} <span className="text-[13px] font-normal text-ink-muted">/ {counts.total}</span></>
+            ) : PLACEHOLDER}
           </p>
-        </div>
-        <div className="rounded-2xl border border-line bg-surface px-4 py-3 shadow-hairline">
-          <p className="text-[11.5px] text-ink-muted">{tr('Collaboration rooms')}</p>
-          <p className="mt-1 text-[22px] font-semibold tabular-nums text-ink">{roomCount}</p>
-        </div>
-        <div className="rounded-2xl border border-line bg-surface px-4 py-3 shadow-hairline">
-          <p className="text-[11.5px] text-ink-muted">{tr('Encrypted proxy pool')}</p>
-          <p className="mt-1 text-[22px] font-semibold tabular-nums text-ink">{poolCount}</p>
-        </div>
+        </KpiCard>
+        <KpiCard
+          label={showHubGroups ? desktopCopy('Hub 群聊', 'Hub group chats') : tr('Collaboration rooms')}
+          testId="overview-groups"
+          note={!isWeb && showHubGroups
+            ? desktopCopy('此电脑房间 {0}', '{0} rooms on this computer', [roomCount])
+            : undefined}
+        >
+          <p className="mt-1 text-[22px] font-semibold tabular-nums text-ink">
+            {!known ? PLACEHOLDER : showHubGroups ? hubGroupCount : roomCount}
+          </p>
+        </KpiCard>
+        <KpiCard label={tr('Encrypted proxy pool')} testId="overview-proxy-pool">
+          {isWeb ? (
+            <p className="mt-2 text-[12.5px] text-ink-secondary">{desktopCopy('仅桌面端可见', 'Visible on desktop only')}</p>
+          ) : (
+            <p className="mt-1 text-[22px] font-semibold tabular-nums text-ink">{poolCount}</p>
+          )}
+        </KpiCard>
       </div>
 
       {/* Bot connections entry */}
@@ -97,8 +169,7 @@ export function OverviewSection({
       {/* Platform Breakdown Cards */}
       <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-3">
         {PLATFORM_SETTINGS_ENTRIES.map((platform) => {
-          const platformAccounts = accountsByPlatform.get(platform.id) ?? []
-          const onlineCount = platformAccounts.filter((account) => isOnlineStatus(account.status)).length
+          const platformCount = counts.byPlatform.get(platform.id) ?? { connected: 0, total: 0 }
           return (
             <button
               key={platform.id}
@@ -124,35 +195,43 @@ export function OverviewSection({
                 </div>
               </div>
               <span className="shrink-0 rounded-full bg-sunken px-2 py-0.5 font-mono text-[11px] font-medium text-ink-secondary tabular-nums">
-                {onlineCount}/{platformAccounts.length}
+                {known ? `${platformCount.connected}/${platformCount.total}` : PLACEHOLDER}
               </span>
             </button>
           )
         })}
       </div>
 
+      {isWeb && (
+        <p className="text-[12px] text-ink-muted" data-testid="overview-accounts-note">
+          {desktopCopy('本机平台账号由桌面端管理', 'Platform accounts on your computer are managed in the desktop app')}
+        </p>
+      )}
+
       {/* Compact 1-Line Multi-Agent Collaboration Card */}
-      <div className="flex items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-4 py-2.5 shadow-hairline">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-accent-50 text-accent-600">
-            <ArkRelayOrbSvg active className="size-4" />
-          </span>
-          <span className="truncate text-[13.5px] font-medium text-ink">
-            {tr('Multi-agent collaboration')}{roomCount > 0 ? ` · ${tr('{count} rooms', { count: roomCount })}` : ''}
-          </span>
+      {!isWeb && (
+        <div className="flex items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-4 py-2.5 shadow-hairline">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-accent-50 text-accent-600">
+              <ArkRelayOrbSvg active className="size-4" />
+            </span>
+            <span className="truncate text-[13.5px] font-medium text-ink">
+              {tr('Multi-agent collaboration')}{roomCount > 0 ? ` · ${tr('{count} rooms', { count: roomCount })}` : ''}
+            </span>
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              setSettingsOpen(false)
+              selectBot(NEW_ROOM_ID)
+            }}
+          >
+            <Plus className="size-3.5" />
+            {tr('Create collaboration room')}
+          </Button>
         </div>
-        <Button
-          size="sm"
-          variant="secondary"
-          onClick={() => {
-            setSettingsOpen(false)
-            selectBot(NEW_ROOM_ID)
-          }}
-        >
-          <Plus className="size-3.5" />
-          {tr('Create collaboration room')}
-        </Button>
-      </div>
+      )}
     </div>
   )
 }

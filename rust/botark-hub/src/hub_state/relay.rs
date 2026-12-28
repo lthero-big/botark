@@ -1584,10 +1584,10 @@ impl HubEngine {
                     &bot.provider_id,
                     Some(&bot.locality),
                 )?;
-                if job_purpose == RelayJobPurpose::AutoFriendCollab && !bot.accepts_delegation {
+                if !bot.accepts_delegation {
                     return Err(HubError::new(
                         "COLLAB_PERMISSION_REVOKED",
-                        "Target bot does not accept autonomous background collaboration",
+                        "Target bot does not accept group/autonomous collaboration (acceptsDelegation=false)",
                         StatusCode::FORBIDDEN,
                     ));
                 }
@@ -1962,7 +1962,7 @@ impl HubEngine {
                 if !crate::availability::supports_local_auto_collab_relay(&bot.provider_id) {
                     return Err("COLLAB_PERMISSION_REVOKED");
                 }
-                if job.job_purpose == RelayJobPurpose::AutoFriendCollab && !bot.accepts_delegation {
+                if !bot.accepts_delegation {
                     return Err("COLLAB_PERMISSION_REVOKED");
                 }
             }

@@ -15,8 +15,20 @@ export interface LocalGrant {
   connectorState: NonNullable<HubBotDirectoryItem['connectorState']>
 }
 
+export function resolveConnectorStateFromLocalAccount(
+  account?: BotAccount
+): NonNullable<HubBotDirectoryItem['connectorState']> {
+  if (!account) return 'unknown'
+  const state = resolveLocalAccountStatus(account)
+  if (state.isReady) return 'ready'
+  if (state.authExpired) return 'auth_expired'
+  if (state.gatewayState === 'error') return 'error'
+  if (state.gatewayState === 'awaiting_auth') return 'login_required'
+  return 'unknown'
+}
+
 export function localGrant(bot: Bot, account?: BotAccount): LocalGrant {
-  const state = account && account.platformId === bot.platformId ? resolveLocalAccountStatus(account) : undefined
+  const matchedAccount = account && account.platformId === bot.platformId ? account : undefined
   return {
     localAccountId: bot.activeAccountId,
     botId: bot.id,
@@ -24,8 +36,7 @@ export function localGrant(bot: Bot, account?: BotAccount): LocalGrant {
     providerId: bot.platformId,
     ...(bot.selectedAgentId ? { selectedAgentId: bot.selectedAgentId } : {}),
     ...(bot.groupId ? { groupId: bot.groupId } : {}),
-    connectorState: state?.isReady ? 'ready' : state?.authExpired ? 'auth_expired' :
-      state?.gatewayState === 'error' ? 'error' : state?.gatewayState === 'awaiting_auth' ? 'login_required' : 'unknown'
+    connectorState: resolveConnectorStateFromLocalAccount(matchedAccount)
   }
 }
 
@@ -135,12 +146,13 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
     const allowAutoCollab =
       supportsLocalAutoCollabRelay(grant.providerId) &&
       grant.connectorState === 'ready' &&
-      bot.executionCapability === 'remote_isolated_relay'
+      bot.executionCapability === 'remote_isolated_relay' &&
+      bot.acceptsDelegation !== false
     const allowDirectDm =
       supportsLocalDirectDmRelay(grant.providerId) &&
       grant.connectorState === 'ready' &&
       (bot.directDmCapability === 'remote_isolated_relay' ||
-        (grant.providerId === 'gemini-web' && bot.executionCapability === 'remote_isolated_relay'))
+        (supportsLocalAutoCollabRelay(grant.providerId) && bot.executionCapability === 'remote_isolated_relay'))
     if (allowAutoCollab) exposed.add(routeKey)
     if (allowDirectDm) directDm.add(routeKey)
     if (allowAutoCollab || allowDirectDm) {

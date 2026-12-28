@@ -1,4 +1,4 @@
-import { directoryNode, freshNode, localDirectDmRelayReady, localRelayReady, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
+import { directoryNode, freshNode, localDirectDmRelayReady, localRelayReady, supportsLocalAutoCollabRelay, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
 import type { HubBotDirectoryItem, HubAccountCollaborationPolicy, HubExecutionNodeStatus } from '@shared/hub/types'
 import { formatBotRouteKey } from '@shared/hub/types'
 
@@ -39,10 +39,10 @@ export function directDmReady(bot: HubBotDirectoryItem, nodes: readonly HubExecu
   return localDirectDmRelayReady(bot, nodes)
 }
 
-/** Conservative capability check for group chat relay & autonomous friend collaboration (`gemini-web` only for local). */
+/** Conservative capability check for group chat relay & autonomous friend collaboration (`gemini-web`, `grok`, `meta-muse` with explicit `acceptsDelegation` + `exposedBotKeys`). */
 export function relayReady(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], connected: boolean) {
   const cap = bot.availability?.closedPlatformCollabCapability
-  if (!connected || !bot.enabled || lacksIsolation(bot) || cap?.uiBadgeMode === 'manual_bridge_or_deeplink') return false
+  if (!connected || !bot.enabled || bot.acceptsDelegation === false || lacksIsolation(bot) || cap?.uiBadgeMode === 'manual_bridge_or_deeplink') return false
   if (bot.locality === 'cloud_bot') return (!bot.executionCapability || ['cloud_direct','private_gateway'].includes(bot.executionCapability)) &&
     bot.onlineStatus === 'online' && bot.availability?.isAvailable !== false
   return localRelayReady(bot, nodes)
@@ -59,7 +59,7 @@ export function directoryStatus(bot: HubBotDirectoryItem, nodes: readonly HubExe
   const health = !connected || !node ? '节点待确认' : freshNode(node) ? '节点在线 · 心跳正常' :
     node.status === 'online' ? '心跳超时' : '节点离线'
   const login = { ready: '已登录就绪', login_required: '请在桌面登录', auth_expired: '登录过期', error: '连接异常', unknown: '登录未知' }
-  const manualCollab = local ? bot.providerId !== 'gemini-web' || bot.executionCapability !== 'remote_isolated_relay' : lacksIsolation(bot)
+  const manualCollab = local ? !supportsLocalAutoCollabRelay(bot.providerId) || bot.executionCapability !== 'remote_isolated_relay' : lacksIsolation(bot)
   const manualDirect = local ? !supportsLocalDirectDmRelay(bot.providerId) || (bot.directDmCapability !== 'remote_isolated_relay' && bot.executionCapability !== 'remote_isolated_relay') : false
   const shared = bot.visibilityScope === 'shared_workspace' || (bot.locality === 'cloud_bot' &&
     bot.visibilityScope !== 'owner_only' && bot.collaborationMode === 'shared_workspace' && !!bot.workspaceId)
