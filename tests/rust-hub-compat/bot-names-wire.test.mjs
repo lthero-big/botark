@@ -14,12 +14,6 @@ import '../../src/renderer/src/components/chat/_stage4aTestDom'
 
 vi.mock('../../src/renderer/src/components/ui/GrokBotMark', async (load) => ({ ...(await load()), GrokBotMark: () => null }))
 
-/**
- * Turn on once the Hub protects names (PR #103). The first test fails while this disagrees with the
- * Hub under test, so the protected cases cannot stay skipped unnoticed.
- */
-const HUB_PROTECTS_NAMES = false
-
 const CAPABILITY = 'bot-user-fields-v1'
 const hubId = 'hub-names-ci'
 const localId = 'local-a'
@@ -145,7 +139,9 @@ beforeAll(async () => {
       configure: async (config) => (status = { ...status, ...config, status: 'online', relayActive: true }),
     },
   }
-  await mac.hub().syncActiveHub()
+  // A new account has no collaboration policy yet, and the client hides the whole directory without one.
+  expect(await mac.hub().switchCollaborationMode('isolated_account')).toMatchObject({ ok: true })
+  expect(mac.hub().getActiveScopedData()).toMatchObject({ lastSyncedAtMs: expect.any(Number), policy: { accountId } })
   const { bots, accounts } = mac.useBotStore.getState()
   await mac.hub().changeLocalGrant({ kind: 'publish', grants: bots.map((b) => mac.localGrant(b, accounts[b.activeAccountId])) })
   delete window.botark
@@ -166,8 +162,8 @@ afterAll(async () => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-it('HUB_PROTECTS_NAMES matches the Hub under test', () => {
-  expect(capabilities.includes(CAPABILITY), `set HUB_PROTECTS_NAMES to ${!HUB_PROTECTS_NAMES}`).toBe(HUB_PROTECTS_NAMES)
+it('the Hub declares that it protects names', () => {
+  expect(capabilities).toContain(CAPABILITY)
 })
 
 it('never sends the default avatar, and carries a chosen one both ways', async () => {
@@ -183,15 +179,7 @@ it('never sends the default avatar, and carries a chosen one both ways', async (
   expect((await web.directory()).avatar).toMatchObject({ value: 'cloud', color: 'blue' })
 })
 
-it.skipIf(HUB_PROTECTS_NAMES)('older Hub: the Mac still syncs its name and the web cannot rename', async () => {
-  mac.useBotStore.getState().renameBot(localId, 'From Mac')
-  await mac.pass()
-  expect((await web.directory()).displayName).toBe('From Mac')
-  expect(await webSave({ name: 'From web' })).toEqual({ status: 'error', reason: 'unsupported' })
-  expect((await web.directory()).displayName).toBe('From Mac')
-})
-
-it.runIf(HUB_PROTECTS_NAMES)('a web rename reaches the Mac and is not written back', async () => {
+it('a web rename reaches the Mac and is not written back', async () => {
   expect(await webSave({ name: 'From web' })).toMatchObject({ status: 'saved' })
   await mac.pass()
   expect(mac.local().name).toBe('From web')
@@ -199,7 +187,7 @@ it.runIf(HUB_PROTECTS_NAMES)('a web rename reaches the Mac and is not written ba
   expect((await web.directory()).displayName).toBe('From web')
 })
 
-it.runIf(HUB_PROTECTS_NAMES)('a Mac rename is confirmed as protected and reaches the web', async () => {
+it('a Mac rename is confirmed as protected and reaches the web', async () => {
   mac.useBotStore.getState().renameBot(localId, 'From Mac')
   await mac.pass()
   expect((await web.directory()).displayName).toBe('From Mac')
@@ -207,7 +195,7 @@ it.runIf(HUB_PROTECTS_NAMES)('a Mac rename is confirmed as protected and reaches
   expect((await web.directory()).displayName).toBe('From Mac')
 })
 
-it.runIf(HUB_PROTECTS_NAMES)('an older Mac cannot overwrite a web rename, and stops pushing', async () => {
+it('an older Mac cannot overwrite a web rename, and stops pushing', async () => {
   expect(await webSave({ name: 'Web wins' })).toMatchObject({ status: 'saved' })
   await oldMac.push('Stale')
   const { configVersion } = await web.directory()
@@ -220,7 +208,7 @@ it.runIf(HUB_PROTECTS_NAMES)('an older Mac cannot overwrite a web rename, and st
   expect(mac.local().name).toBe('Web wins')
 })
 
-it.runIf(HUB_PROTECTS_NAMES)('renames on both sides wait for the user', async () => {
+it('renames on both sides wait for the user', async () => {
   await mac.pass()
   mac.useBotStore.getState().renameBot(localId, 'Mine')
   expect(await webSave({ name: 'Theirs' })).toMatchObject({ status: 'saved' })
