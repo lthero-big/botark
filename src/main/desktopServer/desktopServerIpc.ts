@@ -455,8 +455,8 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     }
     if (catalog.some((key) => !parseRouteParts(key))) throw new Error('Invalid catalog scope')
 
-    // Orthogonal capability policy table (`RHEA-768 P1-2 / P1-4`):
-    // - `exposedBotKeys` (auto-collab/group relay): strictly `gemini-web`
+    // Orthogonal capability policy table (`RHEA-768 P1-2 / P1-4`, `RHEA-789`):
+    // - `exposedBotKeys` (auto-collab/group relay): strictly verified isolated-session providers (`gemini-web`, `grok`, `meta-muse`) with explicit per-bot authorization
     // - `directDmBotKeys` (human direct DM relay): strictly `gemini-web`, `grok`, `meta-muse`
     // - `dot` (Calpico) and all other local providers stay strictly `catalog_only_manual_bridge`
     const allRelayKeys = Array.from(new Set([...exposedKeys, ...directDmKeys]))

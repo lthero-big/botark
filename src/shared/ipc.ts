@@ -2324,6 +2324,10 @@ export interface GeminiWebImportCredentialsRequest {
   rawInput: string
 }
 
+export type GeminiWebProbeReason = 'no-cookies' | 'unauthorized' | 'network' | 'rate-limited'
+export type GeminiWebDiagnosticGatewayState = 'ready' | 'awaiting_auth' | 'error'
+export type GeminiWebDiagnosticConnectorState = 'ready' | 'login_required' | 'auth_expired' | 'error'
+
 export interface GeminiWebAuthStatus {
   accountId: string
   signedIn: boolean
@@ -2334,6 +2338,14 @@ export interface GeminiWebAuthStatus {
   gemName?: string
   sessionCookieNames: string[]
   error?: string
+  /** Redacted probe reason category (`RHEA-789`); never contains cookies/tokens/URLs. */
+  probeReason?: GeminiWebProbeReason
+  /** Redacted machine-readable diagnostic code (`OK`, `NO_SIGNING_COOKIES`, `COOKIE_MISMATCH`, `SIGN_IN_REDIRECT`, `SESSION_EXPIRED`, `CAPTCHA_BLOCKED`, `RATE_LIMITED`, `PROXY_ERROR`, `TIMEOUT`, `NETWORK`, etc.). */
+  diagnosticCode?: string
+  gatewayState?: GeminiWebDiagnosticGatewayState
+  connectorState?: GeminiWebDiagnosticConnectorState
+  httpStatus?: number
+  redirectKind?: string
 }
 
 export interface GeminiWebSendAttachment {

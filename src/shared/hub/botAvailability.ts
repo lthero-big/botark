@@ -585,7 +585,7 @@ export function resolveHubBotAvailability(input: {
 }
 
 export const VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS = ['gemini-web', 'grok', 'meta-muse'] as const
-export const VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS = ['gemini-web'] as const
+export const VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS = ['gemini-web', 'grok', 'meta-muse'] as const
 
 export function supportsLocalDirectDmRelay(providerId: string): boolean {
   return (VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS as readonly string[]).includes(providerId)
@@ -618,7 +618,8 @@ export function localDirectDmRelayReady(bot: HubBotDirectoryItem, nodes: readonl
 
 export function localRelayReady(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], now = Date.now()) {
   const node = directoryNode(bot, nodes)
-  return bot.enabled && supportsLocalAutoCollabRelay(bot.providerId) && bot.executionCapability === 'remote_isolated_relay' &&
+  return bot.enabled && bot.acceptsDelegation !== false && supportsLocalAutoCollabRelay(bot.providerId) &&
+    bot.executionCapability === 'remote_isolated_relay' &&
     bot.connectorState === 'ready' && bot.availability?.isAvailable === true &&
     freshNode(node, now) && !!node?.exposedBotKeys.includes(bot.routeKey)
 }

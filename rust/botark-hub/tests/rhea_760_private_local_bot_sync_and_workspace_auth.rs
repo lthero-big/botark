@@ -373,9 +373,22 @@ async fn test_same_account_private_sync_4layer_capabilities_batch_and_fail_close
         "connectorState": "login_required",
         "capabilities": ["reasoning"]
     })];
+    let verified_extra_providers = ["meta-muse", "grok"];
+    for p in verified_extra_providers {
+        batch_items.push(json!({
+            "providerId": p,
+            "botId": format!("local-{}-1", p),
+            "displayName": format!("Local {}", p),
+            "locality": "desktop_local_node",
+            "executionNodeId": node_id,
+            "visibilityScope": "owner_only",
+            "connectorState": "ready",
+            "executionCapability": "remote_isolated_relay",
+            "acceptsDelegation": true,
+            "capabilities": ["chat"]
+        }));
+    }
     let catalog_providers = [
-        "meta-muse",
-        "grok",
         "dot",
         "hark",
         "antigravity",
@@ -410,7 +423,7 @@ async fn test_same_account_private_sync_4layer_capabilities_batch_and_fail_close
     assert_eq!(batch_resp["failedCount"], 0);
 
     let gw_rk = format!("{}::gemini-web::acct_r760_owner::local-gw-1", hub_id);
-    let muse_rk = format!("{}::meta-muse::acct_r760_owner::local-meta-muse-1", hub_id);
+    let hark_rk = format!("{}::hark::acct_r760_owner::local-hark-1", hub_id);
     let all_rks: Vec<String> = batch_resp["bots"]
         .as_array()
         .unwrap()
@@ -419,8 +432,8 @@ async fn test_same_account_private_sync_4layer_capabilities_batch_and_fail_close
         .collect();
     assert_eq!(all_rks.len(), 9);
 
-    // Report Mac node online with 0 remote relay bots (attempting to spoof meta-muse in exposedBotKeys
-    // MUST be downgraded by server into catalogBotKeys only!)
+    // Report Mac node online with 0 remote relay bots (attempting to spoof unverified hark in
+    // exposedBotKeys MUST be downgraded by server into catalogBotKeys only!)
     let (st, node_resp) = post_json(
         &client,
         &format!("{}/nodes/status", api),
@@ -430,7 +443,7 @@ async fn test_same_account_private_sync_4layer_capabilities_batch_and_fail_close
             "displayName": node_name,
             "platform": "mac",
             "status": "online",
-            "exposedBotKeys": [muse_rk],
+            "exposedBotKeys": [hark_rk],
             "catalogBotKeys": all_rks
         }),
     )
@@ -439,7 +452,7 @@ async fn test_same_account_private_sync_4layer_capabilities_batch_and_fail_close
     assert_eq!(
         node_resp["node"]["exposedBotKeys"].as_array().unwrap().len(),
         0,
-        "server must strip unverified meta-muse from exposedBotKeys"
+        "server must strip unverified hark from exposedBotKeys"
     );
     assert_eq!(
         node_resp["node"]["catalogBotKeys"].as_array().unwrap().len(),
@@ -480,10 +493,11 @@ async fn test_same_account_private_sync_4layer_capabilities_batch_and_fail_close
     for entry in web_av["bots"].as_array().unwrap() {
         assert_eq!(
             entry["availability"]["isAvailable"], false,
-            "neither login_required gemini-web nor catalog_only providers may be remotely executable: {}",
+            "neither login_required gemini-web, unexposed verified bots, nor catalog_only providers may be remotely executable: {}",
             entry
         );
-        if entry["routeKey"] != gw_rk {
+        let p = entry["providerId"].as_str().unwrap_or("");
+        if catalog_providers.contains(&p) {
             assert_eq!(
                 entry["availability"]["state"],
                 "catalog_only_manual_bridge"
@@ -508,11 +522,11 @@ async fn test_same_account_private_sync_4layer_capabilities_batch_and_fail_close
         "accountId": "acct_r760_owner",
         "botId": "local-gw-1"
     });
-    let muse_route = json!({
+    let hark_route = json!({
         "hubId": hub_id,
-        "providerId": "meta-muse",
+        "providerId": "hark",
         "accountId": "acct_r760_owner",
-        "botId": "local-meta-muse-1"
+        "botId": "local-hark-1"
     });
     let (st, grp) = post_json(
         &client,
@@ -523,7 +537,7 @@ async fn test_same_account_private_sync_4layer_capabilities_batch_and_fail_close
             "title": "Owner Personal Group",
             "participants": [
                 { "participantId": gw_rk, "kind": "bot", "role": "bot", "displayName": "Gemini Web Local", "route": gw_route },
-                { "participantId": muse_rk, "kind": "bot", "role": "bot", "displayName": "Local meta-muse", "route": muse_route }
+                { "participantId": hark_rk, "kind": "bot", "role": "bot", "displayName": "Local hark", "route": hark_route }
             ]
         }),
     )
@@ -553,33 +567,33 @@ async fn test_same_account_private_sync_4layer_capabilities_batch_and_fail_close
         201
     );
 
-    // neg_760_04: Dispatching to catalog_only meta-muse returns capability_restricted + 0 relay jobs;
-    // relay::claim refuses meta-muse!
-    let (st, disp_muse) = post_json(
+    // neg_760_04: Dispatching to catalog_only hark returns capability_restricted + 0 relay jobs;
+    // relay::claim refuses hark!
+    let (st, disp_hark) = post_json(
         &client,
         &format!("{}/conversations/{}/dispatch", api, personal_grp_id),
         &tok_web,
-        json!({ "targetRoutes": [muse_route], "prompt": "Should never relay meta-muse" }),
+        json!({ "targetRoutes": [hark_route], "prompt": "Should never relay hark" }),
     )
     .await;
-    assert_eq!(st, 200, "{disp_muse}");
-    assert_eq!(disp_muse["receipts"][0]["deliveryStatus"], "capability_restricted");
+    assert_eq!(st, 200, "{disp_hark}");
+    assert_eq!(disp_hark["receipts"][0]["deliveryStatus"], "capability_restricted");
     assert_eq!(
-        disp_muse["receipts"][0]["errorCode"],
+        disp_hark["receipts"][0]["errorCode"],
         "CAPABILITY_RESTRICTED_MANUAL_BRIDGE"
     );
-    assert_eq!(disp_muse["relayJobs"].as_array().unwrap().len(), 0);
+    assert_eq!(disp_hark["relayJobs"].as_array().unwrap().len(), 0);
 
     let jobs_url = format!("{}/nodes/{}/collab-jobs", api, node_id);
-    let (st, claim_muse_err) = post_json(
+    let (st, claim_hark_err) = post_json(
         &client,
         &format!("{}/claim", jobs_url),
         &tok_mac,
-        json!({ "waitMs": 100, "exposedBotKeys": [muse_rk] }),
+        json!({ "waitMs": 100, "exposedBotKeys": [hark_rk] }),
     )
     .await;
-    assert_eq!(st, 403, "{claim_muse_err}");
-    assert_eq!(claim_muse_err["code"], "NODE_LEASE_MISMATCH");
+    assert_eq!(st, 403, "{claim_hark_err}");
+    assert_eq!(claim_hark_err["code"], "NODE_LEASE_MISMATCH");
 
     // neg_760_05: Expose gemini-web on node, then test non-ready connectorStates block dispatch & availability
     assert_eq!(

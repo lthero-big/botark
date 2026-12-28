@@ -876,7 +876,8 @@ async fn execute_friend_mcp_tool(
                 only_delegatable,
             )?;
 
-            // Apply optional token-level target scope minimization
+            // Apply optional token-level target scope minimization & recompute summary
+            // so unauthorized bots never leak through stale counts (`RHEA-789` Round 1 P1).
             if let Some(ref allowed_targets) = principal.allowed_target_route_keys {
                 if let Some(friends) = resp.get_mut("friends").and_then(|v| v.as_array_mut()) {
                     friends.retain(|f| {
@@ -885,7 +886,9 @@ async fn execute_friend_mcp_tool(
                             .is_some_and(|rk| allowed_targets.contains(rk))
                     });
                     let total = friends.len();
+                    let summary = crate::delegation::compute_friend_directory_summary(friends);
                     resp["totalVisible"] = json!(total);
+                    resp["summary"] = summary;
                 }
             }
             Ok(resp)

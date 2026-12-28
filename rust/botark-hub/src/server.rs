@@ -5922,6 +5922,11 @@ async fn handle_connector_run(
                 && (is_dm_conv || is_group_conv)
                 && task_bot_route.account_id == task_ctx.account_id;
             if caller_can_collab {
+                // Fetch the COMPLETE authorized visible directory (`only_delegatable = false`) so
+                // cloud main bots (including Gemini API Key) accurately see all authorized friends
+                // across all 4 orthogonal capability layers (auto_collab_capable / direct_dm_capable /
+                // owner_catalog_only) with truthful online & unavailability reasons, while strictly
+                // excluding unauthorized / isolated cross-account bots (`RHEA-789`).
                 if let Ok(discovered_val) = task_state.delegation.discover_friends(
                     &task_state.hub,
                     &task_ctx,
@@ -5930,7 +5935,7 @@ async fn handle_connector_run(
                     None,
                     None,
                     false,
-                    true,
+                    false,
                 ) {
                     visible_friends_for_loopback = discovered_val
                         .get("friends")
@@ -6173,8 +6178,45 @@ async fn handle_connector_run(
                             &directive.targets,
                             &visible_friends_for_loopback,
                         );
+                    // Fail-closed orthogonal guard (`RHEA-789`): partition resolved visible targets
+                    // into genuinely auto-collab-capable routes vs visible-but-non-auto-collab bots
+                    // so Direct-DM-only / catalog-only bots NEVER receive autonomous relay jobs.
+                    let mut delegatable_routes: Vec<BotRouteTuple> = Vec::new();
+                    let mut blocked_visible_notes: Vec<String> = Vec::new();
+                    for route in matched_routes {
+                        let rk = route.route_key();
+                        let entry_opt = visible_friends_for_loopback
+                            .iter()
+                            .find(|f| f["routeKey"].as_str() == Some(rk.as_str()));
+                        let can_auto = entry_opt
+                            .and_then(|f| f["autoCollabCapable"].as_bool())
+                            .unwrap_or_else(|| {
+                                entry_opt
+                                    .and_then(|f| f["acceptsDelegation"].as_bool())
+                                    .unwrap_or(false)
+                            });
+                        if can_auto {
+                            delegatable_routes.push(route);
+                        } else if let Some(entry) = entry_opt {
+                            let dname = entry["displayName"]
+                                .as_str()
+                                .unwrap_or(&route.bot_id);
+                            let reason = entry["autoCollabUnavailableReason"]
+                                .as_str()
+                                .unwrap_or("暂不支持自动协作");
+                            let code = entry["autoCollabUnavailableCode"]
+                                .as_str()
+                                .unwrap_or("AUTO_COLLAB_UNAVAILABLE");
+                            blocked_visible_notes.push(format!(
+                                "{} ({}): {}",
+                                dname, code, reason
+                            ));
+                        }
+                    }
+
+                    let had_delegatable = !delegatable_routes.is_empty();
                     let mut loopback_output_artifacts: Vec<CollabMediaRefSummary> = Vec::new();
-                    let mut loopback_prompt = if !matched_routes.is_empty() {
+                    let mut loopback_prompt = if had_delegatable {
                         let loopback_res = task_state
                             .delegation
                             .execute_autonomous_friend_dm_turn(
@@ -6186,7 +6228,7 @@ async fn handle_connector_run(
                                     caller_route: task_bot_route.clone(),
                                     caller_display_name: Some(task_view.alias.clone()),
                                     user_prompt: directive.question,
-                                    explicit_target_routes: Some(matched_routes),
+                                    explicit_target_routes: Some(delegatable_routes),
                                     trace: collab_trace.clone(),
                                     default_timeout_ms: None,
                                     max_retries: None,
@@ -6249,6 +6291,12 @@ async fn handle_connector_run(
                                 effective_prompt
                             )
                         }
+                    } else if !blocked_visible_notes.is_empty() {
+                        format!(
+                            "{}\n\n[好友协作受限说明] 以下已授权可见目标当前不可自动协作，Hub 已按安全与能力边界 fail-closed 拦截（未发送后台消息）：{}。请直接如实向用户说明原因，不要输出指令块，也不要编造任何好友回复。",
+                            effective_prompt,
+                            blocked_visible_notes.join("；")
+                        )
                     } else {
                         let ambiguity_note = if !ambiguous_names.is_empty() {
                             format!(
@@ -6264,6 +6312,13 @@ async fn handle_connector_run(
                             effective_prompt, ambiguity_note
                         )
                     };
+                    if had_delegatable && !blocked_visible_notes.is_empty() {
+                        loopback_prompt = format!(
+                            "{}\n\n[好友协作受限说明] 以下已授权可见目标当前不可自动协作（已 fail-closed 拦截，请如实告知用户原因，严禁虚构回复）：{}",
+                            loopback_prompt,
+                            blocked_visible_notes.join("；")
+                        );
+                    }
 
                     // Build Bot A loopback synthesis multimodal attachment list:
                     // preserve current turn's `run_attachments` + any Bot B returned artifacts

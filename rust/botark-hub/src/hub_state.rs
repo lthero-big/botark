@@ -11521,6 +11521,7 @@ impl HubEngine {
         }
         let prev_name = next.display_name.clone();
         let prev_scope = next.visibility_scope.clone();
+        let prev_accepts_delegation = next.accepts_delegation;
         let mut narrowed_to_owner_only = false;
 
         if let Some(dn) = body.get("displayName").and_then(|v| v.as_str()) {
@@ -11689,7 +11690,116 @@ impl HubEngine {
             ndn.as_deref(),
         );
 
+        let delegation_disabled = prev_accepts_delegation && !next.accepts_delegation;
+
         inner.event_log.bots[pos] = next.clone();
+        if delegation_disabled {
+            // Server-authoritative orthogonal teardown (`RHEA-789` Round 1 P0):
+            // Prune ONLY `exposed_bot_keys` (NEVER `direct_dm_bot_keys` or `catalog_bot_keys`)
+            // and cancel only non-DirectDm group/collab relay jobs targeting this bot.
+            let mut pruned_nodes: Vec<(String, Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
+            for node in &mut inner.event_log.execution_nodes {
+                if node.tenant_id == ctx.tenant_id && node.account_id == ctx.account_id {
+                    let before_exp = node.exposed_bot_keys.len();
+                    node.exposed_bot_keys.retain(|k| k != route_key);
+                    if node.exposed_bot_keys.len() != before_exp {
+                        pruned_nodes.push((
+                            node.node_id.clone(),
+                            node.exposed_bot_keys.clone(),
+                            node.direct_dm_bot_keys.clone(),
+                            node.catalog_bot_keys.clone(),
+                        ));
+                    }
+                }
+            }
+            let revoked_relay_evs = Self::revoke_group_relay_jobs_matching_locked(
+                &mut inner,
+                &ctx.tenant_id,
+                now,
+                "COLLAB_PERMISSION_REVOKED",
+                "Bot acceptsDelegation disabled",
+                |job| {
+                    job.target_route_key == route_key
+                        && job.job_purpose != RelayJobPurpose::DirectDm
+                },
+            );
+            for ev in &revoked_relay_evs {
+                self.broadcast_event_locked(&inner, ev);
+            }
+            if !pruned_nodes.is_empty() {
+                let is_owner_only = next.visibility_scope.as_deref() == Some("owner_only");
+                let owner_is_isolated =
+                    Self::find_account_policy(&inner, &ctx.tenant_id, &ctx.account_id)
+                        .map(|p| {
+                            p.collaboration_mode != "shared_workspace"
+                                || !p.workspace_id.as_deref().is_some_and(|ws| {
+                                    Self::is_active_workspace_member_locked(
+                                        &inner,
+                                        &ctx.tenant_id,
+                                        ws,
+                                        &ctx.account_id,
+                                    )
+                                })
+                        })
+                        .unwrap_or(true);
+                let node_audience = if is_owner_only || owner_is_isolated {
+                    "account_only"
+                } else {
+                    "collaborators"
+                };
+                for (nid, remaining_exposed, remaining_dm, remaining_catalog) in &pruned_nodes {
+                    let mut np = serde_json::Map::new();
+                    np.insert("nodeId".into(), json!(nid));
+                    np.insert("accountId".into(), json!(ctx.account_id));
+                    np.insert("prunedBotRouteKey".into(), json!(route_key));
+                    np.insert("exposedBotKeys".into(), json!(remaining_exposed));
+                    np.insert("directDmBotKeys".into(), json!(remaining_dm));
+                    np.insert("catalogBotKeys".into(), json!(remaining_catalog));
+                    let cnp_opt = if node_audience == "account_only" {
+                        None
+                    } else {
+                        let shared_exposed = Self::filter_shared_exposed_bot_keys_locked(
+                            &inner,
+                            &ctx.tenant_id,
+                            &ctx.account_id,
+                            remaining_exposed,
+                        );
+                        let shared_dm = Self::filter_shared_exposed_bot_keys_locked(
+                            &inner,
+                            &ctx.tenant_id,
+                            &ctx.account_id,
+                            remaining_dm,
+                        );
+                        let shared_catalog = Self::filter_shared_exposed_bot_keys_locked(
+                            &inner,
+                            &ctx.tenant_id,
+                            &ctx.account_id,
+                            remaining_catalog,
+                        );
+                        let mut cnp = np.clone();
+                        cnp.insert("exposedBotKeys".into(), json!(shared_exposed));
+                        cnp.insert("directDmBotKeys".into(), json!(shared_dm));
+                        cnp.insert("catalogBotKeys".into(), json!(shared_catalog));
+                        Some(cnp)
+                    };
+                    self.record_and_broadcast_config_event_locked(
+                        &mut inner,
+                        &ctx.tenant_id,
+                        &ctx.account_id,
+                        node_audience,
+                        None,
+                        "node",
+                        "config.changed",
+                        &format!("node:{}", nid),
+                        &ctx.actor_id,
+                        &ctx.device_id,
+                        now,
+                        np,
+                        cnp_opt,
+                    );
+                }
+            }
+        }
         if narrowed_to_owner_only {
             for g in &mut inner.event_log.workspace_grants {
                 if g.tenant_id.as_deref() == Some(ctx.tenant_id.as_str())
@@ -11755,6 +11865,15 @@ impl HubEngine {
         self.persist_event_log(&inner)?;
         drop(inner);
 
+        if delegation_disabled {
+            let rk = route_key.to_string();
+            let _ = self.revoke_collab_runs_matching(
+                &ctx.tenant_id,
+                "delegation_disabled",
+                |run, _| run.target_route_key == rk,
+                |thread| thread.target_route_key == rk,
+            );
+        }
         if narrowed_to_owner_only {
             let rk = route_key.to_string();
             let _ = self.revoke_collab_runs_matching(
@@ -12602,17 +12721,10 @@ impl HubEngine {
             return bot.online_status.clone();
         }
         let now = now_ms();
-        let exec_cap = crate::availability::resolve_execution_capability(
-            &bot.provider_id,
-            Some(&bot.locality),
-            false,
-        );
         let conn_state = crate::availability::effective_connector_state_for_bot(bot);
-        let node = if exec_cap == "remote_isolated_relay" {
-            Self::find_matching_node_for_bot_locked(inner, tenant_id, bot)
-        } else {
-            Self::find_catalog_node_for_bot_locked(inner, tenant_id, bot)
-        };
+        let node = Self::find_matching_node_for_bot_locked(inner, tenant_id, bot)
+            .or_else(|| Self::find_matching_node_for_direct_dm_bot_locked(inner, tenant_id, bot))
+            .or_else(|| Self::find_catalog_node_for_bot_locked(inner, tenant_id, bot));
         match node {
             None => "offline".to_string(),
             Some(n) if n.status == "offline" => "offline".to_string(),
@@ -12912,9 +13024,10 @@ impl HubEngine {
                 continue;
             }
             assert_no_secrets(&clean_k, None)?;
-            // Server-authoritative enforcement (`RHEA-760`): only verified auto-collab relay
-            // providers (`gemini-web`) may appear in `exposed_bot_keys`; unverified providers are
-            // downgraded to `catalog_bot_keys` only!
+            // Server-authoritative enforcement (`RHEA-760` / `RHEA-789`): only verified isolated
+            // auto-collab relay providers (`gemini-web`, `grok`, `meta-muse`) with `enabled && accepts_delegation`
+            // may appear in `exposed_bot_keys`; unverified or delegation-disabled bots are downgraded
+            // to `catalog_bot_keys` only (while keeping `direct_dm_bot_keys` strictly orthogonal).
             let provider_from_key = clean_k.split("::").nth(1).unwrap_or("");
             if !provider_from_key.is_empty()
                 && !crate::availability::supports_local_auto_collab_relay(provider_from_key)
@@ -12939,6 +13052,22 @@ impl HubEngine {
         let now = now_ms();
         let (rec, removed_keys) = {
             let mut inner = self.inner.write().unwrap();
+
+            // Server-authoritative per-bot opt-out gate (`RHEA-789` Round 1 P0):
+            // Any registered bot in this tenant with `!enabled || !accepts_delegation` is stripped
+            // from `deduped_exposed_keys` and retained only in `deduped_catalog_keys` (leaving
+            // `deduped_direct_dm_keys` completely orthogonal).
+            deduped_exposed_keys.retain(|k| {
+                match inner
+                    .event_log
+                    .bots
+                    .iter()
+                    .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == *k)
+                {
+                    Some(bot) => bot.enabled && bot.accepts_delegation,
+                    None => true,
+                }
+            });
 
             let (
                 existing_workspaces,
@@ -13021,7 +13150,8 @@ impl HubEngine {
                     "COLLAB_PERMISSION_REVOKED",
                     "Bot removed from execution node exposedBotKeys",
                     |job| {
-                        removed_keys.iter().any(|k| k == &job.target_route_key)
+                        job.job_purpose != RelayJobPurpose::DirectDm
+                            && removed_keys.iter().any(|k| k == &job.target_route_key)
                             && (job.execution_node_id == nid
                                 || job.claimed_node_id.as_deref() == Some(nid))
                     },
@@ -13843,9 +13973,9 @@ impl HubEngine {
                 closed_platform_collab_capability: None,
             };
         }
-        // Orthogonal capability gate (`RHEA-769` P1-2):
+        // Orthogonal capability gate (`RHEA-769` P1-2 / `RHEA-789` Round 1 P0):
         // - DirectDm uses `resolve_direct_dm_execution_capability` (`gemini-web`, `grok`, `meta-muse`)
-        // - GroupChatRelay / AutoFriendCollab uses `resolve_execution_capability` (`gemini-web` only)
+        // - GroupChatRelay / AutoFriendCollab uses `resolve_execution_capability` + `bot.accepts_delegation == true`
         let exec_cap = match purpose {
             RelayJobPurpose::DirectDm => crate::availability::resolve_direct_dm_execution_capability(
                 &bot.provider_id,
@@ -13899,6 +14029,45 @@ impl HubEngine {
                 queueable_hint: None,
                 error_code: Some(err_code.to_string()),
                 error_message: Some(err_msg.to_string()),
+                closed_platform_collab_capability: Some(json!(cap)),
+            };
+        }
+
+        if matches!(
+            purpose,
+            RelayJobPurpose::GroupChatRelay | RelayJobPurpose::AutoFriendCollab
+        ) && !bot.accepts_delegation
+        {
+            let cap = crate::availability::capability(
+                &bot.provider_id,
+                tier,
+                eff_loc,
+                false,
+                false,
+            );
+            return HubBotRouteReceipt {
+                route: bot.route.clone(),
+                route_key: bot.route_key.clone(),
+                display_name: bot.display_name.clone(),
+                account_alias: bot.account_alias.clone(),
+                provider_id: bot.provider_id.clone(),
+                locality: bot.locality.clone(),
+                effective_locality: Some(eff_loc.to_string()),
+                execution_node_id: bot.execution_node_id.clone(),
+                node_display_name: ndn,
+                delivery_status: "capability_restricted".to_string(),
+                queueable: false,
+                relay_job_id: None,
+                relay_state: None,
+                expires_at_ms: None,
+                job_purpose: Some(purpose.as_str().to_string()),
+                offline_queue_policy: None,
+                queueable_hint: None,
+                error_code: Some("DELEGATION_DISABLED".to_string()),
+                error_message: Some(
+                    "Target bot does not accept group/autonomous collaboration (acceptsDelegation=false); Direct DM remains orthogonal"
+                        .to_string(),
+                ),
                 closed_platform_collab_capability: Some(json!(cap)),
             };
         }
@@ -14281,6 +14450,11 @@ impl HubEngine {
             {
                 let code = if receipts
                     .iter()
+                    .all(|r| r.error_code.as_deref() == Some("DELEGATION_DISABLED"))
+                {
+                    "DELEGATION_DISABLED"
+                } else if receipts
+                    .iter()
                     .all(|r| r.error_code.as_deref() == Some("TARGET_NO_ISOLATED_SESSION"))
                 {
                     "TARGET_NO_ISOLATED_SESSION"
@@ -14289,7 +14463,11 @@ impl HubEngine {
                 };
                 return Err(HubError::with_details(
                     code,
-                    "All target bots lack verified isolated remote execution capability",
+                    if code == "DELEGATION_DISABLED" {
+                        "All target bots have group/autonomous collaboration disabled (acceptsDelegation=false)"
+                    } else {
+                        "All target bots lack verified isolated remote execution capability"
+                    },
                     StatusCode::FORBIDDEN,
                     json!({ "receipts": receipts }),
                 ));
