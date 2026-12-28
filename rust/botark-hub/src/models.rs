@@ -755,6 +755,8 @@ pub struct HubConversation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_bot_route: Option<BotRouteTuple>,
     #[serde(default)]
+    pub direct_dm_canonical: bool,
+    #[serde(default)]
     pub config_version: u64,
     pub created_by: String,
     pub created_at_ms: i64,

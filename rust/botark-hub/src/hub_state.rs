@@ -5775,6 +5775,7 @@ impl HubEngine {
             title: clean_title.to_string(),
             title_customized: false,
             primary_bot_route: derived_primary_bot_route,
+            direct_dm_canonical: false,
             config_version: conv_cfg_ver,
             created_by: ctx.actor_id.clone(),
             created_at_ms: now,
@@ -5930,7 +5931,7 @@ impl HubEngine {
         .to_string();
 
         // Lookup canonical DM by (tenantId, accountId, kind="dm", targetRouteKey)
-        if let Some(existing) = inner.event_log.conversations.iter().find(|c| {
+        let existing_idx = inner.event_log.conversations.iter().position(|c| {
             c.tenant_id == ctx.tenant_id
                 && c.account_id == ctx.account_id
                 && c.kind == "dm"
@@ -5949,7 +5950,17 @@ impl HubEngine {
                     d.tenant_id == ctx.tenant_id
                         && d.delegation_conversation_id == c.conversation_id
                 })
-        }) {
+        });
+        if let Some(idx) = existing_idx {
+            let mut upgraded = false;
+            if !inner.event_log.conversations[idx].direct_dm_canonical {
+                inner.event_log.conversations[idx].direct_dm_canonical = true;
+                upgraded = true;
+            }
+            let existing = inner.event_log.conversations[idx].clone();
+            if upgraded {
+                self.persist_event_log(&inner)?;
+            }
             let ck = format!(
                 "{}::{}::{}",
                 ctx.tenant_id, existing.conversation_id, resolved_route_key
@@ -5959,7 +5970,7 @@ impl HubEngine {
                 .bot_cursors
                 .get(&ck)
                 .and_then(|c| c.provider_session_id.clone());
-            return Ok((existing.clone(), false, sid, direct_dm_cap));
+            return Ok((existing, false, sid, direct_dm_cap));
         }
 
         let conv_id = format!("conv_{}", generate_uuid_v7(now));
@@ -6003,6 +6014,7 @@ impl HubEngine {
             title: final_title,
             title_customized,
             primary_bot_route: Some(bot.route.clone()),
+            direct_dm_canonical: true,
             config_version: inner.event_log.config_seq,
             created_by: ctx.actor_id.clone(),
             created_at_ms: now,
@@ -6873,11 +6885,13 @@ impl HubEngine {
             }
         }
 
-        // For canonical DM conversations, automatically route to `primary_bot_route` when `mentions`
-        // is omitted on human messages so Mac, Web, and Android share one single-source-of-truth DM flow.
+        // For canonical unified DM conversations (`POST /conversations/direct`), automatically route
+        // to `primary_bot_route` when `mentions` is omitted on human messages so Mac, Web, and
+        // Android share one single-source-of-truth DM flow without altering legacy DM notes.
         let implicit_dm_targets: Option<Vec<BotRouteTuple>> = if mentions.is_none()
             && bot_author.is_none()
             && conv_kind == "dm"
+            && conv_ref.as_ref().is_some_and(|c| c.direct_dm_canonical)
         {
             conv_ref
                 .as_ref()
@@ -17841,6 +17855,7 @@ impl HubEngine {
             ),
             title_customized: false,
             primary_bot_route: Some(perm.target_route.clone()),
+            direct_dm_canonical: false,
             config_version: inner.event_log.config_seq,
             created_by: ctx.actor_id.clone(),
             created_at_ms: now,
