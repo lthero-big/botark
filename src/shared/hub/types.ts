@@ -1650,6 +1650,7 @@ export interface HubExecutionNodeStatus {
   readonly status: ExecutionNodeOnlineStatus
   readonly catalogBotKeys?: readonly string[]
   readonly exposedBotKeys: readonly string[]
+  readonly directDmBotKeys?: readonly string[]
   readonly lastHeartbeatAtMs: number
   readonly offlineReason?: string
   readonly relayMediaCapabilities?: {
@@ -1681,9 +1682,11 @@ export interface HubExecutionNodeStatus {
 export interface HubBotDirectoryItem {
   readonly connectorState?: 'ready' | 'login_required' | 'auth_expired' | 'error' | 'unknown'
   readonly executionCapability?: 'cloud_direct' | 'private_gateway' | 'remote_isolated_relay' | 'catalog_only_manual_bridge'
+  readonly directDmCapability?: 'cloud_direct' | 'private_gateway' | 'remote_isolated_relay' | 'catalog_only_manual_bridge'
   readonly nodeDisplayName?: string
   readonly effectiveLocality?: string
   readonly visibilityScope?: 'owner_only' | 'shared_workspace'
+  readonly tombstonedAtMs?: number | null
   readonly availability?: import('./botAvailability').BotAvailabilityResolution
   readonly route: BotRouteTuple
   readonly routeKey: string

@@ -509,23 +509,16 @@ describe('RHEA-654 Unified Workspace & AC-7 Zero-Regression Verification', () =>
       policy: { ...scoped.policy, workspaceMode: 'isolated_account', collaborationMode: 'isolated_account', workspaceId: undefined },
       nodes: [{ ...scoped.nodes[0]!, status: 'online', lastHeartbeatAtMs: Date.now(), catalogBotKeys: bots.map(b => b.routeKey) }]
     } } }))
-    const sidebar = mount(createElement(SyncedBots, { query: '' }))
+    const sidebar = mount(createElement(SyncedBots))
     const access = mount(createElement(LocalBotAccess))
-    for (const surface of [sidebar, access, drawerContainer]) {
-      for (const id of providers) expect(surface.textContent).toContain('Demo ' + id)
-      expect(surface.textContent).toContain('仅本人跨端私有')
-      expect(surface.textContent).toContain('手工桥接')
-      expect(surface.textContent).toContain('节点在线')
-    }
-    const summaries = findAll(sidebar, n => n.tagName === 'SUMMARY')
-    expect(summaries).toHaveLength(providers.length)
-    for (const summary of summaries) {
-      expect(summary.textContent).toContain('节点在线 · 心跳正常')
-      expect(summary.textContent).toContain('已登录就绪')
-      expect(summary.textContent).toContain('仅目录可见 · 官方 MCP 或手工桥接')
-      expect(summary.textContent).toContain('仅本人跨端私有')
-    }
-    expect(sidebar.textContent).not.toContain('发起私聊或群聊')
+    // RHEA-770: `<SyncedBots />` ("我的跨端 Bot") is retired; `LocalBotAccess` contains ONLY
+    // the compact sync control bar with zero duplicated bot lists or raw `directoryLabel` dumps.
+    expect(sidebar.textContent).toBe('')
+    expect(access.textContent).toContain('本人账号跨端同步')
+    expect(access.textContent).toContain('旧本机私聊历史迁移')
+    expect(access.textContent).toContain(`当前账号已保留 ${providers.length} 个已同步 Bot`)
+    expect(access.textContent).not.toContain('仅目录可见 · 官方 MCP 或手工桥接')
+    expect(drawerContainer.textContent).not.toContain('仅目录可见 · 官方 MCP 或手工桥接')
     expect(findAll(drawerContainer, n => n.getAttribute('aria-label') === '工作区 ID')).toHaveLength(0)
   })
 })

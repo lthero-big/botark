@@ -1,6 +1,7 @@
-import { WorkspaceBotSearch } from '@/components/hub/BotDirectoryPanel'
-import { directoryLabel, relayReady, compatibleMembers } from '@/lib/workspaceDirectory'
-import { useEffect, useState, type FormEvent } from 'react'
+import { compatibleMembers } from '@/lib/workspaceDirectory'
+import { summarizeHubBotAvailability } from '@/lib/botRouteMapping'
+import { UnifiedBotPicker, type UnifiedBotPickerOption } from '@/components/unified-bot/UnifiedBotPicker'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { Server, Shield, ShieldCheck, Users, X } from 'lucide-react'
 import type { BotRouteTuple, ConversationKind } from '@shared/hub/types'
 import { buildBotRouteKey } from '@shared/richMessage'
@@ -217,6 +218,7 @@ export function HubNewConversationDialog() {
   const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
   const activeScope = useHubConnectionStore((s) => s.getActiveScopedData())
   const createConversation = useHubConnectionStore((s) => s.createConversation)
+  const openDirectDm = useHubConnectionStore((s) => s.openDirectDm)
 
   const [kind, setKind] = useState<ConversationKind>('group')
   const [title, setTitle] = useState('')
@@ -226,30 +228,68 @@ export function HubNewConversationDialog() {
   const [busy, setBusy] = useState(false)
 
   const connected = useHubConnectionStore(s => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected')
-  const [query, setQuery] = useState('')
   const initialMemberKey = useUnifiedSurfaceStore(s => s.initialMemberKey)
   useEffect(() => {
     if (!open) return
     const initial = useHubConnectionStore.getState().getActiveScopedData()?.bots.find(b => b.routeKey === initialMemberKey)
     setSelectedRoutes(initial ? [initial.route] : [])
     setKind('group')
-    setQuery('')
   }, [open, initialMemberKey])
   useEffect(() => {
     setSelectedRoutes(prev => prev.filter(r => activeScope?.bots.some(b => b.routeKey === buildBotRouteKey(r))))
   }, [activeScope?.bots])
+
+  const pickerOptions = useMemo<UnifiedBotPickerOption[]>(() => {
+    if (!activeScope) return []
+    const selectedBots = activeScope.bots.filter((b) =>
+      selectedRoutes.some((r) => buildBotRouteKey(r) === b.routeKey)
+    )
+    return activeScope.bots.map((bot) => {
+      const compatible =
+        kind === 'dm' || compatibleMembers([bot, ...selectedBots], activeScope.accountId)
+      const summary = summarizeHubBotAvailability(
+        bot,
+        activeScope.nodes,
+        connected,
+        kind === 'dm' ? 'direct_dm' : 'group_or_collab'
+      )
+      const selectable = compatible && summary.selectable
+      const disabledReason = !compatible
+        ? '跨账号群聊不能包含仅本人本机 Bot'
+        : summary.shortReason
+      return {
+        id: bot.routeKey,
+        routeKey: bot.routeKey,
+        displayName: bot.displayName,
+        platformId: bot.providerId as import('@adapters/types').PlatformId,
+        shortAlias: bot.accountAlias || undefined,
+        selectable,
+        disabledReason,
+        exceptionTone: !compatible ? 'warning' : summary.exceptionTone
+      }
+    })
+  }, [activeScope, selectedRoutes, kind, connected])
+
   if (!open || !activeScope) return null
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!title.trim() || busy) return
+    if (busy || !selectedRoutes.length) return
+    if (kind === 'group' && !title.trim()) return
     setBusy(true)
-    const res = await createConversation({
-      kind,
-      title: title.trim(),
-      botRoutes: selectedRoutes,
-      ...(kind === 'group' ? { groupMode, maxTurns } : {})
-    })
+    const res =
+      kind === 'dm'
+        ? await openDirectDm({
+            targetRoute: selectedRoutes[0]!,
+            title: title.trim() || undefined
+          })
+        : await createConversation({
+            kind,
+            title: title.trim(),
+            botRoutes: selectedRoutes,
+            groupMode,
+            maxTurns
+          })
     setBusy(false)
     if (res.ok) {
       setTitle('')
@@ -260,11 +300,13 @@ export function HubNewConversationDialog() {
     }
   }
 
+  const selectedRouteKeys = selectedRoutes.map((r) => buildBotRouteKey(r))
+
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="新建中央服务器私聊或群聊"
+      aria-label="新建私聊或群聊"
       data-testid="new-conversation-modal"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3"
       onClick={(e) => {
@@ -273,10 +315,12 @@ export function HubNewConversationDialog() {
     >
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="max-h-[90vh] w-full max-w-[480px] space-y-4 overflow-auto rounded-3xl border border-line bg-main p-5 shadow-dialog"
+        className="flex max-h-[90vh] w-full max-w-[480px] flex-col overflow-hidden rounded-3xl border border-line bg-main shadow-dialog"
       >
-        <div className="flex items-center justify-between">
-          <h2 className="text-[15px] font-semibold text-ink">新建服务器会话</h2>
+        <div className="flex shrink-0 items-center justify-between border-b border-line px-5 py-3.5">
+          <h2 className="text-[15px] font-semibold text-ink">
+            {kind === 'group' ? '新建群聊' : '发起直聊'}
+          </h2>
           <button
             type="button"
             aria-label="关闭新建会话弹窗"
@@ -287,118 +331,113 @@ export function HubNewConversationDialog() {
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
-          {(['dm', 'group'] as const).map((item) => (
-            <button
-              key={item}
-              type="button"
-              onClick={() => { setKind(item); setSelectedRoutes(initialMemberKey ? selectedRoutes.slice(0, 1) : []) }}
-              className={cn(
-                'press min-h-[38px] rounded-xl border text-[12.5px] font-medium',
-                kind === item
-                  ? 'border-ink bg-ink text-main'
-                  : 'border-line bg-canvas text-ink-secondary hover:bg-hover'
-              )}
-            >
-              {item === 'dm' ? '私聊会话' : '多 Bot 群聊'}
-            </button>
-          ))}
-        </div>
-
-        <label className="block space-y-1">
-          <span className="text-[12px] font-medium text-ink-secondary">会话标题</span>
-          <input
-            type="text"
-            required
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder={kind === 'group' ? '例如：发布前架构复核群' : '例如：与 Dot 深入讨论'}
-            className="h-10 w-full rounded-xl border border-line bg-canvas px-3 text-[13px] text-ink focus:border-accent-500"
-          />
-        </label>
-
-        <div className="space-y-1.5">
-          <span className="text-[12px] font-medium text-ink-secondary">
-            选择参与 Bot
-          </span>
-          <div className="max-h-[180px] space-y-1.5 overflow-y-auto rounded-xl border border-line bg-canvas p-2">
-            <WorkspaceBotSearch value={query} onChange={setQuery} />
-            {activeScope.bots.map((bot) => {
-              const compatible = kind === 'dm' || compatibleMembers([bot, ...activeScope.bots.filter(b =>
-                selectedRoutes.some(r => buildBotRouteKey(r) === b.routeKey))], activeScope.accountId)
-              const label = compatible ? directoryLabel(bot, activeScope.nodes, connected) : '跨账号群聊不能包含仅本人可见的本机 Bot'
-              if (!(bot.displayName + label).toLowerCase().includes(query.trim().toLowerCase())) return null
-              const key = buildBotRouteKey(bot.route)
-              const checked = selectedRoutes.some((r) => buildBotRouteKey(r) === key)
-              return (
-                <label
-                  key={key}
-                  className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-hover"
-                >
-                  <span className="flex items-center gap-2 text-[12.5px] text-ink">
-                    <input
-                      type="checkbox"
-                      disabled={!checked && (!compatible || !relayReady(bot, activeScope.nodes, connected))}
-                      checked={checked}
-                      onChange={() =>
-                        setSelectedRoutes((prev) =>
-                          checked
-                            ? prev.filter((r) => buildBotRouteKey(r) !== key)
-                            : kind === 'dm' ? [bot.route] : [...prev, bot.route]
-                        )
-                      }
-                    />
-                    <span className="font-medium">{bot.displayName}</span>
-                    <span className="rounded bg-sunken px-1.5 py-0.5 text-[10.5px] text-ink-muted">
-                      <span className="break-all">{label}</span>
-                    </span>
-                  </span>
-                </label>
-              )
-            })}
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          <div className="grid grid-cols-2 gap-2">
+            {(['dm', 'group'] as const).map((item) => (
+              <button
+                key={item}
+                type="button"
+                onClick={() => {
+                  setKind(item)
+                  setSelectedRoutes(initialMemberKey ? selectedRoutes.slice(0, 1) : [])
+                }}
+                className={cn(
+                  'press min-h-[38px] rounded-xl border text-[12.5px] font-medium',
+                  kind === item
+                    ? 'border-ink bg-ink text-main'
+                    : 'border-line bg-canvas text-ink-secondary hover:bg-hover'
+                )}
+              >
+                {item === 'dm' ? '直接私聊' : '多 Bot 群聊'}
+              </button>
+            ))}
           </div>
-        </div>
 
-        {kind === 'group' && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-canvas px-3 py-2 text-[12px]">
-            <div className="flex items-center gap-1.5">
-              {(['auto', 'manual'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setGroupMode(m)}
-                  className={cn(
-                    'rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors',
-                    groupMode === m
-                      ? 'bg-ink text-main'
-                      : 'text-ink-secondary hover:bg-hover hover:text-ink'
-                  )}
-                >
-                  {m === 'auto' ? '自主接力' : '手动 @'}
-                </button>
-              ))}
-            </div>
-            <label className="flex items-center gap-1.5 text-ink-secondary">
-              <span>轮次上限</span>
+          {kind === 'group' && (
+            <label className="block space-y-1">
+              <span className="text-[12px] font-medium text-ink-secondary">群聊名称</span>
               <input
-                type="number"
-                min={1}
-                max={24}
-                value={maxTurns}
-                onChange={(e) => setMaxTurns(Math.max(1, Math.min(24, Number(e.target.value) || 8)))}
-                className="h-7 w-14 rounded-lg border border-line bg-main px-2 text-center text-[12px] text-ink"
+                type="text"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="例如：发布前架构复核群"
+                className="h-10 w-full rounded-xl border border-line bg-canvas px-3 text-[13px] text-ink focus:border-accent-500"
               />
             </label>
-          </div>
-        )}
+          )}
 
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="secondary" onClick={() => setOpen(false)}>
-            取消
-          </Button>
-          <Button type="submit" disabled={busy || !title.trim() || !selectedRoutes.length}>
-            {busy ? '创建中…' : '创建会话'}
-          </Button>
+          <div className="space-y-1.5">
+            <span className="text-[12px] font-medium text-ink-secondary">选择参与 Bot</span>
+            <UnifiedBotPicker
+              testId="new-conv-unified-picker"
+              options={pickerOptions}
+              mode={kind === 'dm' ? 'single' : 'multi'}
+              selectedIds={selectedRouteKeys}
+              maxSelected={kind === 'group' ? 6 : 1}
+              maxHeightClass="max-h-[240px]"
+              onChange={(nextKeys) => {
+                const next = nextKeys
+                  .map((k) => activeScope.bots.find((b) => b.routeKey === k)?.route)
+                  .filter((r): r is BotRouteTuple => Boolean(r))
+                setSelectedRoutes(next)
+              }}
+            />
+          </div>
+
+          {kind === 'group' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-canvas px-3 py-2 text-[12px]">
+              <div className="flex items-center gap-1.5">
+                {(['auto', 'manual'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setGroupMode(m)}
+                    className={cn(
+                      'rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors',
+                      groupMode === m
+                        ? 'bg-ink text-main'
+                        : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                    )}
+                  >
+                    {m === 'auto' ? '自主接力' : '手动 @'}
+                  </button>
+                ))}
+              </div>
+              <label className="flex items-center gap-1.5 text-ink-secondary">
+                <span>轮次上限</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={24}
+                  value={maxTurns}
+                  onChange={(e) => setMaxTurns(Math.max(1, Math.min(24, Number(e.target.value) || 8)))}
+                  className="h-7 w-14 rounded-lg border border-line bg-main px-2 text-center text-[12px] text-ink"
+                />
+              </label>
+            </div>
+          )}
+        </div>
+
+        {/* Sticky bottom bar (`unslop-ui` #7 & #9: summary + primary CTA anchored together) */}
+        <div
+          data-testid="new-conv-sticky-bar"
+          className="sticky bottom-0 flex shrink-0 items-center justify-between gap-3 border-t border-line bg-main/95 px-5 py-3 backdrop-blur"
+        >
+          <span className="text-[12px] text-ink-secondary tabular-nums">
+            已选 {selectedRoutes.length} {kind === 'group' ? '/ 6 位' : '位'}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="secondary" onClick={() => setOpen(false)}>
+              取消
+            </Button>
+            <Button
+              type="submit"
+              disabled={busy || !selectedRoutes.length || (kind === 'group' && !title.trim())}
+            >
+              {busy ? '处理中…' : kind === 'dm' ? '打开私聊' : '创建群聊'}
+            </Button>
+          </div>
         </div>
       </form>
     </div>

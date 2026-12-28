@@ -151,3 +151,128 @@ it('RHEA-759: handleHubEndpointChanged stops old-origin LocalRelayWorker immedia
   // Cleanup timer
   await manager.stop()
 })
+
+it('reports explicit outcome=timeout with acceptedAtMs when job times out (P0-3)', async () => {
+  vi.useFakeTimers()
+  const lease = {
+    leaseId: 'njl_009',
+    dedupKey: 'e'.repeat(64),
+    includesFullHistory: false,
+    isolatedSessionMode: 'fresh_session',
+    jobPurpose: 'direct_dm',
+    targetRoute: { hubId: 'hub', accountId: 'acct', botId: 'bot', providerId: 'grok' },
+    leaseExpiresAtMs: Date.now() + 60_000,
+    timeoutMs: 1_500,
+    turnIndex: 2,
+    providerSessionId: 'grok_iso_1'
+  }
+  const dmParams: PostExecutionNodeStatusParams = {
+    ...params,
+    exposedBotKeys: [],
+    directDmBotKeys: ['hub::grok::acct::bot']
+  }
+  let claimed = false
+  const post = vi.fn<typeof postCollabJob>(async (_, action) => {
+    if (action === 'claim') {
+      if (claimed) return { leases: [] }
+      claimed = true
+      return { leases: [lease] }
+    }
+    return { ok: true }
+  })
+  const worker = new LocalRelayWorker(
+    new Map([
+      [
+        'grok',
+        async (_job, signal, report) => {
+          await report({ phase: 'accepted_by_platform', acceptedAtMs: 123456789 })
+          return await new Promise((resolve) => {
+            signal.addEventListener('abort', () => resolve({ outcome: 'timeout' }), { once: true })
+          })
+        }
+      ]
+    ]),
+    post
+  )
+  worker.start(dmParams, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(1_600)
+  worker.stop()
+  expect(post).toHaveBeenCalledWith(
+    dmParams,
+    'complete',
+    { outcome: 'timeout', acceptedAtMs: 123456789 },
+    'njl_009'
+  )
+})
+
+it('executes distinct bots concurrently and supports instant wakeNow() without 2s poll wait', async () => {
+  vi.useFakeTimers()
+  const dmParams: PostExecutionNodeStatusParams = {
+    ...params,
+    exposedBotKeys: [],
+    directDmBotKeys: ['hub::grok::acct::b1', 'hub::meta-muse::acct::b2']
+  }
+  let claimCall = 0
+  const post = vi.fn<typeof postCollabJob>(async (_, action) => {
+    if (action === 'claim') {
+      claimCall += 1
+      if (claimCall === 1) return { leases: [] }
+      if (claimCall === 2) {
+        return {
+          leases: [
+            {
+              leaseId: 'njl_101',
+              dedupKey: '1'.repeat(64),
+              includesFullHistory: false,
+              isolatedSessionMode: 'fresh_session',
+              jobPurpose: 'direct_dm',
+              targetRoute: { hubId: 'hub', accountId: 'acct', botId: 'b1', providerId: 'grok' },
+              leaseExpiresAtMs: Date.now() + 30_000,
+              timeoutMs: 20_000,
+              turnIndex: 1,
+              providerSessionId: null
+            },
+            {
+              leaseId: 'njl_102',
+              dedupKey: '2'.repeat(64),
+              includesFullHistory: false,
+              isolatedSessionMode: 'fresh_session',
+              jobPurpose: 'direct_dm',
+              targetRoute: { hubId: 'hub', accountId: 'acct', botId: 'b2', providerId: 'meta-muse' },
+              leaseExpiresAtMs: Date.now() + 30_000,
+              timeoutMs: 20_000,
+              turnIndex: 1,
+              providerSessionId: null
+            }
+          ]
+        }
+      }
+      return { leases: [] }
+    }
+    return { ok: true }
+  })
+
+  let inFlight = 0
+  let maxObservedConcurrency = 0
+  const runBot: IsolatedExecutor = async (job, _signal, report) => {
+    inFlight += 1
+    maxObservedConcurrency = Math.max(maxObservedConcurrency, inFlight)
+    await report({ phase: 'streaming', progressPreview: `working ${job.leaseId}`, progressPhase: 'streaming' })
+    await new Promise((r) => setTimeout(r, 100))
+    inFlight -= 1
+    return { outcome: 'completed', replyText: `done ${job.leaseId}`, providerSessionId: `s_${job.leaseId}` }
+  }
+
+  const worker = new LocalRelayWorker(new Map([['grok', runBot], ['meta-muse', runBot]]), post)
+  worker.start(dmParams, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(10)
+  // Trigger same-machine instant wake well before 2000ms timer!
+  expect(worker.wakeNow()).toBe(true)
+  await vi.advanceTimersByTimeAsync(150)
+  worker.stop()
+
+  expect(claimCall).toBe(2)
+  expect(maxObservedConcurrency).toBe(2)
+  expect(post).toHaveBeenCalledWith(dmParams, 'complete', expect.objectContaining({ replyText: 'done njl_101' }), 'njl_101')
+  expect(post).toHaveBeenCalledWith(dmParams, 'complete', expect.objectContaining({ replyText: 'done njl_102' }), 'njl_102')
+})

@@ -253,6 +253,10 @@ export interface StreamChatInput {
   text: string
   nodeId: string
   sessionId?: string
+  /** When true (isolated direct DM relay), strictly ignore any event without a matching `museEventSessionId`. */
+  strictSessionIsolation?: boolean
+  /** Called immediately when the Muse turn enters `needs_approval` or an approval task status. */
+  onApprovalRequired?: (ref: string) => void
   capabilities?: string[]
   /** Extra chat.stream items (images/files) after the text item. */
   items?: MuseChatItem[]
@@ -503,6 +507,9 @@ export async function streamChat(
 
   const mine = (p: Record<string, unknown>): boolean => {
     const session = museEventSessionId(p)
+    if (input.strictSessionIsolation) {
+      return Boolean(sessionId && session && session === sessionId)
+    }
     if (session && sessionId && session !== sessionId) return false
     const device = chatEventDeviceId(p)
     return Boolean(sessionId) || !device || device === input.nodeId
@@ -681,8 +688,14 @@ export async function streamChat(
     if (turnStatusEvent) {
       const update = parseTaskStatus(e.name, p)
       if (update) {
-        if (update.active) activeTasks.set(update.id, update.kind)
-        else activeTasks.delete(update.id)
+        if (update.active) {
+          activeTasks.set(update.id, update.kind)
+          if (update.kind === 'approval') {
+            input.onApprovalRequired?.(update.id || `muse-approval:${sessionId || 'pending'}`)
+          }
+        } else {
+          activeTasks.delete(update.id)
+        }
         armSettleIfIdle()
       }
       return
@@ -791,6 +804,13 @@ export async function streamChat(
         const act = parseAgentStatus(p)
         lastActivity = act.code
         lastSubagents = act.subagents
+        if (act.code === 'needs_approval') {
+          const rawRef =
+            (typeof p['approval_id'] === 'string' && p['approval_id'].trim()) ||
+            (typeof p['approvalId'] === 'string' && p['approvalId'].trim()) ||
+            `muse-approval:${sessionId || 'pending'}`
+          input.onApprovalRequired?.(rawRef)
+        }
         if (p['count'] !== undefined && p['count'] !== null && act.subagents === 0) {
           for (const [taskId, kind] of activeTasks) {
             if (kind === 'subagent') activeTasks.delete(taskId)

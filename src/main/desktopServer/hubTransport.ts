@@ -539,6 +539,7 @@ export interface PostExecutionNodeStatusParams {
   readonly status: ExecutionNodeOnlineStatus
   readonly catalogBotKeys?: readonly string[]
   readonly exposedBotKeys: readonly string[]
+  readonly directDmBotKeys?: readonly string[]
   readonly offlineReason?: string
   readonly timeoutMs?: number
   readonly now?: () => number
@@ -577,6 +578,7 @@ export async function postExecutionNodeStatus(
         status: params.status,
         catalogBotKeys: params.catalogBotKeys ?? params.exposedBotKeys,
         exposedBotKeys: [...params.exposedBotKeys],
+        ...(params.directDmBotKeys ? { directDmBotKeys: [...params.directDmBotKeys] } : {}),
         ...(params.offlineReason ? { offlineReason: params.offlineReason } : {})
       },
       timeoutMs: params.timeoutMs

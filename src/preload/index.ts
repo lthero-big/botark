@@ -709,6 +709,7 @@ const bridge: BotHubBridge = {
     getStatus: () => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.getStatus),
     configure: (input) => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.configure, input),
     heartbeatNow: () => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.heartbeatNow),
+    wakeRelayNow: () => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.wakeRelayNow),
     setOffline: (reason) => ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.setOffline, reason),
     onStatusChanged: (listener) => {
       const handler = (_event: unknown, payload: DesktopExecutionNodeStatusView) => listener(payload)

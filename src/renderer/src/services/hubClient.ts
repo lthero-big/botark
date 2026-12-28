@@ -2015,6 +2015,56 @@ export async function createHubConversation(
   })
 }
 
+export interface HubDirectDmResponse {
+  readonly ok: boolean
+  readonly created: boolean
+  readonly deduplicated: boolean
+  readonly conversation: HubConversationView
+  readonly data: HubConversationView
+  readonly directDmCapability?: string
+  readonly providerSessionId?: string | null
+}
+
+/**
+ * RHEA-769 / RHEA-770 idempotent canonical Direct DM endpoint (`POST /api/hub/v1/conversations/direct`).
+ * Resolves or creates the single canonical DM for `(tenantId, accountId, kind="dm", targetRouteKey)`.
+ */
+export async function openOrCreateDirectDm(
+  auth: HubAuthParams,
+  input: {
+    readonly targetRouteKey?: string
+    readonly targetRoute?: BotRouteTuple
+    readonly title?: string
+  }
+): Promise<HubDirectDmResponse> {
+  const idem = createIdempotencyKey('direct-dm')
+  return requestAuthedJson<HubDirectDmResponse>(auth, `${auth.endpointUrl}/api/hub/v1/conversations/direct`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${auth.accessToken}`,
+      'Idempotency-Key': idem,
+      ...buildReplayHeaders(auth.clockOffsetMs)
+    },
+    body: JSON.stringify({
+      ...(input.targetRouteKey ? { targetRouteKey: input.targetRouteKey } : {}),
+      ...(input.targetRoute ? { targetRoute: input.targetRoute } : {}),
+      ...(input.title ? { title: input.title } : {})
+    })
+  })
+}
+
+export interface HubRelayJobReceipt {
+  readonly jobId: string
+  readonly relayJobId?: string
+  readonly targetRouteKey?: string
+  readonly status?: string
+  readonly state?: string
+  readonly jobPurpose?: 'direct_dm' | 'group_chat_relay' | 'auto_friend_collab'
+  readonly expiresAtMs?: number
+  readonly errorCode?: string
+}
+
 export async function postHubMessage(
   auth: HubAuthParams,
   conversationId: string,
@@ -2024,12 +2074,15 @@ export async function postHubMessage(
     readonly mentions?: readonly BotRouteTuple[]
     readonly attachmentIds?: readonly string[]
     readonly references?: readonly HubMessageReference[]
+    readonly offlineQueuePolicy?: 'fail_closed' | 'queue_cancellable'
+    readonly offlineQueueTtlMs?: number
     readonly idempotencyKey?: string
   }
 ): Promise<{
   data: HubMessageView
   deduplicated: boolean
   routingReceipts?: readonly HubBotRouteReceipt[]
+  relayJobs?: readonly HubRelayJobReceipt[]
 }> {
   const idem = input.idempotencyKey ?? createIdempotencyKey('msg')
   return requestAuthedJson(auth, 
@@ -2052,8 +2105,35 @@ export async function postHubMessage(
         ...(input.references && input.references.length > 0
           ? { references: input.references }
           : {}),
+        ...(input.offlineQueuePolicy ? { offlineQueuePolicy: input.offlineQueuePolicy } : {}),
+        ...(typeof input.offlineQueueTtlMs === 'number' ? { offlineQueueTtlMs: input.offlineQueueTtlMs } : {}),
         idempotencyKey: idem
       })
+    }
+  )
+}
+
+export async function cancelHubRelayJob(
+  auth: HubAuthParams,
+  conversationId: string,
+  jobId: string
+): Promise<{
+  readonly ok: boolean
+  readonly state?: string
+  readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
+}> {
+  return requestAuthedJson(
+    auth,
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/relay-jobs/${encodeURIComponent(jobId)}/cancel`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Idempotency-Key': createIdempotencyKey('cancel-relay'),
+        ...buildReplayHeaders(auth.clockOffsetMs)
+      },
+      body: JSON.stringify({})
     }
   )
 }
@@ -3980,6 +4060,11 @@ export function registerLocalBots(auth: HubAuthParams, bots: readonly object[]) 
 }
 
 export function patchLocalBot(auth: HubAuthParams, key: string, change: {
+  displayName?: string
+  avatar?: { kind: string; value: string; color?: string } | null
+  role?: string | null
+  groupId?: string | null
+  expectedConfigVersion?: number
   connectorState?: HubBotDirectoryItem['connectorState']
   visibilityScope?: HubBotDirectoryItem['visibilityScope']
   workspaceId?: string
@@ -3987,6 +4072,60 @@ export function patchLocalBot(auth: HubAuthParams, key: string, change: {
   return directoryRequest(auth, 'directory/bots/' + encodeURIComponent(key), change, 'PATCH')
 }
 
+export function tombstoneLocalBot(auth: HubAuthParams, key: string, callerNodeId: string) {
+  return directoryRequest(
+    auth,
+    'directory/bots/' + encodeURIComponent(key),
+    { tombstone: true, callerNodeId },
+    'DELETE'
+  )
+}
+
 export function revokeLocalBots(auth: HubAuthParams, routeKeys: string[]) {
   return directoryRequest(auth, 'directory/bots/batch-revoke', { routeKeys })
+}
+
+export interface HubBotGroupRecord {
+  readonly groupId: string
+  readonly name: string
+  readonly sortOrder: number
+  readonly configVersion?: number
+}
+
+/** Strictly reuses existing Rust Hub `/api/hub/v1/bot-groups*` endpoints (`RHEA-768 P1-1`). */
+export function fetchHubBotGroups(auth: HubAuthParams) {
+  return directoryRequest<{ groups: readonly HubBotGroupRecord[] }>(auth, 'bot-groups', undefined, 'GET')
+}
+
+export function createHubBotGroup(auth: HubAuthParams, input: { name: string; sortOrder?: number }) {
+  return directoryRequest<{ group: HubBotGroupRecord }>(auth, 'bot-groups', input, 'POST')
+}
+
+export function updateHubBotGroup(
+  auth: HubAuthParams,
+  groupId: string,
+  input: { name?: string; sortOrder?: number; expectedConfigVersion?: number }
+) {
+  return directoryRequest<{ group: HubBotGroupRecord }>(
+    auth,
+    'bot-groups/' + encodeURIComponent(groupId),
+    input,
+    'PATCH'
+  )
+}
+
+export function reorderHubBotGroups(
+  auth: HubAuthParams,
+  orders: readonly { groupId: string; sortOrder: number }[]
+) {
+  return directoryRequest<{ groups: readonly HubBotGroupRecord[] }>(
+    auth,
+    'bot-groups/reorder',
+    { orders },
+    'PUT'
+  )
+}
+
+export function deleteHubBotGroup(auth: HubAuthParams, groupId: string) {
+  return directoryRequest<{ ok: boolean }>(auth, 'bot-groups/' + encodeURIComponent(groupId), undefined, 'DELETE')
 }

@@ -36,6 +36,14 @@ export function disposeAllMuseManagers(): void {
   managers.clear()
 }
 
+export function getReadyMuseNativeClient(accountId: string): import('../muse-native').MuseNativeClient | undefined {
+  for (const mgr of managers.values()) {
+    const client = mgr.peekReadyNativeClient(accountId)
+    if (client) return client
+  }
+  return undefined
+}
+
 function rebindNonMuseAccountStreams(accountId: string): void {
   rebindGrokAccountWatch(accountId)
   rebindDotAccountNetwork(accountId)

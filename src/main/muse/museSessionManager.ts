@@ -1146,6 +1146,17 @@ export class MuseSessionManager {
     return museTransportMode() === 'native' && Boolean(this.native.peek(accountId)?.gateway.isReady())
   }
 
+  /**
+   * Read-only accessor for isolated direct DM relay execution (`museRelay.ts`).
+   * Returns the native client ONLY when native transport is active and `gateway.isReady()`.
+   * NEVER falls back to WebContentsView DOM hooks or mutates `activeStreams` / `activeSessionId`.
+   */
+  peekReadyNativeClient(accountId: string): MuseNativeClient | undefined {
+    if (museTransportMode() !== 'native') return undefined
+    const client = this.native.peek(accountId)
+    return client?.gateway.isReady() ? client : undefined
+  }
+
   private async hasSessionCookie(accountId: string, signal?: AbortSignal): Promise<boolean> {
     const ses = electronSession.fromPartition(partitionForAccount(accountId))
     const read = () => ses.cookies.get({ name: 'hatch_sess' })
