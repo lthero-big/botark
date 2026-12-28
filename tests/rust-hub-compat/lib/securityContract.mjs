@@ -1,9 +1,9 @@
 /**
- * Shared Hub security contract allowlists and bind-policy assertions for
- * Rust Hub protocol regression suites (`tests/rust-hub-compat/verify-hub-parity.mjs`).
+ * Shared Hub audit contract allowlists for Rust Hub protocol regression suites
+ * (`tests/rust-hub-compat/verify-hub-parity.mjs`).
  *
  * Extracted from the retired TS Hub prototype (RHEA-764) so protocol/security
- * regression gates remain completely self-contained and zero-dependency.
+ * regression gates remain self-contained and zero-dependency.
  */
 
 export const ALLOWED_AUDIT_ACTIONS = Object.freeze([
@@ -59,26 +59,3 @@ export const ALLOWED_AUDIT_REASONS = Object.freeze([
   'EXECUTION_NODE_OFFLINE',
   'AMBIGUOUS_NAME_ROUTING'
 ])
-
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost'])
-
-export function isLoopbackHost(host) {
-  return LOOPBACK_HOSTS.has(String(host).trim().toLowerCase())
-}
-
-export function assertSafeBindPolicy(host, tls) {
-  if (isLoopbackHost(host)) return
-  if (!tls) {
-    throw Object.assign(
-      new Error(`Refusing to bind non-loopback host "${host}" without TLS 1.3 (key + cert required)`),
-      { code: 'TLS_REQUIRED', status: 500, details: { host } }
-    )
-  }
-  const version = tls.tlsVersion ?? '1.3'
-  if (version !== '1.3') {
-    throw Object.assign(
-      new Error(`Non-loopback Hub transport strictly requires TLS 1.3 (got TLS ${version})`),
-      { code: 'TLS_REQUIRED', status: 500, details: { host, tlsVersion: version } }
-    )
-  }
-}

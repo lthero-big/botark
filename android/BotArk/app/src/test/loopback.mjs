@@ -28,12 +28,18 @@ function routeKeyOf(route) {
 }
 
 function readJsonBody(req) {
-  return new Promise((resolveBody) => {
+  return new Promise((resolveBody, rejectBody) => {
     const chunks = []
+    req.on('error', rejectBody)
     req.on('data', (c) => chunks.push(c))
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8')
-      resolveBody(raw ? JSON.parse(raw) : {})
+      if (!raw) return resolveBody({})
+      try {
+        resolveBody(JSON.parse(raw))
+      } catch (err) {
+        rejectBody(Object.assign(new Error('Invalid JSON request body'), { code: 'INVALID_JSON', cause: err }))
+      }
     })
   })
 }
@@ -98,9 +104,10 @@ class AndroidLoopbackHubInstance {
     const auth = String(req.headers.authorization ?? '')
     if (!auth.startsWith('Bearer ')) return null
     const tok = auth.slice(7).trim()
+    const now = Date.now()
     for (const dev of Object.values(this.state.devices)) {
       if (dev.accessToken === tok) {
-        if (dev.revoked) return null
+        if (dev.revoked || dev.accessExpiresAtMs <= now) return null
         return dev
       }
     }
@@ -131,7 +138,7 @@ class AndroidLoopbackHubInstance {
         hubId: this.hubId,
         accountId: dev.accountId,
         conversationId: conv.conversationId,
-        opaqueCursor: `cur:${conv.conversationId}:${conv.messages.length}`,
+        opaqueCursor: `cur:${conv.conversationId}:${conv.events.length}`,
         event
       })
     }
@@ -229,7 +236,7 @@ class AndroidLoopbackHubInstance {
     if (method === 'GET' && (pathname === '/health' || pathname === '/api/hub/v1/health')) {
       return writeJson(res, 200, {
         ok: true,
-        runtime: 'rust',
+        runtime: 'loopback-fixture',
         hubId: this.hubId,
         hubVersion: '0.27.1',
         protocolVersion: PROTOCOL_VERSION,
@@ -298,11 +305,11 @@ class AndroidLoopbackHubInstance {
     if (method === 'POST' && pathname === '/api/hub/v1/sessions/refresh') {
       const body = await readJsonBody(req)
       const rt = String(body.refreshToken ?? '')
+      const now = Date.now()
       const dev = Object.values(this.state.devices).find((d) => d.refreshToken === rt)
-      if (!dev || dev.revoked) {
+      if (!dev || dev.revoked || dev.refreshExpiresAtMs <= now) {
         return writeJson(res, 401, { ok: false, code: 'UNAUTHORIZED' })
       }
-      const now = Date.now()
       dev.accessToken = `acc_${randomBytes(16).toString('hex')}`
       dev.refreshToken = `ref_${randomBytes(16).toString('hex')}`
       dev.accessExpiresAtMs = now + this.accessTtlMs
@@ -682,6 +689,16 @@ class AndroidLoopbackHubInstance {
     }
     const conversationId = url.searchParams.get('conversationId') || null
     const afterCursor = url.searchParams.get('afterCursor') || null
+    if (conversationId) {
+      const conv = this.state.conversations[conversationId]
+      if (!conv || !this.canAccessConversation(conv, dev.accountId)) {
+        return writeHttpUpgradeRejection(socket, 403, 'Forbidden', {
+          ok: false,
+          code: 'FORBIDDEN',
+          message: 'Not authorized to subscribe to this conversation'
+        })
+      }
+    }
 
     const clientEntry = { deviceId: dev.deviceId, conversationId, conn: null }
     const conn = acceptWebSocketUpgrade(req, socket, head, {}, {
@@ -733,7 +750,15 @@ class AndroidLoopbackHubInstance {
 
   async start() {
     this.server = http.createServer((req, res) => {
-      void this.handleHttp(req, res)
+      this.handleHttp(req, res).catch((err) => {
+        if (res.headersSent) return
+        const status = err?.code === 'INVALID_JSON' ? 400 : 500
+        writeJson(res, status, {
+          ok: false,
+          code: err?.code === 'INVALID_JSON' ? 'INVALID_JSON' : 'INTERNAL_ERROR',
+          message: err instanceof Error ? err.message : String(err)
+        })
+      })
     })
     this.server.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket, head))
     await new Promise((resolveStart) => this.server.listen(this.port, '127.0.0.1', resolveStart))
