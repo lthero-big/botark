@@ -1,7 +1,7 @@
 //! Text anchors use folded UTF-16 offsets, including overlapping occurrences.
 use crate::models::MessageTextQuoteSelector as Selector;
 use crate::security::assert_no_secrets;
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 fn fold(text: &str) -> String {
     text.split(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
@@ -12,14 +12,20 @@ fn fold(text: &str) -> String {
 
 fn rendered(text: &str) -> String {
     let mut out = String::new();
-    for event in Parser::new(text) {
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    for event in Parser::new_ext(text, options) {
         match event {
             Event::Text(s) | Event::Code(s) => out.push_str(&s),
             Event::SoftBreak
             | Event::HardBreak
             | Event::Rule
+            | Event::End(TagEnd::CodeBlock | TagEnd::TableCell | TagEnd::TableRow)
             | Event::Start(
                 Tag::Paragraph
+                | Tag::TableHead
+                | Tag::TableRow
+                | Tag::TableCell
                 | Tag::Item
                 | Tag::Heading { .. }
                 | Tag::CodeBlock(_)

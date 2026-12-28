@@ -31,8 +31,15 @@ internal fun versionNumber(value: String): Long {
 @Serializable internal data class Grant(val deviceId: String, val fingerprint: String, val token: String,
     val refresh: String, val expires: Long, val attachmentRead: Boolean = false, val syncWrite: Boolean? = null,
     val deviceManage: Boolean = false)
-@Serializable internal data class Pending(val room: String, val text: String, val id: String = UUID.randomUUID().toString(),
-    val mentions: List<BotRoute> = emptyList(), val reply: String? = null, val files: List<Upload> = emptyList())
+@Serializable internal data class Pending(
+    val room: String,
+    val text: String,
+    val id: String = UUID.randomUUID().toString(),
+    val mentions: List<BotRoute> = emptyList(),
+    val reply: String? = null,
+    val files: List<Upload> = emptyList(),
+    val quoteSelection: MessageTextQuoteSelector? = null
+)
 @Serializable internal data class HubState(
     val profile: HubProfile, val grant: Grant? = null, val queue: List<Pending> = emptyList(),
     val previews: JsonArray = JsonArray(emptyList()), val history: Map<String, JsonObject> = emptyMap(),
@@ -135,14 +142,15 @@ internal class HttpsHub(
 // One serialized owner per namespace. Never resolve a mutable "current Hub" inside an operation.
 internal class HubClient(initial: HubState, private val port: HubPort, private val version: String,
     private val now: () -> Long = System::currentTimeMillis, private val persist: (HubState) -> Unit) {
-    @Volatile var state = initial
+    @Volatile var state = sanitizeHubState(initial)
         private set
     @Volatile var supportsWorkspace = false
         private set
     private val profile get() = state.profile
     private fun save(next: HubState) {
-        persist(next)
-        state = next
+        val clean = sanitizeHubState(next)
+        persist(clean)
+        state = clean
     }
 
     @Volatile var nodeNotice: String? = null
@@ -606,12 +614,21 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     }
 
     @Synchronized fun enqueue(room: String, text: String, mentions: List<BotRoute> = emptyList(),
-        reply: String? = null, files: List<Upload> = emptyList()) {
+        reply: String? = null, files: List<Upload> = emptyList(),
+        quoteSelection: MessageTextQuoteSelector? = null) {
         ensurePasswordReady()
         check(state.grant != null && !state.blocked && text.isNotBlank() && text.length <= 16000)
         require(state.previews.any { it.jsonObject.field("conversationId") == room })
         require(mentions.all { it.hub == profile.hubId })
-        require(reply == null || state.indexOfMessage(room,reply) >= 0)
+        val replyIndex = if (reply == null) -1 else state.indexOfMessage(room,reply)
+        require(reply == null || replyIndex >= 0)
+        if (quoteSelection != null) {
+            require(reply != null)
+            val targetRow = state.messages(room)[replyIndex]
+            require(isSelectionQuotableMessage(targetRow, room))
+            val targetVersion = targetRow["version"]?.jsonPrimitive?.intOrNull
+            require(findQuoteHighlightRange(targetRow.displayBody(), quoteSelection, targetVersion) != null)
+        }
         if (files.isNotEmpty() && state.grant?.attachmentRead != true) throw HubRejected(403)
         require(files.size <= 10 && files.distinctBy { it.key }.size == files.size)
         files.forEach {
@@ -619,7 +636,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             checkImageSize(java.util.Base64.getDecoder().decode(it.data).size.toLong())
         }
         save(state.copy(queue = state.queue + Pending(room, text, mentions = mentions.distinct(),
-            reply = reply, files = files)))
+            reply = reply, files = files, quoteSelection = quoteSelection)))
         nodeNotice = null
     }
 
@@ -668,12 +685,33 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 call("conversations/${msg.room}/messages", token(), buildJsonObject {
                     put("text", msg.text)
                     msg.reply?.let { put("replyToMessageId",it) }
+                    if (msg.reply != null && msg.quoteSelection != null) {
+                        putJsonArray("references") {
+                            addJsonObject {
+                                put("sourceHubId", profile.hubId)
+                                put("sourceConversationId", msg.room)
+                                put("sourceMessageId", msg.reply)
+                                put("selection", msg.quoteSelection.toJsonObject())
+                            }
+                        }
+                    }
                     if (attachments.isNotEmpty()) putJsonArray("attachmentIds") { attachments.forEach { add(it) } }
                     if (msg.mentions.isNotEmpty()) put("mentions", Json.encodeToJsonElement(msg.mentions))
                 }, msg.id)
             } catch (e: NodeOffline) {
                 nodeNotice = NODE_NOTICE + "消息仍在本机待发。"
                 continue
+            } catch (e: HubRejected) {
+                val invalidSelection = msg.quoteSelection != null && (
+                    (e.status == 400 && e.errorCode == "INVALID_QUOTE_SELECTION") ||
+                        (e.status == 404 && e.errorCode == "MESSAGE_UNAVAILABLE")
+                )
+                if (invalidSelection) {
+                    save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
+                    nodeNotice = "引用的原文选区已变更或不可用，待发消息已取消发送，请重新引用后再试。"
+                    continue
+                }
+                throw e
             }
             if (build.runtime == "rust") {
                 result.checkOwner(profile)
@@ -773,7 +811,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 require(ids.add(message.id("messageId")) && message.getValue("seq").jsonPrimitive.long > 0)
             }
         }
-        return JsonObject(snap - "visiblePosition")
+        return sanitizeHistoryView(JsonObject(snap - "visiblePosition"))
     }
 
     private fun cache(room: String, view: JsonObject) {
@@ -825,21 +863,104 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             .readWindow(profile,link,previous,earlier)
     }
 
+    private fun buildReferencePointer(ref: JsonObject, link: MessageLink, files: List<String>): JsonObject =
+        buildJsonObject {
+            put("sourceHubId", profile.hubId)
+            put("sourceConversationId", link.room)
+            put("sourceMessageId", link.message)
+            putJsonArray("sourceAttachmentIds") { files.forEach { add(it) } }
+            val selector = parseQuoteSelectorOrNull(ref["selection"])
+                ?: parseQuoteSelectorOrNull(ref["resolvedSelection"])
+            if (selector != null) {
+                put("selection", selector.toJsonObject())
+            } else if (isSelectionReferenceObject(ref)) {
+                put("selection", REDACTED_SELECTION_JSON)
+                put("selectionStatus", ref.string("selectionStatus") ?: QuoteSelectionStatus.UNAVAILABLE.wire)
+            }
+        }
+
     @Synchronized fun resolveReference(ref: JsonObject): ReferencePreview {
         ensurePasswordReady()
         val link = MessageLink(ref.id("sourceConversationId"),ref.id("sourceMessageId"),ref.id("sourceHubId"),null)
         require(!state.blocked && link.matches(state))
         val files = ref["sourceAttachmentIds"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content }
         require(files.size <= 10 && files.all(::stableId))
-        val pointer = buildJsonObject {
-            put("sourceHubId",profile.hubId)
-            put("sourceConversationId",link.room)
-            put("sourceMessageId",link.message)
-            putJsonArray("sourceAttachmentIds") { files.forEach { add(it) } }
-        }
+        val pointer = buildReferencePointer(ref, link, files)
         return call("messages/references/resolve",token(),buildJsonObject {
             putJsonArray("references") { add(pointer) }
         }).readReference(profile,link,files)
+    }
+
+    @Synchronized fun resolveReferenceOutcome(ref: JsonObject): ReferenceOutcome {
+        ensurePasswordReady()
+        val sourceHubId = ref.id("sourceHubId")
+        val link = MessageLink(ref.id("sourceConversationId"), ref.id("sourceMessageId"), sourceHubId, null)
+        require(!state.blocked)
+        if (sourceHubId != profile.hubId) {
+            return ReferenceOutcome.Degraded(
+                link = link,
+                status = QuoteSelectionStatus.CROSS_HUB,
+                message = QuoteSelectionStatus.CROSS_HUB.degradedNotice!!,
+                canJumpToMessage = false
+            )
+        }
+        require(link.matches(state))
+        val files = ref["sourceAttachmentIds"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content }
+        require(files.size <= 10 && files.all(::stableId))
+        val pointer = buildReferencePointer(ref, link, files)
+        val isSelectionRef = isSelectionReferenceObject(ref)
+        return call("messages/references/resolve", token(), buildJsonObject {
+            putJsonArray("references") { add(pointer) }
+        }).readReferenceOutcome(profile, link, files, isSelectionRef)
+    }
+
+    /**
+     * Immediately wipes any cached selection snippet for [ref] inside [room]'s persisted history
+     * when live server resolution reports edit mismatch, deletion, revocation, or cross-hub status.
+     */
+    @Synchronized fun redactCachedReference(
+        room: String,
+        messageId: String?,
+        ref: JsonObject,
+        status: QuoteSelectionStatus
+    ): Boolean {
+        if (status.isAuthorizedExcerpt) return false
+        val view = state.history[room] ?: return false
+        val messages = view["messages"] as? JsonArray ?: return false
+        val targetHub = ref.string("sourceHubId") ?: return false
+        val targetConv = ref.string("sourceConversationId") ?: return false
+        val targetMsg = ref.string("sourceMessageId") ?: return false
+        var changed = false
+        val updatedMessages = messages.map { elem ->
+            val row = elem as? JsonObject ?: return@map elem
+            if (messageId != null && row.string("messageId") != messageId) return@map row
+            val refs = row["references"] as? JsonArray ?: return@map row
+            var rowChanged = false
+            val updatedRefs = refs.map { refElem ->
+                val item = refElem as? JsonObject ?: return@map refElem
+                val matches = item.string("sourceHubId") == targetHub &&
+                    item.string("sourceConversationId") == targetConv &&
+                    item.string("sourceMessageId") == targetMsg &&
+                    isSelectionReferenceObject(item)
+                if (!matches) return@map item
+                val clean = sanitizeReferenceObject(
+                    JsonObject(item + ("selectionStatus" to JsonPrimitive(status.wire)) +
+                        ("selection" to REDACTED_SELECTION_JSON) +
+                        ("resolvedSelection" to JsonNull))
+                )
+                if (clean != item) rowChanged = true
+                clean
+            }
+            if (!rowChanged) row else {
+                changed = true
+                JsonObject(row + ("references" to JsonArray(updatedRefs)))
+            }
+        }
+        if (changed) {
+            val nextView = JsonObject(view + ("messages" to JsonArray(updatedMessages)))
+            save(state.copy(history = state.history + (room to nextView)))
+        }
+        return changed
     }
 
     @Synchronized fun referenceImage(ref: JsonObject, attachment: String): ByteArray {

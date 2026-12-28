@@ -26,8 +26,6 @@
  *   - `rust/botark-hub/src/hub_state.rs` `DEFAULT_MIN_CLIENT_VERSION`:
  *     backward-compatibility floor (intentionally stays at `0.27.0` during
  *     `0.27.1` isolated trial so existing `0.27.0` clients are not blocked).
- *   - `src/main/hubPrototype/httpServer.ts`:
- *     frozen legacy TS Hub (`18842`) historical rollback baseline.
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -39,11 +37,6 @@ export const VERSION_ALIGNMENT_EXEMPTIONS = Object.freeze([
     target: 'rust/botark-hub/src/hub_state.rs (DEFAULT_MIN_CLIENT_VERSION)',
     reason:
       'Backward-compatibility minimum client floor; intentionally retained at 0.27.0 during 0.27.1 isolated trial so existing 0.27.0 clients remain compatible.'
-  },
-  {
-    target: 'src/main/hubPrototype/httpServer.ts',
-    reason:
-      'Frozen legacy TypeScript Hub (18842) historical rollback baseline; must not be modified by Rust-First release bumps.'
   }
 ])
 

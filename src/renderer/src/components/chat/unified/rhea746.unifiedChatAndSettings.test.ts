@@ -649,7 +649,7 @@ describe('RHEA-746: Unified Local + Hub Chat Experience & Functional Settings IA
     expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false')
   })
 
-  it('keeps local MessageList scroll container intact, removes dead LunaHubWorkspace.tsx, and preserves TS 18842 rollback baseline', () => {
+  it('keeps local MessageList scroll container intact, removes dead LunaHubWorkspace.tsx, and confirms legacy TS Hub is retired in favor of sole Rust Hub', () => {
     const { localBot, localAccount } = seedSyntheticLocalAndHub()
     const listView = mount(
       createElement(MessageList, {
@@ -667,9 +667,12 @@ describe('RHEA-746: Unified Local + Hub Chat Experience & Functional Settings IA
     expect(
       existsSync(resolve(__dirname, '../../hub-client/LunaHubWorkspace.tsx'))
     ).toBe(false)
-    // TS 18842 temporary rollback baseline preserved untouched
+    // Legacy standalone TS Hub retired (RHEA-764); Rust Hub is the sole backend
     expect(
       existsSync(resolve(__dirname, '../../../../../main/hubPrototype/httpServer.ts'))
+    ).toBe(false)
+    expect(
+      existsSync(resolve(__dirname, '../../../../../../rust/botark-hub/src/main.rs'))
     ).toBe(true)
   })
 
