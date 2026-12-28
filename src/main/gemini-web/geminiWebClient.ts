@@ -1061,6 +1061,8 @@ async function uploadGeminiWebAttachmentsWithSession(
 
 export interface SendGeminiWebMessageParams {
   isolated?: AbortController
+  /** Only set to true by `geminiRelay` after verifying `sessionId` against the persistent 5-tuple `RelaySessionStore` whitelist. */
+  relayOwnedSessionVerified?: boolean
   accountId: string
   conversationId: string
   sessionId?: string
@@ -1087,7 +1089,9 @@ export async function sendAndStreamGeminiWebMessage(
     throw new GeminiWebRpcError(preflight.failure.status, preflight.failure.message, preflight.failure.code)
   }
   const messageId = params.clientMessageId || randomUUID()
-  if (params.isolated && params.sessionId) throw new Error('Relay requires a fresh session')
+  if (params.isolated && params.sessionId && !params.relayOwnedSessionVerified) {
+    throw new Error('Relay requires a fresh session')
+  }
   if (!params.isolated) cancelGeminiWebRun(accountId)
 
   const controller = params.isolated ?? new AbortController()

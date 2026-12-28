@@ -1,4 +1,6 @@
 import { useLocalDirectory } from '@/services/useLocalDirectory'
+import { buildLocalRouteMapping, resolveLocalBotForHubRoute } from '@/lib/botRouteMapping'
+import { buildBotRouteKey } from '@shared/richMessage'
 import { mountWebE2eHarness } from './lib/webE2eHarnessGate'
 import { desktopCopy } from '@/lib/desktopCopy'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -150,38 +152,53 @@ export default function App() {
   const activeHubPreview = activeHubScope?.previews.find((p) => p.conversationId === activeHubConvId)
   const activeHubConvKind = activeHubConv?.kind ?? activeHubPreview?.kind
 
-  // When a Hub DM Bot is open, resolve a real Bot descriptor so the collapsible right
-  // InfoPanel displays that platform's genuine per-bot management & guidelines!
+  const accounts = useBotStore((s) => s.accounts)
+  const [routeKeyToLocalBotId, setRouteKeyToLocalBotId] = useState<ReadonlyMap<string, string>>(new Map())
+  useEffect(() => {
+    if (!activeHubProfile?.hubId || !activeHubSession?.accountId || !activeHubSession?.deviceId) {
+      setRouteKeyToLocalBotId(new Map())
+      return
+    }
+    let cancelled = false
+    void buildLocalRouteMapping(
+      activeHubProfile.hubId,
+      activeHubSession.accountId,
+      activeHubSession.deviceId,
+      bots,
+      accounts
+    ).then((res) => {
+      if (!cancelled) setRouteKeyToLocalBotId(res.routeKeyToLocalBotId)
+    }).catch(() => undefined)
+    return () => { cancelled = true }
+  }, [activeHubProfile?.hubId, activeHubSession?.accountId, activeHubSession?.deviceId, bots, accounts])
+
+  // When a Hub DM Bot is open, resolve a real Bot descriptor deterministically via
+  // `localBotId ↔ routeKey` mapping (NEVER falling back to `displayName` matching — RHEA-768 P0-4).
   const hubDmBotOverride = useMemo<{ bot: Bot; account: BotAccount } | null>(() => {
     if (activeSurface !== 'hub-conversation' || activeHubConvKind !== 'dm' || !activeHubScope || !activeHubConvId) {
       return null
     }
     const botParticipant = activeHubConv?.participants.find((p) => p.kind === 'bot')
-    const providerId: PlatformId = isKnownPlatformId(botParticipant?.route?.providerId)
-      ? botParticipant.route.providerId
+    const targetRoute = botParticipant?.route ?? activeHubConv?.primaryBotRoute ?? activeHubPreview?.primaryBotRoute
+    const targetRouteKey = targetRoute ? buildBotRouteKey(targetRoute) : undefined
+    const providerId: PlatformId = isKnownPlatformId(targetRoute?.providerId)
+      ? targetRoute.providerId
       : isKnownPlatformId(botParticipant?.platformId)
         ? botParticipant.platformId
         : 'grok'
-    const dirBot = activeHubScope.bots.find(
-      (b) =>
-        (botParticipant?.route &&
-          b.route.providerId === botParticipant.route.providerId &&
-          b.route.accountId === botParticipant.route.accountId &&
-          b.route.botId === botParticipant.route.botId) ||
-        b.displayName === (botParticipant?.displayName ?? activeHubPreview?.title)
-    )
-    const botId = botParticipant?.route?.botId ?? dirBot?.route.botId ?? `hub-dm-${activeHubConvId}`
+    const dirBot = targetRouteKey
+      ? activeHubScope.bots.find((b) => b.routeKey === targetRouteKey)
+      : undefined
+    const botId = targetRoute?.botId ?? dirBot?.route.botId ?? `hub-dm-${activeHubConvId}`
     const accountId =
-      botParticipant?.route?.accountId ??
+      targetRoute?.accountId ??
       dirBot?.route.accountId ??
       activeHubSession?.accountId ??
       `hub-acc-${activeHubConvId}`
 
-    const existingLocal = bots.find(
-      (b) => b.id === botId || (b.platformId === providerId && b.activeAccountId === accountId)
-    )
+    const existingLocal = resolveLocalBotForHubRoute(targetRouteKey, bots, routeKeyToLocalBotId)
     if (existingLocal) {
-      const acc = useBotStore.getState().accounts[existingLocal.activeAccountId]
+      const acc = accounts[existingLocal.activeAccountId]
       if (acc) return { bot: existingLocal, account: acc }
     }
 
@@ -212,7 +229,7 @@ export default function App() {
       unread: activeHubPreview?.unreadCount ?? 0
     }
     return { bot, account }
-  }, [activeSurface, activeHubConvKind, activeHubScope, activeHubConvId, activeHubConv, activeHubPreview, activeHubSession, bots])
+  }, [activeSurface, activeHubConvKind, activeHubScope, activeHubConvId, activeHubConv, activeHubPreview, activeHubSession, bots, accounts, routeKeyToLocalBotId])
 
   const hubConversationSelected =
     activeSurface === 'hub-conversation' && Boolean(activeHubScope && activeHubConvId)

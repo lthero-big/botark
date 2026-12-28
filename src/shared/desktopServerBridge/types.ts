@@ -147,16 +147,23 @@ export interface DesktopServerProfilesChangedEvent {
   readonly legacyLanMigration: LegacyLanMigrationStatus
 }
 
+export interface LocalExecutionBinding {
+  readonly routeKey: string
+  readonly localAccountId: string
+  readonly selectedAgentId?: string
+}
+
 export interface DesktopExecutionNodeConfigInput {
   readonly catalogBotKeys?: readonly string[]
   /** IPC only. Never serialized to the Hub. */
-  readonly localBindings?: readonly { routeKey: string; localAccountId: string }[]
-  readonly localBinding?: { routeKey: string; localAccountId: string }
+  readonly localBindings?: readonly LocalExecutionBinding[]
+  readonly localBinding?: LocalExecutionBinding
   readonly hubId: string
   readonly accountId: string
   readonly nodeId?: string
   readonly displayName?: string
   readonly exposedBotKeys?: readonly string[]
+  readonly directDmBotKeys?: readonly string[]
   readonly authorizedWorkspaceRoots?: readonly string[]
   readonly heartbeatIntervalMs?: number
   readonly enabled?: boolean
@@ -173,6 +180,7 @@ export interface DesktopExecutionNodeStatusView {
   readonly status: ExecutionNodeOnlineStatus
   readonly catalogBotKeys?: readonly string[]
   readonly exposedBotKeys: readonly string[]
+  readonly directDmBotKeys?: readonly string[]
   readonly authorizedWorkspaceRoots: readonly string[]
   readonly relayActive: boolean
   readonly lastHeartbeatAtMs: number | null
@@ -305,6 +313,7 @@ export interface DesktopExecutionNodeBridge {
   getStatus(): Promise<DesktopExecutionNodeStatusView>
   configure(input: DesktopExecutionNodeConfigInput): Promise<DesktopExecutionNodeStatusView>
   heartbeatNow(): Promise<DesktopExecutionNodeStatusView>
+  wakeRelayNow?(): Promise<{ ok: boolean }>
   setOffline(reason?: string): Promise<DesktopExecutionNodeStatusView>
   onStatusChanged(listener: (status: DesktopExecutionNodeStatusView) => void): () => void
 }

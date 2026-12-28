@@ -129,6 +129,10 @@ export async function watchUntilReply(
     afterMessageId?: string
     timeoutMs?: number
     signal?: AbortSignal
+    /** Suppress all Electron renderer broadcasts (used by isolated Hub direct DM relay). */
+    suppressBroadcast?: boolean
+    /** Optional delta callback for isolated relay progress previews. */
+    onDelta?: (update: { messageId: string; text: string; done: boolean }) => void
   }
 ): Promise<Partial<GrokReplyBubble> & {
   text: string
@@ -142,9 +146,10 @@ export async function watchUntilReply(
   const credentialSignal = activeGrokCredentialSignal(args.accountId)
   const signal = AbortSignal.any([ac.signal, credentialSignal, ...(args.signal ? [args.signal] : [])])
   const { accountId, agentId, sessionId } = args
+  const suppressBroadcast = args.suppressBroadcast === true
   const isRoomTurn = args.conversationId?.startsWith('room-turn-') === true
-  const watchHandle = getGrokAccountWatch(accountId)
-  const streamsInBackground = watchHandle?.watchesSession(agentId, sessionId) ?? false
+  const watchHandle = suppressBroadcast ? undefined : getGrokAccountWatch(accountId)
+  const streamsInBackground = suppressBroadcast ? false : (watchHandle?.watchesSession(agentId, sessionId) ?? false)
   const revisions = new GrokEntryRevisions()
   const bubbles = new Map<string, { entry: ParsedGrokTranscriptEntry; bubble: GrokReplyBubble }>()
   const collectedTools = new Map<string, MuseToolCallView>()
@@ -297,7 +302,8 @@ export async function watchUntilReply(
       }
       bubbles.set(messageId, { entry, bubble })
       receivedReply = true
-      if (isRoomTurn || !streamsInBackground) broadcastGrokEvent({
+      args.onDelta?.({ messageId, text: bubble.text, done: !entry.isStreaming })
+      if (!suppressBroadcast && (isRoomTurn || !streamsInBackground)) broadcastGrokEvent({
         type: 'stream', accountId, conversationId: args.conversationId, agentId,
         sessionId: sessionId || undefined, ...bubble, done: !entry.isStreaming
       })
@@ -366,7 +372,7 @@ export async function watchUntilReply(
         code: str(tf['code'] ?? 'TURN_FAILED'),
         summary: str(tf['summary'] ?? 'Grok Bot 执行该轮对话失败')
       }
-      if (!streamsInBackground && !tapped) broadcastGrokEvent({
+      if (!suppressBroadcast && !streamsInBackground && !tapped) broadcastGrokEvent({
         type: 'turn_failed', accountId, agentId, sessionId: sessionId || undefined,
         turnId: str(tf['turnId'] ?? tf['turn_id']) || undefined, ...turnFailed
       })

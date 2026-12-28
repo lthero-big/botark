@@ -916,4 +916,54 @@ describe('Gemini Web attachment uploads', () => {
     expect(last).toMatchObject({ done: true, text: 'A red square.', sessionId: 'c_imgrec12345678' })
     expect(last && 'error' in last ? last.error : undefined).toBeUndefined()
   })
+
+  it('resumes a verified relayOwnedSessionId on turn 2 with cold cursor cache and rejects unverified isolated sessionId', async () => {
+    const isolatedAc = new AbortController()
+    await expect(
+      sendAndStreamGeminiWebMessage({
+        accountId: 'acct-cold-relay',
+        conversationId: 'conv-relay',
+        sessionId: 'c_coldrelay98765432',
+        isolated: isolatedAc,
+        text: 'Unauthorized hijack attempt',
+        onEvent: () => undefined
+      })
+    ).rejects.toThrow('Relay requires a fresh session')
+
+    const coldConvHtml = `<!doctype html><html><script>WIZ_global_data = {"SNlM0e":"tok"};</script>
+      <script>AF_initDataCallback({key: 'ds:1', data:[null, [[["r_cold_1", ["Turn 1"], null, [1700000000, 0]], [["rc_cold_1", ["Turn 1 answer"], null, [1700000001, 0]]]]]]});</script></html>`
+    const turn2Inner = JSON.stringify([
+      null,
+      ['c_coldrelay98765432', 'r_cold_2'],
+      null,
+      null,
+      [['rc_cold_2', ['Turn 2 remembered Turn 1']]]
+    ])
+    fetchRpc
+      .mockResolvedValueOnce(htmlResponse(coldConvHtml, `${GEMINI_WEB_ORIGIN}/app/coldrelay98765432`))
+      .mockResolvedValueOnce(htmlResponse(APP_HTML))
+      .mockResolvedValueOnce(streamResponse([
+        ")]}'\n\n" + encodeChunk([['wrb.fr', null, turn2Inner]])
+      ]))
+
+    const events: GeminiWebTurnEvent[] = []
+    await sendAndStreamGeminiWebMessage({
+      accountId: 'acct-cold-relay',
+      conversationId: 'conv-relay',
+      sessionId: 'c_coldrelay98765432',
+      isolated: new AbortController(),
+      relayOwnedSessionVerified: true,
+      text: 'Turn 2 question',
+      onEvent: (e) => events.push(e)
+    })
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'stream' && e.done)).toBe(true))
+    const streamCall = fetchRpc.mock.calls.find(([u]) => String(u).includes('/StreamGenerate'))
+    expect(String(streamCall?.[1]?.body ?? '')).toContain('r_cold_1')
+    expect(String(streamCall?.[1]?.body ?? '')).toContain('rc_cold_1')
+    expect(events.filter((e) => e.type === 'stream').at(-1)).toMatchObject({
+      done: true,
+      text: 'Turn 2 remembered Turn 1',
+      sessionId: 'c_coldrelay98765432'
+    })
+  })
 })

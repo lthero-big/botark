@@ -140,6 +140,7 @@ export const BotListItem = memo(function BotListItem({
     [bot.platformId, effectiveStatus, hubNodes]
   )
   const showDisambiguation = identity.isDuplicateName || identity.showHubBadge
+  const showAbnormalExecBadge = execBadge.kind === 'node_offline'
   const pIcon = platformIcon(bot.platformId)
 
   const preview = previewText(last, typing, activity)
@@ -248,62 +249,50 @@ export const BotListItem = memo(function BotListItem({
         renaming={renaming}
         title={bot.name}
         titleNode={
-          showDisambiguation ? (
-            isPinnedTile ? (
+          isPinnedTile ? (
+            showDisambiguation ? (
               <span className="flex flex-col items-center" data-route-key={identity.routeKey}>
                 <span className="max-w-full truncate">{bot.name}</span>
                 <span
                   data-testid={`sidebar-disambiguate-${bot.id}`}
-                  className="mt-0.5 max-w-full truncate rounded bg-status-attention/12 px-1 text-[10px] leading-3.5 font-medium text-status-attention-ink"
+                  className="mt-0.5 max-w-full truncate text-[10px] leading-3.5 font-normal text-ink-muted"
                 >
-                  {identity.disambiguationBadge}
+                  · {identity.disambiguationBadge}
                 </span>
               </span>
-            ) : (
-              <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5" data-route-key={identity.routeKey}>
-                <span className="flex max-w-full items-center gap-1.5">
-                  <span className="min-w-0 truncate text-[14px] leading-5 font-medium text-ink">{bot.name}</span>
-                  <span
-                    data-testid={`sidebar-exec-badge-${bot.id}`}
-                    title={execBadge.detail}
-                    className={cn(
-                      'shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] leading-3.5 font-medium',
-                      execBadge.toneClass
-                    )}
-                  >
-                    {execBadge.compactLabel}
-                  </span>
-                </span>
-                <span
-                  data-testid={`sidebar-disambiguate-${bot.id}`}
-                  className="inline-flex max-w-full items-center gap-1 rounded-full bg-status-attention/12 px-1.5 py-0.2 text-[10px] leading-3.5 font-medium text-status-attention-ink"
-                >
-                  {pIcon && (
-                    <img
-                      src={pIcon}
-                      alt=""
-                      aria-hidden
-                      draggable={false}
-                      className="size-2.5 shrink-0 rounded-[2px] object-cover"
-                    />
-                  )}
-                  <span className="truncate">{identity.disambiguationBadge}</span>
-                </span>
-              </span>
-            )
-          ) : !isPinnedTile && !isCollapsedRail ? (
+            ) : undefined
+          ) : !isCollapsedRail ? (
             <span className="flex min-w-0 flex-1 items-center gap-1.5" data-route-key={identity.routeKey}>
               <span className="min-w-0 truncate text-[14px] leading-5 font-medium text-ink">{bot.name}</span>
-              <span
-                data-testid={`sidebar-exec-badge-${bot.id}`}
-                title={execBadge.detail}
-                className={cn(
-                  'shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] leading-3.5 font-medium',
-                  execBadge.toneClass
-                )}
-              >
-                {execBadge.compactLabel}
-              </span>
+              {pIcon && (
+                <img
+                  src={pIcon}
+                  alt=""
+                  aria-hidden
+                  draggable={false}
+                  className="size-3.5 shrink-0 rounded-sm object-contain opacity-75"
+                />
+              )}
+              {showDisambiguation && (
+                <span
+                  data-testid={`sidebar-disambiguate-${bot.id}`}
+                  className="min-w-0 truncate text-[11.5px] leading-4 font-normal text-ink-muted"
+                >
+                  · {identity.disambiguationBadge}
+                </span>
+              )}
+              {showAbnormalExecBadge && (
+                <span
+                  data-testid={`sidebar-exec-badge-${bot.id}`}
+                  title={execBadge.detail}
+                  className={cn(
+                    'shrink-0 rounded-full px-1.5 py-0.2 text-[9.5px] leading-3.5 font-medium',
+                    execBadge.toneClass
+                  )}
+                >
+                  {execBadge.compactLabel}
+                </span>
+              )}
             </span>
           ) : undefined
         }

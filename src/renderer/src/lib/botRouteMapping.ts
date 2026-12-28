@@ -1,0 +1,347 @@
+import type { BotRouteTuple, HubBotDirectoryItem, HubExecutionNodeStatus, HubPlatformId } from '@shared/hub/types'
+import {
+  directoryNode,
+  freshNode,
+  localDirectDmRelayReady,
+  localRelayReady,
+  supportsLocalAutoCollabRelay,
+  supportsLocalDirectDmRelay
+} from '@shared/hub/botAvailability'
+import type { Bot, BotAccount } from '@/types'
+import { localGrant, localRoutes, type LocalGrant } from '@/services/localNodeAccess'
+
+export interface LocalRouteMappingResult {
+  readonly nodeId: string
+  readonly localBotIdToRouteKey: ReadonlyMap<string, string>
+  readonly routeKeyToLocalBotId: ReadonlyMap<string, string>
+  readonly routeKeyToGrant: ReadonlyMap<string, LocalGrant>
+}
+
+/**
+ * Deterministic `localBotId ↔ routeKey` mapping (`RHEA-768 P0-4`).
+ * Single source of truth shared across Sidebar, Settings, and `App.tsx`.
+ * NEVER falls back to matching by `displayName`.
+ */
+export async function buildLocalRouteMapping(
+  hubId: string,
+  accountId: string,
+  deviceId: string,
+  bots: readonly Bot[],
+  accounts: Readonly<Record<string, BotAccount>>
+): Promise<LocalRouteMappingResult> {
+  const grants = bots.map((b) => localGrant(b, accounts[b.activeAccountId]))
+  const { nodeId, routes } = await localRoutes(hubId, accountId, deviceId, grants)
+  const localBotIdToRouteKey = new Map<string, string>()
+  const routeKeyToLocalBotId = new Map<string, string>()
+  const routeKeyToGrant = new Map<string, LocalGrant>()
+  for (const entry of routes) {
+    localBotIdToRouteKey.set(entry.grant.botId, entry.routeKey)
+    routeKeyToLocalBotId.set(entry.routeKey, entry.grant.botId)
+    routeKeyToGrant.set(entry.routeKey, entry.grant)
+  }
+  return { nodeId, localBotIdToRouteKey, routeKeyToLocalBotId, routeKeyToGrant }
+}
+
+/**
+ * Resolves the local `Bot` corresponding to a Hub route key using ONLY the deterministic
+ * `routeKeyToLocalBotId` map (never by `displayName` or mismatched `desktop-<32hex>` IDs).
+ */
+export function resolveLocalBotForHubRoute(
+  routeKey: string | undefined,
+  bots: readonly Bot[],
+  routeKeyToLocalBotId: ReadonlyMap<string, string>
+): Bot | undefined {
+  if (!routeKey) return undefined
+  const localBotId = routeKeyToLocalBotId.get(routeKey)
+  if (!localBotId) return undefined
+  return bots.find((b) => b.id === localBotId)
+}
+
+export function normalizeBotNameForDisambiguation(name: string): string {
+  return name.trim().toLowerCase()
+}
+
+/**
+ * Computes duplicate normalized display names in a list.
+ * Short account aliases are rendered ONLY when `duplicateNames.has(normalize(name))` (`RHEA-768 P1-5`).
+ */
+export function findDuplicateBotDisplayNames(names: readonly string[]): ReadonlySet<string> {
+  const counts = new Map<string, number>()
+  for (const name of names) {
+    const key = normalizeBotNameForDisambiguation(name)
+    if (!key) continue
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  const dups = new Set<string>()
+  for (const [key, count] of counts) {
+    if (count > 1) dups.add(key)
+  }
+  return dups
+}
+
+export interface UnifiedBotSearchTarget {
+  readonly displayName: string
+  readonly shortAlias?: string
+  readonly providerLabel?: string
+}
+
+/**
+ * Unified search predicate across all 6 entry points (`RHEA-768 P1-5`):
+ * matches strictly on `displayName + shortAlias + providerLabel` (never raw `directoryLabel`).
+ */
+export function matchesUnifiedBotSearch(target: UnifiedBotSearchTarget, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q) return true
+  const hay = [target.displayName, target.shortAlias ?? '', target.providerLabel ?? '']
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+  return hay.includes(q)
+}
+
+export type BotRowPurpose = 'direct_dm' | 'group_or_collab' | 'directory'
+
+export interface BotAvailabilitySummary {
+  readonly selectable: boolean
+  /** `true` when healthy & normal — NO colored badge should be shown (`unslop-ui` #6). */
+  readonly isHealthyNormal: boolean
+  /** Single honest concise reason shown ONLY when unavailable or abnormal. */
+  readonly shortReason?: string
+  /** Severity tone for exception badge ONLY (`warning` | `error` | `muted`). */
+  readonly exceptionTone?: 'warning' | 'error' | 'muted'
+  readonly canDirectDm: boolean
+  readonly canAutoCollab: boolean
+}
+
+export function summarizeHubBotAvailability(
+  bot: HubBotDirectoryItem,
+  nodes: readonly HubExecutionNodeStatus[],
+  connected: boolean,
+  purpose: BotRowPurpose = 'direct_dm',
+  now = Date.now()
+): BotAvailabilitySummary {
+  if (!bot.enabled) {
+    return {
+      selectable: false,
+      isHealthyNormal: false,
+      shortReason: '已撤回',
+      exceptionTone: 'error',
+      canDirectDm: false,
+      canAutoCollab: false
+    }
+  }
+
+  const isCloud = bot.locality === 'cloud_bot'
+  if (isCloud) {
+    const cloudAvailable = bot.onlineStatus === 'online' && bot.availability?.isAvailable !== false
+    if (!connected) {
+      return {
+        selectable: false,
+        isHealthyNormal: false,
+        shortReason: '等待连接',
+        exceptionTone: 'warning',
+        canDirectDm: false,
+        canAutoCollab: false
+      }
+    }
+    if (!cloudAvailable) {
+      return {
+        selectable: false,
+        isHealthyNormal: false,
+        shortReason: bot.onlineStatus === 'error' ? '连接异常' : '未连接',
+        exceptionTone: bot.onlineStatus === 'error' ? 'error' : 'muted',
+        canDirectDm: false,
+        canAutoCollab: false
+      }
+    }
+    const lacksIso =
+      bot.availability?.closedPlatformCollabCapability?.targetSupport?.isolatedSessionMode === 'none'
+    const canCollab = !lacksIso && bot.acceptsDelegation !== false
+    if (purpose === 'group_or_collab' && !canCollab) {
+      return {
+        selectable: false,
+        isHealthyNormal: false,
+        shortReason: '暂不支持协作',
+        exceptionTone: 'muted',
+        canDirectDm: true,
+        canAutoCollab: false
+      }
+    }
+    return {
+      selectable: true,
+      isHealthyNormal: true,
+      canDirectDm: true,
+      canAutoCollab: canCollab
+    }
+  }
+
+  // Desktop local node bot
+  const canDirectDm = connected && localDirectDmRelayReady(bot, nodes, now)
+  const canAutoCollab = connected && localRelayReady(bot, nodes, now)
+  const node = directoryNode(bot, nodes)
+  const nodeFresh = freshNode(node, now)
+
+  if (!connected) {
+    return {
+      selectable: false,
+      isHealthyNormal: false,
+      shortReason: '等待连接',
+      exceptionTone: 'warning',
+      canDirectDm: false,
+      canAutoCollab: false
+    }
+  }
+
+  if (bot.connectorState === 'auth_expired') {
+    return {
+      selectable: false,
+      isHealthyNormal: false,
+      shortReason: '授权过期',
+      exceptionTone: 'error',
+      canDirectDm: false,
+      canAutoCollab: false
+    }
+  }
+  if (bot.connectorState === 'login_required') {
+    return {
+      selectable: false,
+      isHealthyNormal: false,
+      shortReason: '需重新登录',
+      exceptionTone: 'warning',
+      canDirectDm: false,
+      canAutoCollab: false
+    }
+  }
+  if (bot.connectorState === 'error') {
+    return {
+      selectable: false,
+      isHealthyNormal: false,
+      shortReason: '连接异常',
+      exceptionTone: 'error',
+      canDirectDm: false,
+      canAutoCollab: false
+    }
+  }
+
+  if (purpose === 'group_or_collab') {
+    if (!supportsLocalAutoCollabRelay(bot.providerId) || bot.executionCapability !== 'remote_isolated_relay') {
+      return {
+        selectable: false,
+        isHealthyNormal: false,
+        shortReason: '暂不支持协作',
+        exceptionTone: 'muted',
+        canDirectDm,
+        canAutoCollab: false
+      }
+    }
+    if (!nodeFresh) {
+      return {
+        selectable: false,
+        isHealthyNormal: false,
+        shortReason: '节点离线',
+        exceptionTone: 'warning',
+        canDirectDm: false,
+        canAutoCollab: false
+      }
+    }
+    if (!canAutoCollab) {
+      return {
+        selectable: false,
+        isHealthyNormal: false,
+        shortReason: '未授权',
+        exceptionTone: 'muted',
+        canDirectDm,
+        canAutoCollab: false
+      }
+    }
+    return { selectable: true, isHealthyNormal: true, canDirectDm, canAutoCollab: true }
+  }
+
+  // Direct DM / directory mode
+  const directSupported =
+    supportsLocalDirectDmRelay(bot.providerId) &&
+    (bot.directDmCapability === 'remote_isolated_relay' ||
+      (bot.providerId === 'gemini-web' && bot.executionCapability === 'remote_isolated_relay'))
+
+  if (!directSupported) {
+    return {
+      selectable: purpose === 'directory',
+      isHealthyNormal: false,
+      shortReason: '仅本机/官网',
+      exceptionTone: 'muted',
+      canDirectDm: false,
+      canAutoCollab: false
+    }
+  }
+  if (!nodeFresh) {
+    return {
+      selectable: true,
+      isHealthyNormal: false,
+      shortReason: '节点离线',
+      exceptionTone: 'warning',
+      canDirectDm: false,
+      canAutoCollab: false
+    }
+  }
+  if (!canDirectDm) {
+    return {
+      selectable: purpose === 'directory',
+      isHealthyNormal: false,
+      shortReason: '未授权',
+      exceptionTone: 'muted',
+      canDirectDm: false,
+      canAutoCollab: false
+    }
+  }
+  return {
+    selectable: true,
+    isHealthyNormal: true,
+    canDirectDm: true,
+    canAutoCollab
+  }
+}
+
+export function isBotRouteEqual(a?: BotRouteTuple | null, b?: BotRouteTuple | null): boolean {
+  if (!a || !b) return false
+  return (
+    a.hubId === b.hubId &&
+    a.providerId === b.providerId &&
+    a.accountId === b.accountId &&
+    a.botId === b.botId
+  )
+}
+
+export function providerDisplayLabel(providerId: HubPlatformId | string): string {
+  switch (providerId) {
+    case 'meta-muse':
+      return 'Meta Muse'
+    case 'grok':
+      return 'Grok Bot'
+    case 'gemini-web':
+      return 'Gemini Web'
+    case 'gemini':
+      return 'Gemini'
+    case 'dot':
+      return 'ChatGPT Dot'
+    case 'qwen':
+      return 'Qwen'
+    case 'doubao':
+      return 'Doubao'
+    case 'hermes':
+      return 'Hermes'
+    case 'hark':
+      return 'Hark Pro'
+    case 'antigravity':
+      return 'Antigravity'
+    case 'cue':
+      return 'Cue'
+    case 'ds-bot':
+      return 'DS Bot'
+    case 'orca':
+      return 'Orca'
+    case 'today':
+      return 'Today'
+    default:
+      return providerId
+  }
+}

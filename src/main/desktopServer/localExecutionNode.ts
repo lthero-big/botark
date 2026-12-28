@@ -64,6 +64,7 @@ export class LocalExecutionNodeManager {
   private readonly platform: 'mac' | 'windows' | 'linux'
   private catalogBotKeys: string[] = []
   private exposedBotKeys: string[] = []
+  private directDmBotKeys: string[] = []
   private authorizedWorkspaceRoots: string[] = []
   private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS
   private status: ExecutionNodeOnlineStatus = 'offline'
@@ -100,6 +101,7 @@ export class LocalExecutionNodeManager {
       status: this.status,
       catalogBotKeys: [...this.catalogBotKeys],
       exposedBotKeys: [...this.exposedBotKeys],
+      directDmBotKeys: [...this.directDmBotKeys],
       authorizedWorkspaceRoots: [...this.authorizedWorkspaceRoots],
       relayActive: Boolean(this.relay?.isRunning()),
       lastHeartbeatAtMs: this.lastHeartbeatAtMs,
@@ -172,6 +174,11 @@ export class LocalExecutionNodeManager {
         new Set(input.exposedBotKeys.map((k) => k.trim()).filter(Boolean))
       )
     }
+    if (Array.isArray(input.directDmBotKeys)) {
+      this.directDmBotKeys = Array.from(
+        new Set(input.directDmBotKeys.map((k) => k.trim()).filter(Boolean))
+      )
+    }
     if (Array.isArray(input.authorizedWorkspaceRoots)) {
       const canonicalRoots: string[] = []
       for (const rawRoot of input.authorizedWorkspaceRoots) {
@@ -225,6 +232,12 @@ export class LocalExecutionNodeManager {
     })
     this.inFlight = task
     return task
+  }
+
+  /** Same-machine instant wake signal so local Mac DM posts bypass the 2s claim poll interval. */
+  wakeRelayNow(): boolean {
+    if (!this.enabled || this.status !== 'online' || !this.relay) return false
+    return this.relay.wakeNow()
   }
 
   async setOffline(reason = 'desktop_offline'): Promise<DesktopExecutionNodeStatusView> {
@@ -318,6 +331,7 @@ export class LocalExecutionNodeManager {
       status: desiredStatus,
       catalogBotKeys: [...this.catalogBotKeys],
       exposedBotKeys: this.exposedBotKeys,
+      directDmBotKeys: [...this.directDmBotKeys],
       offlineReason: desiredStatus === 'offline' ? (offlineReason ?? 'desktop_offline') : undefined,
       timeoutMs,
       now: this.now
@@ -332,9 +346,14 @@ export class LocalExecutionNodeManager {
       this.emit()
       return this.getStatus()
     }
+    const confirmedDirectKeys = result.ok ? (result.node.directDmBotKeys ?? []) : []
+    const directDmConfirmed = this.directDmBotKeys.every(
+      key => confirmedDirectKeys.includes(key) || (result.ok && result.node.exposedBotKeys.includes(key))
+    )
     if (this.enabled && this.timer && desiredStatus === 'online' && result.ok && result.node.status === 'online' &&
         Math.abs(this.now() - result.node.lastHeartbeatAtMs) <= 90_000 &&
-        this.exposedBotKeys.every(key => result.node.exposedBotKeys.includes(key))) {
+        this.exposedBotKeys.every(key => result.node.exposedBotKeys.includes(key)) &&
+        directDmConfirmed) {
       this.relay?.start(params, this.hubId, this.accountId, secret.deviceId)
     } else {
       this.relay?.stop()
@@ -368,15 +387,21 @@ function containsLocalSecret(text: string): boolean {
     /(?:\bwhsec_[A-Za-z0-9+/=_-]{12,}|\bpersist:[a-zA-Z0-9._:-]{2,}|\bAIza[0-9A-Za-z_-]{20,}|\b(?:SAPISID|__Secure-3PSID|SIDCC)=|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\binternal\.[a-zA-Z0-9._:-]{3,})/.test(text)
 }
 
+const MAX_CONCURRENT_RELAY_JOBS = 4
+const STREAMING_HEARTBEAT_MIN_INTERVAL_MS = 500
+const MAX_PROGRESS_PREVIEW_CHARS = 200
+
 type Progress = {
   phase: 'dispatching' | 'accepted_by_platform' | 'streaming' | 'waiting_platform_approval'
   acceptedAtMs?: number
   platformApprovalRef?: string
+  progressPreview?: string
+  progressPhase?: string
 }
 
 type RelayResult =
   | { outcome: 'completed'; replyText: string; providerSessionId: string; acceptedAtMs?: number }
-  | { outcome: 'failed' | 'timeout' | 'auth_expired' }
+  | { outcome: 'failed' | 'timeout' | 'auth_expired'; acceptedAtMs?: number }
   | { outcome: 'cancelled'; cancellationOutcome: 'remote_interrupted' | 'local_wait_aborted' | 'queued_cancelled' }
 
 export type IsolatedExecutor = (
@@ -385,13 +410,22 @@ export type IsolatedExecutor = (
   report: (progress: Progress) => Promise<void>
 ) => Promise<RelayResult>
 
-/** Only explicitly injected isolated adapters can consume a job. No primary chat fallback. */
+/**
+ * Only explicitly injected isolated adapters can consume a job. No primary chat fallback.
+ * Enforces bounded concurrency by `(providerId, routeKey)`: same bot runs serially while
+ * distinct bots execute concurrently (`RHEA-768 P0-3`).
+ */
 export class LocalRelayWorker {
   private readonly seen = new Map<string, number>()
-  private controller?: AbortController
+  private readonly activeRouteSlots = new Set<string>()
+  private readonly activeControllers = new Set<AbortController>()
+  private readonly routeQueues = new Map<string, Promise<void>>()
   private timer?: ReturnType<typeof setInterval>
   private params?: PostExecutionNodeStatusParams
-  private busy = false
+  private hubId?: string
+  private accountId?: string
+  private deviceId?: string
+  private claiming = false
 
   constructor(
     private readonly adapters: ReadonlyMap<string, IsolatedExecutor>,
@@ -404,89 +438,263 @@ export class LocalRelayWorker {
 
   start(params: PostExecutionNodeStatusParams, hubId: string, accountId: string, deviceId?: string): void {
     this.params = params
-    if (this.timer || !this.adapters.size || !params.exposedBotKeys.length) return
-    const poll = (): void => {
-      if (!this.params || this.busy) return
-      this.busy = true
-      const controller = new AbortController()
-      this.controller = controller
-      void this.consume(this.params, hubId, accountId, controller, deviceId)
-        .catch(() => controller.abort())
-        .finally(() => { this.busy = false })
-    }
-    this.timer = setInterval(poll, 2000)
+    this.hubId = hubId
+    this.accountId = accountId
+    this.deviceId = deviceId
+    const hasRelayKeys = params.exposedBotKeys.length > 0 || (params.directDmBotKeys?.length ?? 0) > 0
+    if (this.timer || !this.adapters.size || !hasRelayKeys) return
+    this.timer = setInterval(() => {
+      void this.poll()
+    }, 2000)
     this.timer.unref?.()
-    poll()
+    void this.poll()
+  }
+
+  /** Trigger an immediate claim cycle (same-machine instant wake signal, bypassing 2s poll). */
+  wakeNow(): boolean {
+    if (!this.timer || !this.params) return false
+    void this.poll()
+    return true
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
     this.params = undefined
-    this.controller?.abort()
+    this.hubId = undefined
+    this.accountId = undefined
+    this.deviceId = undefined
+    for (const controller of this.activeControllers) {
+      controller.abort('worker_stopped')
+    }
+    this.activeControllers.clear()
+    this.activeRouteSlots.clear()
   }
 
-  private async consume(params: PostExecutionNodeStatusParams, hub: string, account: string, controller: AbortController, deviceId?: string): Promise<void> {
-    const { leases } = await this.post(params, 'claim', {
-      maxJobs: 1, waitMs: 0, exposedBotKeys: params.exposedBotKeys, supportedProviders: [...this.adapters.keys()]
-    })
-    if (!Array.isArray(leases) || leases.length !== 1 || controller.signal.aborted) return
-    const job = leases[0] as LocalNodeCollabJobLease
+  private async poll(): Promise<void> {
+    if (this.claiming || !this.params || !this.hubId || !this.accountId) return
+    const freeSlots = MAX_CONCURRENT_RELAY_JOBS - this.activeRouteSlots.size
+    if (freeSlots <= 0) return
+    this.claiming = true
+    const params = this.params
+    const hub = this.hubId
+    const account = this.accountId
+    const deviceId = this.deviceId
+    try {
+      const claimBody: Record<string, unknown> = {
+        maxJobs: freeSlots,
+        waitMs: 0,
+        exposedBotKeys: params.exposedBotKeys,
+        supportedProviders: [...this.adapters.keys()]
+      }
+      if (params.directDmBotKeys?.length) {
+        claimBody['directDmBotKeys'] = params.directDmBotKeys
+      }
+      const res = await this.post(params, 'claim', claimBody)
+      const leases = Array.isArray(res['leases']) ? (res['leases'] as LocalNodeCollabJobLease[]) : []
+      if (!leases.length || !this.timer) return
+
+      for (const job of leases) {
+        const route = job.targetRoute
+        if (!route) continue
+        const routeKey = formatBotRouteKey(route)
+        const slotKey = `${route.providerId}::${routeKey}`
+        if (this.activeRouteSlots.size >= MAX_CONCURRENT_RELAY_JOBS && !this.activeRouteSlots.has(slotKey)) {
+          break
+        }
+        const prevChain = this.routeQueues.get(slotKey) ?? Promise.resolve()
+        const task = prevChain
+          .catch(() => undefined)
+          .then(async () => {
+            if (!this.timer) return
+            this.activeRouteSlots.add(slotKey)
+            const controller = new AbortController()
+            this.activeControllers.add(controller)
+            try {
+              await this.executeLease(job, params, hub, account, controller, deviceId)
+            } catch {
+              controller.abort()
+            } finally {
+              this.activeControllers.delete(controller)
+              this.activeRouteSlots.delete(slotKey)
+            }
+          })
+        this.routeQueues.set(slotKey, task)
+        void task.finally(() => {
+          if (this.routeQueues.get(slotKey) === task) {
+            this.routeQueues.delete(slotKey)
+          }
+        })
+      }
+    } catch {
+      /* transient claim errors retry on next poll or wake */
+    } finally {
+      this.claiming = false
+    }
+  }
+
+  private async executeLease(
+    job: LocalNodeCollabJobLease,
+    params: PostExecutionNodeStatusParams,
+    hub: string,
+    account: string,
+    controller: AbortController,
+    deviceId?: string
+  ): Promise<void> {
+    if (controller.signal.aborted) return
     const now = (params.now ?? Date.now)()
     const route = job.targetRoute
+    const routeKey = formatBotRouteKey(route)
     const execute = this.adapters.get(route.providerId)
     if (job.jobKind === 'group_chat_relay' && (job.nodeId !== params.nodeId || !deviceId ||
-        job.deviceId !== deviceId || job.targetRouteKey !== formatBotRouteKey(route))) return
+        job.deviceId !== deviceId || job.targetRouteKey !== routeKey)) return
     if (!Number.isFinite(job.timeoutMs) || job.timeoutMs <= 0 ||
         (job.jobKind && !['group_chat_relay', 'friend_collab'].includes(job.jobKind))) return
-    if (!execute || !['meta-muse', 'grok', 'gemini-web', 'antigravity', 'hermes', 'hark'].includes(route.providerId) ||
-        route.accountId !== account || route.hubId !== hub || !params.exposedBotKeys.includes(formatBotRouteKey(route)) ||
+
+    const isDirectDm = job.jobPurpose === 'direct_dm'
+    const allowedDirectKeys = params.directDmBotKeys ?? []
+    const routeAuthorized = isDirectDm
+      ? allowedDirectKeys.includes(routeKey) || params.exposedBotKeys.includes(routeKey)
+      : params.exposedBotKeys.includes(routeKey)
+    const allowedProviders = isDirectDm
+      ? ['meta-muse', 'grok', 'gemini-web']
+      : ['meta-muse', 'grok', 'gemini-web', 'antigravity', 'hermes', 'hark']
+    const effectiveSessionId = job.providerSessionId ?? job.collabProviderSessionId ?? null
+    if (!execute || !allowedProviders.includes(route.providerId) ||
+        route.accountId !== account || route.hubId !== hub || !routeAuthorized ||
         job.includesFullHistory !== false || job.isolatedSessionMode !== 'fresh_session' ||
         !/^njl_[a-f0-9-]+$/.test(job.leaseId) || !/^[a-f0-9]{64}$/.test(job.dedupKey) ||
         !Number.isFinite(job.leaseExpiresAtMs) || job.leaseExpiresAtMs <= now ||
-        (job.turnIndex === 1 && job.collabProviderSessionId != null)) return
+        (job.turnIndex === 1 && effectiveSessionId != null)) return
+
     for (const [key, until] of this.seen) if (until <= now) this.seen.delete(key)
     if (this.seen.has(job.dedupKey)) return
     this.seen.set(job.dedupKey, now + 300_000)
+
     let progress: Progress = { phase: 'dispatching' }
     let pending = Promise.resolve()
     let cancelled = false
+    let timedOut = false
+    let revoked = false
+    let latchedAcceptedAtMs: number | undefined
+    let lastStreamingBeatAtMs = 0
+
     const beat = (next: Progress): Promise<void> => {
-      progress = next
+      const prevPhase = progress.phase
+      const prevApprovalRef = progress.platformApprovalRef
+      if (typeof next.acceptedAtMs === 'number' && Number.isFinite(next.acceptedAtMs) && latchedAcceptedAtMs === undefined) {
+        latchedAcceptedAtMs = next.acceptedAtMs
+      }
+      const nowMs = (params.now ?? Date.now)()
+      const isPureStreamingUpdate =
+        next.phase === 'streaming' &&
+        prevPhase === 'streaming' &&
+        !next.platformApprovalRef &&
+        next.platformApprovalRef === prevApprovalRef
+      if (isPureStreamingUpdate && nowMs - lastStreamingBeatAtMs < STREAMING_HEARTBEAT_MIN_INTERVAL_MS) {
+        progress = { ...next, acceptedAtMs: latchedAcceptedAtMs ?? next.acceptedAtMs }
+        return pending
+      }
+      if (next.phase === 'streaming') {
+        lastStreamingBeatAtMs = nowMs
+      }
+      progress = { ...next, acceptedAtMs: latchedAcceptedAtMs ?? next.acceptedAtMs }
       pending = pending.then(async () => {
         if (controller.signal.aborted) return
-        const { phase, acceptedAtMs, platformApprovalRef } = next
-        if (platformApprovalRef && containsLocalSecret(platformApprovalRef)) throw new Error('Rejected approval reference')
-        const res = await this.post(params, 'heartbeat', { phase, acceptedAtMs, platformApprovalRef }, job.leaseId)
-        if (res.revoked || res.cancelRequested) {
-          cancelled = !res.revoked
+        const { phase, platformApprovalRef, progressPreview, progressPhase } = next
+        if (platformApprovalRef && containsLocalSecret(platformApprovalRef)) {
+          throw new Error('Rejected approval reference')
+        }
+        const safePreview =
+          typeof progressPreview === 'string' && progressPreview.trim() && !containsLocalSecret(progressPreview)
+            ? progressPreview.trim().slice(0, MAX_PROGRESS_PREVIEW_CHARS)
+            : undefined
+        const body: Record<string, unknown> = {
+          phase,
+          acceptedAtMs: latchedAcceptedAtMs ?? next.acceptedAtMs,
+          platformApprovalRef,
+          ...(safePreview ? { progressPreview: safePreview } : {}),
+          ...(typeof progressPhase === 'string' && progressPhase.trim()
+            ? { progressPhase: progressPhase.trim().slice(0, 64) }
+            : {})
+        }
+        const res = await this.post(params, 'heartbeat', body, job.leaseId)
+        if (res['revoked'] || res['cancelRequested']) {
+          revoked = Boolean(res['revoked'])
+          cancelled = !res['revoked']
           controller.abort()
         }
       }).catch(() => controller.abort())
       return pending
     }
-    const renewal = setInterval(() => { void beat(progress) }, 10_000)
-    const timeout = setTimeout(() => controller.abort(), Math.min(90_000, job.timeoutMs))
+
+    const renewal = setInterval(() => {
+      void beat({
+        phase: progress.phase,
+        acceptedAtMs: latchedAcceptedAtMs ?? progress.acceptedAtMs,
+        platformApprovalRef: progress.platformApprovalRef
+      })
+    }, 10_000)
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort('timeout')
+    }, Math.min(90_000, job.timeoutMs))
+
     let result: RelayResult
     try {
       await beat(progress)
-      if (controller.signal.aborted) result = { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
-      else result = await execute(job, controller.signal, beat)
+      if (controller.signal.aborted) {
+        result = timedOut
+          ? { outcome: 'timeout', acceptedAtMs: latchedAcceptedAtMs }
+          : { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
+      } else {
+        result = await execute(job, controller.signal, beat)
+      }
     } catch {
-      result = { outcome: 'failed' }
+      result = timedOut ? { outcome: 'timeout', acceptedAtMs: latchedAcceptedAtMs } : { outcome: 'failed' }
     } finally {
       clearInterval(renewal)
       clearTimeout(timeout)
     }
+
     await pending
+    if (revoked) return
+    if (timedOut) {
+      await this.post(
+        params,
+        'complete',
+        {
+          outcome: 'timeout',
+          ...(latchedAcceptedAtMs !== undefined ? { acceptedAtMs: latchedAcceptedAtMs } : {})
+        },
+        job.leaseId
+      )
+      return
+    }
     if (controller.signal.aborted && !cancelled) return
-    if (cancelled && result.outcome !== 'cancelled') result = { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+    if (cancelled && result.outcome !== 'cancelled') {
+      result = { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+    }
     if (result.outcome === 'completed' && (containsLocalSecret(result.replyText) || containsLocalSecret(result.providerSessionId))) {
       result = { outcome: 'failed' }
     }
+    const finalAcceptedAtMs =
+      (result.outcome === 'completed' || result.outcome === 'timeout' || result.outcome === 'failed' || result.outcome === 'auth_expired')
+        ? (result.acceptedAtMs ?? latchedAcceptedAtMs)
+        : latchedAcceptedAtMs
     const body = result.outcome === 'completed'
-      ? { outcome: result.outcome, replyText: result.replyText, providerSessionId: result.providerSessionId, acceptedAtMs: result.acceptedAtMs }
-      : result.outcome === 'cancelled' ? { outcome: result.outcome, cancellationOutcome: result.cancellationOutcome } : { outcome: result.outcome }
+      ? {
+          outcome: result.outcome,
+          replyText: result.replyText,
+          providerSessionId: result.providerSessionId,
+          ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+        }
+      : result.outcome === 'cancelled'
+        ? { outcome: result.outcome, cancellationOutcome: result.cancellationOutcome }
+        : {
+            outcome: result.outcome,
+            ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+          }
     await this.post(params, 'complete', body, job.leaseId)
   }
 }

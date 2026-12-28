@@ -1,8 +1,7 @@
 import { WorkspaceManager } from './WorkspaceManager'
-import { DirectoryActions } from './DirectoryActions'
 import { WorkspaceBotSearch } from '@/components/hub/BotDirectoryPanel'
-import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
-import { directoryLabel, relayReady } from '@/lib/workspaceDirectory'
+import { BotDetailDrawer } from '@/components/unified-bot/BotDetailDrawer'
+import { UnifiedBotRow } from '@/components/unified-bot/UnifiedBotRow'
 import { useMemo, useState } from 'react'
 import {
   Cpu,
@@ -14,13 +13,18 @@ import {
   UserCheck,
   Users
 } from 'lucide-react'
-import { resolveHubBotAvailability, freshNode } from '@shared/hub/botAvailability'
-import type { BotIdentityBadge } from '@shared/richMessage'
-import { BotAvailabilityBadge } from './BotAvailabilityBadge'
+import type { PlatformId } from '@adapters/types'
+import { freshNode } from '@shared/hub/botAvailability'
 import { formatHeartbeatAge, formatNodePlatformLabel } from '@/components/add-bot/CloudConnectorPanel'
-import { BotIdentityHeader } from '@/components/rich/BotIdentityHeader'
 import { Button } from '@/components/ui/Button'
 import { resolveDiscoverableFriends } from '@/lib/botFriendNetwork'
+import {
+  findDuplicateBotDisplayNames,
+  matchesUnifiedBotSearch,
+  normalizeBotNameForDisambiguation,
+  providerDisplayLabel,
+  summarizeHubBotAvailability
+} from '@/lib/botRouteMapping'
 import { cn } from '@/lib/cn'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 
@@ -32,28 +36,10 @@ export interface LunaGovernanceInspectorProps {
   readonly hideHeaderTabs?: boolean
 }
 
-function providerLabelOf(providerId: string): string {
-  switch (providerId) {
-    case 'grok':
-      return 'Grok'
-    case 'dot':
-      return 'Dot'
-    case 'meta-muse':
-      return 'Meta Muse'
-    case 'hermes':
-      return 'Hermes'
-    case 'claude':
-      return 'Claude'
-    default:
-      return providerId
-  }
-}
-
 export function LunaGovernanceInspector({
   activeTab,
   onTabChange,
   onOpenServerManager,
-  viewport = 'desktop',
   hideHeaderTabs = false
 }: LunaGovernanceInspectorProps) {
   const profile = useHubConnectionStore((s) => s.getActiveProfile())
@@ -68,26 +54,63 @@ export function LunaGovernanceInspector({
   const syncActiveHub = useHubConnectionStore((s) => s.syncActiveHub)
 
   const [query, setQuery] = useState('')
+  const [selectedRouteKey, setSelectedRouteKey] = useState<string | null>(null)
   const discovery = useMemo(() => {
     if (!session || !scoped) return null
     return resolveDiscoverableFriends({
       currentAccountId: session.accountId,
       policy: scoped.policy,
-      bots: scoped.bots, query,
+      bots: scoped.bots,
       workspaceContacts: scoped.workspaceContacts
     })
-  }, [session, scoped, query])
+  }, [session, scoped])
+
+  const connected = wsStatus === 'connected' && profile?.connectionState === 'connected'
+
+  const filteredFriends = useMemo(() => {
+    if (!discovery) return []
+    return discovery.friends.filter((f) =>
+      matchesUnifiedBotSearch(
+        {
+          displayName: f.bot.displayName,
+          shortAlias: f.bot.accountAlias,
+          providerLabel: providerDisplayLabel(f.bot.providerId)
+        },
+        query
+      )
+    )
+  }, [discovery, query])
+
+  const duplicateNames = useMemo(
+    () => findDuplicateBotDisplayNames(filteredFriends.map((f) => f.bot.displayName)),
+    [filteredFriends]
+  )
 
   if (!profile || !session || !scoped || !discovery) {
     return null
   }
 
   const currentMode = discovery.workspaceMode
+  const selectedBot = selectedRouteKey
+    ? scoped.bots.find((b) => b.routeKey === selectedRouteKey)
+    : undefined
 
-  const groups = [
-    { title: '我的本机 Bot', friends: discovery.friends.filter(f => f.bot.route.accountId === session.accountId && f.bot.locality === 'desktop_local_node') },
-    { title: '云端连接器', friends: discovery.friends.filter(f => f.bot.route.accountId === session.accountId && f.bot.locality === 'cloud_bot') },
-    { title: '共享协作空间好友 Bot', friends: discovery.friends.filter(f => f.bot.route.accountId !== session.accountId) }
+  // Strictly Contacts & Cross-Account Collaboration scope (`RHEA-768 P0-4`):
+  // Do NOT duplicate the local directory sync management block here — show shared workspace
+  // contacts and authorized collaborators cleanly via `UnifiedBotRow` + same-layer `BotDetailDrawer`.
+  const contactGroups = [
+    {
+      title: '工作区共享好友',
+      friends: filteredFriends.filter((f) => f.bot.route.accountId !== session.accountId)
+    },
+    {
+      title: '已共享到协作空间的本账号 Bot',
+      friends: filteredFriends.filter(
+        (f) =>
+          f.bot.route.accountId === session.accountId &&
+          (f.bot.visibilityScope === 'shared_workspace' || f.bot.locality === 'cloud_bot')
+      )
+    }
   ]
 
   return (
@@ -218,51 +241,64 @@ export function LunaGovernanceInspector({
               </div>
 
               <WorkspaceBotSearch value={query} onChange={setQuery} />
-              {groups.map(group => group.friends.length > 0 && <div key={group.title} className="space-y-2">
-                <h3 className="text-xs font-semibold">{group.title} · {group.friends.length}</h3>
-                {group.friends.map((friend) => {
-                const { bot, routeKey } = friend
-                const isDup = friend.isDuplicateName
-                const availability = resolveHubBotAvailability({
-                  bot,
-                  nodes: scoped.nodes
-                })
-                const identity: BotIdentityBadge = {
-                  botDisplayName: bot.displayName,
-                  accountAlias: bot.accountAlias || bot.route.accountId,
-                  providerLabel: providerLabelOf(bot.route.providerId),
-                  hubLabel: profile.displayName,
-                  workspaceMode: bot.collaborationMode,
-                  workspaceId: bot.workspaceId,
-                  isDuplicateName: isDup
-                }
-                return (
-                  <article
-                    key={routeKey}
-                    data-testid={`directory-bot-${bot.route.accountId}-${bot.route.botId}`}
-                    data-route-key={routeKey}
-                    className="rounded-2xl border border-line bg-main p-3 shadow-soft"
-                  >
-                    <BotIdentityHeader
-                      route={bot.route}
-                      identity={identity}
-                      viewport={viewport}
-                    />
-
-                    <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-muted">
-                      <span>{friend.relationshipLabel}</span>
-                      <span aria-hidden>·</span>
-                      <span className="break-all">{directoryLabel(bot, scoped.nodes, wsStatus === 'connected' && profile.connectionState === 'connected')}</span>
-                      {relayReady(bot, scoped.nodes, wsStatus === 'connected' && profile.connectionState === 'connected') && <BotAvailabilityBadge resolution={availability} variant="compact" />}
-                      <button type="button" className="rounded-lg border border-line px-2 py-1 disabled:opacity-50"
-                        disabled={!friend.canMention || !relayReady(bot, scoped.nodes, wsStatus === 'connected' && profile.connectionState === 'connected')}
-                        onClick={() => useUnifiedSurfaceStore.getState().setNewHubConversationOpen(true, routeKey)}>选入新群</button>
-                    </div>
-                    <DirectoryActions bot={bot} />
-                  </article>
-                )
-              })}
-              </div>)}
+              {selectedBot ? (
+                <BotDetailDrawer
+                  hubBot={selectedBot}
+                  nodes={scoped.nodes}
+                  connected={connected}
+                  onClose={() => setSelectedRouteKey(null)}
+                />
+              ) : (
+                <div className="space-y-3">
+                  {contactGroups.map(
+                    (group) =>
+                      group.friends.length > 0 && (
+                        <div key={group.title} className="space-y-1">
+                          <h4 className="px-1 text-[11.5px] font-medium text-ink-muted">
+                            {group.title} · {group.friends.length}
+                          </h4>
+                          <div className="divide-y divide-line overflow-hidden rounded-2xl border border-line bg-main p-1 shadow-hairline">
+                            {group.friends.map((friend) => {
+                              const { bot, routeKey } = friend
+                              const summary = summarizeHubBotAvailability(
+                                bot,
+                                scoped.nodes,
+                                connected,
+                                'group_or_collab'
+                              )
+                              const isDup = duplicateNames.has(
+                                normalizeBotNameForDisambiguation(bot.displayName)
+                              )
+                              return (
+                                <div key={routeKey} className="py-0.5 first:pt-0 last:pb-0">
+                                  <UnifiedBotRow
+                                    id={routeKey}
+                                    routeKey={routeKey}
+                                    displayName={bot.displayName}
+                                    platformId={bot.providerId as PlatformId}
+                                    seed={routeKey}
+                                    shortAlias={bot.accountAlias || undefined}
+                                    showAlias={isDup}
+                                    exceptionReason={summary.isHealthyNormal ? undefined : summary.shortReason}
+                                    exceptionTone={summary.exceptionTone}
+                                    showChevron
+                                    testId={`directory-bot-${bot.route.accountId}-${bot.route.botId}`}
+                                    onClick={() => setSelectedRouteKey(routeKey)}
+                                  />
+                                </div>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      )
+                  )}
+                  {contactGroups.every((g) => g.friends.length === 0) && (
+                    <p className="rounded-2xl border border-dashed border-line bg-main px-4 py-6 text-center text-[12px] text-ink-muted">
+                      暂无共享协作联系人。管理本人全部本机与云端 Bot 请前往「Bot 与账号」。
+                    </p>
+                  )}
+                </div>
+              )}
             </section>
           </>
         ) : (
