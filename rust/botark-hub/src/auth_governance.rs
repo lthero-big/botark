@@ -582,6 +582,7 @@ impl HubEngine {
         for device in ids {
             i.pending_cookie_receipts.remove(&device);
             Self::disconnect_device_ws_locked(i, t, &device, reason, ts);
+            i.event_log.protected_bot_names.forget_device(t, &device);
         }
         i.security_state
             .pairing_challenges

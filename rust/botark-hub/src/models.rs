@@ -3237,6 +3237,12 @@ pub struct EventLogSnapshot {
     pub prompt_templates: Vec<crate::prompt_templates::HubPromptTemplate>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub prompt_templates_seeded: HashMap<String, bool>,
+    /// Bot names a user chose, which automatic name pushes must not overwrite (RHEA-791).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::hub_state::user_fields::ProtectedBotNames::is_empty"
+    )]
+    pub protected_bot_names: crate::hub_state::user_fields::ProtectedBotNames,
 }
 
 impl Default for EventLogSnapshot {
@@ -3276,6 +3282,7 @@ impl Default for EventLogSnapshot {
             room_relay_states: HashMap::new(),
             prompt_templates: Vec::new(),
             prompt_templates_seeded: HashMap::new(),
+            protected_bot_names: Default::default(),
         }
     }
 }
