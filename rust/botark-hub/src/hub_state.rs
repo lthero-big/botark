@@ -5056,6 +5056,23 @@ impl HubEngine {
             "event"
         };
 
+        let conv_is_inbox = inner
+            .event_log
+            .conversations
+            .iter()
+            .find(|c| c.tenant_id == event.tenant_id && c.conversation_id == event.conversation_id)
+            .map(|c| resolve_conversation_surface(&c.kind, c.surface.as_deref()) == "inbox")
+            .unwrap_or(false);
+        let allow_inbox_fanout = conv_is_inbox
+            && matches!(
+                event.event_type.as_str(),
+                "conversation.created"
+                    | "message.created"
+                    | "message.edited"
+                    | "message.deleted"
+                    | "group_relay.job_updated"
+            );
+
         for sess in inner.ws_sessions.values() {
             if Self::ensure_device_active_locked(inner, &sess.tenant_id, &sess.device_id, true)
                 .is_err()
@@ -5065,8 +5082,22 @@ impl HubEngine {
             if sess.tenant_id != event.tenant_id {
                 continue;
             }
-            if !sess.subscribed_conversations.contains(&event.conversation_id) {
-                continue;
+            let is_subscribed = sess.subscribed_conversations.contains(&event.conversation_id);
+            if !is_subscribed {
+                if !allow_inbox_fanout {
+                    continue;
+                }
+                if Self::require_active_participant(
+                    inner,
+                    &sess.tenant_id,
+                    &event.conversation_id,
+                    &sess.owner_id,
+                    &sess.account_id,
+                )
+                .is_err()
+                {
+                    continue;
+                }
             }
             if !event.visibility.can_see(&sess.owner_id) {
                 continue;
