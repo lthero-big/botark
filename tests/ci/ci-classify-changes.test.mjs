@@ -370,11 +370,20 @@ test('workflow/classifier changes trigger full cross-platform verification, whil
   const webPreviewHarness = classifyEvent({
     eventName: 'pull_request',
     headRef: 'feat/web-preview',
-    files: ['scripts/hub-lab/preview.mjs']
+    files: ['vite.web.config.mts']
   })
   assert.equal(webPreviewHarness.run_web, true)
   assert.equal(webPreviewHarness.run_desktop_package, false)
   assert.equal(webPreviewHarness.run_android, false)
+
+  const sharedWsTransport = classifyEvent({
+    eventName: 'pull_request',
+    headRef: 'chore/rfc6455-transport',
+    files: ['tests/rust-hub-compat/lib/rfc6455Client.mjs']
+  })
+  assert.equal(sharedWsTransport.run_rust_hub, true)
+  assert.equal(sharedWsTransport.run_android, true)
+  assert.equal(sharedWsTransport.run_desktop_package, false)
 })
 
 test('resolveEventFromEnv handles PR, push GITHUB_REF_NAME, schedule, and malformed LABELS_JSON fail-closed', () => {

@@ -105,10 +105,6 @@ function createSyntheticRepo(version = '0.27.1', overrides = {}) {
     ].join('\n'),
     'src/renderer/src/services/desktopHubVaultBridge.test.ts': [
       `expect(pkg.version).toBe('${version}')`
-    ].join('\n'),
-    'src/main/hubPrototype/httpServer.ts': [
-      "const DEFAULT_HUB_VERSION = '0.27.0'",
-      "const DEFAULT_MIN_CLIENT_VERSION = '0.27.0'"
     ].join('\n')
   }
 
@@ -140,14 +136,10 @@ test('current repository 0.27.1 baseline passes version alignment verification',
   assert.deepEqual(res.androidVersion, { versionName: '0.27.1', versionCode: 27001 })
   assert.equal(res.errors.length, 0)
   assert.ok(
-    res.exemptions.some((e) => e.target.includes('httpServer.ts')),
-    'must document legacy TS Hub exemption'
-  )
-  assert.ok(
     res.exemptions.some((e) => e.target.includes('DEFAULT_MIN_CLIENT_VERSION')),
     'must document DEFAULT_MIN_CLIENT_VERSION compatibility floor exemption'
   )
-  assert.equal(VERSION_ALIGNMENT_EXEMPTIONS.length, 2)
+  assert.equal(VERSION_ALIGNMENT_EXEMPTIONS.length, 1)
 })
 
 test('CLI exits 0 and emits structured JSON on current repository baseline', () => {
@@ -163,10 +155,10 @@ test('CLI exits 0 and emits structured JSON on current repository baseline', () 
 })
 
 // ---------------------------------------------------------------------------
-// 2. Aligned synthetic 0.27.1 + exemptions (minClientVersion & frozen TS Hub)
+// 2. Aligned synthetic 0.27.1 + exemptions (minClientVersion floor)
 // ---------------------------------------------------------------------------
 
-test('aligned synthetic 0.27.1 repo passes while keeping 0.27.0 compatibility floor and frozen TS Hub', () => {
+test('aligned synthetic 0.27.1 repo passes while keeping 0.27.0 compatibility floor', () => {
   withSyntheticRepo('0.27.1', {}, (root) => {
     const res = verifyVersionAlignment(root)
     assert.equal(res.ok, true, res.errors.join('; '))

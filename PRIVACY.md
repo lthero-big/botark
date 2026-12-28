@@ -32,8 +32,8 @@ BotArk makes **no** background connections to vendor telemetry servers. Outbound
 | **Cue (Manus)** | `https://cue.im`, `https://api.manus.im`, `https://api.manus.ai`, `wss://api.manus.im` | `src/main/cue/` |
 | **Today** | `https://api.today.ai`, `https://auth.today.ai`, `https://today.ai` | `src/main/today/todayClient.ts` |
 | **Orca** | `https://orca.dev` (invoked through local `orca` CLI when configured) | `src/main/orca/orcaClient.ts` |
-| **Qwen (DashScope)** | `https://dashscope.aliyuncs.com`, `https://dashscope-intl.aliyuncs.com` | `src/main/qwen/`, `src/main/hubPrototype/cloudConnectorRuntime.ts`, `rust/botark-hub/src/connectors.rs` |
-| **Doubao (Volcengine Ark)** | `https://ark.cn-beijing.volces.com` | `src/main/doubao/`, `src/main/hubPrototype/cloudConnectorRuntime.ts`, `rust/botark-hub/src/connectors.rs` |
+| **Qwen (DashScope)** | `https://dashscope.aliyuncs.com`, `https://dashscope-intl.aliyuncs.com` | `src/main/qwen/`, `rust/botark-hub/src/connectors.rs` |
+| **Doubao (Volcengine Ark)** | `https://ark.cn-beijing.volces.com` | `src/main/doubao/`, `rust/botark-hub/src/connectors.rs` |
 | **Hermes** | User-configured gateway URL (default loopback `http://127.0.0.1:8642`) | `src/main/hermes/` |
 | **DS Bot** | User-configured local endpoint (default `http://127.0.0.1:3080` or `http://127.0.0.1:8797/mcp`) or user-paired `wss://relay.dsbot.app` | `src/main/dsbot/`, `src/renderer/src/components/dsbot/DsBotConnectForm.tsx` |
 
@@ -41,7 +41,7 @@ BotArk makes **no** background connections to vendor telemetry servers. Outbound
 
 | Feature | Outbound Hosts / Origins | Trigger & Source Reference |
 | :--- | :--- | :--- |
-| **Self-Hosted BotArk Hub** | User-configured loopback (`http://127.0.0.1:18741` / `18842` / `18851`) or HTTPS Hub origin | Only when user adds/connects a Hub profile (`src/main/desktopServer/hubTransport.ts`, `src/main/desktopServer/networkSecurity.ts`) |
+| **Self-Hosted BotArk Hub** | User-configured loopback (`http://127.0.0.1:18741` / `18851` / `18852`) or HTTPS Hub origin | Only when user adds/connects a Hub profile (`src/main/desktopServer/hubTransport.ts`, `src/main/desktopServer/networkSecurity.ts`) |
 | **Slack Socket Mode** | Slack Web API & Socket Mode WebSocket via `@slack/web-api` / `@slack/socket-mode` | Opt-in only when user supplies `xapp-` / `xoxb-` tokens (`src/main/slack/slackIpc.ts`) |
 | **Bitwarden Vault** | `https://vault.bitwarden.com` (or self-hosted Bitwarden URL) | Opt-in only when user configures Bitwarden credential provider (`src/main/credentials/bitwardenProvider.ts`) |
 | **External MCP / Multica MCP** | User-configured MCP server URLs only (SSRF private-IP guard in Hub) | Opt-in only (`src/main/mcp/`, `rust/botark-hub/src/connectors.rs`, `rust/botark-hub/src/security.rs`) |
@@ -61,10 +61,9 @@ All listeners default to **loopback-only (`127.0.0.1`)** except the opt-in LAN M
 | **Local MCP Hub** | `127.0.0.1:0` | Loopback-only local MCP loopback bridge. | `src/main/mcp/hub.ts:1184` |
 | **Dispatch MCP Server** | `127.0.0.1:0` | Loopback-only by default; bearer token stored as SHA-256 hash; public tunnel is off unless explicitly started by the user. | `src/main/mcp/dispatchServer.ts:410,1583` |
 | **External Bridge MCP Server** | `127.0.0.1:0` | Loopback-only by default (`LOOPBACK_HOST`). | `src/main/mcp/externalBridge/server.ts:307,1638` |
-| **Friend Network MCP Tools** | `127.0.0.1:0` | Loopback-only by default (`LOOPBACK_HOST`). | `src/main/mcp/friendNetworkTools.ts:442,524` |
+| **Friend Network MCP Server (`/mcp/friends`)** | Served on Rust Hub (`127.0.0.1:18851`) | Inherits Rust Hub `BindPolicy`, scoped Bearer/OAuth auth, anti-loop ledger, and `assert_no_secrets`. | `rust/botark-hub/src/friend_mcp.rs` |
 | **Local Proxy Bridge** | `127.0.0.1:0` | Loopback-only local proxy bridge for per-account fail-closed proxying. | `src/main/localProxyBridge.ts:363` |
 | **Today OAuth Callback** | `127.0.0.1:0` | Ephemeral loopback OAuth redirect receiver during sign-in. | `src/main/today/todayClient.ts:760` |
-| **TS Hub Prototype / Cloud Connector Runtime / Grok Routine Callback** | `127.0.0.1:0` | Loopback default; fail-closed `TLS_REQUIRED` (`TLSv1.3`) for any non-loopback bind; SSRF IP blocklist on outbound connector/webhook URLs. | `src/main/hubPrototype/httpServer.ts:298,411`, `src/main/hubPrototype/cloudConnectorRuntime.ts:3218,3281`, `src/main/hubPrototype/grokRoutineBridge.ts:2333` |
 | **PeerSync Relay** | `127.0.0.1` (default) | Loopback default unless operator explicitly configures host/port. | `src/main/peersync/relay/server.ts:80,441` |
 | **Legacy LAN Mobile Sync** | `0.0.0.0:19472` (fallback `0`) | **Opt-in only** (stopped unless user enables LAN Mobile Sync); requires one-time QR pairing and AES-256-GCM transport encryption (`mobileSyncCrypto.ts`). | `src/main/mobileSync/mobileSyncServer.ts:91,580` |
 | **Desktop PeerSync Listener** | Opt-in configured host/port | Disabled unless user enables PeerSync; uses authenticated peer handshakes and identity keys. | `src/main/peersync/service.ts:2030` |

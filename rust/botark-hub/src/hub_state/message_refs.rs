@@ -882,6 +882,30 @@ impl HubEngine {
 }
 
 impl MessageReference {
+    /// Compare stable content only. Rehydration, never the retry, supplies the response text.
+    pub(super) fn matches_retry(&self, retry: &Self) -> bool {
+        if self.source_hub_id != retry.source_hub_id
+            || self.source_conversation_id != retry.source_conversation_id
+            || self.source_message_id != retry.source_message_id
+            || self.source_attachment_ids != retry.source_attachment_ids
+            || self.is_selection() != retry.is_selection()
+        {
+            return false;
+        }
+        match (&self.selection, &retry.selection) {
+            (Some(stored), Some(sent)) => {
+                // Both accepted selectors and the shared client use whitespace-folded exact.
+                stored.version == sent.version && stored.exact == sent.exact
+                    && (stored.source_version != sent.source_version
+                        || sent.occurrence_index.is_none()
+                        || stored.occurrence_index == sent.occurrence_index)
+            }
+            (Some(_), None) => false,
+            (None, _) => !self.is_selection()
+                || matches!(self.selection_status.as_deref(), Some("source_deleted" | "cross_hub" | "unavailable")),
+        }
+    }
+
     pub(crate) fn is_selection(&self) -> bool {
         self.selection.is_some() || self.selection_status.is_some()
     }

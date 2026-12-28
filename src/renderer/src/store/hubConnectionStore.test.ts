@@ -1,4 +1,8 @@
+import { randomBytes, randomUUID } from 'node:crypto'
+import http from 'node:http'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { WebSocketServer } from 'ws'
+import { formatBotRouteKey } from '@shared/hub/types'
 import {
   extractExternalAttachments,
   parseHubMessageContent
@@ -11,28 +15,822 @@ import {
   type HubServerProfile
 } from './hubConnectionStore'
 
+interface FixtureBot {
+  route: { hubId: string; providerId: string; accountId: string; botId: string }
+  displayName: string
+  accountAlias: string
+  locality: 'cloud_bot' | 'desktop_local_node'
+  executionNodeId?: string
+  onlineStatus: 'online' | 'offline'
+  capabilities: string[]
+  acceptsDelegation: boolean
+}
+
+interface FixtureMessage {
+  messageId: string
+  hubId: string
+  conversationId: string
+  seq: number
+  authorKind: 'human' | 'bot'
+  authorId: string
+  authorDisplayName: string
+  text: string
+  createdAtMs: number
+  updatedAtMs: number
+  version: number
+  deleted: boolean
+}
+
+interface FixtureConversation {
+  conversationId: string
+  hubId: string
+  tenantId: string
+  accountId: string
+  kind: 'dm' | 'group'
+  title: string
+  offlineNodeId?: string
+  participants: Array<Record<string, unknown>>
+  messages: FixtureMessage[]
+}
+
+interface FixtureSession {
+  deviceId: string
+  deviceKeyFingerprint: string
+  sessionId: string
+  tenantId: string
+  accountId: string
+  ownerId: string
+  deviceName: string
+  platform: string
+  accessToken: string
+  refreshToken: string
+  signingKeyBase64Url: string
+  accessExpiresAtMs: number
+  refreshExpiresAtMs: number
+  scopes: string[]
+  revoked: boolean
+  user?: {
+    userId: string
+    username: string
+    displayName: string
+    tenantId: string
+    accountId: string
+    role: 'admin' | 'member'
+  }
+}
+
+interface LoopbackHubFixtureOptions {
+  hubId: string
+  tenantId: string
+  userAuthEnabled?: boolean
+  pairingAccounts?: Record<string, { accountId: string; ownerId: string }>
+  users?: Array<{
+    userId: string
+    username: string
+    password: string
+    displayName: string
+    tenantId: string
+    accountId: string
+    role: 'admin' | 'member'
+  }>
+  bots: FixtureBot[]
+  conversations: FixtureConversation[]
+  initialSharedWorkspaceAccounts?: string[]
+}
+
+async function createLoopbackHubFixture(opts: LoopbackHubFixtureOptions) {
+  const sessionsByAccess = new Map<string, FixtureSession>()
+  const sessionsByRefresh = new Map<string, FixtureSession>()
+  const sessionsByDevice = new Map<string, FixtureSession>()
+  const wsTickets = new Map<string, FixtureSession>()
+  const pairingMap = new Map<string, { accountId: string; ownerId: string; used: boolean }>()
+  for (const [tok, info] of Object.entries(opts.pairingAccounts ?? {})) {
+    pairingMap.set(tok, { ...info, used: false })
+  }
+  const workspaceModeByAccount = new Map<string, { mode: 'isolated_account' | 'shared_workspace'; workspaceId?: string }>()
+  for (const acc of opts.initialSharedWorkspaceAccounts ?? []) {
+    workspaceModeByAccount.set(acc, { mode: 'shared_workspace', workspaceId: 'ws-boardroom-alpha' })
+  }
+  const conversations = new Map<string, FixtureConversation>()
+  for (const conv of opts.conversations) {
+    conversations.set(conv.conversationId, { ...conv, messages: [...conv.messages] })
+  }
+  const idempotencySeen = new Map<string, FixtureMessage>()
+
+  function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+    return new Promise((resolveBody) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        resolveBody(raw ? (JSON.parse(raw) as Record<string, unknown>) : {})
+      })
+    })
+  }
+
+  function writeJson(res: http.ServerResponse, status: number, body: Record<string, unknown>) {
+    res.statusCode = status
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-store')
+    res.end(JSON.stringify(body))
+  }
+
+  function issueSession(params: {
+    accountId: string
+    ownerId: string
+    deviceName: string
+    platform: string
+    scopes: string[]
+    user?: FixtureSession['user']
+  }): FixtureSession {
+    const now = Date.now()
+    const sess: FixtureSession = {
+      deviceId: `dev_${randomUUID().slice(0, 12)}`,
+      deviceKeyFingerprint: `fp_${randomBytes(8).toString('hex')}`,
+      sessionId: `sess_${randomUUID().slice(0, 12)}`,
+      tenantId: opts.tenantId,
+      accountId: params.accountId,
+      ownerId: params.ownerId,
+      deviceName: params.deviceName,
+      platform: params.platform,
+      accessToken: `acc_${randomBytes(16).toString('hex')}`,
+      refreshToken: `ref_${randomBytes(16).toString('hex')}`,
+      signingKeyBase64Url: randomBytes(32).toString('base64url'),
+      accessExpiresAtMs: now + 600_000,
+      refreshExpiresAtMs: now + 86_400_000,
+      scopes: params.scopes,
+      revoked: false,
+      user: params.user
+    }
+    sessionsByAccess.set(sess.accessToken, sess)
+    sessionsByRefresh.set(sess.refreshToken, sess)
+    sessionsByDevice.set(sess.deviceId, sess)
+    return sess
+  }
+
+  function toDeviceGrant(sess: FixtureSession) {
+    return {
+      deviceId: sess.deviceId,
+      tenantId: sess.tenantId,
+      accountId: sess.accountId,
+      ownerId: sess.ownerId,
+      deviceName: sess.deviceName,
+      platform: sess.platform,
+      deviceKeyFingerprint: sess.deviceKeyFingerprint,
+      sessionId: sess.sessionId,
+      accessExpiresAtMs: sess.accessExpiresAtMs,
+      refreshExpiresAtMs: sess.refreshExpiresAtMs,
+      scopes: sess.scopes,
+      revokedAtMs: sess.revoked ? Date.now() : null
+    }
+  }
+
+  function authenticate(req: http.IncomingMessage): FixtureSession | null {
+    const auth = String(req.headers.authorization ?? '')
+    if (!auth.startsWith('Bearer ')) return null
+    const tok = auth.slice(7).trim()
+    const sess = sessionsByAccess.get(tok)
+    if (!sess || sess.revoked || sess.accessExpiresAtMs <= Date.now()) return null
+    return sess
+  }
+
+  function visibleBotsFor(accountId: string) {
+    const policy = workspaceModeByAccount.get(accountId)
+    const filtered =
+      policy?.mode === 'shared_workspace' && policy.workspaceId
+        ? opts.bots.filter((b) => {
+            if (b.route.accountId === accountId) return true
+            const peer = workspaceModeByAccount.get(b.route.accountId)
+            return peer?.mode === 'shared_workspace' && peer.workspaceId === policy.workspaceId
+          })
+        : opts.bots.filter((b) => b.route.accountId === accountId)
+    return filtered.map((b) => {
+      const ownerPolicy = workspaceModeByAccount.get(b.route.accountId)
+      const mode = ownerPolicy?.mode ?? 'isolated_account'
+      return {
+        ...b,
+        enabled: true,
+        tenantId: opts.tenantId,
+        providerId: b.route.providerId,
+        routeKey: formatBotRouteKey({
+          hubId: b.route.hubId,
+          providerId: b.route.providerId as 'grok',
+          accountId: b.route.accountId,
+          botId: b.route.botId
+        }),
+        collaborationMode: mode,
+        ...(ownerPolicy?.workspaceId ? { workspaceId: ownerPolicy.workspaceId } : {}),
+        visibilityScope: mode === 'shared_workspace' ? 'shared_workspace' : 'owner_only',
+        ...(b.locality === 'desktop_local_node'
+          ? {
+              executionCapability: 'remote_isolated_relay',
+              directDmCapability: 'remote_isolated_relay',
+              connectorState: 'ready'
+            }
+          : {})
+      }
+    })
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const pathname = url.pathname
+    const method = req.method ?? 'GET'
+
+    if (method === 'GET' && (pathname === '/health' || pathname === '/api/hub/v1/health')) {
+      const clientVersion = url.searchParams.get('clientVersion') ?? '0.27.1'
+      return writeJson(res, 200, {
+        ok: true,
+        runtime: 'loopback-fixture',
+        hubId: opts.hubId,
+        hubVersion: '0.27.1',
+        protocolVersion: 'hub-protocol/1.0',
+        minClientVersion: '0.27.0',
+        serverTimeMs: Date.now(),
+        wsPath: '/api/hub/v1/ws',
+        capabilities: ['workspace-contacts/1'],
+        userAuthEnabled: Boolean(opts.userAuthEnabled),
+        auth: {
+          enabled: Boolean(opts.userAuthEnabled),
+          passwordEnabled: Boolean(opts.userAuthEnabled),
+          selfRegistrationEnabled: false,
+          registrationPolicy: 'invite_only',
+          oauthProviders: []
+        },
+        compatibility: {
+          compatible: true,
+          mode: 'full',
+          clientVersion,
+          minClientVersion: '0.27.0'
+        }
+      })
+    }
+
+    if (method === 'POST' && pathname === '/api/hub/v1/pairing/complete') {
+      const body = await readJsonBody(req)
+      const tok = String(body.pairingToken ?? '')
+      const entry = pairingMap.get(tok)
+      if (!entry || entry.used) {
+        return writeJson(res, 401, { ok: false, code: 'INVALID_PAIRING_TOKEN' })
+      }
+      entry.used = true
+      const sess = issueSession({
+        accountId: entry.accountId,
+        ownerId: entry.ownerId,
+        deviceName: String(body.deviceName ?? 'Web Client'),
+        platform: String(body.platform ?? 'web'),
+        scopes: Array.isArray(body.requestedScopes)
+          ? (body.requestedScopes as string[])
+          : ['sync:read', 'sync:write', 'device:manage']
+      })
+      return writeJson(res, 200, {
+        ok: true,
+        hubId: opts.hubId,
+        device: toDeviceGrant(sess),
+        accessToken: sess.accessToken,
+        refreshToken: sess.refreshToken,
+        signingKeyBase64Url: sess.signingKeyBase64Url
+      })
+    }
+
+    if (method === 'POST' && pathname === '/api/hub/v1/auth/login') {
+      const body = await readJsonBody(req)
+      const username = String(body.username ?? '')
+      const password = String(body.password ?? '')
+      const user = (opts.users ?? []).find((u) => u.username === username && u.password === password)
+      if (!user) {
+        return writeJson(res, 401, { ok: false, code: 'INVALID_CREDENTIALS' })
+      }
+      const sess = issueSession({
+        accountId: user.accountId,
+        ownerId: user.userId,
+        deviceName: String(body.deviceName ?? 'Web Client'),
+        platform: String(body.platform ?? 'web'),
+        scopes: ['sync:read', 'sync:write', 'device:manage', 'attachment:read'],
+        user: {
+          userId: user.userId,
+          username: user.username,
+          displayName: user.displayName,
+          tenantId: user.tenantId,
+          accountId: user.accountId,
+          role: user.role
+        }
+      })
+      return writeJson(res, 200, {
+        ok: true,
+        hubId: opts.hubId,
+        protocolVersion: 'hub-protocol/1.0',
+        minClientVersion: '0.27.0',
+        serverTimeMs: Date.now(),
+        wsPath: '/api/hub/v1/ws',
+        user: sess.user,
+        device: toDeviceGrant(sess),
+        accessToken: sess.accessToken,
+        refreshToken: sess.refreshToken,
+        signingKeyBase64Url: sess.signingKeyBase64Url
+      })
+    }
+
+    if (method === 'POST' && (pathname === '/api/hub/v1/sessions/refresh' || pathname === '/api/hub/v1/auth/refresh')) {
+      const body = await readJsonBody(req)
+      const rt = String(body.refreshToken ?? '')
+      const sess = sessionsByRefresh.get(rt)
+      if (!sess || sess.revoked || sess.refreshExpiresAtMs <= Date.now()) {
+        return writeJson(res, 401, { ok: false, code: 'DEVICE_REVOKED' })
+      }
+      sessionsByAccess.delete(sess.accessToken)
+      sessionsByRefresh.delete(sess.refreshToken)
+      sess.accessToken = `acc_${randomBytes(16).toString('hex')}`
+      sess.refreshToken = `ref_${randomBytes(16).toString('hex')}`
+      sess.accessExpiresAtMs = Date.now() + 600_000
+      sessionsByAccess.set(sess.accessToken, sess)
+      sessionsByRefresh.set(sess.refreshToken, sess)
+      return writeJson(res, 200, {
+        ok: true,
+        hubId: opts.hubId,
+        device: toDeviceGrant(sess),
+        ...(sess.user ? { user: sess.user } : {}),
+        accessToken: sess.accessToken,
+        refreshToken: sess.refreshToken,
+        signingKeyBase64Url: sess.signingKeyBase64Url
+      })
+    }
+
+    const sess = authenticate(req)
+    if (!sess) {
+      return writeJson(res, 401, { ok: false, code: 'UNAUTHORIZED' })
+    }
+
+    if (method === 'GET' && pathname === '/api/hub/v1/auth/me') {
+      return writeJson(res, 200, {
+        ok: true,
+        user: sess.user ?? null,
+        currentDevice: toDeviceGrant(sess),
+        hubId: opts.hubId,
+        protocolVersion: 'hub-protocol/1.0',
+        minClientVersion: '0.27.0',
+        serverTimeMs: Date.now(),
+        wsPath: '/api/hub/v1/ws'
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/hub/v1/auth/devices') {
+      const devices = [...sessionsByDevice.values()]
+        .filter((d) => d.ownerId === sess.ownerId && d.tenantId === sess.tenantId)
+        .map((d) => ({
+          ...toDeviceGrant(d),
+          isCurrent: d.deviceId === sess.deviceId,
+          status: d.revoked ? 'revoked' : 'active'
+        }))
+      return writeJson(res, 200, {
+        ok: true,
+        currentDeviceId: sess.deviceId,
+        devices,
+        totalCount: devices.length,
+        filteredCount: devices.length
+      })
+    }
+
+    if (method === 'POST' && pathname === '/api/hub/v1/auth/logout') {
+      sess.revoked = true
+      return writeJson(res, 200, { ok: true, revokedDeviceId: sess.deviceId })
+    }
+
+    const revokeMatch = /^\/api\/hub\/v1\/devices\/([^/]+)\/revoke$/.exec(pathname)
+    if (method === 'POST' && revokeMatch) {
+      const targetId = decodeURIComponent(revokeMatch[1]!)
+      const target = sessionsByDevice.get(targetId)
+      if (target) target.revoked = true
+      return writeJson(res, 200, { ok: true, revokedDeviceId: targetId })
+    }
+
+    if (method === 'GET' && pathname === '/api/hub/v1/conversations/previews') {
+      const previews = [...conversations.values()]
+        .filter((c) => c.accountId === sess.accountId)
+        .map((c) => ({
+          conversationId: c.conversationId,
+          hubId: opts.hubId,
+          tenantId: c.tenantId,
+          accountId: c.accountId,
+          kind: c.kind,
+          title: c.title,
+          unreadCount: 0,
+          unreadMentionCount: 0,
+          lastSeq: c.messages.length,
+          lastMessageText: c.messages[c.messages.length - 1]?.text ?? '',
+          lastActivityAtMs: c.messages[c.messages.length - 1]?.createdAtMs ?? Date.now()
+        }))
+      return writeJson(res, 200, { ok: true, hubId: opts.hubId, accountId: sess.accountId, previews })
+    }
+
+    const snapMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/snapshot$/.exec(pathname)
+    if (method === 'GET' && snapMatch) {
+      const convId = decodeURIComponent(snapMatch[1]!)
+      const conv = conversations.get(convId)
+      if (!conv || conv.accountId !== sess.accountId) {
+        return writeJson(res, 404, { ok: false, code: 'CONVERSATION_NOT_FOUND' })
+      }
+      return writeJson(res, 200, {
+        ok: true,
+        hubId: opts.hubId,
+        accountId: sess.accountId,
+        conversation: {
+          conversationId: conv.conversationId,
+          hubId: opts.hubId,
+          tenantId: conv.tenantId,
+          accountId: conv.accountId,
+          kind: conv.kind,
+          title: conv.title,
+          participants: conv.participants
+        },
+        resumeCursor: `cur_${conv.conversationId}_${conv.messages.length}`,
+        messages: conv.messages,
+        watermark: {
+          conversationId: conv.conversationId,
+          principalId: sess.ownerId,
+          lastReadSeq: conv.messages.length,
+          lastDeliveredSeq: conv.messages.length,
+          unreadCount: 0,
+          unreadMentionCount: 0,
+          updatedAtMs: Date.now()
+        }
+      })
+    }
+
+    const dispatchMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/dispatch$/.exec(pathname)
+    if (method === 'POST' && dispatchMatch) {
+      const convId = decodeURIComponent(dispatchMatch[1]!)
+      const conv = conversations.get(convId)
+      if (!conv || conv.accountId !== sess.accountId) {
+        return writeJson(res, 404, { ok: false, code: 'CONVERSATION_NOT_FOUND' })
+      }
+      if (conv.offlineNodeId) {
+        return writeJson(res, 503, {
+          ok: false,
+          code: 'EXECUTION_NODE_OFFLINE',
+          message: `Desktop execution node ${conv.offlineNodeId} is offline`,
+          details: { nodeId: conv.offlineNodeId, queueable: true }
+        })
+      }
+      return writeJson(res, 200, { ok: true, receipts: [] })
+    }
+
+    const msgPostMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/messages$/.exec(pathname)
+    if (method === 'POST' && msgPostMatch) {
+      const convId = decodeURIComponent(msgPostMatch[1]!)
+      const conv = conversations.get(convId)
+      if (!conv || conv.accountId !== sess.accountId) {
+        return writeJson(res, 404, { ok: false, code: 'CONVERSATION_NOT_FOUND' })
+      }
+      if (conv.offlineNodeId) {
+        return writeJson(res, 503, {
+          ok: false,
+          code: 'EXECUTION_NODE_OFFLINE',
+          message: `Desktop execution node ${conv.offlineNodeId} is offline`,
+          details: { nodeId: conv.offlineNodeId, queueable: true }
+        })
+      }
+      const body = await readJsonBody(req)
+      const idemKey = String(req.headers['idempotency-key'] ?? '')
+      if (idemKey && idempotencySeen.has(`${convId}:${idemKey}`)) {
+        const existing = idempotencySeen.get(`${convId}:${idemKey}`)!
+        return writeJson(res, 200, { ok: true, deduplicated: true, message: existing, data: existing })
+      }
+      const now = Date.now()
+      const msg: FixtureMessage = {
+        messageId: `msg_${randomUUID().slice(0, 12)}`,
+        hubId: opts.hubId,
+        conversationId: conv.conversationId,
+        seq: conv.messages.length + 1,
+        authorKind: 'human',
+        authorId: sess.ownerId,
+        authorDisplayName: sess.ownerId,
+        text: String(body.text ?? ''),
+        createdAtMs: now,
+        updatedAtMs: now,
+        version: 1,
+        deleted: false
+      }
+      conv.messages.push(msg)
+      if (idemKey) idempotencySeen.set(`${convId}:${idemKey}`, msg)
+      return writeJson(res, 200, { ok: true, message: msg, data: msg })
+    }
+
+    if (method === 'GET' && pathname === '/api/hub/v1/directory/bots') {
+      return writeJson(res, 200, { ok: true, bots: visibleBotsFor(sess.accountId) })
+    }
+
+    if (method === 'GET' && pathname === '/api/hub/v1/directory/bots/availability') {
+      return writeJson(res, 404, { ok: false, code: 'NOT_FOUND' })
+    }
+
+    if (method === 'GET' && pathname === '/api/hub/v1/accounts/policy') {
+      const current = workspaceModeByAccount.get(sess.accountId)
+      return writeJson(res, 200, {
+        ok: true,
+        policy: {
+          hubId: opts.hubId,
+          tenantId: sess.tenantId,
+          accountId: sess.accountId,
+          workspaceMode: current?.mode ?? 'isolated_account',
+          ...(current?.workspaceId ? { workspaceId: current.workspaceId } : {}),
+          revision: 'rev_fixture_1',
+          updatedAtMs: Date.now()
+        }
+      })
+    }
+
+    if (method === 'POST' && pathname === '/api/hub/v1/workspace/membership') {
+      const body = await readJsonBody(req)
+      const mode = body.workspaceMode === 'shared_workspace' ? 'shared_workspace' : 'isolated_account'
+      const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : undefined
+      workspaceModeByAccount.set(sess.accountId, { mode, workspaceId })
+      const rev = `rev_${Date.now()}`
+      return writeJson(res, 200, {
+        ok: true,
+        accountId: sess.accountId,
+        workspaceMode: mode,
+        workspaceId: workspaceId ?? null,
+        denied: Array.isArray(body.denied) ? body.denied : [],
+        revision: rev,
+        policy: {
+          hubId: opts.hubId,
+          tenantId: sess.tenantId,
+          accountId: sess.accountId,
+          workspaceMode: mode,
+          ...(workspaceId ? { workspaceId } : {}),
+          revision: rev,
+          updatedAtMs: Date.now()
+        },
+        impact: {
+          revokedGroupConversationIds: [],
+          revokedDelegationIds: [],
+          revokedGrantIds: []
+        }
+      })
+    }
+
+    if (method === 'POST' && pathname === '/api/hub/v1/ws/tickets') {
+      const ticket = `wst_${randomBytes(12).toString('hex')}`
+      wsTickets.set(ticket, sess)
+      return writeJson(res, 200, { ok: true, ticket, expiresAtMs: Date.now() + 30_000 })
+    }
+
+    if (
+      method === 'GET' &&
+      (pathname === '/api/hub/v1/delegations' ||
+        pathname === '/api/hub/v1/connectors' ||
+        pathname === '/api/hub/v1/nodes/status' ||
+        pathname === '/api/hub/v1/workspace/contacts' ||
+        pathname === '/api/hub/v1/bot-groups' ||
+        pathname === '/api/hub/v1/prompt-templates')
+    ) {
+      return writeJson(res, 200, {
+        ok: true,
+        delegations: [],
+        connectors: [],
+        nodes: [],
+        grants: [],
+        groups: [],
+        templates: []
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/hub/v1/config/events') {
+      return writeJson(res, 200, {
+        ok: true,
+        latestConfigSeq: 0,
+        events: [],
+        hasMore: false,
+        requiresFullRefresh: false
+      })
+    }
+
+    if (method === 'GET' && (pathname === '/api/hub/v1/collab/runs' || pathname === '/api/hub/v1/collab/threads')) {
+      return writeJson(res, 200, { ok: true, runs: [], threads: [] })
+    }
+
+    return writeJson(res, 404, { ok: false, code: 'NOT_FOUND', path: pathname })
+  })
+
+  const wss = new WebSocketServer({ noServer: true })
+  server.on('upgrade', (req, socket, head) => {
+    const rawProto = String(req.headers['sec-websocket-protocol'] ?? '')
+    const ticketPart = rawProto
+      .split(',')
+      .map((s) => s.trim())
+      .find((s) => s.startsWith('botark-ticket.'))
+    const ticket = ticketPart ? ticketPart.slice('botark-ticket.'.length) : String(req.headers['x-hub-ws-ticket'] ?? '')
+    const sess = wsTickets.get(ticket)
+    wsTickets.delete(ticket)
+    if (!sess || sess.revoked) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+      socket.destroy()
+      return
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      ws.send(
+        JSON.stringify({
+          type: 'ws.ready',
+          hubId: opts.hubId,
+          accountId: sess.accountId,
+          deviceId: sess.deviceId,
+          protocolVersion: 'hub-protocol/1.0'
+        })
+      )
+      ws.on('message', (data) => {
+        try {
+          const frame = JSON.parse(String(data)) as { type?: string }
+          if (frame.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', hubId: opts.hubId, serverTimeMs: Date.now() }))
+          }
+        } catch {
+          /* ignore */
+        }
+      })
+    })
+  })
+
+  await new Promise<void>((resolveStart) => server.listen(0, '127.0.0.1', resolveStart))
+  const addr = server.address()
+  if (!addr || typeof addr === 'string') throw new Error('Failed to start loopback Hub fixture')
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  const wsUrl = `ws://127.0.0.1:${addr.port}/api/hub/v1/ws`
+
+  return {
+    hubId: opts.hubId,
+    baseUrl,
+    wsUrl,
+    stop: async () => {
+      for (const client of wss.clients) client.terminate()
+      await new Promise<void>((resolveStop) => server.close(() => resolveStop()))
+    }
+  }
+}
+
 interface PreviewHandle {
   hubA: {
     hubId: string
     baseUrl: string
     wsUrl: string
-    pairingTokens: { work: string; workBackup: string; home: string }
+    pairingTokens: { work: string; home: string }
   }
   hubB: {
     hubId: string
     baseUrl: string
     wsUrl: string
-    pairingTokens: { home: string; homeBackup: string }
+    pairingTokens: { home: string }
   }
   stop: () => Promise<void>
 }
 
 async function launchIsolatedDualHub(): Promise<PreviewHandle> {
-  const modPath = '../../../../scripts/start-isolated-web-preview.mjs'
-  const mod = (await import(/* @vite-ignore */ modPath)) as {
-    startIsolatedWebPreview: (opts: { portA: number; portB: number }) => Promise<PreviewHandle>
+  const workPairToken = `pair_work_${randomUUID().slice(0, 8)}`
+  const homePairTokenA = `pair_home_a_${randomUUID().slice(0, 8)}`
+  const homePairTokenB = `pair_home_b_${randomUUID().slice(0, 8)}`
+
+  const hubA = await createLoopbackHubFixture({
+    hubId: 'hub-work-a',
+    tenantId: 'tenant-work-a',
+    pairingAccounts: {
+      [workPairToken]: { accountId: 'work', ownerId: 'user-work' },
+      [homePairTokenA]: { accountId: 'home', ownerId: 'user-home' }
+    },
+    initialSharedWorkspaceAccounts: ['work', 'home'],
+    bots: [
+      {
+        route: { hubId: 'hub-work-a', providerId: 'grok', accountId: 'work', botId: 'news-daily' },
+        displayName: '每日新闻推荐',
+        accountAlias: '工作账号 work',
+        locality: 'cloud_bot',
+        onlineStatus: 'online',
+        capabilities: ['search', 'analysis'],
+        acceptsDelegation: true
+      },
+      {
+        route: { hubId: 'hub-work-a', providerId: 'grok', accountId: 'home', botId: 'news-daily' },
+        displayName: '每日新闻推荐',
+        accountAlias: '家庭账号 home',
+        locality: 'cloud_bot',
+        onlineStatus: 'online',
+        capabilities: ['search', 'analysis'],
+        acceptsDelegation: true
+      },
+      {
+        route: { hubId: 'hub-work-a', providerId: 'gemini-web', accountId: 'work', botId: 'desktop-worker' },
+        displayName: 'Desktop Worker',
+        accountAlias: '工作账号 work',
+        locality: 'desktop_local_node',
+        executionNodeId: 'node-desktop-offline',
+        onlineStatus: 'offline',
+        capabilities: ['coding'],
+        acceptsDelegation: false
+      }
+    ],
+    conversations: [
+      {
+        conversationId: 'conv_group_boardroom',
+        hubId: 'hub-work-a',
+        tenantId: 'tenant-work-a',
+        accountId: 'work',
+        kind: 'group',
+        title: 'AI 董事会',
+        participants: [{ participantId: 'user-work', kind: 'human', role: 'owner', displayName: 'Work' }],
+        messages: [
+          {
+            messageId: 'msg_a_seed_1',
+            hubId: 'hub-work-a',
+            conversationId: 'conv_group_boardroom',
+            seq: 1,
+            authorKind: 'human',
+            authorId: 'user-work',
+            authorDisplayName: 'Work',
+            text: 'Hub A 初始议题',
+            createdAtMs: Date.now() - 10_000,
+            updatedAtMs: Date.now() - 10_000,
+            version: 1,
+            deleted: false
+          }
+        ]
+      },
+      {
+        conversationId: 'conv_dm_desktop_node',
+        hubId: 'hub-work-a',
+        tenantId: 'tenant-work-a',
+        accountId: 'work',
+        kind: 'dm',
+        title: 'Desktop Worker',
+        offlineNodeId: 'node-desktop-offline',
+        participants: [
+          { participantId: 'user-work', kind: 'human', role: 'owner', displayName: 'Work' },
+          {
+            participantId: 'hub-work-a::gemini-web::work::desktop-worker',
+            kind: 'bot',
+            role: 'bot',
+            displayName: 'Desktop Worker',
+            platformId: 'gemini-web',
+            accountId: 'work',
+            route: { hubId: 'hub-work-a', providerId: 'gemini-web', accountId: 'work', botId: 'desktop-worker' }
+          }
+        ],
+        messages: []
+      }
+    ]
+  })
+
+  const hubB = await createLoopbackHubFixture({
+    hubId: 'hub-home-b',
+    tenantId: 'tenant-home-b',
+    pairingAccounts: {
+      [homePairTokenB]: { accountId: 'home', ownerId: 'user-home' }
+    },
+    bots: [],
+    conversations: [
+      {
+        conversationId: 'conv_group_boardroom',
+        hubId: 'hub-home-b',
+        tenantId: 'tenant-home-b',
+        accountId: 'home',
+        kind: 'group',
+        title: 'AI 董事会 (Hub B)',
+        participants: [{ participantId: 'user-home', kind: 'human', role: 'owner', displayName: 'Home' }],
+        messages: [
+          {
+            messageId: 'msg_b_seed_1',
+            hubId: 'hub-home-b',
+            conversationId: 'conv_group_boardroom',
+            seq: 1,
+            authorKind: 'human',
+            authorId: 'user-home',
+            authorDisplayName: 'Home',
+            text: 'Hub B 隔离实证：绝不与 Hub A 串数据',
+            createdAtMs: Date.now() - 5_000,
+            updatedAtMs: Date.now() - 5_000,
+            version: 1,
+            deleted: false
+          }
+        ]
+      }
+    ]
+  })
+
+  return {
+    hubA: {
+      hubId: hubA.hubId,
+      baseUrl: hubA.baseUrl,
+      wsUrl: hubA.wsUrl,
+      pairingTokens: { work: workPairToken, home: homePairTokenA }
+    },
+    hubB: {
+      hubId: hubB.hubId,
+      baseUrl: hubB.baseUrl,
+      wsUrl: hubB.wsUrl,
+      pairingTokens: { home: homePairTokenB }
+    },
+    stop: async () => {
+      await Promise.all([hubA.stop(), hubB.stop()])
+    }
   }
-  return mod.startIsolatedWebPreview({ portA: 0, portB: 0 })
 }
 
 function resetStore() {
@@ -94,11 +892,11 @@ describe('hubClient URL validation & hubMessageParser', () => {
   it('deduplicates duplicate same-origin server profiles by normalized endpointUrl and hubId (RHEA-658)', () => {
     const mkProfile = (overrides: Partial<HubServerProfile>): HubServerProfile => ({
       id: 'srv_1',
-      displayName: '当前同源服务器 (hub-152-lab)',
-      endpointUrl: 'http://127.0.0.1:18842',
-      wsUrl: 'ws://127.0.0.1:18842/api/hub/v1/ws',
-      hubId: 'hub-152-lab',
-      hubVersion: '0.27.0',
+      displayName: '当前同源服务器 (hub-rust-lab)',
+      endpointUrl: 'http://127.0.0.1:18852',
+      wsUrl: 'ws://127.0.0.1:18852/api/hub/v1/ws',
+      hubId: 'hub-rust-lab',
+      hubVersion: '0.27.1',
       protocolVersion: 'hub-protocol/1.0',
       minClientVersion: '0.27.0',
       compatibility: null,
@@ -114,32 +912,32 @@ describe('hubClient URL validation & hubMessageParser', () => {
       ...overrides
     })
 
-    const dupA = mkProfile({ id: 'srv_same_1', endpointUrl: 'http://127.0.0.1:18842/' })
+    const dupA = mkProfile({ id: 'srv_same_1', endpointUrl: 'http://127.0.0.1:18852/' })
     const dupB = mkProfile({
       id: 'srv_same_2',
-      endpointUrl: 'http://127.0.0.1:18842',
+      endpointUrl: 'http://127.0.0.1:18852',
       accounts: [
         {
           accountId: 'acct_lab_main',
           tenantId: 'default',
-          ownerId: 'usr_lab_tester',
+          ownerId: 'usr_1',
           deviceId: 'dev_1',
           deviceName: 'Web',
           deviceKeyFingerprint: 'fp_1',
           sessionId: 'sess_1',
           accessToken: 'tok_1',
           refreshToken: 'ref_1',
-          accessExpiresAtMs: Date.now() + 600_000,
-          refreshExpiresAtMs: Date.now() + 86_400_000,
-          scopes: ['sync:read'],
+          accessExpiresAtMs: Date.now() + 60_000,
+          refreshExpiresAtMs: Date.now() + 3600_000,
+          scopes: ['sync:read', 'sync:write'],
           pairedAtMs: Date.now()
         }
       ]
     })
     const dupLocalhostSameHub = mkProfile({
       id: 'srv_same_3',
-      endpointUrl: 'http://localhost:18842',
-      hubId: 'hub-152-lab'
+      endpointUrl: 'http://localhost:18852',
+      displayName: '测试同源'
     })
     const otherHub = mkProfile({
       id: 'srv_other',
@@ -151,11 +949,11 @@ describe('hubClient URL validation & hubMessageParser', () => {
     const merged = deduplicateServerProfiles(
       [dupA, dupB, dupLocalhostSameHub, otherHub],
       'srv_same_1',
-      'http://127.0.0.1:18842'
+      'http://127.0.0.1:18852'
     )
     expect(merged.profiles).toHaveLength(2)
-    const canonicalSameOrigin = merged.profiles.find((p) => p.hubId === 'hub-152-lab')!
-    expect(canonicalSameOrigin.endpointUrl).toBe('http://127.0.0.1:18842')
+    const canonicalSameOrigin = merged.profiles.find((p) => p.hubId === 'hub-rust-lab')!
+    expect(canonicalSameOrigin.endpointUrl).toBe('http://127.0.0.1:18852')
     expect(canonicalSameOrigin.accounts).toHaveLength(1)
     expect(canonicalSameOrigin.accounts[0]?.accountId).toBe('acct_lab_main')
     expect(merged.activeProfileId).toBe(canonicalSameOrigin.id)
@@ -164,11 +962,11 @@ describe('hubClient URL validation & hubMessageParser', () => {
     resetStore()
     const first = useHubConnectionStore.getState().addOrUpdateProfile({
       displayName: '当前同源服务器',
-      endpointUrl: 'http://127.0.0.1:18842'
+      endpointUrl: 'http://127.0.0.1:18852'
     })
     const second = useHubConnectionStore.getState().addOrUpdateProfile({
-      displayName: '当前同源服务器 (hub-152-lab)',
-      endpointUrl: 'http://127.0.0.1:18842/'
+      displayName: '当前同源服务器 (hub-rust-lab)',
+      endpointUrl: 'http://127.0.0.1:18852/'
     })
     expect(first.ok && second.ok).toBe(true)
     if (first.ok && second.ok) {
@@ -178,7 +976,7 @@ describe('hubClient URL validation & hubMessageParser', () => {
   })
 })
 
-describe('useHubConnectionStore real dual-Hub loopback integration', () => {
+describe('useHubConnectionStore end-to-end against isolated loopback Hub protocol fixtures', () => {
   let preview: PreviewHandle
 
   beforeEach(async () => {
@@ -325,112 +1123,72 @@ describe('useHubConnectionStore real dual-Hub loopback integration', () => {
     ).toBeUndefined()
   })
 
-  it('supports BotArk user login (/auth/login), /auth/me, /auth/devices, and clean /auth/logout via same-origin proxy', async () => {
-    const eventStoreModPath = '../../../main/hubPrototype/eventStore.ts'
-    const userAuthModPath = '../../../main/hubPrototype/userAuth.ts'
-    const { HubStore } = (await import(/* @vite-ignore */ eventStoreModPath)) as {
-      HubStore: new (opts: { hubId: string }) => {
-        registerBot: (ctx: Record<string, string>, input: Record<string, unknown>) => unknown
-        createConversation: (ctx: Record<string, string>, input: Record<string, unknown>) => unknown
-      }
-    }
-    const { UserAuthGatewayServer, UserAuthStore } = (await import(
-      /* @vite-ignore */ userAuthModPath
-    )) as {
-      UserAuthStore: new () => {
-        ensureUser: (input: Record<string, unknown>) => {
-          user: { userId: string; tenantId: string; accountId: string; displayName: string }
-        }
-      }
-      UserAuthGatewayServer: new (opts: Record<string, unknown>) => {
-        start: () => Promise<{ port: number; baseUrl: string }>
-        stop: () => Promise<void>
-      }
-    }
-    const proxyModPath = '../../../../scripts/hub-lab/proxy.mjs'
-    const { createHubLabProxyServer } = (await import(/* @vite-ignore */ proxyModPath)) as {
-      createHubLabProxyServer: (opts: {
-        host: string
-        port: number
-        upstreamHost: string
-        upstreamPort: number
-      }) => {
-        start: () => Promise<{ host: string; port: number; baseUrl: string }>
-        stop: () => Promise<void>
-      }
-    }
-
-    const store = new HubStore({ hubId: 'hub-user-auth-store-test' })
-    const userStore = new UserAuthStore()
-    const { user } = userStore.ensureUser({
-      userId: 'usr_store_tester',
-      username: 'store_tester',
-      password: 'Synth-Store-Password-99!',
-      displayName: 'Store Lab Tester',
+  it('supports BotArk user login (/auth/login), /auth/me, /auth/devices, and clean /auth/logout via same-origin Hub', async () => {
+    const authHub = await createLoopbackHubFixture({
+      hubId: 'hub-user-auth-store-test',
       tenantId: 'default',
-      accountId: 'acct_store_lab',
-      role: 'admin'
-    })
-    store.registerBot(
-      { tenantId: user.tenantId, accountId: user.accountId, actorId: user.userId, deviceId: 'seed' },
-      {
-        providerId: 'grok',
-        botId: 'synth-grok',
-        displayName: 'Grok (Synthetic)',
-        locality: 'cloud_bot',
-        onlineStatus: 'online',
-        capabilities: ['analysis'],
-        acceptsDelegation: true
-      }
-    )
-    store.createConversation(
-      { tenantId: user.tenantId, accountId: user.accountId, actorId: user.userId, deviceId: 'seed' },
-      {
-        conversationId: 'conv_store_dm',
-        kind: 'dm',
-        title: 'Grok (Synthetic)',
-        participants: [
-          { participantId: user.userId, kind: 'human', role: 'owner', displayName: user.displayName },
-          {
-            participantId: `hub-user-auth-store-test::grok::${user.accountId}::synth-grok`,
-            kind: 'bot',
-            role: 'bot',
-            displayName: 'Grok (Synthetic)',
-            platformId: 'grok',
-            accountId: user.accountId,
-            route: {
-              hubId: 'hub-user-auth-store-test',
-              providerId: 'grok',
-              accountId: user.accountId,
-              botId: 'synth-grok'
+      userAuthEnabled: true,
+      users: [
+        {
+          userId: 'usr_store_tester',
+          username: 'store_tester',
+          password: 'Synth-Store-Password-99!',
+          displayName: 'Store Lab Tester',
+          tenantId: 'default',
+          accountId: 'acct_store_lab',
+          role: 'admin'
+        }
+      ],
+      bots: [
+        {
+          route: {
+            hubId: 'hub-user-auth-store-test',
+            providerId: 'grok',
+            accountId: 'acct_store_lab',
+            botId: 'synth-grok'
+          },
+          displayName: 'Grok (Synthetic)',
+          accountAlias: 'Store Lab',
+          locality: 'cloud_bot',
+          onlineStatus: 'online',
+          capabilities: ['analysis'],
+          acceptsDelegation: true
+        }
+      ],
+      conversations: [
+        {
+          conversationId: 'conv_store_dm',
+          hubId: 'hub-user-auth-store-test',
+          tenantId: 'default',
+          accountId: 'acct_store_lab',
+          kind: 'dm',
+          title: 'Grok (Synthetic)',
+          participants: [
+            { participantId: 'usr_store_tester', kind: 'human', role: 'owner', displayName: 'Store Lab Tester' },
+            {
+              participantId: 'hub-user-auth-store-test::grok::acct_store_lab::synth-grok',
+              kind: 'bot',
+              role: 'bot',
+              displayName: 'Grok (Synthetic)',
+              platformId: 'grok',
+              accountId: 'acct_store_lab',
+              route: {
+                hubId: 'hub-user-auth-store-test',
+                providerId: 'grok',
+                accountId: 'acct_store_lab',
+                botId: 'synth-grok'
+              }
             }
-          }
-        ],
-        idempotencyKey: 'seed-conv-store-dm'
-      }
-    )
-
-    const gateway = new UserAuthGatewayServer({
-      store,
-      userStore,
-      bootstrapToken: 'boot-store-auth-test',
-      host: '127.0.0.1',
-      port: 0,
-      hubOptions: { hubId: 'hub-user-auth-store-test' }
+          ],
+          messages: []
+        }
+      ]
     })
-    const gwInfo = await gateway.start()
-    const proxy = createHubLabProxyServer({
-      host: '127.0.0.1',
-      port: 0,
-      upstreamHost: '127.0.0.1',
-      upstreamPort: gwInfo.port
-    })
-    const proxyInfo = await proxy.start()
 
     try {
       const added = useHubConnectionStore.getState().addOrUpdateProfile({
         displayName: 'Same-Origin Lab Hub',
-        endpointUrl: proxyInfo.baseUrl
+        endpointUrl: authHub.baseUrl
       })
       expect(added.ok).toBe(true)
       if (!added.ok) return
@@ -475,8 +1233,7 @@ describe('useHubConnectionStore real dual-Hub loopback integration', () => {
       ).toBeUndefined()
     } finally {
       useHubConnectionStore.getState().disconnectActive()
-      await proxy.stop()
-      await gateway.stop()
+      await authHub.stop()
     }
   })
 })
