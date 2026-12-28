@@ -4640,18 +4640,18 @@ async fn handle_register_bot(
     let role_patch: Option<Option<&str>> = match obj.get("role") {
         None => None,
         Some(Value::Null) => Some(None),
-        Some(v) => Some(
+        Some(v) => Some(Some(
             v.as_str()
                 .ok_or_else(|| HubError::invalid_input("role must be a string or null"))?,
-        ),
+        )),
     };
     let group_id_patch: Option<Option<&str>> = match obj.get("groupId") {
         None => None,
         Some(Value::Null) => Some(None),
-        Some(v) => Some(
+        Some(v) => Some(Some(
             v.as_str()
                 .ok_or_else(|| HubError::invalid_input("groupId must be a string or null"))?,
-        ),
+        )),
     };
     let expected_cv = obj
         .get("expectedConfigVersion")

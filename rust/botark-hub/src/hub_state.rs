@@ -6408,6 +6408,8 @@ impl HubEngine {
             metadata,
             idempotency_key,
             None,
+            OfflineQueuePolicy::FailClosed,
+            None,
         )
     }
 
@@ -6440,6 +6442,8 @@ impl HubEngine {
             None,
             metadata,
             idempotency_key,
+            None,
+            OfflineQueuePolicy::FailClosed,
             None,
         )
     }

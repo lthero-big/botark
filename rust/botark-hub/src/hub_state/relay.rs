@@ -2918,13 +2918,16 @@ impl HubEngine {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
-        let (_, caller) = Self::require_active_participant(
-            &inner,
-            &ctx.tenant_id,
-            conversation_id,
-            &ctx.actor_id,
-            &ctx.account_id,
-        )?;
+        let caller_role = {
+            let (_, caller) = Self::require_active_participant(
+                &inner,
+                &ctx.tenant_id,
+                conversation_id,
+                &ctx.actor_id,
+                &ctx.account_id,
+            )?;
+            caller.role.clone()
+        };
         let expired_evs = Self::expire_stale_queued_offline_jobs_locked(&mut inner, &ctx.tenant_id, now);
         if !expired_evs.is_empty() {
             for ev in &expired_evs {
@@ -2944,8 +2947,8 @@ impl HubEngine {
         let snap = inner.event_log.group_relay_jobs[idx].clone();
         if snap.source_actor_id != ctx.actor_id
             && snap.target_route.account_id != ctx.account_id
-            && caller.role != "owner"
-            && caller.role != "admin"
+            && caller_role != "owner"
+            && caller_role != "admin"
         {
             return Err(HubError::forbidden(
                 "Only the caller, bot owner, or room admin may cancel this relay job",
