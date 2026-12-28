@@ -46,6 +46,7 @@ use auth_governance::*;
 pub mod connector_dedup;
 pub(crate) mod grok_collab;
 pub mod message_refs;
+mod quote;
 pub(crate) mod relay;
 pub(crate) mod workspaces;
 
@@ -5080,7 +5081,18 @@ impl HubEngine {
                         && e.visibility.can_see(&sess.owner_id)
                 })
                 .count();
-            let projected = Self::project_event(inner, event, visible_pos);
+            let projected = self.project_event(
+                &RequestContext {
+                    tenant_id: sess.tenant_id.clone(),
+                    account_id: sess.account_id.clone(),
+                    actor_id: sess.owner_id.clone(),
+                    device_id: sess.device_id.clone(),
+                    peer_id: None,
+                },
+                inner,
+                event,
+                visible_pos,
+            );
             let cursor = seal_bound_cursor(
                 &BoundCursorPayload {
                     v: 1,
@@ -5210,12 +5222,25 @@ impl HubEngine {
             references: if rec.status == "deleted" {
                 Vec::new()
             } else {
-                rec.references.clone()
+                rec.references
+                    .iter()
+                    .cloned()
+                    .map(|mut r| {
+                        r.redact("unavailable");
+                        r
+                    })
+                    .collect()
             },
         }
     }
 
-    fn project_event(inner: &HubInner, event: &HubEvent, visible_seq: usize) -> ProjectedHubEvent {
+    fn project_event(
+        &self,
+        ctx: &RequestContext,
+        inner: &HubInner,
+        event: &HubEvent,
+        visible_seq: usize,
+    ) -> ProjectedHubEvent {
         if matches!(
             event.event_type.as_str(),
             "collab_run.updated" | "collab_thread.updated"
@@ -5315,7 +5340,6 @@ impl HubEngine {
                 "mentions",
                 "routingReceipts",
                 "attachments",
-                "references",
             ],
             "message.edited" => &[
                 "messageId",
@@ -5349,6 +5373,27 @@ impl HubEngine {
         for k in allow_keys {
             if let Some(v) = event.payload.get(*k) {
                 safe_payload.insert((*k).to_string(), v.clone());
+            }
+        }
+        // Events store only an indicator. Materialize references per recipient on push and replay.
+        if event.event_type == "message.created" && event.payload.contains_key("references") {
+            if let Some((_, _, msg)) = event
+                .payload
+                .get("messageId")
+                .and_then(Value::as_str)
+                .and_then(|id| {
+                    Self::authorize_message_access_opaque(inner, ctx, &event.conversation_id, id)
+                        .ok()
+                })
+            {
+                if msg.status == "active" {
+                    let refs: Vec<_> = msg
+                        .references
+                        .iter()
+                        .map(|r| self.project_reference(inner, ctx, r))
+                        .collect();
+                    safe_payload.insert("references".into(), json!(refs));
+                }
             }
         }
         if matches!(event.event_type.as_str(), "message.created" | "message.edited") {
@@ -6654,7 +6699,7 @@ impl HubEngine {
         offline_queue_policy: OfflineQueuePolicy,
         offline_queue_ttl_ms: Option<i64>,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
-        let clean_references: Vec<MessageReference> = match references_opt {
+        let mut clean_references: Vec<MessageReference> = match references_opt {
             Some(ref raw_refs) if !raw_refs.is_empty() => {
                 Self::validate_and_normalize_message_references(
                     raw_refs,
@@ -6852,11 +6897,21 @@ impl HubEngine {
             .to_string(),
         );
         if let Some(cached) = Self::lookup_idempotency(&inner, ledger_key.as_deref(), &payload_hash, now)? {
-            if let Ok(msg) = serde_json::from_value::<HubMessage>(cached) {
+            if let Ok(mut msg) = serde_json::from_value::<HubMessage>(cached) {
+                if msg.references.iter().any(MessageReference::is_selection) {
+                    let (_, _, rec) = Self::authorize_message_access_opaque(
+                        &inner,
+                        ctx,
+                        conversation_id,
+                        &msg.message_id,
+                    )?;
+                    msg = self.hydrate_message_for_window(ctx, &inner, rec);
+                }
                 return Ok((msg, true, None));
             }
         }
 
+        self.validate_local_references_on_write_locked(&inner, ctx, &mut clean_references)?;
         let effective_offline_ttl_ms = match offline_queue_ttl_ms {
             None => DEFAULT_OFFLINE_QUEUE_TTL_MS,
             Some(ttl) if (1_000..=MAX_OFFLINE_QUEUE_TTL_MS).contains(&ttl) => ttl,
@@ -7011,7 +7066,7 @@ impl HubEngine {
                             ),
                         ));
                     }
-                    let hydrated = Self::hydrate_message(&inner, existing);
+                    let hydrated = self.hydrate_message_for_window(ctx, &inner, existing);
                     return Ok((hydrated, true, routing_receipts));
                 }
                 Some(trimmed_id.to_string())
@@ -7044,10 +7099,6 @@ impl HubEngine {
                     p_id
                 )));
             }
-        }
-
-        if !clean_references.is_empty() {
-            self.validate_local_references_on_write_locked(&inner, ctx, &clean_references)?;
         }
 
         let visibility = match visibility_opt {
@@ -7242,7 +7293,7 @@ impl HubEngine {
             ev_payload.insert("attachments".into(), json!(bound_attachments));
         }
         if !clean_references.is_empty() {
-            ev_payload.insert("references".into(), json!(clean_references));
+            ev_payload.insert("references".into(), json!(true));
         }
 
         let event = Self::append_event_locked(
@@ -7303,7 +7354,8 @@ impl HubEngine {
             references: clean_references,
         };
 
-        let hydrated = Self::hydrate_message(&inner, &record);
+        let cached = Self::hydrate_message(&inner, &record);
+        let hydrated = self.hydrate_message_for_window(ctx, &inner, &record);
         let is_human_post = bot_author.is_none();
         inner
             .event_log
@@ -7337,7 +7389,7 @@ impl HubEngine {
             ledger_key,
             payload_hash,
             event.event_id.clone(),
-            serde_json::to_value(&hydrated).unwrap_or(Value::Null),
+            serde_json::to_value(&cached).unwrap_or(Value::Null),
             now,
         );
         self.broadcast_event_locked(&inner, &event);
@@ -7452,7 +7504,16 @@ impl HubEngine {
             .to_string(),
         );
         if let Some(cached) = Self::lookup_idempotency(&inner, ledger_key.as_deref(), &payload_hash, now)? {
-            if let Ok(msg) = serde_json::from_value::<HubMessage>(cached) {
+            if let Ok(mut msg) = serde_json::from_value::<HubMessage>(cached) {
+                if msg.references.iter().any(MessageReference::is_selection) {
+                    let (_, _, rec) = Self::authorize_message_access_opaque(
+                        &inner,
+                        ctx,
+                        conversation_id,
+                        &msg.message_id,
+                    )?;
+                    msg = self.hydrate_message_for_window(ctx, &inner, rec);
+                }
                 return Ok((msg, true));
             }
         }
@@ -7606,13 +7667,14 @@ impl HubEngine {
         rec.audit.content_sha256 = content_sha256;
         let rec_clone = rec.clone();
 
-        let hydrated = Self::hydrate_message(&inner, &rec_clone);
+        let cached = Self::hydrate_message(&inner, &rec_clone);
+        let hydrated = self.hydrate_message_for_window(ctx, &inner, &rec_clone);
         Self::record_idempotency(
             &mut inner,
             ledger_key,
             payload_hash,
             event.event_id.clone(),
-            serde_json::to_value(&hydrated).unwrap_or(Value::Null),
+            serde_json::to_value(&cached).unwrap_or(Value::Null),
             now,
         );
         self.broadcast_event_locked(&inner, &event);
@@ -7740,6 +7802,24 @@ impl HubEngine {
             rec.audit.deleted_audit_reason = reason.map(String::from);
             rec.clone()
         };
+        for msg in inner
+            .event_log
+            .messages_by_conversation
+            .values_mut()
+            .flatten()
+        {
+            if msg.tenant_id != ctx.tenant_id {
+                continue;
+            }
+            for r in &mut msg.references {
+                if r.source_hub_id == self.config.hub_id
+                    && r.source_conversation_id == conversation_id
+                    && r.source_message_id == msg_id_owned
+                {
+                    r.redact("source_deleted");
+                }
+            }
+        }
         for ev in &mut inner.event_log.events {
             if ev.tenant_id == ctx.tenant_id
                 && ev.conversation_id == conversation_id
@@ -7810,7 +7890,7 @@ impl HubEngine {
                     if m.status != "active" || !m.visibility.can_see(&ctx.actor_id) {
                         continue;
                     }
-                    let hydrated = Self::hydrate_message(&inner, m);
+                    let hydrated = self.hydrate_message_for_window(ctx, &inner, m);
                     if hydrated.text.to_ascii_lowercase().contains(&q) {
                         results.push(hydrated);
                         if results.len() >= limit.clamp(1, 200) {
@@ -8306,6 +8386,22 @@ impl HubEngine {
             .retain(|c| !(c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id));
         let key = conv_composite_key(&ctx.tenant_id, conversation_id);
         inner.event_log.messages_by_conversation.remove(&key);
+        for msg in inner
+            .event_log
+            .messages_by_conversation
+            .values_mut()
+            .flatten()
+        {
+            if msg.tenant_id == ctx.tenant_id {
+                for r in &mut msg.references {
+                    if r.source_hub_id == self.config.hub_id
+                        && r.source_conversation_id == conversation_id
+                    {
+                        r.redact("unavailable");
+                    }
+                }
+            }
+        }
 
         Self::push_audit(
             &mut inner,
@@ -8452,7 +8548,7 @@ impl HubEngine {
             .map(|list| {
                 list.iter()
                     .filter(|m| m.visibility.can_see(&ctx.actor_id))
-                    .map(|m| Self::hydrate_message(&inner, m))
+                    .map(|m| self.hydrate_message_for_window(ctx, &inner, m))
                     .collect()
             })
             .unwrap_or_default();
@@ -8593,7 +8689,7 @@ impl HubEngine {
                 break;
             }
             visible_pos += 1;
-            visible.push(Self::project_event(&inner, ev, visible_pos));
+            visible.push(self.project_event(ctx, &inner, ev, visible_pos));
             next_seq = ev.conversation_seq;
         }
 
@@ -8704,7 +8800,7 @@ impl HubEngine {
                 break;
             }
             visible_pos += 1;
-            visible.push(Self::project_event(&inner, ev, visible_pos));
+            visible.push(self.project_event(ctx, &inner, ev, visible_pos));
             next_log_seq = ev.log_seq;
         }
 
@@ -21607,7 +21703,7 @@ impl HubEngine {
                                 && m.deleted_at_ms.is_none()
                                 && m.visibility.can_see(&ctx.actor_id)
                         })
-                        .map(|m| Self::hydrate_message(&inner, m))
+                        .map(|m| self.hydrate_message_for_window(ctx, &inner, m))
                         .collect()
                 })
                 .unwrap_or_default();

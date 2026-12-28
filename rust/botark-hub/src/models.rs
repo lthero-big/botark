@@ -862,7 +862,30 @@ pub struct ExternalTaskLink {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct MessageTextQuoteSelector {
+    pub version: u32,
+    pub exact: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+    pub start: usize,
+    pub end: usize,
+    #[serde(default)]
+    pub occurrence_index: Option<usize>,
+    #[serde(default)]
+    pub source_version: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct MessageReference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<MessageTextQuoteSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_selection: Option<MessageTextQuoteSelector>,
     pub source_hub_id: String,
     pub source_conversation_id: String,
     pub source_message_id: String,
@@ -892,6 +915,10 @@ pub struct ResolvedReferenceAttachment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedMessageReferencePreview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_selection: Option<MessageTextQuoteSelector>,
     pub hub_id: String,
     pub conversation_id: String,
     pub conversation_title: String,

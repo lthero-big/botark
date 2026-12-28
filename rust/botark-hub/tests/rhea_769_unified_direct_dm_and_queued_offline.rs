@@ -640,7 +640,11 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &client,
         &format!("{}/conversations/{}/messages", api, conv_id),
         &tok_android,
-        json!({ "text": "Follow up turn 2 from Android" }),
+        json!({
+            "replyToMessageId": msg1["data"]["messageId"],
+            "references": [{"sourceHubId": hub_id, "sourceConversationId": conv_id, "sourceMessageId": msg1["data"]["messageId"],
+                "selection": {"version":1,"exact":"Grok from Web","start":6,"end":19}}],
+            "text": "Follow up turn 2 from Android" }),
     )
     .await;
     assert_eq!(st, 201, "{msg2}");
@@ -652,6 +656,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     )
     .await;
     assert_eq!(st, 200, "{cl2}");
+    assert_eq!(cl2["leases"][0]["authorizedExcerpts"], json!(["Grok from Web"]));
     assert_eq!(cl2["leases"][0]["providerSessionId"], "grok_dm_iso_sess_001");
 
     // 5. Dot Calpico DM stays catalog_only_manual_bridge (0 relay jobs enqueued)
