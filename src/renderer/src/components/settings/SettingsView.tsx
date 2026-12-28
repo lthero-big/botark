@@ -37,6 +37,7 @@ import { OverviewSection } from './OverviewSection'
 import { SchedulesSettingsSection } from './SchedulesSettingsSection'
 import { indexBotsByAccount, useDotStoredMeta } from './PlatformAccountsSection'
 import { ProxyPoolSection, useProxyPool } from './ProxyPoolSection'
+import { useWorkspaceOverview } from './useWorkspaceOverview'
 import {
   SETTINGS_CATEGORIES,
   getSettingsCategoryMeta,
@@ -141,8 +142,9 @@ export function SettingsView() {
     }
   }
 
+  const overview = useWorkspaceOverview()
   const categoryCounts: Partial<Record<SettingsCategoryId, number>> = {
-    'bots-accounts': bots.length + (hubScope?.bots.length ?? 0),
+    'bots-accounts': overview.known ? overview.counts.total : undefined,
     'directory-collab': hubScope?.bots.length ?? 0
   }
 
@@ -207,7 +209,10 @@ export function SettingsView() {
                 <Icon className="size-4 shrink-0" aria-hidden />
                 <span className="min-w-0 flex-1 truncate">{label}</span>
                 {count !== undefined && count > 0 && (
-                  <span className="rounded-full bg-sunken px-1.5 py-0.2 text-[11px] text-ink-muted tabular-nums">
+                  <span
+                    data-testid={`settings-nav-badge-${category.id}`}
+                    className="rounded-full bg-sunken px-1.5 py-0.2 text-[11px] text-ink-muted tabular-nums"
+                  >
                     {count}
                   </span>
                 )}

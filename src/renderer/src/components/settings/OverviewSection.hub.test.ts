@@ -1,4 +1,4 @@
-import { testDoc, findByTestId } from '@/components/chat/_stage4aTestDom'
+import { testDoc, clickNode, findByTestId } from '@/components/chat/_stage4aTestDom'
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -11,6 +11,7 @@ import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot, BotAccount } from '@/types'
 import { BotConnectionsSection } from './BotConnectionsSection'
 import { OverviewSection } from './OverviewSection'
+import { SettingsView } from './SettingsView'
 
 const runtime = vi.hoisted(() => ({ web: false }))
 vi.mock('@/lib/bridge', async (load) => ({
@@ -22,6 +23,24 @@ vi.mock('@/components/ui/GrokBotMark', async (load) => ({
   ...(await load<typeof import('@/components/ui/GrokBotMark')>()),
   GrokBotMark: () => null
 }))
+
+const mapping = vi.hoisted(() => ({ pending: 0, wait: null as Promise<void> | null, fail: false }))
+vi.mock('@/lib/botRouteMapping', async (load) => {
+  const real = await load<typeof import('@/lib/botRouteMapping')>()
+  return {
+    ...real,
+    buildLocalRouteMapping: async (...args: Parameters<typeof real.buildLocalRouteMapping>) => {
+      mapping.pending += 1
+      try {
+        await mapping.wait
+        if (mapping.fail) throw new Error('digest unavailable')
+        return await real.buildLocalRouteMapping(...args)
+      } finally {
+        mapping.pending -= 1
+      }
+    }
+  }
+})
 
 const HUB = 'hub-qa-overview'
 const ME = 'acct-qa'
@@ -43,11 +62,12 @@ function node(): HubExecutionNodeStatus {
   }
 }
 
-function setHub(options: { connected?: boolean; lastSyncedAtMs?: number | null; nodes?: HubExecutionNodeStatus[] } = {}) {
+function setHub(options: { connected?: boolean; lastSyncedAtMs?: number | null; nodes?: HubExecutionNodeStatus[]; syncing?: boolean } = {}) {
   const connected = options.connected ?? true
   useHubConnectionStore.setState({
     activeProfileId: 'p1',
     activeAccountId: ME,
+    syncing: options.syncing ?? false,
     wsStatus: connected ? 'connected' : 'reconnecting',
     profiles: [{
       id: 'p1', hubId: HUB, displayName: 'QA', endpointUrl: 'https://hub.invalid',
@@ -67,13 +87,28 @@ function setHub(options: { connected?: boolean; lastSyncedAtMs?: number | null; 
 }
 
 const element = () => createElement(OverviewSection, { active: true, poolCount: 4, busy: false, onReconnectOffline: vi.fn() })
-const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+const connections = () => createElement(BotConnectionsSection, {
+  active: true,
+  tab: 'bot-connections',
+  accountsByPlatform: new Map(),
+  botsByAccountId: new Map(),
+  activity: { busy: false, setBusy: vi.fn(), setHint: vi.fn(), setError: vi.fn() },
+  credentialRevision: 0,
+  proxyPool: { pool: [], accountProxies: {}, refresh: vi.fn(), assignMuseProxies: vi.fn() } as never,
+  dot: { dotMetaMap: {}, refresh: vi.fn() },
+  onSelectTab: vi.fn()
+})
+/** Waits for every running route comparison, unless the test is holding them back. */
+const settle = () => act(async () => {
+  do await new Promise((r) => setTimeout(r, 0))
+  while (mapping.pending > 0 && !mapping.wait)
+})
 const text = (id: string) => findByTestId(container, id)?.textContent ?? null
 
 beforeEach(async () => {
   usePrefsStore.setState({ locale: 'en' })
-  const mapping = await buildLocalRouteMapping(HUB, ME, DEVICE, [bot], accounts)
-  const routeKey = mapping.localBotIdToRouteKey.get('bot-a')!
+  const routes = await buildLocalRouteMapping(HUB, ME, DEVICE, [bot], accounts)
+  const routeKey = routes.localBotIdToRouteKey.get('bot-a')!
   const base = {
     tenantId: 't1', displayName: 'QA', accountAlias: 'QA', collaborationMode: 'isolated_account',
     onlineStatus: 'online', capabilities: [], acceptsDelegation: false, enabled: true, disambiguationLabel: 'QA'
@@ -92,6 +127,7 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount())
   runtime.web = false
+  Object.assign(mapping, { wait: null, fail: false })
   useHubConnectionStore.setState(initialHub, true)
   useBotStore.setState(initialBots, true)
   usePrefsStore.setState({ locale: initialLocale })
@@ -168,17 +204,7 @@ describe('OverviewSection with Hub data', () => {
     useBotStore.setState(web ? { bots: [], accounts: {} } : { bots: [bot, localOnly], accounts: localAccounts })
     setHub()
 
-    act(() => root.render(createElement(BotConnectionsSection, {
-      active: true,
-      tab: 'bot-connections',
-      accountsByPlatform: new Map(),
-      botsByAccountId: new Map(),
-      activity: { busy: false, setBusy: vi.fn(), setHint: vi.fn(), setError: vi.fn() },
-      credentialRevision: 0,
-      proxyPool: { pool: [], accountProxies: {}, refresh: vi.fn(), assignMuseProxies: vi.fn() } as never,
-      dot: { dotMetaMap: {}, refresh: vi.fn() },
-      onSelectTab: vi.fn()
-    })))
+    act(() => root.render(connections()))
     await settle()
     const listed = findByTestId(container, 'settings-unified-bot-list')!.childNodes.length
 
@@ -186,5 +212,112 @@ describe('OverviewSection with Hub data', () => {
     await settle()
     expect(listed).toBe(web ? 3 : 4)
     expect(findByTestId(container, 'overview-total-bots')?.textContent).toContain(`Total bots${listed}`)
+  })
+
+  it('does not dip after reconnecting while the old directory is still shown', async () => {
+    runtime.web = true
+    useBotStore.setState({ bots: [], accounts: {} })
+    const syncedAt = Date.now() - 3_600_000
+    const old = { lastSyncedAtMs: syncedAt, nodes: [{ ...node(), lastHeartbeatAtMs: syncedAt - 5_000 }] }
+    setHub({ connected: false, ...old })
+    act(() => root.render(element()))
+    expect(text('overview-connected-bots')).toBe('Connected bots2 / 2')
+
+    act(() => setHub({ syncing: true, ...old }))
+    expect(text('overview-connected-bots')).toBe('Connected bots2 / 2')
+    expect(text('overview-source-note')).toContain('Syncing. Showing data from')
+
+    // A superseded sync clears the flag while the newer one is still running.
+    act(() => setHub({ syncing: false, ...old }))
+    expect(text('overview-connected-bots')).toBe('Connected bots2 / 2')
+
+    // The first sync after reconnecting is authoritative: the node really is gone.
+    act(() => setHub({ lastSyncedAtMs: Date.now(), nodes: old.nodes }))
+    expect(text('overview-connected-bots')).toBe('Connected bots1 / 2')
+    expect(text('overview-source-note')).toBeNull()
+  })
+
+  it('stops showing old numbers as current when the sync after reconnecting fails', () => {
+    vi.useFakeTimers()
+    try {
+      runtime.web = true
+      useBotStore.setState({ bots: [], accounts: {} })
+      const syncedAt = Date.now() - 3_600_000
+      const old = { lastSyncedAtMs: syncedAt, nodes: [{ ...node(), lastHeartbeatAtMs: syncedAt - 5_000 }] }
+      setHub({ syncing: true, ...old })
+      act(() => root.render(element()))
+      expect(text('overview-connected-bots')).toBe('Connected bots2 / 2')
+      act(() => setHub({ syncing: false, ...old }))
+      act(() => { vi.runAllTimers() })
+      expect(text('overview-connected-bots')).toBe('Connected bots1 / 2')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('explains a failed route comparison and recovers on retry', async () => {
+    mapping.fail = true
+    useBotStore.setState({ bots: [bot], accounts })
+    setHub()
+    act(() => root.render(element()))
+    await settle()
+    expect(text('overview-total-bots')).toBe('Total bots—')
+    expect(text('overview-source-note')).toContain('Couldn’t match')
+
+    mapping.fail = false
+    act(() => clickNode(findByTestId(container, 'overview-retry')!))
+    await settle()
+    expect(text('overview-total-bots')).toBe('Total bots2')
+    expect(findByTestId(container, 'overview-retry')).toBeFalsy()
+  })
+})
+
+describe('Bot count outside the overview', () => {
+  const badge = () => findByTestId(container, 'settings-nav-badge-bots-accounts')?.textContent ?? null
+
+  it.each([['desktop', false], ['web', true]])('settings badge matches the overview total on %s', async (_name, web) => {
+    runtime.web = web
+    const cloud = directory[1]!
+    directory = [
+      ...directory,
+      { ...cloud, routeKey: 'disabled', route: { ...cloud.route, botId: 'disabled' }, enabled: false },
+      { ...cloud, routeKey: 'shared', route: { ...cloud.route, accountId: 'acct-other' } }
+    ]
+    useBotStore.setState({ ...(web ? { bots: [], accounts: {} } : { bots: [bot], accounts }), settingsTab: 'overview' })
+    setHub()
+    act(() => root.render(createElement(SettingsView)))
+    await settle()
+    expect(text('overview-total-bots')).toBe('Total bots2')
+    expect(badge()).toBe('2')
+  })
+
+  it('shows no count in the badge or the Bot list until routes resolve', async () => {
+    let finish!: () => void
+    mapping.wait = new Promise((resolve) => { finish = resolve })
+    useBotStore.setState({ bots: [bot], accounts, settingsTab: 'bot-connections' })
+    setHub()
+    act(() => root.render(createElement(SettingsView)))
+    await settle()
+    expect(badge()).toBeNull()
+    expect(text('settings-unified-bot-count')).toBe('—')
+
+    mapping.wait = null
+    finish()
+    await settle()
+    expect(badge()).toBe('2')
+    expect(text('settings-unified-bot-count')).toBe('2')
+  })
+
+  it('recovers the badge when the overview retries', async () => {
+    mapping.fail = true
+    useBotStore.setState({ bots: [bot], accounts, settingsTab: 'overview' })
+    setHub()
+    act(() => root.render(createElement(SettingsView)))
+    await settle()
+    expect(badge()).toBeNull()
+    mapping.fail = false
+    act(() => clickNode(findByTestId(container, 'overview-retry')!))
+    await settle()
+    expect(badge()).toBe('2')
   })
 })
