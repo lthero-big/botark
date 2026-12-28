@@ -35,9 +35,13 @@ public enum HubProtocolConstants {
     public static let maxDomainPendingQueueBytes = 40 * 1024 * 1024
     public static let maxDomainPendingQueueCount = 100
 
-    /// Least-privilege scopes requested during standard device pairing.
+    /// Least-privilege scopes requested during standard device pairing (`pairing/complete`).
     public static let minimalPairingScopes: [String] = ["sync:read", "sync:write"]
     public static let syncWriteScope = "sync:write"
+    public static let deviceManageScope = "device:manage"
+    /// Scopes requested by interactive user-authenticated sessions (login, invite register, PKCE OAuth)
+    /// so user self-pairing (`POST /auth/pairing/challenges`) and device management succeed on Rust Hub.
+    public static let interactiveAuthScopes: [String] = ["sync:read", "sync:write", "device:manage"]
     /// Optional scope requested on-demand when the user opts into attachment download/preview.
     public static let attachmentReadScope = "attachment:read"
     /// Bounded FIFO caps for persisted notification deduplication ledgers inside Keychain domain state.
@@ -340,13 +344,7 @@ public struct HubProfile: Codable, Equatable, Identifiable, Sendable {
     }
 
     public static func isValidConversationId(_ value: String) -> Bool {
-        guard !value.isEmpty, value.count <= 128 else { return false }
-        return value.unicodeScalars.allSatisfy { scalar in
-            (scalar.value >= 0x30 && scalar.value <= 0x39)
-                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
-                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
-                || scalar == "_" || scalar == ":" || scalar == "-"
-        }
+        HubPermalinkCodec.isValidEntityId(value)
     }
 
     public static func isValidResourceId(_ value: String) -> Bool {
@@ -365,6 +363,10 @@ public struct HubServerInfo: Codable, Equatable, Sendable {
     public let capabilities: [String]
     public let wsPath: String
     public let serverTimeMs: Int64
+    public let publicOrigin: String?
+    public let selfRegistrationEnabled: Bool
+    public let registrationPolicy: HubRegistrationPolicy
+    public let oauthProviders: [HubOAuthProvider]
 
     public init(
         runtime: String?,
@@ -376,7 +378,11 @@ public struct HubServerInfo: Codable, Equatable, Sendable {
         minClientVersion: String,
         capabilities: [String],
         wsPath: String,
-        serverTimeMs: Int64
+        serverTimeMs: Int64,
+        publicOrigin: String? = nil,
+        selfRegistrationEnabled: Bool = false,
+        registrationPolicy: HubRegistrationPolicy = .inviteOnly,
+        oauthProviders: [HubOAuthProvider] = []
     ) {
         self.runtime = runtime
         self.hubId = hubId
@@ -388,6 +394,45 @@ public struct HubServerInfo: Codable, Equatable, Sendable {
         self.capabilities = capabilities
         self.wsPath = wsPath
         self.serverTimeMs = serverTimeMs
+        self.publicOrigin = publicOrigin
+        self.selfRegistrationEnabled = selfRegistrationEnabled
+        self.registrationPolicy = registrationPolicy
+        self.oauthProviders = oauthProviders
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case runtime
+        case hubId
+        case hubVersion
+        case buildCommit
+        case builtAt
+        case protocolVersion
+        case minClientVersion
+        case capabilities
+        case wsPath
+        case serverTimeMs
+        case publicOrigin
+        case selfRegistrationEnabled
+        case registrationPolicy
+        case oauthProviders
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
+        hubId = try c.decode(String.self, forKey: .hubId)
+        hubVersion = try c.decodeIfPresent(String.self, forKey: .hubVersion)
+        buildCommit = try c.decodeIfPresent(String.self, forKey: .buildCommit)
+        builtAt = try c.decodeIfPresent(String.self, forKey: .builtAt)
+        protocolVersion = try c.decode(String.self, forKey: .protocolVersion)
+        minClientVersion = try c.decode(String.self, forKey: .minClientVersion)
+        capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+        wsPath = try c.decodeIfPresent(String.self, forKey: .wsPath) ?? "/api/hub/v1/ws"
+        serverTimeMs = try c.decode(Int64.self, forKey: .serverTimeMs)
+        publicOrigin = try c.decodeIfPresent(String.self, forKey: .publicOrigin)
+        selfRegistrationEnabled = try c.decodeIfPresent(Bool.self, forKey: .selfRegistrationEnabled) ?? false
+        registrationPolicy = try c.decodeIfPresent(HubRegistrationPolicy.self, forKey: .registrationPolicy) ?? .inviteOnly
+        oauthProviders = try c.decodeIfPresent([HubOAuthProvider].self, forKey: .oauthProviders) ?? []
     }
 
     public var supportsWorkspace: Bool {
@@ -566,6 +611,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
     public let mentions: [HubBotRoute]
     public let replyToMessageId: String?
     public var attachments: [HubPendingAttachment]
+    public var references: [HubMessageReference]
     public let createdAtMs: Int64
 
     /// Remaining un-uploaded byte footprint held in local protected blob storage.
@@ -582,6 +628,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
         mentions: [HubBotRoute] = [],
         replyToMessageId: String? = nil,
         attachments: [HubPendingAttachment] = [],
+        references: [HubMessageReference] = [],
         createdAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) {
         self.clientMessageId = clientMessageId
@@ -590,6 +637,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
         self.mentions = mentions
         self.replyToMessageId = replyToMessageId
         self.attachments = attachments
+        self.references = references
         self.createdAtMs = createdAtMs
     }
 
@@ -600,6 +648,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
         case mentions
         case replyToMessageId
         case attachments
+        case references
         case createdAtMs
     }
 
@@ -611,6 +660,7 @@ public struct HubPendingMessage: Codable, Equatable, Identifiable, Sendable {
         mentions = try c.decodeIfPresent([HubBotRoute].self, forKey: .mentions) ?? []
         replyToMessageId = try c.decodeIfPresent(String.self, forKey: .replyToMessageId)
         attachments = try c.decodeIfPresent([HubPendingAttachment].self, forKey: .attachments) ?? []
+        references = try c.decodeIfPresent([HubMessageReference].self, forKey: .references) ?? []
         createdAtMs = try c.decode(Int64.self, forKey: .createdAtMs)
     }
 }
@@ -698,6 +748,7 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
     public var isDeleted: Bool
     public var deletedBy: String?
     public var attachments: [HubAttachmentSummary]
+    public var references: [HubMessageReference]
     /// Structured server `metadata.kind` (e.g. `friend_collab_request`, `friend_collab_reply`).
     public let metadataKind: String?
     public let metadataCollabRunId: String?
@@ -726,6 +777,7 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         isDeleted: Bool = false,
         deletedBy: String? = nil,
         attachments: [HubAttachmentSummary] = [],
+        references: [HubMessageReference] = [],
         metadataKind: String? = nil,
         metadataCollabRunId: String? = nil,
         metadataCollabThreadId: String? = nil
@@ -744,6 +796,7 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         self.isDeleted = isDeleted
         self.deletedBy = deletedBy
         self.attachments = attachments
+        self.references = references
         self.metadataKind = metadataKind
         self.metadataCollabRunId = metadataCollabRunId
         self.metadataCollabThreadId = metadataCollabThreadId
@@ -764,6 +817,7 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         case isDeleted
         case deletedBy
         case attachments
+        case references
         case metadataKind
         case metadataCollabRunId
         case metadataCollabThreadId
@@ -785,6 +839,7 @@ public struct HubMessageRecord: Codable, Equatable, Identifiable, Sendable {
         isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
         deletedBy = try c.decodeIfPresent(String.self, forKey: .deletedBy)
         attachments = try c.decodeIfPresent([HubAttachmentSummary].self, forKey: .attachments) ?? []
+        references = try c.decodeIfPresent([HubMessageReference].self, forKey: .references) ?? []
         metadataKind = try c.decodeIfPresent(String.self, forKey: .metadataKind)
         metadataCollabRunId = try c.decodeIfPresent(String.self, forKey: .metadataCollabRunId)
         metadataCollabThreadId = try c.decodeIfPresent(String.self, forKey: .metadataCollabThreadId)
@@ -911,6 +966,27 @@ public struct HubDomainState: Codable, Equatable, Sendable {
     public var notifiedCollabRunIds: [String]
     /// Bounded FIFO ledger of processed collaboration `eventId`s for cross-reconnect deduplication.
     public var notifiedCollabEventIds: [String]
+    /// Latest authenticated user profile returned by `/auth/login`, `/auth/register`, or `/auth/me`.
+    public var currentUser: HubUserView?
+    /// Last explicit account restriction (e.g. `USER_DISABLED`, `DEVICE_REVOKED`) scoped strictly to this domain.
+    public var authRestriction: HubAuthErrorDescriptor?
+
+    public var isLockedForPasswordChange: Bool {
+        currentUser?.mustChangePassword == true
+    }
+
+    public var accountAuthState: HubAccountAuthState {
+        if let restriction = authRestriction {
+            return .restricted(restriction)
+        }
+        guard grant != nil else {
+            return .unauthenticated
+        }
+        if let user = currentUser, user.mustChangePassword {
+            return .mustChangePassword(user)
+        }
+        return .authenticated(currentUser)
+    }
 
     public var ordinaryPreviews: [HubConversationPreview] {
         previews.filter(\.isOrdinaryPreview)
@@ -952,7 +1028,9 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         collabNotificationsMuted: Bool = false,
         hasInitializedCollabNotificationBaseline: Bool = false,
         notifiedCollabRunIds: [String] = [],
-        notifiedCollabEventIds: [String] = []
+        notifiedCollabEventIds: [String] = [],
+        currentUser: HubUserView? = nil,
+        authRestriction: HubAuthErrorDescriptor? = nil
     ) {
         self.profile = profile
         self.grant = grant
@@ -972,6 +1050,8 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         self.hasInitializedCollabNotificationBaseline = hasInitializedCollabNotificationBaseline
         self.notifiedCollabRunIds = notifiedCollabRunIds
         self.notifiedCollabEventIds = notifiedCollabEventIds
+        self.currentUser = currentUser
+        self.authRestriction = authRestriction
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -993,6 +1073,8 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         case hasInitializedCollabNotificationBaseline
         case notifiedCollabRunIds
         case notifiedCollabEventIds
+        case currentUser
+        case authRestriction
     }
 
     public init(from decoder: Decoder) throws {
@@ -1015,6 +1097,8 @@ public struct HubDomainState: Codable, Equatable, Sendable {
         hasInitializedCollabNotificationBaseline = try c.decodeIfPresent(Bool.self, forKey: .hasInitializedCollabNotificationBaseline) ?? false
         notifiedCollabRunIds = try c.decodeIfPresent([String].self, forKey: .notifiedCollabRunIds) ?? []
         notifiedCollabEventIds = try c.decodeIfPresent([String].self, forKey: .notifiedCollabEventIds) ?? []
+        currentUser = try c.decodeIfPresent(HubUserView.self, forKey: .currentUser)
+        authRestriction = try c.decodeIfPresent(HubAuthErrorDescriptor.self, forKey: .authRestriction)
     }
 }
 
@@ -1050,6 +1134,10 @@ public enum HubClientError: Error, LocalizedError, Equatable, Sendable {
     case malformedResponse(String)
     case notAuthenticated
     case hubBlocked(String)
+    case authRestricted(HubAuthErrorDescriptor)
+    case oauthCancelled
+    case messageUnavailable
+    case rateLimited(retryAfterSeconds: Int?)
 
     public var errorDescription: String? {
         switch self {
@@ -1123,6 +1211,17 @@ public enum HubClientError: Error, LocalizedError, Equatable, Sendable {
             return "This Hub domain is not paired yet"
         case .hubBlocked(let reason):
             return "Hub connection blocked: \(reason)"
+        case .authRestricted(let descriptor):
+            return "\(descriptor.title)：\(descriptor.message)"
+        case .oauthCancelled:
+            return "已取消外部 OAuth 登录"
+        case .messageUnavailable:
+            return "引用消息不可用或无访问权限"
+        case .rateLimited(let retryAfterSeconds):
+            if let seconds = retryAfterSeconds, seconds > 0 {
+                return "请求过于频繁，请 \(seconds) 秒后重试"
+            }
+            return "请求过于频繁，请稍后重试"
         }
     }
 }

@@ -21,13 +21,14 @@ public enum HubWsSignal: Equatable, Sendable {
     /// Never disconnects the WebSocket; triggers an authenticated incremental config/preview refresh.
     case configRefreshRequired(conversationId: String, eventType: String, configSeq: UInt64?)
     case ignored
+    case userDisabled(reason: String)
     case deviceRevoked(reason: String)
     case membershipRevoked(reason: String)
     case disconnected(reason: String)
 
     public var isTerminal: Bool {
         switch self {
-        case .deviceRevoked, .membershipRevoked, .disconnected:
+        case .userDisabled, .deviceRevoked, .membershipRevoked, .disconnected:
             return true
         case .ready, .pong, .pingReceived, .roomEvent, .collabEvent, .configRefreshRequired, .ignored:
             return false
@@ -192,7 +193,9 @@ public enum HubWsFrameParser {
             }
             let reason = (frame["reason"] as? String)?.lowercased() ?? ""
             switch reason {
-            case "device_revoked":
+            case "user_disabled", "account_disabled":
+                return .userDisabled(reason: reason)
+            case "device_revoked", "credential_revoked":
                 return .deviceRevoked(reason: reason)
             case "membership_revoked":
                 return .membershipRevoked(reason: reason)
@@ -203,6 +206,8 @@ public enum HubWsFrameParser {
         case "error":
             let code = (frame["code"] as? String)?.uppercased() ?? ""
             switch code {
+            case "USER_DISABLED", "ACCOUNT_DISABLED":
+                return .userDisabled(reason: "user_disabled")
             case "DEVICE_REVOKED":
                 return .deviceRevoked(reason: "device_revoked")
             case "FORBIDDEN", "MEMBERSHIP_REVOKED":
@@ -220,6 +225,9 @@ public enum HubWsFrameParser {
         let lowerReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         switch closeCode {
         case 4401:
+            if lowerReason == "user_disabled" || lowerReason == "account_disabled" {
+                return .userDisabled(reason: lowerReason)
+            }
             if lowerReason == "device_revoked" || lowerReason == "credential_revoked" {
                 return .deviceRevoked(reason: lowerReason)
             }
@@ -401,7 +409,7 @@ public actor HubWebSocketClient {
                     }
                 case .ignored:
                     break
-                case .deviceRevoked, .membershipRevoked, .disconnected:
+                case .userDisabled, .deviceRevoked, .membershipRevoked, .disconnected:
                     finish(task: task, signal: signal, onSignal: onSignal)
                     return
                 }

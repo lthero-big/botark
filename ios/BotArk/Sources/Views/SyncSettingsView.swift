@@ -15,7 +15,6 @@ struct SyncSettingsView: View {
     @State private var importError: String?
     @State private var showWipeConfirm = false
     @State private var hubStore = HubStore.shared
-    @State private var showHubSheet = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -72,9 +71,6 @@ struct SyncSettingsView: View {
             Button(String(localized: "Clear All Data"), role: .destructive) { store.wipeAllLocalData() }
             Button(String(localized: "Cancel"), role: .cancel) {}
         }
-        .sheet(isPresented: $showHubSheet) {
-            HubConnectionSheet(hubStore: hubStore)
-        }
     }
 
     private var bridgeStatusLabel: String {
@@ -91,7 +87,7 @@ struct SyncSettingsView: View {
             sectionLabel("Rust Hub · 多设备同步 (v1)")
 
             Button {
-                showHubSheet = true
+                hubStore.shouldPresentHubSheet = true
             } label: {
                 HStack(spacing: 12) {
                     Image(systemName: "server.rack")
