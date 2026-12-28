@@ -15,6 +15,7 @@ vi.mock('electron', () => ({
 }))
 
 import { DesktopHubProxyService } from './hubProxyService'
+import * as transport from './hubTransport'
 import { NativeHubSocket } from './nativeHubSocket'
 import { DesktopServerProfileStore, type DesktopSafeStorageAdapter } from './serverProfileStore'
 
@@ -680,7 +681,11 @@ async function reserveLoopbackPort(): Promise<number> {
 describe.skipIf(!process.env.BOTARK_RUST_HUB_BIN)(
   'Electron ↔ real Rust botark-hub binary wire harness (Stage 2 CI)',
   () => {
-    it('verifies OAUTH_DISABLED fail-closed against an isolated real botark-hub binary on 127.0.0.1', async () => {
+    it.each([false, true])('Rust OAuth enabled=%s: methods, invite, PKCE, replay headers and scoped WS revocation', async enabled => {
+      openExternalMock.mockReset()
+      const requests = vi.spyOn(transport, 'sendSecureHubJsonRequest')
+      const idp = await createSyntheticIdpServer({ value: 'desktop@wire.test' })
+      const socket = new NativeHubSocket()
       const binPath = process.env.BOTARK_RUST_HUB_BIN!
       const dir = mkdtempSync(join(tmpdir(), 'botark-electron-rust-hub-'))
       const dataDir = join(dir, 'hub-data')
@@ -724,7 +729,13 @@ describe.skipIf(!process.env.BOTARK_RUST_HUB_BIN)(
               BOTARK_HUB_MASTER_KEY: masterKey,
               BOTARK_HUB_ID: hubId,
               BOTARK_HUB_PUBLIC_ORIGIN: baseUrl,
-              BOTARK_HUB_OAUTH_ENABLED: 'false'
+              BOTARK_HUB_OAUTH_ENABLED: String(enabled),
+              BOTARK_HUB_OAUTH_GITHUB_ENABLED: String(enabled),
+              BOTARK_HUB_OAUTH_GITHUB_CLIENT_ID: 'synthetic',
+              BOTARK_HUB_OAUTH_GITHUB_CLIENT_SECRET: 'synthetic-secret',
+              BOTARK_HUB_OAUTH_GITHUB_AUTH_URL: idp.baseUrl + '/authorize',
+              BOTARK_HUB_OAUTH_GITHUB_TOKEN_URL: idp.baseUrl + '/token',
+              BOTARK_HUB_OAUTH_GITHUB_API_BASE_URL: idp.baseUrl
             }
           }
         )
@@ -765,13 +776,110 @@ describe.skipIf(!process.env.BOTARK_RUST_HUB_BIN)(
 
         const offset = await proxy.syncClockOffset(hubId)
         expect(offset).not.toBeNull()
-        const res = await proxy.startDesktopOAuth(hubId, 'github', new AbortController().signal)
-        expect(res).toEqual({ ok: false, errorCode: 'OAUTH_DISABLED' })
-        expect(openExternalMock).not.toHaveBeenCalled()
+        const login = (invite?: string) =>
+          proxy.startDesktopOAuth(hubId, 'github', new AbortController().signal, invite)
+        if (!enabled) {
+          expect(await login()).toEqual({ ok: false, errorCode: 'OAUTH_DISABLED' })
+          expect(openExternalMock).not.toHaveBeenCalled()
+          return
+        }
+
+        const mutate = async <T = unknown>(path: string, body: object, bearer?: string, method = 'POST') => {
+          const response = await fetch(baseUrl + '/api/hub/v1/' + path, {
+            method,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Hub-Timestamp': String(Date.now()),
+              'X-Hub-Nonce': randomBytes(16).toString('hex'),
+              ...(bearer ? { Authorization: 'Bearer ' + bearer } : {})
+            },
+            body: JSON.stringify(body)
+          })
+          expect(response.ok, path + ' HTTP ' + response.status).toBe(true)
+          return response.json() as Promise<T>
+        }
+        const admin = await mutate<{
+          device: Parameters<DesktopServerProfileStore['saveSessionCredential']>[0]
+          accessToken: string
+          refreshToken: string
+        }>('auth/login', {
+          username: 'admin_ci', password: 'WireAdminPass!2026', deviceName: 'CI', platform: 'linux'
+        })
+        // Bootstrap administrators must complete the normal password rotation first.
+        await mutate('auth/password/change', {
+          currentPassword: 'WireAdminPass!2026', newPassword: 'RotatedWirePass!2026'
+        }, admin.accessToken)
+        const { inviteToken } = await mutate<{ inviteToken: string }>('admin/invites', { maxUses: 1 }, admin.accessToken)
+        expect(inviteToken).toMatch(/^hubinv_/)
+        openExternalMock.mockImplementation(followRedirectsInBrowser)
+        const activation = await login(inviteToken)
+        if (!activation.ok) throw new Error('invite: ' + activation.errorCode)
+        const signed = await login()
+        if (!signed.ok) throw new Error('login: ' + signed.errorCode)
+        expect(signed.session?.accountId).toBe(activation.session?.accountId)
+        const ref = { hubId, accountId: signed.session!.accountId }
+        const owner = String(signed.device!.ownerId)
+        const token = (await store.readSessionSecretForMain(ref))!.accessToken
+        expect(JSON.stringify(signed)).not.toContain(token)
+        expect(openExternalMock).toHaveBeenCalledTimes(2)
+        for (const [url] of openExternalMock.mock.calls) {
+          expect(new URL(url).searchParams.get('appCodeChallengeMethod')).toBe('S256')
+        }
+        const exchanges = requests.mock.calls.filter(([req]) => req.path.endsWith('/oauth/exchange'))
+        expect(exchanges).toHaveLength(2)
+        const nonces = new Set<string>()
+        for (const [req] of exchanges) {
+          const headers = new Headers(req.headers)
+          expect(Math.abs(Date.now() - Number(headers.get('x-hub-timestamp')))).toBeLessThan(30_000)
+          const nonce = headers.get('x-hub-nonce')
+          expect(nonce).toMatch(/^hubn_[a-f0-9]{32}$/)
+          nonces.add(nonce!)
+        }
+        expect(nonces.size).toBe(2)
+
+        const other = { hubId, accountId: admin.device.accountId }
+        await store.saveSessionCredential({
+          ...admin.device, ...other, accessToken: admin.accessToken, refreshToken: admin.refreshToken
+        })
+        await store.setActiveSelection(ref)
+        const events: DesktopSocketEvent[] = []
+        const waitFrame = (type: string) => vi.waitFor(() => {
+          expect(events.some(e => 'data' in e && JSON.parse(e.data).type === type)).toBe(true)
+        }, { timeout: 5000 })
+        const connect = async () => {
+          events.length = 0
+          const prepared = await socket.prepare(ref, store, proxy, e => events.push(e))
+          if (!prepared.ok) throw new Error('WS prepare: ' + prepared.errorCode)
+          expect(socket.command({ action: 'open', id: prepared.id })).toBe(true)
+          await waitFrame('ws.ready')
+          return prepared.id
+        }
+        const { data: { conversationId } } = await mutate<{ data: { conversationId: string } }>('conversations', {
+          kind: 'group', title: 'Wire', participants: [{ participantId: owner, kind: 'human', role: 'owner' }]
+        }, token)
+        const id = await connect()
+        expect(socket.command({ action: 'send', id, data: JSON.stringify({ type: 'subscribe', conversationId }) })).toBe(true)
+        await waitFrame('subscribed')
+        await mutate('conversations/' + conversationId + '/participants/' + owner, {}, token, 'DELETE')
+        await vi.waitFor(() => expect(events).toContainEqual({ id, code: 4403 }))
+        expect(events.some(e => 'data' in e && JSON.parse(e.data).reason === 'membership_revoked')).toBe(true)
+        expect((await store.readSessionSecretForMain(ref))?.accessToken).toBe(token)
+
+        const nextId = await connect()
+        await mutate('admin/users/' + owner, { disabled: true }, admin.accessToken, 'PATCH')
+        await vi.waitFor(() => expect(events).toContainEqual({ id: nextId, code: 4401 }))
+        await vi.waitFor(async () => expect(await store.readSessionSecretForMain(ref)).toBeNull())
+        expect((await store.readSessionSecretForMain(other))?.accessToken).toBe(admin.accessToken)
+        const disabled = await fetch(baseUrl + '/api/hub/v1/auth/me', { headers: { Authorization: 'Bearer ' + token } })
+        expect([401, 403]).toContain(disabled.status)
+        expect(await disabled.text()).toContain('USER_DISABLED')
       } finally {
+        socket.reset()
+        requests.mockRestore()
         proc?.kill('SIGTERM')
+        await idp.close()
         rmSync(dir, { recursive: true, force: true })
       }
-    })
+    }, 60_000)
   }
 )

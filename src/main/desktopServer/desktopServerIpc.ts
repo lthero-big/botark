@@ -15,7 +15,7 @@ import {
 } from '@shared/desktopServerBridge'
 import { assertMainWindowMainFrameSender } from '../ipcSecurityGuard'
 import { stopMobileSyncServer } from '../mobileSync/mobileSyncIpc'
-import { authFailure } from './desktopAuth'
+import { authFailure, validDesktopInvite } from './desktopAuth'
 import { DesktopHubProxyService } from './hubProxyService'
 import { probeHubHealth } from './hubTransport'
 import { geminiRelay } from './geminiRelay'
@@ -261,11 +261,12 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     return result
   })
 
-  ipcMain.handle('desktop-hub:oauth-start', async (event, hubId: unknown, provider: unknown) => {
+  ipcMain.handle('desktop-hub:oauth-start', async (event, hubId: unknown, provider: unknown, invite?: unknown) => {
     assertMainWindowSender(event)
     if (typeof hubId !== 'string' || !hubId.trim() || (provider !== 'google' && provider !== 'github')) {
       return authFailure()
     }
+    if (!validDesktopInvite(invite)) return authFailure('INVITE_INVALID')
     if (pendingOAuth) return { ok: false, errorCode: 'OAUTH_IN_PROGRESS' }
     const controller = new AbortController()
     pendingOAuth = { hubId, controller }
@@ -273,7 +274,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     event.sender.once('destroyed', cancel)
     event.sender.once('did-start-loading', cancel)
     try {
-      const result = await proxyService.startDesktopOAuth(hubId, provider, controller.signal)
+      const result = await proxyService.startDesktopOAuth(hubId, provider, controller.signal, invite)
       if (result.ok) {
         if (!result.session || result.session.hubId !== hubId) return authFailure()
         nativeSocket.reset(result.session)

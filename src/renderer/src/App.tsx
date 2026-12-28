@@ -729,6 +729,9 @@ export default function App() {
     return () => mq.removeEventListener('change', onChange)
   }, [])
 
+  const inviteFlow = useRef<AbortController | null>(null)
+  useEffect(() => () => inviteFlow.current?.abort(), [activeHubProfileId])
+
   if (inviteRouteToken) {
     const inviteEndpoint =
       activeHubProfile?.endpointUrl ??
@@ -738,6 +741,7 @@ export default function App() {
       if (typeof window !== 'undefined' && window.history?.replaceState) {
         window.history.replaceState(null, '', '/')
       }
+      inviteFlow.current?.abort()
       setInviteRouteToken(null)
       if (openLogin) openHubOpsDrawer('server')
     }
@@ -746,6 +750,20 @@ export default function App() {
         <InviteActivationView
           endpointUrl={inviteEndpoint}
           token={inviteRouteToken}
+          onOAuthActivate={activeHubProfile?.hubId && 'desktopHubOAuth' in window
+            ? async (provider, invite) => {
+                const controller = new AbortController()
+                inviteFlow.current = controller
+                const result = await useHubConnectionStore.getState().signIn(activeHubProfile.id, {
+                  hubId: activeHubProfile.hubId!,
+                  endpointUrl: inviteEndpoint,
+                  provider, invite, signal: controller.signal
+                })
+                if (controller.signal.aborted) return
+                if (!result.ok) throw new Error(result.error)
+                closeInviteRoute()
+              }
+            : undefined}
           onBackToLogin={() => closeInviteRoute(true)}
         />
       </div>

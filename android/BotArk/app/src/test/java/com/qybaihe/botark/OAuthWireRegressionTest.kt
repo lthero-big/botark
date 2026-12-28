@@ -1310,11 +1310,11 @@ class OAuthWireRegressionTest {
         private val adminHubPort = HttpsHub()
         private val rawHttp = OkHttpClient()
 
-        private val disabledProc: RustHubInstance
-        private val oauthProc: RustHubInstance
-        private val pairProc: RustHubInstance
-        private val oauthAdminClient: HubClient
-        private val pairAdminClient: HubClient
+        private val disabledProc by lazy { launchRustHub("hub-rust-disabled", false) }
+        private val oauthProc by lazy { launchRustHub("hub-rust-oauth", true) }
+        private val pairProc by lazy { launchRustHub("hub-rust-pair", false) }
+        private val oauthAdminClient by lazy { configureAdmin(oauthProc) }
+        private val pairAdminClient by lazy { configureAdmin(pairProc) }
 
         override val disabledHubUrl: String get() = disabledProc.baseUrl
         override val oauthHubUrl: String get() = oauthProc.baseUrl
@@ -1327,13 +1327,9 @@ class OAuthWireRegressionTest {
             val dataDir: File
         )
 
-        init {
-            disabledProc = launchRustHub(hubId = "hub-rust-disabled", enableOAuth = false)
-            oauthProc = launchRustHub(hubId = "hub-rust-oauth", enableOAuth = true)
-            pairProc = launchRustHub(hubId = "hub-rust-pair", enableOAuth = false)
-
-            oauthAdminClient = HubAuthCoordinator.loginWithPasswordUrlFirst(
-                rawEndpointUrl = oauthProc.baseUrl,
+        private fun configureAdmin(hub: RustHubInstance): HubClient {
+            val client = HubAuthCoordinator.loginWithPasswordUrlFirst(
+                rawEndpointUrl = hub.baseUrl,
                 identifier = "admin@wire.test",
                 password = ADMIN_PASSWORD,
                 version = "0.27.1",
@@ -1341,16 +1337,9 @@ class OAuthWireRegressionTest {
                 now = System::currentTimeMillis,
                 allowLoopback = true
             ) { _, s -> HubClient(s, adminHubPort, "0.27.1", System::currentTimeMillis) {} }
-
-            pairAdminClient = HubAuthCoordinator.loginWithPasswordUrlFirst(
-                rawEndpointUrl = pairProc.baseUrl,
-                identifier = "admin@wire.test",
-                password = ADMIN_PASSWORD,
-                version = "0.27.1",
-                port = adminHubPort,
-                now = System::currentTimeMillis,
-                allowLoopback = true
-            ) { _, s -> HubClient(s, adminHubPort, "0.27.1", System::currentTimeMillis) {} }
+            // Rust bootstrap accounts require a password change before privileged operations.
+            check(client.changePassword(ADMIN_PASSWORD, "RotatedWirePass!2026", autoRelogin = true))
+            return client
         }
 
         private fun launchRustHub(hubId: String, enableOAuth: Boolean): RustHubInstance {

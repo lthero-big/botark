@@ -40,7 +40,12 @@ export function authFailure(code?: string): AuthResult {
   return { ok: false, errorCode: code && allowedErrors.has(code) ? code : 'AUTH_FAILED' }
 }
 
+export function validDesktopInvite(value: unknown): value is string | undefined {
+  return value === undefined || (typeof value === 'string' && /^[A-Za-z0-9_-]{1,512}$/.test(value))
+}
+
 export interface DesktopOAuthOptions {
+  readonly invite?: string
   readonly allowIsolatedLoopback?: boolean
 }
 
@@ -54,6 +59,7 @@ export async function desktopOAuth(
   exchange: (code: string, verifier: string) => Promise<AuthResult>,
   options?: DesktopOAuthOptions
 ): Promise<AuthResult> {
+  if (!validDesktopInvite(options?.invite)) return authFailure('INVITE_INVALID')
   let endpoint: URL
   try {
     endpoint = new URL(origin)
@@ -138,6 +144,7 @@ export async function desktopOAuth(
         app_code_challenge: createHash('sha256').update(verifier).digest('base64url'),
         appCodeChallengeMethod: 'S256'
       }).toString()
+      if (options?.invite) start.searchParams.set('invite', options.invite)
       void shell.openExternal(start.href).catch(() => fail('OAUTH_OPEN_FAILED'))
     })
   })
