@@ -16,6 +16,7 @@ import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import type { Bot } from '@/types'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
+import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import { BOT_USER_FIELDS_CAPABILITY, HubClientError, type LocalBotPatch } from './hubClient'
 import { localGrant, localRoutes } from './localNodeAccess'
 
@@ -197,6 +198,8 @@ export async function syncLocalBotSettings(deviceId: string): Promise<void> {
     for (const { routeKey, grant } of routes) {
       const hub = useHubConnectionStore.getState()
       if (!isActiveHubScope(scopeKey) || hub.wsStatus !== 'connected') return
+      // The user may switch sync off while an earlier request of this pass is running.
+      if (!useAccountSyncSettingsStore.getState().getPreference(scope.hubId, scope.accountId).crossDeviceSyncEnabled) return
       const bot = useBotStore.getState().bots.find((b) => b.id === grant.botId)
       const hubBot = findOwnLocalHubBot(routeKey)
       if (!bot || bot.activeAccountId !== grant.localAccountId || !hubBot) continue

@@ -1,11 +1,12 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearBotSettingsBaseline, getBotSettingsBaseline } from '@/lib/botSettingsBaseline'
 import {
   clearHubBotAppearanceForScope, clearHubBotAppearanceForTests, getHubBotAppearance, setDirectoryBotAvatars, setHubBotAppearance
 } from '@/lib/hubBotAppearance'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
-import { createTestHub, localBot, seedBaseline, signOut, DEVICE, SCOPE } from './_botSettingsTestHub'
+import { createTestHub, localBot, seedBaseline, signOut, ACCOUNT, DEVICE, HUB, SCOPE } from './_botSettingsTestHub'
+import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import {
   botNameFits, decideSync, findBotSettingsConflicts, resolveBotSettingsConflict, saveHubBotSettings, syncLocalBotSettings
 } from './botSettingsSync'
@@ -14,6 +15,8 @@ vi.mock('@/components/ui/GrokBotMark', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/ui/GrokBotMark')>()),
   GrokBotMark: () => null
 }))
+
+beforeEach(() => useAccountSyncSettingsStore.getState().setCrossDeviceSyncEnabled(HUB, ACCOUNT, true))
 
 afterEach(() => {
   vi.unstubAllGlobals()

@@ -77,6 +77,8 @@ export function useLocalDirectory() {
 
       if (crossDeviceSyncEnabled) {
         const computed = await localRoutes(scope.hubId, scope.accountId, session.deviceId, grants)
+        // Switched off meanwhile: the effect has already scheduled a pass for the new setting.
+        if (!useAccountSyncSettingsStore.getState().getPreference(scope.hubId, scope.accountId).crossDeviceSyncEnabled) return
         const currentMap = new Map(computed.routes.map(r => [r.grant.botId, r.routeKey]))
         const prev = trackedRoutesRef.current
         if (prev && prev.scopeKey === scopeKey) {
