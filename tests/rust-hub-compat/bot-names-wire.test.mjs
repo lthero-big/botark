@@ -139,6 +139,7 @@ beforeAll(async () => {
       configure: async (config) => (status = { ...status, ...config, status: 'online', relayActive: true }),
     },
   }
+  await mac.hub().syncActiveHub()
   // A new account has no collaboration policy and must still see and sync its own Bots.
   expect(mac.hub().getActiveScopedData()).toMatchObject({ lastSyncedAtMs: expect.any(Number), policy: null })
   const { bots, accounts } = mac.useBotStore.getState()
