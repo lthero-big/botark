@@ -19,6 +19,7 @@
 use botark_hub::crypto::{generate_master_key_base64url, now_ms, random_hex};
 use botark_hub::delegation::DelegationEngine;
 use botark_hub::hub_state::{HubConfig, HubEngine};
+use botark_hub::models::{BotRouteTuple, HubAccountCollaborationPolicy, HubBotDirectoryItem};
 use botark_hub::server::{build_router, AppState};
 use botark_hub::storage::InMemoryStorageBackend;
 use futures_util::{SinkExt, StreamExt};
@@ -1430,6 +1431,696 @@ async fn test_p0_workspace_auth_anti_arbitrary_id_revoke_cascade_and_ws_zero_lea
     )
     .await;
     assert_eq!(st, 404, "{ct_br}");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_legacy_stale_account_policy_blocked_in_collab_and_shared_registration() {
+    let hub_id = "hub-rhea760-legacy-stale";
+    let (base, _ws_base, hub, handle) = start_synth_hub(hub_id).await;
+    hub.create_user(
+        "synth_legacy_a",
+        "LegacyA!760",
+        Some("LegacyA"),
+        Some("default"),
+        Some("acct_legacy_a"),
+        None,
+        Some("owner"),
+    )
+    .unwrap();
+    hub.create_user(
+        "synth_legacy_b",
+        "LegacyB!760",
+        Some("LegacyB"),
+        Some("default"),
+        Some("acct_legacy_b"),
+        None,
+        Some("member"),
+    )
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let (tok_a, _) = login_device_with_tenant(
+        &client,
+        &base,
+        "synth_legacy_a",
+        "LegacyA!760",
+        "LegacyAMac",
+        "mac",
+        None,
+    )
+    .await;
+    let (_tok_b, _) = login_device_with_tenant(
+        &client,
+        &base,
+        "synth_legacy_b",
+        "LegacyB!760",
+        "LegacyBWeb",
+        "web",
+        None,
+    )
+    .await;
+    let api = format!("{}/api/hub/v1", base);
+
+    // Owner A registers a private owner_only bot first so we can also test PATCH promotion fail-closed
+    let rk_priv_a = format!("{}::gemini-web::acct_legacy_a::priv-gw-a", hub_id);
+    assert_eq!(
+        post_json(
+            &client,
+            &format!("{}/directory/bots", api),
+            &tok_a,
+            json!({
+                "providerId": "gemini-web",
+                "botId": "priv-gw-a",
+                "displayName": "Legacy Priv GW",
+                "locality": "desktop_local_node",
+                "executionNodeId": "node-legacy-a",
+                "visibilityScope": "owner_only",
+                "connectorState": "ready"
+            }),
+        )
+        .await
+        .0,
+        201
+    );
+
+    // Create a source DM for Account A
+    let (st, dm_a) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &tok_a,
+        json!({ "kind": "dm", "title": "Legacy A DM", "participants": [] }),
+    )
+    .await;
+    assert_eq!(st, 201, "{dm_a}");
+    let dm_a_id = dm_a["data"]["conversationId"].as_str().unwrap().to_string();
+    let (st, msg_a) = post_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, dm_a_id),
+        &tok_a,
+        json!({ "text": "Ask legacy B" }),
+    )
+    .await;
+    assert_eq!(st, 201, "{msg_a}");
+    let src_msg_id = msg_a["message"]["messageId"].as_str().unwrap().to_string();
+
+    // Inject stale pre-RHEA-763 account_policies pointing both accounts at an unregistered
+    // legacy workspaceId ("ws_legacy_unregistered_999") WITHOUT any HubWorkspaceRecord in shared_workspaces!
+    let stale_ws = "ws_legacy_unregistered_999";
+    let route_a = BotRouteTuple {
+        hub_id: hub_id.to_string(),
+        provider_id: "qwen".to_string(),
+        account_id: "acct_legacy_a".to_string(),
+        bot_id: "qwen-a".to_string(),
+    };
+    let route_b = BotRouteTuple {
+        hub_id: hub_id.to_string(),
+        provider_id: "qwen".to_string(),
+        account_id: "acct_legacy_b".to_string(),
+        bot_id: "qwen-b".to_string(),
+    };
+    {
+        let mut inner = hub.inner.write().unwrap();
+        let now = now_ms();
+        for (acc, alias) in [("acct_legacy_a", "LegacyA"), ("acct_legacy_b", "LegacyB")] {
+            inner.event_log.account_policies.push(HubAccountCollaborationPolicy {
+                hub_id: hub_id.to_string(),
+                tenant_id: "default".to_string(),
+                account_id: acc.to_string(),
+                account_alias: alias.to_string(),
+                provider_id: "qwen".to_string(),
+                collaboration_mode: "shared_workspace".to_string(),
+                workspace_mode: "shared_workspace".to_string(),
+                workspace_id: Some(stale_ws.to_string()),
+                revision: "rev_legacy_stale_1".to_string(),
+                denied: Vec::new(),
+                updated_at_ms: now,
+                updated_by: "legacy_snapshot".to_string(),
+            });
+        }
+        for (rt, alias, dn) in [
+            (route_a.clone(), "LegacyA", "Legacy Qwen A"),
+            (route_b.clone(), "LegacyB", "Legacy Qwen B"),
+        ] {
+            let rk = rt.route_key();
+            inner.event_log.bots.push(HubBotDirectoryItem {
+                route: rt,
+                route_key: rk,
+                tenant_id: "default".to_string(),
+                display_name: dn.to_string(),
+                avatar: None,
+                role: None,
+                group_id: None,
+                config_version: 1,
+                account_alias: alias.to_string(),
+                provider_id: "qwen".to_string(),
+                collaboration_mode: "shared_workspace".to_string(),
+                workspace_id: Some(stale_ws.to_string()),
+                locality: "cloud_bot".to_string(),
+                effective_locality: Some("cloud_direct".to_string()),
+                execution_node_id: None,
+                node_display_name: None,
+                visibility_scope: Some("shared_workspace".to_string()),
+                connector_state: None,
+                execution_capability: Some("cloud_direct".to_string()),
+                online_status: "online".to_string(),
+                capabilities: vec!["reasoning".to_string()],
+                accepts_delegation: true,
+                enabled: true,
+                revoked_at_ms: None,
+                disambiguation_label: dn.to_string(),
+            });
+        }
+    }
+
+    // 1. Directory hides Legacy B's bot from Legacy A because shared_workspaces has no active membership
+    let (_, dir_a) = get_json(&client, &format!("{}/directory/bots", api), &tok_a).await;
+    assert!(
+        !dir_a["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["routeKey"] == route_b.route_key()),
+        "stale legacy workspace policy must never expose peer bots in directory"
+    );
+
+    // 2. POST /friends/autonomous-dm (evaluate_collab_permission_with_channel_locked) MUST fail closed 403
+    let (st, ask_err) = post_json(
+        &client,
+        &format!("{}/friends/autonomous-dm", api),
+        &tok_a,
+        json!({
+            "sourceConversationId": dm_a_id,
+            "sourceMessageId": src_msg_id,
+            "callerRoute": route_a,
+            "callerDisplayName": "Legacy Qwen A",
+            "userPrompt": "Should fail closed on stale legacy policy",
+            "explicitTargetRoutes": [route_b],
+            "idempotencyKey": "stale_legacy_ask_1"
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "friends/autonomous-dm must reject stale legacy policy: {ask_err}");
+    assert!(
+        ask_err["code"] == "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED"
+            || ask_err["code"] == "ISOLATED_ACCOUNT_DENIED",
+        "unexpected error code on stale legacy friends/autonomous-dm: {ask_err}"
+    );
+
+    // 3. POST /collab/threads MUST also fail closed 403 WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED
+    let (st, thread_err) = post_json(
+        &client,
+        &format!("{}/collab/threads", api),
+        &tok_a,
+        json!({
+            "sourceConversationId": dm_a_id,
+            "callerRoute": route_a,
+            "targetRoute": route_b
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "collab/threads must reject stale legacy policy: {thread_err}");
+    assert_eq!(thread_err["code"], "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED");
+
+    // 4. POST /directory/bots with visibilityScope="shared_workspace" MUST fail closed 403
+    let (st, reg_err) = post_json(
+        &client,
+        &format!("{}/directory/bots", api),
+        &tok_a,
+        json!({
+            "providerId": "gemini-web",
+            "botId": "stale-shared-gw",
+            "displayName": "Stale Shared GW",
+            "locality": "desktop_local_node",
+            "executionNodeId": "node-legacy-a",
+            "visibilityScope": "shared_workspace",
+            "workspaceId": stale_ws,
+            "connectorState": "ready"
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "POST /directory/bots shared_workspace must fail closed: {reg_err}");
+    assert_eq!(reg_err["code"], "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED");
+
+    // 5. PATCH /directory/bots/{rk} promoting owner_only -> shared_workspace MUST fail closed 403
+    let (st, patch_err) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, encode_route_key(&rk_priv_a)),
+        &tok_a,
+        json!({
+            "visibilityScope": "shared_workspace",
+            "workspaceId": stale_ws
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "PATCH /directory/bots shared_workspace must fail closed: {patch_err}");
+    assert_eq!(patch_err["code"], "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED");
+
+    // 6. POST /directory/bots/batch with visibilityScope="shared_workspace" MUST fail closed 403
+    let (st, batch_err) = post_json(
+        &client,
+        &format!("{}/directory/bots/batch", api),
+        &tok_a,
+        json!({
+            "bots": [
+                {
+                    "providerId": "gemini-web",
+                    "botId": "stale-batch-gw",
+                    "displayName": "Stale Batch GW",
+                    "locality": "desktop_local_node",
+                    "executionNodeId": "node-legacy-a",
+                    "visibilityScope": "shared_workspace",
+                    "workspaceId": stale_ws,
+                    "connectorState": "ready"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "POST /directory/bots/batch shared_workspace must fail closed: {batch_err}");
+    assert_eq!(batch_err["code"], "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_cross_workspace_zero_silent_reshare_and_direct_switch_cascade() {
+    let hub_id = "hub-rhea760-cross-ws";
+    let (base, ws_base, hub, handle) = start_synth_hub(hub_id).await;
+    hub.create_user(
+        "synth_cw_owner",
+        "OwnerPass!760",
+        Some("CrossWsOwner"),
+        Some("default"),
+        Some("acct_cw_owner"),
+        None,
+        Some("owner"),
+    )
+    .unwrap();
+    hub.create_user(
+        "synth_cw_peer1",
+        "Peer1Pass!760",
+        Some("CrossWsPeer1"),
+        Some("default"),
+        Some("acct_cw_peer1"),
+        None,
+        Some("member"),
+    )
+    .unwrap();
+    hub.create_user(
+        "synth_cw_peer2",
+        "Peer2Pass!760",
+        Some("CrossWsPeer2"),
+        Some("default"),
+        Some("acct_cw_peer2"),
+        None,
+        Some("member"),
+    )
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let (tok_owner_mac, _) = login_device_with_tenant(
+        &client,
+        &base,
+        "synth_cw_owner",
+        "OwnerPass!760",
+        "OwnerMac",
+        "mac",
+        None,
+    )
+    .await;
+    let (tok_owner_web, _) = login_device_with_tenant(
+        &client,
+        &base,
+        "synth_cw_owner",
+        "OwnerPass!760",
+        "OwnerWeb",
+        "web",
+        None,
+    )
+    .await;
+    let (tok_peer1, _) = login_device_with_tenant(
+        &client,
+        &base,
+        "synth_cw_peer1",
+        "Peer1Pass!760",
+        "Peer1Web",
+        "web",
+        None,
+    )
+    .await;
+    let (tok_peer2, _) = login_device_with_tenant(
+        &client,
+        &base,
+        "synth_cw_peer2",
+        "Peer2Pass!760",
+        "Peer2Web",
+        "web",
+        None,
+    )
+    .await;
+    let api = format!("{}/api/hub/v1", base);
+
+    // Owner private DM to confirm history preservation across all workspace transitions
+    let (st, dm_resp) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &tok_owner_web,
+        json!({ "kind": "dm", "title": "Owner Private DM", "participants": [] }),
+    )
+    .await;
+    assert_eq!(st, 201, "{dm_resp}");
+    let dm_id = dm_resp["data"]["conversationId"].as_str().unwrap().to_string();
+    assert_eq!(
+        post_json(
+            &client,
+            &format!("{}/conversations/{}/messages", api, dm_id),
+            &tok_owner_web,
+            json!({ "text": "SYNTH_DM_CROSS_WS_KEEP" }),
+        )
+        .await
+        .0,
+        201
+    );
+
+    // Step 1: Owner creates ws_1, invites peer1, shares local gemini-web to ws_1
+    let (st, ws1_resp) = post_json(
+        &client,
+        &format!("{}/workspaces", api),
+        &tok_owner_mac,
+        json!({ "name": "Workspace One", "activate": true }),
+    )
+    .await;
+    assert_eq!(st, 201, "{ws1_resp}");
+    let ws1_id = ws1_resp["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, inv1) = post_json(
+        &client,
+        &format!("{}/workspaces/{}/invites", api, ws1_id),
+        &tok_owner_mac,
+        json!({ "targetAccountId": "acct_cw_peer1", "singleUseCode": false }),
+    )
+    .await;
+    assert_eq!(st, 201, "{inv1}");
+    assert_eq!(
+        post_json(
+            &client,
+            &format!(
+                "{}/workspaces/invites/{}/accept",
+                api,
+                inv1["invite"]["inviteId"].as_str().unwrap()
+            ),
+            &tok_peer1,
+            json!({ "activate": true }),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let rk_gw = format!("{}::gemini-web::acct_cw_owner::cw-local-gw", hub_id);
+    assert_eq!(
+        post_json(
+            &client,
+            &format!("{}/directory/bots", api),
+            &tok_owner_mac,
+            json!({
+                "providerId": "gemini-web",
+                "botId": "cw-local-gw",
+                "displayName": "Owner Local GW",
+                "locality": "desktop_local_node",
+                "executionNodeId": "node-cw-owner-mac",
+                "visibilityScope": "shared_workspace",
+                "workspaceId": ws1_id,
+                "connectorState": "ready"
+            }),
+        )
+        .await
+        .0,
+        201
+    );
+    assert_eq!(
+        post_json(
+            &client,
+            &format!("{}/nodes/status", api),
+            &tok_owner_mac,
+            json!({
+                "nodeId": "node-cw-owner-mac",
+                "displayName": "Owner Mac",
+                "platform": "mac",
+                "status": "online",
+                "exposedBotKeys": [rk_gw],
+                "catalogBotKeys": [rk_gw]
+            }),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Peer1 in ws_1 sees Owner's shared bot
+    let (_, p1_dir) = get_json(&client, &format!("{}/directory/bots", api), &tok_peer1).await;
+    assert!(p1_dir["bots"].as_array().unwrap().iter().any(|b| b["routeKey"] == rk_gw));
+
+    // Step 2: Owner leaves ws_1 (transitions to isolated_account), then creates & joins ws_2 with peer2
+    let (st, leave_ws1) = post_json(
+        &client,
+        &format!("{}/workspaces/{}/leave", api, ws1_id),
+        &tok_owner_mac,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200, "{leave_ws1}");
+
+    let (st, ws2_resp) = post_json(
+        &client,
+        &format!("{}/workspaces", api),
+        &tok_owner_mac,
+        json!({ "name": "Workspace Two", "activate": true }),
+    )
+    .await;
+    assert_eq!(st, 201, "{ws2_resp}");
+    let ws2_id = ws2_resp["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, inv2) = post_json(
+        &client,
+        &format!("{}/workspaces/{}/invites", api, ws2_id),
+        &tok_owner_mac,
+        json!({ "targetAccountId": "acct_cw_peer2", "singleUseCode": false }),
+    )
+    .await;
+    assert_eq!(st, 201, "{inv2}");
+    assert_eq!(
+        post_json(
+            &client,
+            &format!(
+                "{}/workspaces/invites/{}/accept",
+                api,
+                inv2["invite"]["inviteId"].as_str().unwrap()
+            ),
+            &tok_peer2,
+            json!({ "activate": true }),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // CRITICAL: Owner's ws_1 bot MUST have been narrowed to owner_only; Peer2 in ws_2 sees ZERO!
+    let (_, owner_web_dir) =
+        get_json(&client, &format!("{}/directory/bots", api), &tok_owner_web).await;
+    let owner_gw = owner_web_dir["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["routeKey"] == rk_gw)
+        .expect("owner Web must still see own local bot across devices");
+    assert_eq!(owner_gw["visibilityScope"], "owner_only");
+    assert!(owner_gw.get("workspaceId").is_none() || owner_gw["workspaceId"].is_null());
+
+    let (_, p2_dir_before) = get_json(&client, &format!("{}/directory/bots", api), &tok_peer2).await;
+    assert!(
+        !p2_dir_before["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["routeKey"] == rk_gw),
+        "Peer2 in ws_2 must have ZERO visibility of Owner's old ws_1 bot without fresh opt-in"
+    );
+    let (_, p2_nodes_before) =
+        get_json(&client, &format!("{}/nodes/status", api), &tok_peer2).await;
+    if let Some(node_view) = p2_nodes_before["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["nodeId"] == "node-cw-owner-mac")
+    {
+        assert!(node_view["exposedBotKeys"].as_array().unwrap().is_empty());
+        assert!(node_view["catalogBotKeys"].as_array().unwrap().is_empty());
+    }
+
+    // Owner explicitly opts in again for ws_2 -> now Peer2 can see it
+    let (st, reopt) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, encode_route_key(&rk_gw)),
+        &tok_owner_mac,
+        json!({
+            "visibilityScope": "shared_workspace",
+            "workspaceId": ws2_id
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{reopt}");
+    let (_, p2_dir_after) = get_json(&client, &format!("{}/directory/bots", api), &tok_peer2).await;
+    assert!(p2_dir_after["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["routeKey"] == rk_gw));
+
+    // Step 3: Direct switch ws_2 -> ws_3 (WITHOUT going through isolated_account)
+    // Create shared group in ws_2 with peer2 subscribed over WS, and create ws_3 with peer1
+    let peer2_user_id = hub
+        .inner
+        .read()
+        .unwrap()
+        .users_state
+        .users
+        .iter()
+        .find(|u| u.username == "synth_cw_peer2")
+        .unwrap()
+        .user_id
+        .clone();
+    let (st, grp_ws2) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &tok_owner_mac,
+        json!({
+            "kind": "group",
+            "title": "WS2 Shared Group",
+            "participants": [
+                {
+                    "participantId": peer2_user_id,
+                    "kind": "human",
+                    "role": "member",
+                    "displayName": "CrossWsPeer2",
+                    "accountId": "acct_cw_peer2"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{grp_ws2}");
+    let grp_ws2_id = grp_ws2["data"]["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ws_peer2 = connect_ws(&client, &base, &ws_base, &tok_peer2, Some(&grp_ws2_id)).await;
+
+    // Create ws_3 without activating yet, invite peer1, peer1 joins ws_3
+    let (st, ws3_resp) = post_json(
+        &client,
+        &format!("{}/workspaces", api),
+        &tok_owner_mac,
+        json!({ "name": "Workspace Three", "activate": false }),
+    )
+    .await;
+    assert_eq!(st, 201, "{ws3_resp}");
+    let ws3_id = ws3_resp["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, inv3) = post_json(
+        &client,
+        &format!("{}/workspaces/{}/invites", api, ws3_id),
+        &tok_owner_mac,
+        json!({ "targetAccountId": "acct_cw_peer1", "singleUseCode": false }),
+    )
+    .await;
+    assert_eq!(st, 201, "{inv3}");
+    assert_eq!(
+        post_json(
+            &client,
+            &format!(
+                "{}/workspaces/invites/{}/accept",
+                api,
+                inv3["invite"]["inviteId"].as_str().unwrap()
+            ),
+            &tok_peer1,
+            json!({ "activate": true }),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // Owner DIRECTLY switches from ws_2 to ws_3 -> MUST immediately kick peer2's WS AND narrow bot to owner_only!
+    let (st, switch_resp) = post_json(
+        &client,
+        &format!("{}/workspace/membership", api),
+        &tok_owner_mac,
+        json!({ "workspaceMode": "shared_workspace", "workspaceId": ws3_id }),
+    )
+    .await;
+    assert_eq!(st, 200, "{switch_resp}");
+    assert!(
+        switch_resp["impact"]["closedStreamCount"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "direct switch ws_2 -> ws_3 must immediately close peer2's cross-account group WS stream: {}",
+        switch_resp
+    );
+
+    let p2_ws_frames = drain_ws_frames(&mut ws_peer2, 350).await;
+    assert!(
+        p2_ws_frames
+            .iter()
+            .any(|f| f["type"] == "session.revoked" && f["reason"] == "workspace_changed"),
+        "peer2 WS must receive session.revoked(workspace_changed): {:?}",
+        p2_ws_frames
+    );
+
+    // Peer1 in ws_3 MUST NOT see Owner's ws_2 bot without fresh opt-in
+    let (_, p1_ws3_dir) = get_json(&client, &format!("{}/directory/bots", api), &tok_peer1).await;
+    assert!(
+        !p1_ws3_dir["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["routeKey"] == rk_gw),
+        "Peer1 in ws_3 must have ZERO visibility of Owner's ws_2 bot after direct switch"
+    );
+
+    // Owner still sees own local bot (owner_only) and private DM history survives intact
+    let (_, owner_web_dir2) =
+        get_json(&client, &format!("{}/directory/bots", api), &tok_owner_web).await;
+    let owner_gw2 = owner_web_dir2["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["routeKey"] == rk_gw)
+        .unwrap();
+    assert_eq!(owner_gw2["visibilityScope"], "owner_only");
+    let (_, dm_msgs) = get_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, dm_id),
+        &tok_owner_web,
+    )
+    .await;
+    assert!(dm_msgs["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["text"] == "SYNTH_DM_CROSS_WS_KEEP"));
 
     handle.abort();
 }

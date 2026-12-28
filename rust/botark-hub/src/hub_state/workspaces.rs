@@ -1479,10 +1479,24 @@ impl HubEngine {
                         }
                     }
                     Some("shared_workspace") => {
-                        if collab_mode != "shared_workspace" || policy_ws.is_none() {
+                        let Some(active_ws) =
+                            policy_ws.filter(|_| collab_mode == "shared_workspace")
+                        else {
                             return Err(wrap_err(HubError::new(
                                 "ISOLATED_ACCOUNT_DENIED",
                                 "Account is in isolated_account mode; switch to shared_workspace before authorizing a bot for shared collaboration",
+                                StatusCode::FORBIDDEN,
+                            )));
+                        };
+                        if !Self::is_active_workspace_member_locked(
+                            &inner,
+                            &ctx.tenant_id,
+                            active_ws,
+                            &ctx.account_id,
+                        ) {
+                            return Err(wrap_err(HubError::new(
+                                "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
+                                "Account is not an authorized active member of this workspace",
                                 StatusCode::FORBIDDEN,
                             )));
                         }
@@ -1499,6 +1513,18 @@ impl HubEngine {
                         return Err(wrap_err(HubError::new(
                             "WORKSPACE_MISMATCH",
                             "Requested workspaceId does not match this account's active shared workspace",
+                            StatusCode::FORBIDDEN,
+                        )));
+                    }
+                    if !Self::is_active_workspace_member_locked(
+                        &inner,
+                        &ctx.tenant_id,
+                        rws,
+                        &ctx.account_id,
+                    ) {
+                        return Err(wrap_err(HubError::new(
+                            "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
+                            "Account is not an authorized active member of this workspace",
                             StatusCode::FORBIDDEN,
                         )));
                     }

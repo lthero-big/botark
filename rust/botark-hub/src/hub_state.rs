@@ -9743,7 +9743,15 @@ impl HubEngine {
             inner.event_log.account_policies.push(policy.clone());
         }
 
-        // Propagate mode/workspace/alias to this account's bots (never promote owner_only bots)
+        // Propagate mode/workspace/alias to this account's bots (never promote owner_only bots;
+        // when isolating or leaving a previous shared workspace, explicitly narrow previously
+        // shared bots back to owner_only so entering any new workspace requires fresh opt-in).
+        let leaving_prev_ws = prev.as_ref().is_some_and(|p| {
+            p.collaboration_mode == "shared_workspace"
+                && p.workspace_id.as_deref() != workspace_id.as_deref()
+        });
+        let workspace_changed =
+            prev.as_ref().and_then(|p| p.workspace_id.as_deref()) != workspace_id.as_deref();
         let node_names: HashMap<String, String> = inner
             .event_log
             .execution_nodes
@@ -9754,12 +9762,23 @@ impl HubEngine {
         for bot in &mut inner.event_log.bots {
             if bot.tenant_id == tenant_id && bot.route.account_id == target {
                 bot.collaboration_mode = norm_mode.to_string();
-                let is_owner_only = bot.visibility_scope.as_deref() == Some("owner_only");
-                bot.workspace_id = if is_owner_only {
-                    None
+                if norm_mode == "isolated_account" || leaving_prev_ws {
+                    if bot.visibility_scope.as_deref() == Some("shared_workspace")
+                        || leaving_prev_ws
+                        || (bot.locality == "desktop_local_node"
+                            && bot.visibility_scope.as_deref() != Some("owner_only"))
+                    {
+                        bot.visibility_scope = Some("owner_only".to_string());
+                    }
+                    bot.workspace_id = None;
                 } else {
-                    workspace_id.clone()
-                };
+                    let is_owner_only = bot.visibility_scope.as_deref() == Some("owner_only");
+                    bot.workspace_id = if is_owner_only {
+                        None
+                    } else {
+                        workspace_id.clone()
+                    };
+                }
                 bot.account_alias = alias.clone();
                 let ndn = bot
                     .execution_node_id
@@ -9785,17 +9804,51 @@ impl HubEngine {
         let mut revoked_group_conversation_ids = Vec::new();
         let mut closed_stream_count = 0usize;
 
-        if norm_mode == "isolated_account" {
+        let still_collaborating: HashSet<String> = inner
+            .event_log
+            .account_policies
+            .iter()
+            .filter(|p| {
+                p.tenant_id == tenant_id
+                    && p.account_id != target
+                    && Self::can_accounts_collaborate_locked(
+                        &inner,
+                        tenant_id,
+                        target,
+                        &p.account_id,
+                    )
+            })
+            .map(|p| p.account_id.clone())
+            .collect();
+
+        if norm_mode == "isolated_account" || workspace_changed {
+            let revoke_reason = if norm_mode == "isolated_account" {
+                "account_isolated"
+            } else {
+                "workspace_changed"
+            };
+            let audit_reason = if norm_mode == "isolated_account" {
+                "ACCOUNT_ISOLATED"
+            } else {
+                "WORKSPACE_CHANGED"
+            };
             for del in &mut inner.event_log.delegations {
                 if del.tenant_id == tenant_id
                     && (del.caller_account_id == target || del.target_route.account_id == target)
                     && del.caller_account_id != del.target_route.account_id
                     && del.status != "revoked"
                 {
-                    del.status = "revoked".to_string();
-                    del.revoked_at_ms = Some(now);
-                    del.revoked_reason = Some("account_isolated".to_string());
-                    revoked_delegations.push(del.delegation_id.clone());
+                    let other_acc = if del.caller_account_id == target {
+                        del.target_route.account_id.as_str()
+                    } else {
+                        del.caller_account_id.as_str()
+                    };
+                    if !still_collaborating.contains(other_acc) {
+                        del.status = "revoked".to_string();
+                        del.revoked_at_ms = Some(now);
+                        del.revoked_reason = Some(revoke_reason.to_string());
+                        revoked_delegations.push(del.delegation_id.clone());
+                    }
                 }
             }
             for g in &mut inner.event_log.workspace_grants {
@@ -9803,13 +9856,27 @@ impl HubEngine {
                     && (g.source.account_id == target || g.target.account_id == target)
                     && g.revoked_at_ms.is_none()
                 {
-                    g.revoked_at_ms = Some(now);
-                    revoked_grants.push(g.grant_id.clone());
+                    let other_no_longer_collab = if g.source.account_id != g.target.account_id {
+                        let other_acc = if g.source.account_id == target {
+                            g.target.account_id.as_str()
+                        } else {
+                            g.source.account_id.as_str()
+                        };
+                        !still_collaborating.contains(other_acc)
+                    } else {
+                        false
+                    };
+                    let grant_ws_stale = workspace_id.as_deref() != Some(g.workspace_id.as_str());
+                    if norm_mode == "isolated_account" || other_no_longer_collab || grant_ws_stale {
+                        g.revoked_at_ms = Some(now);
+                        revoked_grants.push(g.grant_id.clone());
+                    }
                 }
             }
 
-            // P0-RS-3: Identify all cross-account group conversations affected by switching to isolated_account
-            // and immediately terminate unauthorized WS streams subscribed to them.
+            // P0-RS-3 / RHEA-763: Identify all cross-account group conversations affected by
+            // switching to isolated_account or changing workspace, and immediately terminate
+            // unauthorized WS streams subscribed to them.
             let mut revoked_group_map: HashMap<String, String> = HashMap::new();
             for conv in &inner.event_log.conversations {
                 if conv.tenant_id != tenant_id || conv.kind != "group" {
@@ -9821,13 +9888,18 @@ impl HubEngine {
                             && (p.account_id.as_deref() == Some(target)
                                 || p.route.as_ref().is_some_and(|r| r.account_id == target))
                     });
-                let has_other_account = conv.account_id != target
+                let has_uncollaborable_other = (conv.account_id != target
+                    && !still_collaborating.contains(&conv.account_id))
                     || conv.participants.iter().any(|p| {
                         p.left_at_ms.is_none()
-                            && (p.account_id.as_deref().is_some_and(|a| a != target)
-                                || p.route.as_ref().is_some_and(|r| r.account_id != target))
+                            && (p.account_id.as_deref().is_some_and(|a| {
+                                a != target && !still_collaborating.contains(a)
+                            }) || p.route.as_ref().is_some_and(|r| {
+                                r.account_id != target
+                                    && !still_collaborating.contains(&r.account_id)
+                            }))
                     });
-                if involves_target && has_other_account {
+                if involves_target && has_uncollaborable_other {
                     revoked_group_conversation_ids.push(conv.conversation_id.clone());
                     revoked_group_map
                         .insert(conv.conversation_id.clone(), conv.account_id.clone());
@@ -9864,8 +9936,8 @@ impl HubEngine {
                     closed_stream_count += 1;
                     let frame = json!({
                         "type": "session.revoked",
-                        "reason": "account_isolated",
-                        "code": "account_isolated",
+                        "reason": revoke_reason,
+                        "code": revoke_reason,
                         "deviceId": sess.device_id,
                         "conversationId": conv_id,
                         "occurredAtMs": now,
@@ -9874,7 +9946,7 @@ impl HubEngine {
                     .to_string();
                     let _ = sess.tx.send(WsOutgoingSignal::RevokeAndClose {
                         code: 4403,
-                        reason: "account_isolated".to_string(),
+                        reason: revoke_reason.to_string(),
                         frame_json: frame,
                     });
                     let _ = sess.revoke_tx.send(true);
@@ -9888,7 +9960,7 @@ impl HubEngine {
                         Some(&conv_id),
                         Some("stream"),
                         Some(&ws_id),
-                        Some("ACCOUNT_ISOLATED"),
+                        Some(audit_reason),
                     );
                 }
             }
@@ -9946,8 +10018,6 @@ impl HubEngine {
         );
         self.persist_event_log(&inner)?;
         self.persist_security_state(&mut inner)?;
-        let prev_ws = prev.as_ref().and_then(|p| p.workspace_id.clone());
-        let workspace_changed = prev_ws != workspace_id;
         let delegate_denied = policy.denied.iter().any(|d| d == "DELEGATE");
         if norm_mode == "isolated_account" || workspace_changed || delegate_denied {
             let revoked_relay_events = Self::revoke_group_relay_jobs_matching_locked(
@@ -9986,6 +10056,7 @@ impl HubEngine {
                 ev_payload.insert("revokedRouteKeys".into(), json!(target_shared_bot_keys));
                 for sess in inner.ws_sessions.values() {
                     if sess.tenant_id != tenant_id
+                        || still_collaborating.contains(&sess.account_id)
                         || !former_collaborators.iter().any(|acc| acc == &sess.account_id)
                         || Self::ensure_device_active_locked(
                             &inner,
@@ -10511,11 +10582,25 @@ impl HubEngine {
             .unwrap_or_else(|| "isolated_account".to_string());
         let policy_workspace_id = policy.and_then(|p| p.workspace_id);
 
+        let policy_ws_authorized = policy_workspace_id
+            .as_deref()
+            .filter(|_| collab_mode == "shared_workspace")
+            .is_some_and(|ws| {
+                Self::is_active_workspace_member_locked(&inner, &ctx.tenant_id, ws, &ctx.account_id)
+            });
+
         if norm_auth_scope.as_deref() == Some("shared_workspace") {
             if collab_mode != "shared_workspace" || policy_workspace_id.is_none() {
                 return Err(HubError::new(
                     "ISOLATED_ACCOUNT_DENIED",
                     "Account is in isolated_account mode; switch to shared_workspace before authorizing a bot for shared collaboration",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            if !policy_ws_authorized {
+                return Err(HubError::new(
+                    "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
+                    "Account is not an authorized active member of this workspace",
                     StatusCode::FORBIDDEN,
                 ));
             }
@@ -10538,13 +10623,21 @@ impl HubEngine {
                     StatusCode::FORBIDDEN,
                 ));
             }
+            if !policy_ws_authorized {
+                return Err(HubError::new(
+                    "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
+                    "Account is not an authorized active member of this workspace",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
         }
 
-        let effective_workspace_id = if norm_auth_scope.as_deref() == Some("owner_only") {
-            None
-        } else {
-            policy_workspace_id
-        };
+        let effective_workspace_id =
+            if norm_auth_scope.as_deref() == Some("owner_only") || !policy_ws_authorized {
+                None
+            } else {
+                policy_workspace_id
+            };
 
         let route = BotRouteTuple {
             hub_id: self.config.hub_id.clone(),
@@ -10795,10 +10888,22 @@ impl HubEngine {
                     let pol_ws = pol
                         .filter(|p| p.collaboration_mode == "shared_workspace")
                         .and_then(|p| p.workspace_id.clone());
-                    if pol_ws.is_none() {
+                    let Some(active_ws) = pol_ws else {
                         return Err(HubError::new(
                             "ISOLATED_ACCOUNT_DENIED",
                             "Account must be in shared_workspace mode to authorize shared bot visibility",
+                            StatusCode::FORBIDDEN,
+                        ));
+                    };
+                    if !Self::is_active_workspace_member_locked(
+                        &inner,
+                        &ctx.tenant_id,
+                        &active_ws,
+                        &ctx.account_id,
+                    ) {
+                        return Err(HubError::new(
+                            "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
+                            "Account is not an authorized active member of this workspace",
                             StatusCode::FORBIDDEN,
                         ));
                     }
@@ -10808,7 +10913,7 @@ impl HubEngine {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        if pol_ws.as_deref() != Some(req_ws) {
+                        if active_ws != req_ws {
                             return Err(HubError::new(
                                 "WORKSPACE_MISMATCH",
                                 "Requested workspaceId does not match account workspace",
@@ -10817,7 +10922,7 @@ impl HubEngine {
                         }
                     }
                     next.visibility_scope = Some("shared_workspace".to_string());
-                    next.workspace_id = pol_ws;
+                    next.workspace_id = Some(active_ws);
                 }
                 _ => {
                     return Err(HubError::invalid_input(format!(
@@ -11020,7 +11125,17 @@ impl HubEngine {
                 inner.event_log.bots[pos].visibility_scope.as_deref() == Some("owner_only");
             let owner_is_isolated =
                 Self::find_account_policy(&inner, &ctx.tenant_id, &ctx.account_id)
-                    .map(|p| p.collaboration_mode != "shared_workspace" || p.workspace_id.is_none())
+                    .map(|p| {
+                        p.collaboration_mode != "shared_workspace"
+                            || !p.workspace_id.as_deref().is_some_and(|ws| {
+                                Self::is_active_workspace_member_locked(
+                                    &inner,
+                                    &ctx.tenant_id,
+                                    ws,
+                                    &ctx.account_id,
+                                )
+                            })
+                    })
                     .unwrap_or(true);
             let revoke_audience = if was_owner_only || owner_is_isolated {
                 "account_only"
@@ -11915,7 +12030,17 @@ impl HubEngine {
 
             let owner_is_isolated =
                 Self::find_account_policy(&inner, &ctx.tenant_id, &ctx.account_id)
-                    .map(|p| p.collaboration_mode != "shared_workspace" || p.workspace_id.is_none())
+                    .map(|p| {
+                        p.collaboration_mode != "shared_workspace"
+                            || !p.workspace_id.as_deref().is_some_and(|ws| {
+                                Self::is_active_workspace_member_locked(
+                                    &inner,
+                                    &ctx.tenant_id,
+                                    ws,
+                                    &ctx.account_id,
+                                )
+                            })
+                    })
                     .unwrap_or(true);
             let shared_exposed = Self::filter_shared_exposed_bot_keys_locked(
                 &inner,
@@ -13587,7 +13712,17 @@ impl HubEngine {
 
         let owner_is_isolated =
             Self::find_account_policy(inner, &ctx.tenant_id, &bot.route.account_id)
-                .map(|p| p.collaboration_mode != "shared_workspace" || p.workspace_id.is_none())
+                .map(|p| {
+                    p.collaboration_mode != "shared_workspace"
+                        || !p.workspace_id.as_deref().is_some_and(|ws| {
+                            Self::is_active_workspace_member_locked(
+                                inner,
+                                &ctx.tenant_id,
+                                ws,
+                                &bot.route.account_id,
+                            )
+                        })
+                })
                 .unwrap_or(true);
         let audience_scope =
             if bot.visibility_scope.as_deref() == Some("owner_only") || owner_is_isolated {
@@ -15720,6 +15855,18 @@ impl HubEngine {
                 return Err(HubError::new(
                     "ISOLATED_ACCOUNT_DENIED",
                     "Cross-account collaboration denied by account isolation policy",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            if !Self::can_accounts_collaborate_locked(
+                inner,
+                &ctx.tenant_id,
+                &caller_route.account_id,
+                &target_route.account_id,
+            ) {
+                return Err(HubError::new(
+                    "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
+                    "Cross-account collaboration denied: account is not an authorized active member of this workspace",
                     StatusCode::FORBIDDEN,
                 ));
             }

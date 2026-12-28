@@ -328,6 +328,20 @@
       "expectedWorkspaceStatus": 403,
       "expectedWorkspaceCode": "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED",
       "expectedBatchRevokeStatus": 404
+    },
+    {
+      "id": "neg_760_10_legacy_stale_policy_collab_and_shared_register_blocked",
+      "description": "Upgraded snapshot with stale pre-RHEA-763 account_policies pointing two accounts at an unregistered workspaceId without active membership in shared_workspaces fails closed with 403 WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED across friends/autonomous-dm, collab/threads, POST/PATCH /directory/bots, and POST /directory/bots/batch.",
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "WORKSPACE_MEMBERSHIP_NOT_AUTHORIZED"
+    },
+    {
+      "id": "neg_760_11_cross_workspace_zero_silent_reshare_and_direct_switch_cascade",
+      "description": "When an owner leaves ws_1 or directly switches from ws_2 to ws_3, previously shared bots are automatically narrowed to visibilityScope='owner_only' (workspaceId=null) while preserving owner cross-device visibility and private DM history; peers in the new workspace have zero visibility until fresh opt-in, and direct workspace switching immediately revokes stale grants/delegations and closes former-workspace group WS streams.",
+      "expectedNarrowedVisibilityScope": "owner_only",
+      "expectedNewWorkspacePeerVisibleBeforeReoptIn": false,
+      "expectedDirectSwitchClosedStreamsAtLeast": 1,
+      "expectedDirectSwitchWsRevokeReason": "workspace_changed"
     }
   ]
 }
