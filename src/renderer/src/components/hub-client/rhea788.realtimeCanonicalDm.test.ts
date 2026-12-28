@@ -4,8 +4,8 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LunaChatPane, clearLunaChatDraftsForTests } from '@/components/hub-client/LunaChatPane'
 import { BotList, clearHubConversationPrefsForTests } from '@/components/sidebar/BotList'
-import { buildLocalRouteMapping, resolveCanonicalLocalDmTarget, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
-import { useAccountSyncSettingsStore } from '@/services/accountSyncSettings'
+import { buildLocalRouteMapping, resolveCanonicalDmNavigationOutcome, resolveCanonicalLocalDmTarget, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
+import { makeAccountSyncScopeKey, useAccountSyncSettingsStore } from '@/services/accountSyncSettings'
 import { connectHubWebSocket } from '@/services/hubClient'
 import { useBotStore } from '@/store/botStore'
 import {
@@ -139,7 +139,27 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
       legacyHistoryMigrationEnabled: false
     })
 
-    // 3. Explicit user opt-out is honored and never reverted by later migration passes
+    // 3. Legacy explicit opt-out (pre-PR #101 format: crossDeviceSyncEnabled=false + enabledAtMs set, NO userConfigured)
+    //    MUST be preserved and NEVER flipped back to true on upgrade!
+    const legacyOptOutKey = makeAccountSyncScopeKey('hub-r788', 'acct-legacy-optout')
+    useAccountSyncSettingsStore.setState((s) => ({
+      byScope: {
+        ...s.byScope,
+        [legacyOptOutKey]: {
+          crossDeviceSyncEnabled: false,
+          legacyHistoryMigrationEnabled: false,
+          enabledAtMs: 1700000000000
+        }
+      }
+    }))
+    expect(store.migrateSyncedAccountDefault('hub-r788', 'acct-legacy-optout', true)).toBe(false)
+    expect(useAccountSyncSettingsStore.getState().getPreference('hub-r788', 'acct-legacy-optout')).toMatchObject({
+      crossDeviceSyncEnabled: false,
+      legacyHistoryMigrationEnabled: false,
+      enabledAtMs: 1700000000000
+    })
+
+    // 4. Explicit user opt-out via setter is honored and never reverted by later migration passes
     store.setCrossDeviceSyncEnabled('hub-r788', 'acct-legacy', false)
     expect(store.migrateSyncedAccountDefault('hub-r788', 'acct-legacy', true)).toBe(false)
     expect(useAccountSyncSettingsStore.getState().getPreference('hub-r788', 'acct-legacy')).toMatchObject({
@@ -328,9 +348,11 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
     expect(openDirectDmSpy).toHaveBeenCalledWith(
       expect.objectContaining({ targetRouteKey: grokHubBot.routeKey })
     )
+    // Default open MUST NOT pass `title` so Rust Hub keeps `title_customized = false` and follows Bot renames
+    expect((openDirectDmSpy.mock.calls[0]?.[0] as { title?: string } | undefined)?.title).toBeUndefined()
     expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('hub-conversation')
 
-    // 2. Clicking expanded Meta Muse row routes directly to canonical Hub DM
+    // 2. Clicking expanded Meta Muse row routes directly to canonical Hub DM without custom title
     const museBtn = findRowButtonByText('Meta Muse')
     expect(museBtn).toBeDefined()
     await act(async () => {
@@ -339,6 +361,7 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
     expect(openDirectDmSpy).toHaveBeenCalledWith(
       expect.objectContaining({ targetRouteKey: museHubBot.routeKey })
     )
+    expect((openDirectDmSpy.mock.calls[1]?.[0] as { title?: string } | undefined)?.title).toBeUndefined()
 
     // 3. Clicking Dot1 (Calpico) stays honestly on local chat (never calls openDirectDm)
     const callCountBeforeDot = openDirectDmSpy.mock.calls.length
@@ -664,5 +687,330 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
     } finally {
       ;(globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = origWs
     }
+  })
+
+  it('handles async openDirectDm failure fallback cleanly without clobbering newer selections & ref-counts concurrent openingDirectDm', async () => {
+    // 1. Pure navigation outcome guard matrix
+    expect(
+      resolveCanonicalDmNavigationOutcome({
+        ok: false,
+        mounted: true,
+        isLatestRequest: true,
+        expectedScopeKey: 'hub::acc',
+        currentScopeKey: 'hub::acc',
+        expectedLocalBotId: 'local-grok',
+        currentLocalBotId: 'local-grok',
+        initialHubConvId: 'conv_prev',
+        currentHubConvId: 'conv_prev',
+        hasOtherInFlightOpen: false,
+        overlayActive: false
+      })
+    ).toBe('bot')
+
+    // User already switched to another local bot while slow openDirectDm failed -> MUST ignore
+    expect(
+      resolveCanonicalDmNavigationOutcome({
+        ok: false,
+        mounted: true,
+        isLatestRequest: true,
+        expectedScopeKey: 'hub::acc',
+        currentScopeKey: 'hub::acc',
+        expectedLocalBotId: 'local-grok',
+        currentLocalBotId: 'local-muse',
+        initialHubConvId: 'conv_prev',
+        currentHubConvId: 'conv_prev',
+        hasOtherInFlightOpen: false,
+        overlayActive: false
+      })
+    ).toBe('ignore')
+
+    // User opened a different Hub conversation or another openDirectDm is in flight -> MUST ignore
+    expect(
+      resolveCanonicalDmNavigationOutcome({
+        ok: false,
+        mounted: true,
+        isLatestRequest: true,
+        expectedScopeKey: 'hub::acc',
+        currentScopeKey: 'hub::acc',
+        expectedLocalBotId: 'local-grok',
+        currentLocalBotId: 'local-grok',
+        initialHubConvId: 'conv_prev',
+        currentHubConvId: 'conv_group_new',
+        hasOtherInFlightOpen: false,
+        overlayActive: false
+      })
+    ).toBe('ignore')
+    expect(
+      resolveCanonicalDmNavigationOutcome({
+        ok: false,
+        mounted: true,
+        isLatestRequest: true,
+        expectedScopeKey: 'hub::acc',
+        currentScopeKey: 'hub::acc',
+        expectedLocalBotId: 'local-grok',
+        currentLocalBotId: 'local-grok',
+        initialHubConvId: 'conv_prev',
+        currentHubConvId: 'conv_prev',
+        hasOtherInFlightOpen: true,
+        overlayActive: false
+      })
+    ).toBe('ignore')
+
+    // 2. End-to-end BotList click failure fallback & rapid Bot A (slow fail) -> Bot B (succeed)
+    const hubId = 'hub-r788-race'
+    const accountId = 'acct-owner'
+    const deviceId = 'dev-mac-race'
+    const now = Date.now()
+    const { bots, accounts } = makeLocalBots()
+    const mapping = await buildLocalRouteMapping(hubId, accountId, deviceId, bots, accounts)
+    const hubBots: HubBotDirectoryItem[] = bots.map((b) => {
+      const routeKey = mapping.localBotIdToRouteKey.get(b.id)!
+      const [, , , botId] = routeKey.split('::')
+      return {
+        route: { hubId, providerId: b.platformId, accountId, botId: botId! },
+        routeKey,
+        tenantId: 't-race',
+        displayName: b.name,
+        accountAlias: 'Owner',
+        providerId: b.platformId,
+        collaborationMode: 'isolated_account',
+        locality: 'desktop_local_node',
+        executionNodeId: mapping.nodeId,
+        onlineStatus: 'online',
+        connectorState: 'ready',
+        executionCapability: b.platformId === 'gemini-web' ? 'remote_isolated_relay' : 'catalog_only_manual_bridge',
+        directDmCapability: b.platformId !== 'dot' ? 'remote_isolated_relay' : 'catalog_only_manual_bridge',
+        capabilities: ['search'],
+        acceptsDelegation: b.platformId === 'gemini-web',
+        enabled: true,
+        disambiguationLabel: 'Owner'
+      }
+    })
+    const scopeKey = makeHubScopeKey(hubId, accountId)
+
+    let resolveFirst!: (v: { ok: false; error: string }) => void
+    let resolveSecond!: (v: { ok: true; conversationId: string; created: boolean }) => void
+    let callIdx = 0
+    const openDirectDmRace = vi.fn(
+      () =>
+        new Promise<{ ok: true; conversationId: string; created: boolean } | { ok: false; error: string }>((resolve) => {
+          callIdx += 1
+          if (callIdx === 1) {
+            resolve({ ok: false, error: 'Request timed out (8000ms)' })
+          } else if (callIdx === 2) {
+            resolveFirst = resolve as typeof resolveFirst
+          } else {
+            resolveSecond = resolve as typeof resolveSecond
+          }
+        })
+    )
+
+    useBotStore.setState({
+      bots,
+      accounts,
+      groups: [{ id: 'g-work', name: 'Workspace' }],
+      selectedBotId: 'local-dot',
+      sidebarCollapsed: false,
+      settingsOpen: false,
+      canvasOpen: false,
+      liveRunsOpen: false
+    })
+    useHubConnectionStore.setState({
+      profiles: [
+        {
+          id: 'prof-race',
+          displayName: 'Synth Hub',
+          endpointUrl: 'https://hub.synth.invalid',
+          wsUrl: 'wss://hub.synth.invalid/api/hub/v1/ws',
+          hubId,
+          hubVersion: '0.1.0',
+          protocolVersion: '1',
+          minClientVersion: null,
+          compatibility: null,
+          latencyMs: 5,
+          serverTimeMs: now,
+          clockOffsetMs: 0,
+          tlsEnabled: true,
+          connectionState: 'connected',
+          lastError: null,
+          lastProbedAtMs: now,
+          accounts: [
+            {
+              accountId,
+              tenantId: 't-race',
+              ownerId: 'u-owner',
+              deviceId,
+              deviceName: 'Mac',
+              deviceKeyFingerprint: 'fp-race',
+              sessionId: 'sess-race',
+              accessToken: 'tok',
+              refreshToken: 'ref',
+              accessExpiresAtMs: now + 3_600_000,
+              refreshExpiresAtMs: now + 86_400_000,
+              scopes: ['sync:write'],
+              pairedAtMs: now
+            }
+          ]
+        }
+      ],
+      activeProfileId: 'prof-race',
+      activeAccountId: accountId,
+      wsStatus: 'connected',
+      openingDirectDm: false,
+      scopedData: {
+        [scopeKey]: {
+          ...createEmptyScopedHubData(hubId, accountId),
+          activeConversationId: 'conv_unrelated_previous',
+          bots: hubBots,
+          previews: [
+            {
+              conversationId: 'conv_grok_seed',
+              kind: 'dm',
+              surface: 'inbox',
+              title: 'Grok',
+              primaryBotRoute: hubBots[0]!.route,
+              lastVisibleSeq: 1,
+              unreadCount: 0,
+              lastActivityAtMs: now,
+              pinned: false
+            }
+          ]
+        }
+      },
+      openDirectDm: openDirectDmRace as unknown as ReturnType<typeof useHubConnectionStore.getState>['openDirectDm']
+    })
+
+    const { container } = mount(createElement(BotList, { kindFilter: 'all' }))
+    // Wait until async buildLocalRouteMapping finishes inside BotList (deduplicating Grok DM out of sidebar-hub-conversations)
+    await vi.waitFor(() => {
+      expect(findByTestId(container, 'sidebar-hub-conversations')).toBeUndefined()
+    })
+
+    const grokBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Grok'))[0]!
+    const museBtn = findAll(container, (n) => n.tagName === 'BUTTON' && n.textContent.includes('Meta Muse'))[0]!
+
+    // Case A: Single click on Grok fails (e.g., 8000ms Hub timeout) -> MUST cleanly fall back to 'bot' surface!
+    await act(async () => {
+      clickNode(grokBtn)
+    })
+    expect(openDirectDmRace).toHaveBeenCalledTimes(1)
+    expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('bot')
+    expect(useBotStore.getState().selectedBotId).toBe('local-grok')
+
+    // Case B: Rapid click Grok (slow failure) -> immediately click Meta Muse (succeeds)
+    // Grok's late failure MUST NOT overwrite Meta Muse's 'hub-conversation' surface!
+    await act(async () => {
+      clickNode(grokBtn)
+    })
+    await act(async () => {
+      clickNode(museBtn)
+    })
+    expect(openDirectDmRace).toHaveBeenCalledTimes(3)
+    await act(async () => {
+      resolveSecond({ ok: true, conversationId: 'conv_muse_ok', created: false })
+      await Promise.resolve()
+    })
+    expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('hub-conversation')
+    expect(useBotStore.getState().selectedBotId).toBe('local-muse')
+
+    await act(async () => {
+      resolveFirst({ ok: false, error: 'Request timed out (8000ms)' })
+      await Promise.resolve()
+    })
+    expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('hub-conversation')
+    expect(useBotStore.getState().selectedBotId).toBe('local-muse')
+  })
+
+  it('ref-counts concurrent openDirectDm calls so openingDirectDm stays true until every in-flight call settles', async () => {
+    const hubId = 'hub-r788-refcount'
+    const accountId = 'acct-owner'
+    const now = Date.now()
+    const scopeKey = makeHubScopeKey(hubId, accountId)
+    const origOpenDirectDm = useHubConnectionStore.getInitialState().openDirectDm
+
+    let releaseFirst!: () => void
+    let releaseSecond!: () => void
+    let fetchCalls = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          fetchCalls += 1
+          const done = () =>
+            resolve(
+              new Response(JSON.stringify({ ok: false, code: 'UPSTREAM_TIMEOUT', message: 'timeout' }), {
+                status: 504,
+                headers: { 'Content-Type': 'application/json' }
+              })
+            )
+          if (fetchCalls === 1) releaseFirst = done
+          else releaseSecond = done
+        })
+    )
+
+    useHubConnectionStore.setState({
+      profiles: [
+        {
+          id: 'prof-rc',
+          displayName: 'Synth Hub',
+          endpointUrl: 'https://hub.synth.invalid',
+          wsUrl: 'wss://hub.synth.invalid/api/hub/v1/ws',
+          hubId,
+          hubVersion: '0.1.0',
+          protocolVersion: '1',
+          minClientVersion: null,
+          compatibility: null,
+          latencyMs: 5,
+          serverTimeMs: now,
+          clockOffsetMs: 0,
+          tlsEnabled: true,
+          connectionState: 'connected',
+          lastError: null,
+          lastProbedAtMs: now,
+          accounts: [
+            {
+              accountId,
+              tenantId: 't-rc',
+              ownerId: 'u-owner',
+              deviceId: 'dev-rc',
+              deviceName: 'Mac',
+              deviceKeyFingerprint: 'fp-rc',
+              sessionId: 'sess-rc',
+              accessToken: 'tok',
+              refreshToken: 'ref',
+              accessExpiresAtMs: now + 3_600_000,
+              refreshExpiresAtMs: now + 86_400_000,
+              scopes: ['sync:write'],
+              pairedAtMs: now
+            }
+          ]
+        }
+      ],
+      activeProfileId: 'prof-rc',
+      activeAccountId: accountId,
+      wsStatus: 'connected',
+      openingDirectDm: false,
+      scopedData: { [scopeKey]: createEmptyScopedHubData(hubId, accountId) },
+      openDirectDm: origOpenDirectDm
+    })
+
+    const p1 = useHubConnectionStore.getState().openDirectDm({
+      targetRoute: { hubId, providerId: 'grok', accountId, botId: 'b1' }
+    })
+    const p2 = useHubConnectionStore.getState().openDirectDm({
+      targetRoute: { hubId, providerId: 'meta-muse', accountId, botId: 'b2' }
+    })
+
+    await vi.waitFor(() => expect(fetchCalls).toBe(2))
+    expect(useHubConnectionStore.getState().openingDirectDm).toBe(true)
+
+    releaseFirst()
+    await p1
+    // First settled while second is still in flight -> openingDirectDm MUST stay true!
+    expect(useHubConnectionStore.getState().openingDirectDm).toBe(true)
+
+    releaseSecond()
+    await p2
+    // Both settled -> openingDirectDm returns cleanly to false
+    expect(useHubConnectionStore.getState().openingDirectDm).toBe(false)
   })
 })

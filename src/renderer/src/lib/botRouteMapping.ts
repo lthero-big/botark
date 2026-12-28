@@ -88,6 +88,46 @@ export function resolveCanonicalLocalDmTarget(input: {
   return matched
 }
 
+export interface CanonicalDmNavigationOutcomeInput {
+  readonly ok: boolean
+  readonly mounted: boolean
+  readonly isLatestRequest: boolean
+  readonly expectedScopeKey: string | null
+  readonly currentScopeKey: string | null
+  readonly expectedLocalBotId?: string | null
+  readonly currentLocalBotId?: string | null
+  readonly initialHubConvId: string | null
+  readonly currentHubConvId: string | null
+  readonly hasOtherInFlightOpen: boolean
+  readonly overlayActive: boolean
+}
+
+/**
+ * Decides whether an asynchronous `openDirectDm` completion should apply a surface transition
+ * (`'hub-conversation'` on success, `'bot'` fallback on failure) or be ignored as stale because
+ * the user already navigated to another bot, Hub conversation, overlay, or scope.
+ */
+export function resolveCanonicalDmNavigationOutcome(
+  input: CanonicalDmNavigationOutcomeInput
+): 'hub-conversation' | 'bot' | 'ignore' {
+  if (!input.mounted || !input.isLatestRequest) return 'ignore'
+  if (!input.expectedScopeKey || input.currentScopeKey !== input.expectedScopeKey) return 'ignore'
+  if (input.overlayActive) return 'ignore'
+  if (
+    input.expectedLocalBotId !== undefined &&
+    input.currentLocalBotId !== input.expectedLocalBotId
+  ) {
+    return 'ignore'
+  }
+  if (input.ok) {
+    return input.hasOtherInFlightOpen ? 'ignore' : 'hub-conversation'
+  }
+  // Failure fallback: never kick the user out of a different Hub conversation or an active newer openDirectDm.
+  if (input.hasOtherInFlightOpen) return 'ignore'
+  if (input.currentHubConvId !== input.initialHubConvId) return 'ignore'
+  return 'bot'
+}
+
 export function normalizeBotNameForDisambiguation(name: string): string {
   return name.trim().toLowerCase()
 }

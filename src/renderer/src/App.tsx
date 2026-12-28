@@ -1,5 +1,5 @@
 import { useLocalDirectory } from '@/services/useLocalDirectory'
-import { buildLocalRouteMapping, resolveCanonicalLocalDmTarget, resolveLocalBotForHubRoute } from '@/lib/botRouteMapping'
+import { buildLocalRouteMapping, resolveCanonicalDmNavigationOutcome, resolveCanonicalLocalDmTarget, resolveLocalBotForHubRoute } from '@/lib/botRouteMapping'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { mountWebE2eHarness } from './lib/webE2eHarnessGate'
 import { desktopCopy } from '@/lib/desktopCopy'
@@ -186,6 +186,14 @@ export default function App() {
   // so new messages never fork into legacy local provider sessions (`legacyLocalMessages`).
   const hubConnected =
     wsStatus === 'connected' && activeHubProfile?.connectionState === 'connected'
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const promotionSeqRef = useRef(0)
   const lastPromotedCanonicalKeyRef = useRef<string | null>(null)
   useEffect(() => {
     if (!hubConnected || !activeHubScope) {
@@ -217,27 +225,52 @@ export default function App() {
       hubConnected
     })
     if (!canonicalTarget) return
-    const promotionKey = `${activeHubScope.hubId}::${activeHubScope.accountId}::${localBot.id}::${canonicalTarget.routeKey}`
+    const scopeKey = `${activeHubScope.hubId}::${activeHubScope.accountId}`
+    const promotionKey = `${scopeKey}::${localBot.id}::${canonicalTarget.routeKey}`
     if (lastPromotedCanonicalKeyRef.current === promotionKey) return
     lastPromotedCanonicalKeyRef.current = promotionKey
 
-    let cancelled = false
+    const reqSeq = ++promotionSeqRef.current
+    const expectedBotId = localBot.id
+    const initialHubConvId = activeHubScope.activeConversationId ?? null
     setActiveSurface('hub-conversation')
     void useHubConnectionStore
       .getState()
       .openDirectDm({
         targetRoute: canonicalTarget.route,
-        targetRouteKey: canonicalTarget.routeKey,
-        title: localBot.name
+        targetRouteKey: canonicalTarget.routeKey
       })
       .then((res) => {
-        if (cancelled) return
-        if (res.ok) setActiveSurface('hub-conversation')
-        else setActiveSurface('bot')
+        const curBot = useBotStore.getState()
+        const curHub = useHubConnectionStore.getState()
+        const curPeer = usePeerSelection.getState()
+        const overlayActive =
+          curBot.settingsOpen ||
+          curBot.canvasOpen ||
+          curBot.liveRunsOpen ||
+          curBot.webSessionOpen ||
+          curPeer.creatingRoom ||
+          Boolean(curPeer.selectedRoomId) ||
+          Boolean(curPeer.selectedPeerId)
+        const outcome = resolveCanonicalDmNavigationOutcome({
+          ok: res.ok,
+          mounted: mountedRef.current,
+          isLatestRequest: promotionSeqRef.current === reqSeq,
+          expectedScopeKey: scopeKey,
+          currentScopeKey: curHub.getActiveScopeKey(),
+          expectedLocalBotId: expectedBotId,
+          currentLocalBotId: curBot.selectedBotId,
+          initialHubConvId,
+          currentHubConvId: curHub.getActiveScopedData()?.activeConversationId ?? null,
+          hasOtherInFlightOpen: curHub.openingDirectDm,
+          overlayActive
+        })
+        if (outcome === 'hub-conversation') {
+          useUnifiedSurfaceStore.getState().setActiveSurface('hub-conversation')
+        } else if (outcome === 'bot') {
+          useUnifiedSurfaceStore.getState().setActiveSurface('bot')
+        }
       })
-    return () => {
-      cancelled = true
-    }
   }, [
     hubConnected,
     activeHubScope,

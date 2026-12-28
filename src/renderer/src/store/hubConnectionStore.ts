@@ -1215,6 +1215,7 @@ export function mergeCollabThreadUpdate(
 }
 
 let wsGeneration = 0
+let openingDirectDmInFlightCount = 0
 function teardownActiveWs(manual = true): void {
   wsGeneration++
   wsManualClosed = manual
@@ -5902,6 +5903,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         return { ok: false, error: '尚未连接服务器' }
       }
       const routeKey = targetRouteKey ?? buildBotRouteKey(targetRoute)
+      openingDirectDmInFlightCount += 1
       set({ openingDirectDm: true })
       try {
         const res = await runAuthed((auth) =>
@@ -5940,7 +5942,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         pushNotice('warning', error)
         return { ok: false, error, code }
       } finally {
-        set({ openingDirectDm: false })
+        openingDirectDmInFlightCount = Math.max(0, openingDirectDmInFlightCount - 1)
+        set({ openingDirectDm: openingDirectDmInFlightCount > 0 })
       }
     },
 

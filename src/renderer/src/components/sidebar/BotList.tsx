@@ -1,4 +1,4 @@
-import { buildLocalRouteMapping, findDuplicateBotDisplayNames, matchesUnifiedBotSearch, normalizeBotNameForDisambiguation, providerDisplayLabel, resolveCanonicalLocalDmTarget, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
+import { buildLocalRouteMapping, findDuplicateBotDisplayNames, matchesUnifiedBotSearch, normalizeBotNameForDisambiguation, providerDisplayLabel, resolveCanonicalDmNavigationOutcome, resolveCanonicalLocalDmTarget, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
 import { UnifiedBotRow } from '@/components/unified-bot/UnifiedBotRow'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
@@ -293,11 +293,22 @@ const BotRow = memo(function BotRow({
       !s.liveRunsOpen
   )
   const selectBot = useBotStore((s) => s.selectBot)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const clickSeqRef = useRef(0)
   const handleSelect = (botId: string) => {
     // Single-source-of-truth canonical DM (`RHEA-788`): whenever the Hub is connected and this
     // local Bot is synced in the current account's directory on a direct-DM supported platform
     // (`grok`, `meta-muse`, `gemini-web`), always route to the single canonical Hub DM.
-    if (canonicalHubBot) {
+    if (canonicalHubBot && hubScope) {
+      const expectedScopeKey = makeHubScopeKey(hubScope.hubId, hubScope.accountId)
+      const initialHubConvId = hubScope.activeConversationId ?? null
+      const reqSeq = ++clickSeqRef.current
       usePeerSelection.getState().clear()
       useBotStore.setState({
         selectedBotId: botId,
@@ -310,17 +321,42 @@ const BotRow = memo(function BotRow({
       setActiveSurface('hub-conversation')
       void openDirectDm({
         targetRoute: canonicalHubBot.route,
-        targetRouteKey: canonicalHubBot.routeKey,
-        title: bot.name
+        targetRouteKey: canonicalHubBot.routeKey
       }).then((res) => {
-        if (res.ok) {
-          setActiveSurface('hub-conversation')
-        } else {
+        const curBot = useBotStore.getState()
+        const curHub = useHubConnectionStore.getState()
+        const curPeer = usePeerSelection.getState()
+        const overlayActive =
+          curBot.settingsOpen ||
+          curBot.canvasOpen ||
+          curBot.liveRunsOpen ||
+          curBot.webSessionOpen ||
+          curPeer.creatingRoom ||
+          Boolean(curPeer.selectedRoomId) ||
+          Boolean(curPeer.selectedPeerId)
+        const outcome = resolveCanonicalDmNavigationOutcome({
+          ok: res.ok,
+          mounted: mountedRef.current,
+          isLatestRequest: clickSeqRef.current === reqSeq,
+          expectedScopeKey,
+          currentScopeKey: curHub.getActiveScopeKey(),
+          expectedLocalBotId: botId,
+          currentLocalBotId: curBot.selectedBotId,
+          initialHubConvId,
+          currentHubConvId: curHub.getActiveScopedData()?.activeConversationId ?? null,
+          hasOtherInFlightOpen: curHub.openingDirectDm,
+          overlayActive
+        })
+        if (outcome === 'hub-conversation') {
+          useUnifiedSurfaceStore.getState().setActiveSurface('hub-conversation')
+        } else if (outcome === 'bot') {
+          useUnifiedSurfaceStore.getState().setActiveSurface('bot')
           selectBot(botId)
         }
       })
       return
     }
+    setActiveSurface('bot')
     selectBot(botId)
   }
   return (
@@ -1325,8 +1361,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                           setActiveSurface('hub-conversation')
                           void openDirectDm({
                             targetRoute: hb.route,
-                            targetRouteKey: hb.routeKey,
-                            title: hb.displayName
+                            targetRouteKey: hb.routeKey
                           })
                         }}
                       />

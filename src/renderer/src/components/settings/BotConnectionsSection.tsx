@@ -361,8 +361,7 @@ export function BotConnectionsSection({
                   if (selectedDetailItem.hubBot && hubConnected) {
                     void openDirectDm({
                       targetRoute: selectedDetailItem.hubBot.route,
-                      targetRouteKey: selectedDetailItem.hubBot.routeKey,
-                      title: selectedDetailItem.displayName
+                      targetRouteKey: selectedDetailItem.hubBot.routeKey
                     }).then((res) => {
                       if (res.ok) {
                         setActiveSurface('hub-conversation')

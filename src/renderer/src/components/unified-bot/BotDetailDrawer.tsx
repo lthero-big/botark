@@ -114,8 +114,7 @@ export function BotDetailDrawer({
               void runAction(async () => {
                 const res = await openDirectDm({
                   targetRoute: hubBot.route,
-                  targetRouteKey: hubBot.routeKey,
-                  title: hubBot.displayName
+                  targetRouteKey: hubBot.routeKey
                 })
                 if (res.ok) {
                   setActiveSurface('hub-conversation')

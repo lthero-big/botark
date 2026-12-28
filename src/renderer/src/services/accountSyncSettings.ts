@@ -17,6 +17,16 @@ const DEFAULT_PREF: AccountSyncPreference = {
   legacyHistoryMigrationEnabled: false
 }
 
+/**
+ * Older versions (before `userConfigured` existed) persisted `{ crossDeviceSyncEnabled: false, enabledAtMs: <ts> }`
+ * when a user enabled cross-device sync and later manually turned it OFF. Preserve that explicit opt-out.
+ */
+function isExplicitUserOptOut(pref?: AccountSyncPreference): boolean {
+  if (!pref) return false
+  if (pref.userConfigured === true) return true
+  return pref.crossDeviceSyncEnabled === false && typeof pref.enabledAtMs === 'number'
+}
+
 export function makeAccountSyncScopeKey(hubId: string, accountId: string): string {
   return `${hubId.trim()}::${accountId.trim()}`
 }
@@ -78,12 +88,12 @@ export const useAccountSyncSettingsStore = create<AccountSyncSettingsState>()(
         if (!hubId || !accountId || !hasSyncedLocalBots) return false
         const key = makeAccountSyncScopeKey(hubId, accountId)
         const prev = get().byScope[key]
-        if (prev?.userConfigured === true || prev?.crossDeviceSyncEnabled === true) {
+        if (isExplicitUserOptOut(prev) || prev?.crossDeviceSyncEnabled === true) {
           return false
         }
         set((state) => {
           const cur = state.byScope[key] ?? DEFAULT_PREF
-          if (cur.userConfigured === true || cur.crossDeviceSyncEnabled === true) return state
+          if (isExplicitUserOptOut(cur) || cur.crossDeviceSyncEnabled === true) return state
           return {
             byScope: {
               ...state.byScope,
