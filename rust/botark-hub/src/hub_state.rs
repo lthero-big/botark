@@ -43,6 +43,7 @@ use zeroize::Zeroizing;
 #[path = "auth_governance.rs"]
 pub mod auth_governance;
 use auth_governance::*;
+pub mod bot_groups;
 pub mod connector_dedup;
 pub(crate) mod grok_collab;
 pub mod message_refs;
@@ -852,6 +853,7 @@ impl HubEngine {
             "message_permalink_v1".to_string(),
             "cross_conversation_references_v1".to_string(),
             user_fields::BOT_USER_FIELDS_CAPABILITY.to_string(),
+            bot_groups::BOT_GROUP_SYNC_CAPABILITY.to_string(),
         ];
         if self.config.cookie_refresh_mode == CookieRefreshMode::Enabled {
             capabilities.push("auth-cookie-refresh-v1".to_string());
@@ -2213,8 +2215,7 @@ impl HubEngine {
                 Self::disconnect_device_ws_locked(&mut inner, &tenant_id, &device_id, "device_revoked", now);
                 inner
                     .event_log
-                    .protected_bot_names
-                    .forget_device(&tenant_id, &device_id);
+                    .forget_device_reports(&tenant_id, &device_id);
                 let mut payload = serde_json::Map::new();
                 payload.insert("revokedDeviceId".into(), json!(device_id));
                 payload.insert("reason".into(), json!("refresh_token_reuse"));
@@ -2635,8 +2636,7 @@ impl HubEngine {
             );
             inner
                 .event_log
-                .protected_bot_names
-                .forget_device(tenant_id, target_device_id);
+                .forget_device_reports(tenant_id, target_device_id);
             let mut payload = serde_json::Map::new();
             payload.insert("revokedDeviceId".into(), json!(target_device_id));
             Self::append_event_locked(
@@ -3334,8 +3334,7 @@ impl HubEngine {
             Self::disconnect_device_ws_locked(inner, &tenant_id, &device_id, "device_revoked", now);
             inner
                 .event_log
-                .protected_bot_names
-                .forget_device(&tenant_id, &device_id);
+                .forget_device_reports(&tenant_id, &device_id);
             let mut payload = serde_json::Map::new();
             payload.insert("revokedDeviceId".into(), json!(device_id));
             payload.insert("reason".into(), json!("refresh_token_reuse"));
@@ -10922,14 +10921,17 @@ impl HubEngine {
             })
     }
 
-    /// Shows an old client the name it pushed, so that it stops pushing. Only for directory reads
-    /// that go straight to a client: anything used inside the Hub needs the real names.
-    pub fn apply_directory_reader_names(
+    /// Shows an old client the name and group it pushed, so that it stops pushing. Only for
+    /// directory reads that go straight to a client: anything used inside the Hub needs the real
+    /// values.
+    pub fn apply_directory_reader_view(
         &self,
         ctx: &RequestContext,
-        supports_user_fields: bool,
+        client_capabilities: &[String],
         bots: &mut [HubBotDirectoryItem],
     ) {
+        let supports_user_fields = user_fields::supports_user_fields(client_capabilities);
+        let supports_group_sync = bot_groups::supports_group_sync(client_capabilities);
         let reader = user_fields::DirectoryReader {
             tenant_id: &ctx.tenant_id,
             account_id: &ctx.account_id,
@@ -10938,6 +10940,15 @@ impl HubEngine {
         };
         let inner = self.inner.read().unwrap();
         for bot in bots {
+            if !supports_group_sync && bot.route.account_id == ctx.account_id {
+                if let Some(reported) = inner
+                    .event_log
+                    .reported_bot_groups
+                    .find(ctx, &bot.route_key)
+                {
+                    bot.group_id = reported.group_id.clone();
+                }
+            }
             let name = inner
                 .event_log
                 .protected_bot_names
@@ -10966,6 +10977,12 @@ impl HubEngine {
         bot: &HubBotDirectoryItem,
     ) -> HubBotDirectoryItem {
         let mut item = bot.clone();
+        item.group_id = Self::existing_bot_group_locked(
+            inner,
+            tenant_id,
+            &bot.route.account_id,
+            bot.group_id.as_deref(),
+        );
         let tier = crate::availability::resolve_platform_tier(&item.provider_id, None);
         let eff_loc =
             crate::availability::resolve_effective_locality(tier, Some(&item.locality), false);
@@ -11207,6 +11224,7 @@ impl HubEngine {
             None,
             None,
             None,
+            false,
             None,
         )
     }
@@ -11233,6 +11251,7 @@ impl HubEngine {
         avatar_val_opt: Option<&Value>,
         role_patch_opt: Option<Option<&str>>,
         group_id_patch_opt: Option<Option<&str>>,
+        client_syncs_groups: bool,
         expected_config_version_opt: Option<u64>,
     ) -> HubResult<(HubBotDirectoryItem, u64)> {
         let dname = display_name.trim();
@@ -11259,19 +11278,9 @@ impl HubEngine {
                 }
             }
         };
-        let parsed_group_id_patch: Option<Option<String>> = match group_id_patch_opt {
-            None => None,
-            Some(None) => Some(None),
-            Some(Some(raw)) => {
-                let clean = raw.trim();
-                if clean.is_empty() {
-                    Some(None)
-                } else {
-                    assert_no_secrets(clean, None)?;
-                    Some(Some(clean.chars().take(128).collect()))
-                }
-            }
-        };
+        let requested_group: Option<Option<String>> = group_id_patch_opt
+            .map(bot_groups::parse_bot_group_id)
+            .transpose()?;
         if !ALLOWED_BOT_PLATFORMS.contains(&provider_id) {
             return Err(HubError::invalid_input(format!(
                 "Unsupported providerId: {}",
@@ -11496,10 +11505,21 @@ impl HubEngine {
             Some(r) => r,
             None => prev_role,
         };
-        let final_group_id = match parsed_group_id_patch {
-            Some(g) => g,
-            None => prev_group_id,
+        // Only an explicit move changes the group of a Bot that is already in the directory.
+        let final_group_id = if existed {
+            prev_group_id
+        } else {
+            requested_group.as_ref().and_then(|requested| {
+                Self::accepted_bot_group_locked(&inner, ctx, client_syncs_groups, requested)
+                    .flatten()
+            })
         };
+        if let Some(requested) = requested_group.filter(|_| !client_syncs_groups) {
+            inner
+                .event_log
+                .reported_bot_groups
+                .record(ctx, &route_key, requested);
+        }
         // Under `isolated_account`, `desktop_local_node` bots default to `owner_only` without erroring
         let final_scope = norm_auth_scope.or(prev_scope).or_else(|| {
             if locality == "desktop_local_node" && collab_mode != "shared_workspace" {
@@ -11636,6 +11656,7 @@ impl HubEngine {
         ctx: &RequestContext,
         route_key: &str,
         body: &Value,
+        client_syncs_groups: bool,
     ) -> HubResult<(HubBotDirectoryItem, u64)> {
         if body.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
             let revoke_res =
@@ -11726,20 +11747,16 @@ impl HubEngine {
                 return Err(HubError::invalid_input("role must be a string or null"));
             }
         }
-        if let Some(gv) = body.get("groupId") {
-            if gv.is_null() {
-                next.group_id = None;
-            } else if let Some(s) = gv.as_str() {
-                let clean = s.trim();
-                if clean.is_empty() {
-                    next.group_id = None;
-                } else {
-                    assert_no_secrets(clean, None)?;
-                    next.group_id = Some(clean.chars().take(128).collect());
-                }
-            } else {
-                return Err(HubError::invalid_input("groupId must be a string or null"));
-            }
+        let requested_group: Option<Option<String>> = match body.get("groupId") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(raw)) => Some(bot_groups::parse_bot_group_id(Some(raw.as_str()))?),
+            Some(_) => return Err(HubError::invalid_input("groupId must be a string or null")),
+        };
+        if let Some(accepted) = requested_group.as_ref().and_then(|requested| {
+            Self::accepted_bot_group_locked(&inner, ctx, client_syncs_groups, requested)
+        }) {
+            next.group_id = accepted;
         }
         if let Some(sc) = body.get("visibilityScope").and_then(|v| v.as_str()) {
             let clean = sc.trim();
@@ -11866,9 +11883,19 @@ impl HubEngine {
             ndn.as_deref(),
         );
 
-        // The request is valid from here on, so the protection record may change.
+        // The request is valid from here on, so the records of ignored values may change.
+        let group_requested = requested_group.is_some();
+        let mut record_changed = false;
+        if let Some(requested) = requested_group.filter(|_| !client_syncs_groups) {
+            record_changed |= inner
+                .event_log
+                .reported_bot_groups
+                .record(ctx, route_key, requested);
+        }
+        let stores_user_name =
+            user_rename && body.get("displayName").is_some_and(|v| v.is_string());
         if let Some(raw_name) = ignored_name {
-            let record_changed = matches!(
+            record_changed |= matches!(
                 inner.event_log.protected_bot_names.receive_automatic_name(
                     Self::bot_name_key(&next),
                     &ctx.device_id,
@@ -11878,6 +11905,8 @@ impl HubEngine {
                     record_changed: true
                 }
             );
+        }
+        if !stores_user_name && (ignored_name.is_some() || group_requested) {
             // Compare without the fields the Hub derives itself.
             let mut current = inner.event_log.bots[pos].clone();
             current.execution_capability = next.execution_capability.clone();
@@ -11897,7 +11926,8 @@ impl HubEngine {
                 let version = out.config_version;
                 return Ok((out, version));
             }
-        } else if user_rename && body.get("displayName").is_some_and(|v| v.is_string()) {
+        }
+        if stores_user_name {
             let host_device_id = next.execution_node_id.as_deref().and_then(|nid| {
                 inner
                     .event_log
@@ -12615,173 +12645,6 @@ impl HubEngine {
         out
     }
 
-    pub fn upsert_bot_group(
-        &self,
-        ctx: &RequestContext,
-        group_id_opt: Option<&str>,
-        name: &str,
-        sort_order: Option<i32>,
-        bot_route_keys: Option<Vec<String>>,
-    ) -> HubResult<(BotGroupRecord, u64)> {
-        self.upsert_bot_group_with_options(
-            ctx,
-            group_id_opt,
-            Some(name),
-            sort_order,
-            bot_route_keys,
-            None,
-        )
-    }
-
-    /// Backwards-compatible extension within `/api/hub/v1/bot-groups*` (`RHEA-769` P1-1):
-    /// allows partial `PATCH`/`PUT` updates without repeating `name` and supports optional
-    /// monotonic `expectedConfigVersion` concurrency protection.
-    pub fn upsert_bot_group_with_options(
-        &self,
-        ctx: &RequestContext,
-        group_id_opt: Option<&str>,
-        name_opt: Option<&str>,
-        sort_order: Option<i32>,
-        bot_route_keys: Option<Vec<String>>,
-        expected_config_version_opt: Option<u64>,
-    ) -> HubResult<(BotGroupRecord, u64)> {
-        let parsed_name: Option<String> = match name_opt {
-            None => None,
-            Some(raw) => {
-                let clean = raw.trim();
-                if clean.is_empty() || clean.len() > 80 {
-                    return Err(HubError::invalid_input(
-                        "Bot group name must be 1-80 characters",
-                    ));
-                }
-                assert_no_secrets(clean, None)?;
-                Some(clean.to_string())
-            }
-        };
-        if let Some(ref keys) = bot_route_keys {
-            for k in keys {
-                assert_no_secrets(k, None)?;
-            }
-        }
-
-        let now = now_ms();
-        let mut inner = self.inner.write().unwrap();
-        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
-
-        let gid = match group_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(id) => {
-                if !is_valid_entity_id(id) {
-                    return Err(HubError::invalid_input("Invalid groupId"));
-                }
-                id.to_string()
-            }
-            None => format!("bgrp_{}", random_hex(6)),
-        };
-
-        // Fail-closed ownership check BEFORE mutating state, advancing `config_seq`, or broadcasting
-        if inner.event_log.bot_groups.iter().any(|g| {
-            g.tenant_id == ctx.tenant_id && g.group_id == gid && g.account_id != ctx.account_id
-        }) {
-            return Err(HubError::forbidden(
-                "Cannot modify a bot group owned by another account",
-            ));
-        }
-
-        let target_idx = if let Some(idx) = inner.event_log.bot_groups.iter().position(|g| {
-            g.tenant_id == ctx.tenant_id && g.account_id == ctx.account_id && g.group_id == gid
-        }) {
-            if let Some(expected_cv) = expected_config_version_opt {
-                let cur_cv = inner.event_log.bot_groups[idx].config_version;
-                if cur_cv > expected_cv {
-                    return Err(HubError::with_details(
-                        "CONFIG_VERSION_CONFLICT",
-                        format!(
-                            "Stale configVersion {} cannot overwrite newer bot group configVersion {}",
-                            expected_cv, cur_cv
-                        ),
-                        StatusCode::CONFLICT,
-                        json!({
-                            "groupId": gid,
-                            "expectedConfigVersion": expected_cv,
-                            "currentConfigVersion": cur_cv
-                        }),
-                    ));
-                }
-            }
-            let existing = &mut inner.event_log.bot_groups[idx];
-            if let Some(clean_name) = parsed_name {
-                existing.name = clean_name;
-            }
-            if let Some(so) = sort_order {
-                existing.sort_order = so;
-            }
-            if let Some(keys) = bot_route_keys {
-                existing.bot_route_keys = keys;
-            }
-            existing.updated_at_ms = now;
-            idx
-        } else {
-            let Some(clean_name) = parsed_name else {
-                return Err(HubError::invalid_input(
-                    "Bot group name must be 1-80 characters",
-                ));
-            };
-            let rec = BotGroupRecord {
-                group_id: gid.clone(),
-                tenant_id: ctx.tenant_id.clone(),
-                account_id: ctx.account_id.clone(),
-                name: clean_name,
-                sort_order: sort_order.unwrap_or(0),
-                bot_route_keys: bot_route_keys.unwrap_or_default(),
-                config_version: 0,
-                created_at_ms: now,
-                updated_at_ms: now,
-            };
-            inner.event_log.bot_groups.push(rec);
-            inner.event_log.bot_groups.len() - 1
-        };
-
-        let final_name = inner.event_log.bot_groups[target_idx].name.clone();
-        let final_sort_order = inner.event_log.bot_groups[target_idx].sort_order;
-        let mut payload = serde_json::Map::new();
-        payload.insert("groupId".into(), json!(gid));
-        payload.insert("name".into(), json!(final_name));
-        payload.insert("sortOrder".into(), json!(final_sort_order));
-        let cfg_seq = self.record_and_broadcast_config_event_locked(
-            &mut inner,
-            &ctx.tenant_id,
-            &ctx.account_id,
-            "account_only",
-            None,
-            "bot_group",
-            "config.changed",
-            &format!("bot_group:{}", gid),
-            &ctx.actor_id,
-            &ctx.device_id,
-            now,
-            payload,
-            None,
-        );
-        inner.event_log.bot_groups[target_idx].config_version = cfg_seq;
-        let record = inner.event_log.bot_groups[target_idx].clone();
-
-        Self::push_audit(
-            &mut inner,
-            "bot_group.updated",
-            "allow",
-            Some(&ctx.tenant_id),
-            Some(&ctx.actor_id),
-            Some(&ctx.device_id),
-            None,
-            Some("bot_group"),
-            Some(&gid),
-            Some("OK"),
-        );
-        self.persist_event_log(&inner)?;
-        self.persist_security_state(&mut inner)?;
-        Ok((record, cfg_seq))
-    }
-
     /// Lightweight atomic batch reorder within the existing `/api/hub/v1/bot-groups` table (`RHEA-769` P1-1).
     /// Enforces cross-account 403, `assert_no_secrets`, `account_only` broadcast, and monotonic `configVersion`.
     pub fn reorder_bot_groups(
@@ -12879,45 +12742,6 @@ impl HubEngine {
             .collect();
         out.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.name.cmp(&b.name)));
         Ok((out, cfg_seq))
-    }
-
-    pub fn delete_bot_group(&self, ctx: &RequestContext, group_id: &str) -> HubResult<u64> {
-        let now = now_ms();
-        let mut inner = self.inner.write().unwrap();
-        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
-        let idx = inner
-            .event_log
-            .bot_groups
-            .iter()
-            .position(|g| g.tenant_id == ctx.tenant_id && g.group_id == group_id)
-            .ok_or_else(|| HubError::not_found("Bot group not found"))?;
-        if inner.event_log.bot_groups[idx].account_id != ctx.account_id {
-            return Err(HubError::forbidden(
-                "Cannot delete a bot group owned by another account",
-            ));
-        }
-        inner.event_log.bot_groups.remove(idx);
-
-        let mut payload = serde_json::Map::new();
-        payload.insert("groupId".into(), json!(group_id));
-        payload.insert("deleted".into(), json!(true));
-        let cfg_seq = self.record_and_broadcast_config_event_locked(
-            &mut inner,
-            &ctx.tenant_id,
-            &ctx.account_id,
-            "account_only",
-            None,
-            "bot_group",
-            "config.changed",
-            &format!("bot_group:{}", group_id),
-            &ctx.actor_id,
-            &ctx.device_id,
-            now,
-            payload,
-            None,
-        );
-        self.persist_event_log(&inner)?;
-        Ok(cfg_seq)
     }
 
     pub(crate) fn filter_shared_exposed_bot_keys_locked(
@@ -13052,11 +12876,11 @@ impl HubEngine {
                     continue;
                 }
             }
-            out.push(Self::hydrate_bot_directory_item_locked(
-                &inner,
-                &ctx.tenant_id,
-                bot,
-            ));
+            let mut item = Self::hydrate_bot_directory_item_locked(&inner, &ctx.tenant_id, bot);
+            if !is_self {
+                item.group_id = None;
+            }
+            out.push(item);
         }
         out
     }
@@ -15143,6 +14967,17 @@ impl HubEngine {
             .iter()
             .position(|b| b.tenant_id == ctx.tenant_id && b.route_key == route_key);
         let prev_name = prev_pos.map(|p| inner.event_log.bots[p].display_name.clone());
+        // The connector's own setting only applies to the first directory entry. After that the
+        // directory decides, otherwise every connector update would undo a move.
+        let group_id = match prev_pos {
+            Some(p) => inner.event_log.bots[p].group_id.clone(),
+            None => Self::existing_bot_group_locked(
+                inner,
+                &ctx.tenant_id,
+                &ctx.account_id,
+                group_id.as_deref(),
+            ),
+        };
         let tier = crate::availability::resolve_platform_tier(provider_id, None);
         let eff_loc = crate::availability::resolve_effective_locality(tier, Some(locality), false);
         let exec_cap =
@@ -15232,9 +15067,14 @@ impl HubEngine {
         if let Some(ref role) = bot.role {
             owner_payload.insert("role".into(), json!(role));
         }
-        if let Some(ref gid) = bot.group_id {
-            owner_payload.insert("groupId".into(), json!(gid));
-        }
+        // `null` tells the client that the Bot has no group any more.
+        let group_id = Self::existing_bot_group_locked(
+            inner,
+            &ctx.tenant_id,
+            &bot.route.account_id,
+            bot.group_id.as_deref(),
+        );
+        owner_payload.insert("groupId".into(), json!(group_id));
         owner_payload.insert("enabled".into(), json!(bot.enabled));
         owner_payload.insert("onlineStatus".into(), json!(bot.online_status));
         owner_payload.insert("acceptsDelegation".into(), json!(bot.accepts_delegation));
@@ -15264,7 +15104,8 @@ impl HubEngine {
         owner_payload.insert("capabilities".into(), json!(bot.capabilities));
 
         // Collaborator payload strictly strips private model/systemInstruction/fingerprint/endpoint details
-        let collab_payload = owner_payload.clone();
+        let mut collab_payload = owner_payload.clone();
+        collab_payload.remove("groupId");
 
         if let Some(cv) = connector_view {
             owner_payload.insert("connectorId".into(), json!(cv.connector_id));

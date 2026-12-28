@@ -1343,6 +1343,7 @@ impl HubEngine {
         ctx: &RequestContext,
         items: &[Value],
         atomic: bool,
+        client_syncs_groups: bool,
     ) -> HubResult<Value> {
         if items.is_empty() {
             return Err(HubError::invalid_input(
@@ -1637,6 +1638,7 @@ impl HubEngine {
                 item.get("avatar"),
                 role_patch,
                 group_id_patch,
+                client_syncs_groups,
                 expected_cv,
             );
             match res {

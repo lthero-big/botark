@@ -47,6 +47,7 @@ fn replay_headers() -> Vec<(&'static str, String)> {
     vec![
         ("X-Hub-Timestamp", now_ms().to_string()),
         ("X-Hub-Nonce", format!("r769_{}", random_hex(8))),
+        ("X-Hub-Capabilities", "bot-group-sync-v1".to_string()),
     ]
 }
 
