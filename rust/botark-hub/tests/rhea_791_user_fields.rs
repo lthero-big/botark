@@ -1,13 +1,8 @@
 //! RHEA-791: rules that keep a user-chosen Bot name from being overwritten by automatic pushes.
-//!
-//! The module is included by path because it is not wired into `hub_state.rs` yet. When it is,
-//! replace this with `use botark_hub::hub_state::user_fields::*`.
+//! `rhea_791_hub_name_guard.rs` checks the same rules through the Hub's HTTP API.
 
-#[path = "../src/hub_state/user_fields.rs"]
-mod user_fields;
-
+use botark_hub::hub_state::user_fields::*;
 use serde_json::json;
-use user_fields::*;
 
 const BOT: BotKey<'static> = BotKey {
     tenant_id: "tenant-1",
@@ -41,7 +36,7 @@ fn new_client(device_id: &str) -> DirectoryReader<'_> {
     }
 }
 
-/// The directory entry plus the rules, driven the way the Hub handlers will drive them.
+/// The directory entry plus the rules, driven the way the Hub handlers drive them.
 struct FakeHub {
     name: String,
     names: ProtectedBotNames,

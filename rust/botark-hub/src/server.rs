@@ -23,7 +23,7 @@ use crate::hub_state::connector_dedup::{
     ConnectorRunSlotKey, LeaderFlightGuard, SingleflightOutcome, ABORT_REASON_NONE,
     ABORT_REASON_REVOKED,
 };
-use crate::hub_state::{CookieTransportSpec, HubEngine, WsOutgoingSignal};
+use crate::hub_state::{user_fields, CookieTransportSpec, HubEngine, WsOutgoingSignal};
 use crate::models::{
     compute_effective_collab_idempotency_key, AuthorizedNodeWorkspace, BotRouteTuple,
     CollabMediaRefSummary, ConnectorAttachmentInput, ConnectorRunDedupState, DeviceGrantView,
@@ -4302,18 +4302,29 @@ async fn handle_workspace_contacts(
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "grants": grants })))
 }
 
+/// Only selects which Bot name a directory read returns. Never use it to permit a write.
+fn client_supports_user_fields(headers: &HeaderMap) -> bool {
+    user_fields::supports_user_fields(&parse_client_capabilities_header(header_str(
+        headers,
+        "x-hub-capabilities",
+    )))
+}
+
 async fn handle_list_bots(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
-    let bots = state.hub.list_visible_bots_with_scope(
+    let mut bots = state.hub.list_visible_bots_with_scope(
         &ctx,
         q.get("providerId").map(String::as_str),
         q.get("displayName").map(String::as_str),
         q.get("scope").map(String::as_str),
     );
+    state
+        .hub
+        .apply_directory_reader_names(&ctx, client_supports_user_fields(&headers), &mut bots);
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "bots": bots })))
 }
 
@@ -4323,12 +4334,15 @@ async fn handle_bots_availability(
     headers: HeaderMap,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
-    let bots = state.hub.list_visible_bots_with_scope(
+    let mut bots = state.hub.list_visible_bots_with_scope(
         &ctx,
         None,
         None,
         query.get("scope").map(String::as_str),
     );
+    state
+        .hub
+        .apply_directory_reader_names(&ctx, client_supports_user_fields(&headers), &mut bots);
     let nodes = state.hub.list_execution_nodes(&ctx);
     let conns = state.hub.list_connectors(&ctx, true);
     let now = now_ms();
@@ -4423,9 +4437,15 @@ async fn handle_patch_bot_metadata(
     let (bot, cfg_seq) = state
         .hub
         .update_bot_directory_metadata(&ctx, &decoded_key, &obj)?;
+    let name_protected = state.hub.is_bot_name_protected(&ctx, &decoded_key);
     Ok(json_ok(
         StatusCode::OK,
-        json!({ "ok": true, "bot": bot, "configSeq": cfg_seq }),
+        json!({
+            "ok": true,
+            "bot": bot,
+            "configSeq": cfg_seq,
+            "nameProtected": name_protected
+        }),
     ))
 }
 

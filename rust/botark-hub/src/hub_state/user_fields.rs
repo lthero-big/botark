@@ -5,9 +5,8 @@
 //! still sees a difference and pushes again right away. So the Hub also remembers the name that
 //! device pushed and shows it back to that device only.
 //!
-//! Pure rules and one persisted record type, with no dependency on the rest of the crate, so
-//! `tests/rhea_791_user_fields.rs` can include this file directly. Callers keep doing
-//! authentication, ownership, version-conflict and name validation checks before using it.
+//! Pure rules and one persisted record type. Callers do the authentication, ownership,
+//! version-conflict and name validation checks before using it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -48,6 +48,7 @@ pub(crate) mod grok_collab;
 pub mod message_refs;
 mod quote;
 pub(crate) mod relay;
+pub mod user_fields;
 pub(crate) mod workspaces;
 
 pub const DEFAULT_TENANT_ID: &str = "default";
@@ -850,6 +851,7 @@ impl HubEngine {
             "omit-unused-signing-key-v1".to_string(),
             "message_permalink_v1".to_string(),
             "cross_conversation_references_v1".to_string(),
+            user_fields::BOT_USER_FIELDS_CAPABILITY.to_string(),
         ];
         if self.config.cookie_refresh_mode == CookieRefreshMode::Enabled {
             capabilities.push("auth-cookie-refresh-v1".to_string());
@@ -2209,6 +2211,10 @@ impl HubEngine {
             if !already_revoked {
                 inner.security_state.devices[idx].revoked_at_ms = Some(now);
                 Self::disconnect_device_ws_locked(&mut inner, &tenant_id, &device_id, "device_revoked", now);
+                inner
+                    .event_log
+                    .protected_bot_names
+                    .forget_device(&tenant_id, &device_id);
                 let mut payload = serde_json::Map::new();
                 payload.insert("revokedDeviceId".into(), json!(device_id));
                 payload.insert("reason".into(), json!("refresh_token_reuse"));
@@ -2627,6 +2633,10 @@ impl HubEngine {
                 "device_revoked",
                 now,
             );
+            inner
+                .event_log
+                .protected_bot_names
+                .forget_device(tenant_id, target_device_id);
             let mut payload = serde_json::Map::new();
             payload.insert("revokedDeviceId".into(), json!(target_device_id));
             Self::append_event_locked(
@@ -3322,6 +3332,10 @@ impl HubEngine {
         if !already_revoked {
             inner.security_state.devices[idx].revoked_at_ms = Some(now);
             Self::disconnect_device_ws_locked(inner, &tenant_id, &device_id, "device_revoked", now);
+            inner
+                .event_log
+                .protected_bot_names
+                .forget_device(&tenant_id, &device_id);
             let mut payload = serde_json::Map::new();
             payload.insert("revokedDeviceId".into(), json!(device_id));
             payload.insert("reason".into(), json!("refresh_token_reuse"));
@@ -5766,6 +5780,12 @@ impl HubEngine {
             let route = p
                 .get("route")
                 .and_then(|v| serde_json::from_value::<BotRouteTuple>(v.clone()).ok());
+            let dname = if pkind == "bot" {
+                Self::protected_participant_name_locked(&inner, ctx, &pid, route.as_ref())
+                    .unwrap_or(dname)
+            } else {
+                dname
+            };
             participants.push(HubParticipant {
                 participant_id: pid,
                 kind: pkind,
@@ -5808,6 +5828,23 @@ impl HubEngine {
         } else {
             None
         };
+        // An old client titles a direct chat with the Bot name it still sees.
+        let final_title = derived_primary_bot_route
+            .as_ref()
+            .and_then(|r| {
+                let bot = Self::find_protected_bot_locked(&inner, ctx, &r.route_key())?;
+                inner
+                    .event_log
+                    .protected_bot_names
+                    .is_default_dm_title(
+                        Self::bot_name_key(bot),
+                        &bot.display_name,
+                        &ctx.device_id,
+                        clean_title,
+                    )
+                    .then(|| bot.display_name.clone())
+            })
+            .unwrap_or_else(|| clean_title.to_string());
         let conv_cfg_ver = inner.event_log.config_seq;
 
         let validated_coordinator_id = if kind == "group" {
@@ -5859,7 +5896,7 @@ impl HubEngine {
             conversation_id: conv_id.clone(),
             kind: kind.to_string(),
             surface: Some(resolve_conversation_surface(kind, None).to_string()),
-            title: clean_title.to_string(),
+            title: final_title,
             title_customized: false,
             primary_bot_route: derived_primary_bot_route,
             direct_dm_canonical: false,
@@ -6061,6 +6098,14 @@ impl HubEngine {
         }
 
         let conv_id = format!("conv_{}", generate_uuid_v7(now));
+        // For a protected Bot, its own name (current, or as an old client still sees it) is not a
+        // custom title: the chat must follow later renames.
+        let clean_custom_title = clean_custom_title.filter(|t| {
+            let names = &inner.event_log.protected_bot_names;
+            let key = Self::bot_name_key(&bot);
+            !(names.is_protected(key)
+                && names.is_default_dm_title(key, &bot.display_name, &ctx.device_id, t))
+        });
         let title_customized = clean_custom_title.is_some();
         let final_title = clean_custom_title.unwrap_or_else(|| bot.display_name.clone());
         let participants = vec![
@@ -6192,7 +6237,7 @@ impl HubEngine {
             .trim()
             .to_string();
         assert_no_secrets(&dname, None)?;
-        let participant = HubParticipant {
+        let mut participant = HubParticipant {
             participant_id: pid.clone(),
             kind: participant_val
                 .get("kind")
@@ -6248,6 +6293,14 @@ impl HubEngine {
                     Self::authorize_bot_target_in_conversation_locked(
                         &inner, ctx, conv_ref, bot,
                     )?;
+                }
+                if let Some(name) = Self::protected_participant_name_locked(
+                    &inner,
+                    ctx,
+                    &participant.participant_id,
+                    participant.route.as_ref(),
+                ) {
+                    participant.display_name = name;
                 }
             } else {
                 let joining_acc = participant
@@ -10813,6 +10866,100 @@ impl HubEngine {
         })
     }
 
+    /// The owner's account, not the caller's, identifies a Bot.
+    fn bot_name_key(bot: &HubBotDirectoryItem) -> user_fields::BotKey<'_> {
+        user_fields::BotKey {
+            tenant_id: &bot.tenant_id,
+            account_id: &bot.route.account_id,
+            route_key: &bot.route_key,
+        }
+    }
+
+    /// The Bot, if its name is protected and the caller may see it.
+    fn find_protected_bot_locked<'a>(
+        inner: &'a HubInner,
+        ctx: &RequestContext,
+        route_key: &str,
+    ) -> Option<&'a HubBotDirectoryItem> {
+        inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == route_key)
+            .filter(|b| {
+                inner
+                    .event_log
+                    .protected_bot_names
+                    .is_protected(Self::bot_name_key(b))
+                    && (b.route.account_id == ctx.account_id
+                        || Self::authorize_bot_target_locked(inner, ctx, b).is_ok())
+            })
+    }
+
+    /// Name for a Bot participant. An old client sends the name it still sees, which must not
+    /// reach the other members of the conversation.
+    fn protected_participant_name_locked(
+        inner: &HubInner,
+        ctx: &RequestContext,
+        participant_id: &str,
+        route: Option<&BotRouteTuple>,
+    ) -> Option<String> {
+        let route_key = route.map_or_else(|| participant_id.to_string(), |r| r.route_key());
+        Self::find_protected_bot_locked(inner, ctx, &route_key).map(|b| b.display_name.clone())
+    }
+
+    /// Whether automatic name pushes for one of the caller's own Bots are ignored.
+    pub fn is_bot_name_protected(&self, ctx: &RequestContext, route_key: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap()
+            .event_log
+            .protected_bot_names
+            .is_protected(user_fields::BotKey {
+                tenant_id: &ctx.tenant_id,
+                account_id: &ctx.account_id,
+                route_key,
+            })
+    }
+
+    /// Shows an old client the name it pushed, so that it stops pushing. Only for directory reads
+    /// that go straight to a client: anything used inside the Hub needs the real names.
+    pub fn apply_directory_reader_names(
+        &self,
+        ctx: &RequestContext,
+        supports_user_fields: bool,
+        bots: &mut [HubBotDirectoryItem],
+    ) {
+        let reader = user_fields::DirectoryReader {
+            tenant_id: &ctx.tenant_id,
+            account_id: &ctx.account_id,
+            device_id: &ctx.device_id,
+            supports_user_fields,
+        };
+        let inner = self.inner.read().unwrap();
+        for bot in bots {
+            let name = inner
+                .event_log
+                .protected_bot_names
+                .name_for_reader(Self::bot_name_key(bot), &bot.display_name, reader)
+                .to_string();
+            if name == bot.display_name {
+                continue;
+            }
+            bot.disambiguation_label = Self::build_bot_disambiguation_label(
+                &bot.route.hub_id,
+                &bot.provider_id,
+                &bot.route.bot_id,
+                &name,
+                &bot.account_alias,
+                &bot.locality,
+                bot.execution_node_id.as_deref(),
+                bot.node_display_name.as_deref(),
+            );
+            bot.display_name = name;
+        }
+    }
+
     pub(crate) fn hydrate_bot_directory_item_locked(
         inner: &HubInner,
         tenant_id: &str,
@@ -11325,6 +11472,22 @@ impl HubEngine {
                 ));
             }
         }
+        // Registration is never a user edit, so it cannot rename a Bot whose name is protected.
+        let name_status = inner.event_log.protected_bot_names.receive_automatic_name(
+            user_fields::BotKey {
+                tenant_id: &ctx.tenant_id,
+                account_id: &ctx.account_id,
+                route_key: &route_key,
+            },
+            &ctx.device_id,
+            display_name,
+        );
+        let effective_name = match name_status {
+            user_fields::AutomaticName::Apply => dname.to_string(),
+            user_fields::AutomaticName::Ignore { .. } => {
+                prev_name.clone().unwrap_or_else(|| dname.to_string())
+            }
+        };
         let final_avatar = match parsed_avatar_patch {
             Some(av) => av,
             None => prev_avatar,
@@ -11395,7 +11558,7 @@ impl HubEngine {
             route,
             route_key: route_key.clone(),
             tenant_id: ctx.tenant_id.clone(),
-            display_name: dname.to_string(),
+            display_name: effective_name.clone(),
             avatar: final_avatar,
             role: final_role,
             group_id: final_group_id,
@@ -11422,7 +11585,7 @@ impl HubEngine {
                 &self.config.hub_id,
                 provider_id,
                 bid,
-                dname,
+                &effective_name,
                 &account_alias,
                 locality,
                 execution_node_id.map(str::trim).filter(|s| !s.is_empty()),
@@ -11523,6 +11686,10 @@ impl HubEngine {
         let prev_scope = next.visibility_scope.clone();
         let prev_accepts_delegation = next.accepts_delegation;
         let mut narrowed_to_owner_only = false;
+        // Only local Bots have a client that pushes names on its own.
+        let user_rename =
+            user_fields::is_user_edit(body) && next.locality == "desktop_local_node";
+        let mut ignored_name: Option<&str> = None;
 
         if let Some(dn) = body.get("displayName").and_then(|v| v.as_str()) {
             let clean = dn.trim();
@@ -11530,7 +11697,16 @@ impl HubEngine {
                 return Err(HubError::invalid_input("displayName must be 1-120 characters"));
             }
             assert_no_secrets(clean, None)?;
-            next.display_name = clean.to_string();
+            if !user_rename
+                && inner
+                    .event_log
+                    .protected_bot_names
+                    .is_protected(Self::bot_name_key(&next))
+            {
+                ignored_name = Some(dn);
+            } else {
+                next.display_name = clean.to_string();
+            }
         }
         if let Some(av) = body.get("avatar") {
             next.avatar = parse_and_validate_bot_avatar(av)?;
@@ -11689,6 +11865,61 @@ impl HubEngine {
             next.execution_node_id.as_deref(),
             ndn.as_deref(),
         );
+
+        // The request is valid from here on, so the protection record may change.
+        if let Some(raw_name) = ignored_name {
+            let record_changed = matches!(
+                inner.event_log.protected_bot_names.receive_automatic_name(
+                    Self::bot_name_key(&next),
+                    &ctx.device_id,
+                    raw_name,
+                ),
+                user_fields::AutomaticName::Ignore {
+                    record_changed: true
+                }
+            );
+            // Compare without the fields the Hub derives itself.
+            let mut current = inner.event_log.bots[pos].clone();
+            current.execution_capability = next.execution_capability.clone();
+            current.direct_dm_capability = next.direct_dm_capability.clone();
+            current.node_display_name = next.node_display_name.clone();
+            current.disambiguation_label = next.disambiguation_label.clone();
+            if json!(current) == json!(next) {
+                // A new version or a broadcast would make the old client sync and push again.
+                if record_changed {
+                    self.persist_event_log(&inner)?;
+                }
+                let out = Self::hydrate_bot_directory_item_locked(
+                    &inner,
+                    &ctx.tenant_id,
+                    &inner.event_log.bots[pos],
+                );
+                let version = out.config_version;
+                return Ok((out, version));
+            }
+        } else if user_rename && body.get("displayName").is_some_and(|v| v.is_string()) {
+            let host_device_id = next.execution_node_id.as_deref().and_then(|nid| {
+                inner
+                    .event_log
+                    .execution_nodes
+                    .iter()
+                    .find(|n| {
+                        n.tenant_id == ctx.tenant_id
+                            && n.node_id == nid
+                            && n.account_id == ctx.account_id
+                            && !n.device_id.is_empty()
+                    })
+                    .map(|n| n.device_id.clone())
+            });
+            inner.event_log.protected_bot_names.record_user_edit(
+                Self::bot_name_key(&next),
+                user_fields::UserNameEdit {
+                    editor_device_id: &ctx.device_id,
+                    host_device_id: host_device_id.as_deref(),
+                    previous_name: &prev_name,
+                },
+            );
+        }
 
         let delegation_disabled = prev_accepts_delegation && !next.accepts_delegation;
 
