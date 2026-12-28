@@ -65,8 +65,6 @@ import {
 } from '@/store/hubConnectionStore'
 import { useBotStore } from '@/store/botStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
-import { HubStore } from '../../../../main/hubPrototype/eventStore'
-import { StandaloneHubServer } from '../../../../main/hubPrototype/httpServer'
 
 vi.mock('@/components/ui/GrokBotMark', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/ui/GrokBotMark')>()),
@@ -1049,24 +1047,8 @@ describe('RHEA-677 Batch 1 · 8 P0 Web UX Regression Fixes', () => {
     expect(findByTestId(donePane, 'inline-collab-status')).toBeUndefined()
   })
 
-  it('Item 7: exposes TS Hub runtime/buildCommit/updatedAt, separates Web vs Hub versions in About/Server panels, and preserves drafts & reading positions across update reload', async () => {
-    // 1. TS Hub health payload exposes runtime: 'ts', buildCommit, updatedAt
-    const store = new HubStore({
-      hubId: 'hub-meta-test'
-    })
-    const server = new StandaloneHubServer({
-      store,
-      bootstrapToken: 'boot-meta-secret',
-      hubId: 'hub-meta-test',
-      buildCommit: 'ts77777',
-      updatedAt: '2026-12-27T02:10:00.000Z'
-    })
-    const payload = server.getHealthPayload('0.27.0')
-    expect(payload['runtime']).toBe('ts')
-    expect(payload['buildCommit']).toBe('ts77777')
-    expect(payload['updatedAt']).toBe('2026-12-27T02:10:00.000Z')
-
-    // 2. GeneralSettingsSection separately renders Web build & Hub Rust/TS engine
+  it('Item 7: separates Web vs Rust Hub versions in About/Server panels and preserves drafts & reading positions across update reload', async () => {
+    // 1. GeneralSettingsSection separately renders Web build & Rust Hub engine metadata (runtime/buildCommit/updatedAt)
     seedBatch1Workspace({ activeConv: 'dm', hubRuntime: 'rust' })
     const { container: settingsEl } = mount(
       createElement(GeneralSettingsSection, {

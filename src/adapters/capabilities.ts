@@ -51,7 +51,7 @@ export type CancellationMode = 'server-interrupt' | 'local-abort-only'
  * Whether this platform can autonomously invoke BotArk friend-network tools
  * (`botark.friends.discover` / `botark.friends.delegate_parallel` / etc.) during a turn:
  * - `'mcp_native'`: Platform natively acts as an MCP client (Codex / Dot Developer Mode MCP,
- *   Grok Custom MCP, Hermes `mcp_servers`) and can call `src/main/mcp/friendNetworkTools.ts`.
+ *   Grok Custom MCP, Hermes `mcp_servers`) and can call Rust Hub `/mcp/friends` (`rust/botark-hub/src/friend_mcp.rs`).
  * - `'native_function_calling'`: Stateless official API (Gemini / Qwen / Doubao) supporting
  *   host-managed native function/tool calling loops (`tool_calls` -> `tool_result` synthesis).
  * - `'unsupported'`: Upstream web/proprietary/CLI protocol does not expose an authorized

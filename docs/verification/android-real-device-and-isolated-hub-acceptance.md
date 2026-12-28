@@ -68,7 +68,7 @@ adb reverse --list
 adb shell am start -n com.qybaihe.botark/.MainActivity
 ```
 
-打开「同步 → 独立 Hub · 会话与连接」，添加隔离实例 `http://127.0.0.1:18741`（Hub ID `a`）与 `http://127.0.0.1:18742`（Hub ID `b`），测连确认 `runtime=rust`，使用上述合成账号登录（`POST /api/hub/v1/auth/login`）或使用 Bootstrap Token 调用 `POST /api/hub/v1/pairing/challenges` 签发一次性配对码后完成配对。HTTP 仅用于 Debug USB 回环，手机 `127.0.0.1` 通过 `adb reverse` 指向电脑。
+打开「同步 → 独立 Hub · 会话与连接」，添加隔离实例 `http://127.0.0.1:18741`（Hub ID `a`）与 `http://127.0.0.1:18742`（Hub ID `b`），测连确认 `runtime=rust`，使用上述合成账号登录（`POST /api/hub/v1/auth/login`），或以 `BOTARK_SEED_USERNAME` 登录后获取的管理员设备 Bearer Token 调用 `POST /api/hub/v1/pairing/challenges` 签发一次性配对码后完成配对。HTTP 仅用于 Debug USB 回环，手机 `127.0.0.1` 通过 `adb reverse` 指向电脑。
 
 |别名|Hub ID|地址|接入方式|
 |---|---|---|---|

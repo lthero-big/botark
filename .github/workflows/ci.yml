@@ -98,8 +98,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - name: Hub security negative contract tests
-        run: node --test tests/hub-security/access.test.mjs
+      - name: Hub security negative contract & RFC 6455 transport tests
+        run: node --test tests/hub-security/access.test.mjs tests/rust-hub-compat/lib/rfc6455Client.test.mjs
       - name: CI change classifier, macOS build guards, version alignment & Android APK unit tests
         run: node --test tests/ci/ci-classify-changes.test.mjs tests/ci/mac-build-guards.test.mjs tests/ci/verify-version-alignment.test.mjs tests/ci/verify-android-apk.test.mjs
       - name: Verify cross-platform version alignment
@@ -600,6 +600,7 @@ jobs:
           test -x "$BOTARK_RUST_HUB_BIN"
           result=0
           npm test -- desktopOAuthWire.test.ts -t 'real Rust botark-hub binary' --reporter=verbose || result=1
+          npm test -- desktopServerIntegration.test.ts -t 'real Rust botark-hub binary' --reporter=verbose || result=1
           cd android/BotArk
           bash gradlew :app:testDebugUnitTest --tests '*OAuthWireRegressionTest' --no-daemon || result=1
           report=app/build/test-results/testDebugUnitTest/TEST-com.qybaihe.botark.OAuthWireRegressionTest.xml
