@@ -1,3 +1,5 @@
+import { localRevision } from '@/lib/localQuote'
+import { QuoteDraft } from './unified/MessageSelectionToolbar'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { usePromptSlashMenu } from './PromptSlashMenu'
 import { WorkspaceTools } from '@/rooms/WorkspaceTools'
@@ -5,7 +7,7 @@ import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 
 import type { AttachmentMeta } from '@adapters/types'
 import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import { OUTBOX_MAX_ATTACHMENTS, OUTBOX_MAX_ATTACHMENT_APPROX_MB, checkOutboxAttachmentLimits } from '@shared/outbox'
-import { ArrowUp, CornerDownRight, FileText, Film, ListPlus, Loader2, LogIn, Music, Plus, PlugZap, Square, X } from 'lucide-react'
+import { ArrowUp, FileText, Film, ListPlus, Loader2, LogIn, Music, Plus, PlugZap, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { cn } from '@/lib/cn'
@@ -275,10 +277,16 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
     void draft.revalidate()
   }, [bot.platformId, draft])
   const [dragging, setDragging] = useState(false)
+  const composerBoxRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const replyTarget = useBotStore((s) => s.replyingTo[bot.id])
   const setReplyTarget = useBotStore((s) => s.setReplyTarget)
+  const source = useBotStore(s => replyTarget?.selection ? s.messages[bot.id]?.find(m => m.id === replyTarget.messageId) : undefined)
+  useEffect(() => {
+    if (replyTarget?.selection && (!source || source.accountId !== bot.activeAccountId ||
+        localRevision(source.text) !== replyTarget.selection.sourceVersion)) setReplyTarget(bot.id, null)
+  }, [replyTarget, source, bot.activeAccountId, bot.id, setReplyTarget])
 
   const resolvedAccountStatus = account
     ? resolveLocalAccountStatus({
@@ -398,11 +406,6 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (prompts.handleKey(event)) return
-    if (event.key === 'Escape' && replyTarget) {
-      event.preventDefault()
-      setReplyTarget(bot.id, null)
-      return
-    }
     // Respect IME composition (e.g. Chinese/Japanese input) before sending.
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
       if (canQueue) {
@@ -457,6 +460,7 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
         )}
 
         <div
+          ref={composerBoxRef}
           onDragOver={(event) => {
             if (event.dataTransfer.types.includes('Files')) {
               event.preventDefault()
@@ -474,23 +478,11 @@ export function Composer({ bot, account, typing = false, busy, onSend, onQueue, 
         >
           {prompts.menu}
           {replyTarget && (
-            <div className="mb-1.5 flex items-center justify-between gap-2 rounded-xl border border-line bg-sunken/50 px-2.5 py-1.5 text-[12px]">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <CornerDownRight className="size-3.5 shrink-0 text-accent-600" aria-hidden />
-                <span className="shrink-0 font-medium text-ink-secondary">
-                  {replyTarget.role === 'user' ? desktopCopy("引用自己", "Quote yourself") : desktopCopy("引用 {0}", "Quote {0}", [(bot.name)])}：
-                </span>
-                <span className="truncate text-ink">{replyTarget.quote}</span>
-              </div>
-              <button
-                type="button"
-                aria-label={desktopCopy("取消引用", "Cancel quote")}
-                onClick={() => setReplyTarget(bot.id, null)}
-                className="press-icon grid size-5 shrink-0 place-items-center rounded-md text-ink-muted hover:bg-active hover:text-ink"
-              >
-                <X className="size-3" />
-              </button>
-            </div>
+            <QuoteDraft
+              text={replyTarget.quote}
+              cancel={() => setReplyTarget(bot.id, null)}
+              scopeRef={composerBoxRef}
+            />
           )}
           {attachments.length > 0 && (
             <ul className="flex flex-wrap gap-1.5 px-1 pt-0.5 pb-1.5" aria-label={t('Attachments')}>
