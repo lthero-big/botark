@@ -220,6 +220,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let own = |tenant_id: &str, account_id: &str| {
@@ -293,6 +294,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let idx = Self::owned_bot_group_index_locked(&inner, ctx, group_id)?;
 
@@ -392,6 +394,7 @@ impl HubEngine {
     ) -> HubResult<BotGroupDeletion> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let idx = Self::owned_bot_group_index_locked(&inner, ctx, group_id)?;
         let moved_to_group_id = inner

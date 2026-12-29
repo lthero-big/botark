@@ -2915,6 +2915,7 @@ async fn handle_create_conversation(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
@@ -3322,6 +3323,7 @@ async fn handle_get_or_create_direct_conversation(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
@@ -4317,6 +4319,7 @@ async fn handle_list_bots(
     Query(q): Query<HashMap<String, String>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    state.hub.ensure_storage_consistent()?;
     let mut bots = state.hub.list_visible_bots_with_scope(
         &ctx,
         q.get("providerId").map(String::as_str),
@@ -4335,6 +4338,7 @@ async fn handle_bots_availability(
     headers: HeaderMap,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    state.hub.ensure_storage_consistent()?;
     let mut bots = state.hub.list_visible_bots_with_scope(
         &ctx,
         None,
@@ -4422,6 +4426,7 @@ async fn handle_patch_bot_metadata(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
@@ -4506,6 +4511,7 @@ async fn handle_list_bot_groups(
     headers: HeaderMap,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    state.hub.ensure_storage_consistent()?;
     let groups = state.hub.list_bot_groups(&ctx);
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "groups": groups })))
 }
@@ -4516,6 +4522,7 @@ async fn handle_create_bot_group(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
@@ -4557,6 +4564,7 @@ async fn handle_patch_bot_group(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
@@ -4596,6 +4604,7 @@ async fn handle_reorder_bot_groups(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
@@ -4633,6 +4642,7 @@ async fn handle_delete_bot_group(
     Path(group_id): Path<String>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
@@ -5019,6 +5029,7 @@ async fn handle_list_connectors(
     Query(q): Query<HashMap<String, String>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    state.hub.ensure_storage_consistent()?;
     let include_revoked = q.get("includeRevoked").map(String::as_str) == Some("true");
     let connectors = state.hub.list_connectors(&ctx, include_revoked);
     Ok(json_ok(
@@ -5033,6 +5044,7 @@ async fn handle_enroll_connector(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -5069,6 +5081,7 @@ async fn handle_connector_or_provider_models(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -5242,6 +5255,7 @@ async fn handle_update_connector_config(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -5301,6 +5315,7 @@ async fn handle_test_connector(
     Path(connector_id): Path<String>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -5377,6 +5392,7 @@ async fn handle_connector_run(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -6885,6 +6901,7 @@ async fn handle_friends_relationships_patch(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -6929,6 +6946,7 @@ async fn handle_friends_autonomous_dm(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -7126,6 +7144,7 @@ async fn handle_create_delegation(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -7161,6 +7180,7 @@ async fn handle_decide_approval(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -7238,6 +7258,7 @@ async fn handle_friends_delegate_parallel(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -7277,6 +7298,7 @@ async fn handle_friends_retry_task(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -7309,6 +7331,7 @@ async fn handle_friends_cancel_task(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),
@@ -7334,6 +7357,7 @@ async fn handle_friends_cancel_batch(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("conn:{}", ctx.device_id),

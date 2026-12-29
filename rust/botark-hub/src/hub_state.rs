@@ -609,12 +609,19 @@ pub struct CookieAuthError {
     pub clear_cookie_header: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PendingStorageCompensation {
+    pub vault_rollback_pending: bool,
+    pub security_state_rollback_pending: bool,
+}
+
 pub struct HubInner {
     pub event_log: EventLogSnapshot,
     pub content_slots: ContentSlotsSnapshot,
     pub security_state: SecurityStateSnapshot,
     pub users_state: UserAuthStateSnapshot,
     pub vault: ConnectorVaultState,
+    pub pending_compensation: PendingStorageCompensation,
     pub replay_guard: ReplayGuard,
     pub auth_replay_guard: ReplayGuard,
     pub bootstrap_limiter: RateLimiter,
@@ -733,12 +740,68 @@ impl HubEngine {
         let mut users_state = storage.load_users_state()?.unwrap_or_default();
         upgrade_users(&mut users_state, storage.as_ref())?;
         let vault_snap = storage.load_connectors_vault()?;
-        let vault = ConnectorVaultState::new(
+        let mut vault = ConnectorVaultState::new(
             config.hub_id.clone(),
             &config.master_key_base64url,
             config.allow_loopback_connectors,
             vault_snap,
         )?;
+        // Fail-closed startup reconciliation (RHEA-791 P1-2):
+        // 1. If a prior directory/vault double-write failed both `save_event_log` and
+        //    compensating `save_connectors_vault`, the connector record's `config_version` is
+        //    strictly ahead of its authoritative committed `dir_bot.config_version` in
+        //    `event_log.bots` (independent of global `event_log.config_seq`).
+        //    Restore synced metadata from `event_log.bots` and persist before serving.
+        let mut vault_reconciled = false;
+        for rec in vault.records.values_mut() {
+            if rec.revoked {
+                continue;
+            }
+            if let Some(dir_bot) = event_log.bots.iter().find(|b| {
+                b.tenant_id == rec.tenant_id
+                    && b.route.hub_id == rec.hub_id
+                    && b.route.provider_id == rec.provider_id
+                    && b.route.account_id == rec.account_id
+                    && b.route.bot_id == rec.bot_id
+            }) {
+                if rec.config_version > dir_bot.config_version {
+                    rec.alias = dir_bot.display_name.clone();
+                    rec.config.avatar = dir_bot.avatar.clone();
+                    rec.config.role = dir_bot.role.clone();
+                    rec.config.group_id = dir_bot.group_id.clone();
+                    rec.config_version = dir_bot.config_version;
+                    vault_reconciled = true;
+                }
+            }
+        }
+        if vault_reconciled {
+            storage.save_connectors_vault(&vault.to_snapshot())?;
+        }
+        // 2. If a prior `create_conversation` wrote `security_state` idempotency and failed both
+        //    `save_event_log` and compensating `save_security_state`, prune dangling uncommitted
+        //    `createConversation:*` entries whose conversation & event never reached `event_log`.
+        let before_idem_len = security_state.idempotency.len();
+        security_state.idempotency.retain(|entry| {
+            if !entry.key.starts_with("createConversation:") {
+                return true;
+            }
+            let Some(conv_id) = entry.response.get("conversationId").and_then(|v| v.as_str()) else {
+                return true;
+            };
+            let tenant_id = entry
+                .response
+                .get("tenantId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            event_log
+                .conversations
+                .iter()
+                .any(|c| c.tenant_id == tenant_id && c.conversation_id == conv_id)
+                || event_log.events.iter().any(|ev| ev.event_id == entry.event_id)
+        });
+        if security_state.idempotency.len() != before_idem_len {
+            storage.save_security_state(&security_state)?;
+        }
 
         let replay_guard = ReplayGuard::new(
             DEFAULT_HTTP_REPLAY_SKEW_MS,
@@ -796,6 +859,7 @@ impl HubEngine {
                 security_state,
                 users_state,
                 vault,
+                pending_compensation: PendingStorageCompensation::default(),
                 replay_guard,
                 auth_replay_guard,
                 bootstrap_limiter: RateLimiter::new(5, 60000),
@@ -836,6 +900,43 @@ impl HubEngine {
 
     fn persist_vault(&self, inner: &HubInner) -> HubResult<()> {
         self.storage.save_connectors_vault(&inner.vault.to_snapshot())
+    }
+
+    pub(crate) fn reconcile_pending_compensation_locked(&self, inner: &mut HubInner) -> HubResult<()> {
+        if inner.pending_compensation.vault_rollback_pending {
+            self.persist_vault(inner).map_err(|e| {
+                HubError::internal(format!(
+                    "Vault compensation recovery still pending (fail-closed): {}",
+                    e.message
+                ))
+            })?;
+            inner.pending_compensation.vault_rollback_pending = false;
+        }
+        if inner.pending_compensation.security_state_rollback_pending {
+            self.persist_security_state(inner).map_err(|e| {
+                HubError::internal(format!(
+                    "Security state compensation recovery still pending (fail-closed): {}",
+                    e.message
+                ))
+            })?;
+            inner.pending_compensation.security_state_rollback_pending = false;
+        }
+        Ok(())
+    }
+
+    /// Fail-closed barrier before serving reads when an earlier compensating storage rollback
+    /// failed: retries reconciliation and refuses to expose split-brain state until disk catches up.
+    pub fn ensure_storage_consistent(&self) -> HubResult<()> {
+        {
+            let inner = self.inner.read().unwrap();
+            if !inner.pending_compensation.vault_rollback_pending
+                && !inner.pending_compensation.security_state_rollback_pending
+            {
+                return Ok(());
+            }
+        }
+        let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)
     }
 
     // -----------------------------------------------------------------------
@@ -4847,7 +4948,7 @@ impl HubEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_and_broadcast_config_event_locked(
+    fn record_config_event_locked(
         &self,
         inner: &mut HubInner,
         tenant_id: &str,
@@ -4862,7 +4963,7 @@ impl HubEngine {
         occurred_at_ms: i64,
         mut payload: serde_json::Map<String, Value>,
         mut collaborator_payload: Option<serde_json::Map<String, Value>>,
-    ) -> u64 {
+    ) -> (u64, ConfigSyncEventRecord) {
         inner.event_log.config_seq += 1;
         let seq = inner.event_log.config_seq;
 
@@ -4946,6 +5047,11 @@ impl HubEngine {
             }
         }
 
+        (seq, record)
+    }
+
+    fn broadcast_config_event_locked(&self, inner: &HubInner, record: &ConfigSyncEventRecord) {
+        let seq = record.config_seq;
         let conv_label = record
             .conversation_id
             .as_deref()
@@ -4960,7 +5066,7 @@ impl HubEngine {
             }
             let Some(visible_payload) = Self::is_config_event_visible_for_session(
                 inner,
-                &record,
+                record,
                 &sess.tenant_id,
                 &sess.account_id,
                 &sess.owner_id,
@@ -4988,7 +5094,41 @@ impl HubEngine {
             .to_string();
             let _ = sess.tx.send(WsOutgoingSignal::Text(frame));
         }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_and_broadcast_config_event_locked(
+        &self,
+        inner: &mut HubInner,
+        tenant_id: &str,
+        owner_account_id: &str,
+        audience_scope: &str,
+        conversation_id: Option<&str>,
+        domain: &str,
+        event_type: &str,
+        entity_key: &str,
+        actor_id: &str,
+        source_device_id: &str,
+        occurred_at_ms: i64,
+        payload: serde_json::Map<String, Value>,
+        collaborator_payload: Option<serde_json::Map<String, Value>>,
+    ) -> u64 {
+        let (seq, record) = self.record_config_event_locked(
+            inner,
+            tenant_id,
+            owner_account_id,
+            audience_scope,
+            conversation_id,
+            domain,
+            event_type,
+            entity_key,
+            actor_id,
+            source_device_id,
+            occurred_at_ms,
+            payload,
+            collaborator_payload,
+        );
+        self.broadcast_config_event_locked(inner, &record);
         seq
     }
 
@@ -5070,22 +5210,28 @@ impl HubEngine {
             "event"
         };
 
-        let conv_is_inbox = inner
+        let conv_meta = inner
             .event_log
             .conversations
             .iter()
             .find(|c| c.tenant_id == event.tenant_id && c.conversation_id == event.conversation_id)
-            .map(|c| resolve_conversation_surface(&c.kind, c.surface.as_deref()) == "inbox")
-            .unwrap_or(false);
-        let allow_inbox_fanout = conv_is_inbox
-            && matches!(
-                event.event_type.as_str(),
-                "conversation.created"
-                    | "message.created"
-                    | "message.edited"
-                    | "message.deleted"
-                    | "group_relay.job_updated"
-            );
+            .map(|c| {
+                (
+                    c.kind.as_str(),
+                    resolve_conversation_surface(&c.kind, c.surface.as_deref()) == "inbox",
+                )
+            });
+        let allow_inbox_fanout = match conv_meta {
+            Some((conv_kind, true)) => match event.event_type.as_str() {
+                "conversation.created" => matches!(conv_kind, "dm" | "group"),
+                "message.created"
+                | "message.edited"
+                | "message.deleted"
+                | "group_relay.job_updated" => true,
+                _ => false,
+            },
+            _ => false,
+        };
 
         for sess in inner.ws_sessions.values() {
             if Self::ensure_device_active_locked(inner, &sess.tenant_id, &sess.device_id, true)
@@ -5730,6 +5876,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         if let Some(cached) = Self::lookup_idempotency(&inner, ledger_key.as_deref(), &payload_hash, now)? {
             if let Ok(conv) = serde_json::from_value::<HubConversation>(cached) {
                 return Ok((conv, true));
@@ -5853,15 +6000,21 @@ impl HubEngine {
             None
         };
 
-        // Fail-closed: NEVER allow an `owner_only` bot inside a conversation with other accounts
+        // Fail-closed: validate every participant's kind against authoritative server identities,
+        // apply the same `authorize_bot_target_locked` gate as `add_participant`, and reject any
+        // unproven or cross-account member alongside an `owner_only` bot.
+        for p in &participants {
+            Self::validate_participant_kind_and_identity_locked(&inner, &ctx.tenant_id, p)?;
+        }
         let has_multi_account_participants = participants.iter().any(|p| {
             p.left_at_ms.is_none()
-                && (p.account_id
-                    .as_deref()
-                    .is_some_and(|a| !a.is_empty() && a != ctx.account_id)
-                    || p.route
-                        .as_ref()
-                        .is_some_and(|r| r.account_id != ctx.account_id))
+                && !Self::participant_proven_same_account_locked(
+                    &inner,
+                    &ctx.tenant_id,
+                    &ctx.account_id,
+                    p,
+                    Some(ctx.actor_id.as_str()),
+                )
         });
         for p in &participants {
             if p.kind == "bot" && p.left_at_ms.is_none() {
@@ -5876,6 +6029,7 @@ impl HubEngine {
                     .iter()
                     .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == rk)
                 {
+                    Self::authorize_bot_target_locked(&inner, ctx, bot)?;
                     if bot.visibility_scope.as_deref() == Some("owner_only")
                         && (bot.route.account_id != ctx.account_id
                             || has_multi_account_participants)
@@ -5945,6 +6099,8 @@ impl HubEngine {
             ev_payload.insert("allowRelayReturn".into(), json!(a));
         }
 
+        let rollback_event_log = inner.event_log.clone();
+        let rollback_idempotency = inner.security_state.idempotency.clone();
         let ev = Self::append_event_locked(
             &mut inner,
             &ctx.tenant_id,
@@ -5967,16 +6123,37 @@ impl HubEngine {
             .entry(key)
             .or_default();
 
+        let has_idempotency = ledger_key.is_some();
         Self::record_idempotency(
             &mut inner,
             ledger_key,
             payload_hash,
-            ev.event_id,
+            ev.event_id.clone(),
             serde_json::to_value(&conv).unwrap_or(Value::Null),
             now,
         );
-        self.persist_event_log(&inner)?;
-        self.persist_security_state(&mut inner)?;
+        if has_idempotency {
+            if let Err(e) = self.persist_security_state(&mut inner) {
+                inner.event_log = rollback_event_log;
+                inner.security_state.idempotency = rollback_idempotency;
+                return Err(e);
+            }
+        }
+        if let Err(e) = self.persist_event_log(&inner) {
+            inner.event_log = rollback_event_log;
+            inner.security_state.idempotency = rollback_idempotency;
+            if has_idempotency {
+                if let Err(comp_err) = self.persist_security_state(&mut inner) {
+                    inner.pending_compensation.security_state_rollback_pending = true;
+                    return Err(HubError::internal(format!(
+                        "Event log persist failed ({}) and compensating security state rollback failed ({}); locked fail-closed until storage recovery completes",
+                        e.message, comp_err.message
+                    )));
+                }
+            }
+            return Err(e);
+        }
+        self.broadcast_event_locked(&inner, &ev);
         Ok((conv, false))
     }
 
@@ -6034,6 +6211,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let bot = inner
@@ -6083,7 +6261,10 @@ impl HubEngine {
             }
             let existing = inner.event_log.conversations[idx].clone();
             if upgraded {
-                self.persist_event_log(&inner)?;
+                if let Err(e) = self.persist_event_log(&inner) {
+                    inner.event_log.conversations[idx].direct_dm_canonical = false;
+                    return Err(e);
+                }
             }
             let ck = format!(
                 "{}::{}::{}",
@@ -6176,6 +6357,7 @@ impl HubEngine {
         ev_payload.insert("primaryBotRoute".into(), json!(bot.route));
         ev_payload.insert("targetRouteKey".into(), json!(resolved_route_key));
 
+        let rollback_event_log = inner.event_log.clone();
         let ev = Self::append_event_locked(
             &mut inner,
             &ctx.tenant_id,
@@ -6197,8 +6379,11 @@ impl HubEngine {
             .messages_by_conversation
             .entry(key)
             .or_default();
+        if let Err(e) = self.persist_event_log(&inner) {
+            inner.event_log = rollback_event_log;
+            return Err(e);
+        }
         self.broadcast_event_locked(&inner, &ev);
-        self.persist_event_log(&inner)?;
         Ok((conv, true, None, direct_dm_cap))
     }
 
@@ -6210,6 +6395,7 @@ impl HubEngine {
     ) -> HubResult<HubParticipant> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         let (_, caller) = Self::require_active_participant(
             &inner,
             &ctx.tenant_id,
@@ -6270,7 +6456,9 @@ impl HubEngine {
             left_at_ms: None,
         };
 
-        // Fail-closed: prevent combining `owner_only` bots with other accounts in a shared conversation
+        // Fail-closed: validate participant kind against server identities and prevent combining
+        // `owner_only` bots with any cross-account or unproven participant in either order.
+        Self::validate_participant_kind_and_identity_locked(&inner, &ctx.tenant_id, &participant)?;
         {
             let conv_ref = inner
                 .event_log
@@ -6302,33 +6490,36 @@ impl HubEngine {
                 ) {
                     participant.display_name = name;
                 }
-            } else {
-                let joining_acc = participant
-                    .account_id
-                    .as_deref()
-                    .unwrap_or(&conv_ref.account_id);
-                for existing_p in &conv_ref.participants {
-                    if existing_p.kind == "bot" && existing_p.left_at_ms.is_none() {
-                        let rk = existing_p
-                            .route
-                            .as_ref()
-                            .map(|r| r.route_key())
-                            .unwrap_or_else(|| existing_p.participant_id.clone());
-                        if let Some(bot) = inner
-                            .event_log
-                            .bots
-                            .iter()
-                            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == rk)
+            }
+            for existing_p in &conv_ref.participants {
+                if existing_p.kind == "bot" && existing_p.left_at_ms.is_none() {
+                    let rk = existing_p
+                        .route
+                        .as_ref()
+                        .map(|r| r.route_key())
+                        .unwrap_or_else(|| existing_p.participant_id.clone());
+                    if let Some(bot) = inner
+                        .event_log
+                        .bots
+                        .iter()
+                        .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == rk)
+                    {
+                        let creator_hint = (conv_ref.account_id == bot.route.account_id)
+                            .then_some(conv_ref.created_by.as_str());
+                        if bot.visibility_scope.as_deref() == Some("owner_only")
+                            && !Self::participant_proven_same_account_locked(
+                                &inner,
+                                &ctx.tenant_id,
+                                &bot.route.account_id,
+                                &participant,
+                                creator_hint,
+                            )
                         {
-                            if bot.visibility_scope.as_deref() == Some("owner_only")
-                                && bot.route.account_id != joining_acc
-                            {
-                                return Err(HubError::new(
-                                    "ISOLATED_ACCOUNT_DENIED",
-                                    "Cannot add another account to a conversation containing an owner_only local bot",
-                                    StatusCode::FORBIDDEN,
-                                ));
-                            }
+                            return Err(HubError::new(
+                                "ISOLATED_ACCOUNT_DENIED",
+                                "Cannot add another account or unproven member to a conversation containing an owner_only local bot",
+                                StatusCode::FORBIDDEN,
+                            ));
                         }
                     }
                 }
@@ -6405,6 +6596,7 @@ impl HubEngine {
     ) -> HubResult<HubParticipant> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         let (_, caller) = Self::require_active_participant(
             &inner,
             &ctx.tenant_id,
@@ -8012,6 +8204,7 @@ impl HubEngine {
     ) -> HubResult<HubConversation> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let (_, caller) = Self::require_active_participant(
             &inner,
@@ -8156,6 +8349,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let (
@@ -8417,6 +8611,7 @@ impl HubEngine {
     ) -> HubResult<u64> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let (conv_kind, conv_owner_account, caller_role, caller_muted) = {
             let (conv, caller) = Self::require_active_participant(
@@ -8549,6 +8744,7 @@ impl HubEngine {
             "inbox"
         };
 
+        self.ensure_storage_consistent()?;
         let inner = self.inner.read().unwrap();
         let mut previews = Vec::new();
         for conv in &inner.event_log.conversations {
@@ -8620,6 +8816,7 @@ impl HubEngine {
         ctx: &RequestContext,
         conversation_id: &str,
     ) -> HubResult<ConversationSnapshot> {
+        self.ensure_storage_consistent()?;
         let inner = self.inner.read().unwrap();
         let (conv, _) = Self::require_active_participant(
             &inner,
@@ -10238,6 +10435,7 @@ impl HubEngine {
         let now = now_ms();
         let next_rev = format!("rev_{}", generate_uuid_v7(now));
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
 
         let prev = Self::find_account_policy(&inner, tenant_id, target).cloned();
         let mut former_collaborators: Vec<String> = inner
@@ -11027,7 +11225,135 @@ impl HubEngine {
         item
     }
 
+    fn resolve_server_human_account_locked<'a>(
+        inner: &'a HubInner,
+        tenant_id: &str,
+        participant_id: &str,
+    ) -> Option<&'a str> {
+        if let Some(u) = inner
+            .users_state
+            .users
+            .iter()
+            .find(|u| u.tenant_id == tenant_id && u.user_id == participant_id)
+        {
+            return Some(u.account_id.as_str());
+        }
+        if let Some(d) = inner
+            .security_state
+            .devices
+            .iter()
+            .find(|d| d.tenant_id == tenant_id && d.owner_id == participant_id)
+        {
+            return Some(d.account_id.as_str());
+        }
+        None
+    }
+
+    fn validate_participant_kind_and_identity_locked(
+        inner: &HubInner,
+        tenant_id: &str,
+        participant: &HubParticipant,
+    ) -> HubResult<()> {
+        if !matches!(participant.kind.as_str(), "human" | "bot") {
+            return Err(HubError::invalid_input(
+                "Participant kind must be \"human\" or \"bot\"",
+            ));
+        }
+        let known_human =
+            Self::resolve_server_human_account_locked(inner, tenant_id, &participant.participant_id);
+        let bot_by_pid = inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.tenant_id == tenant_id && b.route_key == participant.participant_id);
+        let bot_by_route = participant.route.as_ref().and_then(|r| {
+            let rk = r.route_key();
+            inner
+                .event_log
+                .bots
+                .iter()
+                .find(|b| b.tenant_id == tenant_id && b.route_key == rk)
+        });
+        if participant.kind == "bot" {
+            if known_human.is_some() {
+                return Err(HubError::invalid_input(
+                    "Participant kind \"bot\" conflicts with server user identity",
+                ));
+            }
+            if let (Some(pid_bot), Some(route)) = (bot_by_pid, participant.route.as_ref()) {
+                if route.route_key() != pid_bot.route_key {
+                    return Err(HubError::invalid_input(
+                        "Participant route conflicts with registered bot participantId",
+                    ));
+                }
+            }
+        }
+        if participant.kind == "human" && (bot_by_pid.is_some() || bot_by_route.is_some()) {
+            return Err(HubError::invalid_input(
+                "Participant kind \"human\" conflicts with server bot identity",
+            ));
+        }
+        Ok(())
+    }
+
+    fn participant_proven_same_account_locked(
+        inner: &HubInner,
+        tenant_id: &str,
+        owner_account_id: &str,
+        participant: &HubParticipant,
+        creator_actor_id: Option<&str>,
+    ) -> bool {
+        if participant
+            .account_id
+            .as_deref()
+            .is_some_and(|a| !a.is_empty() && a != owner_account_id)
+        {
+            return false;
+        }
+        if participant
+            .route
+            .as_ref()
+            .is_some_and(|r| r.account_id != owner_account_id)
+        {
+            return false;
+        }
+        if let Some(human_acct) =
+            Self::resolve_server_human_account_locked(inner, tenant_id, &participant.participant_id)
+        {
+            return human_acct == owner_account_id;
+        }
+        let bot_by_pid = inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.tenant_id == tenant_id && b.route_key == participant.participant_id);
+        let bot_by_route = participant.route.as_ref().and_then(|r| {
+            let rk = r.route_key();
+            inner
+                .event_log
+                .bots
+                .iter()
+                .find(|b| b.tenant_id == tenant_id && b.route_key == rk)
+        });
+        if bot_by_pid.is_some() || bot_by_route.is_some() {
+            if let Some(b) = bot_by_pid {
+                if b.route.account_id != owner_account_id {
+                    return false;
+                }
+            }
+            if let Some(b) = bot_by_route {
+                if b.route.account_id != owner_account_id {
+                    return false;
+                }
+            }
+            return true;
+        }
+        participant.kind == "human"
+            && creator_actor_id == Some(participant.participant_id.as_str())
+    }
+
     pub(crate) fn conversation_has_other_account_participants_locked(
+        inner: &HubInner,
         conv: &HubConversation,
         owner_account_id: &str,
     ) -> bool {
@@ -11036,13 +11362,13 @@ impl HubEngine {
         }
         conv.participants.iter().any(|p| {
             p.left_at_ms.is_none()
-                && (p
-                    .account_id
-                    .as_deref()
-                    .is_some_and(|a| !a.is_empty() && a != owner_account_id)
-                    || p.route
-                        .as_ref()
-                        .is_some_and(|r| r.account_id != owner_account_id))
+                && !Self::participant_proven_same_account_locked(
+                    inner,
+                    &conv.tenant_id,
+                    owner_account_id,
+                    p,
+                    Some(conv.created_by.as_str()),
+                )
         })
     }
 
@@ -11055,6 +11381,7 @@ impl HubEngine {
         Self::authorize_bot_target_locked(inner, ctx, bot)?;
         if bot.visibility_scope.as_deref() == Some("owner_only")
             && Self::conversation_has_other_account_participants_locked(
+                inner,
                 conv,
                 &bot.route.account_id,
             )
@@ -11342,6 +11669,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
 
         // Fail-closed ownership check when binding to an existing executionNodeId
         if let Some(ref nid) = clean_node_id {
@@ -11670,6 +11998,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let pos = inner
@@ -11884,7 +12213,9 @@ impl HubEngine {
             ndn.as_deref(),
         );
 
-        // The request is valid from here on, so the records of ignored values may change.
+        // The request is valid from here on; snapshot `event_log` before any in-memory mutation
+        // so persistence failures roll back cleanly with zero partial memory/WS visibility.
+        let rollback_event_log = inner.event_log.clone();
         let group_requested = requested_group.is_some();
         let mut record_changed = false;
         if let Some(requested) = requested_group.filter(|_| !client_syncs_groups) {
@@ -11917,7 +12248,10 @@ impl HubEngine {
             if json!(current) == json!(next) {
                 // A new version or a broadcast would make the old client sync and push again.
                 if record_changed {
-                    self.persist_event_log(&inner)?;
+                    if let Err(e) = self.persist_event_log(&inner) {
+                        inner.event_log = rollback_event_log;
+                        return Err(e);
+                    }
                 }
                 let out = Self::hydrate_bot_directory_item_locked(
                     &inner,
@@ -11953,6 +12287,8 @@ impl HubEngine {
         }
 
         let delegation_disabled = prev_accepts_delegation && !next.accepts_delegation;
+        let mut staged_hub_events: Vec<HubEvent> = Vec::new();
+        let mut staged_config_events: Vec<ConfigSyncEventRecord> = Vec::new();
 
         inner.event_log.bots[pos] = next.clone();
         if delegation_disabled {
@@ -11985,9 +12321,7 @@ impl HubEngine {
                         && job.job_purpose != RelayJobPurpose::DirectDm
                 },
             );
-            for ev in &revoked_relay_evs {
-                self.broadcast_event_locked(&inner, ev);
-            }
+            staged_hub_events.extend(revoked_relay_evs);
             if !pruned_nodes.is_empty() {
                 let is_owner_only = next.visibility_scope.as_deref() == Some("owner_only");
                 let owner_is_isolated =
@@ -12044,7 +12378,7 @@ impl HubEngine {
                         cnp.insert("catalogBotKeys".into(), json!(shared_catalog));
                         Some(cnp)
                     };
-                    self.record_and_broadcast_config_event_locked(
+                    let (_, node_cfg_rec) = self.record_config_event_locked(
                         &mut inner,
                         &ctx.tenant_id,
                         &ctx.account_id,
@@ -12059,6 +12393,7 @@ impl HubEngine {
                         np,
                         cnp_opt,
                     );
+                    staged_config_events.push(node_cfg_rec);
                 }
             }
         }
@@ -12082,16 +12417,14 @@ impl HubEngine {
                         && job.source_account_id != job.target_route.account_id
                 },
             );
-            for ev in &revoked_relay_evs {
-                self.broadcast_event_locked(&inner, ev);
-            }
+            staged_hub_events.extend(revoked_relay_evs);
             let mut rev_payload = serde_json::Map::new();
             rev_payload.insert("route".into(), json!(next.route));
             rev_payload.insert("routeKey".into(), json!(next.route_key));
             rev_payload.insert("revoked".into(), json!(true));
             rev_payload.insert("reason".into(), json!("bot_scope_owner_only"));
             let collab_rev = rev_payload.clone();
-            self.record_and_broadcast_config_event_locked(
+            let (_, rev_cfg_rec) = self.record_config_event_locked(
                 &mut inner,
                 &ctx.tenant_id,
                 &ctx.account_id,
@@ -12106,25 +12439,102 @@ impl HubEngine {
                 rev_payload,
                 Some(collab_rev),
             );
+            staged_config_events.push(rev_cfg_rec);
         }
+        // Stage shared non-secret metadata sync to any active backing cloud connector record so
+        // `/directory/bots` and `/connectors` remain a single source of truth (RHEA-791).
+        // Snapshot the pre-change record for atomic compensating rollback if either persist fails.
+        let prev_connector: Option<(String, StoredConnectorRecord)> = inner
+            .vault
+            .records
+            .values()
+            .find(|r| {
+                !r.revoked
+                    && r.tenant_id == ctx.tenant_id
+                    && r.owner_id == ctx.actor_id
+                    && r.hub_id == next.route.hub_id
+                    && r.provider_id == next.route.provider_id
+                    && r.account_id == next.route.account_id
+                    && r.bot_id == next.route.bot_id
+            })
+            .map(|r| (r.connector_id.clone(), r.clone()));
+        let synced_connector_id: Option<String> =
+            prev_connector.as_ref().map(|(cid, _)| cid.clone());
+        let synced_connector_view: Option<CloudConnectorPublicView> = synced_connector_id
+            .as_deref()
+            .and_then(|cid| inner.vault.records.get_mut(cid))
+            .map(|rec| {
+                if rec.alias != next.display_name {
+                    rec.alias = next.display_name.clone();
+                }
+                if body.get("avatar").is_some() {
+                    rec.config.avatar = next.avatar.clone();
+                }
+                if body.get("role").is_some() {
+                    rec.config.role = next.role.clone();
+                }
+                if group_requested {
+                    rec.config.group_id = next.group_id.clone();
+                }
+                rec.updated_at_ms = now;
+                ConnectorVaultState::to_public_view(rec)
+            });
+
         let hydrated_next =
             Self::hydrate_bot_directory_item_locked(&inner, &ctx.tenant_id, &next);
-        let cfg_seq = self.project_bot_update_and_broadcast_locked(
+        let (cfg_seq, projected_cfg_events) = self.project_bot_update_staged_locked(
             &mut inner,
             ctx,
             &hydrated_next,
             Some(&prev_name),
-            None,
+            synced_connector_view.as_ref(),
             false,
             now,
         );
+        staged_config_events.extend(projected_cfg_events);
         inner.event_log.bots[pos].config_version = cfg_seq;
+        if let Some(ref cid) = synced_connector_id {
+            if let Some(rec) = inner.vault.records.get_mut(cid) {
+                rec.config_version = cfg_seq;
+            }
+            if let Err(e) = self.persist_vault(&inner) {
+                inner.event_log = rollback_event_log;
+                if let Some((prev_cid, prev_rec)) = prev_connector {
+                    inner.vault.records.insert(prev_cid, prev_rec);
+                }
+                return Err(e);
+            }
+            if let Err(e) = self.persist_event_log(&inner) {
+                inner.event_log = rollback_event_log;
+                if let Some((prev_cid, prev_rec)) = prev_connector {
+                    inner.vault.records.insert(prev_cid, prev_rec);
+                }
+                if let Err(comp_err) = self.persist_vault(&inner) {
+                    inner.pending_compensation.vault_rollback_pending = true;
+                    return Err(HubError::internal(format!(
+                        "Event log persist failed ({}) and compensating vault rollback failed ({}); locked fail-closed until storage recovery completes",
+                        e.message, comp_err.message
+                    )));
+                }
+                return Err(e);
+            }
+        } else if let Err(e) = self.persist_event_log(&inner) {
+            inner.event_log = rollback_event_log;
+            return Err(e);
+        }
+
+        // Broadcast ONLY after all durable persistence has succeeded.
+        for ev in &staged_hub_events {
+            self.broadcast_event_locked(&inner, ev);
+        }
+        for cfg_rec in &staged_config_events {
+            self.broadcast_config_event_locked(&inner, cfg_rec);
+        }
         let out = Self::hydrate_bot_directory_item_locked(
             &inner,
             &ctx.tenant_id,
             &inner.event_log.bots[pos],
         );
-        self.persist_event_log(&inner)?;
         drop(inner);
 
         if delegation_disabled {
@@ -12210,6 +12620,7 @@ impl HubEngine {
             cfg_seq,
         ) = {
             let mut inner = self.inner.write().unwrap();
+            self.reconcile_pending_compensation_locked(&mut inner)?;
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
             let pos = inner
@@ -12558,6 +12969,7 @@ impl HubEngine {
         let pair_key = Self::friend_pair_storage_key(&ctx.tenant_id, &caller_key, &target_key);
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         if isolated {
             if !inner
@@ -12668,6 +13080,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         // Atomic pre-validation of existence & account ownership
@@ -13108,6 +13521,7 @@ impl HubEngine {
         let now = now_ms();
         let (rec, removed_keys) = {
             let mut inner = self.inner.write().unwrap();
+            self.reconcile_pending_compensation_locked(&mut inner)?;
 
             // Server-authoritative per-bot opt-out gate (`RHEA-789` Round 1 P0):
             // Any registered bot in this tenant with `!enabled || !accepts_delegation` is stripped
@@ -15043,7 +15457,7 @@ impl HubEngine {
     /// into matching conversations (preserving `titleCustomized == true` and immutable message history)
     /// and emits allowlisted, zero-secret `bot.updated` + `conversation.updated` events.
     #[allow(clippy::too_many_arguments)]
-    fn project_bot_update_and_broadcast_locked(
+    fn project_bot_update_staged_locked(
         &self,
         inner: &mut HubInner,
         ctx: &RequestContext,
@@ -15052,7 +15466,8 @@ impl HubEngine {
         connector_view: Option<&CloudConnectorPublicView>,
         credential_rotated: bool,
         now: i64,
-    ) -> u64 {
+    ) -> (u64, Vec<ConfigSyncEventRecord>) {
+        let mut staged: Vec<ConfigSyncEventRecord> = Vec::new();
         let mut owner_payload = serde_json::Map::new();
         owner_payload.insert("route".into(), json!(bot.route));
         owner_payload.insert("routeKey".into(), json!(bot.route_key));
@@ -15166,7 +15581,7 @@ impl HubEngine {
             } else {
                 "collaborators"
             };
-        let bot_cfg_seq = self.record_and_broadcast_config_event_locked(
+        let (bot_cfg_seq, bot_cfg_rec) = self.record_config_event_locked(
             inner,
             &ctx.tenant_id,
             &bot.route.account_id,
@@ -15185,6 +15600,7 @@ impl HubEngine {
                 Some(collab_payload)
             },
         );
+        staged.push(bot_cfg_rec);
 
         // Update matching conversation participants & non-customized DM titles by exact 4-tuple
         let mut affected_convs: Vec<(String, String, String, bool, bool)> = Vec::new();
@@ -15240,7 +15656,7 @@ impl HubEngine {
             c_payload.insert("pinned".into(), json!(pinned));
             c_payload.insert("updatedBotRoute".into(), json!(bot.route));
             c_payload.insert("updatedBotDisplayName".into(), json!(bot.display_name));
-            let conv_seq = self.record_and_broadcast_config_event_locked(
+            let (conv_seq, conv_cfg_rec) = self.record_config_event_locked(
                 inner,
                 &ctx.tenant_id,
                 &owner_acc,
@@ -15255,6 +15671,7 @@ impl HubEngine {
                 c_payload,
                 None,
             );
+            staged.push(conv_cfg_rec);
             if let Some(conv) = inner
                 .event_log
                 .conversations
@@ -15265,6 +15682,32 @@ impl HubEngine {
             }
         }
 
+        (bot_cfg_seq, staged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_bot_update_and_broadcast_locked(
+        &self,
+        inner: &mut HubInner,
+        ctx: &RequestContext,
+        bot: &HubBotDirectoryItem,
+        previous_display_name: Option<&str>,
+        connector_view: Option<&CloudConnectorPublicView>,
+        credential_rotated: bool,
+        now: i64,
+    ) -> u64 {
+        let (bot_cfg_seq, staged) = self.project_bot_update_staged_locked(
+            inner,
+            ctx,
+            bot,
+            previous_display_name,
+            connector_view,
+            credential_rotated,
+            now,
+        );
+        for rec in &staged {
+            self.broadcast_config_event_locked(inner, rec);
+        }
         bot_cfg_seq
     }
 
@@ -15275,6 +15718,7 @@ impl HubEngine {
     ) -> HubResult<CloudConnectorPublicView> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let res = inner.vault.enroll(ctx, input);
         let mut view = match res {
@@ -15420,6 +15864,7 @@ impl HubEngine {
     ) -> HubResult<CloudConnectorPublicView> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let prev_key_version = inner
@@ -15521,6 +15966,7 @@ impl HubEngine {
     ) -> HubResult<CloudConnectorPublicView> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         if let Some(fm) = fetched_models {
             let _ = inner.vault.save_models_cache(ctx, connector_id, fm);
@@ -15964,6 +16410,7 @@ impl HubEngine {
         ctx: &RequestContext,
         connector_id: &str,
     ) -> HubResult<CloudConnectorPublicView> {
+        self.ensure_storage_consistent()?;
         let inner = self.inner.read().unwrap();
         inner.vault.get(ctx, connector_id)
     }
@@ -15976,6 +16423,7 @@ impl HubEngine {
         let now = now_ms();
         let view = {
             let mut inner = self.inner.write().unwrap();
+            self.reconcile_pending_compensation_locked(&mut inner)?;
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
             let mut v = inner.vault.revoke(ctx, connector_id)?;
             let (bot_rec, prev_name) = self.upsert_bot_directory_locked(
@@ -21075,6 +21523,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let (conv_owner_account, validated_coord) = {
@@ -21609,6 +22058,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let existing_idx = requested_id.as_deref().and_then(|rid| {
@@ -21773,6 +22223,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let idx = inner
@@ -21890,6 +22341,7 @@ impl HubEngine {
         }
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let idx = inner

@@ -204,6 +204,7 @@ impl HubEngine {
         let workspace_id = format!("ws_{}", random_hex(12));
         {
             let mut inner = self.inner.write().unwrap();
+            self.reconcile_pending_compensation_locked(&mut inner)?;
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
             let (actor_opt, uname_opt, dname_opt) = Self::resolve_user_profile_for_account_locked(
                 &inner,
@@ -400,6 +401,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let ws_opt = inner
@@ -639,6 +641,7 @@ impl HubEngine {
 
         let (workspace_id, invite_view) = {
             let mut inner = self.inner.write().unwrap();
+            self.reconcile_pending_compensation_locked(&mut inner)?;
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
             let inv_idx_opt = if invite_id_param == "by-code" || invite_id_param == "code" {
@@ -943,6 +946,7 @@ impl HubEngine {
     ) -> HubResult<Value> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let inv_idx = inner
@@ -997,6 +1001,7 @@ impl HubEngine {
     ) -> HubResult<Value> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let inv_idx = inner
@@ -1076,6 +1081,7 @@ impl HubEngine {
 
         let (needs_isolation_cascade, former_collaborators) = {
             let mut inner = self.inner.write().unwrap();
+            self.reconcile_pending_compensation_locked(&mut inner)?;
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
             let ws_pos = inner
@@ -1225,6 +1231,7 @@ impl HubEngine {
         let now = now_ms();
         let (needs_isolation_cascade, former_collaborators) = {
             let mut inner = self.inner.write().unwrap();
+            self.reconcile_pending_compensation_locked(&mut inner)?;
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
             let ws_pos = inner

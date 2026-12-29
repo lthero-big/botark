@@ -1972,6 +1972,7 @@ impl HubEngine {
                 c.tenant_id == job.tenant_id && c.conversation_id == job.conversation_id
             }) {
                 if Self::conversation_has_other_account_participants_locked(
+                    inner,
                     conv,
                     &bot.route.account_id,
                 ) {
