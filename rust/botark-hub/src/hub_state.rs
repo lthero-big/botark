@@ -48,6 +48,7 @@ pub(crate) mod grok_collab;
 pub mod message_refs;
 mod quote;
 pub(crate) mod relay;
+pub(crate) mod relay_consult;
 pub mod user_fields;
 pub(crate) mod workspaces;
 
@@ -644,6 +645,8 @@ pub struct HubEngine {
     relay: std::sync::Mutex<HashMap<String, relay::Job>>,
     pub(crate) relay_attachment_grants: std::sync::Mutex<HashMap<String, relay::RelayAttachmentGrant>>,
     pub(crate) relay_progress_throttle: std::sync::Mutex<HashMap<String, i64>>,
+    /// Consultations accepted under the state lock, started by the HTTP handler right after.
+    pending_relay_consults: std::sync::Mutex<Vec<relay_consult::PendingRelayConsult>>,
     pub friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry,
     pub grok_routine: Arc<crate::grok_routine::GrokRoutineBridge>,
     pub(crate) grok_routine_collab_links:
@@ -854,6 +857,7 @@ impl HubEngine {
             relay: Default::default(),
             relay_attachment_grants: Default::default(),
             relay_progress_throttle: Default::default(),
+            pending_relay_consults: Default::default(),
             friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry::new(),
             grok_routine,
             grok_routine_collab_links: RwLock::new(HashMap::new()),
@@ -7633,6 +7637,7 @@ impl HubEngine {
                             offline_queue_policy,
                             effective_offline_ttl_ms,
                             now,
+                            None,
                         ) {
                             Ok((job, ev_opt)) => {
                                 if job.state == GroupRelayJobState::QueuedOffline {
@@ -15042,6 +15047,7 @@ impl HubEngine {
                     offline_queue_policy,
                     effective_offline_ttl_ms,
                     now,
+                    None,
                 )?;
                 if job.state == GroupRelayJobState::QueuedOffline {
                     receipt.delivery_status = "queued_offline".to_string();

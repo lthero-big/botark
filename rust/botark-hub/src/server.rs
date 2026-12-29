@@ -4878,18 +4878,25 @@ async fn handle_relay(
             state
                 .hub
                 .update_job(&ctx, node, lease, &body, uri.path().ends_with("/complete"))?;
+        state.hub.spawn_pending_relay_consults(&state.delegation);
         return Ok(json_ok(StatusCode::OK, result));
     }
     let wait = body["waitMs"].as_i64().unwrap_or(20_000).clamp(0, 25_000);
     // Register before inspecting either queue so notify_waiters cannot race the check.
     let signal = state.hub.relay_signal(&ctx.tenant_id);
     let changed = signal.notified();
-    let mut leases = state.hub.claim(&ctx, node, &body)?;
+    let claim = |ctx: &RequestContext| {
+        let plans = state.hub.plan_relay_consults(&state.delegation, ctx, node);
+        let leases = state.hub.claim(ctx, node, &body, &plans);
+        state.hub.spawn_pending_relay_consults(&state.delegation);
+        leases
+    };
+    let mut leases = claim(&ctx)?;
     if leases.is_empty() && wait > 0 {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(wait as u64), changed).await;
         // Recheck expiry, token rotation, scope and device binding before issuing a lease.
         let (_, current) = auth_device(&state.hub, &headers, "sync:write")?;
-        leases = state.hub.claim(&current, node, &body)?;
+        leases = claim(&current)?;
     }
     Ok(json_ok(
         StatusCode::OK,
@@ -6054,6 +6061,7 @@ async fn handle_connector_run(
                             caller_display_name: Some(task_view.alias.clone()),
                             user_prompt: task_prompt.clone(),
                             explicit_target_routes: None,
+                            explicit_targets_only: false,
                             trace: collab_trace.clone(),
                             default_timeout_ms: None,
                             max_retries: None,
@@ -6328,6 +6336,7 @@ async fn handle_connector_run(
                                     caller_display_name: Some(task_view.alias.clone()),
                                     user_prompt: directive.question,
                                     explicit_target_routes: Some(delegatable_routes),
+                                    explicit_targets_only: false,
                                     trace: collab_trace.clone(),
                                     default_timeout_ms: None,
                                     max_retries: None,
@@ -7082,6 +7091,7 @@ async fn handle_friends_autonomous_dm(
             .map(String::from),
         user_prompt,
         explicit_target_routes,
+        explicit_targets_only: false,
         trace,
         default_timeout_ms: obj.get("defaultTimeoutMs").and_then(|v| v.as_u64()),
         max_retries: obj

@@ -288,6 +288,9 @@ pub struct AutonomousFriendDmInput {
     pub caller_display_name: Option<String>,
     pub user_prompt: String,
     pub explicit_target_routes: Option<Vec<BotRouteTuple>>,
+    /// Consult exactly `explicit_target_routes`; never add targets mentioned in the text.
+    #[serde(default)]
+    pub explicit_targets_only: bool,
     pub trace: Option<Vec<DelegationTraceHop>>,
     pub default_timeout_ms: Option<u64>,
     pub max_retries: Option<usize>,
@@ -3637,14 +3640,17 @@ impl DelegationEngine {
                 .map(|c| c.kind.clone())
         });
 
-        let (matched_routes, ambiguous_names, trigger_mode) =
+        let (matched_routes, ambiguous_names, trigger_mode) = if input.explicit_targets_only {
+            (Vec::new(), Vec::new(), "none".to_string())
+        } else {
             detect_autonomous_friend_targets_for_conversation(
                 trimmed,
                 &discovered_friends,
                 input.caller_display_name.as_deref(),
                 Some(&input.caller_route.bot_id),
                 effective_conv_kind.as_deref(),
-            );
+            )
+        };
 
         let caller_label = input
             .caller_display_name
