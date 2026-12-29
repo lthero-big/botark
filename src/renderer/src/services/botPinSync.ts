@@ -72,7 +72,7 @@ export async function pinHubBot(bot: HubBotDirectoryItem): Promise<void> {
   }
 }
 
-/** Bots whose newest click is not in `pending` yet. A pass must not take their old state for the user's choice. */
+/** The newest click on each Bot that is not in `pending` yet. A pass may change the Bot meanwhile, so its state cannot tell. */
 const clicked = new Map<string, object>()
 
 /** Pin or unpin one of this Mac's Bots, for the whole account when it is synced. */
@@ -163,7 +163,7 @@ async function syncOne(scopeKey: string, botId: string, hubBot: HubBotDirectoryI
   const edit = () => getBotPins(scopeKey).pending[routeKey]
   const known = await hubPin(scopeKey, sharedGroupTarget()!.scope, hubBot)
   const bot = current()
-  if (!bot || clicked.has(botId) || !isFreshlyRead(scopeKey)) return
+  if (!bot || !isFreshlyRead(scopeKey)) return
   const matched = getBotPins(scopeKey).matched.includes(routeKey)
   const pending = edit()
   const key = `${scopeKey}|${routeKey}`

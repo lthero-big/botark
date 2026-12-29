@@ -16,6 +16,19 @@ vi.mock('@/components/ui/GrokBotMark', async (importOriginal) => ({
   GrokBotMark: () => null
 }))
 
+/** Holds back the route lookup of a click. */
+const mapping = vi.hoisted(() => ({ gate: undefined as Promise<void> | undefined }))
+vi.mock('@/lib/botRouteMapping', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/botRouteMapping')>()
+  return {
+    ...original,
+    buildLocalRouteMapping: async (...args: Parameters<typeof original.buildLocalRouteMapping>) => {
+      await mapping.gate
+      return original.buildLocalRouteMapping(...args)
+    }
+  }
+})
+
 interface Chat { conversationId: string; kind: 'dm' | 'group'; title: string; pinned: boolean; primaryBotRoute?: HubBotDirectoryItem['route'] }
 
 /** Follows `get_or_create_direct_conversation` and `set_conversation_pinned` in the Rust Hub. Every value is synthetic. */
@@ -292,12 +305,25 @@ describe('a record that differs from the Bot', () => {
     await pass()
     online(false)
     await setBotPin('local-a', true)
+    // More chats make the pass ask the Hub which one counts. The click comes at that point, and is recorded only
+    // after the pass has gone on with the older record. Three, since the answer for two is remembered from above.
+    hub.chat(undefined, true)
+    hub.chat(undefined, true)
     online(true)
-    await read()
-    await syncBotGroups(DEVICE)
-    await Promise.all([syncBotPins(DEVICE), setBotPin('local-a', false)])
+    let click: Promise<void> | undefined
+    let record = () => {}
+    hub.onWrite = () => {
+      if (click) return
+      mapping.gate = new Promise((resolve) => { record = resolve })
+      click = setBotPin('local-a', false)
+      mapping.gate = undefined
+    }
     await pass()
-    expect([pinned(), hub.pins(), getBotPins(SCOPE).pending]).toEqual([false, [], {}])
+    expect(pinned()).toBe(true)
+    record()
+    await click
+    await pass()
+    expect([pinned(), hub.chats[0]!.pinned, getBotPins(SCOPE).pending]).toEqual([false, false, {}])
   })
 })
 
