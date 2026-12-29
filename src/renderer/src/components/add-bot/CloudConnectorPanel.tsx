@@ -43,6 +43,7 @@ import {
   type HubProviderModelListMode
 } from '@/services/hubClient'
 import {
+  DELETED_CONNECTOR_MESSAGE,
   saveConnectorConfig,
   withoutConflicts,
   type ConnectorChanges,
@@ -675,7 +676,12 @@ export function WebCloudConnectorStep({
       setConflict(result.conflict)
       return
     }
-    if (result.status === 'missing') throw new Error('这个 Bot 已在另一台设备上删除，未保存。')
+    if (result.status === 'missing') {
+      setError(DELETED_CONNECTOR_MESSAGE)
+      setDiagnosis(null)
+      await Promise.all([syncActiveHub(), refreshConnectors()])
+      return
+    }
     const updated = result.connector
     startEditing(updated)
     setResultMsg(

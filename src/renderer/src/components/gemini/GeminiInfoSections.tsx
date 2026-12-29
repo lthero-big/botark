@@ -24,6 +24,7 @@ import {
 import { ConnectorConflictNotice } from '@/components/add-bot/ConnectorConflictNotice'
 import {
   connectorValue,
+  DELETED_CONNECTOR_MESSAGE,
   saveConnectorConfig,
   type ConnectorChanges,
   type ConnectorConflict
@@ -197,7 +198,7 @@ export function HubGeminiConfigSection({
       })
       if (useHubConnectionStore.getState().getActiveScopeKey() !== scopeKey) return
       if (result.status === 'missing') {
-        setError('这个 Bot 已在另一台设备上删除，未保存。')
+        setError(DELETED_CONNECTOR_MESSAGE)
         return
       }
       if (result.status === 'conflict') {

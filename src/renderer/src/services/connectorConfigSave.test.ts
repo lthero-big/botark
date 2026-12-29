@@ -97,7 +97,8 @@ describe('saving a cloud Bot configuration', () => {
     const opened = hub.current
     hub.elsewhere({ secret: { apiKey: 'theirs' } })
     const result = await hub.save(opened, {}, { apiKey: 'mine-secret' })
-    expect(result).toMatchObject({ status: 'conflict', conflict: { fields: [], key: 'rotated' } })
+    expect(result).toMatchObject({ status: 'conflict', conflict: { fields: [], keyRotated: true } })
+    expect(result.status === 'conflict' ? result.conflict.keyEndpointFields : undefined).toBeUndefined()
     expect(hub.current.keyFingerprint).toBe('fp-theirs')
     expect(JSON.stringify(result)).not.toContain('mine-secret')
   })
@@ -106,9 +107,58 @@ describe('saving a cloud Bot configuration', () => {
     const hub = createHub()
     const opened = hub.current
     hub.elsewhere({ config: { baseUrl: 'https://two.invalid' } })
-    expect(await hub.save(opened, {}, { apiKey: 'mine' })).toMatchObject({ status: 'conflict', conflict: { key: 'endpoint' } })
+    const result = await hub.save(opened, {}, { apiKey: 'mine' })
+    expect(result).toMatchObject({ status: 'conflict', conflict: { keyEndpointFields: ['baseUrl'] } })
+    expect(result.status === 'conflict' ? result.conflict.keyRotated : undefined).toBeUndefined()
     expect(hub.sent).toHaveLength(1)
     expect(hub.current.keyFingerprint).toBe('fp1')
+  })
+
+  it('reports both key rotation and endpoint change when another device changed both (W1 key only)', async () => {
+    const hub = createHub()
+    const opened = hub.current
+    hub.elsewhere({ config: { baseUrl: 'https://two.invalid' }, secret: { apiKey: 'theirs' } })
+    const result = await hub.save(opened, {}, { apiKey: 'mine-secret' })
+    expect(result).toMatchObject({
+      status: 'conflict',
+      conflict: { fields: [], keyRotated: true, keyEndpointFields: ['baseUrl'] }
+    })
+    expect(hub.sent).toHaveLength(1)
+    expect(hub.current.keyFingerprint).toBe('fp-theirs')
+    expect(hub.current.config?.baseUrl).toBe('https://two.invalid')
+    expect(JSON.stringify(result)).not.toContain('mine-secret')
+  })
+
+  it('reports both endpoint conflict and key rotation when both devices changed address and key', async () => {
+    const hub = createHub()
+    const opened = hub.current
+    hub.elsewhere({ config: { baseUrl: 'https://two.invalid' }, secret: { apiKey: 'theirs' } })
+    const result = await hub.save(opened, { baseUrl: 'https://mine.invalid' }, { apiKey: 'mine-secret' })
+    expect(result).toMatchObject({
+      status: 'conflict',
+      conflict: { fields: ['baseUrl'], keyRotated: true, keyEndpointFields: ['baseUrl'] }
+    })
+    expect(hub.sent).toHaveLength(1)
+    expect(hub.current.keyFingerprint).toBe('fp-theirs')
+    expect(hub.current.config?.baseUrl).toBe('https://two.invalid')
+  })
+
+  it('tracks gatewayUrl and region endpoint changes independently when saving a new key', async () => {
+    const gatewayHub = createHub({ gatewayUrl: 'https://gw1.invalid' })
+    const gwOpened = gatewayHub.current
+    gatewayHub.elsewhere({ config: { gatewayUrl: 'https://gw2.invalid' }, secret: { token: 'theirs-tok' } })
+    expect(await gatewayHub.save(gwOpened, {}, { token: 'mine-tok' })).toMatchObject({
+      status: 'conflict',
+      conflict: { keyRotated: true, keyEndpointFields: ['gatewayUrl'] }
+    })
+
+    const regionHub = createHub({ region: 'cn' })
+    const regionOpened = regionHub.current
+    regionHub.elsewhere({ config: { region: 'intl' } })
+    expect(await regionHub.save(regionOpened, {}, { apiKey: 'mine-key' })).toMatchObject({
+      status: 'conflict',
+      conflict: { keyEndpointFields: ['region'] }
+    })
   })
 
   it('a key replaced elsewhere does not disturb an edit without a key', async () => {
@@ -129,13 +179,25 @@ describe('saving a cloud Bot configuration', () => {
     expect(hub.current.config?.systemInstruction).toBe('Theirs')
   })
 
-  it('reports a Bot deleted meanwhile, and passes other errors on', async () => {
+  it('reports a Bot deleted meanwhile (409 or 403 REVOKED), and passes auth/other errors on', async () => {
     const hub = createHub()
     const opened = hub.current
     hub.elsewhere({ config: { model: 'x' } })
     const read = async () => []
-    const send = async () => { throw new HubClientError(409, 'VERSION_CONFLICT', 'stale') }
-    expect(await saveConnectorConfig({ opened, changes: { model: 'm2' }, send, read })).toEqual({ status: 'missing' })
+    const send409 = async () => { throw new HubClientError(409, 'VERSION_CONFLICT', 'stale') }
+    expect(await saveConnectorConfig({ opened, changes: { model: 'm2' }, send: send409, read })).toEqual({ status: 'missing' })
+
+    const send403Revoked = async () => { throw new HubClientError(403, 'REVOKED', 'Connector has been revoked') }
+    expect(await saveConnectorConfig({ opened, changes: { model: 'm2' }, send: send403Revoked, read })).toEqual({ status: 'missing' })
+
+    // Account/device revocation and cross-account 403 must never be downgraded to missing.
+    const send401 = async () => { throw new HubClientError(401, 'DEVICE_REVOKED', 'device revoked') }
+    await expect(saveConnectorConfig({ opened, changes: { model: 'm2' }, send: send401, read }))
+      .rejects.toMatchObject({ status: 401, code: 'DEVICE_REVOKED' })
+    const send403Forbidden = async () => { throw new HubClientError(403, 'FORBIDDEN', 'Connector access denied') }
+    await expect(saveConnectorConfig({ opened, changes: { model: 'm2' }, send: send403Forbidden, read }))
+      .rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' })
+
     hub.remove()
     await expect(hub.save(opened, { model: 'm2' })).rejects.toMatchObject({ status: 404 })
   })
@@ -149,7 +211,10 @@ describe('saving a cloud Bot configuration', () => {
     expect(withoutConflicts({ current, fields: ['baseUrl'] }, changes, { apiKey: 'k' })).toEqual({
       changes: { model: 'm2', systemInstruction: 'Mine' }, secret: undefined
     })
-    expect(withoutConflicts({ current, fields: [], key: 'rotated' }, changes, { apiKey: 'k' })).toEqual({
+    expect(withoutConflicts({ current, fields: [], keyRotated: true }, changes, { apiKey: 'k' })).toEqual({
+      changes: { model: 'm2', systemInstruction: 'Mine' }, secret: undefined
+    })
+    expect(withoutConflicts({ current, fields: [], keyEndpointFields: ['baseUrl'] }, changes, { apiKey: 'k' })).toEqual({
       changes: { model: 'm2', systemInstruction: 'Mine' }, secret: undefined
     })
   })

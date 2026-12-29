@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import {
@@ -42,8 +42,31 @@ export function ConnectorConflictNotice({ conflict, changes, busy, onKeepMine, o
   useDesktopLocale()
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => ref.current?.scrollIntoView?.({ block: 'nearest' }), [])
-  const address = connectorValue(conflict.current, 'baseUrl') || connectorValue(conflict.current, 'gatewayUrl') ||
-    connectorValue(conflict.current, 'region')
+
+  const endpointItems = (conflict.keyEndpointFields ?? []).map((field) => {
+    const cloudValue = connectorValue(conflict.current, field)
+    const hasLocalOverride = changes[field] !== undefined
+    const targetValue = hasLocalOverride ? changes[field] : cloudValue
+    return { field, cloudValue, targetValue, hasLocalOverride }
+  })
+  const requiresEndpointConfirm = endpointItems.length > 0
+  // Confirmation binds to the exact connector version and target endpoints; any switch or newer address resets it.
+  const endpointConfirmKey = requiresEndpointConfirm
+    ? JSON.stringify([
+        conflict.current.connectorId,
+        conflict.current.configVersion ?? null,
+        endpointItems.map(({ field, cloudValue, targetValue }) => [field, cloudValue, targetValue])
+      ])
+    : ''
+  const [confirmedKey, setConfirmedKey] = useState<string | null>(null)
+  const endpointConfirmed = requiresEndpointConfirm && confirmedKey === endpointConfirmKey
+  const targetSummary = endpointItems
+    .map(({ field, targetValue }) =>
+      endpointItems.length > 1
+        ? `${fieldLabel(field)}: ${valueText(targetValue)}`
+        : valueText(targetValue)
+    )
+    .join(' / ')
 
   return (
     <div
@@ -71,21 +94,71 @@ export function ConnectorConflictNotice({ conflict, changes, busy, onKeepMine, o
           </dl>
         </div>
       ))}
-      {conflict.key === 'rotated' && (
-        <p data-testid="connector-conflict-key">
-          {desktopCopy('另一台设备已更换密钥。保留我的会用你刚输入的密钥替换它。', 'Another device replaced the key. Keeping yours replaces it with the key you just entered.')}
-        </p>
-      )}
-      {conflict.key === 'endpoint' && (
-        <p data-testid="connector-conflict-key" className="break-words">
-          {desktopCopy('另一台设备改了连接地址。请确认你刚输入的密钥可以用于：{0}', 'Another device changed the address. Check that the key you just entered is meant for: {0}', [valueText(address)])}
-        </p>
+      {(conflict.keyRotated || requiresEndpointConfirm) && (
+        <div data-testid="connector-conflict-key" className="space-y-2">
+          {conflict.keyRotated && (
+            <p data-testid="connector-conflict-key-rotated">
+              {desktopCopy(
+                '另一台设备已更换密钥。保留我的会用你刚输入的密钥替换它。',
+                'Another device replaced the key. Keeping yours replaces it with the key you just entered.'
+              )}
+            </p>
+          )}
+          {requiresEndpointConfirm && (
+            <div
+              data-testid="connector-conflict-endpoint"
+              className="space-y-1.5 rounded-lg border border-status-error/30 bg-status-error/8 px-2.5 py-2 text-ink"
+            >
+              {endpointItems.map(({ field, cloudValue, targetValue, hasLocalOverride }) => (
+                <p key={field} className="break-words">
+                  {hasLocalOverride
+                    ? desktopCopy(
+                        '另一台设备已将{0}改为：{1}。如点击「保留我的」，将覆盖为你的{0}并将新密钥绑定并发送到：{2}；如点击「使用云端的」，将采用云端配置且不会发送你刚输入的密钥。',
+                        'Another device changed {0} to: {1}. Keeping yours overwrites it and binds your new key to: {2}. Choosing the server’s keeps the server’s settings without sending your key.',
+                        [fieldLabel(field), valueText(cloudValue), valueText(targetValue)]
+                      )
+                    : desktopCopy(
+                        '另一台设备已更改{0}，云端最新{0}为：{1}。如点击「保留我的」，你刚输入的密钥将绑定并发送到该地址：{2}。',
+                        'Another device changed {0}. The latest server {0} is: {1}. Keeping yours binds and sends the key you just entered to: {2}.',
+                        [fieldLabel(field), valueText(cloudValue), valueText(targetValue)]
+                      )}
+                </p>
+              ))}
+              <label className="flex cursor-pointer items-start gap-2 pt-0.5 text-[11.5px] font-medium text-ink">
+                <input
+                  type="checkbox"
+                  checked={endpointConfirmed}
+                  disabled={busy}
+                  data-testid="connector-conflict-endpoint-confirm"
+                  onChange={(e) => setConfirmedKey(e.target.checked ? endpointConfirmKey : null)}
+                  className="mt-0.5 shrink-0"
+                />
+                <span className="break-words">
+                  {desktopCopy(
+                    '我已核对目标连接地址（{0}），确认将新密钥保存到该地址',
+                    'I verified the target address ({0}) and confirm saving my new key to it',
+                    [targetSummary]
+                  )}
+                </span>
+              </label>
+            </div>
+          )}
+        </div>
       )}
       <div className="flex flex-wrap gap-2">
         <Button type="button" size="sm" disabled={busy} data-testid="connector-conflict-use-cloud" onClick={onUseCloud}>
           {desktopCopy('使用云端的', 'Use the server’s')}
         </Button>
-        <Button type="button" size="sm" disabled={busy} data-testid="connector-conflict-keep-mine" onClick={onKeepMine}>
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy || (requiresEndpointConfirm && !endpointConfirmed)}
+          data-testid="connector-conflict-keep-mine"
+          onClick={() => {
+            if (requiresEndpointConfirm && !endpointConfirmed) return
+            onKeepMine()
+          }}
+        >
           {desktopCopy('保留我的', 'Keep mine')}
         </Button>
       </div>
