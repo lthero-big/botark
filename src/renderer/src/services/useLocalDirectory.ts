@@ -8,6 +8,7 @@ import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import { syncBotGroups } from './botGroupSync'
 import { syncLocalBotSettings } from './botSettingsSync'
+import { BOT_GROUP_SYNC_CAPABILITY } from './hubClient'
 import { localGrant, localRoutes } from './localNodeAccess'
 
 /**
@@ -71,6 +72,28 @@ export function useLocalDirectory() {
   const groupLinksVersion = useBotGroupLinksVersion()
   const conversationPrefsVersion = useHubConversationPrefsVersion()
   const groupsRead = useHubConnectionStore(s => s.botGroupsReadFor !== null && s.botGroupsReadFor === s.getActiveScopeKey())
+
+  const groupsMissing = useHubConnectionStore(s => s.wsStatus === 'connected' && s.botGroupsReadFor !== s.getActiveScopeKey() &&
+    Boolean(s.getActiveProfile()?.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY)))
+
+  // Group sync waits for a successful read. Connecting starts one, but if it fails or is overtaken by
+  // another change, nothing else is certain to read again while the connection stays up.
+  useEffect(() => {
+    if (!groupsMissing || !crossDeviceSyncEnabled) return
+    let stopped = false
+    let delay = 5_000
+    let timer: ReturnType<typeof setTimeout>
+    const retry = async () => {
+      const hub = useHubConnectionStore.getState()
+      // Starting another read would discard one that is still running.
+      if (!hub.syncing) await hub.syncActiveHub({ quiet: true }).catch(() => undefined)
+      if (stopped) return
+      delay = Math.min(delay * 2, 60_000)
+      timer = setTimeout(() => void retry(), delay)
+    }
+    timer = setTimeout(() => void retry(), delay)
+    return () => { stopped = true; clearTimeout(timer) }
+  }, [groupsMissing, crossDeviceSyncEnabled, scope?.hubId, scope?.accountId])
 
   // A new account has no policy, so also accept a finished sync. Before either, `scope.bots` is only
   // a placeholder and every local Bot would look unpublished.

@@ -1500,7 +1500,8 @@ export interface HubConnectionStoreState {
     request: (auth: HubAuthParams) => Promise<T>,
     apply?: (scope: ScopedHubData, result: T) => Partial<ScopedHubData>
   ) => Promise<T>
-  readonly syncActiveHub: () => Promise<void>
+  /** `quiet` is for automatic retries, which would otherwise repeat the same error notice. */
+  readonly syncActiveHub: (options?: { readonly quiet?: boolean }) => Promise<void>
   readonly connectActiveWs: (conversationId?: string) => Promise<void>
   readonly selectConversation: (conversationId: string) => Promise<void>
   readonly continueConversationRelay: (conversationId: string) => Promise<boolean>
@@ -6135,7 +6136,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return result
     },
 
-    syncActiveHub: async () => {
+    syncActiveHub: async (options) => {
       if (getDesktopServerProfilesBridge()) {
         await ensureDesktopVaultHydrated()
       }
@@ -6219,8 +6220,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             : (previews[0]?.conversationId ?? null)
 
         const activeScopeKeyForSync = makeHubScopeKey(hubId, accountId)
-        set({ botGroupsReadFor: botGroups ? activeScopeKeyForSync : null })
-        directorySynced = true
         updateScopeData(hubId, accountId, (prev) => {
           const liveConvId = prev.activeConversationId
           const resolvedActiveConvId =
@@ -6261,6 +6260,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             lastSyncedAtMs: Date.now()
           })
         })
+        set({ botGroupsReadFor: botGroups ? activeScopeKeyForSync : null })
+        directorySynced = true
 
         if (authMe?.user) {
           updateAndPersist((st) => ({
@@ -6361,7 +6362,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         if (!directorySynced && epoch === directoryEpoch) {
           set({ botGroupsReadFor: null })
         }
-        if (err instanceof HubClientError && err.status !== 401 && !isRevokedAuthError(err)) {
+        if (!options?.quiet && err instanceof HubClientError && err.status !== 401 && !isRevokedAuthError(err)) {
           pushNotice('error', err.friendlyMessage)
         }
       } finally {
@@ -6414,7 +6415,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           afterCursor,
           onReady: (frame) => {
             wsReconnectAttempt = 0
-            set({ wsStatus: 'connected', wsManualDisconnected: false })
+            // A read that started before the connection dropped may have finished since, or may still be running.
+            directoryEpoch++
+            set({ wsStatus: 'connected', wsManualDisconnected: false, botGroupsReadFor: null })
             if (get().getActiveScopeKey() === scopeKey) {
               const latestActiveConvId = get().scopedData[scopeKey]?.activeConversationId
               if (latestActiveConvId && latestActiveConvId !== targetConvId) {

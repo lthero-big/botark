@@ -318,3 +318,144 @@ describe('RHEA-795 P1-1: web directoryLoaded guard', () => {
     expect(hub.requests.filter((r) => r.method === 'POST' && r.url.includes('/bot-groups'))).toEqual([])
   })
 })
+
+describe('group sync recovers after the directory could not be read', () => {
+  class FakeSocket {
+    static readonly OPEN = 1
+    static all: FakeSocket[] = []
+    readyState = 1
+    onmessage?: (ev: { data: string }) => void
+    onclose?: (ev: { code: number; reason: string }) => void
+    constructor() { FakeSocket.all.push(this) }
+    send() {}
+    close() {}
+    ready() { this.onmessage?.({ data: JSON.stringify({ type: 'ws.ready' }) }) }
+    drop() { this.readyState = 3; this.onclose?.({ code: 1006, reason: '' }) }
+  }
+
+  async function start(desktop: boolean) {
+    await createTestHub({ capabilities: [BOT_GROUP_SYNC_CAPABILITY], desktop })
+    const state = {
+      groups: [{ groupId: 'bgrp_1', name: 'Workspace', sortOrder: 0, configVersion: 1 }],
+      fail: 'none' as 'none' | 'groups' | 'all', reads: 0, created: [] as string[],
+      hold: undefined as Promise<void> | undefined
+    }
+    const base = globalThis.fetch
+    vi.stubGlobal('fetch', async (rawUrl: string, init: RequestInit = {}) => {
+      const url = String(rawUrl)
+      if (url.includes('ticket')) return Response.json({ ticket: 'synthetic', expiresAtMs: Date.now() + 60_000 })
+      if (url.endsWith('/bot-groups') && init.method === 'POST') {
+        const { name } = JSON.parse(String(init.body)) as { name: string }
+        const group = { groupId: `bgrp_${state.groups.length + 1}`, name, sortOrder: state.groups.length, configVersion: 2 }
+        state.created.push(name)
+        state.groups = [...state.groups, group]
+        return Response.json({ group }, { status: 201 })
+      }
+      const failed = () => Response.json({ code: 'INTERNAL', message: 'down' }, { status: 500 })
+      if (url.endsWith('/bot-groups')) {
+        state.reads += 1
+        const groups = state.groups
+        await state.hold
+        return state.fail !== 'none' ? failed() : Response.json({ groups })
+      }
+      if (state.fail === 'all' && url.includes('/directory/bots')) return failed()
+      const dm = { conversationId: 'dm-1', kind: 'dm', title: 'Cloud', lastActivityAtMs: 1, unreadCount: 0, lastMessagePreview: '' }
+      if (url.includes('/conversations')) {
+        return Response.json({ previews: [dm], conversations: [dm], conversation: { ...dm, participants: [] }, messages: [], events: [] })
+      }
+      return base(url, init)
+    })
+    FakeSocket.all = []
+    vi.stubGlobal('WebSocket', FakeSocket)
+    useHubConnectionStore.setState({ botGroupsReadFor: null, notice: null })
+    return state
+  }
+  /** Something to upload, so the test sees sync itself resume and not only the read. */
+  const useLocalGroup = (desktop: boolean) => {
+    useBotStore.setState((s) => ({
+      groups: [...s.groups, { id: 'l-New', name: 'New' }],
+      bots: s.bots.map((b) => (desktop ? { ...b, groupId: 'l-New' } : b))
+    }))
+    if (!desktop) setLocalHubConversationGroupId(SCOPE, 'dm-1', 'l-New')
+  }
+  const readFor = () => useHubConnectionStore.getState().botGroupsReadFor
+  const sync = () => act(async () => { await useHubConnectionStore.getState().syncActiveHub(); await settle() })
+  const connect = async () => {
+    await act(async () => { await useHubConnectionStore.getState().connectActiveWs(); await settle() })
+    await act(async () => { FakeSocket.all.at(-1)!.ready(); await settle() })
+  }
+
+  describe.each([['Mac', true], ['web', false]])('%s', (_name, desktop) => {
+    it.each(['groups', 'all'] as const)('reads again by itself when the read fails (%s)', async (what) => {
+      const hub = await start(desktop)
+      await mount()
+      await advance(5_000)
+      expect(readFor()).toBe(SCOPE)
+      hub.created = []
+      hub.fail = what
+      await sync()
+      expect(readFor()).toBeNull()
+      useHubConnectionStore.setState({ notice: null })
+      await act(async () => { useLocalGroup(desktop); await settle() })
+      // The first automatic retry fails as well, without repeating the error notice.
+      await advance(5_000)
+      expect(readFor()).toBeNull()
+      expect(useHubConnectionStore.getState().notice).toBeNull()
+      expect(hub.created).toEqual([])
+
+      hub.fail = 'none'
+      await advance(10_000)
+      expect(readFor()).toBe(SCOPE)
+      await advance(300)
+      expect(hub.created).toEqual(['New'])
+
+      const { reads } = hub
+      await advance(20_000)
+      expect(hub.reads).toBe(reads)
+    })
+  })
+
+  it('does not retry while sync is off', async () => {
+    const hub = await start(false)
+    setSync(false)
+    await mount()
+    hub.fail = 'groups'
+    await sync()
+    const { reads } = hub
+    await advance(60_000)
+    expect(hub.reads).toBe(reads)
+  })
+
+  it('reads the directory again after a reconnect and does not count an older read as fresh', async () => {
+    const hub = await start(false)
+    await mount()
+    await connect()
+    expect(readFor()).toBe(SCOPE)
+
+    // A read is still running when the connection drops, and finishes before it is back.
+    let release = () => {}
+    hub.hold = new Promise((resolve) => { release = resolve })
+    const { reads } = hub
+    let old!: Promise<void>
+    await act(async () => {
+      old = useHubConnectionStore.getState().syncActiveHub()
+      await vi.waitFor(() => expect(hub.reads).toBe(reads + 1))
+    })
+    await act(async () => { FakeSocket.all.at(-1)!.drop() })
+    expect(useHubConnectionStore.getState().wsStatus).toBe('reconnecting')
+    expect(readFor()).toBeNull()
+    hub.hold = undefined
+    await act(async () => { release(); await old; await settle() })
+    expect(readFor()).toBe(SCOPE)
+    hub.groups = [{ groupId: 'bgrp_1', name: 'Renamed', sortOrder: 0, configVersion: 3 }]
+
+    const sockets = FakeSocket.all.length
+    await advance(20_000)
+    expect(FakeSocket.all.length).toBe(sockets + 1)
+    let duringRead: string | null = 'unset'
+    await act(async () => { FakeSocket.all.at(-1)!.ready(); duringRead = readFor(); await settle() })
+    expect(duringRead).toBeNull()
+    expect(readFor()).toBe(SCOPE)
+    expect(useHubConnectionStore.getState().getActiveScopedData()!.botGroups!.map((g) => g.name)).toEqual(['Renamed'])
+  })
+})

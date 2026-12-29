@@ -77,6 +77,8 @@ class FakeHub {
     if (path.startsWith('directory/bots')) {
       return Response.json({ bots: this.bots.map((bot) => ({ bot, availability: { isAvailable: true } })) })
     }
+    const opened = this.previews.find((p) => path === `conversations/${p['conversationId']}/snapshot`)
+    if (opened) return Response.json({ conversation: { ...opened, participants: [] }, messages: [], events: [] })
     return Response.json({ previews: this.previews, conversations: this.previews, nodes: [], contacts: [], delegations: [], runs: [], threads: [], workspaces: [], connectors: [], policy: null })
   }
 
