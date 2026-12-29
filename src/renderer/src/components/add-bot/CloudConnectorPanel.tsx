@@ -37,13 +37,34 @@ import {
   registerHubCloudConnector,
   testHubCloudConnector,
   updateHubCloudConnectorConfig,
+  type HubCloudConnectorConfigPatchInput,
   type ConnectorErrorDiagnosis,
   type HubCloudConnectorView,
   type HubProviderModelListMode
 } from '@/services/hubClient'
+import {
+  saveConnectorConfig,
+  withoutConflicts,
+  type ConnectorChanges,
+  type ConnectorConflict,
+  type ConnectorSecret
+} from '@/services/connectorConfigSave'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+import { ConnectorConflictNotice } from './ConnectorConflictNotice'
+
+/** The form as the user sees it, with defaults filled in for unset fields. */
+interface ConnectorForm {
+  readonly name: string
+  readonly endpointUrl: string
+  readonly region: 'cn' | 'intl'
+  readonly model: string
+  readonly systemInstruction: string
+  readonly enableSearchGrounding: boolean
+  readonly showThinking: boolean
+  readonly thinkingLevel: 'default' | 'low' | 'medium' | 'high'
+}
 
 export type CloudDirectPlatformId = 'gemini' | 'qwen' | 'doubao' | 'hermes' | 'ds-bot'
 
@@ -294,6 +315,11 @@ export function WebCloudConnectorStep({
 
   const submitIdempotencyKeyRef = useRef<string>(createIdempotencyKey(`conn_${platformId}`))
   const [editingConnectorId, setEditingConnectorId] = useState<string | null>(null)
+  /** What the form showed when this edit started. */
+  const [editBase, setEditBase] = useState<{ connector: HubCloudConnectorView; form: ConnectorForm } | null>(null)
+  const [conflict, setConflict] = useState<ConnectorConflict | null>(null)
+  /** A model list loaded during this edit. */
+  const [fetchedModels, setFetchedModels] = useState<GeminiModel[] | null>(null)
   const [createdConversationId, setCreatedConversationId] = useState<string | null>(null)
   const [displayName, setDisplayName] = useState(platform.name)
   const [secret, setSecret] = useState('')
@@ -381,49 +407,70 @@ export function WebCloudConnectorStep({
     })
   }, [primaryConnector, hubScope?.nodes, platformId, cap.tier, isT3])
 
-  const loadConnectorIntoForm = useCallback((conn: HubCloudConnectorView) => {
-    setEditingConnectorId(conn.connectorId)
-    setCreatedConversationId(null)
-    setDisplayName(conn.alias || platform.name)
-    setSecret('')
-    setEndpointUrl(conn.config?.baseUrl || conn.config?.gatewayUrl || (platformId === 'gemini' ? GEMINI_BASE_URL : ''))
-    if (conn.config?.region === 'cn' || conn.config?.region === 'intl') {
-      setRegion(conn.config.region)
-    }
-    setModel(
+  const formOf = useCallback((conn: HubCloudConnectorView): ConnectorForm => ({
+    name: conn.alias || platform.name,
+    endpointUrl: conn.config?.baseUrl || conn.config?.gatewayUrl || (platformId === 'gemini' ? GEMINI_BASE_URL : ''),
+    region: conn.config?.region === 'intl' ? 'intl' : 'cn',
+    model:
       conn.config?.model ||
-        (platformId === 'gemini'
-          ? GEMINI_MODEL
-          : platformId === 'qwen'
-            ? QWEN_MODEL
-            : platformId === 'doubao'
-              ? DOUBAO_MODEL
-              : '')
-    )
-    setSystemInstruction(conn.config?.systemInstruction ?? '')
-    setEnableSearchGrounding(conn.config?.enableSearchGrounding === true)
-    setShowThinking(conn.config?.showThinking === true)
-    setThinkingLevel(
+      (platformId === 'gemini'
+        ? GEMINI_MODEL
+        : platformId === 'qwen'
+          ? QWEN_MODEL
+          : platformId === 'doubao'
+            ? DOUBAO_MODEL
+            : ''),
+    systemInstruction: conn.config?.systemInstruction ?? '',
+    enableSearchGrounding: conn.config?.enableSearchGrounding === true,
+    showThinking: conn.config?.showThinking === true,
+    thinkingLevel:
       conn.config?.thinkingLevel === 'low' ||
-        conn.config?.thinkingLevel === 'medium' ||
-        conn.config?.thinkingLevel === 'high'
+      conn.config?.thinkingLevel === 'medium' ||
+      conn.config?.thinkingLevel === 'high'
         ? conn.config.thinkingLevel
         : 'default'
-    )
-    if (Array.isArray(conn.config?.models) && conn.config.models.length > 0) {
-      setProviderModels([...conn.config.models])
-    } else if (platformId === 'doubao') {
-      setProviderModels(DOUBAO_MODELS.map((m) => ({ id: m.id, label: m.label, thinking: true })))
-    } else {
-      setProviderModels([])
-    }
+  }), [platform.name, platformId])
+
+  const fillForm = useCallback((form: ConnectorForm) => {
+    setDisplayName(form.name)
+    setEndpointUrl(form.endpointUrl)
+    setRegion(form.region)
+    setModel(form.model)
+    setSystemInstruction(form.systemInstruction)
+    setEnableSearchGrounding(form.enableSearchGrounding)
+    setShowThinking(form.showThinking)
+    setThinkingLevel(form.thinkingLevel)
+  }, [])
+
+  /** Starts editing from this copy. Refreshing the list later must not move this starting point. */
+  const startEditing = useCallback((conn: HubCloudConnectorView) => {
+    setEditingConnectorId(conn.connectorId)
+    setEditBase({ connector: conn, form: formOf(conn) })
+    setConflict(null)
+    setSecret('')
+    fillForm(formOf(conn))
+    const models = conn.config?.models?.length
+      ? [...conn.config.models]
+      : platformId === 'doubao'
+        ? DOUBAO_MODELS.map((m) => ({ id: m.id, label: m.label, thinking: true }))
+        : []
+    setProviderModels(models)
+    setFetchedModels(null)
+  }, [fillForm, formOf, platformId])
+
+  const loadConnectorIntoForm = useCallback((conn: HubCloudConnectorView) => {
+    startEditing(conn)
+    setCreatedConversationId(null)
     setError(null)
     setDiagnosis(null)
-  }, [platform.name, platformId])
+  }, [startEditing])
 
   const resetToCreateMode = useCallback(() => {
     submitIdempotencyKeyRef.current = createIdempotencyKey(`conn_${platformId}`)
     setEditingConnectorId(null)
+    setEditBase(null)
+    setConflict(null)
+    setFetchedModels(null)
     setCreatedConversationId(null)
     setDisplayName(
       enrolled.length > 0 ? `${platform.name} ${enrolled.length + 1}` : platform.name
@@ -520,10 +567,12 @@ export function WebCloudConnectorStep({
       )
       const fetched = [...res.models]
       setProviderModels(fetched)
+      setFetchedModels(fetched)
       setModelListMode(res.modelListMode ?? 'dynamic')
       setModelListNotice(res.notice ?? null)
       setModelsFetchedAtMs(res.fetchedAtMs)
-      if (fetched.length > 0 && !fetched.some((m) => m.id === model)) {
+      // While editing, keep the saved model unless the list belongs to a newly entered key.
+      if ((!editBase || secret.trim()) && fetched.length > 0 && !fetched.some((m) => m.id === model)) {
         setModel(fetched[0]!.id)
       }
       setResultMsg(
@@ -549,86 +598,144 @@ export function WebCloudConnectorStep({
     }
   }
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault()
-    if (!profile || !session || busy) return
+  const enteredSecret = (): ConnectorSecret | undefined =>
+    secret.trim() ? (isT3 ? { token: secret.trim() } : { apiKey: secret.trim() }) : undefined
+
+  /** Only what the user changed since the edit started, so that nobody else's changes are sent back. */
+  const collectChanges = (base: ConnectorForm): ConnectorChanges => {
+    const name = displayName.trim() || platform.name
+    const endpoint = endpointUrl.trim() || (isGemini ? GEMINI_BASE_URL : '')
+    const nextModel = model.trim() || (isGemini ? GEMINI_MODEL : '')
+    return {
+      ...(name !== base.name ? { name } : {}),
+      ...(endpoint && endpoint !== base.endpointUrl
+        ? isGemini ? { baseUrl: endpoint } : isT3 ? { gatewayUrl: endpoint } : {}
+        : {}),
+      ...(platformId === 'qwen' && region !== base.region ? { region } : {}),
+      ...(nextModel && nextModel !== base.model ? { model: nextModel } : {}),
+      ...(isT1ApiKey && systemInstruction !== base.systemInstruction ? { systemInstruction } : {}),
+      ...(isGemini && enableSearchGrounding !== base.enableSearchGrounding ? { enableSearchGrounding } : {}),
+      ...(isGemini && showThinking !== base.showThinking ? { showThinking } : {}),
+      ...(isGemini && thinkingLevel !== base.thinkingLevel
+        ? { thinkingLevel: thinkingLevel === 'default' ? null : thinkingLevel }
+        : {})
+    }
+  }
+
+  const saveEdit = async (opened: HubCloudConnectorView, changes: ConnectorChanges, nextSecret?: ConnectorSecret) => {
+    if (!profile || !session) return
+    if (Object.keys(changes).length === 0 && !nextSecret) {
+      setResultMsg('没有需要保存的更改')
+      return
+    }
+    const auth = {
+      endpointUrl: profile.endpointUrl,
+      accessToken: session.accessToken,
+      clockOffsetMs: profile.clockOffsetMs
+    }
+    const scopeKey = useHubConnectionStore.getState().getActiveScopeKey()
+    const send = async (patch: HubCloudConnectorConfigPatchInput) => {
+      const store = useHubConnectionStore.getState()
+      if (store.getActiveScopeKey() !== scopeKey) throw new Error('服务器账号已切换，未保存。')
+      const { displayName: nextDisplayName, alias: _alias, ...rest } = patch
+      if (nextDisplayName === undefined || !profile.hubId || !opened.accountId || !opened.botId) {
+        return updateHubCloudConnectorConfig(auth, opened.connectorId, patch)
+      }
+      const renamed = await store.renameHubBotConnector({
+        connectorId: opened.connectorId,
+        route: { hubId: profile.hubId, providerId: platformId, accountId: opened.accountId, botId: opened.botId },
+        nextDisplayName,
+        patch: rest
+      })
+      if (!renamed.ok) throw renamed.cause instanceof HubClientError ? renamed.cause : new Error(renamed.error)
+      return renamed.connector
+    }
+    const result = await saveConnectorConfig({
+      opened,
+      changes,
+      secret: nextSecret,
+      models: fetchedModels?.length && providerModels.length ? fetchedModels : undefined,
+      send,
+      read: () => listHubCloudConnectors(auth, false)
+    })
+    if (useHubConnectionStore.getState().getActiveScopeKey() !== scopeKey) return
+    if (result.status === 'conflict') {
+      setConflict(result.conflict)
+      return
+    }
+    if (result.status === 'missing') throw new Error('这个 Bot 已在另一台设备上删除，未保存。')
+    const updated = result.connector
+    startEditing(updated)
+    setResultMsg(
+      `已保存配置并加密落盘（${updated.alias || updated.connectorId} · 模型 ${updated.config?.model ?? '默认'} · 指纹 ${updated.keyFingerprint ?? '已保留'}）` +
+        (result.merged ? '。另一台设备的其他修改已保留。' : '')
+    )
+    await Promise.all([syncActiveHub(), refreshConnectors()])
+  }
+
+  const runSave = async (save: () => Promise<void>) => {
     setBusy(true)
     setError(null)
     setDiagnosis(null)
     setResultMsg(null)
     try {
+      await save()
+    } catch (err) {
+      const msg =
+        err instanceof HubClientError
+          ? err.friendlyMessage
+          : err instanceof Error
+            ? err.message
+            : String(err)
+      const code = err instanceof HubClientError ? err.code : 'CONNECTOR_ENROLL_ERROR'
+      setError(msg)
+      setDiagnosis(diagnoseConnectorError(code, msg))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resolveConflict = (keepMine: boolean) => {
+    if (!conflict || !editBase || busy) return
+    const { current } = conflict
+    const mine = collectChanges(editBase.form)
+    const rest = keepMine
+      ? { changes: mine, secret: enteredSecret() }
+      : withoutConflicts(conflict, mine, enteredSecret())
+    // Continue from the Hub's copy, with what is still unsaved on top of it.
+    const form = formOf(current)
+    const { name, baseUrl, gatewayUrl, thinkingLevel: level, ...others } = rest.changes
+    setEditBase({ connector: current, form })
+    fillForm({
+      ...form,
+      ...(others as Partial<ConnectorForm>),
+      ...(name !== undefined ? { name: String(name) } : {}),
+      ...(baseUrl ?? gatewayUrl ? { endpointUrl: String(baseUrl ?? gatewayUrl) } : {}),
+      ...(level !== undefined ? { thinkingLevel: (level ?? 'default') as ConnectorForm['thinkingLevel'] } : {})
+    })
+    if (!rest.secret) setSecret('')
+    setConflict(null)
+    if (Object.keys(rest.changes).length === 0 && !rest.secret) {
+      startEditing(current)
+      setResultMsg('已采用云端的配置')
+      void refreshConnectors()
+      return
+    }
+    void runSave(() => saveEdit(current, rest.changes, rest.secret))
+  }
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!profile || !session || busy || conflict) return
+    await runSave(async () => {
       const auth = {
         endpointUrl: profile.endpointUrl,
         accessToken: session.accessToken,
         clockOffsetMs: profile.clockOffsetMs
       }
 
-      if (editingConnectorId) {
-        const nextName = displayName.trim() || platform.name
-        const existingConn = useHubConnectionStore
-          .getState()
-          .getActiveScopedData()
-          ?.connectors?.find((c) => c.connectorId === editingConnectorId)
-        const patchBody = {
-          ...(secret.trim()
-            ? {
-                secret: isT3 ? { token: secret.trim() } : { apiKey: secret.trim() }
-              }
-            : {}),
-          config: isGemini
-            ? {
-                baseUrl: endpointUrl.trim() || GEMINI_BASE_URL,
-                model: model.trim() || GEMINI_MODEL,
-                systemInstruction,
-                enableSearchGrounding,
-                showThinking,
-                thinkingLevel: thinkingLevel === 'default' ? null : thinkingLevel,
-                ...(providerModels.length > 0 ? { models: providerModels } : {})
-              }
-            : isT3
-              ? {
-                  gatewayUrl: endpointUrl.trim(),
-                  endpointUrl: endpointUrl.trim(),
-                  ...(model.trim() ? { model: model.trim() } : {})
-                }
-              : {
-                  ...(platformId === 'qwen' ? { region } : {}),
-                  ...(model.trim() ? { model: model.trim() } : {}),
-                  systemInstruction,
-                  ...(providerModels.length > 0 ? { models: providerModels } : {})
-                }
-        }
-
-        let updated: HubCloudConnectorView
-        if (existingConn && profile.hubId && existingConn.accountId && existingConn.botId) {
-          const renameRes = await useHubConnectionStore.getState().renameHubBotConnector({
-            connectorId: editingConnectorId,
-            route: {
-              hubId: profile.hubId,
-              providerId: platformId,
-              accountId: existingConn.accountId,
-              botId: existingConn.botId
-            },
-            nextDisplayName: nextName,
-            patch: patchBody
-          })
-          if (!renameRes.ok) {
-            throw new Error(renameRes.error)
-          }
-          updated = renameRes.connector
-        } else {
-          updated = await updateHubCloudConnectorConfig(auth, editingConnectorId, {
-            displayName: nextName,
-            alias: nextName,
-            ...patchBody
-          })
-          await syncActiveHub()
-        }
-        setSecret('')
-        setResultMsg(
-          `已保存配置并加密落盘（${updated.alias || updated.connectorId} · 模型 ${updated.config?.model ?? model} · 指纹 ${updated.keyFingerprint ?? '已保留'}）`
-        )
-        await refreshConnectors()
+      if (editBase) {
+        await saveEdit(editBase.connector, collectChanges(editBase.form), enteredSecret())
       } else {
         const res = await registerHubCloudConnector(auth, {
           providerId: platformId,
@@ -662,8 +769,7 @@ export function WebCloudConnectorStep({
                   : {})
               }
         })
-        setSecret('')
-        setEditingConnectorId(res.connectorId)
+        startEditing(res)
         if (res.conversationId) {
           setCreatedConversationId(res.conversationId)
         }
@@ -676,19 +782,7 @@ export function WebCloudConnectorStep({
           setActiveSurface('hub-conversation')
         }
       }
-    } catch (err) {
-      const msg =
-        err instanceof HubClientError
-          ? err.friendlyMessage
-          : err instanceof Error
-            ? err.message
-            : String(err)
-      const code = err instanceof HubClientError ? err.code : 'CONNECTOR_ENROLL_ERROR'
-      setError(msg)
-      setDiagnosis(diagnoseConnectorError(code, msg))
-    } finally {
-      setBusy(false)
-    }
+    })
   }
 
   const handleTestConnector = async (connectorId: string) => {
@@ -816,7 +910,18 @@ export function WebCloudConnectorStep({
           </Button>
         </div>
       ) : (
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3 text-[12.5px]">
+        <>
+        {conflict && editBase && (
+          <ConnectorConflictNotice
+            conflict={conflict}
+            changes={collectChanges(editBase.form)}
+            busy={busy}
+            onKeepMine={() => resolveConflict(true)}
+            onUseCloud={() => resolveConflict(false)}
+          />
+        )}
+        {/* Nothing may change while a save is running or a conflict is open. */}
+        <form inert={busy || conflict !== null} onSubmit={(e) => void handleSubmit(e)} className="space-y-3 text-[12.5px]">
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-sunken/70 px-3 py-2 text-[11.5px] text-ink-secondary">
             <span className="inline-flex items-center gap-1.5">
               <ShieldCheck className="size-3.5 text-status-online-ink" aria-hidden />
@@ -1296,6 +1401,7 @@ export function WebCloudConnectorStep({
             </div>
           )}
         </form>
+        </>
       )}
     </div>
   )

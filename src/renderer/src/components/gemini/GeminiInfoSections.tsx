@@ -1,5 +1,5 @@
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { RefreshCw, Settings2 } from 'lucide-react'
 import {
   GEMINI_BASE_URL,
@@ -21,12 +21,23 @@ import {
   updateHubCloudConnectorConfig,
   type HubCloudConnectorView
 } from '@/services/hubClient'
+import { ConnectorConflictNotice } from '@/components/add-bot/ConnectorConflictNotice'
+import {
+  connectorValue,
+  saveConnectorConfig,
+  type ConnectorChanges,
+  type ConnectorConflict
+} from '@/services/connectorConfigSave'
 import { QWEN_MODEL } from '@shared/qwen'
 import { DOUBAO_MODEL, DOUBAO_MODELS } from '@shared/doubao'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import type { Bot } from '@/types'
 import { geminiField } from './GeminiConnectForm'
+
+type DraftField = 'systemInstruction' | 'model' | 'temperature'
+/** Unsaved input, with the connector as it was when the input began. */
+type Drafts = Partial<Record<DraftField, { readonly value: string; readonly opened: HubCloudConnectorView }>>
 
 /**
  * Reusable Hub-backed Gemini per-Bot inspector panel (works in Web AND Desktop
@@ -65,9 +76,8 @@ export function HubGeminiConfigSection({
       ? DOUBAO_MODELS.map((m) => ({ id: m.id, label: m.label, thinking: true }))
       : []
   )
-  const [instruction, setInstruction] = useState('')
-  const [manualModel, setManualModel] = useState('')
-  const [temperatureInput, setTemperatureInput] = useState('')
+  const [drafts, setDrafts] = useState<Drafts>({})
+  const [pending, setPending] = useState<{ conflict: ConnectorConflict; changes: ConnectorChanges } | null>(null)
   const [busy, setBusy] = useState(false)
   const [refreshingModels, setRefreshingModels] = useState(false)
   const [error, setError] = useState('')
@@ -98,6 +108,9 @@ export function HubGeminiConfigSection({
       const scUpd = sc.updatedAtMs ?? 0
       const exUpd = existing.updatedAtMs ?? 0
       // Prefer whichever connector snapshot is strictly newer; on equal version+timestamp merge with store precedence
+      if (scVer === exVer && (existing.configReadVersion ?? 0) > (sc.configReadVersion ?? 0)) {
+        continue // A live event raised the store's version without carrying every field.
+      }
       if (scVer > exVer || (scVer === exVer && scUpd > exUpd)) {
         merged.set(sc.connectorId, sc)
       } else if (scVer === exVer && scUpd === exUpd) {
@@ -141,61 +154,60 @@ export function HubGeminiConfigSection({
     void loadConnectors()
   }, [loadConnectors])
 
-  const lastSyncedSigRef = useRef<string>('')
+  const savedModels = connector?.config?.models
   useEffect(() => {
-    if (!connector) return
-    const sig = [
-      connector.connectorId,
-      connector.configVersion ?? 0,
-      connector.updatedAtMs ?? 0,
-      connector.config?.model ?? '',
-      connector.config?.temperature ?? '',
-      connector.config?.systemInstruction ?? ''
-    ].join('|')
-    if (sig === lastSyncedSigRef.current) return
-    lastSyncedSigRef.current = sig
-    setInstruction(connector.config?.systemInstruction ?? '')
-    setManualModel(connector.config?.model ?? '')
-    setTemperatureInput(
-      typeof connector.config?.temperature === 'number'
-        ? String(connector.config.temperature)
-        : ''
-    )
-    if (Array.isArray(connector.config?.models) && connector.config.models.length > 0) {
-      setModels([...connector.config.models])
-    }
-  }, [
-    connector?.connectorId,
-    connector?.configVersion,
-    connector?.updatedAtMs,
-    connector?.config?.systemInstruction,
-    connector?.config?.model,
-    connector?.config?.temperature,
-    connector?.config?.models
-  ])
+    if (savedModels && savedModels.length > 0) setModels([...savedModels])
+  }, [connector?.connectorId, savedModels])
 
-  const savePatch = async (patch: {
-    model?: string
-    systemInstruction?: string
-    temperature?: number | null
-    enableSearchGrounding?: boolean
-    showThinking?: boolean
-    thinkingLevel?: 'low' | 'medium' | 'high' | null
-  }) => {
-    if (!auth || !connector) return
+  const draftOf = (field: DraftField) =>
+    drafts[field]?.opened.connectorId === connector?.connectorId ? drafts[field] : undefined
+
+  /** Unsaved input stays, and stays based on what was shown when it began, whatever else changes. */
+  const edit = (field: DraftField, value: string) => {
+    if (!connector) return
+    const opened = draftOf(field)?.opened ?? connector
+    const untouched = value === String(connectorValue(opened, field) ?? '')
+    setDrafts((prev) => ({ ...prev, [field]: untouched ? undefined : { value, opened } }))
+  }
+
+  const dropDrafts = (changes: ConnectorChanges) =>
+    setDrafts((prev) => Object.fromEntries(
+      Object.entries(prev).filter(([field]) => !(field in changes))
+    ))
+
+  const remember = (next: HubCloudConnectorView) =>
+    setConnectors((prev) =>
+      prev.some((c) => c.connectorId === next.connectorId)
+        ? prev.map((c) => (c.connectorId === next.connectorId ? next : c))
+        : [next, ...prev]
+    )
+
+  const save = async (changes: ConnectorChanges, opened = connector) => {
+    if (!auth || !opened) return
+    const scopeKey = useHubConnectionStore.getState().getActiveScopeKey()
     setBusy(true)
     setError('')
     setStatusMsg('')
     try {
-      const updated = await updateHubCloudConnectorConfig(auth, connector.connectorId, {
-        config: patch
+      const result = await saveConnectorConfig({
+        opened,
+        changes,
+        send: (patch) => updateHubCloudConnectorConfig(auth, opened.connectorId, patch),
+        read: () => listHubCloudConnectors(auth, false)
       })
-      setConnectors((prev) =>
-        prev.some((c) => c.connectorId === updated.connectorId)
-          ? prev.map((c) => (c.connectorId === updated.connectorId ? updated : c))
-          : [updated, ...prev]
-      )
-      setStatusMsg('已保存并生效于下次真实请求')
+      if (useHubConnectionStore.getState().getActiveScopeKey() !== scopeKey) return
+      if (result.status === 'missing') {
+        setError('这个 Bot 已在另一台设备上删除，未保存。')
+        return
+      }
+      if (result.status === 'conflict') {
+        remember(result.conflict.current)
+        setPending({ conflict: result.conflict, changes })
+        return
+      }
+      remember(result.connector)
+      dropDrafts(changes)
+      setStatusMsg(result.merged ? '已保存，另一台设备的其他修改已保留' : '已保存并生效于下次真实请求')
       void syncActiveHub()
     } catch (err) {
       setError(
@@ -207,6 +219,17 @@ export function HubGeminiConfigSection({
       )
     } finally {
       setBusy(false)
+    }
+  }
+
+  const resolveConflict = (keepMine: boolean) => {
+    if (!pending) return
+    setPending(null)
+    if (keepMine) {
+      void save(pending.changes, pending.conflict.current)
+    } else {
+      dropDrafts(pending.changes)
+      setStatusMsg('已采用云端的配置')
     }
   }
 
@@ -283,12 +306,33 @@ export function HubGeminiConfigSection({
     )
   }
 
-  const savedInstruction = connector.config?.systemInstruction ?? ''
+  const instruction = draftOf('systemInstruction')?.value ?? connector.config?.systemInstruction ?? ''
+  const manualModel = draftOf('model')?.value ?? connector.config?.model ?? ''
+  const temperatureInput = draftOf('temperature')?.value ?? String(connector.config?.temperature ?? '')
+  const saveDraft = (field: DraftField, value: string | number) => {
+    const draft = draftOf(field)
+    if (draft) void save({ [field]: value }, draft.opened)
+  }
+  const saveTemperature = () => {
+    const parsed = Number(temperatureInput)
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) saveDraft('temperature', parsed)
+  }
+  const openConflict = pending?.conflict.current.connectorId === connector.connectorId ? pending : null
   const currentThinkingLevel = connector.config?.thinkingLevel ?? 'default'
 
   return (
+    <div className="min-w-0 space-y-2">
+    {openConflict && (
+      <ConnectorConflictNotice
+        conflict={openConflict.conflict}
+        changes={openConflict.changes}
+        busy={busy}
+        onKeepMine={() => resolveConflict(true)}
+        onUseCloud={() => resolveConflict(false)}
+      />
+    )}
     <fieldset
-      disabled={busy}
+      disabled={busy || openConflict !== null}
       data-testid={`hub-gemini-inspector-${connector.connectorId}`}
       className={compact ? 'min-w-0 space-y-2 overflow-hidden rounded-xl border border-line bg-canvas/60 p-2.5 text-xs' : 'min-w-0 space-y-2.5 overflow-hidden text-xs'}
     >
@@ -318,7 +362,7 @@ export function HubGeminiConfigSection({
       <Select
         aria-label={t('Model')}
         value={currentModel}
-        onValueChange={(nextModel) => void savePatch({ model: nextModel })}
+        onValueChange={(nextModel) => void save({ model: nextModel })}
         options={modelOptions}
       />
 
@@ -327,7 +371,7 @@ export function HubGeminiConfigSection({
           <input
             type="text"
             value={manualModel}
-            onChange={(e) => setManualModel(e.target.value)}
+            onChange={(e) => edit('model', e.target.value)}
             placeholder="或手填模型 / 接入点 ID"
             className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 font-mono text-[11px] text-ink"
           />
@@ -336,7 +380,7 @@ export function HubGeminiConfigSection({
             size="sm"
             variant="secondary"
             disabled={busy || !manualModel.trim() || manualModel.trim() === currentModel}
-            onClick={() => void savePatch({ model: manualModel.trim() })}
+            onClick={() => saveDraft('model', manualModel.trim())}
           >
             应用
           </Button>
@@ -349,7 +393,7 @@ export function HubGeminiConfigSection({
             <input
               type="checkbox"
               checked={connector.config?.enableSearchGrounding === true}
-              onChange={(e) => void savePatch({ enableSearchGrounding: e.target.checked })}
+              onChange={(e) => void save({ enableSearchGrounding: e.target.checked })}
               data-testid={`inspector-gemini-search-${connector.connectorId}`}
             />
             {t('Ground answers with Google Search')}
@@ -359,7 +403,7 @@ export function HubGeminiConfigSection({
             <input
               type="checkbox"
               checked={connector.config?.showThinking === true}
-              onChange={(e) => void savePatch({ showThinking: e.target.checked })}
+              onChange={(e) => void save({ showThinking: e.target.checked })}
               data-testid={`inspector-gemini-thinking-${connector.connectorId}`}
             />
             {t('Show thought summaries')}
@@ -371,7 +415,7 @@ export function HubGeminiConfigSection({
               value={currentThinkingLevel}
               onChange={(e) => {
                 const v = e.target.value as 'default' | 'low' | 'medium' | 'high'
-                void savePatch({ thinkingLevel: v === 'default' ? null : v })
+                void save({ thinkingLevel: v === 'default' ? null : v })
               }}
               data-testid={`inspector-gemini-thinking-level-${connector.connectorId}`}
               className="h-7 rounded-lg border border-line bg-surface px-2 text-[11px] text-ink outline-none focus:border-accent-500"
@@ -401,34 +445,16 @@ export function HubGeminiConfigSection({
             aria-label="Temperature"
             data-testid={`inspector-provider-temperature-${connector.connectorId}`}
             value={temperatureInput !== '' ? Number(temperatureInput) : 1}
-            onChange={(e) => setTemperatureInput(e.target.value)}
-            onMouseUp={() => {
-              const parsed = Number(temperatureInput)
-              if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
-                void savePatch({ temperature: parsed })
-              }
-            }}
-            onTouchEnd={() => {
-              const parsed = Number(temperatureInput)
-              if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
-                void savePatch({ temperature: parsed })
-              }
-            }}
-            onKeyUp={() => {
-              const parsed = Number(temperatureInput)
-              if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
-                void savePatch({ temperature: parsed })
-              }
-            }}
+            onChange={(e) => edit('temperature', e.target.value)}
+            onMouseUp={saveTemperature}
+            onTouchEnd={saveTemperature}
+            onKeyUp={saveTemperature}
             className="h-1.5 min-w-0 flex-1 accent-accent-600"
           />
           {temperatureInput !== '' && (
             <button
               type="button"
-              onClick={() => {
-                setTemperatureInput('')
-                void savePatch({ temperature: null })
-              }}
+              onClick={() => void save({ temperature: null }, draftOf('temperature')?.opened)}
               className="shrink-0 rounded border border-line bg-surface px-1.5 py-0.5 text-[10.5px] text-ink-muted hover:bg-hover hover:text-ink"
             >
               默认
@@ -445,7 +471,7 @@ export function HubGeminiConfigSection({
           value={instruction}
           data-testid={`inspector-gemini-system-prompt-${connector.connectorId}`}
           placeholder="为该 Bot 单独设定系统提示词…"
-          onChange={(e) => setInstruction(e.target.value)}
+          onChange={(e) => edit('systemInstruction', e.target.value)}
         />
       </label>
 
@@ -454,9 +480,9 @@ export function HubGeminiConfigSection({
           type="button"
           size="sm"
           variant="primary"
-          disabled={busy || instruction === savedInstruction}
+          disabled={busy || !draftOf('systemInstruction')}
           data-testid={`inspector-gemini-save-prompt-${connector.connectorId}`}
-          onClick={() => void savePatch({ systemInstruction: instruction })}
+          onClick={() => saveDraft('systemInstruction', instruction)}
         >
           {t('Save')}
         </Button>
@@ -481,6 +507,7 @@ export function HubGeminiConfigSection({
         </p>
       )}
     </fieldset>
+    </div>
   )
 }
 
