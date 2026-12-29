@@ -585,6 +585,28 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     assert_eq!(dm3["conversation"]["conversationId"], conv_id);
 
     // 3. Turn 1 posted from Web (WITHOUT explicit mentions -> auto-routes primaryBotRoute with jobPurpose=direct_dm)
+    let jobs_url = format!("{}/nodes/{}/collab-jobs", api, node_id);
+    let claim_url = format!("{jobs_url}/claim");
+    let (status, empty) = post_json(
+        &client,
+        &claim_url,
+        &tok_mac,
+        json!({"waitMs": 0, "directDmBotKeys": [grok_rk]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(empty["leases"], json!([]));
+    let claim = post_json(
+        &client,
+        &claim_url,
+        &tok_mac,
+        json!({"waitMs": 25000, "directDmBotKeys": [grok_rk, muse_rk]}),
+    );
+    let mut claim = Box::pin(claim);
+    use tokio::time::{timeout, Duration};
+    assert!(timeout(Duration::from_millis(150), &mut claim)
+        .await
+        .is_err());
     let (st, msg1) = post_json(
         &client,
         &format!("{}/conversations/{}/messages", api, conv_id),
@@ -598,15 +620,9 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     assert_eq!(msg1["routingReceipts"][0]["relayState"], "queued");
     assert_eq!(msg1["relayJobs"][0]["status"], "queued");
 
-    // Mac LocalRelayWorker claims via directDmBotKeys
-    let jobs_url = format!("{}/nodes/{}/collab-jobs", api, node_id);
-    let (st, cl1) = post_json(
-        &client,
-        &format!("{}/claim", jobs_url),
-        &tok_mac,
-        json!({ "waitMs": 500, "directDmBotKeys": [grok_rk, muse_rk] }),
-    )
-    .await;
+    let (st, cl1) = timeout(Duration::from_secs(3), claim)
+        .await
+        .expect("enqueue must wake long poll");
     assert_eq!(st, 200, "{cl1}");
     let lease1 = &cl1["leases"][0];
     assert_eq!(lease1["jobPurpose"], "direct_dm");
@@ -800,7 +816,7 @@ async fn test_queued_offline_full_lifecycle_restart_recovery_cancel_revoke_and_r
     .unwrap();
 
     let client = reqwest::Client::new();
-    let (tok_mac, _) = login_device(
+    let (tok_mac, mac_id) = login_device(
         &client,
         &base,
         "synth_r769_off_owner",
@@ -1120,6 +1136,14 @@ async fn test_queued_offline_full_lifecycle_restart_recovery_cancel_revoke_and_r
     assert_eq!(exp_live["state"], "timeout");
     assert_eq!(exp_live["errorCode"], "OFFLINE_QUEUE_TTL_EXPIRED");
 
+    use tokio::time::{timeout, Duration};
+    let claim_url = format!("{api}/nodes/{node_id}/collab-jobs/claim");
+    let wait = || Box::pin(post_json(&client, &claim_url, &tok_mac,
+        json!({"waitMs": 25000, "directDmBotKeys": [muse_rk]})));
+    let mut pending = wait();
+    assert!(timeout(Duration::from_millis(150), &mut pending)
+        .await
+        .is_err());
     // 7. User cancels QueuedOffline job -> cancelled + cancellationOutcome='queued_cancelled'
     let (st, cancel_resp) = post_json(
         &client,
@@ -1132,6 +1156,11 @@ async fn test_queued_offline_full_lifecycle_restart_recovery_cancel_revoke_and_r
     )
     .await;
     assert_eq!(st, 200, "{cancel_resp}");
+    let (status, empty) = timeout(Duration::from_secs(3), pending)
+        .await
+        .expect("cancel wakes claim");
+    assert_eq!(status, 200);
+    assert_eq!(empty["leases"], json!([]));
     assert_eq!(cancel_resp["job"]["state"], "cancelled");
     assert_eq!(cancel_resp["job"]["cancellationOutcome"], "queued_cancelled");
 
@@ -1216,6 +1245,22 @@ async fn test_queued_offline_full_lifecycle_restart_recovery_cancel_revoke_and_r
     assert_eq!(st, 200, "{comp}");
     assert_eq!(comp["state"], "completed");
 
+    let mut pending = wait();
+    assert!(timeout(Duration::from_millis(150), &mut pending)
+        .await
+        .is_err());
+    let (status, _) = post_json(
+        &client,
+        &format!("{api}/auth/devices/{mac_id}/revoke"),
+        &tok_web,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = timeout(Duration::from_secs(3), pending)
+        .await
+        .expect("revocation wakes claim");
+    assert_eq!(status, 401);
     let _ = storage;
     handle.abort();
 }
@@ -1727,7 +1772,7 @@ async fn test_directory_incremental_metadata_version_guard_tombstone_and_reused_
     assert!(ok_tomb["bot"]["tombstonedAtMs"].as_i64().is_some());
 
     // Confirm non-human / non-DM direct_dm job is rejected even if forged directly in job state
-    let mut inner = hub.inner.write().unwrap();
+    let inner = hub.inner.read().unwrap();
     assert!(inner
         .event_log
         .bots

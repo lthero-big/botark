@@ -118,6 +118,9 @@ echo "[rollback-drill] Step 3/4: Simulating post-migration failure/corruption in
 rm -f "$WORK_DIR/migrated-target/event-log.json" "$WORK_DIR/migrated-target/connectors-vault.json"
 printf '{"corrupted":true}\n' > "$WORK_DIR/migrated-target/security-state.json"
 chmod 0600 "$WORK_DIR/migrated-target/security-state.json"
+if [[ -f "$WORK_DIR/migrated-target/replay-state.json" ]]; then
+  printf '%s\n' '{"corrupted":true}' > "$WORK_DIR/migrated-target/replay-state.json"
+fi
 
 echo "[rollback-drill] Step 4/4: Executing one-click rollback restore & verifying zero data/audit loss"
 POST_OUT="$("$SCRIPT_DIR/restore.sh" "$ARCHIVE_PATH" "$WORK_DIR/migrated-target" "${RESTORE_EXTRA[@]}")"
@@ -132,7 +135,7 @@ if [[ -n "$PRE_SUMMARY" && "$PRE_SUMMARY" != "$POST_SUMMARY" ]]; then
 fi
 
 # Verify byte-level equality between source encrypted files and rolled-back target
-for fname in event-log.json content-slots.json security-state.json users-state.json connectors-vault.json; do
+for fname in event-log.json content-slots.json security-state.json replay-state.json users-state.json connectors-vault.json; do
   if [[ -f "${SOURCE_DIR}/${fname}" ]]; then
     cmp -s "${SOURCE_DIR}/${fname}" "${WORK_DIR}/migrated-target/${fname}" || {
       echo "[rollback-drill] FATAL: rolled-back file differs from original backup source: ${fname}" >&2

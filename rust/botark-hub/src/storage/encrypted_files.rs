@@ -1,4 +1,4 @@
-//! Atomic `0600` AES-256-GCM (`botark-hub-enc-v1`) 5-file storage backend.
+//! Atomic `0600` AES-256-GCM (`botark-hub-enc-v1`) legacy + replay storage backend.
 //!
 //! Byte-compatible with TS Hub Prototype files under `data_dir` (`0700`):
 //! - `event-log.json` (master key)
@@ -9,7 +9,7 @@
 
 use crate::crypto::{
     decode_master_key, decrypt_at_rest, decrypt_attachment_blob, derive_attachment_key_base64url,
-    derive_tz2b_vault_key_base64url, encrypt_at_rest, encrypt_attachment_blob, random_hex,
+    derive_tz2b_vault_key_base64url, encrypt_buffer, encrypt_attachment_blob, random_hex,
 };
 use crate::error::{HubError, HubResult};
 use crate::models::{
@@ -96,11 +96,25 @@ impl EncryptedFileStorageBackend {
 
     fn save_encrypted<T: Serialize>(&self, filename: &str, value: &T, key: &str) -> HubResult<()> {
         ensure_dir_0700(&self.dir_path)?;
-        let plaintext = serde_json::to_string_pretty(value)
-            .map_err(|e| HubError::internal(format!("Failed to serialize {}: {}", filename, e)))?;
-        let encrypted = encrypt_at_rest(&plaintext, key)?;
         let path = self.dir_path.join(filename);
-        write_atomic_0600(&path, encrypted.as_bytes())
+        // Estimate plaintext from the previous base64 envelope, leaving room
+        // for incremental growth and the GCM tag. Bound the untrusted hint.
+        let capacity = fs::symlink_metadata(&path)
+            .map(|m| m.len().min(16 << 20) as usize * 3 / 4 + 4096)
+            .unwrap_or(4096);
+        let mut plaintext = Vec::with_capacity(capacity);
+        serde_json::to_writer(&mut plaintext, value)
+            .map_err(|e| HubError::internal(format!("Failed to serialize {}: {}", filename, e)))?;
+        let encrypted = encrypt_buffer(plaintext, key, rand::random())?;
+        let result = write_atomic_0600(&path, encrypted.as_bytes());
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if encrypted.len() >= 1 << 20 {
+            drop(encrypted);
+            // SAFETY: thread-safe glibc hint, no pointers. Zero released
+            // pages is normal when the buffers were already unmapped.
+            unsafe { libc::malloc_trim(0) };
+        }
+        result
     }
 }
 
@@ -164,6 +178,12 @@ pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> HubResult<()> {
         )));
     }
     enforce_file_0600(path);
+    #[cfg(unix)]
+    if path.ends_with("replay-state.json") {
+        fs::File::open(path.parent().unwrap())
+            .and_then(|f| f.sync_all())
+            .map_err(|e| HubError::internal(format!("Replay directory sync failed: {e}")))?;
+    }
     Ok(())
 }
 
@@ -189,7 +209,27 @@ impl StorageBackend for EncryptedFileStorageBackend {
     }
 
     fn load_security_state(&self) -> HubResult<Option<SecurityStateSnapshot>> {
-        self.load_encrypted(FILE_SECURITY_STATE, self.master_key.as_str())
+        let mut cold: Option<SecurityStateSnapshot> =
+            self.load_encrypted(FILE_SECURITY_STATE, self.master_key.as_str())?;
+        let hot: Option<crate::replay::ReplaySnapshot> =
+            self.load_encrypted("replay-state.json", self.master_key.as_str())?;
+        if cold.is_none() && hot.is_some() {
+            return Err(HubError::internal("Missing security-state.json"));
+        }
+        if let Some(c) = cold.as_mut() {
+            if let Some(h) = hot {
+                h.merge(c)?;
+            } else if c.replay_split {
+                return Err(HubError::internal("Missing replay-state.json"));
+            }
+            c.replay_split = false; // portable snapshot for export to integrated backends
+        }
+        Ok(cold)
+    }
+
+    fn save_replay(&self, snapshot: &crate::replay::ReplaySnapshot) -> HubResult<bool> {
+        self.save_encrypted("replay-state.json", snapshot, self.master_key.as_str())?;
+        Ok(true)
     }
 
     fn save_security_state(&self, snapshot: &SecurityStateSnapshot) -> HubResult<()> {

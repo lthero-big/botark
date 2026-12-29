@@ -76,6 +76,11 @@ pub fn validate_artifact_id(artifact_id: &str) -> HubResult<()> {
 }
 
 pub trait StorageBackend: Send + Sync {
+    /// False selects the original integrated security snapshot backend.
+    fn save_replay(&self, _: &crate::replay::ReplaySnapshot) -> HubResult<bool> {
+        Ok(false)
+    }
+
     fn backend_name(&self) -> &'static str;
 
     fn load_event_log(&self) -> HubResult<Option<EventLogSnapshot>>;

@@ -38,6 +38,21 @@ pub struct ReportedBotGroup {
 pub struct ReportedBotGroups(Vec<ReportedBotGroup>);
 
 impl ReportedBotGroups {
+    pub(super) fn restore(
+        &mut self,
+        ctx: &RequestContext,
+        route: &str,
+        old: Option<ReportedBotGroup>,
+    ) {
+        if let Some(i) = self.0.iter().position(|r| r.is_for(ctx, route)) {
+            if let Some(value) = old {
+                self.0[i] = value;
+            } else {
+                self.0.remove(i);
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

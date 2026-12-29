@@ -1559,6 +1559,21 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
 
     // Case B: First write (`save_connectors_vault`) succeeds, SECOND write (`save_event_log`) fails ->
     // 500, memory rolled back, compensating vault rollback on storage, zero WS broadcast, restart consistent!
+    // Fill the retention ring so a staged PATCH actually evicts a prefix.
+    let original = {
+        let mut inner = hub.inner.write().unwrap();
+        let log = &mut inner.event_log;
+        let original = log.clone();
+        let mut event = log.config_events.last().unwrap().clone();
+        while log.config_events.len() < 2048 {
+            log.config_seq += 1;
+            event.config_seq = log.config_seq;
+            event.event_id = format!("retention-{}", log.config_seq);
+            log.config_events.push(event.clone());
+        }
+        original
+    };
+    let full = serde_json::to_value(&hub.inner.read().unwrap().event_log).unwrap();
     let vault_saves_before_b = backing_store.vault_save_count.load(Ordering::SeqCst);
     backing_store
         .fail_event_log_saves_remaining
@@ -1571,6 +1586,11 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
     )
     .await;
     assert_eq!(st_fail2, 500, "event_log write failure must return 500");
+    {
+        let mut inner = hub.inner.write().unwrap();
+        assert_eq!(serde_json::to_value(&inner.event_log).unwrap(), full);
+        inner.event_log = original;
+    }
     assert_eq!(
         backing_store.vault_save_count.load(Ordering::SeqCst),
         vault_saves_before_b + 2,
@@ -1875,11 +1895,11 @@ async fn group_creation_persist_failure_rolls_back_and_idempotent_retry_broadcas
     )
     .await;
     assert_eq!(st1, 500);
-    // 1 auth_device + 1 replay + 1 forward idempotency + 1 compensating rollback = +4
+    // Read-only auth + integrated replay + forward idempotency + compensating rollback = +3
     assert_eq!(
         backing_store.security_save_count.load(Ordering::SeqCst),
-        sec_saves_before_step1 + 4,
-        "expected auth_device + replay + forward idempotency + compensating rollback security_state saves"
+        sec_saves_before_step1 + 3,
+        "expected replay + forward idempotency + compensating rollback security_state saves"
     );
     assert_ws_barrier_clean(&mut ws_web, "no WS on create event_log failure").await;
 

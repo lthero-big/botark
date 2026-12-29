@@ -19,11 +19,10 @@ use crate::crypto::{
 use crate::error::{HubError, HubResult};
 use crate::models::*;
 use crate::security::{
-    assert_no_local_credential_upload, assert_no_secrets,
-    build_clear_refresh_cookie_header, build_set_refresh_cookie_header,
-    create_initial_replay_window, format_refresh_cookie_value, is_valid_entity_id,
-    is_valid_idempotency_key, is_valid_refresh_idempotency_key, is_valid_username,
-    redact_secrets_in_text, sign_web_csrf_token, verify_and_advance_replay_window,
+    assert_no_local_credential_upload, assert_no_secrets, build_clear_refresh_cookie_header,
+    build_set_refresh_cookie_header, create_initial_replay_window, format_refresh_cookie_value,
+    is_valid_entity_id, is_valid_idempotency_key, is_valid_refresh_idempotency_key,
+    is_valid_username, redact_secrets_in_text, sign_web_csrf_token,
     verify_and_extract_refresh_cookie_value, verify_web_csrf_token, CookieScanResult,
     EffectiveScheme, LoginFailureTracker, RateLimiter, ReplayGuard, WeightedRateLimiter,
     DEFAULT_HTTP_REPLAY_SKEW_MS,
@@ -36,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{mpsc, watch, Semaphore};
 use zeroize::Zeroizing;
 
@@ -615,18 +614,21 @@ pub struct PendingStorageCompensation {
     pub security_state_rollback_pending: bool,
 }
 
+mod undo;
+
 pub struct HubInner {
+    evicted_config: Option<Vec<ConfigSyncEventRecord>>,
     pub event_log: EventLogSnapshot,
     pub content_slots: ContentSlotsSnapshot,
     pub security_state: SecurityStateSnapshot,
     pub users_state: UserAuthStateSnapshot,
     pub vault: ConnectorVaultState,
     pub pending_compensation: PendingStorageCompensation,
-    pub replay_guard: ReplayGuard,
+    replay: Mutex<crate::replay::ReplayState>,
+    last_seen: Mutex<HashMap<String, i64>>,
     pub auth_replay_guard: ReplayGuard,
     pub bootstrap_limiter: RateLimiter,
-    pub pre_auth_limiter: RateLimiter,
-    pub device_limiter: RateLimiter,
+    pub device_limiter: Mutex<RateLimiter>,
     pub ref_resolve_limiter: WeightedRateLimiter,
     pub login_failures: LoginFailureTracker,
     pub ws_sessions: HashMap<String, ActiveWsSession>,
@@ -636,6 +638,9 @@ pub struct HubInner {
 }
 
 pub struct HubEngine {
+    pre_auth_limiter: Mutex<RateLimiter>,
+    health_policy: Mutex<RegistrationPolicy>,
+    relay_signals: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     relay: std::sync::Mutex<HashMap<String, relay::Job>>,
     pub(crate) relay_attachment_grants: std::sync::Mutex<HashMap<String, relay::RelayAttachmentGrant>>,
     pub(crate) relay_progress_throttle: std::sync::Mutex<HashMap<String, i64>>,
@@ -803,11 +808,12 @@ impl HubEngine {
             storage.save_security_state(&security_state)?;
         }
 
-        let replay_guard = ReplayGuard::new(
-            DEFAULT_HTTP_REPLAY_SKEW_MS,
-            8192,
-            &security_state.seen_nonces,
-        );
+        let mut replay = crate::replay::ReplayState::new(&security_state);
+        if storage.backend_name() == "encrypted-files" {
+            replay.save(storage.as_ref(), &security_state)?;
+            security_state.replay_split = true;
+            storage.save_security_state(&security_state)?;
+        }
         let auth_replay_guard = ReplayGuard::new(
             DEFAULT_HTTP_REPLAY_SKEW_MS,
             8192,
@@ -833,6 +839,9 @@ impl HubEngine {
         receipt_seal_key.copy_from_slice(&random_bytes(32));
 
         let hub = Arc::new(Self {
+            pre_auth_limiter: Mutex::new(pre_auth_limiter),
+            health_policy: Mutex::new(users_state.registration_policy),
+            relay_signals: Default::default(),
             config,
             storage,
             context_governance: ContextGovernanceEngine::new(),
@@ -854,17 +863,18 @@ impl HubEngine {
             google_jwks: Arc::new(crate::google_jwks::GoogleJwksCache::new()),
             collab_cancel_tokens: RwLock::new(HashMap::new()),
             inner: RwLock::new(HubInner {
+                evicted_config: None,
                 event_log,
                 content_slots,
                 security_state,
                 users_state,
                 vault,
                 pending_compensation: PendingStorageCompensation::default(),
-                replay_guard,
+                replay: Mutex::new(replay),
+                last_seen: Default::default(),
                 auth_replay_guard,
                 bootstrap_limiter: RateLimiter::new(5, 60000),
-                pre_auth_limiter,
-                device_limiter,
+                device_limiter: Mutex::new(device_limiter),
                 ref_resolve_limiter: WeightedRateLimiter::new(
                     message_refs::RESOLVE_RATE_LIMIT_REQUESTS_PER_60S,
                     message_refs::RESOLVE_RATE_LIMIT_REFS_PER_60S,
@@ -880,6 +890,15 @@ impl HubEngine {
         Ok(hub)
     }
 
+    pub(crate) fn relay_signal(&self, tenant: &str) -> Arc<tokio::sync::Notify> {
+        self.relay_signals
+            .lock()
+            .unwrap()
+            .entry(tenant.to_owned())
+            .or_default()
+            .clone()
+    }
+
     fn persist_event_log(&self, inner: &HubInner) -> HubResult<()> {
         self.storage.save_event_log(&inner.event_log)
     }
@@ -889,13 +908,25 @@ impl HubEngine {
     }
 
     pub(crate) fn persist_security_state(&self, inner: &mut HubInner) -> HubResult<()> {
-        inner.security_state.seen_nonces = inner.replay_guard.export_entries(now_ms());
+        inner
+            .replay
+            .get_mut()
+            .unwrap()
+            .checkpoint(&mut inner.security_state);
+        let seen = inner.last_seen.get_mut().unwrap();
+        for d in &mut inner.security_state.devices {
+            if let Some(ts) = seen.remove(&d.device_id) {
+                d.last_seen_at_ms = d.last_seen_at_ms.max(ts);
+            }
+        }
         self.storage.save_security_state(&inner.security_state)
     }
 
     pub(crate) fn persist_users_state(&self, inner: &mut HubInner) -> HubResult<()> {
         inner.users_state.seen_nonces = inner.auth_replay_guard.export_entries(now_ms());
-        self.storage.save_users_state(&inner.users_state)
+        self.storage.save_users_state(&inner.users_state)?;
+        *self.health_policy.lock().unwrap() = inner.users_state.registration_policy;
+        Ok(())
     }
 
     fn persist_vault(&self, inner: &HubInner) -> HubResult<()> {
@@ -1117,7 +1148,7 @@ impl HubEngine {
                 "enabled": true,
                 "protocol": "botark-user-auth/1.0",
                 "selfRegistrationEnabled": false,
-                "registrationPolicy": self.inner.read().unwrap().users_state.registration_policy,
+                "registrationPolicy": *self.health_policy.lock().unwrap(),
                 "oauthProviders": self.oauth_enabled_providers(),
                 "endpoints": USER_AUTH_ENDPOINTS
             }
@@ -1287,11 +1318,13 @@ impl HubEngine {
     // -----------------------------------------------------------------------
 
     pub fn enforce_pre_auth_rate_limit(&self, client_ip: &str) -> HubResult<()> {
-        let mut inner = self.inner.write().unwrap();
-        let res = inner
+        let res = self
             .pre_auth_limiter
+            .lock()
+            .unwrap()
             .consume(&format!("pre:{}", client_ip), now_ms());
         if res.is_err() {
+            let mut inner = self.inner.write().unwrap();
             // Correlate denials within this process without persisting raw addresses.
             static SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             let salt = SALT.get_or_init(|| random_hex(32));
@@ -1392,26 +1425,22 @@ impl HubEngine {
             None => None,
         };
 
-        let mut inner = self.inner.write().unwrap();
-        let res = (|| -> HubResult<()> {
-            inner
-                .replay_guard
-                .verify_and_consume(scope_key, ts, nonce, now_ms())?;
-            if let Some(seq) = client_seq {
-                let dev = inner
-                    .security_state
-                    .devices
-                    .iter_mut()
-                    .find(|d| d.tenant_id == ctx.tenant_id && d.device_id == ctx.device_id)
-                    .ok_or_else(|| {
-                        HubError::unauthorized("Device not registered for replay window tracking")
-                    })?;
-                dev.replay_window = verify_and_advance_replay_window(&dev.replay_window, seq)?;
-            }
-            Ok(())
-        })();
-
-        if res.is_err() {
+        let res = {
+            let inner = self.inner.read().unwrap();
+            let mut replay = inner.replay.lock().unwrap();
+            replay.commit(
+                self.storage.as_ref(),
+                &inner.security_state,
+                &ctx.tenant_id,
+                &ctx.device_id,
+                scope_key,
+                ts,
+                nonce,
+                client_seq,
+            )
+        };
+        if res.as_ref().is_err_and(|e| e.code == "REPLAY_DETECTED") {
+            let mut inner = self.inner.write().unwrap();
             Self::push_audit(
                 &mut inner,
                 "replay.blocked",
@@ -1425,9 +1454,8 @@ impl HubEngine {
                 Some("REPLAY_DETECTED"),
             );
             let _ = self.persist_security_state(&mut inner);
-            return res;
         }
-        self.persist_security_state(&mut inner)
+        res
     }
 
     pub fn verify_signed_envelope(
@@ -1506,14 +1534,16 @@ impl HubEngine {
         }
 
         let scope_key = format!("env:{}:{}", tenant_id, envelope.device_id);
-        inner
-            .replay_guard
-            .verify_and_consume(&scope_key, envelope.sent_at_ms, &envelope.nonce, now)?;
-        let next_win = verify_and_advance_replay_window(
-            &inner.security_state.devices[idx].replay_window,
-            envelope.client_seq,
+        inner.replay.lock().unwrap().commit(
+            self.storage.as_ref(),
+            &inner.security_state,
+            &tenant_id,
+            &envelope.device_id,
+            &scope_key,
+            envelope.sent_at_ms,
+            &envelope.nonce,
+            Some(envelope.client_seq),
         )?;
-        inner.security_state.devices[idx].replay_window = next_win;
         inner.security_state.devices[idx].last_seen_at_ms = now;
 
         let req_scope = match (envelope.resource_type.as_str(), envelope.action.as_str()) {
@@ -2101,9 +2131,50 @@ impl HubEngine {
             return Err(HubError::unauthorized("Authentication failed"));
         }
         let incoming_hash = sha256_hex(clean);
-        let now = now_ms();
+        {
+            let inner = self.inner.read().unwrap();
+            let now = now_ms();
+            if let Some(d) = inner
+                .security_state
+                .devices
+                .iter()
+                .find(|d| safe_equal_str(&d.access_token_hash, &incoming_hash))
+            {
+                ensure_principal_active_locked(&inner, d, allow_change)?;
+                if d.revoked_at_ms.is_none()
+                    && now < d.access_expires_at_ms
+                    && required_scope.is_none_or(|s| d.scopes.iter().any(|x| x == s))
+                    && !inner.pending_cookie_receipts.contains_key(&d.device_id)
+                {
+                    inner
+                        .device_limiter
+                        .lock()
+                        .unwrap()
+                        .consume(&format!("dev:{}", d.device_id), now)?;
+                    inner
+                        .last_seen
+                        .lock()
+                        .unwrap()
+                        .insert(d.device_id.clone(), now);
+                    let mut view = DeviceGrantView::from(d);
+                    view.last_seen_at_ms = now;
+                    return Ok((
+                        view,
+                        RequestContext {
+                            tenant_id: d.tenant_id.clone(),
+                            account_id: d.account_id.clone(),
+                            actor_id: d.owner_id.clone(),
+                            device_id: d.device_id.clone(),
+                            peer_id: d.bound_peer_id.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        // Denials need durable audit, and the first post-refresh use burns a receipt.
+        // Revalidate from scratch after dropping the read lock.
         let mut inner = self.inner.write().unwrap();
-
+        let now = now_ms();
         let pos = inner
             .security_state
             .devices
@@ -2202,6 +2273,8 @@ impl HubEngine {
 
         inner
             .device_limiter
+            .lock()
+            .unwrap()
             .consume(&format!("dev:{}", device_id), now)?;
         inner.security_state.devices[idx].last_seen_at_ms = now;
         // RHEA-708 §4.3: Immediately burn pending cookie refresh receipt upon first use of the new access token
@@ -2213,7 +2286,6 @@ impl HubEngine {
             inner.pending_cookie_receipts.remove(&device_id);
         }
         let view = DeviceGrantView::from(&inner.security_state.devices[idx]);
-        self.persist_security_state(&mut inner)?;
         let ctx = RequestContext {
             tenant_id,
             account_id,
@@ -2313,6 +2385,8 @@ impl HubEngine {
                 )
             };
             if !already_revoked {
+                self.relay_signal(&inner.security_state.devices[idx].tenant_id)
+                    .notify_waiters();
                 inner.security_state.devices[idx].revoked_at_ms = Some(now);
                 Self::disconnect_device_ws_locked(&mut inner, &tenant_id, &device_id, "device_revoked", now);
                 inner
@@ -2617,9 +2691,13 @@ impl HubEngine {
                         .ws_sessions
                         .values()
                         .any(|s| s.device_id == d.device_id && s.tenant_id == d.tenant_id);
+                let mut device = DeviceGrantView::from(d);
+                if let Some(ts) = inner.last_seen.lock().unwrap().get(&d.device_id) {
+                    device.last_seen_at_ms = device.last_seen_at_ms.max(*ts);
+                }
                 let hb_fresh = !is_revoked
                     && token_status == "active"
-                    && (now - d.last_seen_at_ms) <= self.config.online_heartbeat_window_ms;
+                    && (now - device.last_seen_at_ms) <= self.config.online_heartbeat_window_ms;
 
                 let status = if is_revoked {
                     "revoked"
@@ -2632,7 +2710,7 @@ impl HubEngine {
                 };
 
                 ManagedDeviceListItem {
-                    device: DeviceGrantView::from(d),
+                    device,
                     is_current,
                     status: status.to_string(),
                     token_status: token_status.to_string(),
@@ -2728,6 +2806,8 @@ impl HubEngine {
         let now = now_ms();
         inner.pending_cookie_receipts.remove(target_device_id);
         if inner.security_state.devices[idx].revoked_at_ms.is_none() {
+            self.relay_signal(&inner.security_state.devices[idx].tenant_id)
+                .notify_waiters();
             inner.security_state.devices[idx].revoked_at_ms = Some(now);
             Self::disconnect_device_ws_locked(
                 &mut inner,
@@ -3432,6 +3512,8 @@ impl HubEngine {
         };
         inner.pending_cookie_receipts.remove(&device_id);
         if !already_revoked {
+            self.relay_signal(&inner.security_state.devices[idx].tenant_id)
+                .notify_waiters();
             inner.security_state.devices[idx].revoked_at_ms = Some(now);
             Self::disconnect_device_ws_locked(inner, &tenant_id, &device_id, "device_revoked", now);
             inner
@@ -5041,7 +5123,12 @@ impl HubEngine {
         inner.event_log.config_events.push(record.clone());
         if inner.event_log.config_events.len() > MAX_CONFIG_EVENTS {
             let excess = inner.event_log.config_events.len() - MAX_CONFIG_EVENTS;
-            inner.event_log.config_events.drain(0..excess);
+            let removed = inner.event_log.config_events.drain(0..excess);
+            if let Some(undo) = inner.evicted_config.as_mut() {
+                undo.extend(removed);
+            } else {
+                drop(removed);
+            }
             if let Some(first) = inner.event_log.config_events.first() {
                 inner.event_log.min_retained_config_seq = first.config_seq.saturating_sub(1);
             }
@@ -5197,6 +5284,14 @@ impl HubEngine {
     }
 
     fn broadcast_event_locked(&self, inner: &HubInner, event: &HubEvent) {
+        if event.event_type == "group_relay.job_updated"
+            && matches!(
+                event.payload.get("state").and_then(Value::as_str),
+                Some("cancelled" | "revoked_cancelled")
+            )
+        {
+            self.relay_signal(&event.tenant_id).notify_waiters();
+        }
         if event.conversation_id == "__hub__" {
             return;
         }
@@ -6099,8 +6194,11 @@ impl HubEngine {
             ev_payload.insert("allowRelayReturn".into(), json!(a));
         }
 
-        let rollback_event_log = inner.event_log.clone();
-        let rollback_idempotency = inner.security_state.idempotency.clone();
+        let undo = undo::CreateUndo::capture(
+            &inner.event_log,
+            conv_composite_key(&ctx.tenant_id, &conv_id),
+        );
+
         let ev = Self::append_event_locked(
             &mut inner,
             &ctx.tenant_id,
@@ -6124,24 +6222,43 @@ impl HubEngine {
             .or_default();
 
         let has_idempotency = ledger_key.is_some();
-        Self::record_idempotency(
-            &mut inner,
-            ledger_key,
-            payload_hash,
-            ev.event_id.clone(),
-            serde_json::to_value(&conv).unwrap_or(Value::Null),
-            now,
-        );
+        // A live duplicate returned above. Retain the single displaced entry by move.
+        let mut displaced = None;
+        if let Some(key) = ledger_key {
+            let ledger = &mut inner.security_state.idempotency;
+            if let Some(i) = ledger
+                .iter()
+                .position(|v| v.key == key || v.expires_at_ms <= now)
+                .or_else(|| (ledger.len() >= MAX_IDEMPOTENCY_ENTRIES).then_some(0))
+            {
+                displaced = Some((i, ledger.remove(i)));
+            }
+            ledger.push(PersistedIdempotencyEntry {
+                key,
+                payload_hash,
+                event_id: ev.event_id.clone(),
+                response: serde_json::to_value(&conv).unwrap_or(Value::Null),
+                expires_at_ms: now + DEFAULT_IDEMPOTENCY_TTL_MS,
+            });
+        }
+        let rollback_ledger = |inner: &mut HubInner| {
+            if has_idempotency {
+                inner.security_state.idempotency.pop();
+                if let Some((i, entry)) = displaced {
+                    inner.security_state.idempotency.insert(i, entry);
+                }
+            }
+        };
         if has_idempotency {
             if let Err(e) = self.persist_security_state(&mut inner) {
-                inner.event_log = rollback_event_log;
-                inner.security_state.idempotency = rollback_idempotency;
+                undo.restore(&mut inner.event_log);
+                rollback_ledger(&mut inner);
                 return Err(e);
             }
         }
         if let Err(e) = self.persist_event_log(&inner) {
-            inner.event_log = rollback_event_log;
-            inner.security_state.idempotency = rollback_idempotency;
+            undo.restore(&mut inner.event_log);
+            rollback_ledger(&mut inner);
             if has_idempotency {
                 if let Err(comp_err) = self.persist_security_state(&mut inner) {
                     inner.pending_compensation.security_state_rollback_pending = true;
@@ -6357,7 +6474,10 @@ impl HubEngine {
         ev_payload.insert("primaryBotRoute".into(), json!(bot.route));
         ev_payload.insert("targetRouteKey".into(), json!(resolved_route_key));
 
-        let rollback_event_log = inner.event_log.clone();
+        let undo = undo::CreateUndo::capture(
+            &inner.event_log,
+            conv_composite_key(&ctx.tenant_id, &conv_id),
+        );
         let ev = Self::append_event_locked(
             &mut inner,
             &ctx.tenant_id,
@@ -6380,7 +6500,7 @@ impl HubEngine {
             .entry(key)
             .or_default();
         if let Err(e) = self.persist_event_log(&inner) {
-            inner.event_log = rollback_event_log;
+            undo.restore(&mut inner.event_log);
             return Err(e);
         }
         self.broadcast_event_locked(&inner, &ev);
@@ -12213,9 +12333,7 @@ impl HubEngine {
             ndn.as_deref(),
         );
 
-        // The request is valid from here on; snapshot `event_log` before any in-memory mutation
-        // so persistence failures roll back cleanly with zero partial memory/WS visibility.
-        let rollback_event_log = inner.event_log.clone();
+        let mut undo = undo::BotUndo::capture(&inner.event_log, pos, ctx);
         let group_requested = requested_group.is_some();
         let mut record_changed = false;
         if let Some(requested) = requested_group.filter(|_| !client_syncs_groups) {
@@ -12249,7 +12367,7 @@ impl HubEngine {
                 // A new version or a broadcast would make the old client sync and push again.
                 if record_changed {
                     if let Err(e) = self.persist_event_log(&inner) {
-                        inner.event_log = rollback_event_log;
+                        undo.restore(&mut inner, ctx);
                         return Err(e);
                     }
                 }
@@ -12286,6 +12404,7 @@ impl HubEngine {
             );
         }
 
+        inner.evicted_config = Some(Vec::new());
         let delegation_disabled = prev_accepts_delegation && !next.accepts_delegation;
         let mut staged_hub_events: Vec<HubEvent> = Vec::new();
         let mut staged_config_events: Vec<ConfigSyncEventRecord> = Vec::new();
@@ -12296,9 +12415,16 @@ impl HubEngine {
             // Prune ONLY `exposed_bot_keys` (NEVER `direct_dm_bot_keys` or `catalog_bot_keys`)
             // and cancel only non-DirectDm group/collab relay jobs targeting this bot.
             let mut pruned_nodes: Vec<(String, Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
-            for node in &mut inner.event_log.execution_nodes {
+            for (i, node) in inner.event_log.execution_nodes.iter_mut().enumerate() {
                 if node.tenant_id == ctx.tenant_id && node.account_id == ctx.account_id {
                     let before_exp = node.exposed_bot_keys.len();
+                    undo.nodes.extend(
+                        node.exposed_bot_keys
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, k)| *k == route_key)
+                            .map(|(k, _)| (i, k)),
+                    );
                     node.exposed_bot_keys.retain(|k| k != route_key);
                     if node.exposed_bot_keys.len() != before_exp {
                         pruned_nodes.push((
@@ -12398,11 +12524,12 @@ impl HubEngine {
             }
         }
         if narrowed_to_owner_only {
-            for g in &mut inner.event_log.workspace_grants {
+            for (i, g) in inner.event_log.workspace_grants.iter_mut().enumerate() {
                 if g.tenant_id.as_deref() == Some(ctx.tenant_id.as_str())
                     && (g.source.route_key() == route_key || g.target.route_key() == route_key)
                     && g.revoked_at_ms.is_none()
                 {
+                    undo.grants.push(i);
                     g.revoked_at_ms = Some(now);
                 }
             }
@@ -12498,14 +12625,14 @@ impl HubEngine {
                 rec.config_version = cfg_seq;
             }
             if let Err(e) = self.persist_vault(&inner) {
-                inner.event_log = rollback_event_log;
+                undo.restore(&mut inner, ctx);
                 if let Some((prev_cid, prev_rec)) = prev_connector {
                     inner.vault.records.insert(prev_cid, prev_rec);
                 }
                 return Err(e);
             }
             if let Err(e) = self.persist_event_log(&inner) {
-                inner.event_log = rollback_event_log;
+                undo.restore(&mut inner, ctx);
                 if let Some((prev_cid, prev_rec)) = prev_connector {
                     inner.vault.records.insert(prev_cid, prev_rec);
                 }
@@ -12519,10 +12646,11 @@ impl HubEngine {
                 return Err(e);
             }
         } else if let Err(e) = self.persist_event_log(&inner) {
-            inner.event_log = rollback_event_log;
+            undo.restore(&mut inner, ctx);
             return Err(e);
         }
 
+        inner.evicted_config = None;
         // Broadcast ONLY after all durable persistence has succeeded.
         for ev in &staged_hub_events {
             self.broadcast_event_locked(&inner, ev);
@@ -13197,7 +13325,7 @@ impl HubEngine {
         match node {
             None => "offline".to_string(),
             Some(n) if n.status == "offline" => "offline".to_string(),
-            Some(n) if now - n.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS => {
+            Some(n) if now - n.heartbeat_ms() > DEFAULT_DESKTOP_NODE_TTL_MS => {
                 "offline".to_string()
             }
             Some(n)
@@ -13518,26 +13646,57 @@ impl HubEngine {
             None => Vec::new(),
         };
 
-        let now = now_ms();
+        // Server-authoritative per-bot opt-out gate (`RHEA-789` Round 1 P0):
+        // Any registered bot in this tenant with `!enabled || !accepts_delegation` is stripped
+        // from `deduped_exposed_keys` and retained only in `deduped_catalog_keys` (leaving
+        // `deduped_direct_dm_keys` completely orthogonal).
+        let allowed = |inner: &HubInner, k: &str| {
+            match inner
+                .event_log
+                .bots
+                .iter()
+                .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == k)
+            {
+                Some(bot) => bot.enabled && bot.accepts_delegation,
+                None => true,
+            }
+        };
+        // A renewal changes only the live timestamp. Re-evaluate the gate under
+        // the exclusive lock on any difference (including ownership/capability).
+        if status == "online" {
+            let inner = self.inner.read().unwrap();
+            let now = now_ms();
+            if !inner.pending_compensation.vault_rollback_pending
+                && !inner.pending_compensation.security_state_rollback_pending
+            {
+                if let Some(n) = inner.event_log.execution_nodes.iter().find(|n|
+                    n.tenant_id == ctx.tenant_id && n.node_id == nid
+                    && n.hub_id == self.config.hub_id && n.account_id == ctx.account_id
+                    && n.owner_id == ctx.actor_id && n.device_id == ctx.device_id
+                    // A stale node becoming reachable must publish config.changed
+                    // and wake queued claims, including after a cold restart.
+                    && now.saturating_sub(n.heartbeat_ms()) <= DEFAULT_DESKTOP_NODE_TTL_MS
+                    && n.status == status && n.display_name == dname && n.platform == platform
+                    && n.offline_reason == offline_reason
+                    && n.catalog_bot_keys == deduped_catalog_keys
+                    && n.direct_dm_bot_keys == deduped_direct_dm_keys
+                    && n.exposed_bot_keys.iter().eq(deduped_exposed_keys.iter().filter(|k| allowed(&inner, k)))
+                    && (validated_workspaces.is_empty() || n.authorized_workspaces == validated_workspaces)
+                    && (relay_media_capabilities_opt.is_none() || n.relay_media_capabilities == relay_media_capabilities_opt))
+                {
+                    Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
+                    n.live_heartbeat.fetch_max(now, Ordering::Relaxed);
+                    let mut view = n.clone();
+                    view.last_heartbeat_at_ms = n.heartbeat_ms();
+                    return Ok(view);
+                }
+            }
+        }
         let (rec, removed_keys) = {
             let mut inner = self.inner.write().unwrap();
             self.reconcile_pending_compensation_locked(&mut inner)?;
-
-            // Server-authoritative per-bot opt-out gate (`RHEA-789` Round 1 P0):
-            // Any registered bot in this tenant with `!enabled || !accepts_delegation` is stripped
-            // from `deduped_exposed_keys` and retained only in `deduped_catalog_keys` (leaving
-            // `deduped_direct_dm_keys` completely orthogonal).
-            deduped_exposed_keys.retain(|k| {
-                match inner
-                    .event_log
-                    .bots
-                    .iter()
-                    .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == *k)
-                {
-                    Some(bot) => bot.enabled && bot.accepts_delegation,
-                    None => true,
-                }
-            });
+            let now = now_ms();
+            deduped_exposed_keys.retain(|k| allowed(&inner, k));
 
             let (
                 existing_workspaces,
@@ -13582,6 +13741,7 @@ impl HubEngine {
                 direct_dm_bot_keys: deduped_direct_dm_keys,
                 catalog_bot_keys: deduped_catalog_keys,
                 last_heartbeat_at_ms: now,
+                live_heartbeat: Default::default(),
                 offline_reason: offline_reason.clone(),
                 authorized_workspaces: if validated_workspaces.is_empty() {
                     existing_workspaces
@@ -13756,6 +13916,7 @@ impl HubEngine {
             );
             self.persist_event_log(&inner)?;
             self.persist_security_state(&mut inner)?;
+            self.relay_signal(&ctx.tenant_id).notify_waiters();
             (rec, removed_keys)
         };
 
@@ -13797,7 +13958,7 @@ impl HubEngine {
                 continue;
             }
             let node_online = node.status == "online"
-                && (now - node.last_heartbeat_at_ms) <= DEFAULT_DESKTOP_NODE_TTL_MS;
+                && (now - node.heartbeat_ms()) <= DEFAULT_DESKTOP_NODE_TTL_MS;
             for ws in &node.authorized_workspaces {
                 if ws.expires_at_ms.is_some_and(|exp| exp <= now) {
                     continue;
@@ -14062,8 +14223,8 @@ impl HubEngine {
             ));
         }
 
-        let node_online = node.status == "online"
-            && (now - node.last_heartbeat_at_ms) <= DEFAULT_DESKTOP_NODE_TTL_MS;
+        let node_online =
+            node.status == "online" && (now - node.heartbeat_ms()) <= DEFAULT_DESKTOP_NODE_TTL_MS;
         if !node_online {
             Self::push_audit(
                 &mut inner,
@@ -14249,7 +14410,7 @@ impl HubEngine {
                         )
                     })?;
                 let node_online = node.status == "online"
-                    && (now - node.last_heartbeat_at_ms) <= DEFAULT_DESKTOP_NODE_TTL_MS;
+                    && (now - node.heartbeat_ms()) <= DEFAULT_DESKTOP_NODE_TTL_MS;
                 if !node_online {
                     return Err(HubError::new(
                         "EXECUTION_NODE_OFFLINE",
@@ -14310,6 +14471,7 @@ impl HubEngine {
             })
             .map(|n| {
                 let mut cloned = n.clone();
+                cloned.last_heartbeat_at_ms = n.heartbeat_ms();
                 if cloned.account_id != ctx.account_id {
                     cloned.exposed_bot_keys = Self::filter_shared_exposed_bot_keys_locked(
                         &inner,
@@ -14347,7 +14509,7 @@ impl HubEngine {
         let now = now_ms();
         let live = nodes.into_iter().find(|n| {
             n.status == "online"
-                && (now - n.last_heartbeat_at_ms) <= DEFAULT_DESKTOP_NODE_TTL_MS
+                && (now - n.heartbeat_ms()) <= DEFAULT_DESKTOP_NODE_TTL_MS
                 && target_bot_key.is_none_or(|k| {
                     n.exposed_bot_keys.is_empty() || n.exposed_bot_keys.iter().any(|x| x == k)
                 })
@@ -14596,11 +14758,11 @@ impl HubEngine {
             }
         };
         let heartbeat_timed_out = matched_node.is_some_and(|n| {
-            n.status == "online" && now - n.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS
+            n.status == "online" && now - n.heartbeat_ms() > DEFAULT_DESKTOP_NODE_TTL_MS
         });
         let online = matched_node.is_some_and(|n| {
             n.status == "online"
-                && now - n.last_heartbeat_at_ms <= DEFAULT_DESKTOP_NODE_TTL_MS
+                && now - n.heartbeat_ms() <= DEFAULT_DESKTOP_NODE_TTL_MS
                 && (n.device_id.is_empty()
                     || Self::ensure_device_active_locked(inner, tenant_id, &n.device_id, true)
                         .is_ok())
@@ -18394,6 +18556,7 @@ impl HubEngine {
             self.persist_event_log(&inner)?;
             self.persist_security_state(&mut inner)?;
             self.broadcast_event_locked(&inner, &ev);
+            self.relay_signal(&ctx.tenant_id).notify_waiters();
             (updated, false, true, grok_req_id)
         };
 

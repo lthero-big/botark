@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Encrypted 5-file snapshot restore & integrity verification for BotArk 152 Isolated Rust Hub Lab (RHEA-630).
+# Encrypted legacy snapshot with optional replay-state.json restore & integrity verification for BotArk 152 Isolated Rust Hub Lab (RHEA-630).
 # Usage:
 #   restore.sh <archive.tar.gz> <target-data-dir> [--env-file <path>] [--hub-id <hubId>]
 # Hard guard: NEVER writes to `/srv/botark-hub-lab/**` (live TS lab is 100% read-only / untouched).
@@ -53,11 +53,23 @@ if [[ -f "$CHECKSUM" ]]; then
   echo "[rust-restore] SHA-256 checksum verified"
 fi
 
+# Never combine an older backup with an unrelated hot replay window.
+if [[ -L "$TARGET_DIR" || ( -d "$TARGET_DIR" && -n "$(find "$TARGET_DIR" -type l -print -quit)" ) ]]; then
+  echo "[rust-restore] FATAL: refusing symbolic links in restore target" >&2
+  exit 1
+fi
+if ! tar -tvzf "$ARCHIVE" | awk 'substr($0,1,1) !~ /^[-d]$/ {bad=1} END {exit bad}'; then
+  echo "[rust-restore] FATAL: unsupported archive member type" >&2
+  exit 1
+fi
+
 # Strictly reject path traversal or unexpected entries inside the archive.
+HAS_REPLAY=false
 while IFS= read -r entry; do
   clean="${entry#./}"
   [[ -z "$clean" || "$clean" == "." ]] && continue
   case "$clean" in
+    replay-state.json) HAS_REPLAY=true ;;
     event-log.json|content-slots.json|security-state.json|users-state.json|connectors-vault.json|attachments|attachments/) ;;
     *)
       if [[ ! "$clean" =~ ^attachments/att_[a-f0-9]{16,32}\.bin\.enc$ ]]; then
@@ -68,13 +80,18 @@ while IFS= read -r entry; do
   esac
 done < <(tar -tzf "$ARCHIVE")
 
+if [[ "$HAS_REPLAY" == false && -e "$TARGET_DIR/replay-state.json" ]]; then
+  echo "[rust-restore] FATAL: legacy archive would leave a stale replay window. Restore into a fresh directory." >&2
+  exit 1
+fi
+
 mkdir -p "$TARGET_DIR"
 chmod 0700 "$TARGET_DIR"
 
 tar -xzf "$ARCHIVE" -C "$TARGET_DIR" --no-same-owner
 
 RESTORED_COUNT=0
-for fname in event-log.json content-slots.json security-state.json users-state.json connectors-vault.json; do
+for fname in event-log.json content-slots.json security-state.json replay-state.json users-state.json connectors-vault.json; do
   if [[ -f "${TARGET_DIR}/${fname}" ]]; then
     chmod 0600 "${TARGET_DIR}/${fname}"
     if ! grep -q '"format"[[:space:]]*:[[:space:]]*"botark-hub-enc-v1"' "${TARGET_DIR}/${fname}" || ! grep -q '"cipher"[[:space:]]*:[[:space:]]*"AES-256-GCM"' "${TARGET_DIR}/${fname}"; then
@@ -158,6 +175,7 @@ function decryptFile(fullPath, keyBuf) {
 const files = [
   'users-state.json',
   'security-state.json',
+  'replay-state.json',
   'event-log.json',
   'content-slots.json',
   'connectors-vault.json'
@@ -185,8 +203,10 @@ for (const fname of files) {
     console.error(`[rust-restore] FATAL: unexpected schemaVersion in ${fname}`)
     process.exit(1)
   }
+  if (fname === 'replay-state.json') summary.replayNonces = plain.seenNonces.length
   if (fname === 'users-state.json') summary.users = plain.users?.length ?? 0
   if (fname === 'security-state.json') {
+    if (plain.replaySplit && !existsSync(join(dir, 'replay-state.json'))) throw Error('Missing replay-state.json')
     summary.devices = plain.devices?.length ?? 0
     summary.auditEntries = plain.auditLog?.length ?? 0
     summary.seenNonces = plain.seenNonces?.length ?? 0
